@@ -8,6 +8,8 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use n0_future::task::JoinHandle;
 use tokio::sync::{oneshot, watch};
 
+#[cfg(all(feature = "host", feature = "dht"))]
+use crate::lookup;
 use crate::lookup::{ProbeAnswer, TransportHandles, build_endpoint, probe_answer};
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
@@ -219,8 +221,7 @@ pub(crate) async fn spawn_rival_probe(
 /// beacon is homed on, or, with no rung, the record of the id in the DHT. mDNS keeps one entry for
 /// each id, so it names no other holder and is no way to ask.
 pub(crate) fn holder_can_ask(relay_rung: Option<&RelayUrl>, lookups: &LookupOpts) -> bool {
-    let _ = lookups;
-    relay_rung.is_some()
+    relay_rung.is_some() || (cfg!(all(feature = "host", feature = "dht")) && lookups.dht)
 }
 
 /// The addresses of a record that the beacon of this member does not have: the addresses of
@@ -230,8 +231,8 @@ pub(crate) fn foreign_addresses(
     record: &[TransportAddr],
     own: &BTreeSet<TransportAddr>,
 ) -> Vec<TransportAddr> {
-    let _ = (record, own);
-    Vec::new()
+    let strangers = record.iter().filter(|address| !own.contains(address));
+    strangers.cloned().collect()
 }
 
 /// Where a probe dials.
@@ -254,25 +255,31 @@ pub(crate) fn record_verdict(
     record: Option<Vec<TransportAddr>>,
     own: &BTreeSet<TransportAddr>,
 ) -> Result<Vec<TransportAddr>, WhoAnswer> {
-    let _ = (record, own);
-    Err(WhoAnswer::Ours)
+    let Some(record) = record else {
+        return Err(WhoAnswer::Unknown(Cause::NoRecord));
+    };
+    let foreign = foreign_addresses(&record, own);
+    if foreign.is_empty() {
+        return Err(WhoAnswer::Ours);
+    }
+    Ok(foreign)
 }
 
 /// The newest record of `id` in the DHT, read through the lookups `services`.
-async fn read_dht_record(
+fn read_dht_record(
     services: &AddressLookupServices,
     id: EndpointId,
     wait: Duration,
-) -> Option<Vec<TransportAddr>> {
+) -> impl Future<Output = Option<Vec<TransportAddr>>> + '_ {
     #[cfg(all(feature = "host", feature = "dht"))]
     {
-        crate::lookup::read_record(services, id, wait).await
+        lookup::read_record(services, id, wait)
     }
     #[cfg(not(all(feature = "host", feature = "dht")))]
     {
         // `holder_can_ask` is false without the DHT, so no probe names a record.
         let _ = (services, id, wait);
-        None
+        future::ready(None)
     }
 }
 
@@ -330,8 +337,9 @@ pub(crate) async fn spawn_holder_probe(
 /// beacon, or an address of the record), so its prober resolves nothing and wires no DHT node of
 /// its own: a DHT client for each ask is a bootstrap of the public DHT every 15 s.
 pub(crate) fn prober_lookups(params: &RendezvousParams, purpose: ProbePurpose) -> LookupOpts {
-    let _ = purpose;
-    beacon_lookups(params)
+    let lookups = beacon_lookups(params);
+    let dht = lookups.dht && purpose != ProbePurpose::OfHolder;
+    lookups.dht(dht)
 }
 
 /// A probe whose answer is known at once: no dial, nothing to close.

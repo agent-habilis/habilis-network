@@ -43,8 +43,19 @@ pub(crate) async fn read_record(
     wait: Duration,
 ) -> Option<Vec<TransportAddr>> {
     let mut items = Box::pin(services.resolve(id));
-    let _ = (time::timeout(wait, items.next()), DHT_PROVENANCE);
-    None
+    let read = async {
+        while let Some(next) = items.next().await {
+            if let Ok(Ok(item)) = next
+                && item.provenance() == DHT_PROVENANCE
+            {
+                let data = &item.endpoint_info().data;
+                let addresses: Vec<TransportAddr> = data.addrs().cloned().collect();
+                return (!addresses.is_empty()).then_some(addresses);
+            }
+        }
+        None
+    };
+    time::timeout(wait, read).await.ok().flatten()
 }
 
 /// Wire the mainline-DHT address-lookup onto a bound endpoint. In iroh 1.0 the

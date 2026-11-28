@@ -541,6 +541,7 @@ pub(super) async fn start_holder_probe_if_due(
     }
     state.next_holder_probe = Some(Instant::now() + tuning::heal_interval());
     let own = rendezvous.endpoint.addr().addrs;
+    // The lookups of an endpoint can be read until it closes: a closed beacon has no ask to make.
     if let Ok(services) = rendezvous.endpoint.address_lookup() {
         *probe = beacon::spawn_holder_probe(arm.params, node, own, services.clone()).await;
     }
