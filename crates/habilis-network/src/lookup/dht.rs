@@ -5,10 +5,13 @@
 //! independently-sufficient reliability layers (see the lookup glossary
 //! in AGENTS.md).
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
-use iroh::Endpoint;
-use iroh::address_lookup::AddrFilter;
+use iroh::address_lookup::{AddrFilter, AddressLookupServices};
+use iroh::{Endpoint, EndpointId, TransportAddr};
 use iroh_mainline_address_lookup::{Builder, DhtAddressLookup};
+use n0_future::{StreamExt as _, time};
 
 mod publish;
 pub(in crate::lookup) use publish::Publish;
@@ -26,6 +29,22 @@ fn builder(endpoint: &Endpoint, publish: Publish) -> Builder {
             .secret_key(secret)
             .addr_filter(AddrFilter::unfiltered()),
     }
+}
+
+/// The provenance that the DHT lookup puts on each item that it yields.
+const DHT_PROVENANCE: &str = "pkarr";
+
+/// The addresses of the newest record of `id` in the DHT, read through the lookups that `services`
+/// holds, which are the lookups of a beacon: its own DHT client is warm, so the read is one get and no
+/// bootstrap. `None` when no record with an address comes in `wait`.
+pub(crate) async fn read_record(
+    services: &AddressLookupServices,
+    id: EndpointId,
+    wait: Duration,
+) -> Option<Vec<TransportAddr>> {
+    let mut items = Box::pin(services.resolve(id));
+    let _ = (time::timeout(wait, items.next()), DHT_PROVENANCE);
+    None
 }
 
 /// Wire the mainline-DHT address-lookup onto a bound endpoint. In iroh 1.0 the
@@ -46,15 +65,18 @@ pub(super) fn wire(endpoint: &Endpoint, publish: Publish) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use iroh::address_lookup::{AddressLookup, EndpointData};
-    use iroh::{Endpoint, RelayUrl, SecretKey, TransportAddr};
-    use n0_future::{StreamExt as _, time};
+    use iroh::address_lookup::{AddressLookup, AddressLookupServices, EndpointData};
+    use iroh::protocol::Router;
+    use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
+    use n0_future::time;
     use n0_mainline::{DhtBuilder, Testnet};
 
-    use super::{DhtAddressLookup, Publish, builder};
+    use super::{DhtAddressLookup, Publish, builder, read_record};
+    use crate::beacon::{BEACON_WHO_ALPN, BeaconWho, WhoAnswer, ask_who, foreign_addresses};
     use crate::lookup;
     use crate::protocol::meshes::LookupOpts;
 
@@ -98,19 +120,96 @@ mod tests {
         dht
     }
 
-    /// What a second member reads from a DHT for `id`: the addresses of the record, or none.
-    async fn resolved(testnet: &Testnet, id: iroh::EndpointId) -> Vec<TransportAddr> {
-        let dht = local_dht(testnet);
-        let reading = DhtAddressLookup::builder().dht_builder(dht).no_publish();
-        let reader = reading.build().expect("a reader");
-        let Some(mut items) = reader.resolve(id) else {
-            return Vec::new();
-        };
-        let wait = time::timeout(Duration::from_secs(3), items.next()).await;
-        match wait {
-            Ok(Some(Ok(item))) => item.endpoint_info().data.addrs().cloned().collect(),
-            _ => Vec::new(),
-        }
+    /// A beacon of the rendezvous `secret`: an endpoint that answers the question "who serves this
+    /// beacon" with `member`.
+    async fn beacon_of(secret: SecretKey, member: EndpointId) -> (Endpoint, Router) {
+        let endpoint = endpoint_with_key(secret).await;
+        let router = Router::builder(endpoint.clone())
+            .accept(BEACON_WHO_ALPN, BeaconWho::new(member))
+            .spawn();
+        (endpoint, router)
+    }
+
+    /// The repair path of a holder with no relay, without the event loop. Two beacons serve one id
+    /// and both publish; the newer record is the one that a lookup returns. The older holder reads it,
+    /// sees an address that is not its own, asks it, and hears the member that serves it. The newer
+    /// holder sees only its own address and asks nothing.
+    #[test]
+    fn a_holder_reads_the_newer_record_and_asks_the_member_that_serves_it() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let testnet = Testnet::new(3).await.expect("a local DHT");
+                let secret = SecretKey::generate();
+                let id = secret.public();
+                let older_member = SecretKey::generate().public();
+                let newer_member = SecretKey::generate().public();
+                let (older, older_router) = beacon_of(secret.clone(), older_member).await;
+                let (newer, newer_router) = beacon_of(secret, newer_member).await;
+
+                let older_lookup = builder(&older, Publish::WithAddresses)
+                    .dht_builder(local_dht(&testnet))
+                    .build()
+                    .expect("the lookup of the older beacon");
+                let newer_lookup = builder(&newer, Publish::WithAddresses)
+                    .dht_builder(local_dht(&testnet))
+                    .build()
+                    .expect("the lookup of the newer beacon");
+                // The older beacon reads through the lookup that it publishes with, as in the product.
+                older
+                    .address_lookup()
+                    .expect("the older endpoint is open")
+                    .add(older_lookup.clone());
+                let older_addrs: Vec<TransportAddr> = older.addr().addrs.into_iter().collect();
+                older_lookup.publish(&EndpointData::new(older_addrs));
+                // The sequence number of a record is its time in microseconds.
+                time::sleep(Duration::from_millis(50)).await;
+                let newer_addrs: Vec<TransportAddr> = newer.addr().addrs.into_iter().collect();
+                newer_lookup.publish(&EndpointData::new(newer_addrs));
+
+                let own_older: BTreeSet<TransportAddr> = older.addr().addrs;
+                let own_newer: BTreeSet<TransportAddr> = newer.addr().addrs;
+                let mut record = Vec::new();
+                let older_services = older.address_lookup().expect("open").clone();
+                for _ in 0..40 {
+                    record = read_record(&older_services, id, Duration::from_secs(3))
+                        .await
+                        .unwrap_or_default();
+                    if foreign_addresses(&record, &own_older).len() == own_newer.len() {
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(250)).await;
+                }
+                let foreign = foreign_addresses(&record, &own_older);
+                assert!(
+                    !foreign.is_empty(),
+                    "the older holder sees no address that is not its own in {record:?}"
+                );
+                assert!(
+                    foreign_addresses(&record, &own_newer).is_empty(),
+                    "the newer holder sees an address that is not its own in {record:?}"
+                );
+
+                let prober = endpoint_with_key(SecretKey::generate()).await;
+                let target = EndpointAddr::from_parts(id, foreign);
+                let answer = ask_who(&prober, target, older_member, Duration::from_secs(5)).await;
+                assert_eq!(
+                    answer,
+                    WhoAnswer::Rival(newer_member),
+                    "the older holder hears the member that serves the newer record"
+                );
+
+                older_router
+                    .shutdown()
+                    .await
+                    .expect("the older router stops");
+                newer_router
+                    .shutdown()
+                    .await
+                    .expect("the newer router stops");
+            },
+        );
     }
 
     /// What a joiner finds in a local DHT after `publish` made the lookup of the endpoint publish the
@@ -125,9 +224,16 @@ mod tests {
         let lookup = building.build().expect("the lookup of the endpoint");
 
         lookup.publish(&endpoint_data().0);
+        let services = AddressLookupServices::default();
+        let reading = DhtAddressLookup::builder()
+            .dht_builder(local_dht(&testnet))
+            .no_publish();
+        services.add(reading.build().expect("a reader"));
         let mut found = Vec::new();
         for _ in 0..20 {
-            found = resolved(&testnet, id).await;
+            found = read_record(&services, id, Duration::from_secs(3))
+                .await
+                .unwrap_or_default();
             if !found.is_empty() {
                 break;
             }

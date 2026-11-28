@@ -527,10 +527,10 @@ pub(super) async fn start_holder_probe_if_due(
     probe: &mut Option<beacon::RivalProbe>,
     node: EndpointId,
 ) {
-    if rendezvous.is_none()
-        || probe.is_some()
-        || !rival_recheck_applies(arm.policy, arm.params.bind_ports.is_empty())
-    {
+    let Some(rendezvous) = rendezvous else {
+        return;
+    };
+    if probe.is_some() || !rival_recheck_applies(arm.policy, arm.params.bind_ports.is_empty()) {
         return;
     }
     if state
@@ -540,7 +540,10 @@ pub(super) async fn start_holder_probe_if_due(
         return;
     }
     state.next_holder_probe = Some(Instant::now() + tuning::heal_interval());
-    *probe = beacon::spawn_holder_probe(arm.params, node).await;
+    let own = rendezvous.endpoint.addr().addrs;
+    if let Ok(services) = rendezvous.endpoint.address_lookup() {
+        *probe = beacon::spawn_holder_probe(arm.params, node, own, services.clone()).await;
+    }
 }
 
 /// The answer of the probe of the holder. The contest decides: stay, claim again (make before

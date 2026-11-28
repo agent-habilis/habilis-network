@@ -82,6 +82,8 @@ pub use peer::multihop_handle_config;
 pub use peer::{build_peer_endpoint, build_peer_webrtc};
 pub(crate) use peer::{build_peer_webrtc_with, build_webrtc_handle, check_injected_against_mesh};
 
+#[cfg(all(feature = "host", feature = "dht"))]
+pub(crate) use dht::read_record;
 pub use probe::probe_connect;
 pub(crate) use probe_answer::{ProbeAnswer, probe_answer};
 

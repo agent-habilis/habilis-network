@@ -82,6 +82,9 @@ pub(crate) enum Cause {
     NoRungAnswered,
     /// There is no address to dial and no lookup to resolve the id.
     NothingToDial,
+    /// The DHT gave no record of the id with an address in the budget: a joiner cannot find this
+    /// holder either.
+    NoRecord,
 }
 
 impl Cause {
@@ -102,6 +105,7 @@ impl Cause {
             Self::RungAnsweredAsId => "rung_answered_as_id",
             Self::NoRungAnswered => "no_rung_answered",
             Self::NothingToDial => "nothing_to_dial",
+            Self::NoRecord => "no_record",
         }
     }
 }

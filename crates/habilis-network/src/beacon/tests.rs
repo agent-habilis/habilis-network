@@ -1,8 +1,8 @@
 use crate::lookup::TransportOpts;
-use crate::protocol::meshes::LookupOpts;
+use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
 use iroh::Endpoint;
-use iroh::address_lookup::EndpointInfo;
+use iroh::address_lookup::{AddressLookupServices, EndpointInfo};
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 
@@ -25,6 +25,7 @@ use crate::transport::{PathGate, PayloadPath};
 use crate::util::tuning;
 use iroh::address_lookup::memory;
 use n0_future::{task, task as n0future_task, time as n0future_time};
+use std::collections::BTreeSet;
 use std::time::Duration as std_Duration;
 use std::{future, net};
 use tokio::sync::mpsc;
@@ -955,6 +956,126 @@ async fn settle(endpoint: &Endpoint) {
         }
         tokio_time::sleep(std_Duration::from_millis(10)).await;
     }
+}
+
+/// **The holder of a public mesh with no relay can still ask.** The ask has no relay rung to name
+/// there, so it goes by the bare id through the lookups of the mesh (DHT or mDNS), as the probe
+/// before a claim does. Without a relay and without a lookup that can resolve the id there is no
+/// way to ask, and the holder asks nothing.
+#[test]
+fn a_holder_asks_by_the_bare_id_when_a_lookup_can_resolve_it() {
+    use std::str::FromStr as _;
+    let relay = iroh::RelayUrl::from_str("http://127.0.0.1:1/").expect("a literal relay URL");
+    let no_relay = RelayChoice::Disabled;
+    let dht = LookupOpts::new(no_relay.clone()).dht(true);
+    let mdns = LookupOpts::new(no_relay.clone()).mdns(true);
+    assert!(
+        super::holder_can_ask(Some(&relay), &LookupOpts::loopback()),
+        "a holder with a relay rung asks on it"
+    );
+    assert!(
+        super::holder_can_ask(None, &dht),
+        "a holder with no relay and the DHT lookup asks by the bare id"
+    );
+    assert!(
+        !super::holder_can_ask(None, &mdns),
+        "a holder with no relay and the mDNS lookup reads no record: it asks nothing"
+    );
+    assert!(
+        !super::holder_can_ask(None, &LookupOpts::new(no_relay)),
+        "a holder with no relay and no lookup has nothing to ask"
+    );
+}
+
+/// **A holder reads who else serves its id from the record.** An address of the record that the
+/// beacon of the holder does not have belongs to another beacon of the id, and the holder dials it.
+/// A record of its own addresses, or no record, names nobody.
+#[test]
+fn a_holder_dials_only_an_address_of_the_record_that_is_not_its_own() {
+    let mine = net::SocketAddr::from(([127, 0, 0, 1], 4001));
+    let other = net::SocketAddr::from(([127, 0, 0, 1], 4002));
+    let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(mine)]);
+    assert!(
+        super::foreign_addresses(&[iroh::TransportAddr::Ip(mine)], &own).is_empty(),
+        "a record of its own address names nobody"
+    );
+    assert!(
+        super::foreign_addresses(&[], &own).is_empty(),
+        "no record names nobody"
+    );
+    assert_eq!(
+        super::foreign_addresses(
+            &[
+                iroh::TransportAddr::Ip(mine),
+                iroh::TransportAddr::Ip(other)
+            ],
+            &own
+        ),
+        vec![iroh::TransportAddr::Ip(other)],
+        "an address that is not its own is dialed, and its own is not"
+    );
+}
+
+/// With no relay rung and no lookup the probe of the holder is not started, and nothing is built.
+#[test]
+fn the_probe_of_a_holder_with_nothing_to_dial_is_not_started() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let params = public_params();
+        let probe = super::spawn_holder_probe(
+            &params,
+            SecretKey::generate().public(),
+            BTreeSet::new(),
+            AddressLookupServices::default(),
+        )
+        .await;
+        assert!(probe.is_none(), "no relay rung and no lookup: no probe");
+    });
+}
+
+/// **What the record says to a holder.** No record is `Unknown`, a record of its own addresses is
+/// `Ours`, and an address that is not its own is the one to dial.
+#[test]
+fn a_holder_that_reads_no_record_hears_unknown_and_not_ours() {
+    let mine = net::SocketAddr::from(([127, 0, 0, 1], 4001));
+    let other = net::SocketAddr::from(([127, 0, 0, 1], 4002));
+    let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(mine)]);
+    assert_eq!(
+        super::record_verdict(None, &own),
+        Err(WhoAnswer::Unknown(Cause::NoRecord)),
+        "a read that came with no record is not an answer of the holder"
+    );
+    assert_eq!(
+        super::record_verdict(Some(vec![iroh::TransportAddr::Ip(mine)]), &own),
+        Err(WhoAnswer::Ours),
+        "a record of its own addresses names nobody else"
+    );
+    assert_eq!(
+        super::record_verdict(
+            Some(vec![
+                iroh::TransportAddr::Ip(mine),
+                iroh::TransportAddr::Ip(other)
+            ]),
+            &own
+        ),
+        Ok(vec![iroh::TransportAddr::Ip(other)]),
+        "an address that is not its own is dialed"
+    );
+}
+
+/// **The prober of a holder wires no DHT node.** It dials an address that the probe names, so it
+/// resolves nothing. The prober of a probe before a claim keeps the DHT of the mesh.
+#[test]
+fn the_prober_of_a_holder_wires_no_dht_node() {
+    let mut params = public_params();
+    params.lookups = LookupOpts::public_preset();
+    assert!(
+        !super::prober_lookups(&params, ProbePurpose::OfHolder).dht,
+        "a DHT client for each ask is a bootstrap of the public DHT every 15 s"
+    );
+    assert!(
+        super::prober_lookups(&params, ProbePurpose::BeforeClaim).dht,
+        "the probe before a claim has no address to dial: it resolves the id"
+    );
 }
 
 /// A probe that is dropped, not asked to close, is what a crash leaves: the loop is aborted and

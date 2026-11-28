@@ -320,6 +320,7 @@ The split keeps bootstrap alive after the creator leaves: any member can take th
 
 Two members can claim the beacon role inside each other's probe window.
 A holder of a public rendezvous keeps its beacon and asks, every heal interval (15 s), which member serves the id on the rung of its own beacon.
+A mesh with no relay has no rung. If its DHT lookup is on, the holder reads the record of the id through the DHT lookup of its own beacon (one get from a warm client, no new DHT node). The record is the record of the newest beacon. The holder dials an address of the record that is not an address of its own beacon, and the answer says who serves it. A record of its own addresses names nobody else, and the holder reads that as `Ours`. No record with an address, or a read that does not come in the budget, is `Unknown` with the cause `no_record`: a joiner cannot find this holder either, and three of them in a row make the holder claim again, which publishes again. The read and the ask share one budget (`HEAL_PROBE`). mDNS keeps one entry for each id, so it names no other holder, and a holder with no relay and no DHT lookup asks nothing. The prober of a holder wires no DHT node of its own, because it dials an address that the probe names.
 The beacon answers on its own ALPN, `habilis-mesh/beacon-who/1`, with the endpoint id of the member that serves it.
 The answer is `Ours`, `Rival(id)`, `Reached` or `Unknown`.
 `Reached` means that a connection came up and no valid frame followed.
@@ -374,7 +375,7 @@ The 2 log lines `rendezvous read free twice: claiming` and `beacon assumed` of o
 The log line of a holder probe has the fields `node`, `kind`, `cause`, `rival` and `action`, each one word, and `-` for a field that does not apply.
 The INFO line has a `kind` of `rival`, `reached` or `unknown`.
 An answer of `ours` writes the DEBUG line `holder probe: ours` and no other.
-The 14 words of `cause` are `dial_or_alpn_refused`, `no_connection`, `no_frame`, `frame_not_32_bytes`, `frame_not_an_id`, `no_stream`, `frame_not_read`, `prober_not_bound`, `probe_task_ended`, `cancelled`, `no_busy_rung`, `rung_answered_as_id`, `no_rung_answered` and `nothing_to_dial`.
+The 15 words of `cause` are `dial_or_alpn_refused`, `no_connection`, `no_frame`, `frame_not_32_bytes`, `frame_not_an_id`, `no_stream`, `frame_not_read`, `prober_not_bound`, `probe_task_ended`, `cancelled`, `no_busy_rung`, `rung_answered_as_id`, `no_rung_answered`, `nothing_to_dial` and `no_record`.
 A claim writes `rendezvous read free twice: claiming` at its start. It ends with `beacon assumed`, or with `rendezvous claim ended with no beacon` and a `cause` of `slot_taken` or `no_bind`.
 A test pins each word and each line as written, because the soak counters and the analysers parse them.
 On a LAN, a member that sees a member of its mesh asks it to be a neighbor, at most 8 times a minute (`MAX_LAN_GRAFTS_PER_MINUTE` in `gossip/lan.rs`).

@@ -205,8 +205,9 @@ mod tests {
     use super::{
         ContestAction, HolderContest, Miss, log_claim_missed, log_claim_on_free, log_holder_probe,
     };
-    use crate::beacon::{Cause, Held, WhoAnswer};
+    use crate::beacon::{Cause, Held, WhoAnswer, holder_can_ask};
     use crate::daemon::{CoHostPolicy, rival_recheck_applies};
+    use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::testing::LogCapture;
 
     /// The rule by which a relay picks the claim of an id that it serves. The weak assumption of the
@@ -477,6 +478,7 @@ mod tests {
             (Cause::RungAnsweredAsId, "rung_answered_as_id"),
             (Cause::NoRungAnswered, "no_rung_answered"),
             (Cause::NothingToDial, "nothing_to_dial"),
+            (Cause::NoRecord, "no_record"),
         ];
         for (cause, word) in causes {
             assert_eq!(cause.word(), word, "the word of {cause:?}");
@@ -617,6 +619,50 @@ mod tests {
                     assert!(
                         periods <= limit,
                         "{count} holders, creator {creator}, claims {initial:?}: {periods} periods, over the bound of {limit}"
+                    );
+                    assert_eq!(survivor, 0, "the lowest id keeps the rendezvous");
+                    assert!(!ever_empty, "nobody held the rendezvous at some period");
+                }
+            }
+        }
+    }
+
+    /// **A mesh with no relay ends with one holder too.** The holders of a public mesh with the DHT
+    /// lookup and no relay ask only if the product says so (`holder_can_ask`). The relay serves the
+    /// newest claim; on the DHT the newest record is the one that a lookup returns, so the same rule
+    /// holds, and the older holder is the only one that can read the newer. A holder that cannot ask
+    /// leaves 2 holders for ever. The model holds the 2 for 2 and 3 holders and every order.
+    #[test]
+    fn a_mesh_with_no_relay_ends_with_one_holder() {
+        let lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+        for count in 2..=3 {
+            let ids = ids_of(count);
+            let holders: Vec<usize> = (0..count).collect();
+            let limit = bound(Relay::NewestWins, count, false);
+            for initial in permutations(&holders) {
+                let silent: Vec<usize> = if holder_can_ask(None, &lookups) {
+                    Vec::new()
+                } else {
+                    holders.clone()
+                };
+                for apply_order in permutations(&holders) {
+                    let ended = periods_to_end(
+                        Relay::NewestWins,
+                        &initial,
+                        &apply_order,
+                        &ids,
+                        false,
+                        &silent,
+                    );
+                    let Some((periods, survivor, ever_empty)) = ended else {
+                        panic!(
+                            "{count} holders, claims {initial:?}, actions {apply_order:?}: the contest did not end, the holders ask: {}",
+                            silent.is_empty()
+                        );
+                    };
+                    assert!(
+                        periods <= limit,
+                        "{count} holders, claims {initial:?}: {periods} periods, over the bound of {limit}"
                     );
                     assert_eq!(survivor, 0, "the lowest id keeps the rendezvous");
                     assert!(!ever_empty, "nobody held the rendezvous at some period");

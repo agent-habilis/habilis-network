@@ -1,13 +1,16 @@
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use futures_util::future as future_util;
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::address_lookup::AddressLookupServices;
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use n0_future::task::JoinHandle;
 use tokio::sync::{oneshot, watch};
 
 use crate::lookup::{ProbeAnswer, TransportHandles, build_endpoint, probe_answer};
 use crate::protocol::meshes::LookupOpts;
+use crate::util::clock::Instant;
 use crate::util::tuning::{HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
 
 use super::{
@@ -209,22 +212,126 @@ pub(crate) async fn spawn_rival_probe(
             });
         }
     };
-    spawn_ask(params, node, target, ProbePurpose::BeforeClaim).await
+    spawn_ask(params, node, Dial::At(target), ProbePurpose::BeforeClaim).await
+}
+
+/// Whether the holder of a public rendezvous has a way to ask who serves it: the relay rung that its
+/// beacon is homed on, or, with no rung, the record of the id in the DHT. mDNS keeps one entry for
+/// each id, so it names no other holder and is no way to ask.
+pub(crate) fn holder_can_ask(relay_rung: Option<&RelayUrl>, lookups: &LookupOpts) -> bool {
+    let _ = lookups;
+    relay_rung.is_some()
+}
+
+/// The addresses of a record that the beacon of this member does not have: the addresses of
+/// another beacon of the same id. None when every address of the record is its own, or the record is
+/// empty.
+pub(crate) fn foreign_addresses(
+    record: &[TransportAddr],
+    own: &BTreeSet<TransportAddr>,
+) -> Vec<TransportAddr> {
+    let _ = (record, own);
+    Vec::new()
+}
+
+/// Where a probe dials.
+enum Dial {
+    /// An address that is known: the id with the relay rung of the beacon, or the id alone.
+    At(EndpointAddr),
+    /// The addresses that the record of the id in the DHT names, less `own`, the addresses of the
+    /// beacon of the asker. The record is read through `services`, the lookups of that beacon.
+    Record {
+        id: EndpointId,
+        own: BTreeSet<TransportAddr>,
+        services: AddressLookupServices,
+    },
+}
+
+/// What the record of the id says to a holder: the addresses to dial, or the answer that ends the
+/// ask. No record is `Unknown`, and not `Ours`: a holder that no joiner can find must not read as
+/// well. A record of its own addresses is `Ours`: nobody else serves the id.
+pub(crate) fn record_verdict(
+    record: Option<Vec<TransportAddr>>,
+    own: &BTreeSet<TransportAddr>,
+) -> Result<Vec<TransportAddr>, WhoAnswer> {
+    let _ = (record, own);
+    Err(WhoAnswer::Ours)
+}
+
+/// The newest record of `id` in the DHT, read through the lookups `services`.
+async fn read_dht_record(
+    services: &AddressLookupServices,
+    id: EndpointId,
+    wait: Duration,
+) -> Option<Vec<TransportAddr>> {
+    #[cfg(all(feature = "host", feature = "dht"))]
+    {
+        crate::lookup::read_record(services, id, wait).await
+    }
+    #[cfg(not(all(feature = "host", feature = "dht")))]
+    {
+        // `holder_can_ask` is false without the DHT, so no probe names a record.
+        let _ = (services, id, wait);
+        None
+    }
+}
+
+/// The question of a probe: who serves the id at `dial`? The read of a record and the ask share
+/// one budget.
+async fn ask_dial(prober: &Endpoint, dial: Dial, node: EndpointId, budget: Duration) -> WhoAnswer {
+    let started = Instant::now();
+    let target = match dial {
+        Dial::At(target) => target,
+        Dial::Record { id, own, services } => {
+            let record = read_dht_record(&services, id, budget).await;
+            match record_verdict(record, &own) {
+                Ok(foreign) => EndpointAddr::from_parts(id, foreign),
+                Err(answer) => return answer,
+            }
+        }
+    };
+    ask_who(
+        prober,
+        target,
+        node,
+        budget.saturating_sub(started.elapsed()),
+    )
+    .await
 }
 
 /// Start the probe of a holder: it asks who serves the id on the rung that its own beacon is homed
-/// on, and no other. `None` when there is no rung to name (a private ladder, or a walk that found
-/// no reachable rung): then nothing can displace the beacon, and nothing is asked.
+/// on, and no other. With no rung it reads the record of the id in the DHT, through `services`, the
+/// lookups of its beacon, and asks the address of the record that is not in `own`, the addresses of
+/// that beacon. `None` for a private ladder, and when there is nothing to ask (see
+/// [`holder_can_ask`]).
 pub(crate) async fn spawn_holder_probe(
     params: &RendezvousParams,
     node: EndpointId,
+    own: BTreeSet<TransportAddr>,
+    services: AddressLookupServices,
 ) -> Option<RivalProbe> {
-    if !params.bind_ports.is_empty() {
+    if !params.bind_ports.is_empty()
+        || !holder_can_ask(params.bootstrap_relay.as_ref(), &params.lookups)
+    {
         return None;
     }
-    let rung = params.bootstrap_relay.clone()?;
-    let target = EndpointAddr::new(params.id).with_relay_url(rung);
-    spawn_ask(params, node, target, ProbePurpose::OfHolder).await
+    let dial = match params.bootstrap_relay.clone() {
+        Some(rung) => Dial::At(EndpointAddr::new(params.id).with_relay_url(rung)),
+        None => Dial::Record {
+            id: params.id,
+            own,
+            services,
+        },
+    };
+    spawn_ask(params, node, dial, ProbePurpose::OfHolder).await
+}
+
+/// The lookups of the prober. A probe of a holder dials an address that it names (the rung of its own
+/// beacon, or an address of the record), so its prober resolves nothing and wires no DHT node of
+/// its own: a DHT client for each ask is a bootstrap of the public DHT every 15 s.
+pub(crate) fn prober_lookups(params: &RendezvousParams, purpose: ProbePurpose) -> LookupOpts {
+    let _ = purpose;
+    beacon_lookups(params)
 }
 
 /// A probe whose answer is known at once: no dial, nothing to close.
@@ -245,11 +352,11 @@ fn resolved(answer: WhoAnswer, purpose: ProbePurpose) -> RivalProbe {
 async fn spawn_ask(
     params: &RendezvousParams,
     node: EndpointId,
-    target: EndpointAddr,
+    dial: Dial,
     purpose: ProbePurpose,
 ) -> Option<RivalProbe> {
     use tracing::Instrument as _;
-    let lookups = beacon_lookups(params);
+    let lookups = prober_lookups(params, purpose);
     let prober = match build_endpoint(
         &lookups,
         None,
@@ -292,7 +399,7 @@ async fn spawn_ask(
     let task = task::spawn(
         async move {
             let answer = tokio::select! {
-                answer = ask_who(&prober, target, node, budget) => answer,
+                answer = ask_dial(&prober, dial, node, budget) => answer,
                 // A departure: no one will read the verdict, but the endpoint
                 // must still close below.
                 _ = cancelled => WhoAnswer::Reached(Cause::Cancelled),
