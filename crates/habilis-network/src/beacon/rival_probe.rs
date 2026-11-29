@@ -11,7 +11,8 @@ use tokio::sync::{oneshot, watch};
 #[cfg(all(feature = "host", feature = "dht"))]
 use crate::lookup;
 use crate::lookup::{
-    EndpointError, EndpointRole, ProbeAnswer, TransportHandles, build_endpoint, probe_answer,
+    EndpointError, EndpointRole, ProbeAnswer, TransportHandles, TransportOpts, build_endpoint,
+    probe_answer,
 };
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
@@ -60,7 +61,9 @@ pub(crate) struct RivalProbe {
     /// ungracefully. The task closes them on the happy path; this is for the departure that cancels
     /// it first. A public probe dials with one endpoint. A private ladder has one endpoint for each
     /// busy rung ([`spawn_ladder_probe`]). Empty when the probe never dialed: an unanswerable target
-    /// pre-resolves the verdict without an endpoint, and a ladder with no busy rung is free.
+    /// pre-resolves the verdict without an endpoint, and a ladder with no busy rung is free. It is
+    /// empty too for a probe that reads a record and binds its endpoint on its own task, after the
+    /// read: that task closes the endpoint itself, and the drop of the probe only cancels it.
     pub(crate) endpoints: Vec<Endpoint>,
     /// Tells the task to stop dialing and go straight to its own close.
     /// `None` when there is no dial to stop.
@@ -80,8 +83,9 @@ impl RivalProbe {
     /// `close()` returns at once while one is in flight, so nothing would
     /// finish it.
     pub(crate) async fn abort_and_close(mut self) {
-        if self.endpoints.is_empty() {
-            // Never dialed, nothing to close.
+        if self.endpoints.is_empty() && self.task.is_finished() {
+            // The ask is over, and no endpoint is left to close: a probe that reads a record binds its
+            // endpoint in its task, which closes it before it ends.
             return;
         }
         if let Some(cancel) = self.cancel.take() {
@@ -285,9 +289,44 @@ fn read_dht_record(
     }
 }
 
+/// How a probe builds its throwaway endpoint: the lookups of the mesh, the bind options and the role.
+/// It is a value, so that the task of a probe can build the endpoint after it has read a record.
+struct ProberSpec {
+    lookups: LookupOpts,
+    options: TransportOpts,
+    role: EndpointRole,
+}
+
+impl ProberSpec {
+    fn of(params: &RendezvousParams, purpose: ProbePurpose) -> Self {
+        Self {
+            lookups: beacon_lookups(params),
+            options: params.bind_options,
+            role: prober_role(purpose),
+        }
+    }
+
+    async fn bind(&self) -> Result<Endpoint, EndpointError> {
+        let handles = TransportHandles {
+            options: self.options,
+            role: self.role,
+            ..TransportHandles::default()
+        };
+        build_endpoint(&self.lookups, None, None, Vec::new(), handles).await
+    }
+}
+
 /// The question of a probe: who serves the id at `dial`? The read of a record and the ask share
-/// one budget.
-async fn ask_dial(prober: &Endpoint, dial: Dial, node: EndpointId, budget: Duration) -> WhoAnswer {
+/// one budget. `prober` holds the endpoint that the ask dials from. A probe that dials an address
+/// has it already. A probe that reads a record binds it only when the record names an address that
+/// is not the own: a record of the own addresses is `Ours`, and nothing is dialed.
+async fn ask_dial(
+    spec: &ProberSpec,
+    prober: &mut Option<Endpoint>,
+    dial: Dial,
+    node: EndpointId,
+    budget: Duration,
+) -> WhoAnswer {
     let started = Instant::now();
     let target = match dial {
         Dial::At(target) => target,
@@ -299,8 +338,20 @@ async fn ask_dial(prober: &Endpoint, dial: Dial, node: EndpointId, budget: Durat
             }
         }
     };
+    if prober.is_none() {
+        match spec.bind().await {
+            Ok(bound) => *prober = Some(bound),
+            Err(error) => {
+                tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), %error, "rival probe endpoint build failed; next tick retries");
+                return WhoAnswer::Unknown(Cause::ProberNotBound);
+            }
+        }
+    }
+    let Some(endpoint) = prober.as_ref() else {
+        return WhoAnswer::Unknown(Cause::ProberNotBound);
+    };
     ask_who(
-        prober,
+        endpoint,
         target,
         node,
         budget.saturating_sub(started.elapsed()),
@@ -362,16 +413,12 @@ pub(crate) fn prober_role(purpose: ProbePurpose) -> EndpointRole {
 }
 
 /// The throwaway endpoint that a probe asks from.
+#[cfg(test)]
 pub(crate) async fn build_prober(
     params: &RendezvousParams,
     purpose: ProbePurpose,
 ) -> Result<Endpoint, EndpointError> {
-    let handles = TransportHandles {
-        options: params.bind_options,
-        role: prober_role(purpose),
-        ..TransportHandles::default()
-    };
-    build_endpoint(&beacon_lookups(params), None, None, Vec::new(), handles).await
+    ProberSpec::of(params, purpose).bind().await
 }
 
 /// The ask of a probe on its own task, from a throwaway endpoint.
@@ -382,26 +429,34 @@ async fn spawn_ask(
     purpose: ProbePurpose,
 ) -> Option<RivalProbe> {
     use tracing::Instrument as _;
-    let prober = match build_prober(params, purpose).await {
-        Ok(prober) => prober,
-        Err(error) => {
-            tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), %error, "rival probe endpoint build failed; next tick retries");
-            // A holder whose prober never binds must not probe nothing in silence: the contest
-            // hears `Unknown`, and 3 of them in a row make it claim again.
-            return (purpose == ProbePurpose::OfHolder).then(|| {
-                resolved(
-                    WhoAnswer::Unknown(Cause::ProberNotBound),
-                    ProbePurpose::OfHolder,
-                )
-            });
-        }
+    let spec = ProberSpec::of(params, purpose);
+    // An address is dialed at once, so its prober is bound here. A record is read first, and the task
+    // binds the prober only for a foreign address.
+    let ready = match dial {
+        Dial::At(_) => match spec.bind().await {
+            Ok(prober) => Some(prober),
+            Err(error) => {
+                tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), %error, "rival probe endpoint build failed; next tick retries");
+                // A holder whose prober never binds must not probe nothing in silence: the contest
+                // hears `Unknown`, and 3 of them in a row make it claim again.
+                return (purpose == ProbePurpose::OfHolder).then(|| {
+                    resolved(
+                        WhoAnswer::Unknown(Cause::ProberNotBound),
+                        ProbePurpose::OfHolder,
+                    )
+                });
+            }
+        },
+        Dial::Record { .. } => None,
     };
-    tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), "rival probe endpoint built");
+    if ready.is_some() {
+        tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), "rival probe endpoint built");
+    }
     // Clamped so at most one probe is outstanding per heal tick even when
     // tests shorten the cadence below the probe cap.
     let budget = HEAL_PROBE.min(heal_interval());
     let (tx, rx) = oneshot::channel();
-    let endpoint = prober.clone();
+    let endpoints: Vec<Endpoint> = ready.iter().cloned().collect();
     let (cancel, cancelled) = oneshot::channel();
     // The span names the member that probes, so the `connect-probe finished` line of `lookup`,
     // which knows only the throwaway prober, carries it too.
@@ -412,13 +467,16 @@ async fn spawn_ask(
     );
     let task = task::spawn(
         async move {
+            let mut prober = ready;
             let answer = tokio::select! {
-                answer = ask_dial(&prober, dial, node, budget) => answer,
+                answer = ask_dial(&spec, &mut prober, dial, node, budget) => answer,
                 // A departure: no one will read the verdict, but the endpoint
                 // must still close below.
                 _ = cancelled => WhoAnswer::Reached(Cause::Cancelled),
             };
-            prober.close().await;
+            if let Some(prober) = prober {
+                prober.close().await;
+            }
             // The slot of the probe stays taken until the verdict is read, so the close comes first:
             // no second throwaway endpoint lives beside one that is still closing.
             // A closed receiver means the loop moved on (departure, or the
@@ -430,7 +488,7 @@ async fn spawn_ask(
     Some(RivalProbe {
         rx,
         task,
-        endpoints: vec![endpoint],
+        endpoints,
         cancel: Some(cancel),
         purpose,
     })
