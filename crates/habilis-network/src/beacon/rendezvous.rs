@@ -61,6 +61,8 @@ pub(crate) struct Rendezvous {
     /// The monitor of this beacon. The event loop applies a rung only from this one: the monitor
     /// of a beacon that was shed can still have a decision on its way.
     pub(crate) generation: lookup::Generation,
+    /// How many times this beacon published its record again from the same endpoint.
+    pub(crate) republished: u32,
 }
 
 /// A beacon's `WebRTC` answerer and the table that admits its sessions.
@@ -84,6 +86,15 @@ impl Rendezvous {
         self.endpoint.set_alpns(Vec::new());
     }
 
+    /// Publish the record of the rendezvous again from this endpoint.
+    ///
+    /// # Errors
+    /// Returns an error if the endpoint is closed or the tag does not fit.
+    pub(crate) fn republish(&mut self) -> anyhow::Result<()> {
+        let _ = self.republished;
+        Ok(())
+    }
+
     /// The members that linked to this beacon since the last call.
     pub(crate) fn take_arrivals(&mut self) -> Vec<EndpointId> {
         let mut arrived = Vec::new();
@@ -102,6 +113,7 @@ impl Rendezvous {
             endpoint,
             arrivals: mpsc::channel(1).1,
             released: false,
+            republished: 0,
             generation: lookup::Generation::next(),
         }
     }

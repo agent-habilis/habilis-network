@@ -58,7 +58,8 @@ pub(crate) use beacon_who::{BEACON_WHO_ALPN, BeaconWho, Cause, WhoAnswer, ask_wh
 pub(crate) use contest::{Contest, claim_after_probe, releasable};
 pub(crate) use held::{Held, Walk, read_busy_rungs, read_ladder, walk_ladder};
 pub(crate) use holder_contest::{
-    ContestAction, HolderContest, Miss, log_claim_missed, log_claim_on_free, log_holder_probe,
+    ContestAction, HolderContest, Miss, Newest, how_to_be_newest, log_claim_missed,
+    log_claim_on_free, log_holder_probe,
 };
 pub(crate) use lookups::beacon_lookups;
 pub(crate) use rendezvous::{Rendezvous, RendezvousLane};

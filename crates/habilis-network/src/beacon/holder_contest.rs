@@ -2,7 +2,7 @@
 //! takes one answer and gives one action, and nothing here touches a socket, so that a model of the
 //! relay can test the rules.
 
-use iroh::EndpointId;
+use iroh::{EndpointId, RelayUrl};
 
 use std::fmt;
 
@@ -18,6 +18,22 @@ pub(crate) const CLAIMS_BEFORE_YIELD: u32 = 2;
 /// One `Ours` between two claims is not the end: a relay that changes the served claim at each
 /// event, read with answers a period old, shows one.
 pub(crate) const OURS_BEFORE_PEACE: u32 = 2;
+
+/// How a holder becomes the newest claim, when the contest says `ClaimAgain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Newest {
+    /// Bind a new beacon: on a relay the claim is the session of the beacon.
+    Rebind,
+    /// Publish the record again from the same endpoint: with no relay rung the claim is the record
+    /// of the id in the DHT, and the newest record is the one that a lookup returns.
+    Republish,
+}
+
+/// How a holder with the relay rung `relay_rung` becomes the newest claim.
+pub(crate) fn how_to_be_newest(relay_rung: Option<&RelayUrl>) -> Newest {
+    let _ = relay_rung;
+    Newest::Rebind
+}
 
 /// What a holder does with an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +219,8 @@ mod tests {
     use iroh::{EndpointId, SecretKey};
 
     use super::{
-        ContestAction, HolderContest, Miss, log_claim_missed, log_claim_on_free, log_holder_probe,
+        ContestAction, HolderContest, Miss, Newest, how_to_be_newest, log_claim_missed,
+        log_claim_on_free, log_holder_probe,
     };
     use crate::beacon::{Cause, Held, WhoAnswer, holder_can_ask};
     use crate::daemon::{CoHostPolicy, rival_recheck_applies};
@@ -625,6 +642,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// **How a holder becomes the newest claim follows the kind of mesh.** On a relay the claim is the
+    /// session of the beacon, so the holder binds a new beacon. With no relay rung the claim is the
+    /// record of the id in the DHT, so the holder publishes the record again from the same endpoint: a
+    /// rebind there drops the links of the members and builds a new DHT client.
+    #[test]
+    fn a_holder_with_a_relay_rung_rebinds_and_one_with_none_publishes_again() {
+        let rung: iroh::RelayUrl = "http://127.0.0.1:1/".parse().expect("a literal relay URL");
+        assert_eq!(
+            how_to_be_newest(Some(&rung)),
+            Newest::Rebind,
+            "a holder with a relay rung becomes the newest with a new session"
+        );
+        assert_eq!(
+            how_to_be_newest(None),
+            Newest::Republish,
+            "a holder with no relay rung becomes the newest with a new record"
+        );
     }
 
     /// **A mesh with no relay ends with one holder too.** The holders of a public mesh with the DHT

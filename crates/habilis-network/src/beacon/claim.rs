@@ -260,6 +260,7 @@ pub(crate) async fn claim_holder(
         endpoint: rendezvous_endpoint,
         arrivals,
         released: false,
+        republished: 0,
         generation,
     });
     Held::Claimed

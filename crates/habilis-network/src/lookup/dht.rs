@@ -87,7 +87,9 @@ mod tests {
     use n0_mainline::{DhtBuilder, Testnet};
 
     use super::{DhtAddressLookup, Publish, builder, read_record};
-    use crate::beacon::{BEACON_WHO_ALPN, BeaconWho, WhoAnswer, ask_who, foreign_addresses};
+    use crate::beacon::{
+        BEACON_WHO_ALPN, BeaconWho, Rendezvous, WhoAnswer, ask_who, foreign_addresses,
+    };
     use crate::lookup;
     use crate::protocol::meshes::LookupOpts;
 
@@ -210,6 +212,106 @@ mod tests {
                     WhoAnswer::Rival(newer_member),
                     "the older holder hears the member that serves the newer record"
                 );
+
+                older_router
+                    .shutdown()
+                    .await
+                    .expect("the older router stops");
+                newer_router
+                    .shutdown()
+                    .await
+                    .expect("the newer router stops");
+            },
+        );
+    }
+
+    /// **A holder that publishes again is the newest record again, with the addresses of its first
+    /// record, and keeps its endpoint.** Two beacons of one id publish through the lookups of their
+    /// endpoints, the older first. The record is the newer one. The older beacon publishes again from
+    /// the same endpoint, and the record is the older one again: the same addresses as its first
+    /// record, the same sockets, and a read from the older holder says `Ours`.
+    #[test]
+    fn a_holder_that_publishes_again_is_the_newest_record_again_on_the_same_endpoint() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let testnet = Testnet::new(3).await.expect("a local DHT");
+                let secret = SecretKey::generate();
+                let id = secret.public();
+                let older_member = SecretKey::generate().public();
+                let newer_member = SecretKey::generate().public();
+                let (older, older_router) = beacon_of(secret.clone(), older_member).await;
+                let (newer, newer_router) = beacon_of(secret, newer_member).await;
+                let own_older: BTreeSet<TransportAddr> = older.addr().addrs;
+                let sockets_before = older.bound_sockets();
+
+                // The lookups join the services of the endpoints, which replay the data that iroh
+                // published: the record comes by the path of iroh, as in the product.
+                let older_lookup = builder(&older, Publish::WithAddresses)
+                    .dht_builder(local_dht(&testnet))
+                    .build()
+                    .expect("the lookup of the older beacon");
+                older.address_lookup().expect("open").add(older_lookup);
+                let services = older.address_lookup().expect("open").clone();
+                let mut first = Vec::new();
+                for _ in 0..40 {
+                    first = read_record(&services, id, Duration::from_secs(3))
+                        .await
+                        .unwrap_or_default();
+                    if !first.is_empty() {
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(250)).await;
+                }
+                assert!(!first.is_empty(), "the first record of the older beacon");
+                let first: BTreeSet<TransportAddr> = first.into_iter().collect();
+
+                let newer_lookup = builder(&newer, Publish::WithAddresses)
+                    .dht_builder(local_dht(&testnet))
+                    .build()
+                    .expect("the lookup of the newer beacon");
+                time::sleep(Duration::from_millis(50)).await;
+                newer.address_lookup().expect("open").add(newer_lookup);
+                let mut stale = Vec::new();
+                for _ in 0..40 {
+                    stale = read_record(&services, id, Duration::from_secs(3))
+                        .await
+                        .unwrap_or_default();
+                    if !foreign_addresses(&stale, &own_older).is_empty() {
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(250)).await;
+                }
+                assert!(
+                    !foreign_addresses(&stale, &own_older).is_empty(),
+                    "the newer beacon is the newest record: {stale:?}"
+                );
+
+                let mut held = Rendezvous::for_test(older.clone());
+                held.republish().expect("the older beacon publishes again");
+
+                let mut again = BTreeSet::new();
+                for _ in 0..40 {
+                    let record = read_record(&services, id, Duration::from_secs(3))
+                        .await
+                        .unwrap_or_default();
+                    again = record.into_iter().collect();
+                    if again == first {
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(250)).await;
+                }
+                assert_eq!(
+                    again, first,
+                    "the record after the republish names the addresses of the first record"
+                );
+                assert_eq!(
+                    sockets_before,
+                    older.bound_sockets(),
+                    "the endpoint is the same: no rebind"
+                );
+                assert!(!older.is_closed(), "the endpoint is open");
 
                 older_router
                     .shutdown()

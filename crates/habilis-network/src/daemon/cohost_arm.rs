@@ -570,20 +570,12 @@ pub(super) async fn apply_holder_answer(
     match action {
         beacon::ContestAction::Stay => {}
         beacon::ContestAction::ClaimAgain => {
-            let held = beacon::claim::claim_again(
-                arm.params,
-                context.endpoint,
-                &state.address_book,
-                rendezvous,
-                &mut state.rungs,
-            )
-            .await;
-            if held == beacon::Held::Claimed {
-                arm_holder_probe(state, arm.policy, arm.params);
-                state.arm_reclaim(Instant::now());
-                offer_to_the_new_holder(state, context);
-            } else if let Some(miss) = beacon::Miss::of(held) {
-                beacon::log_claim_missed(node, miss);
+            let newest = beacon::how_to_be_newest(arm.params.bootstrap_relay.as_ref());
+            match newest {
+                beacon::Newest::Republish => republish_the_record(rendezvous, node),
+                beacon::Newest::Rebind => {
+                    rebind_the_beacon(state, context, arm, rendezvous).await;
+                }
             }
         }
         beacon::ContestAction::YieldTo(rival) => {
@@ -598,6 +590,57 @@ pub(super) async fn apply_holder_answer(
         }
     }
     policy
+}
+
+/// Bind a new beacon and close the old one in the same step: on a relay the claim is the session of
+/// the beacon, so the holder becomes the newest claim with a new session.
+async fn rebind_the_beacon(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    arm: &CohostArm<'_>,
+    rendezvous: &mut Option<beacon::Rendezvous>,
+) {
+    let held = beacon::claim::claim_again(
+        arm.params,
+        context.endpoint,
+        &state.address_book,
+        rendezvous,
+        &mut state.rungs,
+    )
+    .await;
+    if held == beacon::Held::Claimed {
+        arm_holder_probe(state, arm.policy, arm.params);
+        state.arm_reclaim(Instant::now());
+        offer_to_the_new_holder(state, context);
+    } else if let Some(miss) = beacon::Miss::of(held) {
+        beacon::log_claim_missed(context.endpoint.id(), miss);
+    }
+}
+
+/// Publish the record of the rendezvous again from the same endpoint: with no relay rung the claim is
+/// the record of the id in the DHT. No new socket, no new address and no dropped link follow. A put
+/// that fails leaves the holder as it is: the next answers ask again, and there is no rebind.
+fn republish_the_record(rendezvous: &mut Option<beacon::Rendezvous>, node: EndpointId) {
+    let Some(held) = rendezvous.as_mut() else {
+        return;
+    };
+    match held.republish() {
+        Ok(()) => {
+            tracing::info!(
+                target: "habilis_network::beacon",
+                node = %node.fmt_short(),
+                "beacon record published again"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "habilis_network::beacon",
+                node = %node.fmt_short(),
+                %error,
+                "beacon record not published again"
+            );
+        }
+    }
 }
 
 /// Let go of the beacon for a rival that keeps the rendezvous, and read the ladder again: the
@@ -999,6 +1042,45 @@ mod tests {
                 "the third read of the same rival: the holder yields"
             );
             super::wait_for_shed_close(&mut holder.state).await;
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// **A holder with no relay rung publishes its record again, and keeps its beacon.**
+    ///
+    /// 3 `Unknown` answers make the contest say `ClaimAgain`. With no relay rung the claim is the record
+    /// of the id, so the holder publishes it again from the same endpoint: the sockets of the beacon
+    /// stay, no link drops, and the log says that the record was published again.
+    #[test]
+    fn a_holder_with_no_relay_rung_publishes_again_and_keeps_its_beacon() {
+        let (capture, _guard) = testing::LogCapture::start(tracing::Level::INFO);
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let params = public_params();
+            let mut holder = Member::new(&params).await;
+            holder.claim(&params).await;
+            let node = holder.endpoint.id().fmt_short().to_string();
+            let unknown = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
+            let before = holder.sockets();
+
+            holder.apply(&params, unknown).await;
+            holder.apply(&params, unknown).await;
+            holder.apply(&params, unknown).await;
+
+            assert!(holder.rendezvous.is_some(), "the holder keeps its beacon");
+            assert_eq!(
+                before,
+                holder.sockets(),
+                "the third unknown answer made a new beacon: the record was not published again"
+            );
+            let logs = capture.text();
+            assert!(
+                logs.lines().any(|logged| {
+                    logged.contains("beacon record published again") && logged.contains(&node)
+                }),
+                "no line says that the record was published again: {logs}"
+            );
+            let held = holder.rendezvous.take().expect("the beacon");
+            held.shed_and_wait().await;
             holder.endpoint.close().await;
         });
     }
