@@ -101,10 +101,7 @@ impl ProtocolHandler for DirectOnlyGossip {
             return Ok(());
         }
         if !self.relay_transport.relay_allowed() {
-            let refused_sink = self
-                .session_gate
-                .as_ref()
-                .and_then(|(_, admission, _)| admission.relay_refused_sink());
+            let refused_sink = relay_refused_sink_of(&self.gate, self.session_gate.as_ref());
             watch_relay_policy_and_refusal(
                 &connection,
                 None,
@@ -143,6 +140,16 @@ pub(super) fn watch_relay_policy(
         None,
         gate_of(PathGate::SelectedOnly),
     );
+}
+
+/// The sink that a close of a gossip link with [`GOSSIP_RELAY_REFUSED_CODE`] is reported to. (Red stub
+/// of review finding 6: it still comes from the session gate alone, the old behavior.)
+fn relay_refused_sink_of(
+    gate: &PathGate,
+    session_gate: Option<&(WebRtcHandle, super::SignalAdmission, iroh::EndpointId)>,
+) -> Option<mpsc::UnboundedSender<super::probe::RelayRefused>> {
+    let _ = gate;
+    session_gate.and_then(|(_, admission, _)| admission.relay_refused_sink())
 }
 
 /// Keep the relay policy on a gossip connection, whichever end dialed it: one whose selected
@@ -768,6 +775,29 @@ mod watcher_tests {
 
 #[cfg(test)]
 mod tests {
+
+    // The sink of the relay refusals is a fact of the table of the node: a peer endpoint has its table
+    // whether or not a WebRTC session is configured, so a peer that closes a gossip link with the
+    // refusal code is reported on a UDP-only mesh too. Review finding 6 of the external review of #67.
+    #[test]
+    fn a_peer_table_gives_the_relay_refused_sink_with_no_webrtc_session() {
+        use tokio::sync::mpsc;
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = super::super::SignalAdmission::new(8);
+        let (sink, _reports) = mpsc::unbounded_channel();
+        admission.set_relay_refused_sink(sink);
+
+        let table = super::PathGate::Table(admission);
+
+        assert!(
+            super::relay_refused_sink_of(&table, None).is_some(),
+            "a peer table reports a refused relay close, with or without a WebRTC session"
+        );
+        assert!(
+            super::relay_refused_sink_of(&super::PathGate::SelectedOnly, None).is_none(),
+            "the question of one connection has no table and so no sink"
+        );
+    }
 
     // The offerer attaches one DTLS trip before the answerer does, and grafts
     // the moment it attaches, so its dial can reach the answerer mid-round.
