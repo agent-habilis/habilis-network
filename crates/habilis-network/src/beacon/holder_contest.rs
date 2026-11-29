@@ -31,8 +31,11 @@ pub(crate) enum Newest {
 
 /// How a holder with the relay rung `relay_rung` becomes the newest claim.
 pub(crate) fn how_to_be_newest(relay_rung: Option<&RelayUrl>) -> Newest {
-    let _ = relay_rung;
-    Newest::Rebind
+    if relay_rung.is_some() {
+        Newest::Rebind
+    } else {
+        Newest::Republish
+    }
 }
 
 /// What a holder does with an answer.

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointId, endpoint_info};
 use n0_future::task::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
 
@@ -88,10 +88,27 @@ impl Rendezvous {
 
     /// Publish the record of the rendezvous again from this endpoint.
     ///
+    /// The newest record is the one that a lookup returns, so a holder whose record is not the newest
+    /// becomes it with a new publish, and needs no new beacon: the socket, the address, the links and
+    /// the DHT client stay. iroh publishes again when the user data of the endpoint changes, by the
+    /// path that it publishes every other change of the endpoint, so each call sets a new generation
+    /// tag. The beacon is never an mDNS member, so the tag is its only user data.
+    ///
     /// # Errors
-    /// Returns an error if the endpoint is closed or the tag does not fit.
+    /// Returns an error if the endpoint is closed or the tag does not fit the user data.
     pub(crate) fn republish(&mut self) -> anyhow::Result<()> {
-        let _ = self.republished;
+        use anyhow::Context as _;
+
+        anyhow::ensure!(
+            !self.endpoint.is_closed(),
+            "the endpoint of the beacon is closed"
+        );
+        let generation = self.republished.saturating_add(1);
+        let tag: endpoint_info::UserData = format!("republish-{generation}")
+            .parse()
+            .context("the generation tag does not fit the endpoint user data")?;
+        self.endpoint.set_user_data_for_address_lookup(Some(tag));
+        self.republished = generation;
         Ok(())
     }
 
