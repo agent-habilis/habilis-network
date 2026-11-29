@@ -327,7 +327,7 @@ mod tests {
 
     /// What a joiner finds in a local DHT after `publish` made the lookup of the endpoint publish the
     /// relay URL and the IP address of the endpoint.
-    async fn found_after(publish: Publish) -> Vec<TransportAddr> {
+    async fn found_after(publish: Publish, publish_after: Duration) -> Vec<TransportAddr> {
         let testnet = Testnet::new(3).await.expect("a local DHT");
         let secret = SecretKey::generate();
         let id = secret.public();
@@ -336,7 +336,11 @@ mod tests {
         let building = builder(&endpoint, publish).dht_builder(dht);
         let lookup = building.build().expect("the lookup of the endpoint");
 
-        lookup.publish(&endpoint_data().0);
+        // A put into the DHT is not instant: on a loaded host it lands late, and a joiner has to wait for it.
+        tokio::spawn(async move {
+            time::sleep(publish_after).await;
+            lookup.publish(&endpoint_data().0);
+        });
         let services = AddressLookupServices::default();
         let reading = DhtAddressLookup::builder()
             .dht_builder(local_dht(&testnet))
@@ -364,7 +368,7 @@ mod tests {
             async {
                 let (_, relay, ip) = endpoint_data();
 
-                let found = found_after(Publish::WithAddresses).await;
+                let found = found_after(Publish::WithAddresses, Duration::ZERO).await;
 
                 assert!(
                     found.contains(&TransportAddr::Relay(relay)),
@@ -373,6 +377,31 @@ mod tests {
                 assert!(
                     found.contains(&TransportAddr::Ip(ip)),
                     "the record holds no IP address, so a mesh with no relay lookup has no way in: {found:?}"
+                );
+            },
+        );
+    }
+
+    /// **A record that the DHT gets late is still found.** The put of a record takes time (on a loaded
+    /// host most of a second), and a joiner that reads at once finds nothing yet: it has to wait for the
+    /// record, and not read a fixed count of times with no wait between the reads.
+    #[test]
+    fn a_record_that_the_dht_gets_late_is_still_found() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (_, relay, ip) = endpoint_data();
+
+                let found = found_after(Publish::WithAddresses, Duration::from_secs(1)).await;
+
+                assert!(
+                    found.contains(&TransportAddr::Relay(relay)),
+                    "a record that the DHT got 1 s late was not found: {found:?}"
+                );
+                assert!(
+                    found.contains(&TransportAddr::Ip(ip)),
+                    "the late record holds no IP address: {found:?}"
                 );
             },
         );
@@ -387,7 +416,7 @@ mod tests {
             async {
                 let (_, relay, ip) = endpoint_data();
 
-                let found = found_after(Publish::RelayOnly).await;
+                let found = found_after(Publish::RelayOnly, Duration::ZERO).await;
 
                 assert!(found.contains(&TransportAddr::Relay(relay)), "{found:?}");
                 assert!(
@@ -405,7 +434,7 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let found = found_after(Publish::Nothing).await;
+                let found = found_after(Publish::Nothing, Duration::ZERO).await;
 
                 assert!(
                     found.is_empty(),
