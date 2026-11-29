@@ -67,7 +67,9 @@ pub(crate) use rival_probe::{
     ProbePurpose, RivalProbe, holder_is_there, probe_outcome, spawn_holder_probe, spawn_rival_probe,
 };
 #[cfg(test)]
-pub(crate) use rival_probe::{foreign_addresses, holder_can_ask, prober_lookups, record_verdict};
+pub(crate) use rival_probe::{
+    build_prober, foreign_addresses, holder_can_ask, prober_lookups, record_verdict,
+};
 pub(crate) use rung_ladder::{
     forget_rungs, forget_rungs_in_book, refresh_holder_rung, rendezvous_addr,
     rendezvous_addr_offering,

@@ -10,7 +10,7 @@ use tokio::sync::{oneshot, watch};
 
 #[cfg(all(feature = "host", feature = "dht"))]
 use crate::lookup;
-use crate::lookup::{ProbeAnswer, TransportHandles, build_endpoint, probe_answer};
+use crate::lookup::{EndpointError, ProbeAnswer, TransportHandles, build_endpoint, probe_answer};
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
 use crate::util::tuning::{HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
@@ -356,6 +356,19 @@ fn resolved(answer: WhoAnswer, purpose: ProbePurpose) -> RivalProbe {
     }
 }
 
+/// The throwaway endpoint that a probe asks from.
+pub(crate) async fn build_prober(
+    params: &RendezvousParams,
+    purpose: ProbePurpose,
+) -> Result<Endpoint, EndpointError> {
+    let lookups = prober_lookups(params, purpose);
+    let handles = TransportHandles {
+        options: params.bind_options,
+        ..TransportHandles::default()
+    };
+    build_endpoint(&lookups, None, None, Vec::new(), handles).await
+}
+
 /// The ask of a probe on its own task, from a throwaway endpoint.
 async fn spawn_ask(
     params: &RendezvousParams,
@@ -364,19 +377,7 @@ async fn spawn_ask(
     purpose: ProbePurpose,
 ) -> Option<RivalProbe> {
     use tracing::Instrument as _;
-    let lookups = prober_lookups(params, purpose);
-    let prober = match build_endpoint(
-        &lookups,
-        None,
-        None,
-        Vec::new(),
-        TransportHandles {
-            options: params.bind_options,
-            ..TransportHandles::default()
-        },
-    )
-    .await
-    {
+    let prober = match build_prober(params, purpose).await {
         Ok(prober) => prober,
         Err(error) => {
             tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), %error, "rival probe endpoint build failed; next tick retries");
