@@ -12,7 +12,7 @@ use super::unicast_pool::{DialEnd, DialOutcome, UnicastPool};
 /// to it wait for a dial that is gone. A dial that ends without an outcome publishes
 /// [`DialEnd::DialerLeft`], so that its waiters wake and take its place: a dropped dialer did not
 /// fail to dial, and no caller fails for it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[must_use]
 pub(crate) struct InFlightDial {
     pub(in crate::transport::pool) pool: UnicastPool,
