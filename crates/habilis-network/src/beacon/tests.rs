@@ -2569,7 +2569,9 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
         let (reports, _arrivals) = mpsc::unbounded_channel();
         let mut rungs = RungWatch::new(reports);
 
-        let result = claim::claim_again(&params, &peer, &book, &mut beacon, &mut rungs).await;
+        let mut closing = None;
+        let result =
+            claim::claim_again(&params, &peer, &book, &mut beacon, &mut rungs, &mut closing).await;
 
         let new: Endpoint = beacon.as_ref().expect("a beacon").endpoint.clone();
         settle(&old).await;

@@ -1,6 +1,6 @@
 use iroh::Endpoint;
 use iroh::address_lookup::memory;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::lookup::{add_peer_addr, build_mesh, replace_peer_addr};
 use crate::util::tuning;
@@ -91,7 +91,9 @@ pub(crate) async fn claim(
 
 /// Claim the rendezvous again, make before break: the new beacon binds first, and the old one is
 /// closed in the same step, so that the node never has 2 live endpoints of the id for longer than
-/// the claim takes. When the new claim fails, the old beacon stays.
+/// the claim takes. When the new claim fails, the old beacon stays. The close of the old beacon is
+/// bounded and runs on its own task: `closing` keeps its receiver, so that the end of the run waits
+/// for it, as it does for every other beacon that is shed.
 ///
 /// The new beacon binds with no probe before it, as the first claim of a beacon does after its
 /// probe. A probe here would reach the old beacon, or the rival, and read the id as held, and
@@ -102,12 +104,19 @@ pub(crate) async fn claim_again(
     peer_book: &memory::MemoryLookup,
     current: &mut Option<Rendezvous>,
     rungs: &mut RungWatch,
+    closing: &mut Option<oneshot::Receiver<()>>,
 ) -> Held {
     let old = current.take();
     let held = claim_holder(params, peer, peer_book, current, rungs).await;
     let claimed = held == Held::Claimed;
     match old {
-        Some(old) if claimed => old.shed(),
+        Some(old) if claimed => {
+            // The slot holds one close. A close that is still pending ends first: it is bounded, and
+            // the next claim again comes 3 asks later.
+            if let Some(pending) = closing.replace(old.shed_then()) {
+                drop(pending.await);
+            }
+        }
         Some(old) => *current = Some(old),
         None => {}
     }

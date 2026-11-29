@@ -606,6 +606,7 @@ async fn rebind_the_beacon(
         &state.address_book,
         rendezvous,
         &mut state.rungs,
+        &mut state.beacon_closing,
     )
     .await;
     if held == beacon::Held::Claimed {
