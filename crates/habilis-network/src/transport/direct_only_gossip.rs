@@ -142,14 +142,20 @@ pub(super) fn watch_relay_policy(
     );
 }
 
-/// The sink that a close of a gossip link with [`GOSSIP_RELAY_REFUSED_CODE`] is reported to. (Red stub
-/// of review finding 6: it still comes from the session gate alone, the old behavior.)
+/// The sink that a close of a gossip link with [`GOSSIP_RELAY_REFUSED_CODE`] is reported to. A peer
+/// endpoint always has its table, so the sink is the one of the table, with or without a `WebRTC`
+/// session. Only a question of one connection has no table, and the session gate is then the only
+/// place that can name one.
 fn relay_refused_sink_of(
     gate: &PathGate,
     session_gate: Option<&(WebRtcHandle, super::SignalAdmission, iroh::EndpointId)>,
 ) -> Option<mpsc::UnboundedSender<super::probe::RelayRefused>> {
-    let _ = gate;
-    session_gate.and_then(|(_, admission, _)| admission.relay_refused_sink())
+    match gate {
+        PathGate::Table(admission) => admission.relay_refused_sink(),
+        PathGate::SelectedOnly => {
+            session_gate.and_then(|(_, admission, _)| admission.relay_refused_sink())
+        }
+    }
 }
 
 /// Keep the relay policy on a gossip connection, whichever end dialed it: one whose selected
