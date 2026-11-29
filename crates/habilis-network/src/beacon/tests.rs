@@ -987,6 +987,32 @@ fn a_holder_asks_by_the_bare_id_when_a_lookup_can_resolve_it() {
     );
 }
 
+/// **The prober of a holder reaches off this host and wires no lookup.** The ask of a holder with no
+/// relay dials an address of another host, so its prober must not be a loopback endpoint. The reach of
+/// the endpoint comes from the lookups of the mesh (the DHT here), and it resolves nothing, so it wires
+/// no lookup of its own: a DHT client for each ask is a bootstrap of the public DHT every 15 s. Both
+/// halves are asserted, so that a change cannot trade one for the other.
+#[test]
+fn the_prober_of_a_holder_reaches_off_this_host_and_wires_no_lookup() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+
+        let prober = super::build_prober(&params, ProbePurpose::OfHolder)
+            .await
+            .expect("a prober");
+
+        let sockets = prober.bound_sockets();
+        assert!(
+            sockets.iter().any(|socket| !socket.ip().is_loopback()),
+            "the prober of a holder is bound to loopback only ({sockets:?}): it can dial no other host"
+        );
+        let wired = prober.address_lookup().expect("an open endpoint").len();
+        assert_eq!(wired, 0, "the prober of a holder wired {wired} lookups");
+        prober.close().await;
+    });
+}
+
 /// **A holder reads who else serves its id from the record.** An address of the record that the
 /// beacon of the holder does not have belongs to another beacon of the id, and the holder dials it.
 /// A record of its own addresses, or no record, names nobody.
