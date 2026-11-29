@@ -245,7 +245,7 @@ impl UnicastPool {
     /// The question that the sender asks of a connection before it writes: the rule of the gate of
     /// the acceptors, with the table of the node once the table is set, and the old question of
     /// the connection alone before (a pool that no node owns, in a test).
-    fn gate(&self) -> PathGate {
+    pub(crate) fn gate(&self) -> PathGate {
         match self.inner.admission.get() {
             Some(table) => PathGate::Table(table.clone()),
             None => PathGate::SelectedOnly,
@@ -837,7 +837,7 @@ impl UnicastPool {
         // accept side does, on a dial-sized budget. Each caller waits for itself: a
         // connection that a probe dialed has no path wait behind it.
         if !self.inner.relay_transport
-            && !payload_path::wait_direct(&connection, PATH_SELECT_TIMEOUT).await
+            && !payload_path::wait_direct_in(&connection, PATH_SELECT_TIMEOUT, &self.gate()).await
         {
             bail!("{RELAY_REFUSED}");
         }

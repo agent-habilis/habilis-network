@@ -8,7 +8,7 @@ use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
-use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct};
+use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
 use crate::transport::webrtc;
 use crate::util::clock::Instant;
 
@@ -81,7 +81,7 @@ pub(crate) fn ensure_direct(
     let tx = state.direct_proven.clone();
     task::spawn(async move {
         let direct = match pool.probe_connection(peer).await {
-            Ok(connection) => wait_direct(&connection, PROBE_DEADLINE).await,
+            Ok(connection) => wait_direct_in(&connection, PROBE_DEADLINE, &pool.gate()).await,
             Err(error) => {
                 tracing::debug!(target: transport::LOG_TARGET, %peer, %error, "direct-path probe could not connect");
                 false

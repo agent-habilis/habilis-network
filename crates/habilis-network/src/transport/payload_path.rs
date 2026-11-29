@@ -225,8 +225,11 @@ pub(crate) const RELAY_REFUSED: &str =
 ///
 /// The answer is for the paths of this connection alone. A connection of a remote that iroh
 /// selected on a path of another connection reads no selected path of its own, and the wait
-/// does not end for it: the gates of the engine ask the wider question (see `gate_admits`), and
-/// this public function does not.
+/// does not end for it. The gates of the engine that own a table ask the wider question (see
+/// `gate_admits`): the send of the pool and the probe of a graft through `wait_direct_in`, and the
+/// accept lanes through `refuse_unless_direct_in`. This public function keeps the question of one
+/// connection for the callers that have no table: the stream node, the hold handler of a test,
+/// and the test of a warm pool.
 ///
 /// # Examples
 ///
@@ -244,6 +247,19 @@ pub(crate) const RELAY_REFUSED: &str =
 /// ```
 pub async fn wait_direct(connection: &Connection, deadline: Duration) -> bool {
     wait_selected(connection, deadline, selected_is_direct).await
+}
+
+/// [`wait_direct`] with the question of `gate`: a peer passes [`PathGate::Table`], and a connection
+/// whose own paths select nothing ends the wait when the remote is selected on a path that is not
+/// the relay on another of its connections (see [`gate_admits`]). The gate of a send and of a
+/// probe is the one of the lane that accepts, so a connection that the accept side admits is not
+/// refused by the dial side.
+pub(crate) async fn wait_direct_in(
+    connection: &Connection,
+    deadline: Duration,
+    gate: &PathGate,
+) -> bool {
+    wait_selected(connection, deadline, |connection| gate.admits(connection)).await
 }
 
 /// [`wait_direct`] for a UDP path alone: whether UDP won the race against a
@@ -571,6 +587,50 @@ mod tests {
             dialed,
             accepting.await.expect("the accept task ends"),
         )
+    }
+
+    // The two tests below are guards of the wiring and not a red test of the send: the state that the
+    // table exists for (a connection with no selected path of its own, while a sibling connection of
+    // the remote is selected direct) does not occur on loopback, where each connection selects its
+    // own direct path. They pin that the gate-aware wait asks the question of the gate it is given.
+    #[test]
+    fn the_gate_aware_wait_with_no_table_answers_as_the_single_connection_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (client, server, dialed, accepted) = connected().await;
+            let deadline = Duration::from_secs(5);
+
+            let single = super::wait_direct(&dialed, deadline).await;
+            let gated =
+                super::wait_direct_in(&dialed, deadline, &super::PathGate::SelectedOnly).await;
+
+            assert!(single, "loopback selects a direct path");
+            assert_eq!(
+                gated, single,
+                "the gate-aware wait with no table is the single-connection wait"
+            );
+            drop(accepted);
+            client.close().await;
+            server.close().await;
+        });
+    }
+
+    #[test]
+    fn the_gate_aware_wait_with_a_table_ends_at_once_on_a_connection_that_selects_its_own_direct_path()
+     {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (client, server, dialed, accepted) = connected().await;
+            let table = super::PathGate::Table(super::super::SignalAdmission::new(8));
+
+            let admitted = super::wait_direct_in(&dialed, Duration::from_secs(5), &table).await;
+
+            assert!(
+                admitted,
+                "a connection with its own selected direct path is admitted by the table gate"
+            );
+            drop(accepted);
+            client.close().await;
+            server.close().await;
+        });
     }
 
     #[test]
