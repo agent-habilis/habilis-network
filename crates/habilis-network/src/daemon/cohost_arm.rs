@@ -1085,6 +1085,57 @@ mod tests {
         });
     }
 
+    /// **A claim again tracks the close of the old beacon, so that a shutdown waits for it.**
+    ///
+    /// On a relay the holder binds a new beacon and closes the old one in the same step. The close of
+    /// the old endpoint is bounded and takes up to about 3 s; a run that ends before it is done leaves
+    /// the endpoint dropped without a close. The other 2 ways to shed a beacon keep the receiver of the
+    /// close in `beacon_closing`, and the end of the run waits for it: this one must do the same.
+    #[test]
+    fn a_claim_again_keeps_the_close_of_the_old_beacon_for_the_end_of_the_run() {
+        use crate::lookup::test_relay;
+        use crate::protocol::meshes::{LookupOpts, RelayChoice};
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh::socket::transports::relay::actor",
+                "Another endpoint connected with the same endpoint id",
+            );
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let mut params = public_params();
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.bootstrap_relay = Some(relay);
+            let mut holder = Member::new(&params).await;
+            holder.claim(&params).await;
+            let old: iroh::Endpoint = holder
+                .rendezvous
+                .as_ref()
+                .expect("a beacon")
+                .endpoint
+                .clone();
+            let unknown = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
+            let before = holder.sockets();
+
+            holder.apply(&params, unknown).await;
+            holder.apply(&params, unknown).await;
+            holder.apply(&params, unknown).await;
+
+            assert_ne!(before, holder.sockets(), "the third unknown claims again");
+            assert!(
+                holder.state.beacon_closing.is_some(),
+                "the close of the old beacon is not tracked: the end of the run cannot wait for it"
+            );
+            super::wait_for_shed_close(&mut holder.state).await;
+            assert!(
+                old.is_closed(),
+                "the end of the run waited for the close, and the old endpoint is still open"
+            );
+            let held = holder.rendezvous.take().expect("the beacon");
+            held.shed_and_wait().await;
+            holder.endpoint.close().await;
+        });
+    }
+
     /// **A claim does not clear the count of answers with no proof.**
     ///
     /// 2 `Unknown`, a claim that the funnel of every claim sees, and 1 more `Unknown` make 3 in a
