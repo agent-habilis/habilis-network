@@ -1138,7 +1138,13 @@ pub(crate) fn hold_daemon_lock(
     util::ensure_parent_private(Some(base), &lock_path)?;
     let mut lock = open_lock(&lock_path)?;
     if !try_lock(&lock, &lock_path)? {
-        let holder = registry::read_record(&lock_path).ok().flatten();
+        // The first start takes the lock before it writes its record, so for a moment the file holds the
+        // record of an earlier daemon: a pid that does not run now is not the holder, and the system may have
+        // given it to another process.
+        let holder: Option<DaemonRecord> = registry::read_record(&lock_path)
+            .ok()
+            .flatten()
+            .filter(|record| matches!(record.state(), registry::DaemonState::Live));
         let pid = holder.map_or_else(|| "unknown".to_owned(), |record| record.pid.to_string());
         anyhow::bail!(
             "another daemon already runs as {author} on mesh {mesh} in this runtime folder (pid {pid}): use another nickname"
@@ -2181,6 +2187,110 @@ mod tests {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
         }
+    }
+
+    /// A second start that meets the held lock names the daemon that holds it. The first start takes the lock
+    /// before it writes its record, so for a moment the lock file still holds the record of an earlier daemon
+    /// that is dead: the error must not name that pid, which the system may have given to another process.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_meets_a_held_lock_does_not_name_the_pid_of_a_dead_daemon() {
+        use crate::daemon::registry::{self, DaemonRecord};
+        use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+        use crate::util;
+        use crate::util::process as system;
+        use crate::util::process_start::ProcessStart;
+        use std::io::Write as _;
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-dead-holder");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([4u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("swift-cedar").expect("a nickname");
+        // A dead daemon: a child that ran, and that this test stopped and reaped.
+        let mut child: process::Child = process::Command::new("sleep")
+            .arg("120")
+            .spawn()
+            .expect("a child");
+        let pid = child.id();
+        let ProcessStart::Live(start) = system::start_of(pid) else {
+            panic!("the start of the child (pid {pid}) could not be read");
+        };
+        child.kill().expect("the child is stopped");
+        child.wait().expect("the child is reaped");
+        let state = dir.path().join("state.json");
+        let record = DaemonRecord::new(pid, start, id.clone(), author.clone(), state);
+        let lock_path = registry::daemon_lock_path(dir.path(), &id, &author);
+        util::ensure_parent_private(Some(dir.path()), &lock_path).expect("a private folder");
+        let mut first = super::open_lock(&lock_path).expect("a lock file");
+        let line = record.to_line().expect("a line");
+        first
+            .write_all(line.as_bytes())
+            .expect("the record of the dead daemon");
+        assert!(
+            super::try_lock(&first, &lock_path).expect("a try"),
+            "the first start takes the lock"
+        );
+
+        let error = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+            .expect_err("a held lock refuses the second start");
+
+        let message = error.to_string();
+        assert!(
+            !message.contains(&format!("pid {pid}")),
+            "the error names the pid of a dead daemon: {message}"
+        );
+        assert!(
+            message.contains("pid unknown"),
+            "the error names no pid that it cannot vouch for: {message}"
+        );
+    }
+
+    /// The control of the test above: the record of a daemon that runs is still named, so the filter hides no
+    /// live holder. This test process stands for the live daemon.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_meets_a_held_lock_names_the_pid_of_a_live_daemon() {
+        use crate::daemon::registry::{self, DaemonRecord};
+        use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+        use crate::util;
+        use crate::util::process as system;
+        use crate::util::process_start::ProcessStart;
+        use std::io::Write as _;
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-live-holder");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([4u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("swift-cedar").expect("a nickname");
+        let pid = process::id();
+        let ProcessStart::Live(start) = system::start_of(pid) else {
+            panic!("the start of this process (pid {pid}) could not be read");
+        };
+        let state = dir.path().join("state.json");
+        let record = DaemonRecord::new(pid, start, id.clone(), author.clone(), state);
+        let lock_path = registry::daemon_lock_path(dir.path(), &id, &author);
+        util::ensure_parent_private(Some(dir.path()), &lock_path).expect("a private folder");
+        let mut first = super::open_lock(&lock_path).expect("a lock file");
+        let line = record.to_line().expect("a line");
+        first
+            .write_all(line.as_bytes())
+            .expect("the record of the live daemon");
+        assert!(
+            super::try_lock(&first, &lock_path).expect("a try"),
+            "the first start takes the lock"
+        );
+
+        let error = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+            .expect_err("a held lock refuses the second start");
+
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("pid {pid}")),
+            "the error names the live holder: {message}"
+        );
     }
 
     /// The member key, the run counter and the lock live in the folder of the state file. A user that can write
