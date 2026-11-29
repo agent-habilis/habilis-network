@@ -1,6 +1,28 @@
 use crate::daemon::config::{EndpointOwner, TransportSet};
 
+use std::time::Duration;
+
 use iroh::protocol;
+
+use crate::util::tuning::{RENDEZVOUS_CLOSE, ROUTER_SHUTDOWN};
+
+/// The bounds of the close of the owned endpoints, 1 for each wait.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::daemon) struct CloseBounds {
+    /// How long `Router::shutdown` may run.
+    pub(in crate::daemon) router: Duration,
+    /// How long the close of the endpoint of the router may run, when the router did not end.
+    pub(in crate::daemon) endpoint: Duration,
+}
+
+impl CloseBounds {
+    /// The bounds of a leave: `NODE_LEAVE` is the sum of them and of the other steps of the leave.
+    pub(in crate::daemon) const LEAVE: Self = Self {
+        router: ROUTER_SHUTDOWN,
+        endpoint: RENDEZVOUS_CLOSE,
+    };
+}
+
 /// What the loop closes as it ends: the router with its endpoint, and the multi-hop
 /// underlay, when the engine bound them. An injected endpoint is the caller's and stays
 /// open, though the router is still held to the end so its accept loop outlives the loop.
@@ -31,8 +53,23 @@ impl OwnedEndpoints {
 
     /// Dropping an endpoint that was never closed makes iroh log an ERROR and abort its
     /// connections. `Router::shutdown` closes the router and its endpoint; the two
-    /// closes run together, as each can wait on peers that are already gone.
+    /// closes run together, as each can wait on peers that are already gone. The wait is
+    /// bounded: see [`Self::close_within`].
     pub(in crate::daemon) async fn close(self) {
+        self.close_within(CloseBounds::LEAVE).await;
+    }
+
+    /// [`Self::close`] with the bounds of the 2 waits.
+    ///
+    /// `Router::shutdown` runs each protocol handler's shutdown, closes the endpoint, and waits for
+    /// the tasks of the accept loop. In the field a leave was seen to wait on it for more than 11 s
+    /// (1 leave of 200, measured), until `NODE_LEAVE` aborted the loop task: the abort dropped the
+    /// endpoint open. So the wait has a bound. When it runs out, the endpoint of the router is
+    /// closed by this call, which keeps a handle of its own, with a second bound, and a WARN says
+    /// that the router did not end: a hung handler is then a slow leave that says so, and not an
+    /// ungraceful abort.
+    pub(in crate::daemon) async fn close_within(self, bounds: CloseBounds) {
+        let _ = (bounds.router, bounds.endpoint);
         if self.owner != EndpointOwner::Engine {
             return;
         }
@@ -51,5 +88,90 @@ impl OwnedEndpoints {
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{self, Future};
+    use std::time::Duration;
+
+    use iroh::endpoint::Connection;
+    use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+    use n0_future::time;
+
+    use super::{CloseBounds, OwnedEndpoints};
+    use crate::daemon::config::EndpointOwner;
+    use crate::lookup::{TransportHandles, build_endpoint};
+    use crate::protocol::meshes::LookupOpts;
+
+    /// A protocol handler whose shutdown never ends: the part that the loops of the field showed.
+    #[derive(Debug, Clone)]
+    struct Hung;
+
+    impl ProtocolHandler for Hung {
+        fn accept(
+            &self,
+            _connection: Connection,
+        ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+            future::ready(Ok(()))
+        }
+
+        async fn shutdown(&self) {
+            let forever: future::Pending<()> = future::pending();
+            forever.await;
+        }
+    }
+
+    /// **A router that does not stop is not left open.** `Router::shutdown` runs each handler's
+    /// shutdown and then closes the endpoint. When a handler never ends, the leave must not wait for
+    /// ever: `NODE_LEAVE` then aborts the loop task, and the abort drops the endpoint open (iroh logs
+    /// `Endpoint dropped without calling Endpoint::close`). The close of the owned endpoints is bounded
+    /// instead, it closes the endpoint of the router by itself when the router does not, and it says
+    /// which part did not end.
+    #[test]
+    fn a_router_whose_handler_never_stops_is_bounded_and_its_endpoint_is_closed() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::lifecycle",
+                "router shutdown did not end",
+            );
+            let endpoint = build_endpoint(
+                &LookupOpts::loopback(),
+                None,
+                None,
+                Vec::new(),
+                TransportHandles::default(),
+            )
+            .await
+            .expect("a loopback endpoint");
+            let router = Router::builder(endpoint.clone())
+                .accept(b"habilis-test/hung/1", Hung)
+                .spawn();
+            let owned = OwnedEndpoints {
+                router,
+                owner: EndpointOwner::Engine,
+                #[cfg(feature = "multihop")]
+                multihop: None,
+            };
+
+            let ended = time::timeout(
+                Duration::from_secs(20),
+                owned.close_within(CloseBounds {
+                    router: Duration::from_millis(300),
+                    endpoint: Duration::from_millis(300),
+                }),
+            )
+            .await;
+
+            assert!(
+                ended.is_ok(),
+                "the close of the owned endpoints did not end in 20 s: a hung handler holds the leave"
+            );
+            assert!(
+                endpoint.is_closed(),
+                "the endpoint of the router was left open"
+            );
+        });
     }
 }

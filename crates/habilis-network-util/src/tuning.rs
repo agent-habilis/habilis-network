@@ -1067,6 +1067,13 @@ pub const RENDEZVOUS_CLOSE: Duration = Duration::from_secs(4);
 /// endpoints close. Part of [`NODE_LEAVE`].
 pub const LEFT_PROPAGATION: Duration = Duration::from_millis(500);
 
+/// How long the router of the node may take to shut down before the leave closes its endpoint by
+/// itself: the wait of `Router::shutdown` in the close of the owned endpoints. It sits in the gap of a
+/// bimodal measure: 199 leaves of one test ended in 1 to 3082 ms (p90 3005 ms, the QUIC drain), and 1
+/// leave in 200 did not end in more than 11 s. 8 s is 2.6 times the slowest normal leave and under the
+/// hang, so a slow runner does not cut a normal leave, and a hang does not hold the leave for ever.
+pub const ROUTER_SHUTDOWN: Duration = Duration::from_secs(8);
+
 /// How long `Node::leave` waits for the event loop to end: the whole of `Loop::finish` and the
 /// `Left` propagation before it, plus headroom. A node that is not closed in this time is an
 /// error, and the loop task is aborted: the node is not closed, and `leave` never says `Ok` for
