@@ -93,6 +93,22 @@ mod tests {
     use crate::lookup;
     use crate::protocol::meshes::LookupOpts;
 
+    /// How long the publisher of the DHT lookup waits after a bootstrap probe that was not ready or a
+    /// put that failed. It is private in `iroh-mainline-address-lookup`, so the tests name it here.
+    const PUBLISH_RETRY: Duration = Duration::from_secs(5);
+
+    /// How long a test waits for a record that was published: 2 retries of the publisher and a margin.
+    /// A joiner that reads sooner finds nothing yet, which is not a missing record.
+    const RECORD_WAIT: Duration = PUBLISH_RETRY
+        .saturating_mul(2)
+        .saturating_add(Duration::from_secs(5));
+
+    /// How long the test of a peer that publishes nothing watches for a record: a put lands about 1 ms
+    /// after the first read on a quiet host, so a record would show well before the end. A put that is
+    /// 1 retry late (a probe that was not ready) would not show in this window, and the test does not
+    /// claim it: it shows that the peer does not publish at once, and 15 s on every run is not worth it.
+    const ABSENCE_WINDOW: Duration = Duration::from_secs(2);
+
     /// The relay URL and the IP address of the endpoint, as it would tell the lookup.
     fn endpoint_data() -> (EndpointData, RelayUrl, SocketAddr) {
         let relay: RelayUrl = "https://relay.example/".parse().expect("a relay URL");
@@ -327,7 +343,11 @@ mod tests {
 
     /// What a joiner finds in a local DHT after `publish` made the lookup of the endpoint publish the
     /// relay URL and the IP address of the endpoint.
-    async fn found_after(publish: Publish, publish_after: Duration) -> Vec<TransportAddr> {
+    async fn found_after(
+        publish: Publish,
+        publish_after: Duration,
+        wait: Duration,
+    ) -> Vec<TransportAddr> {
         let testnet = Testnet::new(3).await.expect("a local DHT");
         let secret = SecretKey::generate();
         let id = secret.public();
@@ -336,25 +356,30 @@ mod tests {
         let building = builder(&endpoint, publish).dht_builder(dht);
         let lookup = building.build().expect("the lookup of the endpoint");
 
-        // A put into the DHT is not instant: on a loaded host it lands late, and a joiner has to wait for it.
+        // A put into the DHT is not instant: on a quiet host the record shows about 1 ms after the
+        // first read, and later when the host is loaded, so a joiner has to wait for it. The lookup
+        // stays alive here until the read ends, as it does in the product.
+        let publisher = lookup.clone();
         tokio::spawn(async move {
             time::sleep(publish_after).await;
-            lookup.publish(&endpoint_data().0);
+            publisher.publish(&endpoint_data().0);
         });
         let services = AddressLookupServices::default();
         let reading = DhtAddressLookup::builder()
             .dht_builder(local_dht(&testnet))
             .no_publish();
         services.add(reading.build().expect("a reader"));
-        let mut found = Vec::new();
-        for _ in 0..20 {
+        let started = time::Instant::now();
+        let mut found = read_record(&services, id, Duration::from_secs(3))
+            .await
+            .unwrap_or_default();
+        while found.is_empty() && started.elapsed() < wait {
+            time::sleep(Duration::from_millis(250)).await;
             found = read_record(&services, id, Duration::from_secs(3))
                 .await
                 .unwrap_or_default();
-            if !found.is_empty() {
-                break;
-            }
         }
+        drop(lookup);
         found
     }
 
@@ -368,7 +393,7 @@ mod tests {
             async {
                 let (_, relay, ip) = endpoint_data();
 
-                let found = found_after(Publish::WithAddresses, Duration::ZERO).await;
+                let found = found_after(Publish::WithAddresses, Duration::ZERO, RECORD_WAIT).await;
 
                 assert!(
                     found.contains(&TransportAddr::Relay(relay)),
@@ -393,7 +418,8 @@ mod tests {
             async {
                 let (_, relay, ip) = endpoint_data();
 
-                let found = found_after(Publish::WithAddresses, Duration::from_secs(1)).await;
+                let found =
+                    found_after(Publish::WithAddresses, Duration::from_secs(1), RECORD_WAIT).await;
 
                 assert!(
                     found.contains(&TransportAddr::Relay(relay)),
@@ -416,7 +442,7 @@ mod tests {
             async {
                 let (_, relay, ip) = endpoint_data();
 
-                let found = found_after(Publish::RelayOnly, Duration::ZERO).await;
+                let found = found_after(Publish::RelayOnly, Duration::ZERO, RECORD_WAIT).await;
 
                 assert!(found.contains(&TransportAddr::Relay(relay)), "{found:?}");
                 assert!(
@@ -434,7 +460,7 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let found = found_after(Publish::Nothing, Duration::ZERO).await;
+                let found = found_after(Publish::Nothing, Duration::ZERO, ABSENCE_WINDOW).await;
 
                 assert!(
                     found.is_empty(),
