@@ -1,10 +1,16 @@
 use crate::lookup::{EndpointRole, TransportOpts};
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
-use iroh::Endpoint;
+#[cfg(all(feature = "host", feature = "dht"))]
+use iroh::address_lookup::{AddressLookup, EndpointData, Error as LookupError, Item};
 use iroh::address_lookup::{AddressLookupServices, EndpointInfo};
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
+use iroh::{Endpoint, EndpointId};
+#[cfg(all(feature = "host", feature = "dht"))]
+use n0_future::boxed::BoxStream;
+#[cfg(all(feature = "host", feature = "dht"))]
+use n0_future::stream;
 
 use super::{
     Cause, Contest, ProbePurpose, Rendezvous, RendezvousParams, RivalProbe, WhoAnswer, claim,
@@ -1107,6 +1113,62 @@ fn the_role_of_a_prober_follows_the_purpose_of_its_probe() {
     );
 }
 
+/// One record in place of the DHT: the lookup of a test, with no network.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[derive(Debug)]
+struct OneRecord {
+    addresses: Vec<iroh::TransportAddr>,
+}
+
+#[cfg(all(feature = "host", feature = "dht"))]
+impl AddressLookup for OneRecord {
+    fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
+        let data = EndpointData::new(self.addresses.clone());
+        let info = EndpointInfo::from_parts(endpoint_id, data);
+        // The provenance that the DHT lookup puts on its items.
+        let item = Item::new(info, "pkarr", None);
+        Some(Box::pin(stream::once(Ok(item))))
+    }
+}
+
+/// **A holder that reads only its own addresses binds no prober.** The ask of a holder with no relay
+/// reads the record first. A record of its own addresses names nobody else: the answer is `Ours`
+/// and nothing is dialed, so a throwaway endpoint for it is a bind and a close for nothing, each 15 s.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[test]
+fn a_holder_that_reads_only_its_own_addresses_binds_no_prober() {
+    let (capture, _guard) = testing::LogCapture::start(tracing::Level::INFO);
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+        let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(
+            net::SocketAddr::from(([127, 0, 0, 1], 4001)),
+        )]);
+        let services = AddressLookupServices::default();
+        services.add(OneRecord {
+            addresses: own.iter().cloned().collect(),
+        });
+        let probe =
+            super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
+                .await
+                .expect("a probe");
+
+        let (purpose, answer) = super::probe_outcome(&mut Some(probe)).await;
+
+        assert_eq!(
+            purpose,
+            ProbePurpose::OfHolder,
+            "the probe of a holder answers for a holder"
+        );
+        assert_eq!(answer, WhoAnswer::Ours, "a record of its own addresses");
+        let logs = capture.text();
+        assert!(
+            !logs.contains("role=\"dialer\""),
+            "the ask bound a prober endpoint for a record that names nobody else: {logs}"
+        );
+    });
+}
+
 /// A probe that is dropped, not asked to close, is what a crash leaves: the loop is aborted and
 /// its slot drops the probe. The prober endpoint must still close.
 #[test]
@@ -2130,7 +2192,7 @@ fn forgetting_a_rung_leaves_the_address_of_another_host_with_the_same_port() {
 }
 
 /// The rungs that `endpoint` knows for `id`.
-async fn rungs_known_to(endpoint: &Endpoint, id: iroh::EndpointId) -> Vec<u16> {
+async fn rungs_known_to(endpoint: &Endpoint, id: EndpointId) -> Vec<u16> {
     let Some(info) = endpoint.remote_info(id).await else {
         return Vec::new();
     };
@@ -3460,7 +3522,7 @@ fn a_rung_watch_that_asks_and_then_finishes_leaves_no_open_endpoint() {
 }
 
 /// The ports that the book of `peer` holds for the endpoint `id`.
-fn booked_rungs(book: &memory::MemoryLookup, id: iroh::EndpointId) -> Vec<u16> {
+fn booked_rungs(book: &memory::MemoryLookup, id: EndpointId) -> Vec<u16> {
     let info: Option<EndpointInfo> = book.get_endpoint_info(id);
     let Some(info) = info else {
         return Vec::new();
