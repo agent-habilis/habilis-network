@@ -11,8 +11,8 @@ use tokio::sync::{oneshot, watch};
 #[cfg(all(feature = "host", feature = "dht"))]
 use crate::lookup;
 use crate::lookup::{
-    EndpointError, EndpointRole, ProbeAnswer, TransportHandles, TransportOpts, build_endpoint,
-    probe_answer,
+    EndpointError, EndpointRole, ProbeAnswer, TransportHandles, TransportOpts, await_close,
+    build_endpoint, probe_answer,
 };
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
@@ -22,7 +22,7 @@ use super::{
     Cause, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr, rung_is_busy,
 };
 
-use n0_future::{task, time};
+use n0_future::task;
 use std::future;
 /// A public probe-before-claim running **off** the event loop.
 ///
@@ -91,12 +91,7 @@ impl RivalProbe {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
-        if time::timeout(RENDEZVOUS_CLOSE, &mut self.task)
-            .await
-            .is_err()
-        {
-            tracing::debug!(target: "habilis_network::beacon", "rival-probe endpoint close timed out; abandoning it");
-        }
+        await_close(RENDEZVOUS_CLOSE, "rival-probe endpoint", &mut self.task).await;
     }
 }
 

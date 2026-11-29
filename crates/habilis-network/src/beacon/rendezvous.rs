@@ -5,13 +5,14 @@ use iroh::{Endpoint, EndpointId, endpoint_info};
 use n0_future::task::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::lookup::await_close;
 use crate::util::clock::Instant;
 use crate::util::tuning::RENDEZVOUS_CLOSE;
 
 use super::rung_ladder;
 
 use crate::{lookup, transport};
-use n0_future::{task, time};
+use n0_future::task;
 #[cfg(test)]
 use std::future;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,9 +27,7 @@ pub(super) fn spawn_bounded_close(
 ) -> oneshot::Receiver<()> {
     let (done, closed) = oneshot::channel();
     task::spawn(async move {
-        if time::timeout(bound, closing).await.is_err() {
-            tracing::debug!(target: "habilis_network::beacon", "shed beacon close timed out; abandoning it");
-        }
+        await_close(bound, "shed beacon", closing).await;
         let _ = done.send(());
     });
     closed
@@ -190,12 +189,7 @@ impl Rendezvous {
         drop(self);
         tokio::join!(
             async {
-                if time::timeout(RENDEZVOUS_CLOSE, endpoint.close())
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!(target: "habilis_network::beacon", "rendezvous endpoint close timed out; abandoning it");
-                }
+                await_close(RENDEZVOUS_CLOSE, "rendezvous endpoint", endpoint.close()).await;
             },
             async {
                 if let Some(monitor) = monitor {

@@ -4,14 +4,14 @@ use iroh::EndpointId;
 use n0_future::task::JoinHandle;
 use tokio::sync::mpsc;
 
-use crate::lookup::{ProbeAnswer, TransportHandles, build_endpoint};
+use crate::lookup::{ProbeAnswer, TransportHandles, await_close, build_endpoint};
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
 use crate::util::tuning::{RECLAIM_WINDOW, RENDEZVOUS_CLOSE, heal_interval};
 
 use super::{RendezvousParams, rung_answer, rung_is_busy, rung_probes_are_blind};
 
-use n0_future::{task, time};
+use n0_future::task;
 use std::mem;
 #[cfg(test)]
 use std::time::Duration;
@@ -448,12 +448,8 @@ impl RungWatch {
                 answer,
                 generation,
             });
-            if let Some(prober) = prober
-                && time::timeout(RENDEZVOUS_CLOSE, prober.close())
-                    .await
-                    .is_err()
-            {
-                tracing::debug!(target: "habilis_network::beacon", port, "rung prober close timed out; abandoning it");
+            if let Some(prober) = prober {
+                await_close(RENDEZVOUS_CLOSE, "rung prober", prober.close()).await;
             }
         }));
     }

@@ -3,6 +3,7 @@
 //! its own submodule — [`mdns`] (LAN multicast), [`dht`] (mainline DHT),
 //! and [`relay`] (the relay ladder + bootstrap-rung selection/failover).
 
+mod await_close;
 mod build_mesh;
 mod gate_policy;
 
@@ -56,6 +57,7 @@ mod transport_opts;
 )]
 pub mod test_relay;
 
+pub(crate) use await_close::await_close;
 #[cfg(feature = "iroh-test-utils")]
 pub use bind::Bind;
 #[cfg(feature = "host")]
