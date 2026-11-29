@@ -3167,6 +3167,10 @@ fn shed_then_resolves_when_the_endpoint_is_closed() {
 #[test]
 fn a_shed_close_that_does_not_end_is_abandoned_at_the_bound() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        ::habilis_network_test_tracing::expect_warn(
+            "habilis_network::lookup",
+            "a close did not end in time",
+        );
         let (held, held_watch): (oneshot::Sender<()>, _) = oneshot::channel();
         let closed =
             super::rendezvous::spawn_bounded_close(std_Duration::from_millis(50), async move {

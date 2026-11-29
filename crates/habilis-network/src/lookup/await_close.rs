@@ -13,8 +13,14 @@ pub(crate) async fn await_close<Closing: Future>(
     role: &'static str,
     closing: Closing,
 ) {
-    let _ = (bound, role);
-    drop(time::timeout(bound, closing).await);
+    if time::timeout(bound, closing).await.is_err() {
+        tracing::warn!(
+            target: "habilis_network::lookup",
+            role,
+            bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+            "a close did not end in time; abandoning it"
+        );
+    }
 }
 
 #[cfg(test)]
