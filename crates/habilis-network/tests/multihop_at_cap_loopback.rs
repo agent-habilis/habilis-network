@@ -729,6 +729,15 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
 fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobody() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::transport=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        // The relay can report that another endpoint connected with the same endpoint id. Read
+        // cause, in 1 of 19 runs: the members leave one by one, and 2 members read the rendezvous
+        // free in the same window after its holder left, and claim it 11 ms apart (no
+        // `claim_again` line in that run). The WARN is the trace of that overlap, which the rival
+        // check then resolves. The 4 sibling tests allow it for the same reason.
+        habilis_network_test_tracing::allow_warn(
+            "iroh::socket::transports::relay::actor",
+            "Another endpoint connected with the same endpoint id",
+        );
         let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
         let mut voids: Vec<String> = Vec::new();
         for attempt in 1..=TRIES {
