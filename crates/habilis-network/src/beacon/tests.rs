@@ -1169,6 +1169,42 @@ fn a_holder_that_reads_only_its_own_addresses_binds_no_prober() {
     });
 }
 
+/// **A dropped probe that reads a record closes the prober that its task bound.** The probe holds no
+/// handle to that endpoint: the task binds it after the read, for a foreign address, and the drop of
+/// the probe only cancels the task, which closes the endpoint itself. A prober that is dropped open
+/// makes iroh log an ungraceful-abort error, which the guard of the test refuses. The foreign address
+/// is a loopback socket that never answers, so the task is in the middle of its dial when the probe
+/// drops.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[test]
+fn a_dropped_record_probe_closes_the_prober_that_its_task_bound() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let silent =
+            net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a silent loopback socket");
+        let foreign: net::SocketAddr = silent.local_addr().expect("its address");
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+        let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(
+            net::SocketAddr::from(([127, 0, 0, 1], 4001)),
+        )]);
+        let services = AddressLookupServices::default();
+        services.add(OneRecord {
+            addresses: vec![iroh::TransportAddr::Ip(foreign)],
+        });
+        let probe =
+            super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
+                .await
+                .expect("a probe");
+        // The task reads the record, binds its prober and dials the address that does not answer.
+        tokio_time::sleep(std_Duration::from_millis(600)).await;
+
+        drop(probe);
+
+        // A close in the middle of a handshake drains for about 3 s.
+        tokio_time::sleep(std_Duration::from_millis(4500)).await;
+    });
+}
+
 /// A probe that is dropped, not asked to close, is what a crash leaves: the loop is aborted and
 /// its slot drops the probe. The prober endpoint must still close.
 #[test]
