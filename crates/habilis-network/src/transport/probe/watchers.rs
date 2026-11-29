@@ -435,16 +435,50 @@ pub(crate) fn open_lane_after_proof(
     }
 }
 
-/// Prove the pairs that a multihop route proves, and flush what waited for them. Runs on the sweep
-/// tick. A send to one peer runs the same rule for its addressee ([`prove_by_route`]).
+/// Whether a pair that a multihop route carries and proves still has no session: the lane waits for
+/// a unit of the pool.
+fn awaits_a_lane(state: &EventLoopState, peer: EndpointId) -> bool {
+    let has_session = state
+        .webrtc
+        .as_ref()
+        .is_some_and(|handle| handle.has_session(&peer));
+    state.direct.get(&peer) == Some(&DirectState::Direct)
+        && !state.path_watchers.contains_key(&peer)
+        && state.pair_path_kind(peer) == Some(PathKind::Multihop)
+        && !has_session
+}
+
+/// Prove the pairs that a multihop route proves, and open the lane of each pair that a route
+/// carries and that has no session yet. Runs on the sweep tick. A send to one peer runs the proof
+/// for its addressee ([`prove_by_route`]), and opens the lane at once, whatever the pool holds: a
+/// send asks for it, and the pool is a cache that follows the traffic.
+///
+/// The sweep opens a lane only while the pool has a unit for it: a session at a full pool evicts
+/// another one, the evicted pair falls back on its route, and the next sweep would offer to it
+/// again. A pair that waits keeps its proof and is asked again on each sweep, so a free unit is
+/// used on the next one. The pool is the table that the event loop hands to the unicast pool.
 pub(crate) fn prove_routed_pairs(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     let members = state.member_addresses();
-    let peers: Vec<EndpointId> = members
+    let mut peers: Vec<EndpointId> = members
         .iter()
         .map(|address| address.id)
         .filter(|id| *id != context.rendezvous_id)
         .collect();
-    for peer in prove_by_route(state, peers) {
+    peers.sort_unstable();
+    prove_by_route(state, peers.iter().copied());
+    for peer in peers {
+        if !awaits_a_lane(state, peer) {
+            continue;
+        }
+        if !state.webrtc_admission.session_fits_without_eviction(peer) {
+            tracing::debug!(
+                target: transport::LOG_TARGET,
+                %peer,
+                holders = %state.webrtc_admission.holders(),
+                "no lane session at the ceiling; the route carries the pair"
+            );
+            continue;
+        }
         open_lane_after_proof(state, context, peer);
     }
 }

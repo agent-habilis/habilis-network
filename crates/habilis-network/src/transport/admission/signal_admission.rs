@@ -598,6 +598,16 @@ impl SignalAdmission {
         self.lock().ceiling.has_room(peer)
     }
 
+    /// Whether a new session with `peer` fits without an eviction: [`Self::has_room`], with the
+    /// rounds in flight counted as units. A round holds no unit until its session registers, so
+    /// `has_room` alone lets every peer of a pass through, and the sessions then evict each other.
+    /// A pass that offers to many peers asks this again after each offer, and stops at the free
+    /// units.
+    pub(crate) fn session_fits_without_eviction(&self, peer: EndpointId) -> bool {
+        let inner = self.lock();
+        inner.ceiling.has_room_for(peer, inner.rounds_in_flight())
+    }
+
     /// Reserve a unit for a dial that no send asked for, or refuse it when the ceiling is full (see
     /// [`ceiling::Ceiling::reserve_proactive`]).
     pub(crate) fn reserve_proactive(&self, peer: EndpointId) -> bool {

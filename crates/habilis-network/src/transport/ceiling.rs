@@ -383,10 +383,16 @@ impl Ceiling {
     /// a send reaches the peer through multihop when it needs to, and no connection is evicted for
     /// a dial that nobody waits on.
     pub(crate) fn has_room(&self, peer: EndpointId) -> bool {
+        self.has_room_for(peer, 0)
+    }
+
+    /// [`Self::has_room`] with `extra` more units already spoken for: a dial or a round that is in
+    /// flight takes no unit until its connection or session registers.
+    pub(crate) fn has_room_for(&self, peer: EndpointId, extra: usize) -> bool {
         self.holds(peer)
             || !self.evicts
             || self.rendezvous == Some(peer)
-            || self.units() + self.reserved.len() < self.cap
+            || self.units() + self.reserved.len() + extra < self.cap
     }
 
     /// [`Self::has_room`], and a free unit is reserved for the dial, under the same lock, so that

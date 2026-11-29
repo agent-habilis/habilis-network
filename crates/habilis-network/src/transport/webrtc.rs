@@ -2369,6 +2369,243 @@ mod tests {
         );
     }
 
+    /// What a node does at its pool when a multihop route carries a pair (see [`scene`]).
+    #[derive(Clone, Copy)]
+    enum Script {
+        /// One sweep of the node.
+        Sweep,
+        /// A sweep, then the other peer's session ends, then another sweep.
+        SweepFreeSweep,
+        /// The lane opens for a send that asks for it.
+        DemandSend,
+    }
+
+    /// What a [`scene`] left in the pool of the node.
+    struct Outcome {
+        /// The rounds in flight after the first step.
+        first_rounds: usize,
+        /// The rounds in flight after the last step.
+        rounds: usize,
+        /// Whether a frame is held for the first peer, which asks for its session.
+        lane_wanted: bool,
+        /// Whether the other peer still holds its unit after the rounds ended.
+        other_kept: bool,
+    }
+
+    /// A node whose pool holds the session of another peer, with `cap` units, and `candidates` peers
+    /// that a multihop route carries and has proved. The `script` runs, and the outcome is read.
+    /// A multihop route has no lane of its own, so the lane opens for the pair on purpose.
+    async fn scene(cap: usize, candidates: usize, script: Script) -> Outcome {
+        use crate::daemon::state::DirectState;
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let mut servers = Vec::new();
+        for _ in 0..candidates {
+            let (server, server_hub) = endpoint().await;
+            let server_admission = SignalAdmission::new(8);
+            let router = serve(&server, &server_hub, &server_admission);
+            servers.push((server, router));
+        }
+        let (endpoint, handle) = endpoint().await;
+
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey,
+            max_connections: 16,
+            rendezvous_id: testing::endpoint_id(9),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle.clone());
+        state.local_udp_transport = UdpTransport::Absent;
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        state.webrtc_admission = SignalAdmission::new(cap);
+        let other = testing::endpoint_id(5);
+        state.webrtc_admission.note_success(other);
+        let mut peers = Vec::new();
+        for (server, _) in &servers {
+            let name = format!("peer{}", server.id().fmt_short());
+            state
+                .peer_endpoints
+                .insert(testing::nick(&name), server.addr());
+            // A multihop route carries the pair. The sweep proves it, and the demand send finds it
+            // proved.
+            state.path_kinds.insert(server.id(), PathKind::Multihop);
+            if matches!(script, Script::DemandSend) {
+                state.direct.insert(server.id(), DirectState::Direct);
+            }
+            peers.push(server.id());
+        }
+        let first = peers.first().copied().expect("a candidate");
+
+        let step = |node: &mut state::EventLoopState| match script {
+            Script::Sweep | Script::SweepFreeSweep => {
+                probe::prove_routed_pairs(node, &context);
+            }
+            Script::DemandSend => probe::open_lane_after_proof(node, &context, first),
+        };
+        step(&mut state);
+        let first_rounds = state.webrtc_admission.in_flight();
+        let lane_wanted = state.lane_session_wanted(first, clock::Instant::now());
+        if matches!(script, Script::SweepFreeSweep) {
+            // The sampler of the table frees the unit of a session that is gone: the hub of the
+            // table knows no session of the other peer. The first offer to a peer gives the table
+            // its hub.
+            drop(
+                state
+                    .webrtc_admission
+                    .try_admit(other, &handle)
+                    .expect("a round for the other peer"),
+            );
+            state.webrtc_admission.lock().sample();
+            step(&mut state);
+        }
+        let rounds = state.webrtc_admission.in_flight();
+        // A round that was admitted ends with the session of its peer, which takes a unit.
+        assert!(
+            until(|| state.webrtc_admission.in_flight() == 0).await,
+            "the rounds end"
+        );
+        let holders: String = state.webrtc_admission.holders();
+        let other_name: String = other.fmt_short().to_string();
+        let other_kept: bool = holders.contains(&other_name);
+
+        for (server, router) in servers {
+            router.shutdown().await.expect("shutdown");
+            server.close().await;
+        }
+        endpoint.close().await;
+        Outcome {
+            first_rounds,
+            rounds,
+            lane_wanted,
+            other_kept,
+        }
+    }
+
+    /// **A sweep opens no lane session that would evict.** A multihop route carries the pair, and
+    /// an eviction leaves the pair on that route, so a sweep that opens the lane at a full pool
+    /// evicts a third session for each pair, and the rotation goes on (measured: 22 offers inside
+    /// the hold of an eviction in 12 runs, 18 of the 19 outside the teardown paid with an eviction).
+    #[test]
+    fn a_sweep_opens_no_lane_session_for_a_pair_on_a_multihop_route_at_a_full_pool() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let after = Box::pin(scene(1, 1, Script::Sweep)).await;
+                assert_eq!(
+                    after.rounds, 0,
+                    "a full pool opens no lane session for a pair that a route carries"
+                );
+                assert!(
+                    !after.lane_wanted,
+                    "no frame is held for a session that the pool has no unit for"
+                );
+                assert!(
+                    after.other_kept,
+                    "nobody is evicted for the lane of a pair that a route carries"
+                );
+            },
+        );
+    }
+
+    /// The control of the test above: the pool has a free unit, and the sweep opens the lane.
+    #[test]
+    fn a_sweep_opens_a_lane_session_for_a_pair_on_a_multihop_route_when_the_pool_has_a_free_unit() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let after = Box::pin(scene(2, 1, Script::Sweep)).await;
+                assert_eq!(
+                    after.rounds, 1,
+                    "the lane opens for a pair that a route proves"
+                );
+                assert!(
+                    after.other_kept,
+                    "a free unit takes the session of the pair, and the other peer keeps its own"
+                );
+            },
+        );
+    }
+
+    /// A pair that waited for a unit is asked again: the sweep does not spend the proof.
+    #[test]
+    fn a_sweep_opens_the_lane_of_a_pair_that_waited_when_a_unit_is_free() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let after = Box::pin(scene(1, 1, Script::SweepFreeSweep)).await;
+                assert_eq!(
+                    after.first_rounds, 0,
+                    "the pair waits while the pool is full"
+                );
+                assert_eq!(
+                    after.rounds, 1,
+                    "the next sweep opens the lane when the other session has ended"
+                );
+            },
+        );
+    }
+
+    /// A pass that offers to many pairs stops at the free units: a round holds no unit until its
+    /// session registers, so the free units are counted with the rounds in flight.
+    #[test]
+    fn a_sweep_opens_no_more_lane_sessions_than_the_pool_has_free_units() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let after = Box::pin(scene(2, 2, Script::Sweep)).await;
+                assert_eq!(
+                    after.rounds, 1,
+                    "one free unit, so one lane session for two pairs"
+                );
+                assert!(
+                    after.other_kept,
+                    "nobody is evicted for the second pair of a sweep"
+                );
+            },
+        );
+    }
+
+    /// A send asks for the lane, and the pool is a cache that follows the traffic: the demand path
+    /// opens it at a full pool, as before.
+    #[test]
+    fn a_send_opens_the_lane_of_a_pair_on_a_multihop_route_at_a_full_pool() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let after = Box::pin(scene(1, 1, Script::DemandSend)).await;
+                assert_eq!(
+                    after.rounds, 1,
+                    "a send that asks for the lane is not held back by a full pool"
+                );
+            },
+        );
+    }
+
     /// **A frame held on the higher-id node opens the session.** The lower id has no reason to
     /// offer, so the higher id offers when a frame is held for the peer, and the session attaches
     /// on both nodes.
