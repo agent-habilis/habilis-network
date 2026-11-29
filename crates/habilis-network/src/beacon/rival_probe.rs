@@ -349,22 +349,26 @@ fn resolved(answer: WhoAnswer, purpose: ProbePurpose) -> RivalProbe {
     }
 }
 
+/// The role of the prober of a probe. A probe of a holder dials an address that it names, so its prober
+/// resolves nothing and wires no lookup: a DHT client for each ask is a bootstrap of the public DHT
+/// every 15 s. A probe before a claim has no address to dial, so its prober keeps the lookups of the
+/// mesh and resolves the id. The reach of the socket comes from the lookups of the mesh in both.
+pub(crate) fn prober_role(purpose: ProbePurpose) -> EndpointRole {
+    if purpose == ProbePurpose::OfHolder {
+        EndpointRole::Dialer
+    } else {
+        EndpointRole::Peer
+    }
+}
+
 /// The throwaway endpoint that a probe asks from.
 pub(crate) async fn build_prober(
     params: &RendezvousParams,
     purpose: ProbePurpose,
 ) -> Result<Endpoint, EndpointError> {
-    // A probe of a holder dials an address that it names, so its prober resolves nothing and wires no
-    // lookup: a DHT client for each ask is a bootstrap of the public DHT every 15 s. The reach of its
-    // socket comes from the lookups of the mesh, as for every endpoint.
-    let role = if purpose == ProbePurpose::OfHolder {
-        EndpointRole::Dialer
-    } else {
-        EndpointRole::Peer
-    };
     let handles = TransportHandles {
         options: params.bind_options,
-        role,
+        role: prober_role(purpose),
         ..TransportHandles::default()
     };
     build_endpoint(&beacon_lookups(params), None, None, Vec::new(), handles).await

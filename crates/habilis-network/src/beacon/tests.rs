@@ -1,4 +1,4 @@
-use crate::lookup::TransportOpts;
+use crate::lookup::{EndpointRole, TransportOpts};
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
 use iroh::Endpoint;
@@ -1085,6 +1085,24 @@ fn a_holder_that_reads_no_record_hears_unknown_and_not_ours() {
         ),
         Ok(vec![iroh::TransportAddr::Ip(other)]),
         "an address that is not its own is dialed"
+    );
+}
+
+/// **A holder dials, and a probe before a claim resolves.** The role of the prober says which: a
+/// `Dialer` wires no lookup, a `Peer` keeps the lookups of the mesh. A change that made every prober a
+/// `Dialer` would leave the probe before a claim nothing to resolve the id with, and a joiner would
+/// read every rendezvous as free.
+#[test]
+fn the_role_of_a_prober_follows_the_purpose_of_its_probe() {
+    assert_eq!(
+        super::prober_role(ProbePurpose::OfHolder),
+        EndpointRole::Dialer,
+        "the probe of a holder dials an address that it names"
+    );
+    assert_eq!(
+        super::prober_role(ProbePurpose::BeforeClaim),
+        EndpointRole::Peer,
+        "the probe before a claim has no address to dial: it resolves the id"
     );
 }
 
