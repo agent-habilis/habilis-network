@@ -21,7 +21,7 @@ impl Publish {
     /// the configuration, and not from the relay that the beacon homes on at the moment.
     pub(in crate::lookup) fn of(role: EndpointRole) -> Self {
         match role {
-            EndpointRole::Peer | EndpointRole::Underlay => Self::Nothing,
+            EndpointRole::Peer | EndpointRole::Underlay | EndpointRole::Dialer => Self::Nothing,
             EndpointRole::Beacon => Self::RelayOnly,
             EndpointRole::BeaconWithoutRelay => Self::WithAddresses,
         }

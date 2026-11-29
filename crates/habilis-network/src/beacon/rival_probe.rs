@@ -10,7 +10,9 @@ use tokio::sync::{oneshot, watch};
 
 #[cfg(all(feature = "host", feature = "dht"))]
 use crate::lookup;
-use crate::lookup::{EndpointError, ProbeAnswer, TransportHandles, build_endpoint, probe_answer};
+use crate::lookup::{
+    EndpointError, EndpointRole, ProbeAnswer, TransportHandles, build_endpoint, probe_answer,
+};
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
 use crate::util::tuning::{HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
@@ -333,15 +335,6 @@ pub(crate) async fn spawn_holder_probe(
     spawn_ask(params, node, dial, ProbePurpose::OfHolder).await
 }
 
-/// The lookups of the prober. A probe of a holder dials an address that it names (the rung of its own
-/// beacon, or an address of the record), so its prober resolves nothing and wires no DHT node of
-/// its own: a DHT client for each ask is a bootstrap of the public DHT every 15 s.
-pub(crate) fn prober_lookups(params: &RendezvousParams, purpose: ProbePurpose) -> LookupOpts {
-    let lookups = beacon_lookups(params);
-    let dht = lookups.dht && purpose != ProbePurpose::OfHolder;
-    lookups.dht(dht)
-}
-
 /// A probe whose answer is known at once: no dial, nothing to close.
 fn resolved(answer: WhoAnswer, purpose: ProbePurpose) -> RivalProbe {
     let (tx, rx) = oneshot::channel();
@@ -361,12 +354,20 @@ pub(crate) async fn build_prober(
     params: &RendezvousParams,
     purpose: ProbePurpose,
 ) -> Result<Endpoint, EndpointError> {
-    let lookups = prober_lookups(params, purpose);
+    // A probe of a holder dials an address that it names, so its prober resolves nothing and wires no
+    // lookup: a DHT client for each ask is a bootstrap of the public DHT every 15 s. The reach of its
+    // socket comes from the lookups of the mesh, as for every endpoint.
+    let role = if purpose == ProbePurpose::OfHolder {
+        EndpointRole::Dialer
+    } else {
+        EndpointRole::Peer
+    };
     let handles = TransportHandles {
         options: params.bind_options,
+        role,
         ..TransportHandles::default()
     };
-    build_endpoint(&lookups, None, None, Vec::new(), handles).await
+    build_endpoint(&beacon_lookups(params), None, None, Vec::new(), handles).await
 }
 
 /// The ask of a probe on its own task, from a throwaway endpoint.
@@ -414,6 +415,8 @@ async fn spawn_ask(
                 _ = cancelled => WhoAnswer::Reached(Cause::Cancelled),
             };
             prober.close().await;
+            // The slot of the probe stays taken until the verdict is read, so the close comes first:
+            // no second throwaway endpoint lives beside one that is still closing.
             // A closed receiver means the loop moved on (departure, or the
             // beacon arrived another way); the verdict is simply stale.
             let _ = tx.send(answer);

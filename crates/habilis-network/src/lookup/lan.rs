@@ -225,15 +225,17 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     // that need the bound endpoint's id), so `clear_address_lookup` above does
     // not reach them — they have to be skipped here as well. Both exist to find
     // IP paths, so an instance with IP off has no use for either.
+    // A dialer dials an address that it is given, so it resolves nothing and wires no lookup.
+    let wires_lookups = options.udp && role != super::EndpointRole::Dialer;
     #[cfg(all(feature = "host", feature = "mdns"))]
-    let mdns_handle = if lookups.mdns && options.udp {
+    let mdns_handle = if lookups.mdns && wires_lookups {
         Some(super::mdns::wire(&endpoint)?)
     } else {
         None
     };
     #[cfg(not(all(feature = "host", feature = "mdns")))]
     let mdns_handle: Option<super::MdnsHandle> = None;
-    if lookups.dht && options.udp {
+    if lookups.dht && wires_lookups {
         #[cfg(all(feature = "host", feature = "dht"))]
         super::dht::wire(&endpoint, super::dht::Publish::of(role))?;
     }

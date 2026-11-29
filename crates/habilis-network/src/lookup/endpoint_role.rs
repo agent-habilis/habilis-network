@@ -27,6 +27,10 @@ pub enum EndpointRole {
     BeaconWithoutRelay,
     /// An internal forwarding endpoint of the multi-hop transport: not a peer and not a beacon.
     Underlay,
+    /// A throwaway endpoint that dials an address that it is given, as the prober of a holder does. It
+    /// resolves nothing, so it wires no mDNS and no DHT lookup of its own. How far its socket reaches comes
+    /// from the lookups of the mesh, as for any other role.
+    Dialer,
 }
 
 impl EndpointRole {
@@ -37,6 +41,7 @@ impl EndpointRole {
             Self::Peer => "peer",
             Self::Beacon | Self::BeaconWithoutRelay => "beacon",
             Self::Underlay => "underlay",
+            Self::Dialer => "dialer",
         }
     }
 }

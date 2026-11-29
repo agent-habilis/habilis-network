@@ -1088,22 +1088,6 @@ fn a_holder_that_reads_no_record_hears_unknown_and_not_ours() {
     );
 }
 
-/// **The prober of a holder wires no DHT node.** It dials an address that the probe names, so it
-/// resolves nothing. The prober of a probe before a claim keeps the DHT of the mesh.
-#[test]
-fn the_prober_of_a_holder_wires_no_dht_node() {
-    let mut params = public_params();
-    params.lookups = LookupOpts::public_preset();
-    assert!(
-        !super::prober_lookups(&params, ProbePurpose::OfHolder).dht,
-        "a DHT client for each ask is a bootstrap of the public DHT every 15 s"
-    );
-    assert!(
-        super::prober_lookups(&params, ProbePurpose::BeforeClaim).dht,
-        "the probe before a claim has no address to dial: it resolves the id"
-    );
-}
-
 /// A probe that is dropped, not asked to close, is what a crash leaves: the loop is aborted and
 /// its slot drops the probe. The prober endpoint must still close.
 #[test]
