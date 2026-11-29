@@ -1079,20 +1079,26 @@ pub const ROUTER_SHUTDOWN: Duration = Duration::from_secs(8);
 /// error, and the loop task is aborted: the node is not closed, and `leave` never says `Ok` for
 /// it.
 ///
-/// The sum has 3 close budgets, not 1. `Loop::finish` awaits 3 steps in series, and each is
-/// bounded by [`RENDEZVOUS_CLOSE`]: the release of the rendezvous (its closes run concurrently,
-/// so the step costs one budget), the close of a beacon that the node shed before the quit, and
-/// the closes of the probers (spawned together, so they cost one budget). A shorter limit let
+/// The sum has 3 close budgets and the bound of the router, not 1 budget. `Loop::finish` awaits 3
+/// steps in series, and each is bounded by [`RENDEZVOUS_CLOSE`]: the release of the rendezvous
+/// (its closes run concurrently, so the step costs one budget; when the router of the node does
+/// not end it costs [`ROUTER_SHUTDOWN`] and then one budget, the close of its endpoint), the close
+/// of a beacon that the node shed before the quit, and the closes of the probers (spawned
+/// together, so they cost one budget). A shorter limit let
 /// `leave` return `Ok` while a close was still in flight, and the runtime that dropped next
 /// aborted the close: iroh logs `Endpoint dropped without calling Endpoint::close`. The CLI
 /// confirm wait is derived from this value.
 pub const NODE_LEAVE: Duration = LEFT_PROPAGATION
+    .saturating_add(ROUTER_SHUTDOWN)
     .saturating_add(RENDEZVOUS_CLOSE.saturating_mul(3))
     .saturating_add(Duration::from_secs(2));
 
 const _: () = assert!(
-    NODE_LEAVE.as_millis() >= LEFT_PROPAGATION.as_millis() + 3 * RENDEZVOUS_CLOSE.as_millis(),
-    "NODE_LEAVE must cover the Left propagation and the 3 serial close budgets of Loop::finish"
+    NODE_LEAVE.as_millis()
+        >= LEFT_PROPAGATION.as_millis()
+            + ROUTER_SHUTDOWN.as_millis()
+            + 3 * RENDEZVOUS_CLOSE.as_millis(),
+    "NODE_LEAVE must cover the Left propagation, the bound of the router and the 3 close budgets of Loop::finish"
 );
 
 /// `HyParView` **active view** capacity (G): the number of direct gossip

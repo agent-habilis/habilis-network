@@ -3,6 +3,7 @@ use crate::daemon::config::{EndpointOwner, TransportSet};
 use std::time::Duration;
 
 use iroh::protocol;
+use n0_future::time;
 
 use crate::util::tuning::{RENDEZVOUS_CLOSE, ROUTER_SHUTDOWN};
 
@@ -69,16 +70,36 @@ impl OwnedEndpoints {
     /// that the router did not end: a hung handler is then a slow leave that says so, and not an
     /// ungraceful abort.
     pub(in crate::daemon) async fn close_within(self, bounds: CloseBounds) {
-        let _ = (bounds.router, bounds.endpoint);
         if self.owner != EndpointOwner::Engine {
             return;
         }
+        let endpoint = self.router.endpoint().clone();
         tokio::join!(
             async {
-                // It fails only when a protocol handler panicked, which the task has
-                // already reported; the loop is ending either way.
-                if let Err(error) = self.router.shutdown().await {
-                    tracing::debug!(%error, "the router failed while it shut down");
+                match time::timeout(bounds.router, self.router.shutdown()).await {
+                    // It fails only when a protocol handler panicked, which the task has
+                    // already reported; the loop is ending either way.
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "the router failed while it shut down");
+                    }
+                    Ok(Ok(())) => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "habilis_network::lifecycle",
+                            bound_ms = u64::try_from(bounds.router.as_millis()).unwrap_or(u64::MAX),
+                            "router shutdown did not end in time; closing its endpoint"
+                        );
+                        if time::timeout(bounds.endpoint, endpoint.close())
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                target: "habilis_network::lifecycle",
+                                bound_ms = u64::try_from(bounds.endpoint.as_millis()).unwrap_or(u64::MAX),
+                                "the endpoint of the router did not close in time; abandoning it"
+                            );
+                        }
+                    }
                 }
             },
             async {
