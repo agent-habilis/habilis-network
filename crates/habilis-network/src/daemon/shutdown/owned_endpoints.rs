@@ -60,55 +60,61 @@ impl OwnedEndpoints {
         self.close_within(CloseBounds::LEAVE).await;
     }
 
-    /// [`Self::close`] with the bounds of the 2 waits.
+    /// [`Self::close`] with the bounds of the waits.
     ///
     /// `Router::shutdown` runs each protocol handler's shutdown, closes the endpoint, and waits for
     /// the tasks of the accept loop. In the field a leave was seen to wait on it for more than 11 s
     /// (1 leave of 200, measured), until `NODE_LEAVE` aborted the loop task: the abort dropped the
-    /// endpoint open. So the wait has a bound. When it runs out, the endpoint of the router is
-    /// closed by this call, which keeps a handle of its own, with a second bound, and a WARN says
-    /// that the router did not end: a hung handler is then a slow leave that says so, and not an
+    /// endpoint open. So the wait has a bound, for the router of the application and for the router
+    /// of the multi-hop underlay alike. When it runs out, the endpoint of that router is closed by
+    /// [`close_router_within`], which keeps a handle of its own, with a second bound, and a WARN says
+    /// which router did not end: a hung handler is then a slow leave that says so, and not an
     /// ungraceful abort.
     pub(in crate::daemon) async fn close_within(self, bounds: CloseBounds) {
         if self.owner != EndpointOwner::Engine {
             return;
         }
-        let endpoint = self.router.endpoint().clone();
-        tokio::join!(
-            async {
-                match time::timeout(bounds.router, self.router.shutdown()).await {
-                    // It fails only when a protocol handler panicked, which the task has
-                    // already reported; the loop is ending either way.
-                    Ok(Err(error)) => {
-                        tracing::debug!(%error, "the router failed while it shut down");
-                    }
-                    Ok(Ok(())) => {}
-                    Err(_) => {
-                        tracing::warn!(
-                            target: "habilis_network::lifecycle",
-                            bound_ms = u64::try_from(bounds.router.as_millis()).unwrap_or(u64::MAX),
-                            "router shutdown did not end in time; closing its endpoint"
-                        );
-                        if time::timeout(bounds.endpoint, endpoint.close())
-                            .await
-                            .is_err()
-                        {
-                            tracing::warn!(
-                                target: "habilis_network::lifecycle",
-                                bound_ms = u64::try_from(bounds.endpoint.as_millis()).unwrap_or(u64::MAX),
-                                "the endpoint of the router did not close in time; abandoning it"
-                            );
-                        }
-                    }
-                }
-            },
-            async {
-                #[cfg(feature = "multihop")]
-                if let Some(handle) = self.multihop.as_ref() {
-                    handle.close().await;
-                }
-            },
-        );
+        let app = close_router_within("app", &self.router, bounds);
+        let underlay = async {
+            #[cfg(feature = "multihop")]
+            if let Some(handle) = self.multihop.as_ref() {
+                close_router_within("underlay", handle.router(), bounds).await;
+            }
+        };
+        tokio::join!(app, underlay);
+    }
+}
+
+/// `Router::shutdown` of `router`, ended at `bounds.router`. If it does not end, the endpoint of
+/// the router is closed by this call, ended at `bounds.endpoint`, and a WARN names the `role`.
+async fn close_router_within(role: &'static str, router: &protocol::Router, bounds: CloseBounds) {
+    let endpoint = router.endpoint().clone();
+    match time::timeout(bounds.router, router.shutdown()).await {
+        // It fails only when a protocol handler panicked, which the task has already reported;
+        // the loop is ending either way.
+        Ok(Err(error)) => {
+            tracing::debug!(%error, role, "the router failed while it shut down");
+        }
+        Ok(Ok(())) => {}
+        Err(_) => {
+            tracing::warn!(
+                target: "habilis_network::lifecycle",
+                role,
+                bound_ms = u64::try_from(bounds.router.as_millis()).unwrap_or(u64::MAX),
+                "router shutdown did not end in time; closing its endpoint"
+            );
+            if time::timeout(bounds.endpoint, endpoint.close())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    target: "habilis_network::lifecycle",
+                    role,
+                    bound_ms = u64::try_from(bounds.endpoint.as_millis()).unwrap_or(u64::MAX),
+                    "the endpoint of the router did not close in time; abandoning it"
+                );
+            }
+        }
     }
 }
 

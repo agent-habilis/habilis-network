@@ -565,6 +565,13 @@ impl MultihopHandle {
         }
     }
 
+    /// The router of the underlay, for a caller that bounds its shutdown itself: [`close`](Self::close)
+    /// waits for it with no bound.
+    #[must_use]
+    pub fn router(&self) -> &protocol::Router {
+        &self.inner.router
+    }
+
     /// Whether [`close`](Self::close) has closed the underlay endpoint.
     #[must_use]
     pub fn is_closed(&self) -> bool {
