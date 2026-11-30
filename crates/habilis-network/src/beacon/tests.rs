@@ -1131,6 +1131,69 @@ impl AddressLookup for OneRecord {
     }
 }
 
+/// A record that the DHT reads slowly: the lookup of a test that answers once, after `delay`, with
+/// the provenance that the DHT lookup puts on its items.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[derive(Debug)]
+struct SlowRecord {
+    delay: std_Duration,
+    addresses: Vec<iroh::TransportAddr>,
+}
+
+#[cfg(all(feature = "host", feature = "dht"))]
+impl AddressLookup for SlowRecord {
+    fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
+        let data = EndpointData::new(self.addresses.clone());
+        let info = EndpointInfo::from_parts(endpoint_id, data);
+        let item = Item::new(info, "pkarr", None);
+        let delay = self.delay;
+        Some(Box::pin(stream::once_future(async move {
+            tokio_time::sleep(delay).await;
+            Ok(item)
+        })))
+    }
+}
+
+/// **A DHT read that ends after the old budget of 5 s is still the answer of the record.** A holder
+/// of a mesh with no relay reads the record of the id in the DHT. In the field the get of a member
+/// ended in 4.4 to 4.8 s when it ended at all, and 14 of 17 gets of one run did not end in 5 s: each
+/// was cut and heard as `Unknown(NoRecord)`, as if the record did not exist, and the holder that
+/// read nothing for 4 minutes never saw the rival that served the same id. The read of the record
+/// has a budget of its own, so a get of 6 s answers.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[test]
+fn a_holder_whose_record_read_ends_after_6_s_hears_the_record_and_not_unknown() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+        let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(
+            net::SocketAddr::from(([127, 0, 0, 1], 4001)),
+        )]);
+        let services = AddressLookupServices::default();
+        services.add(SlowRecord {
+            delay: std_Duration::from_secs(6),
+            addresses: own.iter().cloned().collect(),
+        });
+        let probe =
+            super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
+                .await
+                .expect("a probe");
+
+        let (purpose, answer) = super::probe_outcome(&mut Some(probe)).await;
+
+        assert_eq!(
+            purpose,
+            ProbePurpose::OfHolder,
+            "the probe of a holder answers for a holder"
+        );
+        assert_eq!(
+            answer,
+            WhoAnswer::Ours,
+            "a get that ends in 6 s names the record of its own addresses, and is not cut as no record"
+        );
+    });
+}
+
 /// **A holder that reads only its own addresses binds no prober.** The ask of a holder with no relay
 /// reads the record first. A record of its own addresses names nobody else: the answer is `Ours`
 /// and nothing is dialed, so a throwaway endpoint for it is a bind and a close for nothing, each 15 s.
