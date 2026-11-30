@@ -1,5 +1,6 @@
 use crate::daemon::config::{EndpointOwner, TransportSet};
 
+use std::pin::pin;
 use std::time::Duration;
 
 use iroh::protocol;
@@ -85,11 +86,16 @@ impl OwnedEndpoints {
     }
 }
 
-/// `Router::shutdown` of `router`, ended at `bounds.router`. If it does not end, the endpoint of
-/// the router is closed by this call, ended at `bounds.endpoint`, and a WARN names the `role`.
+/// `Router::shutdown` of `router`, waited for up to `bounds.router`. If it does not end, a WARN names
+/// the `role`, and the endpoint of the router is closed by this call, for up to `bounds.endpoint`.
+///
+/// The shutdown future is not dropped at the first bound: the task of the router aborts when it
+/// drops, and a close of the endpoint that began cannot be resumed (`Endpoint::close` returns at
+/// once, and `is_closed` stays false). The call polls it on while the endpoint closes.
 async fn close_router_within(role: &'static str, router: &protocol::Router, bounds: CloseBounds) {
     let endpoint = router.endpoint().clone();
-    match time::timeout(bounds.router, router.shutdown()).await {
+    let mut shutdown = pin!(router.shutdown());
+    match time::timeout(bounds.router, shutdown.as_mut()).await {
         // It fails only when a protocol handler panicked, which the task has already reported;
         // the loop is ending either way.
         Ok(Err(error)) => {
@@ -103,10 +109,15 @@ async fn close_router_within(role: &'static str, router: &protocol::Router, boun
                 bound_ms = u64::try_from(bounds.router.as_millis()).unwrap_or(u64::MAX),
                 "router shutdown did not end in time; closing its endpoint"
             );
-            if time::timeout(bounds.endpoint, endpoint.close())
-                .await
-                .is_err()
-            {
+            // A hung handler has not begun the close, so this call closes the endpoint. After a
+            // slow close that began, it returns at once and the shutdown ends the close.
+            let closing = async {
+                endpoint.close().await;
+                if !endpoint.is_closed() {
+                    let _ = shutdown.as_mut().await;
+                }
+            };
+            if time::timeout(bounds.endpoint, closing).await.is_err() {
                 tracing::warn!(
                     target: "habilis_network::lifecycle",
                     role,
