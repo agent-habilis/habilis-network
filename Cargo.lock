@@ -2460,7 +2460,7 @@ dependencies = [
 [[package]]
 name = "iroh-gossip"
 version = "0.103.0"
-source = "git+https://github.com/agent-habilis/iroh-gossip?rev=8ae9510cf737113b14825613c80ee2b5185b96dc#8ae9510cf737113b14825613c80ee2b5185b96dc"
+source = "git+https://github.com/agent-habilis/iroh-gossip?rev=09f9d21a60ea999e1bf85723829319044ada5420#09f9d21a60ea999e1bf85723829319044ada5420"
 dependencies = [
  "blake3",
  "bytes",
