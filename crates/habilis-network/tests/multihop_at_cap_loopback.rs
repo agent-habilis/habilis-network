@@ -369,6 +369,24 @@ fn neighbor_nicks(snapshot: &TopologySnapshot) -> Vec<&str> {
     nicks
 }
 
+/// The neighbors and the units of every member, one entry each. A run that fails or goes void on
+/// the view of alice alone cannot tell a full mesh with two members one short from a mesh with a
+/// link that only one side holds: the degrees of all members tell them apart.
+async fn views_of_all(members: &[(&str, &Member)]) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    for (nick, member) in members {
+        let snapshot = member.snapshot().await;
+        let names: Vec<&str> = neighbor_nicks(&snapshot);
+        entries.push(format!(
+            "{nick}: {} neighbors {names:?} units {} over {}",
+            names.len(),
+            snapshot.direct_units,
+            snapshot.over_ceiling
+        ));
+    }
+    entries.join("; ")
+}
+
 /// Whether the first hop of the route to `far` is `hub`. The cut takes a moment to age the
 /// multihop link between the far member and the other neighbor out of the topology, and until it
 /// does the route can go through the other neighbor.
@@ -446,7 +464,7 @@ fn assert_far_is_pinned_through_hub(snapshot: &TopologySnapshot, far: &str, hub:
 /// Alice holds a full ceiling: `CAP` gossip neighbors for `CAP` units. The gossip view is random, so
 /// the test waits until the same neighbors stay for three reads, and the member of `nicks` that is
 /// not one of them is the far one.
-async fn far_member(alice: &Member, nicks: &[&str]) -> String {
+async fn far_member(alice: &Member, joined: &[(&str, Member)], nicks: &[&str]) -> String {
     let started = Instant::now();
     let mut previous: Vec<String> = Vec::new();
     let mut stable = 0_u32;
@@ -465,9 +483,17 @@ async fn far_member(alice: &Member, nicks: &[&str]) -> String {
                 .expect("nine joiners and eight neighbors leave one far")
                 .to_string();
         }
+        let expired = started.elapsed() >= STEP_DEADLINE;
+        let all_views = if expired {
+            let mut members: Vec<(&str, &Member)> = vec![("alice", alice)];
+            members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
+            views_of_all(&members).await
+        } else {
+            String::new()
+        };
         assert!(
-            started.elapsed() < STEP_DEADLINE,
-            "alice never settled with {CAP} neighbors ({neighbors:?})"
+            !expired,
+            "alice never settled with {CAP} neighbors ({neighbors:?}). all members: {all_views}"
         );
         previous = neighbors;
         time::sleep(Duration::from_millis(500)).await;
@@ -543,6 +569,23 @@ async fn end_try(alice: Member, hub: Member, far: Member, joined: Vec<(&str, Mem
     }
 }
 
+/// A void try: the text of the premise read and the views of all ten members, read before the
+/// members leave.
+async fn end_void_try(
+    alice: Member,
+    hub: (&str, Member),
+    far: (&str, Member),
+    joined: Vec<(&str, Member)>,
+    views: String,
+) -> String {
+    let mut members: Vec<(&str, &Member)> =
+        vec![("alice", &alice), (hub.0, &hub.1), (far.0, &far.1)];
+    members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
+    let all_views = views_of_all(&members).await;
+    end_try(alice, hub.1, far.1, joined).await;
+    format!("{views}. all members: {all_views}")
+}
+
 /// No dial for the far member took a unit at the ceiling of alice. A new gossip neighbor takes the
 /// unit of a cached peer: that is the design. An eviction that a connection or a session caused is
 /// a dial that took a unit at the cap. Only alice is bound by the rule: a joiner that sends to a
@@ -611,7 +654,7 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         "the ten members never formed a mesh"
     );
     let nicks: Vec<&str> = joined.iter().map(|(nick, _)| *nick).collect();
-    let far_nick: String = far_member(&alice, &nicks).await;
+    let far_nick: String = far_member(&alice, &joined, &nicks).await;
     let far_nick: &str = &far_nick;
     let position = joined
         .iter()
@@ -637,8 +680,7 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
     // The first frame goes while no route may be known yet: a send that finds no route
     // dials as it always did, and the test waits for a route before it counts.
     if let Err(views) = premise_holds(&alice, &bob, far_nick, hub_nick, "at the send").await {
-        end_try(alice, bob, dave, joined).await;
-        return Err(views);
+        return Err(end_void_try(alice, (hub_nick, bob), (far_nick, dave), joined, views).await);
     }
     assert!(
         route_known(&alice, far_nick).await,
@@ -670,8 +712,9 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         if let Err(views) =
             premise_holds(&alice, &bob, far_nick, hub_nick, "while the frames go").await
         {
-            end_try(alice, bob, dave, joined).await;
-            return Err(views);
+            return Err(
+                end_void_try(alice, (hub_nick, bob), (far_nick, dave), joined, views).await,
+            );
         }
         assert!(
             forwarding_since.elapsed() < STEP_DEADLINE,
@@ -709,8 +752,7 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         let views = format!(
             "premise void at the arrival: {far_nick} is a neighbor of alice. alice: {alice_names:?}"
         );
-        end_try(alice, bob, dave, joined).await;
-        return Err(views);
+        return Err(end_void_try(alice, (hub_nick, bob), (far_nick, dave), joined, views).await);
     }
     assert_far_is_pinned_through_hub(&snapshot, far_nick, hub_nick);
     assert!(
