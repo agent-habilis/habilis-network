@@ -195,4 +195,87 @@ mod tests {
             );
         });
     }
+
+    /// **An underlay that does not stop is not left open either.** The leave closes the router of
+    /// the application and the router of the multi-hop underlay together. A handler of the underlay
+    /// that never stops must not hold the leave past its bounds: the abort of `NODE_LEAVE` would
+    /// drop the underlay endpoint open, and iroh would log `Endpoint dropped without calling
+    /// Endpoint::close`.
+    #[cfg(feature = "multihop")]
+    #[test]
+    fn an_underlay_whose_handler_never_stops_is_bounded_and_its_endpoint_is_closed() {
+        use habilis_network_iroh_multihop_transport::{
+            HandleConfig, MultihopHandle, ProtocolSet, underlay_secret,
+        };
+        use iroh::SecretKey;
+        use iroh::endpoint::presets;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::lifecycle",
+                "router shutdown did not end",
+            );
+            let endpoint = build_endpoint(
+                &LookupOpts::loopback(),
+                None,
+                None,
+                Vec::new(),
+                TransportHandles::default(),
+            )
+            .await
+            .expect("a loopback endpoint");
+            let router = Router::builder(endpoint).spawn();
+            let secret = SecretKey::generate();
+            let underlay: iroh::Endpoint = iroh::Endpoint::builder(presets::Minimal)
+                .secret_key(underlay_secret(&secret))
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .expect("bind an underlay");
+            let handle = MultihopHandle::with_protocols(
+                &secret,
+                underlay,
+                HandleConfig::default(),
+                ProtocolSet::default().protocol(b"habilis-test/hung/1".to_vec(), Hung),
+            )
+            .expect("a handle");
+            let owned = OwnedEndpoints {
+                router,
+                owner: EndpointOwner::Engine,
+                multihop: Some(handle.clone()),
+            };
+
+            let ended = time::timeout(
+                Duration::from_secs(20),
+                owned.close_within(CloseBounds {
+                    router: Duration::from_millis(300),
+                    endpoint: Duration::from_millis(300),
+                }),
+            )
+            .await;
+
+            assert!(
+                ended.is_ok(),
+                "the close of the owned endpoints did not end in 20 s: a hung handler of the underlay holds the leave"
+            );
+            assert!(
+                handle.is_closed(),
+                "the endpoint of the underlay was left open"
+            );
+            assert_eq!(
+                (
+                    ::habilis_network_test_tracing::warn_count(
+                        "habilis_network::lifecycle",
+                        "role=\"underlay\""
+                    ),
+                    ::habilis_network_test_tracing::warn_count(
+                        "habilis_network::lifecycle",
+                        "role=\"app\""
+                    ),
+                ),
+                (1, 0),
+                "the WARN must name the underlay router and no other"
+            );
+        });
+    }
 }
