@@ -1154,44 +1154,94 @@ impl AddressLookup for SlowRecord {
     }
 }
 
+/// The answer of a holder whose read of the record of its own addresses ends after `delay`.
+#[cfg(all(feature = "host", feature = "dht"))]
+async fn answer_of_a_record_read_after(delay: std_Duration) -> (ProbePurpose, WhoAnswer) {
+    let mut params = public_params();
+    params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+    let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(
+        net::SocketAddr::from(([127, 0, 0, 1], 4001)),
+    )]);
+    let services = AddressLookupServices::default();
+    services.add(SlowRecord {
+        delay,
+        addresses: own.iter().cloned().collect(),
+    });
+    let probe = super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
+        .await
+        .expect("a probe");
+    super::probe_outcome(&mut Some(probe)).await
+}
+
 /// **A DHT read that ends after the old budget of 5 s is still the answer of the record.** A holder
 /// of a mesh with no relay reads the record of the id in the DHT. In the field the get of a member
 /// ended in 4.4 to 4.8 s when it ended at all, and 14 of 17 gets of one run did not end in 5 s: each
 /// was cut and heard as `Unknown(NoRecord)`, as if the record did not exist, and the holder that
 /// read nothing for 4 minutes never saw the rival that served the same id. The read of the record
-/// has a budget of its own, so a get of 6 s answers.
+/// has a budget of its own, so a get of 6 s, and one of 9 s, answer.
 #[cfg(all(feature = "host", feature = "dht"))]
 #[test]
 fn a_holder_whose_record_read_ends_after_6_s_hears_the_record_and_not_unknown() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let mut params = public_params();
-        params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
-        let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(
-            net::SocketAddr::from(([127, 0, 0, 1], 4001)),
-        )]);
-        let services = AddressLookupServices::default();
-        services.add(SlowRecord {
-            delay: std_Duration::from_secs(6),
-            addresses: own.iter().cloned().collect(),
-        });
-        let probe =
-            super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
-                .await
-                .expect("a probe");
+        for seconds in [6, 9] {
+            let (purpose, answer) =
+                answer_of_a_record_read_after(std_Duration::from_secs(seconds)).await;
+            assert_eq!(
+                purpose,
+                ProbePurpose::OfHolder,
+                "the probe of a holder answers for a holder"
+            );
+            assert_eq!(
+                answer,
+                WhoAnswer::Ours,
+                "a get that ends in {seconds} s names the record of its own addresses, and is not cut as no record"
+            );
+        }
+    });
+}
 
-        let (purpose, answer) = super::probe_outcome(&mut Some(probe)).await;
-
-        assert_eq!(
-            purpose,
-            ProbePurpose::OfHolder,
-            "the probe of a holder answers for a holder"
-        );
+/// **A read that ends after the budget of the DHT is still cut.** The read has 10 s of the 12 s of
+/// the probe, and a get of 11 s is no answer: the holder hears `Unknown(NoRecord)`, as it does for a
+/// record that is not there, and the probe is over before the next heal tick.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[test]
+fn a_holder_whose_record_read_ends_after_11_s_hears_unknown() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (_, answer) = answer_of_a_record_read_after(std_Duration::from_secs(11)).await;
         assert_eq!(
             answer,
-            WhoAnswer::Ours,
-            "a get that ends in 6 s names the record of its own addresses, and is not cut as no record"
+            WhoAnswer::Unknown(Cause::NoRecord),
+            "a get that ends after the read wait of the probe is cut"
         );
     });
+}
+
+/// **The budgets of a probe follow what it reads.** The ask of an address keeps the 5 s of
+/// `HEAL_PROBE`. The read of a record in the DHT has 12 s, and both stay under one heal tick, so at
+/// most one probe is outstanding when a test shortens the cadence.
+#[test]
+fn the_budget_of_a_probe_follows_what_it_reads_and_stays_under_a_heal_tick() {
+    let record = rival_probe::Dial::Record {
+        id: SecretKey::generate().public(),
+        own: BTreeSet::new(),
+        services: AddressLookupServices::default(),
+    };
+    let address = rival_probe::Dial::At(iroh::EndpointAddr::new(SecretKey::generate().public()));
+    let heal = tuning::heal_interval();
+    assert_eq!(
+        rival_probe::probe_budget(&address),
+        tuning::HEAL_PROBE.min(heal),
+        "the ask of an address keeps the budget of a heal probe"
+    );
+    assert_eq!(
+        rival_probe::probe_budget(&record),
+        tuning::DHT_HOLDER_PROBE.min(heal),
+        "the read of a record has the budget of the DHT"
+    );
+    assert!(
+        rival_probe::probe_budget(&record) <= heal,
+        "a probe is over before the next heal tick"
+    );
 }
 
 /// **A holder that reads only its own addresses binds no prober.** The ask of a holder with no relay

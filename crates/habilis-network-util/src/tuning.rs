@@ -713,6 +713,15 @@ pub const POLL_LONG_MIN_CYCLE: Duration = Duration::from_secs(1);
 /// cadence).
 pub const HEAL_PROBE: Duration = Duration::from_secs(5);
 
+/// The budget of the probe of a holder that reads the record of the rendezvous id in the DHT, in
+/// place of [`HEAL_PROBE`]. A get of a long-lived DHT client ended in 4.4 to 4.8 s when it ended at
+/// all, and 14 of 17 gets of one run did not end in 5 s: each was cut and heard as no record, and the
+/// holder that read nothing for 4 minutes never saw the rival that served the same id. 12 s leaves
+/// room for the read (10 s, see `rival_probe`) and for the dial that follows, and stays under the
+/// default heal interval of 15 s, so at most one probe is outstanding (probe sites clamp to
+/// `heal_interval()`).
+pub const DHT_HOLDER_PROBE: Duration = Duration::from_secs(12);
+
 /// Probe budget for the resume-edge hard heal. Longer than
 /// `HEAL_PROBE` because a cold relay re-home after a freeze
 /// routinely exceeds the steady-state 5s; the path is rare so a probe

@@ -55,7 +55,16 @@ pub(crate) async fn read_record(
         }
         None
     };
-    time::timeout(wait, read).await.ok().flatten()
+    let record = time::timeout(wait, read).await;
+    if record.is_err() {
+        tracing::debug!(
+            target: "habilis_network::lookup",
+            id = %id.fmt_short(),
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "DHT record read timed out"
+        );
+    }
+    record.ok().flatten()
 }
 
 /// Wire the mainline-DHT address-lookup onto a bound endpoint. In iroh 1.0 the

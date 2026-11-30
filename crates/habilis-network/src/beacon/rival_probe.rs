@@ -16,7 +16,7 @@ use crate::lookup::{
 };
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
-use crate::util::tuning::{HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
+use crate::util::tuning::{DHT_HOLDER_PROBE, HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
 
 use super::{
     Cause, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr, rung_is_busy,
@@ -237,7 +237,7 @@ pub(crate) fn foreign_addresses(
 }
 
 /// Where a probe dials.
-enum Dial {
+pub(crate) enum Dial {
     /// An address that is known: the id with the relay rung of the beacon, or the id alone.
     At(EndpointAddr),
     /// The addresses that the record of the id in the DHT names, less `own`, the addresses of the
@@ -311,6 +311,17 @@ impl ProberSpec {
     }
 }
 
+/// The budget of the ask of a probe: the read of a record in the DHT has [`DHT_HOLDER_PROBE`], and
+/// the ask of an address has [`HEAL_PROBE`]. Clamped so at most one probe is outstanding per heal
+/// tick even when tests shorten the cadence below the probe cap.
+pub(crate) fn probe_budget(dial: &Dial) -> Duration {
+    let cap = match dial {
+        Dial::At(_) => HEAL_PROBE,
+        Dial::Record { .. } => DHT_HOLDER_PROBE,
+    };
+    cap.min(heal_interval())
+}
+
 /// The question of a probe: who serves the id at `dial`? The read of a record and the ask share
 /// one budget. `prober` holds the endpoint that the ask dials from. A probe that dials an address
 /// has it already. A probe that reads a record binds it only when the record names an address that
@@ -326,7 +337,9 @@ async fn ask_dial(
     let target = match dial {
         Dial::At(target) => target,
         Dial::Record { id, own, services } => {
-            let record = read_dht_record(&services, id, budget).await;
+            // A sixth of the budget stays for the bind of the prober and the ask that follow a record.
+            let read_wait = budget.saturating_sub(budget / 6);
+            let record = read_dht_record(&services, id, read_wait).await;
             match record_verdict(record, &own) {
                 Ok(foreign) => EndpointAddr::from_parts(id, foreign),
                 Err(answer) => return answer,
@@ -447,9 +460,7 @@ async fn spawn_ask(
     if ready.is_some() {
         tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), "rival probe endpoint built");
     }
-    // Clamped so at most one probe is outstanding per heal tick even when
-    // tests shorten the cadence below the probe cap.
-    let budget = HEAL_PROBE.min(heal_interval());
+    let budget = probe_budget(&dial);
     let (tx, rx) = oneshot::channel();
     let endpoints: Vec<Endpoint> = ready.iter().cloned().collect();
     let (cancel, cancelled) = oneshot::channel();
