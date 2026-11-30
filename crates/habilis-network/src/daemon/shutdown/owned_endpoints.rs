@@ -284,4 +284,96 @@ mod tests {
             );
         });
     }
+
+    /// Accepts a connection and holds it until the dialer closes it.
+    #[derive(Debug, Clone)]
+    struct Holds;
+
+    impl ProtocolHandler for Holds {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    /// **A close that runs past the bound is not cut in the middle.** `Router::shutdown` ends with
+    /// the close of the endpoint, and the task of the router aborts when the future of the shutdown
+    /// drops. iroh does not resume a close that began: `Endpoint::close` returns at once from then
+    /// on, and the endpoint never reaches `is_closed`. So a bound that cuts the shutdown in the
+    /// middle of the close leaves the endpoint half closed, and its drop logs `Endpoint dropped
+    /// without calling Endpoint::close`. The remote of this test cannot answer (its runtime is
+    /// frozen), so the close of the local endpoint takes longer than the bound.
+    #[test]
+    fn a_router_whose_endpoint_is_slow_to_close_ends_with_the_endpoint_closed() {
+        use std::{mem, thread};
+
+        use iroh::endpoint::presets;
+        use iroh::{Endpoint, RelayMode};
+        use tokio::runtime::{Builder, Runtime};
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::lifecycle",
+                "router shutdown did not end",
+            );
+            let endpoint = build_endpoint(
+                &LookupOpts::loopback(),
+                None,
+                None,
+                Vec::new(),
+                TransportHandles::default(),
+            )
+            .await
+            .expect("a loopback endpoint");
+            let router = Router::builder(endpoint.clone())
+                .accept(b"habilis-test/holds/1", Holds)
+                .spawn();
+            let frozen: Runtime = Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("a runtime for the remote");
+            let local_addr = endpoint.addr();
+            let (remote, connection) = frozen
+                .spawn(async move {
+                    let remote: Endpoint = Endpoint::builder(presets::Minimal)
+                        .relay_mode(RelayMode::Disabled)
+                        .bind()
+                        .await
+                        .expect("bind a remote");
+                    let connection = remote
+                        .connect(local_addr, b"habilis-test/holds/1")
+                        .await
+                        .expect("connect");
+                    (remote, connection)
+                })
+                .await
+                .expect("the remote connects");
+            frozen.spawn(async {
+                thread::sleep(Duration::from_secs(40));
+            });
+            time::sleep(Duration::from_millis(200)).await;
+            // The remote and its runtime stay as they are for the rest of the process: no close of
+            // the remote is wanted, and its drop would log an ERROR of its own.
+            mem::forget((remote, connection, frozen));
+            let owned = OwnedEndpoints {
+                router,
+                owner: EndpointOwner::Engine,
+                #[cfg(feature = "multihop")]
+                multihop: None,
+            };
+
+            owned
+                .close_within(CloseBounds {
+                    router: Duration::from_millis(20),
+                    endpoint: Duration::from_secs(10),
+                })
+                .await;
+
+            assert!(
+                endpoint.is_closed(),
+                "the bound cut the close of the endpoint in the middle, and the endpoint was left half closed"
+            );
+        });
+    }
 }
