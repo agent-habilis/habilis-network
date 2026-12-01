@@ -190,12 +190,7 @@ pub(crate) async fn handle_gossip_event(
             if is_rendezvous {
                 rendezvous_neighbor_down(state, context, node_id);
             } else {
-                state.unlink(node_id);
-                let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
-                state.plan_regraft_on_link_loss(node_id, Instant::now(), spread);
-                if let Some(address) = state.relay_race_on_link_loss(node_id, Instant::now()) {
-                    webrtc::negotiate_session::negotiate_session(state, context, node_id, address);
-                }
+                peer_neighbor_down(state, context, node_id).await;
             }
             if arms_reclaim(
                 is_rendezvous && !state.rendezvous_flags.contains(&RendezvousFlag::Released),
@@ -288,6 +283,28 @@ fn rendezvous_neighbor_down(
     // saved interval halves the relink cycle a beacon shed costs
     // a webrtc-shaped peer.
     webrtc::rendezvous::offer_rendezvous_off_tick(state, context);
+}
+
+/// A non-rendezvous gossip neighbor went down. If it already sent a confirmed goodbye while its
+/// link was draining, finish teardown and call `leave_peers` immediately; otherwise plan regraft
+/// and relay-race recovery as usual.
+async fn peer_neighbor_down(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    node_id: iroh::EndpointId,
+) {
+    state.unlink(node_id);
+    if state.departed_endpoints.remove(&node_id) && !state.endpoint_is_bound(node_id) {
+        state.orphaned_endpoints.remove(&node_id);
+        state.drop_departed_endpoint_state(node_id);
+        lifecycle::end_departed_endpoint(state, context, node_id).await;
+    } else {
+        let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+        state.plan_regraft_on_link_loss(node_id, Instant::now(), spread);
+        if let Some(address) = state.relay_race_on_link_loss(node_id, Instant::now()) {
+            webrtc::negotiate_session::negotiate_session(state, context, node_id, address);
+        }
+    }
 }
 
 /// Whether a `NeighborDown` should arm the fast reclaim burst — the

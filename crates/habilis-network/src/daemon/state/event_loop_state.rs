@@ -569,6 +569,10 @@ pub struct EventLoopState {
     /// the link is gone and no nickname binds the endpoint. Bounded by `linked_endpoints`: an entry
     /// leaves at the first sweep that sees no link.
     pub(crate) orphaned_endpoints: BoundedFifoSet<EndpointId>,
+    /// Endpoints whose peer sent a confirmed goodbye (`Left` / `Replaced`) while their gossip link
+    /// was still draining (`LEFT_PROPAGATION`). When `NeighborDown` lands, these endpoints finish
+    /// teardown and call `leave_peers` immediately rather than waiting for the 60s sweep tick.
+    pub(crate) departed_endpoints: BoundedFifoSet<EndpointId>,
     /// When `linked_endpoints` last became empty, `None` while it holds a link. The census warns
     /// of a silent partition only when this gap outlasts a heal: see
     /// [`Self::silent_partition_due`].
@@ -1106,6 +1110,7 @@ impl EventLoopState {
         Self {
             linked_endpoints: HashSet::new(),
             orphaned_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
+            departed_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
             zero_links_since: None,
             direct: HashMap::new(),
             relay_transport: transport::PayloadPath::DirectOnly,
@@ -1796,6 +1801,24 @@ impl EventLoopState {
         } else {
             self.teardown_pending.insert(endpoint);
         }
+    }
+
+    /// Clear reconnect state for an endpoint whose peer sent a confirmed goodbye (`Signed` or
+    /// `Replaced`). Runs immediately on `Left` even while the gossip link is still draining
+    /// (`LEFT_PROPAGATION`), so `NeighborDown` 500ms later cannot regraft or relay-race back to
+    /// the dead endpoint, and `heal::rebridge_known` will not re-dial it.
+    pub(crate) fn clear_departed_reconnect_state(&mut self, endpoint: EndpointId) {
+        self.known_endpoints.remove(&endpoint);
+        self.direct.remove(&endpoint);
+        self.regraft_at.remove(&endpoint);
+        self.address_book.remove_endpoint_info(endpoint);
+        self.unicast_pool.forget_addr(endpoint);
+    }
+
+    /// Drop sync state for an endpoint whose confirmed departure finished on `NeighborDown`,
+    /// without queuing it in `teardown_pending` (the caller tears down its pool immediately).
+    pub(crate) fn drop_departed_endpoint_state(&mut self, endpoint: EndpointId) {
+        self.drop_endpoint_state(endpoint);
     }
 
     /// The state of `endpoint` that sync code can drop: its address, backoff, proof, rival flag, direct path, path

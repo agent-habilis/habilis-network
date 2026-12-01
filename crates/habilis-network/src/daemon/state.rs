@@ -4581,4 +4581,60 @@ mod tests {
             "the member key as hex"
         );
     }
+
+    /// A confirmed departure (`Left` / `Replaced`) clears reconnect state immediately even while the
+    /// gossip link is still draining, so `NeighborDown` 500ms later cannot regraft or relay-race
+    /// back to the dead endpoint. A quiet silence prune (`release_unbound_endpoint`) keeps
+    /// `known_endpoints` intact for partition recovery.
+    #[test]
+    fn a_confirmed_departure_clears_reconnect_state_while_linked_and_a_quiet_prune_keeps_known_endpoints()
+     {
+        use iroh::{EndpointAddr, TransportAddr};
+        use std::net::SocketAddr;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        let peer = endpoint_id(7);
+        let socket: SocketAddr = "127.0.0.1:4242".parse().expect("valid address");
+        let address = EndpointAddr::from_parts(peer, [TransportAddr::Ip(socket)]);
+        let mut state = two_link_node();
+        state.known_endpoints.insert(peer);
+        state.linked_endpoints.insert(peer);
+        state.direct.insert(peer, DirectState::Direct);
+        state.address_book.add_endpoint_info(address);
+
+        state.release_unbound_endpoint(peer);
+        assert!(
+            state.known_endpoints.contains(&peer),
+            "a quiet prune of a linked peer keeps known_endpoints for partition recovery"
+        );
+        assert!(
+            state.direct.contains_key(&peer),
+            "a quiet prune of a linked peer keeps direct state for regraft on link loss"
+        );
+
+        state.clear_departed_reconnect_state(peer);
+        assert!(
+            !state.known_endpoints.contains(&peer),
+            "a confirmed departure drops the endpoint from known_endpoints"
+        );
+        assert!(
+            !state.direct.contains_key(&peer),
+            "a confirmed departure drops direct state"
+        );
+        assert!(
+            state.address_book.get_endpoint_info(peer).is_none(),
+            "a confirmed departure removes the address book entry"
+        );
+
+        state.unlink(peer);
+        assert!(
+            !state.plan_regraft_on_link_loss(peer, now, 0.0),
+            "NeighborDown after confirmed departure must not plan a regraft"
+        );
+        assert!(
+            state.relay_race_on_link_loss(peer, now).is_none(),
+            "NeighborDown after confirmed departure must not start a relay race"
+        );
+    }
 }
