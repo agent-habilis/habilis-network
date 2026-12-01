@@ -29,22 +29,79 @@ const SUBSYSTEMS: &str = concat!(
 pub fn log_filter(consumer_pins: &str) -> tracing_subscriber::EnvFilter {
     use tracing_subscriber::EnvFilter;
     EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        let base = if cfg!(debug_assertions) {
-            "info,noq_proto::connection=off"
-        } else {
-            "error,noq_proto::connection=off,mainline::rpc=off"
-        };
-        let mut directives = format!("{base},{SUBSYSTEMS}");
-        if !consumer_pins.is_empty() {
-            directives.push(',');
-            directives.push_str(consumer_pins);
-        }
-        EnvFilter::new(directives)
+        EnvFilter::new(default_directives(!cfg!(debug_assertions), consumer_pins))
     })
+}
+
+/// The directives of one profile: its base level, the pinned subsystems, then the consumer pins.
+/// A function of the profile, so that a debug build can test the directives of a release build.
+#[cfg(feature = "host")]
+fn default_directives(release: bool, consumer_pins: &str) -> String {
+    let base = if release {
+        "error,noq_proto::connection=off,mainline::rpc=off"
+    } else {
+        "info,noq_proto::connection=off"
+    };
+    let mut directives = format!("{base},{SUBSYSTEMS}");
+    if !consumer_pins.is_empty() {
+        directives.push(',');
+        directives.push_str(consumer_pins);
+    }
+    directives
 }
 
 #[cfg(all(test, feature = "host"))]
 mod tests {
+    use std::cell::RefCell;
+
+    use tracing::{Event, Subscriber, subscriber};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::{EnvFilter, Layer};
+
+    thread_local! {
+        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records the target of each event that the filter lets through.
+    struct Targets;
+
+    impl<Sub: Subscriber> Layer<Sub> for Targets {
+        fn on_event(&self, event: &Event<'_>, _context: Context<'_, Sub>) {
+            SEEN.with_borrow_mut(|seen| seen.push(event.metadata().target().to_owned()));
+        }
+    }
+
+    /// The targets of the events that `emit` logs and `directives` lets through, in order.
+    fn targets_seen(directives: &str, emit: impl FnOnce()) -> Vec<String> {
+        SEEN.with_borrow_mut(Vec::clear);
+        let stack = tracing_subscriber::registry()
+            .with(EnvFilter::new(directives))
+            .with(Targets);
+        subscriber::with_default(stack, emit);
+        SEEN.take()
+    }
+
+    /// `n0_mainline` logs one ERROR when the routing table stays empty after a bootstrap. That
+    /// depends on the network of the host, not on our code, and it is one `error!` in
+    /// `n0_mainline::core`. The release default drops it. It keeps every other error: an error
+    /// of another `n0_mainline` module and an error of ours.
+    #[test]
+    fn the_release_default_drops_the_dht_bootstrap_error_and_keeps_other_errors() {
+        let directives = super::default_directives(true, "");
+
+        let seen = targets_seen(&directives, || {
+            tracing::error!(target: "n0_mainline::core", "Could not bootstrap the routing table");
+            tracing::error!(target: "n0_mainline::actor::socket", "an error of another module");
+            tracing::error!(target: "habilis_network::lookup", "an error of ours");
+        });
+
+        assert_eq!(
+            seen,
+            ["n0_mainline::actor::socket", "habilis_network::lookup"],
+            "the release default must drop the bootstrap error of n0_mainline::core, and only it"
+        );
+    }
+
     /// A release build drops every line below `error` unless its target is pinned, so the blob
     /// eviction warning is pinned like the other subsystems.
     #[test]
