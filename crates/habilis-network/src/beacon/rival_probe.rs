@@ -49,6 +49,151 @@ pub(crate) enum ProbePurpose {
     OfHolder,
 }
 
+/// A single long-lived dialer endpoint reused across steady-state [`ProbePurpose::OfHolder`]
+/// probes. Keeping one endpoint avoids binding and closing hundreds of throwaway endpoints during
+/// multi-hour runs, while retiring it on any relay rung change or non-`Ours` verdict prevents
+/// stale per-id QUIC state from sticking across failovers.
+#[derive(Debug, Default)]
+pub(crate) struct HolderProber {
+    rung: Option<RelayUrl>,
+    endpoint: Option<Endpoint>,
+    pending: Option<oneshot::Receiver<(Option<RelayUrl>, Endpoint)>>,
+}
+
+/// What [`HolderProber::prepare`] hands to a holder probe task: either a cached endpoint to reuse,
+/// or a channel to send back a freshly bound healthy endpoint.
+pub(crate) enum ProberSlot {
+    Reused(Endpoint),
+    Bind(oneshot::Sender<(Option<RelayUrl>, Endpoint)>),
+}
+
+impl HolderProber {
+    /// Prepare a holder probe for `rung`: return [`ProberSlot::Reused`] when the cached endpoint
+    /// matches `rung`, or [`ProberSlot::Bind`] so the off-loop probe task can hand a healthy newly
+    /// bound endpoint back without stalling the event loop.
+    pub(crate) fn prepare(
+        &mut self,
+        rung: Option<&RelayUrl>,
+        closes: &mut Vec<oneshot::Receiver<()>>,
+    ) -> ProberSlot {
+        if let Some(reused) = self.for_rung(rung, closes) {
+            return ProberSlot::Reused(reused);
+        }
+        self.drain_pending(closes);
+        let (tx, rx) = oneshot::channel();
+        self.pending = Some(rx);
+        ProberSlot::Bind(tx)
+    }
+
+    /// Return the cached endpoint if it was bound for `rung`, or retire it into `closes` if the
+    /// relay rung changed.
+    pub(crate) fn for_rung(
+        &mut self,
+        rung: Option<&RelayUrl>,
+        closes: &mut Vec<oneshot::Receiver<()>>,
+    ) -> Option<Endpoint> {
+        prune_finished_closes(closes);
+        if self.endpoint.is_some() && self.rung.as_ref() != rung {
+            self.retire(closes);
+        }
+        self.endpoint.clone()
+    }
+
+    /// Cache `endpoint` for `rung`, retiring any previous endpoint into `closes`.
+    pub(crate) fn store(
+        &mut self,
+        rung: Option<RelayUrl>,
+        endpoint: Endpoint,
+        closes: &mut Vec<oneshot::Receiver<()>>,
+    ) {
+        prune_finished_closes(closes);
+        if let Some(previous) = self.endpoint.replace(endpoint) {
+            closes.push(super::rendezvous::spawn_bounded_close(
+                RENDEZVOUS_CLOSE,
+                async move {
+                    previous.close().await;
+                },
+            ));
+        }
+        self.rung = rung;
+    }
+
+    /// Adopt the newly bound endpoint handed back by a healthy (`WhoAnswer::Ours`) holder probe if
+    /// its relay rung still matches `expected`; otherwise close it bounded in the background.
+    pub(crate) fn accept_pending(
+        &mut self,
+        expected: Option<&RelayUrl>,
+        closes: &mut Vec<oneshot::Receiver<()>>,
+    ) {
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        if let Ok((rung, endpoint)) = pending.try_recv() {
+            if rung.as_ref() == expected {
+                self.store(rung, endpoint, closes);
+            } else {
+                prune_finished_closes(closes);
+                closes.push(super::rendezvous::spawn_bounded_close(
+                    RENDEZVOUS_CLOSE,
+                    async move {
+                        endpoint.close().await;
+                    },
+                ));
+            }
+        }
+    }
+
+    /// Close the cached endpoint (and any pending newly bound endpoint) in the background, bounded
+    /// by [`RENDEZVOUS_CLOSE`], so the next holder probe starts with a fresh endpoint.
+    pub(crate) fn retire(&mut self, closes: &mut Vec<oneshot::Receiver<()>>) {
+        prune_finished_closes(closes);
+        self.drain_pending(closes);
+        self.rung = None;
+        if let Some(previous) = self.endpoint.take() {
+            closes.push(super::rendezvous::spawn_bounded_close(
+                RENDEZVOUS_CLOSE,
+                async move {
+                    previous.close().await;
+                },
+            ));
+        }
+    }
+
+    /// Gracefully close the cached endpoint (and any pending newly bound endpoint) on shutdown,
+    /// bounded by [`RENDEZVOUS_CLOSE`].
+    pub(crate) async fn close(&mut self) {
+        self.rung = None;
+        let cached = self.endpoint.take();
+        let pending = self.pending.take();
+        if let Some(endpoint) = cached {
+            await_close(RENDEZVOUS_CLOSE, "holder-probe endpoint", endpoint.close()).await;
+        }
+        if let Some(mut rx) = pending
+            && let Ok((_, endpoint)) = rx.try_recv()
+        {
+            await_close(RENDEZVOUS_CLOSE, "holder-probe endpoint", endpoint.close()).await;
+        }
+    }
+
+    fn drain_pending(&mut self, closes: &mut Vec<oneshot::Receiver<()>>) {
+        if let Some(mut rx) = self.pending.take()
+            && let Ok((_, endpoint)) = rx.try_recv()
+        {
+            closes.push(super::rendezvous::spawn_bounded_close(
+                RENDEZVOUS_CLOSE,
+                async move {
+                    endpoint.close().await;
+                },
+            ));
+        }
+    }
+}
+
+fn prune_finished_closes(closes: &mut Vec<oneshot::Receiver<()>>) {
+    closes
+        .retain_mut(|closed| matches!(closed.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+}
+
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct RivalProbe {
@@ -215,7 +360,15 @@ pub(crate) async fn spawn_rival_probe(
             });
         }
     };
-    spawn_ask(params, node, Dial::At(target), ProbePurpose::BeforeClaim).await
+    spawn_ask(
+        params,
+        node,
+        Dial::At(target),
+        ProbePurpose::BeforeClaim,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Whether the holder of a public rendezvous has a way to ask who serves it: the relay rung that its
@@ -294,9 +447,16 @@ struct ProberSpec {
 
 impl ProberSpec {
     fn of(params: &RendezvousParams, purpose: ProbePurpose) -> Self {
+        let mut options = params.bind_options;
+        // A holder probe on a relay rung must traverse the relay on every probe: keeping IP
+        // transports enabled lets `MagicSock` cache our own beacon's local UDP address via
+        // `ADD_ADDRESS` during probe 1, blinding subsequent reused probes to a rival on the relay.
+        if purpose == ProbePurpose::OfHolder && params.bootstrap_relay.is_some() {
+            options.udp = false;
+        }
         Self {
             lookups: beacon_lookups(params),
-            options: params.bind_options,
+            options,
             role: prober_role(purpose),
         }
     }
@@ -372,11 +532,26 @@ async fn ask_dial(
 /// lookups of its beacon, and asks the address of the record that is not in `own`, the addresses of
 /// that beacon. `None` for a private ladder, and when there is nothing to ask (see
 /// [`holder_can_ask`]).
+#[cfg(test)]
 pub(crate) async fn spawn_holder_probe(
     params: &RendezvousParams,
     node: EndpointId,
     own: BTreeSet<TransportAddr>,
     services: AddressLookupServices,
+) -> Option<RivalProbe> {
+    spawn_holder_probe_with(params, node, own, services, None).await
+}
+
+/// [`spawn_holder_probe`] with an optional [`ProberSlot`] owned by [`HolderProber`]. When
+/// `Some(ProberSlot::Reused(endpoint))`, no new endpoint is bound and the probe task leaves the
+/// endpoint open; when `Some(ProberSlot::Bind(tx))`, the task binds off-loop and sends a healthy
+/// (`WhoAnswer::Ours`) endpoint back on `tx`.
+pub(crate) async fn spawn_holder_probe_with(
+    params: &RendezvousParams,
+    node: EndpointId,
+    own: BTreeSet<TransportAddr>,
+    services: AddressLookupServices,
+    slot: Option<ProberSlot>,
 ) -> Option<RivalProbe> {
     if !params.bind_ports.is_empty()
         || !holder_can_ask(params.bootstrap_relay.as_ref(), &params.lookups)
@@ -391,21 +566,20 @@ pub(crate) async fn spawn_holder_probe(
             services,
         },
     };
-    spawn_ask(params, node, dial, ProbePurpose::OfHolder).await
-}
-
-/// A probe whose answer is known at once: no dial, nothing to close.
-fn resolved(answer: WhoAnswer, purpose: ProbePurpose) -> RivalProbe {
-    let (tx, rx) = oneshot::channel();
-    // The receiver is held below; this send cannot fail.
-    let _ = tx.send(answer);
-    RivalProbe {
-        rx,
-        task: task::spawn(async {}),
-        endpoints: Vec::new(),
-        cancel: None,
-        purpose,
-    }
+    let (reused, prober_tx) = match slot {
+        Some(ProberSlot::Reused(endpoint)) => (Some(endpoint), None),
+        Some(ProberSlot::Bind(tx)) => (None, Some(tx)),
+        None => (None, None),
+    };
+    spawn_ask(
+        params,
+        node,
+        dial,
+        ProbePurpose::OfHolder,
+        reused,
+        prober_tx,
+    )
+    .await
 }
 
 /// The role of the prober of a probe. A probe of a holder dials an address that it names, so its prober
@@ -429,40 +603,48 @@ pub(crate) async fn build_prober(
     ProberSpec::of(params, purpose).bind().await
 }
 
-/// The ask of a probe on its own task, from a throwaway endpoint.
+/// The ask of a probe on its own task, from a throwaway or reused endpoint.
 async fn spawn_ask(
     params: &RendezvousParams,
     node: EndpointId,
     dial: Dial,
     purpose: ProbePurpose,
+    reused: Option<Endpoint>,
+    prober_tx: Option<oneshot::Sender<(Option<RelayUrl>, Endpoint)>>,
 ) -> Option<RivalProbe> {
     use tracing::Instrument as _;
     let spec = ProberSpec::of(params, purpose);
-    // An address is dialed at once, so its prober is bound here. A record is read first, and the task
-    // binds the prober only for a foreign address.
-    let ready = match dial {
-        Dial::At(_) => match spec.bind().await {
-            Ok(prober) => Some(prober),
-            Err(error) => {
-                tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), %error, "rival probe endpoint build failed; next tick retries");
-                // A holder whose prober never binds must not probe nothing in silence: the contest
-                // hears `Unknown`, and 3 of them in a row make it claim again.
-                return (purpose == ProbePurpose::OfHolder).then(|| {
-                    resolved(
-                        WhoAnswer::Unknown(Cause::ProberNotBound),
-                        ProbePurpose::OfHolder,
-                    )
-                });
-            }
-        },
-        Dial::Record { .. } => None,
+    let rung = params.bootstrap_relay.clone();
+    let is_reused = reused.is_some();
+    // When reusing a holder prober, no endpoint is bound here. For a fresh `OfHolder` probe, bind
+    // lazily inside the spawned task so the event loop never stalls on endpoint bind. For a
+    // `BeforeClaim` probe with `Dial::At`, keep binding here so `endpoints` holds it for drop/close.
+    let ready = if let Some(endpoint) = reused {
+        Some(endpoint)
+    } else if purpose == ProbePurpose::OfHolder {
+        None
+    } else {
+        match dial {
+            Dial::At(_) => match spec.bind().await {
+                Ok(prober) => Some(prober),
+                Err(error) => {
+                    tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), %error, "rival probe endpoint build failed; next tick retries");
+                    return None;
+                }
+            },
+            Dial::Record { .. } => None,
+        }
     };
-    if ready.is_some() {
+    if ready.is_some() && !is_reused {
         tracing::debug!(target: "habilis_network::beacon", node = %node.fmt_short(), "rival probe endpoint built");
     }
     let budget = probe_budget(&dial);
     let (tx, rx) = oneshot::channel();
-    let endpoints: Vec<Endpoint> = ready.iter().cloned().collect();
+    let endpoints: Vec<Endpoint> = if is_reused {
+        Vec::new()
+    } else {
+        ready.iter().cloned().collect()
+    };
     let (cancel, cancelled) = oneshot::channel();
     // The span names the member that probes, so the `connect-probe finished` line of `lookup`,
     // which knows only the throwaway prober, carries it too.
@@ -474,16 +656,27 @@ async fn spawn_ask(
     let task = task::spawn(
         async move {
             let mut prober = ready;
-            let answer = tokio::select! {
-                answer = ask_dial(&spec, &mut prober, dial, node, budget) => answer,
-                // A departure: no one will read the verdict, but the endpoint
+            let (answer, was_cancelled) = tokio::select! {
+                answer = ask_dial(&spec, &mut prober, dial, node, budget) => (answer, false),
+                // A departure: no one will read the verdict, but a newly bound endpoint
                 // must still close below.
-                _ = cancelled => WhoAnswer::Reached(Cause::Cancelled),
+                _ = cancelled => (WhoAnswer::Reached(Cause::Cancelled), true),
             };
-            if let Some(prober) = prober {
-                prober.close().await;
+            if is_reused {
+                // Owned by `HolderProber` on the event loop; leave open.
+            } else if !was_cancelled
+                && purpose == ProbePurpose::OfHolder
+                && answer == WhoAnswer::Ours
+                && let Some(prober_tx) = prober_tx
+                && let Some(bound) = prober.take()
+            {
+                if let Err((_, bound)) = prober_tx.send((rung, bound)) {
+                    bound.close().await;
+                }
+            } else if let Some(bound) = prober.take() {
+                bound.close().await;
             }
-            // The slot of the probe stays taken until the verdict is read, so the close comes first:
+            // The slot of the probe stays taken until the verdict is read, so any close comes first:
             // no second throwaway endpoint lives beside one that is still closing.
             // A closed receiver means the loop moved on (departure, or the
             // beacon arrived another way); the verdict is simply stale.

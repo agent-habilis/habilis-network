@@ -53,6 +53,7 @@ use crate::util::tuning;
 pub(super) async fn release_rendezvous(
     rendezvous: &mut Option<beacon::Rendezvous>,
     probe: &mut Option<beacon::RivalProbe>,
+    holder_prober: &mut beacon::HolderProber,
     rung_probe: &mut Option<lookup::StoppableTask>,
     rungs: &mut beacon::RungWatch,
     owned: super::shutdown::OwnedEndpoints,
@@ -73,6 +74,7 @@ pub(super) async fn release_rendezvous(
             if let Some(probe) = probe {
                 probe.abort_and_close().await;
             }
+            holder_prober.close().await;
         },
         rungs.finish(),
         owned.close(),
@@ -526,6 +528,8 @@ pub(super) async fn start_holder_probe_if_due(
     arm: &CohostArm<'_>,
     rendezvous: Option<&beacon::Rendezvous>,
     probe: &mut Option<beacon::RivalProbe>,
+    holder_prober: &mut beacon::HolderProber,
+    prober_closes: &mut Vec<oneshot::Receiver<()>>,
     node: EndpointId,
 ) {
     let Some(rendezvous) = rendezvous else {
@@ -544,7 +548,10 @@ pub(super) async fn start_holder_probe_if_due(
     let own = rendezvous.endpoint.addr().addrs;
     // The lookups of an endpoint can be read until it closes: a closed beacon has no ask to make.
     if let Ok(services) = rendezvous.endpoint.address_lookup() {
-        *probe = beacon::spawn_holder_probe(arm.params, node, own, services.clone()).await;
+        let slot = holder_prober.prepare(arm.params.bootstrap_relay.as_ref(), prober_closes);
+        *probe =
+            beacon::spawn_holder_probe_with(arm.params, node, own, services.clone(), Some(slot))
+                .await;
     }
 }
 

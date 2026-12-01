@@ -990,6 +990,7 @@ struct Loop<'node, Driver: NodeDriver> {
     intervals: MaintenanceIntervals,
     rendezvous: Option<beacon::Rendezvous>,
     rival_probe: Option<beacon::RivalProbe>,
+    holder_prober: beacon::HolderProber,
     rendezvous_params: beacon::RendezvousParams,
     rung_rx: mpsc::UnboundedReceiver<lookup::RungDecision>,
     rung_probe: Option<lookup::StoppableTask>,
@@ -1031,6 +1032,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         release_rendezvous(
             &mut self.rendezvous,
             &mut self.rival_probe,
+            &mut self.holder_prober,
             &mut self.rung_probe,
             &mut self.state.rungs,
             self.owned,
@@ -1083,6 +1085,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::HostsRendezvous);
+            self.holder_prober.retire(&mut self.prober_closes);
         }
         // A member that links to our beacon and that we do not know is a sign of another group.
         if let Some(held) = self.rendezvous.as_mut() {
@@ -1430,6 +1433,14 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             }
             beacon::ProbePurpose::OfHolder => {
                 self.state.idle.ext.holder_ask += 1;
+                if answer == beacon::WhoAnswer::Ours {
+                    self.holder_prober.accept_pending(
+                        self.rendezvous_params.bootstrap_relay.as_ref(),
+                        &mut self.prober_closes,
+                    );
+                } else {
+                    self.holder_prober.retire(&mut self.prober_closes);
+                }
                 let context = self.parts.handler_ctx(&self.sender);
                 let arm = CohostArm {
                     policy: self.cohost,
@@ -1581,6 +1592,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             &arm,
             self.rendezvous.as_ref(),
             &mut self.rival_probe,
+            &mut self.holder_prober,
+            &mut self.prober_closes,
             context.endpoint.id(),
         )
         .await;
@@ -1779,6 +1792,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         intervals,
         rendezvous,
         rival_probe,
+        holder_prober: beacon::HolderProber::default(),
         rendezvous_params,
         rung_rx,
         rung_probe,

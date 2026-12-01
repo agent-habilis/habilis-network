@@ -3682,3 +3682,159 @@ fn booked_rungs(book: &memory::MemoryLookup, id: EndpointId) -> Vec<u16> {
     };
     info.ip_addrs().map(net::SocketAddr::port).collect()
 }
+
+/// A holder prober reuses one endpoint while the relay rung is unchanged, retires it cleanly when
+/// the rung changes, and closes cleanly on shutdown without dropping an open endpoint.
+#[cfg(feature = "host")]
+#[test]
+fn a_holder_prober_reuses_one_endpoint_across_probes_and_closes_on_retire() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let errors = testing::errors_through_runtime_drop(async {
+        let params = public_params();
+        let endpoint = rival_probe::build_prober(&params, ProbePurpose::OfHolder)
+            .await
+            .expect("build prober");
+        let id = endpoint.id();
+        let mut prober = super::HolderProber::default();
+        let mut closes = Vec::new();
+
+        prober.store(None, endpoint, &mut closes);
+        assert!(closes.is_empty(), "first store closes nothing");
+        let first = prober
+            .for_rung(None, &mut closes)
+            .expect("reused endpoint is returned for matching rung");
+        assert_eq!(first.id(), id, "same endpoint id on reuse");
+        let second = prober
+            .for_rung(None, &mut closes)
+            .expect("reused endpoint stays available across probes");
+        assert_eq!(second.id(), id, "same endpoint id on second reuse");
+        drop((first, second));
+
+        let other_rung: iroh::RelayUrl = "https://relay.example.com/"
+            .parse()
+            .expect("valid relay url");
+        assert!(
+            prober.for_rung(Some(&other_rung), &mut closes).is_none(),
+            "rung change retires the cached endpoint"
+        );
+        assert_eq!(closes.len(), 1, "retired endpoint close is queued");
+        for closed in closes {
+            let _ = closed.await;
+        }
+        prober.close().await;
+    });
+    assert!(
+        !errors.contains("Endpoint dropped without calling"),
+        "a holder prober endpoint reached runtime drop open:\n{errors}"
+    );
+}
+
+/// **A reused holder prober must still see a rival that claimed the rendezvous on the relay.**
+/// If the reused prober kept IP transports enabled, probe 1's hole-punching would cache our own
+/// beacon's local UDP address in `MagicSock` and probe 2 would answer `Ours` over localhost UDP
+/// instead of traversing the relay to the rival.
+#[cfg(feature = "host")]
+#[test]
+fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+
+    ::habilis_network_test_tracing::run_multi_thread(
+        ::habilis_network_test_tracing::init(),
+        4,
+        async {
+            // Beacon B intentionally displaces Beacon A's session on the relay.
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh::socket::transports::relay::actor",
+                "Another endpoint connected with the same endpoint id",
+            );
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let mut params = public_params();
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.bootstrap_relay = Some(relay.clone());
+
+            let peer_a = loopback_endpoint().await;
+            let book_a = lookup::address_book(&peer_a);
+            let mut beacon_a = None;
+            assert!(
+                claim::claim(&params, &peer_a, &book_a, &mut beacon_a).await,
+                "beacon A claims the rendezvous on the relay"
+            );
+            let Some(ref held_a) = beacon_a else {
+                panic!("beacon A was claimed");
+            };
+            let _ =
+                n0future_time::timeout(std_Duration::from_secs(5), held_a.endpoint.online()).await;
+            let lookups_a = held_a.endpoint.address_lookup().expect("beacon A lookups");
+            let services_a: AddressLookupServices = lookups_a.clone();
+            let own_a = held_a.endpoint.addr().addrs;
+
+            // Probe 1 via HolderProber: binds endpoint, sees Beacon A (`Ours`), caches it.
+            let mut holder_prober = super::HolderProber::default();
+            let mut closes = Vec::new();
+            let slot_1 = holder_prober.prepare(params.bootstrap_relay.as_ref(), &mut closes);
+            let mut probe_1 = super::spawn_holder_probe_with(
+                &params,
+                peer_a.id(),
+                own_a.clone(),
+                services_a.clone(),
+                Some(slot_1),
+            )
+            .await;
+            let (_, answer_1) = super::probe_outcome(&mut probe_1).await;
+            assert_eq!(answer_1, WhoAnswer::Ours, "probe 1 sees beacon A as Ours");
+            holder_prober.accept_pending(params.bootstrap_relay.as_ref(), &mut closes);
+            assert!(
+                holder_prober
+                    .for_rung(params.bootstrap_relay.as_ref(), &mut closes)
+                    .is_some(),
+                "probe 1 cached the reusable prober endpoint"
+            );
+
+            // Now Beacon B claims the same rendezvous id on the same relay (taking over the relay slot).
+            let peer_b = loopback_endpoint().await;
+            let book_b = lookup::address_book(&peer_b);
+            let mut beacon_b = None;
+            assert!(
+                claim::claim(&params, &peer_b, &book_b, &mut beacon_b).await,
+                "beacon B claims the rendezvous on the same relay"
+            );
+            let Some(ref held_b) = beacon_b else {
+                panic!("beacon B was claimed");
+            };
+            let _ =
+                n0future_time::timeout(std_Duration::from_secs(5), held_b.endpoint.online()).await;
+
+            // Probe 2 reusing the cached HolderProber MUST traverse the relay and see Rival(peer_b).
+            let slot_2 = holder_prober.prepare(params.bootstrap_relay.as_ref(), &mut closes);
+            let mut probe_2 = super::spawn_holder_probe_with(
+                &params,
+                peer_a.id(),
+                own_a,
+                services_a,
+                Some(slot_2),
+            )
+            .await;
+            let (_, answer_2) = super::probe_outcome(&mut probe_2).await;
+
+            holder_prober.close().await;
+            for closed in closes {
+                let _ = closed.await;
+            }
+            if let Some(beacon) = beacon_a.take() {
+                beacon.shed_and_wait().await;
+            }
+            if let Some(beacon) = beacon_b.take() {
+                beacon.shed_and_wait().await;
+            }
+            peer_a.close().await;
+            peer_b.close().await;
+
+            assert_eq!(
+                answer_2,
+                WhoAnswer::Rival(peer_b.id()),
+                "reused holder prober must see the rival on the relay, not our own cached local UDP"
+            );
+        },
+    );
+}
