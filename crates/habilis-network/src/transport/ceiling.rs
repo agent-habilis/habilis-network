@@ -356,7 +356,7 @@ impl Ceiling {
     /// A `WebRTC` session that `peer` offered to us. Below the ceiling it is a unit. At the
     /// ceiling it is accepted and takes no unit, and nobody is evicted for it before `2C`.
     pub(crate) fn register_inbound_session(&mut self, peer: EndpointId, now: Instant) -> Admission {
-        let already = self.entries.get(&peer).is_some_and(Entry::held);
+        let already = self.holds(peer);
         let reserved_by_others: usize =
             self.reserved.iter().filter(|other| **other != peer).count();
         let full = self.units() + reserved_by_others >= self.cap;
@@ -474,7 +474,7 @@ impl Ceiling {
     /// A unicast connection that `peer` opened to us. Below the ceiling it is a unit. At the
     /// ceiling it is accepted and takes no unit, and nobody is evicted for it before `2C`.
     pub(crate) fn register_inbound(&mut self, peer: EndpointId, now: Instant) -> Admission {
-        let already = self.entries.get(&peer).is_some_and(Entry::held);
+        let already = self.holds(peer);
         let reserved_by_others: usize =
             self.reserved.iter().filter(|other| **other != peer).count();
         let full = self.units() + reserved_by_others >= self.cap;
