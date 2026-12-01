@@ -364,7 +364,19 @@ pub(super) async fn send_unicast(
     pool: &UnicastPool,
     route: impl FnOnce() -> Option<iroh::TransportAddr>,
 ) -> Result<Delivered> {
-    let warm = pool.send_if_warm(eid, bytes.clone().into_bytes()).await;
+    let mut route = Some(route);
+    // A demoted over-ceiling direct connection must not stay warm once a multihop route exists:
+    // skip the warm path so the planned dial pins the peer and replaces the direct connection.
+    let demoted_route = if pool.is_demoted_outbound(eid) {
+        route.take().and_then(|get| get())
+    } else {
+        None
+    };
+    let warm = if demoted_route.is_some() {
+        WarmSend::Refused
+    } else {
+        pool.send_if_warm(eid, bytes.clone().into_bytes()).await
+    };
     match warm {
         WarmSend::Sent(outcome) => Ok(Delivered::Pending(outcome)),
         WarmSend::Cold | WarmSend::Refused => {
@@ -374,7 +386,9 @@ pub(super) async fn send_unicast(
             }
             // The guard of the dial of this peer is taken here, before the spawn: a second send
             // finds this dial in flight even when it ends at once.
-            let registration = pool.register_planned_dial(eid, route);
+            let registration = pool.register_planned_dial(eid, || {
+                demoted_route.or_else(|| route.take().and_then(|get| get()))
+            });
             let (outcome_tx, outcome) = oneshot::channel();
             let pool = pool.clone();
             task::spawn(async move {

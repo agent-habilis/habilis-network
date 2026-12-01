@@ -1262,6 +1262,15 @@ impl UnicastPool {
             .is_some_and(|admission| admission.is_pinned(eid))
     }
 
+    /// Whether `eid` holds a demoted over-ceiling direct connection that a multihop route should
+    /// replace instead of reusing warm.
+    pub(crate) fn is_demoted_outbound(&self, eid: EndpointId) -> bool {
+        self.inner
+            .admission
+            .get()
+            .is_some_and(|admission| admission.is_demoted_quic(eid))
+    }
+
     pub(in crate::transport::pool) fn release_plan(&self, eid: EndpointId) {
         if let Some(admission) = self.inner.admission.get() {
             admission.release_dial(eid);

@@ -296,6 +296,14 @@ impl Ceiling {
         self.entries.get(&peer).is_some_and(Entry::extra)
     }
 
+    /// Whether `peer` holds a demoted direct unicast connection above the ceiling (not a unit, not
+    /// pinned, not a gossip neighbor, and not the rendezvous).
+    pub(crate) fn is_demoted_quic(&self, peer: EndpointId) -> bool {
+        self.entries.get(&peer).is_some_and(|entry| {
+            entry.quic == Quic::Extra && !entry.neighbor && !entry.rendezvous
+        })
+    }
+
     /// The units that count against the ceiling now.
     pub(crate) fn units(&self) -> usize {
         self.entries

@@ -559,6 +559,12 @@ impl SignalAdmission {
         self.lock().ceiling.is_extra(peer)
     }
 
+    /// Whether `peer` holds a demoted direct unicast connection above the ceiling (see
+    /// [`ceiling::Ceiling::is_demoted_quic`]).
+    pub(crate) fn is_demoted_quic(&self, peer: EndpointId) -> bool {
+        self.lock().ceiling.is_demoted_quic(peer)
+    }
+
     /// The pinned peers that hold their connection now.
     pub(crate) fn pinned_peers(&self) -> Vec<EndpointId> {
         self.lock().ceiling.pinned_connected()
