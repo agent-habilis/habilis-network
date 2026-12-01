@@ -1642,6 +1642,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     } = params;
     // The member key is taken first, before an endpoint is bound or a topic joined: a start that another
     // daemon holds the key of fails with nothing left behind.
+    tracing::info!(target: "habilis_network::lifecycle", phase = "member_key_lock", "startup phase started");
     let early_state = early_keys_state_path(
         &kind,
         state_file.as_deref(),
@@ -1650,6 +1651,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         &author,
     )?;
     let key_lock = hold_member_key(early_state.as_deref())?;
+    tracing::info!(target: "habilis_network::lifecycle", phase = "member_key_lock", "startup phase completed");
     let endpoint_owner = owner_of(injected.as_ref());
     // The localhost binding is owned + bound by the caller; the engine only needs
     // the resolved port for the `ready` event. `Some(0)` (ephemeral) is resolved
@@ -1695,6 +1697,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         rung_tx: &rung_tx,
         relay_transport,
     };
+    tracing::info!(target: "habilis_network::lifecycle", phase = "assemble", "startup phase started");
     let Assembled {
         mesh_id,
         mesh_name,
@@ -1719,9 +1722,11 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         topic_string,
         prober_closes,
     } = assemble(kind, &build, injected).await?;
+    tracing::info!(target: "habilis_network::lifecycle", phase = "assemble", "startup phase completed");
     // Read out of `build` before anything below moves what it borrows
     // (`author`, `sink`, `rung_tx`).
 
+    tracing::info!(target: "habilis_network::lifecycle", phase = "run_keys", "startup phase started");
     let keys = run_keys_for(
         state_file.as_deref(),
         runtime_base.as_deref(),
@@ -1730,6 +1735,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         key_lock,
     )
     .await?;
+    tracing::info!(target: "habilis_network::lifecycle", phase = "run_keys", "startup phase completed");
     Ok(EventLoopConfig {
         mesh: MeshSpec {
             mesh: mesh_id,
