@@ -14,7 +14,7 @@ const SUBSYSTEMS: &str = concat!(
 
 /// Default tracing directives when `RUST_LOG` is unset (`RUST_LOG`
 /// wins). Quiets benign `noq_proto::connection`; release also drops the
-/// env-dependent `mainline::rpc` DHT-bootstrap ERROR; the `messages`
+/// env-dependent `n0_mainline::core` DHT-bootstrap ERROR; the `messages`
 /// target is pinned on so it lands at any base level. See AGENTS.md.
 ///
 /// Our own operational subsystems (gossip/lookup/beacon/lifecycle/directory)
@@ -38,7 +38,7 @@ pub fn log_filter(consumer_pins: &str) -> tracing_subscriber::EnvFilter {
 #[cfg(feature = "host")]
 fn default_directives(release: bool, consumer_pins: &str) -> String {
     let base = if release {
-        "error,noq_proto::connection=off,mainline::rpc=off"
+        "error,noq_proto::connection=off,n0_mainline::core=off"
     } else {
         "info,noq_proto::connection=off"
     };
