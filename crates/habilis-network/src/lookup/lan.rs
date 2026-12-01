@@ -188,10 +188,12 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // and is not one. The IP *discovery* legs are skipped further down
         // instead, where mDNS and DHT are wired.
         builder = builder.clear_ip_transports();
-        tracing::info!(
-            target: "habilis_network::lookup",
-            "IP transports cleared; data must ride WebRTC (relay kept for rendezvous)"
-        );
+        if role != super::EndpointRole::Dialer {
+            tracing::info!(
+                target: "habilis_network::lookup",
+                "IP transports cleared; data must ride WebRTC (relay kept for rendezvous)"
+            );
+        }
     }
 
     // Transport config is left at iroh's defaults, but for the memory windows: iroh tunes
