@@ -343,6 +343,7 @@ mod tests {
 
     #[test]
     fn peer_path_reports_pinned_watched_and_unknown_labels() {
+        use crate::transport::SignalAdmission;
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
         let bob = endpoint_id(1);
@@ -357,7 +358,6 @@ mod tests {
         assert_eq!(PathLabel::Ip.as_str(), "ip");
 
         // A pinned peer reports multihop even if an earlier watched kind was relay.
-        use crate::transport::SignalAdmission;
         state.path_kinds.insert(carol, PathKind::Relay);
         state.webrtc_admission = SignalAdmission::new(1);
         state.webrtc_admission.note_success(dave);
