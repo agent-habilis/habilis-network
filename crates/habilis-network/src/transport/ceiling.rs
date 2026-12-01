@@ -353,25 +353,6 @@ impl Ceiling {
         })
     }
 
-    /// A `WebRTC` session that `peer` offered to us. Below the ceiling it is a unit. At the
-    /// ceiling it is accepted and takes no unit, and nobody is evicted for it before `2C`.
-    pub(crate) fn register_inbound_session(&mut self, peer: EndpointId, now: Instant) -> Admission {
-        let already = self.holds(peer);
-        let reserved_by_others: usize =
-            self.reserved.iter().filter(|other| **other != peer).count();
-        let full = self.units() + reserved_by_others >= self.cap;
-        let session = if !already && full && self.evicts {
-            Session::Extra
-        } else {
-            Session::Unit
-        };
-        self.register_with(peer, now, |entry| {
-            if entry.session == Session::Absent {
-                entry.session = session;
-            }
-        })
-    }
-
     /// What a new dial to `peer` does to the ledger, decided under one lock so that parallel dials
     /// cannot all take the last unit. A dial that finds a free unit reserves it, and
     /// [`Self::register_quic`] or [`Self::release_dial`] gives the reservation back. At the ceiling,
@@ -1975,70 +1956,35 @@ mod tests {
     }
 
     #[test]
-    fn an_inbound_session_above_the_ceiling_is_accepted_up_to_twice_the_ceiling() {
+    fn an_inbound_connection_from_a_demoted_session_peer_at_cap_evicts_nobody() {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(2), start);
-        for seed in 3..5_u8 {
-            let admission = ceiling.register_inbound_session(
-                testing::endpoint_id(seed),
-                at(start, 100 + u64::from(seed)),
-            );
-            assert!(
-                admission.evict.is_empty(),
-                "an inbound session evicts nobody up to 2N"
-            );
-        }
-        assert_eq!(
-            ceiling.units(),
-            2,
-            "the inbound sessions above N are no direct unit"
-        );
-        assert_eq!(
-            ceiling.connections(),
-            4,
-            "they count toward twice the ceiling"
-        );
-        let admission = ceiling.register_inbound_session(testing::endpoint_id(5), at(start, 200));
-        assert_eq!(admission.evict.len(), 1, "above 2N one connection goes");
-    }
-
-    #[test]
-    fn an_inbound_session_and_inbound_connection_from_the_same_extra_peer_evict_nobody() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let start = Instant::now();
-        // Order 1: inbound WebRTC session first (Session::Extra), then inbound unicast connection.
-        let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(2), start);
-        let peer_a = testing::endpoint_id(3);
-        let a1 = ceiling.register_inbound_session(peer_a, at(start, 100));
-        assert!(a1.evict.is_empty(), "inbound session at cap evicts nobody");
-        let a2 = ceiling.register_inbound(peer_a, at(start, 101));
+        let neighbor_a = testing::endpoint_id(1);
+        let neighbor_b = testing::endpoint_id(2);
+        let extra_peer = testing::endpoint_id(3);
+        ceiling.set_neighbors(&HashSet::from([neighbor_a, neighbor_b]), start);
+        ceiling.register_quic(neighbor_a, start);
+        ceiling.register_quic(neighbor_b, start);
+        // All C units are un-evictable neighbors, so `extra_peer`'s session is demoted to Extra.
+        let session_admission = ceiling.register_session(extra_peer, at(start, 100));
         assert!(
-            a2.evict.is_empty(),
-            "inbound connection from an extra-session peer at cap evicts nobody: {a2:?}"
+            session_admission.evict.is_empty(),
+            "session above un-evictable neighbors demotes without evicting"
         );
-        assert_eq!(ceiling.units(), 2, "still 2 units after both inbounds");
-
-        // Order 2: inbound unicast connection first (Quic::Extra), then inbound WebRTC session.
-        let mut reverse = Ceiling::new(2);
-        reverse.register_quic(testing::endpoint_id(1), start);
-        reverse.register_quic(testing::endpoint_id(2), start);
-        let peer_b = testing::endpoint_id(4);
-        let b1 = reverse.register_inbound(peer_b, at(start, 100));
         assert!(
-            b1.evict.is_empty(),
-            "inbound connection at cap evicts nobody"
+            ceiling.is_extra(extra_peer),
+            "extra_peer holds Session::Extra"
         );
-        let b2 = reverse.register_inbound_session(peer_b, at(start, 101));
+        // Now neighbor_b leaves gossip (still holds a Quic::Unit, so it is evictable).
+        ceiling.set_neighbors(&HashSet::from([neighbor_a]), at(start, 101));
+        // An inbound QUIC connection from `extra_peer` must stay Extra and not promote + evict.
+        let inbound_admission = ceiling.register_inbound(extra_peer, at(start, 102));
         assert!(
-            b2.evict.is_empty(),
-            "inbound session from an extra-quic peer at cap evicts nobody: {b2:?}"
+            inbound_admission.evict.is_empty(),
+            "inbound connection from an extra-session peer at cap evicts nobody: {inbound_admission:?}"
         );
-        assert_eq!(reverse.units(), 2, "still 2 units after both inbounds");
+        assert_eq!(ceiling.units(), 2, "still 2 units after inbound connection");
     }
 
     #[test]

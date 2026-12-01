@@ -290,7 +290,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    admission.note_inbound_success(remote);
+                    admission.note_success(remote);
                     admission.report_answered(remote);
                     register_session_addr(&book, remote);
                     admission.sync_gossip();

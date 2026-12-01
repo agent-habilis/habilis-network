@@ -418,17 +418,6 @@ impl SignalAdmission {
         victims.end();
     }
 
-    /// An inbound offer from `peer` ended in a session: below the ceiling it takes a unit, and at
-    /// the ceiling it takes no direct unit and evicts nobody before `2C`.
-    pub(crate) fn note_inbound_success(&self, peer: EndpointId) {
-        let mut inner = self.lock();
-        inner.refused.forget(&peer);
-        let evictions = inner.ceiling.register_inbound_session(peer, Instant::now());
-        let victims = inner.take_victims(&evictions, "a session");
-        drop(inner);
-        victims.end();
-    }
-
     /// Drop the wait that `peer`'s refusals earned, because the peer at that
     /// address is not the one that refused: a new holder of the rendezvous id.
     pub(crate) fn forget_refusal(&self, peer: EndpointId) {
