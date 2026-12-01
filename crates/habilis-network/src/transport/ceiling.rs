@@ -2006,6 +2006,42 @@ mod tests {
     }
 
     #[test]
+    fn an_inbound_session_and_inbound_connection_from_the_same_extra_peer_evict_nobody() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        // Order 1: inbound WebRTC session first (Session::Extra), then inbound unicast connection.
+        let mut ceiling = Ceiling::new(2);
+        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic(testing::endpoint_id(2), start);
+        let peer_a = testing::endpoint_id(3);
+        let a1 = ceiling.register_inbound_session(peer_a, at(start, 100));
+        assert!(a1.evict.is_empty(), "inbound session at cap evicts nobody");
+        let a2 = ceiling.register_inbound(peer_a, at(start, 101));
+        assert!(
+            a2.evict.is_empty(),
+            "inbound connection from an extra-session peer at cap evicts nobody: {a2:?}"
+        );
+        assert_eq!(ceiling.units(), 2, "still 2 units after both inbounds");
+
+        // Order 2: inbound unicast connection first (Quic::Extra), then inbound WebRTC session.
+        let mut ceiling = Ceiling::new(2);
+        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic(testing::endpoint_id(2), start);
+        let peer_b = testing::endpoint_id(4);
+        let b1 = ceiling.register_inbound(peer_b, at(start, 100));
+        assert!(
+            b1.evict.is_empty(),
+            "inbound connection at cap evicts nobody"
+        );
+        let b2 = ceiling.register_inbound_session(peer_b, at(start, 101));
+        assert!(
+            b2.evict.is_empty(),
+            "inbound session from an extra-quic peer at cap evicts nobody: {b2:?}"
+        );
+        assert_eq!(ceiling.units(), 2, "still 2 units after both inbounds");
+    }
+
+    #[test]
     fn the_pinned_peers_that_hold_a_connection_are_listed() {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
