@@ -357,8 +357,9 @@ mod tests {
         assert_eq!(PathLabel::Ip.as_str(), "ip");
 
         // A pinned peer reports multihop even if an earlier watched kind was relay.
+        use crate::transport::SignalAdmission;
         state.path_kinds.insert(carol, PathKind::Relay);
-        state.webrtc_admission = crate::transport::SignalAdmission::new(1);
+        state.webrtc_admission = SignalAdmission::new(1);
         state.webrtc_admission.note_success(dave);
         state.webrtc_admission.plan_dial(carol, true);
         assert_eq!(state.peer_path(carol), PathLabel::Multihop);
