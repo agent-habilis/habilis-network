@@ -42,23 +42,19 @@
 //! filtered out of peer-side neighbor handling.
 
 mod beacon_who;
-mod bind;
 pub(crate) mod claim;
 mod contest;
 mod held;
 mod holder_contest;
 mod lookups;
 mod rendezvous;
+mod rendezvous_bind;
 mod rendezvous_params;
 mod rival_probe;
 mod rung_ladder;
 mod rung_probe;
 mod rung_watch;
 pub(crate) use beacon_who::{BEACON_WHO_ALPN, BeaconWho, Cause, WhoAnswer, ask_who};
-pub(crate) use bind::{
-    BindKind, BindOutcome, RendezvousBind, bind_outcome, spawn_bounded_endpoint_close,
-    spawn_public_bind,
-};
 pub(crate) use contest::{Contest, claim_after_probe, releasable};
 pub(crate) use held::{Held, Walk, read_busy_rungs, read_ladder, walk_ladder};
 pub(crate) use holder_contest::{
@@ -67,6 +63,10 @@ pub(crate) use holder_contest::{
 };
 pub(crate) use lookups::beacon_lookups;
 pub(crate) use rendezvous::{Rendezvous, RendezvousLane};
+pub(crate) use rendezvous_bind::{
+    BindKind, BindOutcome, RendezvousBind, bind_outcome, spawn_bounded_endpoint_close,
+    spawn_public_bind,
+};
 pub(crate) use rendezvous_params::RendezvousParams;
 pub(crate) use rival_probe::{
     HolderProber, ProbePurpose, RivalProbe, holder_is_there, probe_outcome,

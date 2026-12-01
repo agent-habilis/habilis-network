@@ -8,7 +8,7 @@ use crate::util::tuning;
 use super::rung_ladder::{holder_entry, rung_of, settle_on_rung};
 use super::{
     BEACON_WHO_ALPN, BeaconWho, Held, Rendezvous, RendezvousLane, RendezvousParams, RungWatch,
-    Walk, bind,
+    Walk, rendezvous_bind,
 };
 #[cfg(test)]
 use super::{RivalProbe, walk_ladder};
@@ -133,7 +133,7 @@ pub(crate) async fn claim_holder(
     rungs: &mut RungWatch,
 ) -> Held {
     let (endpoint, lane) =
-        match bind::build_rendezvous_endpoint(params, peer, peer_book, rungs).await {
+        match rendezvous_bind::build_rendezvous_endpoint(params, peer, peer_book, rungs).await {
             Walk::Bound(endpoint, lane) => (endpoint, lane),
             // Private: a rung is taken by the beacon of our own mesh. Joiners reach it by an
             // identity-checked dial; whether this member must go to it is the caller's to say.
