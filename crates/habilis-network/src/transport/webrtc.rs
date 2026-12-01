@@ -3329,7 +3329,10 @@ mod tests {
                 )
                 .await;
 
-                assert!(outcome.is_ok(), "the inbound offer is accepted: {outcome:?}");
+                assert!(
+                    outcome.is_ok(),
+                    "the inbound offer is accepted: {outcome:?}"
+                );
                 assert!(
                     until(|| server_hub.has_session(&client.id())).await,
                     "the server holds the inbound session"

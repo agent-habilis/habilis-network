@@ -892,7 +892,11 @@ mod tests {
                     !admission.is_pinned(server.id()),
                     "the premise: the warm connection is not pinned"
                 );
-                assert_eq!(pool.dials_to(server.id()), 1, "one dial made the connection");
+                assert_eq!(
+                    pool.dials_to(server.id()),
+                    1,
+                    "one dial made the connection"
+                );
 
                 let frame = WireFrame::fixture_raw(bytes::Bytes::from_static(b"hello"));
                 let route = iroh::TransportAddr::Custom((999_u64, &[1_u8][..]).into());
