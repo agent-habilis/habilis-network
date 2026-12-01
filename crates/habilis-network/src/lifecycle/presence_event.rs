@@ -85,18 +85,14 @@ async fn end_unbound_endpoints(
         if confirmed {
             state.clear_departed_reconnect_state(endpoint_id);
         }
-        // A neighbor whose gossip link is still up keeps its pooled connection and its origin
-        // unless it already sent a confirmed goodbye: a quiet/unconfirmed peer takes the orphan
-        // path, while a confirmed departure closes its unicast, multihop, webrtc, and gossip
-        // connections right away while PTO is still fresh (~100ms) so QUIC 3*PTO drain finishes
-        // in the background long before our own Endpoint::close().
+        // A neighbor whose gossip link is still up keeps its pooled connection and its origin: routes run through it.
+        // It takes the orphan path, and its teardown follows when the link has ended.
         if state.linked_endpoints.contains(&endpoint_id) {
             state.release_unbound_endpoint(endpoint_id);
             if confirmed {
                 state.departed_endpoints.insert(endpoint_id);
-            } else {
-                continue;
             }
+            continue;
         }
         state.unicast_pool.forget(endpoint_id).await;
         #[cfg(feature = "multihop")]
@@ -482,7 +478,7 @@ mod ask_tests {
     use crate::protocol::identity::Identity;
     use crate::protocol::messages::Verified;
     use crate::protocol::{AuthorKey, MeshId, Message};
-    use crate::testing::{LaneNode, endpoint_id, fresh_state, nick};
+    use crate::testing::{endpoint_id, fresh_state, nick};
     use crate::util::clock::Instant;
     use iroh::EndpointAddr;
 
@@ -649,44 +645,5 @@ mod ask_tests {
             !state.asks_for_proof(&frame, &nick("reader")),
             "a proven session is not asked"
         );
-    }
-
-    /// A confirmed goodbye must tear down the peer's pooled connection and gossip link
-    /// immediately even while the peer is still in `linked_endpoints` (during `LEFT_PROPAGATION`),
-    /// so QUIC 3*PTO drain runs while PTO is still fresh instead of inflating past 12s on a silent
-    /// socket. An unconfirmed release (`leave: None`) keeps the pooled state until `NeighborDown`.
-    #[tokio::test]
-    async fn a_confirmed_departure_closes_pooled_state_immediately_even_while_linked() {
-        let node = LaneNode::start().await;
-        let mut state = node.state();
-        let rendezvous = endpoint_id(90);
-        let peer_confirmed = endpoint_id(91);
-        let peer_unconfirmed = endpoint_id(92);
-        state.linked_endpoints.insert(peer_confirmed);
-        state.linked_endpoints.insert(peer_unconfirmed);
-        state.unicast_pool.note_dial_failure(peer_confirmed).await;
-        state.unicast_pool.note_dial_failure(peer_unconfirmed).await;
-
-        super::end_unbound_endpoints(
-            &mut state,
-            vec![peer_confirmed],
-            Some((&node.sender, rendezvous)),
-        )
-        .await;
-        super::end_unbound_endpoints(&mut state, vec![peer_unconfirmed], None).await;
-
-        assert!(
-            !state.unicast_pool.is_cooling(peer_confirmed).await,
-            "a confirmed departure forgets the peer's pooled state immediately even while linked"
-        );
-        assert!(
-            state.departed_endpoints.contains(&peer_confirmed),
-            "departed_endpoints still tracks the peer so NeighborDown cleans sync state"
-        );
-        assert!(
-            state.unicast_pool.is_cooling(peer_unconfirmed).await,
-            "an unconfirmed release keeps pooled state while the gossip link is still up"
-        );
-        node.endpoint.close().await;
     }
 }
