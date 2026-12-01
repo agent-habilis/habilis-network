@@ -1832,6 +1832,7 @@ impl EventLoopState {
         self.path_watchers.remove(&endpoint);
         self.path_kinds.remove(&endpoint);
         self.unicast_pool.forget_addr(endpoint);
+        self.departed_endpoints.remove(&endpoint);
     }
 
     /// Drop everything the roster keeps about `key`, which left: its place in the roster, its
@@ -2786,6 +2787,7 @@ impl EventLoopState {
         if self.key_said_goodbye(key) {
             return;
         }
+        self.departed_endpoints.remove(&endpoint.id);
         let held = self.hint_is_held_by_other(nickname, key)
             || self.nickname_is_taken_by_live_other(nickname, key);
         if held {
