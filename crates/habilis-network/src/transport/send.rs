@@ -838,6 +838,86 @@ mod tests {
         );
     }
 
+    /// **A send to a peer holding a demoted over-ceiling direct connection replaces it with a
+    /// pinned multihop dial once a route exists.**
+    ///
+    /// During mesh formation a direct dial can register when all ceiling units are busy or held by
+    /// gossip neighbors, so the ledger demotes it to `Quic::Extra`. Reusing that warm connection on
+    /// later sends would keep an over-ceiling direct link alive forever and never pin the peer to
+    /// multihop. When a route is known, the send must replace the demoted connection with a pinned
+    /// dial.
+    #[test]
+    fn a_send_to_a_demoted_extra_with_a_route_replaces_it_with_a_pinned_dial() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+                let server = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind server");
+                let (frames, _received) = mpsc::unbounded_channel();
+                let router = Router::builder(server.clone())
+                    .accept(transport::UNICAST_ALPN, Collect(frames))
+                    .spawn();
+                let port: u16 = server
+                    .bound_sockets()
+                    .first()
+                    .map(SocketAddr::port)
+                    .expect("the server has a bound socket");
+                let server_addr = iroh::EndpointAddr::from_parts(
+                    server.id(),
+                    [iroh::TransportAddr::Ip(SocketAddr::from((
+                        [127, 0, 0, 1],
+                        port,
+                    )))],
+                );
+                let (client, _sender) = loopback_node().await;
+                let state = state_with_pool(&client, server_addr);
+                let pool = state.unicast_pool;
+                let admission = SignalAdmission::new(1);
+                admission.note_success(endpoint_id(7));
+                let _busy = admission.busy(endpoint_id(7));
+                pool.set_admission(admission.clone());
+
+                let connection = pool.warm_or_dial(server.id()).await.expect("initial dial");
+                admission.note_connection(&connection);
+                assert!(
+                    admission.is_extra(server.id()),
+                    "the premise: the warm connection is demoted to an extra"
+                );
+                assert!(
+                    !admission.is_pinned(server.id()),
+                    "the premise: the warm connection is not pinned"
+                );
+                assert_eq!(pool.dials_to(server.id()), 1, "one dial made the connection");
+
+                let frame = WireFrame::fixture_raw(bytes::Bytes::from_static(b"hello"));
+                let route = iroh::TransportAddr::Custom((999_u64, &[1_u8][..]).into());
+                let delivered = deliver::send_unicast(server.id(), frame, &pool, || Some(route))
+                    .await
+                    .expect("send starts");
+                if let Delivered::Pending(handle) = delivered {
+                    let _ = tokio_time::timeout(std_Duration::from_secs(10), handle).await;
+                }
+
+                assert!(
+                    connection.close_reason().is_some(),
+                    "the demoted direct connection must be closed when replaced by a route"
+                );
+                assert!(
+                    pool.dials_to(server.id()) >= 2,
+                    "a pinned dial must run instead of reusing the demoted direct connection"
+                );
+
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
     fn endpoint_of_bob(state: &EventLoopState) -> EndpointId {
         state
             .peer_endpoints
