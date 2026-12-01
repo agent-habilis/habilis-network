@@ -80,6 +80,7 @@ impl SignalAdmission {
             inner: Arc::new(Mutex::new(Inner {
                 slots: HashMap::new(),
                 refused: RefusalBackoff::default(),
+                failed_rounds: HashSet::new(),
                 hub: None,
                 sampler_running: false,
                 closed: false,
@@ -412,6 +413,7 @@ impl SignalAdmission {
     pub(crate) fn note_success(&self, peer: EndpointId) {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
+        inner.failed_rounds.remove(&peer);
         let evictions = inner.ceiling.register_session(peer, Instant::now());
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);
@@ -421,7 +423,19 @@ impl SignalAdmission {
     /// Drop the wait that `peer`'s refusals earned, because the peer at that
     /// address is not the one that refused: a new holder of the rendezvous id.
     pub(crate) fn forget_refusal(&self, peer: EndpointId) {
-        self.lock().refused.forget(&peer);
+        let mut inner = self.lock();
+        inner.refused.forget(&peer);
+        inner.failed_rounds.remove(&peer);
+    }
+
+    /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout).
+    pub(crate) fn note_round_failed(&self, peer: EndpointId) {
+        self.lock().failed_rounds.insert(peer);
+    }
+
+    /// Whether a `WebRTC` negotiation round with `peer` has failed since its last success.
+    pub(crate) fn has_failed_round(&self, peer: &EndpointId) -> bool {
+        self.lock().failed_rounds.contains(peer)
     }
 
     /// Cancel every round in flight and refuse all later admissions.

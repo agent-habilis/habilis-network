@@ -71,6 +71,7 @@ pub(crate) fn spawn_offer_round(
             if matches!(error, EndpointError::CapRefused { .. }) {
                 admission.note_refused(peer);
             }
+            admission.note_round_failed(peer);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }

@@ -106,8 +106,10 @@ async fn end_unbound_endpoints(
             ));
         }
         if confirmed {
-            if let Some(handle) = state.webrtc.as_ref() {
-                let _ = handle.detach(&endpoint_id);
+            if let Some(handle) = state.webrtc.as_ref()
+                && handle.detach(&endpoint_id)
+            {
+                state.webrtc_admission.sync_gossip();
             }
             leave_list.push(endpoint_id);
         }

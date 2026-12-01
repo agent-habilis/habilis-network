@@ -1401,12 +1401,10 @@ impl EventLoopState {
         if webrtc_active || self.webrtc_admission.negotiating(eid) {
             return false;
         }
-        let needs_lane: bool = self.address_of(key).is_some_and(|address| {
-            transport::webrtc::session_policy::pair_needs_lane(&address, self.local_udp_transport)
-        });
-        let untried_lane =
-            self.webrtc.is_some() && needs_lane && !self.webrtc_admission.on_refusal_cooldown(&eid);
-        if untried_lane {
+        let untried_webrtc = self.webrtc.is_some()
+            && !self.webrtc_admission.has_failed_round(&eid)
+            && !self.webrtc_admission.on_refusal_cooldown(&eid);
+        if untried_webrtc {
             return false;
         }
         let _ = self.send_started.send(eid);

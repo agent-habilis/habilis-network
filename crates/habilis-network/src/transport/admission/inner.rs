@@ -26,6 +26,9 @@ pub(crate) struct Inner {
     pub(crate) slots: HashMap<EndpointId, Slot>,
     /// Peers that refused us at their cap, each with its wait.
     pub(crate) refused: RefusalBackoff,
+    /// Peers whose `WebRTC` negotiation round failed (ICE, signaling, or timeout); cleared on
+    /// session success or refusal reset.
+    pub(crate) failed_rounds: HashSet<EndpointId>,
     /// The hub whose sessions the cap counts, learned at the first admission.
     pub(crate) hub: Option<Arc<dyn Sessions>>,
     pub(crate) sampler_running: bool,
