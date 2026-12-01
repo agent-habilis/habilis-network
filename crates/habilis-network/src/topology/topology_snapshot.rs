@@ -56,11 +56,9 @@ impl EventLoopState {
         if self.webrtc_admission.is_pinned(peer) {
             return PathLabel::Multihop;
         }
-        let kind: PathKind = self
-            .webrtc_admission
-            .selected_kind(peer)
-            .or_else(|| self.path_kinds.get(&peer).copied())
-            .unwrap_or(PathKind::None);
+        let selected: Option<PathKind> = self.webrtc_admission.selected_kind(peer);
+        let watched: Option<PathKind> = self.path_kinds.get(&peer).copied();
+        let kind: PathKind = selected.or(watched).unwrap_or(PathKind::None);
         PathLabel::from(kind)
     }
 
@@ -350,19 +348,43 @@ mod tests {
         let carol = endpoint_id(2);
         let dave = endpoint_id(3);
 
-        assert_eq!(state.peer_path(bob), PathLabel::Unknown);
-        assert_eq!(PathLabel::Unknown.as_str(), "unknown");
+        assert_eq!(
+            state.peer_path(bob),
+            PathLabel::Unknown,
+            "a peer with no connection or watched path is unknown"
+        );
+        assert_eq!(
+            PathLabel::Unknown.as_str(),
+            "unknown",
+            "unknown label formats in lowercase"
+        );
 
         state.path_kinds.insert(bob, PathKind::Ip);
-        assert_eq!(state.peer_path(bob), PathLabel::Ip);
-        assert_eq!(PathLabel::Ip.as_str(), "ip");
+        assert_eq!(
+            state.peer_path(bob),
+            PathLabel::Ip,
+            "a peer with a watched ip path reports ip"
+        );
+        assert_eq!(
+            PathLabel::Ip.as_str(),
+            "ip",
+            "ip label formats in lowercase"
+        );
 
         // A pinned peer reports multihop even if an earlier watched kind was relay.
         state.path_kinds.insert(carol, PathKind::Relay);
         state.webrtc_admission = SignalAdmission::new(1);
         state.webrtc_admission.note_success(dave);
         state.webrtc_admission.plan_dial(carol, true);
-        assert_eq!(state.peer_path(carol), PathLabel::Multihop);
-        assert_eq!(PathLabel::Multihop.as_str(), "multihop");
+        assert_eq!(
+            state.peer_path(carol),
+            PathLabel::Multihop,
+            "a pinned peer reports multihop even when the watched kind was relay"
+        );
+        assert_eq!(
+            PathLabel::Multihop.as_str(),
+            "multihop",
+            "multihop label formats in lowercase"
+        );
     }
 }

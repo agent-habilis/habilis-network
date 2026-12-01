@@ -30,7 +30,7 @@ pub enum PathLabel {
 impl PathLabel {
     /// The lowercase label of this path, matching its JSON representation.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Ip => "ip",
             Self::Webrtc => "webrtc",

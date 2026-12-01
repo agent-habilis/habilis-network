@@ -67,7 +67,8 @@ mod tests {
 
     impl<Sub: Subscriber> Layer<Sub> for Targets {
         fn on_event(&self, event: &Event<'_>, _context: Context<'_, Sub>) {
-            SEEN.with_borrow_mut(|seen| seen.push(event.metadata().target().to_owned()));
+            let target = event.metadata().target().to_owned();
+            SEEN.with_borrow_mut(|seen| seen.push(target));
         }
     }
 
