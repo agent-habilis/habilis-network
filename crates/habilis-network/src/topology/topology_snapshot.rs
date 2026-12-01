@@ -47,6 +47,23 @@ pub struct TopologySnapshot {
 }
 
 impl EventLoopState {
+    /// The selected path of `peer` across its live connections, as the engine routes on it
+    /// (`best_kind` of the selected paths, or [`PathLabel::Multihop`] when pinned). Falls back to
+    /// the last watched path kind when no connection is tracked, or [`PathLabel::Unknown`] when
+    /// there is no reading.
+    #[must_use]
+    pub fn peer_path(&self, peer: EndpointId) -> PathLabel {
+        if self.webrtc_admission.is_pinned(peer) {
+            return PathLabel::Multihop;
+        }
+        let kind: PathKind = self
+            .webrtc_admission
+            .selected_kind(peer)
+            .or_else(|| self.path_kinds.get(&peer).copied())
+            .unwrap_or(PathKind::None);
+        PathLabel::from(kind)
+    }
+
     /// The connections of this node, read at one instant.
     #[must_use]
     pub fn topology_snapshot(&self) -> TopologySnapshot {
@@ -322,5 +339,29 @@ mod tests {
             "unknown",
             "the label serializes in lowercase"
         );
+    }
+
+    #[test]
+    fn peer_path_reports_pinned_watched_and_unknown_labels() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let bob = endpoint_id(1);
+        let carol = endpoint_id(2);
+        let dave = endpoint_id(3);
+
+        assert_eq!(state.peer_path(bob), PathLabel::Unknown);
+        assert_eq!(PathLabel::Unknown.as_str(), "unknown");
+
+        state.path_kinds.insert(bob, PathKind::Ip);
+        assert_eq!(state.peer_path(bob), PathLabel::Ip);
+        assert_eq!(PathLabel::Ip.as_str(), "ip");
+
+        // A pinned peer reports multihop even if an earlier watched kind was relay.
+        state.path_kinds.insert(carol, PathKind::Relay);
+        state.webrtc_admission = crate::transport::SignalAdmission::new(1);
+        state.webrtc_admission.note_success(dave);
+        state.webrtc_admission.plan_dial(carol, true);
+        assert_eq!(state.peer_path(carol), PathLabel::Multihop);
+        assert_eq!(PathLabel::Multihop.as_str(), "multihop");
     }
 }
