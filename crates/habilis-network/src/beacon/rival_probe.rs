@@ -542,7 +542,7 @@ pub(crate) async fn spawn_holder_probe(
     spawn_holder_probe_with(params, node, own, services, None).await
 }
 
-/// [`spawn_holder_probe`] with an optional [`ProberSlot`] owned by [`HolderProber`]. When
+/// Start the probe of a holder with an optional [`ProberSlot`] owned by [`HolderProber`]. When
 /// `Some(ProberSlot::Reused(endpoint))`, no new endpoint is bound and the probe task leaves the
 /// endpoint open; when `Some(ProberSlot::Bind(tx))`, the task binds off-loop and sends a healthy
 /// (`WhoAnswer::Ours`) endpoint back on `tx`.

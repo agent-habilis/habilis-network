@@ -53,12 +53,18 @@ use crate::util::tuning;
 pub(super) async fn release_rendezvous(
     rendezvous: &mut Option<beacon::Rendezvous>,
     probe: &mut Option<beacon::RivalProbe>,
+    pending_bind: &mut Option<beacon::RendezvousBind>,
     holder_prober: &mut beacon::HolderProber,
     rung_probe: &mut Option<lookup::StoppableTask>,
     rungs: &mut beacon::RungWatch,
     owned: super::shutdown::OwnedEndpoints,
 ) {
-    let (rendezvous, probe, rung_probe) = (rendezvous.take(), probe.take(), rung_probe.take());
+    let (rendezvous, probe, pending_bind, rung_probe) = (
+        rendezvous.take(),
+        probe.take(),
+        pending_bind.take(),
+        rung_probe.take(),
+    );
     tokio::join!(
         async {
             if let Some(rung_probe) = rung_probe {
@@ -68,6 +74,11 @@ pub(super) async fn release_rendezvous(
         async {
             if let Some(rendezvous) = rendezvous {
                 rendezvous.shed_and_wait().await;
+            }
+        },
+        async {
+            if let Some(pending_bind) = pending_bind {
+                pending_bind.abort_and_close().await;
             }
         },
         async {
@@ -148,6 +159,7 @@ pub(super) struct CohostArm<'params> {
 /// now (`may_cohost`). Claim-if-free in private; in public a non-`Eager`
 /// member probes first (`beacon::ensure`) so it never registers a
 /// duplicate rendezvous that would capture its own bootstrap dial.
+#[cfg(test)]
 pub(super) async fn maybe_cohost(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
@@ -155,7 +167,34 @@ pub(super) async fn maybe_cohost(
     current: &mut Option<beacon::Rendezvous>,
     probe: &mut Option<beacon::RivalProbe>,
 ) {
+    maybe_cohost_inner(state, context, arm, current, probe, None).await;
+}
+
+/// Heal-tick co-host for the live event loop: spawns public binds off-loop into `pending_bind` and
+/// skips starting any new probe or bind while a bind is already in flight.
+pub(super) async fn maybe_cohost_with_bind(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    arm: &CohostArm<'_>,
+    current: &mut Option<beacon::Rendezvous>,
+    probe: &mut Option<beacon::RivalProbe>,
+    pending_bind: &mut Option<beacon::RendezvousBind>,
+) {
+    maybe_cohost_inner(state, context, arm, current, probe, Some(pending_bind)).await;
+}
+
+async fn maybe_cohost_inner(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    arm: &CohostArm<'_>,
+    current: &mut Option<beacon::Rendezvous>,
+    probe: &mut Option<beacon::RivalProbe>,
+    pending_bind: Option<&mut Option<beacon::RendezvousBind>>,
+) {
     if state.claims_are_held() {
+        return;
+    }
+    if pending_bind.as_deref().is_some_and(Option::is_some) {
         return;
     }
     // A loopback holder above the first rung yields it when a lower rung answers as our mesh. The
@@ -196,16 +235,30 @@ pub(super) async fn maybe_cohost(
             return;
         }
         let held = if may_probe_to_claim(state) {
-            beacon::walk_ladder(
-                arm.params,
-                context.endpoint,
-                &state.address_book,
-                current,
-                probes_before_claim(arm.policy),
-                probe,
-                &mut state.rungs,
-            )
-            .await
+            if arm.params.answers_jsep()
+                && !probes_before_claim(arm.policy)
+                && let Some(slot) = pending_bind
+            {
+                if beacon::releasable(current) {
+                    *slot = Some(beacon::spawn_public_bind(
+                        arm.params,
+                        context.endpoint.id(),
+                        beacon::BindKind::Claim,
+                    ));
+                }
+                beacon::Held::Idle
+            } else {
+                beacon::walk_ladder(
+                    arm.params,
+                    context.endpoint,
+                    &state.address_book,
+                    current,
+                    probes_before_claim(arm.policy),
+                    probe,
+                    &mut state.rungs,
+                )
+                .await
+            }
         } else {
             // A holder is known, so the ladder is not walked. If the link to it is lost, it may
             // have moved to another rung, and the book names the rung that was read last.
@@ -299,8 +352,9 @@ pub(super) async fn maybe_reclaim(
     arm: &CohostArm<'_>,
     current: &mut Option<beacon::Rendezvous>,
     probe: &mut Option<beacon::RivalProbe>,
+    pending_bind: &mut Option<beacon::RendezvousBind>,
 ) {
-    if state.claims_are_held() {
+    if state.claims_are_held() || pending_bind.is_some() {
         return;
     }
     if arm.policy != CoHostPolicy::Never
@@ -309,16 +363,27 @@ pub(super) async fn maybe_reclaim(
             .is_some_and(|deadline| Instant::now() < deadline)
     {
         let held = if may_probe_to_claim(state) {
-            beacon::walk_ladder(
-                arm.params,
-                context.endpoint,
-                &state.address_book,
-                current,
-                probes_before_claim(arm.policy),
-                probe,
-                &mut state.rungs,
-            )
-            .await
+            if arm.params.answers_jsep() && !probes_before_claim(arm.policy) {
+                if beacon::releasable(current) {
+                    *pending_bind = Some(beacon::spawn_public_bind(
+                        arm.params,
+                        context.endpoint.id(),
+                        beacon::BindKind::Claim,
+                    ));
+                }
+                beacon::Held::Idle
+            } else {
+                beacon::walk_ladder(
+                    arm.params,
+                    context.endpoint,
+                    &state.address_book,
+                    current,
+                    probes_before_claim(arm.policy),
+                    probe,
+                    &mut state.rungs,
+                )
+                .await
+            }
         } else {
             beacon::Held::Idle
         };
@@ -440,8 +505,12 @@ pub(super) fn shed_on_request(
     state: &mut EventLoopState,
     params: &beacon::RendezvousParams,
     rendezvous: &mut Option<beacon::Rendezvous>,
+    pending_bind: &mut Option<beacon::RendezvousBind>,
 ) {
     if state.test_holds.remove(&TestHold::Shed) {
+        if let Some(pending) = pending_bind.as_mut() {
+            pending.mark_stale();
+        }
         shed_beacon(state, params, rendezvous);
     }
 }
@@ -560,6 +629,7 @@ pub(super) async fn start_holder_probe_if_due(
 /// rival. An answer that comes after the beacon went is about nothing and is dropped. It returns the
 /// policy of the node after the answer: a holder that yielded is a claimant like any other
 /// (`cohost_after_a_yield`), and the loop must keep what this returns.
+#[cfg(test)]
 #[must_use = "the policy after a yield is what the node claims by: the loop must keep it"]
 pub(super) async fn apply_holder_answer(
     state: &mut EventLoopState,
@@ -567,6 +637,32 @@ pub(super) async fn apply_holder_answer(
     arm: &CohostArm<'_>,
     rendezvous: &mut Option<beacon::Rendezvous>,
     answer: beacon::WhoAnswer,
+) -> CoHostPolicy {
+    apply_holder_answer_inner(state, context, arm, rendezvous, answer, None).await
+}
+
+/// Apply a holder probe answer on the live event loop: spawns `Newest::Rebind` off-loop into
+/// `pending_bind` while keeping `rendezvous` populated (make-before-break), and marks any
+/// in-flight bind stale on `YieldTo`.
+#[must_use = "the policy after a yield is what the node claims by: the loop must keep it"]
+pub(super) async fn apply_holder_answer_with_bind(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    arm: &CohostArm<'_>,
+    rendezvous: &mut Option<beacon::Rendezvous>,
+    pending_bind: &mut Option<beacon::RendezvousBind>,
+    answer: beacon::WhoAnswer,
+) -> CoHostPolicy {
+    apply_holder_answer_inner(state, context, arm, rendezvous, answer, Some(pending_bind)).await
+}
+
+async fn apply_holder_answer_inner(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    arm: &CohostArm<'_>,
+    rendezvous: &mut Option<beacon::Rendezvous>,
+    answer: beacon::WhoAnswer,
+    pending_bind: Option<&mut Option<beacon::RendezvousBind>>,
 ) -> CoHostPolicy {
     if rendezvous.is_none() {
         return arm.policy;
@@ -582,7 +678,19 @@ pub(super) async fn apply_holder_answer(
             match newest {
                 beacon::Newest::Republish => republish_the_record(rendezvous, node),
                 beacon::Newest::Rebind => {
-                    rebind_the_beacon(state, context, arm, rendezvous).await;
+                    if arm.params.answers_jsep()
+                        && let Some(slot) = pending_bind
+                    {
+                        if slot.is_none() {
+                            *slot = Some(beacon::spawn_public_bind(
+                                arm.params,
+                                node,
+                                beacon::BindKind::Rebind,
+                            ));
+                        }
+                    } else {
+                        rebind_the_beacon(state, context, arm, rendezvous).await;
+                    }
                 }
             }
         }
@@ -593,11 +701,70 @@ pub(super) async fn apply_holder_answer(
                 rival = %rival.fmt_short(),
                 "beacon yielded: another member serves the rendezvous"
             );
+            if let Some(slot) = pending_bind
+                && let Some(in_flight) = slot.as_mut()
+            {
+                in_flight.mark_stale();
+            }
             release_to_rival(state, arm, rendezvous);
             policy = cohost_after_a_yield(arm.policy);
         }
     }
     policy
+}
+
+/// Install the endpoint bound off-loop by [`beacon::spawn_public_bind`], or close it bounded if
+/// the bind became stale while in flight (e.g. `shed_beacon`, `release_to_rival`, or
+/// `claims_are_held`). For [`beacon::BindKind::Rebind`], replaces the live beacon atomically and
+/// sheds the old one into `state.beacon_closing` (make-before-break).
+pub(super) fn apply_bind_outcome(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    arm: &CohostArm<'_>,
+    rendezvous: &mut Option<beacon::Rendezvous>,
+    prober_closes: &mut Vec<oneshot::Receiver<()>>,
+    outcome: beacon::BindOutcome,
+) {
+    let node = context.endpoint.id();
+    let discarded = outcome.stale
+        || state.claims_are_held()
+        || match outcome.kind {
+            beacon::BindKind::Claim => !beacon::releasable(rendezvous),
+            beacon::BindKind::Rebind => rendezvous.is_none(),
+        };
+    let Some((endpoint, lane)) = outcome.built else {
+        if !discarded {
+            beacon::log_claim_missed(node, beacon::Miss::NoBind);
+        }
+        return;
+    };
+    if discarded {
+        prober_closes.push(beacon::spawn_bounded_endpoint_close(endpoint));
+        return;
+    }
+    let built = beacon::claim::finish_public_claim(
+        arm.params,
+        context.endpoint,
+        &state.address_book,
+        &state.rungs,
+        endpoint,
+        lane,
+    );
+    match outcome.kind {
+        beacon::BindKind::Claim => {
+            *rendezvous = Some(built);
+        }
+        beacon::BindKind::Rebind => {
+            if let Some(old) = rendezvous.replace(built)
+                && let Some(previous) = state.beacon_closing.replace(old.shed_then())
+            {
+                prober_closes.push(previous);
+            }
+        }
+    }
+    arm_holder_probe(state, arm.policy, arm.params);
+    state.arm_reclaim(Instant::now());
+    offer_to_the_new_holder(state, context);
 }
 
 /// Bind a new beacon and close the old one in the same step: on a relay the claim is the session of

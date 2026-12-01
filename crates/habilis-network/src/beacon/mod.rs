@@ -55,6 +55,10 @@ mod rung_ladder;
 mod rung_probe;
 mod rung_watch;
 pub(crate) use beacon_who::{BEACON_WHO_ALPN, BeaconWho, Cause, WhoAnswer, ask_who};
+pub(crate) use bind::{
+    BindKind, BindOutcome, RendezvousBind, bind_outcome, spawn_bounded_endpoint_close,
+    spawn_public_bind,
+};
 pub(crate) use contest::{Contest, claim_after_probe, releasable};
 pub(crate) use held::{Held, Walk, read_busy_rungs, read_ladder, walk_ladder};
 pub(crate) use holder_contest::{

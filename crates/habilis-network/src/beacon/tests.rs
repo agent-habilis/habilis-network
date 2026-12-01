@@ -3838,3 +3838,38 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
         },
     );
 }
+
+/// **An off-loop public rendezvous bind closes its endpoint cleanly on teardown or stale drop.**
+#[cfg(feature = "host")]
+#[test]
+fn a_pending_rendezvous_bind_finishes_off_loop_and_aborts_cleanly_on_teardown() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let errors = testing::errors_through_runtime_drop(async {
+        let params = public_params();
+        let node = SecretKey::generate().public();
+
+        // 1. Happy path: completes off-loop and hands back the bound endpoint + lane.
+        let mut pending = Some(super::spawn_public_bind(
+            &params,
+            node,
+            super::BindKind::Claim,
+        ));
+        let outcome = super::bind_outcome(&mut pending).await;
+        assert!(pending.is_none(), "bind_outcome clears the pending slot");
+        assert_eq!(outcome.kind, super::BindKind::Claim, "preserves bind kind");
+        assert!(!outcome.stale, "fresh bind is not stale");
+        let (endpoint, _lane) = outcome.built.expect("public bind builds an endpoint");
+        endpoint.close().await;
+
+        // 2. Teardown path: abort_and_close drains and closes even if the bind already finished.
+        let mut cancelled = super::spawn_public_bind(&params, node, super::BindKind::Rebind);
+        cancelled.mark_stale();
+        // Give the bind task a moment to complete and send into rx before abort_and_close runs.
+        n0future_time::sleep(std_Duration::from_millis(200)).await;
+        cancelled.abort_and_close().await;
+    });
+    assert!(
+        !errors.contains("Endpoint dropped without calling"),
+        "a pending rendezvous bind reached runtime drop with an open endpoint:\n{errors}"
+    );
+}

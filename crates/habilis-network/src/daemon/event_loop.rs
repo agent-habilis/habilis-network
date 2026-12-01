@@ -59,10 +59,10 @@ use crate::{beacon, gossip, lifecycle};
 
 use super::app::NodeDriver;
 use super::cohost_arm::{
-    CohostArm, apply_holder_answer, arm_holder_probe, claims_at_startup, maybe_cohost,
-    maybe_reclaim, note_rival_holds, offer_to_the_new_holder, probes_before_claim,
-    reads_ladder_while_unmeshed, release_rendezvous, start_holder_probe_if_due,
-    verdict_after_known_holders,
+    CohostArm, apply_bind_outcome, apply_holder_answer_with_bind, arm_holder_probe,
+    claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
+    offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
+    start_holder_probe_if_due, verdict_after_known_holders,
 };
 #[cfg(feature = "host")]
 use super::config::RuntimeConfig;
@@ -990,6 +990,7 @@ struct Loop<'node, Driver: NodeDriver> {
     intervals: MaintenanceIntervals,
     rendezvous: Option<beacon::Rendezvous>,
     rival_probe: Option<beacon::RivalProbe>,
+    pending_bind: Option<beacon::RendezvousBind>,
     holder_prober: beacon::HolderProber,
     rendezvous_params: beacon::RendezvousParams,
     rung_rx: mpsc::UnboundedReceiver<lookup::RungDecision>,
@@ -1032,6 +1033,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         release_rendezvous(
             &mut self.rendezvous,
             &mut self.rival_probe,
+            &mut self.pending_bind,
             &mut self.holder_prober,
             &mut self.rung_probe,
             &mut self.state.rungs,
@@ -1071,7 +1073,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             &mut self.state,
             &self.rendezvous_params,
             &mut self.rendezvous,
+            &mut self.pending_bind,
         );
+        if self.state.claims_are_held()
+            && let Some(pending) = self.pending_bind.as_mut()
+        {
+            pending.mark_stale();
+        }
         #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
         super::cohost_arm::stall_on_request(&mut self.state, self.rendezvous.as_ref());
         // Whether this process hosts the beacon is read here, once per turn,
@@ -1366,7 +1374,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &self.rendezvous_params,
             )
             .await;
-            maybe_cohost(
+            maybe_cohost_with_bind(
                 &mut self.state,
                 &context,
                 &CohostArm {
@@ -1376,6 +1384,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 },
                 &mut self.rendezvous,
                 &mut self.rival_probe,
+                &mut self.pending_bind,
             )
             .await;
         } else {
@@ -1397,7 +1406,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             )
             .await?;
             let context = self.parts.handler_ctx(&self.sender);
-            maybe_cohost(
+            maybe_cohost_with_bind(
                 &mut self.state,
                 &context,
                 &CohostArm {
@@ -1407,6 +1416,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 },
                 &mut self.rendezvous,
                 &mut self.rival_probe,
+                &mut self.pending_bind,
             )
             .await;
         }
@@ -1416,12 +1426,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// A bootstrap rung chosen off-loop (startup probe / beacon self-monitor); apply it cheaply.
     fn rung_change(&mut self, decision: lookup::RungDecision) {
         self.state.idle.ext.rung_change += 1;
+        let moved = decision.change == lookup::RungChange::Moved;
+        let old_relay = self.rendezvous_params.bootstrap_relay.clone();
         apply_rung_change(
             &mut self.state,
             &mut self.rendezvous_params,
             &mut self.rendezvous,
             decision,
         );
+        if self.rendezvous_params.bootstrap_relay != old_relay {
+            if let Some(pending) = self.pending_bind.as_mut() {
+                pending.mark_stale();
+            }
+            if !moved {
+                self.state.arm_reclaim(Instant::now());
+            }
+        }
     }
 
     /// An off-loop probe answered. A probe before a claim goes to the claim path. The probe of the
@@ -1448,16 +1468,36 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                     started: self.started,
                 };
                 // The policy after a yield: the creator probes before its next claim.
-                self.cohost = apply_holder_answer(
+                self.cohost = apply_holder_answer_with_bind(
                     &mut self.state,
                     &context,
                     &arm,
                     &mut self.rendezvous,
+                    &mut self.pending_bind,
                     answer,
                 )
                 .await;
             }
         }
+    }
+
+    /// An off-loop public rendezvous bind finished. Installs the new beacon (or swaps & sheds the
+    /// old one for make-before-break `Rebind`), or closes the endpoint if stale.
+    fn bind_finished(&mut self, outcome: beacon::BindOutcome) {
+        let context = self.parts.handler_ctx(&self.sender);
+        let arm = CohostArm {
+            policy: self.cohost,
+            params: &self.rendezvous_params,
+            started: self.started,
+        };
+        apply_bind_outcome(
+            &mut self.state,
+            &context,
+            &arm,
+            &mut self.rendezvous,
+            &mut self.prober_closes,
+            outcome,
+        );
     }
 
     /// The off-loop probe-before-claim answered. Its own arm rather than a poll at the next heal
@@ -1496,24 +1536,39 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 return;
             }
             beacon::log_claim_on_free(self.parts.endpoint.id());
-            let claim = beacon::claim_after_probe(
-                &self.rendezvous_params,
-                self.parts.endpoint,
-                &self.state.address_book,
-                &mut self.rendezvous,
-                &mut self.state.rungs,
-            )
-            .await;
-            match claim {
-                Ok(()) => {
-                    // Two joiners that start together both read free twice and claim in the same
-                    // instant; the first ask of who serves the rendezvous merges that split.
-                    arm_holder_probe(&mut self.state, self.cohost, &self.rendezvous_params);
-                    // The new rendezvous never dials us; the reclaim tick re-grafts it.
-                    self.state.arm_reclaim(Instant::now());
-                    offer_to_the_new_holder(&mut self.state, &self.parts.handler_ctx(&self.sender));
+            if self.rendezvous_params.answers_jsep() {
+                if self.pending_bind.is_some() || !beacon::releasable(&mut self.rendezvous) {
+                    beacon::log_claim_missed(self.parts.endpoint.id(), beacon::Miss::SlotTaken);
+                    return;
                 }
-                Err(miss) => beacon::log_claim_missed(self.parts.endpoint.id(), miss),
+                self.pending_bind = Some(beacon::spawn_public_bind(
+                    &self.rendezvous_params,
+                    self.parts.endpoint.id(),
+                    beacon::BindKind::Claim,
+                ));
+            } else {
+                let claim = beacon::claim_after_probe(
+                    &self.rendezvous_params,
+                    self.parts.endpoint,
+                    &self.state.address_book,
+                    &mut self.rendezvous,
+                    &mut self.state.rungs,
+                )
+                .await;
+                match claim {
+                    Ok(()) => {
+                        // Two joiners that start together both read free twice and claim in the same
+                        // instant; the first ask of who serves the rendezvous merges that split.
+                        arm_holder_probe(&mut self.state, self.cohost, &self.rendezvous_params);
+                        // The new rendezvous never dials us; the reclaim tick re-grafts it.
+                        self.state.arm_reclaim(Instant::now());
+                        offer_to_the_new_holder(
+                            &mut self.state,
+                            &self.parts.handler_ctx(&self.sender),
+                        );
+                    }
+                    Err(miss) => beacon::log_claim_missed(self.parts.endpoint.id(), miss),
+                }
             }
         }
     }
@@ -1535,14 +1590,16 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             &arm,
             &mut self.rendezvous,
             &mut self.rival_probe,
+            &mut self.pending_bind,
         )
         .await;
-        maybe_cohost(
+        maybe_cohost_with_bind(
             &mut self.state,
             &context,
             &arm,
             &mut self.rendezvous,
             &mut self.rival_probe,
+            &mut self.pending_bind,
         )
         .await;
         read_ladder_while_unmeshed(
@@ -1573,6 +1630,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             &arm,
             &mut self.rendezvous,
             &mut self.rival_probe,
+            &mut self.pending_bind,
         )
         .await;
     }
@@ -1587,22 +1645,25 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         };
         // The ask of who serves the rendezvous rides this ticker and not the heal tick: its deadline
         // comes from the claim of each holder, so the asks of 2 holders are not aligned.
-        start_holder_probe_if_due(
-            &mut self.state,
-            &arm,
-            self.rendezvous.as_ref(),
-            &mut self.rival_probe,
-            &mut self.holder_prober,
-            &mut self.prober_closes,
-            context.endpoint.id(),
-        )
-        .await;
+        if self.pending_bind.is_none() {
+            start_holder_probe_if_due(
+                &mut self.state,
+                &arm,
+                self.rendezvous.as_ref(),
+                &mut self.rival_probe,
+                &mut self.holder_prober,
+                &mut self.prober_closes,
+                context.endpoint.id(),
+            )
+            .await;
+        }
         maybe_reclaim(
             &mut self.state,
             &context,
             &arm,
             &mut self.rendezvous,
             &mut self.rival_probe,
+            &mut self.pending_bind,
         )
         .await;
         read_ladder_while_unmeshed(
@@ -1792,6 +1853,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         intervals,
         rendezvous,
         rival_probe,
+        pending_bind: None,
         holder_prober: beacon::HolderProber::default(),
         rendezvous_params,
         rung_rx,
@@ -1906,6 +1968,7 @@ async fn run_loop<Driver: NodeDriver>(
             _ = lp.intervals.digest_round.tick() => { lp.digest_round().await; },
             Some(decision) = lp.rung_rx.recv() => { lp.rung_change(decision); },
             (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe) => { lp.probe_answer(purpose, answer).await; },
+            outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },
             () = closed_opt(&mut lp.state.beacon_closing) => { lp.beacon_closed().await; },
             _ = lp.intervals.reclaim.tick() => { lp.reclaim().await; },
