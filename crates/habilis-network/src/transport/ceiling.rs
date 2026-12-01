@@ -345,6 +345,25 @@ impl Ceiling {
         })
     }
 
+    /// A `WebRTC` session that `peer` offered to us. Below the ceiling it is a unit. At the
+    /// ceiling it is accepted and takes no unit, and nobody is evicted for it before `2C`.
+    pub(crate) fn register_inbound_session(&mut self, peer: EndpointId, now: Instant) -> Admission {
+        let already = self.entries.get(&peer).is_some_and(Entry::held);
+        let reserved_by_others: usize =
+            self.reserved.iter().filter(|other| **other != peer).count();
+        let full = self.units() + reserved_by_others >= self.cap;
+        let session = if !already && full && self.evicts {
+            Session::Extra
+        } else {
+            Session::Unit
+        };
+        self.register_with(peer, now, |entry| {
+            if entry.session == Session::Absent {
+                entry.session = session;
+            }
+        })
+    }
+
     /// What a new dial to `peer` does to the ledger, decided under one lock so that parallel dials
     /// cannot all take the last unit. A dial that finds a free unit reserves it, and
     /// [`Self::register_quic`] or [`Self::release_dial`] gives the reservation back. At the ceiling,
@@ -1944,6 +1963,37 @@ mod tests {
             "they count toward twice the ceiling"
         );
         let admission = ceiling.register_inbound(testing::endpoint_id(5), at(start, 200));
+        assert_eq!(admission.evict.len(), 1, "above 2N one connection goes");
+    }
+
+    #[test]
+    fn an_inbound_session_above_the_ceiling_is_accepted_up_to_twice_the_ceiling() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic(testing::endpoint_id(2), start);
+        for seed in 3..5_u8 {
+            let admission = ceiling.register_inbound_session(
+                testing::endpoint_id(seed),
+                at(start, 100 + u64::from(seed)),
+            );
+            assert!(
+                admission.evict.is_empty(),
+                "an inbound session evicts nobody up to 2N"
+            );
+        }
+        assert_eq!(
+            ceiling.units(),
+            2,
+            "the inbound sessions above N are no direct unit"
+        );
+        assert_eq!(
+            ceiling.connections(),
+            4,
+            "they count toward twice the ceiling"
+        );
+        let admission = ceiling.register_inbound_session(testing::endpoint_id(5), at(start, 200));
         assert_eq!(admission.evict.len(), 1, "above 2N one connection goes");
     }
 
