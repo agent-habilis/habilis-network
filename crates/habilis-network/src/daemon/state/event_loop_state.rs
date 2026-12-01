@@ -1371,6 +1371,48 @@ impl EventLoopState {
         }
     }
 
+    /// Whether a directed send to `key` is proven relay-only on a mesh whose relay is lookup only,
+    /// with no warm connection, no multihop route, no active or in-flight `WebRTC` session, and no
+    /// untried `WebRTC` lane that could rescue the pair.
+    ///
+    /// When this returns `true`, it still notifies the event loop (`send_started`) so the loop can
+    /// mark `lane_session_wanted` if applicable, allowing a consumer to fail the send immediately
+    /// instead of waiting out the full path budget.
+    pub async fn is_unrescuable_relay_only(&self, key: &AuthorKey) -> bool {
+        if self.relay_transport.relay_allowed() {
+            return false;
+        }
+        let Some(eid) = transport::directed_endpoint(key, self) else {
+            return false;
+        };
+        if self.direct.get(&eid) != Some(&DirectState::RelayOnly) {
+            return false;
+        }
+        if self.unicast_arrival == Some(eid) || self.unicast_pool.has_warm(eid).await {
+            return false;
+        }
+        if probe::route_to(self, eid).is_some() {
+            return false;
+        }
+        let webrtc_active = self
+            .webrtc
+            .as_ref()
+            .is_some_and(|handle| handle.has_session(&eid));
+        if webrtc_active || self.webrtc_admission.negotiating(eid) {
+            return false;
+        }
+        let needs_lane: bool = self.address_of(key).is_some_and(|address| {
+            transport::webrtc::session_policy::pair_needs_lane(&address, self.local_udp_transport)
+        });
+        let untried_lane =
+            self.webrtc.is_some() && needs_lane && !self.webrtc_admission.on_refusal_cooldown(&eid);
+        if untried_lane {
+            return false;
+        }
+        let _ = self.send_started.send(eid);
+        true
+    }
+
     /// `Direct` only when the address that a send to this key dials is a
     /// live link right now; otherwise `Gossip`. A live link is a neighbor in
     /// `linked_endpoints`, or the rendezvous itself when we're linked to it —

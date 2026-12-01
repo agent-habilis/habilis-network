@@ -4637,4 +4637,41 @@ mod tests {
             "NeighborDown after confirmed departure must not start a relay race"
         );
     }
+
+    #[tokio::test]
+    async fn is_unrescuable_relay_only_checks_policy_direct_state_and_live_paths() {
+        let mut state = two_link_node();
+        let peer_key = test_key("bob");
+        let peer_eid = endpoint_id(9);
+        state.names.insert(peer_key, nick("bob"));
+        state.peers.insert(peer_key);
+        state.place_endpoint(peer_key, &nick("bob"), iroh::EndpointAddr::new(peer_eid));
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.direct.insert(peer_eid, DirectState::RelayOnly);
+
+        assert!(
+            state.is_unrescuable_relay_only(&peer_key).await,
+            "a RelayOnly peer on a lookup-only mesh with no warm connection, route, or active WebRTC is unrescuable"
+        );
+
+        state.unicast_arrival = Some(peer_eid);
+        assert!(
+            !state.is_unrescuable_relay_only(&peer_key).await,
+            "a live unicast arrival means a direct path is active"
+        );
+        state.unicast_arrival = None;
+
+        state.direct.insert(peer_eid, DirectState::Direct);
+        assert!(
+            !state.is_unrescuable_relay_only(&peer_key).await,
+            "a Direct peer is not unrescuable relay-only"
+        );
+        state.direct.insert(peer_eid, DirectState::RelayOnly);
+
+        state.relay_transport = PayloadPath::RelayAllowed;
+        assert!(
+            !state.is_unrescuable_relay_only(&peer_key).await,
+            "when relay payload is allowed, a RelayOnly peer is deliverable"
+        );
+    }
 }

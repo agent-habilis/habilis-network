@@ -451,6 +451,11 @@ impl SignalAdmission {
             .is_some_and(|slot| slot.round.is_some())
     }
 
+    /// Whether `peer` is currently on the `WebRTC` refusal cooldown.
+    pub(crate) fn on_refusal_cooldown(&self, peer: &EndpointId) -> bool {
+        self.lock().refused.on_cooldown(peer, Instant::now())
+    }
+
     /// Woken once, with a stored permit, after any round ended: several ends in a row wake it
     /// once, and the pass that follows spends the whole budget that they freed, so one wake is
     /// enough. The end of a round that failed counts as much as one that attached, and no
