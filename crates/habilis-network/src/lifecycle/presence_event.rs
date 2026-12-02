@@ -5,7 +5,7 @@ use crate::gossip::event::NodeEvent;
 use crate::logging::messages;
 use crate::protocol::messages::Verified;
 use crate::protocol::{AuthorKey, Message, Nickname, PresenceSubtype};
-use crate::transport;
+use crate::transport::{self, MeshSender};
 use iroh::EndpointId;
 
 use super::membership_update;
@@ -65,16 +65,33 @@ fn departure(
 /// nickname binds and that no gossip link keeps. A graceful goodbye, unlike a silence timeout, drops the dial hint, and with it
 /// the warm unicast connection, so a rejoin re-dials cold. The advertised links go too, or routes
 /// keep running through a peer that said goodbye until its vector ages out.
-async fn end_unbound_endpoints(state: &mut EventLoopState, endpoints: Vec<EndpointId>) {
+///
+/// When `leave` is `Some((sender, rendezvous_id))` (a confirmed `Signed` or `Replaced` goodbye),
+/// reconnect state is cleared immediately even if the gossip link is still draining
+/// (`LEFT_PROPAGATION`), and once unlinked the endpoint is also removed from the gossip overlay
+/// via `sender.leave_peers` so neither `HyParView` nor `heal::rebridge_known` dials the dead peer.
+async fn end_unbound_endpoints(
+    state: &mut EventLoopState,
+    endpoints: Vec<EndpointId>,
+    leave: Option<(&MeshSender, EndpointId)>,
+) {
     let unbound: Vec<_> = endpoints
         .into_iter()
         .filter(|endpoint_id| !state.endpoint_is_bound(*endpoint_id))
         .collect();
+    let mut leave_list = Vec::new();
     for endpoint_id in unbound {
+        let confirmed = leave.is_some_and(|(_, rendezvous_id)| endpoint_id != rendezvous_id);
+        if confirmed {
+            state.clear_departed_reconnect_state(endpoint_id);
+        }
         // A neighbor whose gossip link is still up keeps its pooled connection and its origin: routes run through it.
         // It takes the orphan path, and its teardown follows when the link has ended.
         if state.linked_endpoints.contains(&endpoint_id) {
             state.release_unbound_endpoint(endpoint_id);
+            if confirmed {
+                state.departed_endpoints.insert(endpoint_id);
+            }
             continue;
         }
         state.unicast_pool.forget(endpoint_id).await;
@@ -84,7 +101,35 @@ async fn end_unbound_endpoints(state: &mut EventLoopState, endpoints: Vec<Endpoi
                 endpoint_id,
             ));
         }
+        if confirmed {
+            if let Some(handle) = state.webrtc.as_ref()
+                && handle.detach(&endpoint_id)
+            {
+                state.webrtc_admission.sync_gossip();
+            }
+            leave_list.push(endpoint_id);
+        }
     }
+    if let Some((sender, _)) = leave
+        && !leave_list.is_empty()
+    {
+        let _ = sender.leave_peers(leave_list).await;
+    }
+}
+
+/// Finish tearing down an endpoint whose peer sent a confirmed goodbye while its gossip link was
+/// still draining, once `NeighborDown` arrives.
+pub(crate) async fn end_departed_endpoint(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    endpoint_id: EndpointId,
+) {
+    end_unbound_endpoints(
+        state,
+        vec![endpoint_id],
+        Some((context.sender, context.rendezvous_id)),
+    )
+    .await;
 }
 
 /// Close the pool state of the endpoints that sync code released (the heartbeat prune, the capacity drop of the
@@ -92,7 +137,7 @@ async fn end_unbound_endpoints(state: &mut EventLoopState, endpoints: Vec<Endpoi
 pub(crate) async fn end_pending_endpoints(state: &mut EventLoopState) {
     let released: Vec<EndpointId> = state.take_teardown_pending();
     if !released.is_empty() {
-        end_unbound_endpoints(state, released).await;
+        end_unbound_endpoints(state, released, None).await;
     }
 }
 
@@ -138,6 +183,8 @@ pub(crate) async fn end_session(
     // the goodbye of a key that is not in the roster removes nothing. It is kept apart from
     // the goodbyes of peers, so a flood of them cannot evict those. A key that outlived the
     // quiet TTL is still in the roster: it keeps its name and its dial hint.
+    let leave = (!matches!(goodbye, Goodbye::Refused(_)))
+        .then_some((context.sender, context.rendezvous_id));
     let was_peer = state.in_roster(&key);
     if !was_peer {
         state.note_stranger_left(key);
@@ -149,7 +196,7 @@ pub(crate) async fn end_session(
         // pooled connection and cooldown (`end_unbound_endpoints` keeps the shared-endpoint check).
         let retained = state.release_refused_endpoint(&key);
         let hinted = stranger_hints.iter().map(|hint| hint.id);
-        end_unbound_endpoints(state, hinted.chain(retained).collect()).await;
+        end_unbound_endpoints(state, hinted.chain(retained).collect(), leave).await;
         end_pending_endpoints(state).await;
         return false;
     }
@@ -177,7 +224,7 @@ pub(crate) async fn end_session(
     }
     let hinted = left_hints.iter().map(|hint| hint.id);
     let left_endpoints: Vec<_> = hinted.chain(proved).collect();
-    end_unbound_endpoints(state, left_endpoints).await;
+    end_unbound_endpoints(state, left_endpoints, leave).await;
     // Only announce a departure for a peer whose arrival we
     // surfaced — keeps the join-horizon view symmetric. A `left`
     // for a peer known only through pre-join backlog (or one we

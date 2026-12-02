@@ -1,17 +1,18 @@
 use std::future::Future;
 use std::time::Duration;
 
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointId, endpoint_info};
 use n0_future::task::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::lookup::await_close;
 use crate::util::clock::Instant;
 use crate::util::tuning::RENDEZVOUS_CLOSE;
 
-use super::{Dependents, rung_of};
+use super::rung_ladder;
 
 use crate::{lookup, transport};
-use n0_future::{task, time};
+use n0_future::task;
 #[cfg(test)]
 use std::future;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,9 +27,7 @@ pub(super) fn spawn_bounded_close(
 ) -> oneshot::Receiver<()> {
     let (done, closed) = oneshot::channel();
     task::spawn(async move {
-        if time::timeout(bound, closing).await.is_err() {
-            tracing::debug!(target: "habilis_network::beacon", "shed beacon close timed out; abandoning it");
-        }
+        await_close(bound, "shed beacon", closing).await;
         let _ = done.send(());
     });
     closed
@@ -52,11 +51,6 @@ pub(crate) struct Rendezvous {
     /// dead beacon lingers as a zombie until the idle timeout, stalling the
     /// post-shed re-graft.
     pub(crate) endpoint: Endpoint,
-    /// The beacon's own `WebRTC` answerer: the handle a tab's session to the
-    /// rendezvous attaches to, and the admission its negotiations hold a
-    /// slot in. The peer endpoint has its own pair, which says nothing about
-    /// who depends on the beacon. `None` where the beacon carries no lane.
-    pub(crate) lane: RendezvousLane,
     /// The members that linked to this beacon, as its gossip task saw them come up. The holder
     /// reads them: a member that it does not know is a sign that another group may exist.
     pub(crate) arrivals: mpsc::Receiver<EndpointId>,
@@ -66,6 +60,8 @@ pub(crate) struct Rendezvous {
     /// The monitor of this beacon. The event loop applies a rung only from this one: the monitor
     /// of a beacon that was shed can still have a decision on its way.
     pub(crate) generation: lookup::Generation,
+    /// How many times this beacon published its record again from the same endpoint.
+    pub(crate) republished: u32,
 }
 
 /// A beacon's `WebRTC` answerer and the table that admits its sessions.
@@ -75,24 +71,10 @@ pub(crate) type RendezvousLane = Option<(
 )>;
 
 impl Rendezvous {
-    /// How many peers depend on this beacon's data channel: sessions attached
-    /// to its answerer, plus rounds still negotiating one. `peer` is our own
-    /// member endpoint. `in_flight` does not name its peers, so a round counts
-    /// whoever it is with.
-    pub(crate) fn dependents(&self, peer: EndpointId) -> Dependents {
-        self.lane
-            .as_ref()
-            .map_or_else(Dependents::default, |(handle, admission)| Dependents {
-                live: handle.live_peer_ids().collect(),
-                own: vec![peer, self.endpoint.id()],
-                in_flight: admission.in_flight(),
-            })
-    }
-
     /// The index of the rung in `ladder` that this beacon is bound on: `0` is the first rung that a
     /// joiner tries. `None` when it is bound on none of them (a public beacon).
     pub(crate) fn rung_in(&self, ladder: &[u16]) -> Option<usize> {
-        rung_of(&self.endpoint, ladder)
+        rung_ladder::rung_of(&self.endpoint, ladder)
     }
 
     /// Tests only: make this beacon stop answering and keep its rung. The endpoint stays bound and
@@ -101,6 +83,32 @@ impl Rendezvous {
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) fn stall(&self) {
         self.endpoint.set_alpns(Vec::new());
+    }
+
+    /// Publish the record of the rendezvous again from this endpoint.
+    ///
+    /// The newest record is the one that a lookup returns, so a holder whose record is not the newest
+    /// becomes it with a new publish, and needs no new beacon: the socket, the address, the links and
+    /// the DHT client stay. iroh publishes again when the user data of the endpoint changes, by the
+    /// path that it publishes every other change of the endpoint, so each call sets a new generation
+    /// tag. The beacon is never an mDNS member, so the tag is its only user data.
+    ///
+    /// # Errors
+    /// Returns an error if the endpoint is closed or the tag does not fit the user data.
+    pub(crate) fn republish(&mut self) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        anyhow::ensure!(
+            !self.endpoint.is_closed(),
+            "the endpoint of the beacon is closed"
+        );
+        let generation = self.republished.saturating_add(1);
+        let tag: endpoint_info::UserData = format!("republish-{generation}")
+            .parse()
+            .context("the generation tag does not fit the endpoint user data")?;
+        self.endpoint.set_user_data_for_address_lookup(Some(tag));
+        self.republished = generation;
+        Ok(())
     }
 
     /// The members that linked to this beacon since the last call.
@@ -112,17 +120,16 @@ impl Rendezvous {
         arrived
     }
 
-    /// A beacon holding `endpoint` whose answerer is `lane`, for a test that
-    /// needs a held beacon without a claim.
+    /// A beacon holding `endpoint`, for a test that needs a held beacon without a claim.
     #[cfg(test)]
-    pub(crate) fn for_test(endpoint: Endpoint, lane: RendezvousLane) -> Self {
+    pub(crate) fn for_test(endpoint: Endpoint) -> Self {
         Self {
             task: task::spawn(future::pending()),
             monitor: None,
             endpoint,
-            lane,
             arrivals: mpsc::channel(1).1,
             released: false,
+            republished: 0,
             generation: lookup::Generation::next(),
         }
     }
@@ -182,12 +189,7 @@ impl Rendezvous {
         drop(self);
         tokio::join!(
             async {
-                if time::timeout(RENDEZVOUS_CLOSE, endpoint.close())
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!(target: "habilis_network::beacon", "rendezvous endpoint close timed out; abandoning it");
-                }
+                await_close(RENDEZVOUS_CLOSE, "rendezvous endpoint", endpoint.close()).await;
             },
             async {
                 if let Some(monitor) = monitor {

@@ -47,6 +47,21 @@ pub struct TopologySnapshot {
 }
 
 impl EventLoopState {
+    /// The selected path of `peer` across its live connections, as the engine routes on it
+    /// (`best_kind` of the selected paths, or [`PathLabel::Multihop`] when pinned). Falls back to
+    /// the last watched path kind when no connection is tracked, or [`PathLabel::Unknown`] when
+    /// there is no reading.
+    #[must_use]
+    pub fn peer_path(&self, peer: EndpointId) -> PathLabel {
+        if self.webrtc_admission.is_pinned(peer) {
+            return PathLabel::Multihop;
+        }
+        let selected: Option<PathKind> = self.webrtc_admission.selected_kind(peer);
+        let watched: Option<PathKind> = self.path_kinds.get(&peer).copied();
+        let kind: PathKind = selected.or(watched).unwrap_or(PathKind::None);
+        PathLabel::from(kind)
+    }
+
     /// The connections of this node, read at one instant.
     #[must_use]
     pub fn topology_snapshot(&self) -> TopologySnapshot {
@@ -111,14 +126,13 @@ impl EventLoopState {
         None
     }
 
-    /// The first hop of the multihop route that the topology gives for `peer` now, in hex. It is
-    /// the route a send would take, not a reading of the path in use. Without multihop there is
-    /// none.
+    /// The next hop that this node picks now for a cell to `peer`, in hex. It is where a send would
+    /// go first, not a reading of the path in use. Without multihop there is none.
     fn first_hop(&self, peer: EndpointId) -> Option<String> {
         #[cfg(feature = "multihop")]
         {
-            let mut hops = self.multihop()?.route_hops(AppId::new(peer))?;
-            hops.next().map(|hop| hop.get().to_string())
+            let next = self.multihop()?.next_hop_of(AppId::new(peer))?;
+            Some(next.get().to_string())
         }
         #[cfg(not(feature = "multihop"))]
         {
@@ -131,7 +145,9 @@ impl EventLoopState {
     fn graph(&self) -> Option<TopologyGraph> {
         #[cfg(feature = "multihop")]
         {
-            let view: TopologyView = self.multihop()?.topology_view();
+            let handle = self.multihop()?;
+            let view: TopologyView = handle.topology_view();
+            let counters = handle.counters();
             let edges: Vec<TopologyLink> = view
                 .edges
                 .iter()
@@ -144,6 +160,9 @@ impl EventLoopState {
             Some(TopologyGraph {
                 self_id: view.self_id,
                 edges,
+                turned_back: counters.turned_back,
+                no_next_hop: counters.no_next_hop,
+                hop_limit: counters.hop_limit,
             })
         }
         #[cfg(not(feature = "multihop"))]
@@ -162,6 +181,61 @@ mod tests {
     use crate::topology::{PathLabel, PeerLink};
     use crate::transport::probe::PathKind;
     use crate::util::tuning::MAX_CONNECTIONS;
+    #[cfg(feature = "multihop")]
+    use habilis_network_iroh_multihop_transport::{
+        AppId, HandleConfig, MultihopHandle, underlay_secret,
+    };
+    #[cfg(feature = "multihop")]
+    use iroh::endpoint::presets;
+    #[cfg(feature = "multihop")]
+    use iroh::{Endpoint, SecretKey};
+
+    /// The graph of the snapshot carries the three counters of the cells that the node dropped because its table
+    /// and the tables around it do not agree, so that an operator reads them where the graph is read.
+    #[cfg(feature = "multihop")]
+    #[test]
+    fn the_graph_of_the_snapshot_carries_the_counters_of_the_drops_of_a_next_hop() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let secret = SecretKey::generate();
+            let underlay: Endpoint = Endpoint::builder(presets::Minimal)
+                .secret_key(underlay_secret(&secret))
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .expect("bind an underlay");
+            let handle =
+                MultihopHandle::new(&secret, underlay, HandleConfig::default()).expect("a handle");
+            let mut state = fresh_state();
+            state.multihop = Some(handle.clone());
+
+            let graph = state.topology_snapshot().graph.expect("multihop is on");
+            let json: serde_json::Value = serde_json::to_value(&graph).expect("serializes");
+
+            assert_eq!(
+                (graph.turned_back, graph.no_next_hop, graph.hop_limit),
+                (0, 0, 0),
+                "a node that dropped nothing"
+            );
+            let stranger = AppId::new(SecretKey::generate().public());
+            assert!(
+                !handle.originate_for_test(stranger, vec![1]),
+                "no neighbor reaches a node that no vector names"
+            );
+            let moved = state.topology_snapshot().graph.expect("multihop is on");
+            assert_eq!(
+                (moved.turned_back, moved.no_next_hop, moved.hop_limit),
+                (0, 1, 0),
+                "the one cell with no next hop is counted as no_next_hop in the snapshot"
+            );
+            for name in ["turned_back", "no_next_hop", "hop_limit"] {
+                assert!(
+                    json.get(name).is_some_and(serde_json::Value::is_u64),
+                    "the field {name} is in the JSON of the graph"
+                );
+            }
+            handle.close().await;
+        });
+    }
 
     /// A peer with a session and a peer with a gossip link are two peers and two units, each with
     /// the path, the nickname and the neighbor flag that the engine holds for it.
@@ -262,6 +336,55 @@ mod tests {
             serde_json::to_value(snapshot.peers[0].path).expect("a label serializes"),
             "unknown",
             "the label serializes in lowercase"
+        );
+    }
+
+    #[test]
+    fn peer_path_reports_pinned_watched_and_unknown_labels() {
+        use crate::transport::SignalAdmission;
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let bob = endpoint_id(1);
+        let carol = endpoint_id(2);
+        let dave = endpoint_id(3);
+
+        assert_eq!(
+            state.peer_path(bob),
+            PathLabel::Unknown,
+            "a peer with no connection or watched path is unknown"
+        );
+        assert_eq!(
+            PathLabel::Unknown.as_str(),
+            "unknown",
+            "unknown label formats in lowercase"
+        );
+
+        state.path_kinds.insert(bob, PathKind::Ip);
+        assert_eq!(
+            state.peer_path(bob),
+            PathLabel::Ip,
+            "a peer with a watched ip path reports ip"
+        );
+        assert_eq!(
+            PathLabel::Ip.as_str(),
+            "ip",
+            "ip label formats in lowercase"
+        );
+
+        // A pinned peer reports multihop even if an earlier watched kind was relay.
+        state.path_kinds.insert(carol, PathKind::Relay);
+        state.webrtc_admission = SignalAdmission::new(1);
+        state.webrtc_admission.note_success(dave);
+        state.webrtc_admission.plan_dial(carol, true);
+        assert_eq!(
+            state.peer_path(carol),
+            PathLabel::Multihop,
+            "a pinned peer reports multihop even when the watched kind was relay"
+        );
+        assert_eq!(
+            PathLabel::Multihop.as_str(),
+            "multihop",
+            "multihop label formats in lowercase"
         );
     }
 }

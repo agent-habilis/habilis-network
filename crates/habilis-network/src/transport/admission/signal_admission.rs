@@ -80,6 +80,7 @@ impl SignalAdmission {
             inner: Arc::new(Mutex::new(Inner {
                 slots: HashMap::new(),
                 refused: RefusalBackoff::default(),
+                failed_rounds: HashSet::new(),
                 hub: None,
                 sampler_running: false,
                 closed: false,
@@ -88,6 +89,7 @@ impl SignalAdmission {
                 we_evicted: ceiling::EvictionBackoff::default(),
                 denied: HashSet::new(),
                 proven_sink: None,
+                relay_refused_sink: None,
                 path_sink: None,
                 gossip: None,
                 closed_on_rung: HashMap::new(),
@@ -411,6 +413,7 @@ impl SignalAdmission {
     pub(crate) fn note_success(&self, peer: EndpointId) {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
+        inner.failed_rounds.remove(&peer);
         let evictions = inner.ceiling.register_session(peer, Instant::now());
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);
@@ -420,7 +423,19 @@ impl SignalAdmission {
     /// Drop the wait that `peer`'s refusals earned, because the peer at that
     /// address is not the one that refused: a new holder of the rendezvous id.
     pub(crate) fn forget_refusal(&self, peer: EndpointId) {
-        self.lock().refused.forget(&peer);
+        let mut inner = self.lock();
+        inner.refused.forget(&peer);
+        inner.failed_rounds.remove(&peer);
+    }
+
+    /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout).
+    pub(crate) fn note_round_failed(&self, peer: EndpointId) {
+        self.lock().failed_rounds.insert(peer);
+    }
+
+    /// Whether a `WebRTC` negotiation round with `peer` has failed since its last success.
+    pub(crate) fn has_failed_round(&self, peer: &EndpointId) -> bool {
+        self.lock().failed_rounds.contains(peer)
     }
 
     /// Cancel every round in flight and refuse all later admissions.
@@ -448,6 +463,11 @@ impl SignalAdmission {
             .slots
             .get(&peer)
             .is_some_and(|slot| slot.round.is_some())
+    }
+
+    /// Whether `peer` is currently on the `WebRTC` refusal cooldown.
+    pub(crate) fn on_refusal_cooldown(&self, peer: &EndpointId) -> bool {
+        self.lock().refused.on_cooldown(peer, Instant::now())
     }
 
     /// Woken once, with a stored permit, after any round ended: several ends in a row wake it
@@ -496,6 +516,7 @@ impl SignalAdmission {
         } else {
             inner.ceiling.register_inbound(peer, Instant::now())
         };
+        inner.sync_pin(peer, "inbound connection");
         let victims = inner.take_victims(&evictions, "a connection");
         if !inner.sampler_running {
             inner.sampler_running = true;
@@ -508,6 +529,33 @@ impl SignalAdmission {
         victims.end();
     }
 
+    /// The paths of each open connection of `peer` but the one with `except` as its stable id, for
+    /// the gate of an acceptor. The paths are read after the table is let go.
+    pub(crate) fn facts_of_other_connections(
+        &self,
+        peer: EndpointId,
+        except: usize,
+    ) -> Vec<Vec<transport::payload_path::PathFact>> {
+        let connections: Vec<Connection> = {
+            let inner = self.lock();
+            inner.slots.get(&peer).map_or_else(Vec::new, |slot| {
+                slot.conns
+                    .iter()
+                    .filter_map(WeakConnectionHandle::upgrade)
+                    .collect()
+            })
+        };
+        let open: Vec<&Connection> = connections
+            .iter()
+            .filter(|connection| {
+                connection.close_reason().is_none() && connection.stable_id() != except
+            })
+            .collect();
+        open.into_iter()
+            .map(transport::payload_path::PathFact::of)
+            .collect()
+    }
+
     /// Whether `peer` is pinned to multihop: a dial planned it, or its pinned connection is open.
     pub(crate) fn is_pinned(&self, peer: EndpointId) -> bool {
         self.lock().ceiling.pinned(peer)
@@ -517,6 +565,12 @@ impl SignalAdmission {
     /// [`ceiling::Ceiling::is_extra`]).
     pub(crate) fn is_extra(&self, peer: EndpointId) -> bool {
         self.lock().ceiling.is_extra(peer)
+    }
+
+    /// Whether `peer` holds a demoted direct unicast connection above the ceiling (see
+    /// [`ceiling::Ceiling::is_demoted_quic`]).
+    pub(crate) fn is_demoted_quic(&self, peer: EndpointId) -> bool {
+        self.lock().ceiling.is_demoted_quic(peer)
     }
 
     /// The pinned peers that hold their connection now.
@@ -531,6 +585,23 @@ impl SignalAdmission {
         self.lock().ceiling.set_rendezvous(peer);
     }
 
+    /// The endpoint that this table serves, once `set_local` named it.
+    pub(crate) fn local(&self) -> Option<EndpointId> {
+        self.lock().local
+    }
+
+    /// The short ids of the peers that hold a connection or a session, for a debug line.
+    pub(crate) fn holders(&self) -> String {
+        let inner = self.lock();
+        let quic: Vec<EndpointId> = inner.ceiling.quic_peers();
+        let session: Vec<EndpointId> = inner.ceiling.session_peers();
+        format!(
+            "quic=[{}] session=[{}]",
+            short_list(&quic),
+            short_list(&session)
+        )
+    }
+
     /// The endpoint that this table serves. The pin of a peer reaches its path selector.
     pub(crate) fn set_local(&self, local: EndpointId) {
         self.lock().local = Some(local);
@@ -542,7 +613,7 @@ impl SignalAdmission {
     pub(crate) fn plan_dial(&self, peer: EndpointId, route: bool) -> ceiling::DialPlan {
         let mut inner = self.lock();
         let plan = inner.ceiling.plan_dial(peer, route);
-        inner.sync_pin(peer);
+        inner.sync_pin(peer, "plan_dial");
         plan
     }
 
@@ -550,6 +621,16 @@ impl SignalAdmission {
     /// [`ceiling::Ceiling::has_room`]). It reserves nothing.
     pub(crate) fn has_room(&self, peer: EndpointId) -> bool {
         self.lock().ceiling.has_room(peer)
+    }
+
+    /// Whether a new session with `peer` fits without an eviction: [`Self::has_room`], with the
+    /// rounds in flight counted as units. A round holds no unit until its session registers, so
+    /// `has_room` alone lets every peer of a pass through, and the sessions then evict each other.
+    /// A pass that offers to many peers asks this again after each offer, and stops at the free
+    /// units.
+    pub(crate) fn session_fits_without_eviction(&self, peer: EndpointId) -> bool {
+        let inner = self.lock();
+        inner.ceiling.has_room_for(peer, inner.rounds_in_flight())
     }
 
     /// Reserve a unit for a dial that no send asked for, or refuse it when the ceiling is full (see
@@ -562,7 +643,7 @@ impl SignalAdmission {
     pub(crate) fn release_dial(&self, peer: EndpointId) {
         let mut inner = self.lock();
         inner.ceiling.release_dial(peer);
-        inner.sync_pin(peer);
+        inner.sync_pin(peer, "release_dial");
     }
 
     /// When `conn` closes, whatever the reason, the peer leaves the ledger unless it holds another
@@ -575,6 +656,9 @@ impl SignalAdmission {
             let peer = connection.remote_id();
             let mut inner = admission.lock();
             inner.drop_quic_without_connection(peer);
+            // The connection that this peer opened may have been the one that kept the selector
+            // pin off: read the pin again.
+            inner.sync_pin(peer, "connection closed");
             if let ConnectionError::ApplicationClosed(close) = reason
                 && close.error_code.into_inner() == u64::from(webrtc::close_code::EVICTED)
             {
@@ -647,7 +731,7 @@ impl SignalAdmission {
         let mut inner = self.lock();
         let evictions = inner.ceiling.set_neighbors(neighbors, Instant::now());
         for peer in neighbors {
-            inner.sync_pin(*peer);
+            inner.sync_pin(*peer, "set_neighbors");
         }
         let victims = inner.take_victims(&evictions, "a gossip neighbor");
         drop(inner);
@@ -680,6 +764,14 @@ impl SignalAdmission {
     /// The event loop's channel for the dialed gossip links that left a direct path.
     pub(crate) fn set_path_sink(&self, sink: mpsc::UnboundedSender<probe::PathChange>) {
         self.lock().path_sink = Some(sink);
+    }
+
+    pub(crate) fn set_relay_refused_sink(&self, sink: mpsc::UnboundedSender<probe::RelayRefused>) {
+        self.lock().relay_refused_sink = Some(sink);
+    }
+
+    pub(crate) fn relay_refused_sink(&self) -> Option<mpsc::UnboundedSender<probe::RelayRefused>> {
+        self.lock().relay_refused_sink.clone()
     }
 
     pub(crate) fn path_sink(&self) -> Option<mpsc::UnboundedSender<probe::PathChange>> {
@@ -742,4 +834,13 @@ impl SignalAdmission {
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().expect("signal admission poisoned")
     }
+}
+
+/// The short ids of `peers`, joined by commas.
+fn short_list(peers: &[EndpointId]) -> String {
+    let mut shorts: Vec<String> = Vec::new();
+    for peer in peers {
+        shorts.push(peer.fmt_short().to_string());
+    }
+    shorts.join(",")
 }

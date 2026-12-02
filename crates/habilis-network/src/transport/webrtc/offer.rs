@@ -71,28 +71,40 @@ pub(crate) fn spawn_offer_round(
             if matches!(error, EndpointError::CapRefused { .. }) {
                 admission.note_refused(peer);
             }
+            admission.note_round_failed(peer);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, age_ms = started.elapsed().as_millis(), "offer round ended: signalled");
+        // A connection opened before the attach rides the session only after a connect.
+        if offer == Offer::UdpRace {
+            nudge_acceptor::nudge_session(&endpoint, peer).await;
+            // The race is judged on the connection after the nudge, before taking a ceiling unit:
+            // if UDP already won, detaching immediately must not evict an existing direct peer.
+            if pool.udp_won(peer).await {
+                admission.forget_refusal(peer);
+                if handle.detach(&peer) {
+                    tracing::debug!(target: LOG_TARGET, %peer, "udp won the race; webrtc session detached");
+                }
+                admission.sync_gossip();
+                return;
+            }
+            admission.note_success(peer);
+            admission.sync_gossip();
+            let _ = proven.send(probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: false,
+            });
+            return;
+        }
         // The peer took the round: it is not refusing us, so its wait starts over.
         admission.note_success(peer);
         admission.sync_gossip();
-        // A connection opened before the attach rides the session only after a connect.
-        if matches!(
-            offer,
-            Offer::UdpRace | Offer::AfterLoss | Offer::RendezvousLinked
-        ) {
+        if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
         }
-        // The race is judged on the connection after the nudge.
-        if offer == Offer::UdpRace && pool.udp_won(peer).await {
-            // UDP won while the round ran: the session would sit unused and hold
-            // one of the direct-peer slots.
-            if handle.detach(&peer) {
-                tracing::debug!(target: LOG_TARGET, %peer, "udp won the race; webrtc session detached");
-            }
-        } else if offer == Offer::RendezvousLinked {
+        if offer == Offer::RendezvousLinked {
             tracing::info!(target: LOG_TARGET, %peer, "webrtc session attached to the linked rendezvous");
         } else {
             if offer == Offer::Rendezvous {
