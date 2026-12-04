@@ -7762,8 +7762,7 @@ mod first_contact_tests {
             let alice = Identity::generate();
             let bob = Identity::generate();
             state.peers.insert(alice.author_key());
-            let same =
-                DigestRoot::new(ContentHash::of(b"same"), 1).expect("a root of one page");
+            let same = DigestRoot::new(ContentHash::of(b"same"), 1).expect("a root of one page");
 
             let to_other = root_frame(&node.mesh, &alice, bob.author_key(), &same, &same);
             state.unicast_arrival = Some(endpoint_id(84));
