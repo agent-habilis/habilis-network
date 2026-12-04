@@ -36,12 +36,13 @@ pub use runtime_dir::mesh_prefix;
 #[cfg(feature = "host")]
 pub use runtime_dir::{
     ensure_mesh_runtime_dir, ensure_parent_private, ensure_runtime_base, is_under_runtime_base,
-    mesh_runtime_dir, runtime_base,
+    mesh_runtime_dir, runtime_base, runtime_base_env_var,
 };
 
 #[cfg(test)]
 mod tests {
-    use super::{is_under_runtime_base, mesh_prefix, runtime_base};
+    use super::{is_under_runtime_base, mesh_prefix, runtime_base, runtime_base_env_var};
+    use std::ffi::OsStr;
     use std::path::Path;
 
     #[test]
@@ -64,6 +65,35 @@ mod tests {
             runtime_base("demo"),
             runtime_base("other"),
             "different names give different runtime bases"
+        );
+    }
+
+    #[test]
+    fn runtime_base_env_var_and_override_respect_absolute_paths_only() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            runtime_base_env_var("agent-gossip"),
+            "AGENT_GOSSIP_RUNTIME_DIR",
+            "product name maps to uppercase snake_case env var"
+        );
+        let default = super::runtime_dir::runtime_base_with("agent-gossip", None);
+        assert_eq!(
+            super::runtime_dir::runtime_base_with(
+                "agent-gossip",
+                Some(OsStr::new("/tmp/custom-base")),
+            ),
+            Path::new("/tmp/custom-base"),
+            "an absolute override replaces the default runtime base"
+        );
+        assert_eq!(
+            super::runtime_dir::runtime_base_with("agent-gossip", Some(OsStr::new(""))),
+            default,
+            "an empty override falls back to the default runtime base"
+        );
+        assert_eq!(
+            super::runtime_dir::runtime_base_with("agent-gossip", Some(OsStr::new("relative/dir"))),
+            default,
+            "a relative override falls back to the default so the base stays absolute"
         );
     }
 

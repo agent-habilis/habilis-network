@@ -1,4 +1,8 @@
 #[cfg(feature = "host")]
+use std::env;
+#[cfg(feature = "host")]
+use std::ffi::OsStr;
+#[cfg(feature = "host")]
 use std::fs;
 #[cfg(feature = "host")]
 use std::io;
@@ -30,6 +34,50 @@ pub fn mesh_prefix(mesh_id: &str) -> String {
     mesh_id.chars().take(16).collect()
 }
 
+/// Environment variable name that overrides [`runtime_base`] for `product`.
+///
+/// Maps `product` to uppercase ASCII snake case with a `_RUNTIME_DIR` suffix
+/// (for example, `"agent-gossip"` -> `"AGENT_GOSSIP_RUNTIME_DIR"`).
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_util::runtime_base_env_var;
+///
+/// assert_eq!(runtime_base_env_var("agent-gossip"), "AGENT_GOSSIP_RUNTIME_DIR");
+/// ```
+#[must_use]
+#[cfg(feature = "host")]
+pub fn runtime_base_env_var(product: &str) -> String {
+    let prefix: String = product
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{prefix}_RUNTIME_DIR")
+}
+
+/// Resolve the runtime base for `product`, honouring an explicit absolute
+/// override directory when supplied and falling back to `/tmp/<product>-<uid>`.
+#[must_use]
+#[cfg(feature = "host")]
+pub(crate) fn runtime_base_with(product: &str, override_dir: Option<&OsStr>) -> path::PathBuf {
+    if let Some(raw) = override_dir
+        && !raw.is_empty()
+    {
+        let candidate = path::Path::new(raw);
+        if candidate.is_absolute() {
+            return candidate.to_path_buf();
+        }
+    }
+    path::PathBuf::from(format!("/tmp/{product}-{}", current_uid()))
+}
+
 /// The per-user runtime base for `product` — every per-mesh folder lives under
 /// it. Consumers call this **once** and pass the resulting base down; nothing
 /// below re-derives it.
@@ -46,15 +94,12 @@ pub fn mesh_prefix(mesh_id: &str) -> String {
 /// paths and missed on others would relocate the base for exactly the callers
 /// that must agree, and do it silently.
 ///
-/// The path is otherwise a **fixed function of the uid alone**, deliberately
-/// *not* of the environment: a daemon started in one context (say an
-/// interactive shell) and a later `leave` / `session` / `msg` run in another
-/// (cron, a statusline helper, `sudo`) must compute the *same* base or the
-/// consumer can no longer find the daemon's socket and state file. That rules
-/// out `$XDG_RUNTIME_DIR` (which varies across those contexts and would
-/// silently relocate everything) and keeps us consistent with the project's "no
-/// env-var config" rule. The `-<uid>` suffix adds only a few bytes, so the
-/// socket path stays well inside the `AF_UNIX` `sun_path` ~104-byte limit.
+/// By default the path is a **fixed function of the uid alone**
+/// (`/tmp/<product>-<uid>`), not of `$XDG_RUNTIME_DIR` (which varies across
+/// interactive shells, cron, and `sudo`). Operators or isolated installs may
+/// override it explicitly by setting [`runtime_base_env_var`] (for example
+/// `AGENT_GOSSIP_RUNTIME_DIR`) to an absolute path; empty or relative values
+/// are ignored so the returned base is always absolute.
 ///
 /// # Examples
 ///
@@ -68,7 +113,8 @@ pub fn mesh_prefix(mesh_id: &str) -> String {
 #[must_use]
 #[cfg(feature = "host")]
 pub fn runtime_base(product: &str) -> path::PathBuf {
-    path::PathBuf::from(format!("/tmp/{product}-{}", current_uid()))
+    let override_dir = env::var_os(runtime_base_env_var(product));
+    runtime_base_with(product, override_dir.as_deref())
 }
 
 /// This process's effective user id — the id a newly created file/dir is
