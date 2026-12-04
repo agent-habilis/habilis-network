@@ -27,6 +27,21 @@ pub enum PathLabel {
     Unknown,
 }
 
+impl PathLabel {
+    /// The lowercase label of this path, matching its JSON representation.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ip => "ip",
+            Self::Webrtc => "webrtc",
+            Self::Multihop => "multihop",
+            Self::Relay => "relay",
+            Self::Gossip => "gossip",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 impl From<PathKind> for PathLabel {
     fn from(kind: PathKind) -> Self {
         match kind {

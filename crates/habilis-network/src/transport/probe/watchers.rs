@@ -15,7 +15,6 @@ use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
-use crate::protocol::messages::{Verified, sole_addressee};
 use crate::transport::webrtc;
 use crate::util::clock::Instant;
 
@@ -215,7 +214,7 @@ fn close_pinned_without_route(state: &EventLoopState) {
     let peers = state.webrtc_admission.pinned_peers();
     let pinned = peers
         .into_iter()
-        .map(|peer| (peer, route_to(state, peer).is_some()));
+        .map(|peer| (peer, has_route_in_table(state, peer)));
     for peer in pair_to_climb::lost_pinned(pinned) {
         let pool = state.unicast_pool.clone();
         task::spawn(async move {
@@ -248,6 +247,19 @@ pub(crate) fn route_to(state: &EventLoopState, peer: EndpointId) -> Option<iroh:
             handle.route_addr(habilis_network_iroh_multihop_transport::AppId::new(peer))
         })
         .map(iroh::TransportAddr::Custom)
+}
+
+/// Whether this node has a next hop for a cell to `peer` now. `false` off a host.
+#[cfg(feature = "multihop")]
+pub(crate) fn has_route_in_table(state: &EventLoopState, peer: EndpointId) -> bool {
+    state.multihop.as_ref().is_some_and(|handle| {
+        handle.has_route_in_table(habilis_network_iroh_multihop_transport::AppId::new(peer))
+    })
+}
+
+#[cfg(not(feature = "multihop"))]
+pub(crate) fn has_route_in_table(_state: &EventLoopState, _peer: EndpointId) -> bool {
+    false
 }
 
 #[cfg(not(feature = "multihop"))]
@@ -423,26 +435,50 @@ pub(crate) fn open_lane_after_proof(
     }
 }
 
-/// Prove the pairs that a multihop route proves, and flush what waited for them. Runs on the sweep
-/// tick. A send to one peer runs the same rule for its addressee ([`prove_addressee`]).
+/// Whether a pair that a multihop route carries and proves still has no session: the lane waits for
+/// a unit of the pool.
+fn awaits_a_lane(state: &EventLoopState, peer: EndpointId) -> bool {
+    let has_session = state
+        .webrtc
+        .as_ref()
+        .is_some_and(|handle| handle.has_session(&peer));
+    state.direct.get(&peer) == Some(&DirectState::Direct)
+        && !state.path_watchers.contains_key(&peer)
+        && state.pair_path_kind(peer) == Some(PathKind::Multihop)
+        && !has_session
+}
+
+/// Prove the pairs that a multihop route proves, and open the lane of each pair that a route
+/// carries and that has no session yet. Runs on the sweep tick. A send to one peer runs the proof
+/// for its addressee ([`prove_by_route`]), and opens the lane at once, whatever the pool holds: a
+/// send asks for it, and the pool is a cache that follows the traffic.
+///
+/// The sweep opens a lane only while the pool has a unit for it: a session at a full pool evicts
+/// another one, the evicted pair falls back on its route, and the next sweep would offer to it
+/// again. A pair that waits keeps its proof and is asked again on each sweep, so a free unit is
+/// used on the next one. The pool is the table that the event loop hands to the unicast pool.
 pub(crate) fn prove_routed_pairs(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     let members = state.member_addresses();
-    let peers: Vec<EndpointId> = members
+    let mut peers: Vec<EndpointId> = members
         .iter()
         .map(|address| address.id)
         .filter(|id| *id != context.rendezvous_id)
         .collect();
-    for peer in prove_by_route(state, peers) {
+    peers.sort_unstable();
+    prove_by_route(state, peers.iter().copied());
+    for peer in peers {
+        if !awaits_a_lane(state, peer) {
+            continue;
+        }
+        if !state.webrtc_admission.session_fits_without_eviction(peer) {
+            tracing::debug!(
+                target: transport::LOG_TARGET,
+                %peer,
+                holders = %state.webrtc_admission.holders(),
+                "no lane session at the ceiling; the route carries the pair"
+            );
+            continue;
+        }
         open_lane_after_proof(state, context, peer);
     }
-}
-
-/// Prove the addressee of a directed `frame` by the same rule as the sweep, and give it back when it
-/// is proven now. The sweep runs every 10 s, and a pair with no path watcher (the higher id of a
-/// pair) has no other source of the proof, so a send would be held for up to that time though
-/// the pair rides a multihop route.
-pub(crate) fn prove_addressee(state: &mut EventLoopState, frame: &Verified) -> Option<EndpointId> {
-    let key = sole_addressee(&frame.kind)?;
-    let peer = transport::directed_endpoint(key, state)?;
-    prove_by_route(state, [peer]).pop()
 }

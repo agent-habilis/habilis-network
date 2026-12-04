@@ -1,10 +1,19 @@
-use crate::protocol::meshes::LookupOpts;
+use crate::lookup::{EndpointRole, TransportOpts};
+use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
-use iroh::Endpoint;
-use iroh::address_lookup::EndpointInfo;
+#[cfg(all(feature = "host", feature = "dht"))]
+use iroh::address_lookup::{AddressLookup, EndpointData, Error as LookupError, Item};
+use iroh::address_lookup::{AddressLookupServices, EndpointInfo};
+use iroh::endpoint::Connection;
+use iroh::protocol::{AcceptError, ProtocolHandler};
+use iroh::{Endpoint, EndpointId};
+#[cfg(all(feature = "host", feature = "dht"))]
+use n0_future::boxed::BoxStream;
+#[cfg(all(feature = "host", feature = "dht"))]
+use n0_future::stream;
 
 use super::{
-    Contest, Rendezvous, RendezvousParams, RivalProbe, claim, dependents, probe_verdict,
+    Cause, Contest, ProbePurpose, Rendezvous, RendezvousParams, RivalProbe, WhoAnswer, claim,
     releasable, rendezvous_addr, rival_probe, rung_ladder, spawn_rival_probe,
 };
 use crate::util::clock::Instant;
@@ -18,10 +27,11 @@ use crate::daemon::setup;
 use crate::lookup;
 #[cfg(feature = "host")]
 use crate::testing;
-use crate::transport::PayloadPath;
+use crate::transport::{PathGate, PayloadPath};
 use crate::util::tuning;
 use iroh::address_lookup::memory;
 use n0_future::{task, task as n0future_task, time as n0future_time};
+use std::collections::BTreeSet;
 use std::time::Duration as std_Duration;
 use std::{future, net};
 use tokio::sync::mpsc;
@@ -872,29 +882,6 @@ fn the_holder_with_the_lower_member_id_keeps_the_beacon() {
     assert!(!contest(low, low), "an id never yields to itself");
 }
 
-/// Observed on both holders of a split topic: the one session counted as a
-/// dependent was the holder's own peer endpoint, so each deferred its shed
-/// for the full wait and the split stayed.
-#[test]
-fn a_session_of_our_own_endpoints_is_no_dependent() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let peer = SecretKey::generate().public();
-    let beacon = SecretKey::generate().public();
-    let tab = SecretKey::generate().public();
-    let own = [peer, beacon];
-
-    assert_eq!(
-        dependents::foreign_sessions(&[peer, beacon], &own).len(),
-        0,
-        "a session of our own endpoints is no dependent"
-    );
-    assert_eq!(
-        dependents::foreign_sessions(&[peer, tab], &own),
-        [tab],
-        "a tab session counts as one foreign session"
-    );
-}
-
 /// A real endpoint that touches nothing: `LookupOpts::loopback` binds
 /// 127.0.0.1 with relay, mDNS, DHT and the portmapper all off, so these
 /// tests make zero external network calls.
@@ -913,13 +900,14 @@ async fn loopback_endpoint() -> Endpoint {
 /// A probe wrapped around a channel we drive by hand. The endpoint is
 /// real but inert, because `RivalProbe` retains one so a departure can
 /// close it, and these tests are about the slot, not the dial.
-async fn probe_for(rx: oneshot::Receiver<bool>) -> (RivalProbe, Endpoint) {
+async fn probe_for(rx: oneshot::Receiver<WhoAnswer>) -> (RivalProbe, Endpoint) {
     let endpoint = loopback_endpoint().await;
     let probe = RivalProbe {
         rx,
         task: n0future_task::spawn(future::pending()),
         endpoints: vec![endpoint.clone()],
         cancel: None,
+        purpose: ProbePurpose::BeforeClaim,
     };
     (probe, endpoint)
 }
@@ -940,9 +928,9 @@ async fn dead_beacon(endpoint: Endpoint) -> Rendezvous {
         task,
         monitor: None,
         endpoint,
-        lane: None,
         arrivals: mpsc::channel(1).1,
         released: false,
+        republished: 0,
         generation: lookup::Generation::next(),
     }
 }
@@ -959,6 +947,7 @@ fn public_params() -> RendezvousParams {
         bind_ports: Vec::new(),
         id,
         lookups: LookupOpts::loopback(),
+        bind_options: TransportOpts::default(),
         relay_transport: PayloadPath::DirectOnly,
         bootstrap_relay: None,
         rung_tx: mpsc::unbounded_channel().0,
@@ -974,6 +963,359 @@ async fn settle(endpoint: &Endpoint) {
         }
         tokio_time::sleep(std_Duration::from_millis(10)).await;
     }
+}
+
+/// **The holder of a public mesh with no relay can still ask.** The ask has no relay rung to name
+/// there, so it goes by the bare id through the lookups of the mesh (DHT or mDNS), as the probe
+/// before a claim does. Without a relay and without a lookup that can resolve the id there is no
+/// way to ask, and the holder asks nothing.
+#[test]
+fn a_holder_asks_by_the_bare_id_when_a_lookup_can_resolve_it() {
+    use std::str::FromStr as _;
+    let relay = iroh::RelayUrl::from_str("http://127.0.0.1:1/").expect("a literal relay URL");
+    let no_relay = RelayChoice::Disabled;
+    let dht = LookupOpts::new(no_relay.clone()).dht(true);
+    let mdns = LookupOpts::new(no_relay.clone()).mdns(true);
+    assert!(
+        super::holder_can_ask(Some(&relay), &LookupOpts::loopback()),
+        "a holder with a relay rung asks on it"
+    );
+    assert!(
+        super::holder_can_ask(None, &dht),
+        "a holder with no relay and the DHT lookup asks by the bare id"
+    );
+    assert!(
+        !super::holder_can_ask(None, &mdns),
+        "a holder with no relay and the mDNS lookup reads no record: it asks nothing"
+    );
+    assert!(
+        !super::holder_can_ask(None, &LookupOpts::new(no_relay)),
+        "a holder with no relay and no lookup has nothing to ask"
+    );
+}
+
+/// **The prober of a holder reaches off this host and wires no lookup.** The ask of a holder with no
+/// relay dials an address of another host, so its prober must not be a loopback endpoint. The reach of
+/// the endpoint comes from the lookups of the mesh (the DHT here), and it resolves nothing, so it wires
+/// no lookup of its own: a DHT client for each ask is a bootstrap of the public DHT every 15 s. Both
+/// halves are asserted, so that a change cannot trade one for the other.
+#[test]
+fn the_prober_of_a_holder_reaches_off_this_host_and_wires_no_lookup() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+
+        let prober = super::build_prober(&params, ProbePurpose::OfHolder)
+            .await
+            .expect("a prober");
+
+        let sockets = prober.bound_sockets();
+        assert!(
+            sockets.iter().any(|socket| !socket.ip().is_loopback()),
+            "the prober of a holder is bound to loopback only ({sockets:?}): it can dial no other host"
+        );
+        let wired = prober.address_lookup().expect("an open endpoint").len();
+        assert_eq!(wired, 0, "the prober of a holder wired {wired} lookups");
+        prober.close().await;
+    });
+}
+
+/// **A holder reads who else serves its id from the record.** An address of the record that the
+/// beacon of the holder does not have belongs to another beacon of the id, and the holder dials it.
+/// A record of its own addresses, or no record, names nobody.
+#[test]
+fn a_holder_dials_only_an_address_of_the_record_that_is_not_its_own() {
+    let mine = net::SocketAddr::from(([127, 0, 0, 1], 4001));
+    let other = net::SocketAddr::from(([127, 0, 0, 1], 4002));
+    let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(mine)]);
+    assert!(
+        super::foreign_addresses(&[iroh::TransportAddr::Ip(mine)], &own).is_empty(),
+        "a record of its own address names nobody"
+    );
+    assert!(
+        super::foreign_addresses(&[], &own).is_empty(),
+        "no record names nobody"
+    );
+    assert_eq!(
+        super::foreign_addresses(
+            &[
+                iroh::TransportAddr::Ip(mine),
+                iroh::TransportAddr::Ip(other)
+            ],
+            &own
+        ),
+        vec![iroh::TransportAddr::Ip(other)],
+        "an address that is not its own is dialed, and its own is not"
+    );
+}
+
+/// With no relay rung and no lookup the probe of the holder is not started, and nothing is built.
+#[test]
+fn the_probe_of_a_holder_with_nothing_to_dial_is_not_started() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let params = public_params();
+        let probe = super::spawn_holder_probe(
+            &params,
+            SecretKey::generate().public(),
+            BTreeSet::new(),
+            AddressLookupServices::default(),
+        )
+        .await;
+        assert!(probe.is_none(), "no relay rung and no lookup: no probe");
+    });
+}
+
+/// **What the record says to a holder.** No record is `Unknown`, a record of its own addresses is
+/// `Ours`, and an address that is not its own is the one to dial.
+#[test]
+fn a_holder_that_reads_no_record_hears_unknown_and_not_ours() {
+    let mine = net::SocketAddr::from(([127, 0, 0, 1], 4001));
+    let other = net::SocketAddr::from(([127, 0, 0, 1], 4002));
+    let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(mine)]);
+    assert_eq!(
+        super::record_verdict(None, &own),
+        Err(WhoAnswer::Unknown(Cause::NoRecord)),
+        "a read that came with no record is not an answer of the holder"
+    );
+    assert_eq!(
+        super::record_verdict(Some(vec![iroh::TransportAddr::Ip(mine)]), &own),
+        Err(WhoAnswer::Ours),
+        "a record of its own addresses names nobody else"
+    );
+    assert_eq!(
+        super::record_verdict(
+            Some(vec![
+                iroh::TransportAddr::Ip(mine),
+                iroh::TransportAddr::Ip(other)
+            ]),
+            &own
+        ),
+        Ok(vec![iroh::TransportAddr::Ip(other)]),
+        "an address that is not its own is dialed"
+    );
+}
+
+/// **A holder dials, and a probe before a claim resolves.** The role of the prober says which: a
+/// `Dialer` wires no lookup, a `Peer` keeps the lookups of the mesh. A change that made every prober a
+/// `Dialer` would leave the probe before a claim nothing to resolve the id with, and a joiner would
+/// read every rendezvous as free.
+#[test]
+fn the_role_of_a_prober_follows_the_purpose_of_its_probe() {
+    assert_eq!(
+        super::prober_role(ProbePurpose::OfHolder),
+        EndpointRole::Dialer,
+        "the probe of a holder dials an address that it names"
+    );
+    assert_eq!(
+        super::prober_role(ProbePurpose::BeforeClaim),
+        EndpointRole::Peer,
+        "the probe before a claim has no address to dial: it resolves the id"
+    );
+}
+
+/// One record in place of the DHT: the lookup of a test, with no network.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[derive(Debug)]
+struct OneRecord {
+    addresses: Vec<iroh::TransportAddr>,
+}
+
+#[cfg(all(feature = "host", feature = "dht"))]
+impl AddressLookup for OneRecord {
+    fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
+        let data = EndpointData::new(self.addresses.clone());
+        let info = EndpointInfo::from_parts(endpoint_id, data);
+        // The provenance that the DHT lookup puts on its items.
+        let item = Item::new(info, "pkarr", None);
+        Some(Box::pin(stream::once(Ok(item))))
+    }
+}
+
+/// A record that the DHT reads slowly: the lookup of a test that answers once, after `delay`, with
+/// the provenance that the DHT lookup puts on its items.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[derive(Debug)]
+struct SlowRecord {
+    delay: std_Duration,
+    addresses: Vec<iroh::TransportAddr>,
+}
+
+#[cfg(all(feature = "host", feature = "dht"))]
+impl AddressLookup for SlowRecord {
+    fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
+        let data = EndpointData::new(self.addresses.clone());
+        let info = EndpointInfo::from_parts(endpoint_id, data);
+        let item = Item::new(info, "pkarr", None);
+        let delay = self.delay;
+        Some(Box::pin(stream::once_future(async move {
+            tokio_time::sleep(delay).await;
+            Ok(item)
+        })))
+    }
+}
+
+/// The answer of a holder whose read of the record of its own addresses ends after `delay`.
+#[cfg(all(feature = "host", feature = "dht"))]
+async fn answer_of_a_record_read_after(delay: std_Duration) -> (ProbePurpose, WhoAnswer) {
+    let mut params = public_params();
+    params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+    let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(
+        net::SocketAddr::from(([127, 0, 0, 1], 4001)),
+    )]);
+    let services = AddressLookupServices::default();
+    services.add(SlowRecord {
+        delay,
+        addresses: own.iter().cloned().collect(),
+    });
+    let probe = super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
+        .await
+        .expect("a probe");
+    super::probe_outcome(&mut Some(probe)).await
+}
+
+/// **A DHT read that ends after the old budget of 5 s is still the answer of the record.** A holder
+/// of a mesh with no relay reads the record of the id in the DHT. In the field the get of a member
+/// ended in 4.4 to 4.8 s when it ended at all, and 14 of 17 gets of one run did not end in 5 s: each
+/// was cut and heard as `Unknown(NoRecord)`, as if the record did not exist, and the holder that
+/// read nothing for 4 minutes never saw the rival that served the same id. The read of the record
+/// has a budget of its own, so a get of 6 s, and one of 9 s, answer.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[test]
+fn a_holder_whose_record_read_ends_after_6_s_hears_the_record_and_not_unknown() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        for seconds in [6, 9] {
+            let (purpose, answer) =
+                answer_of_a_record_read_after(std_Duration::from_secs(seconds)).await;
+            assert_eq!(
+                purpose,
+                ProbePurpose::OfHolder,
+                "the probe of a holder answers for a holder"
+            );
+            assert_eq!(
+                answer,
+                WhoAnswer::Ours,
+                "a get that ends in {seconds} s names the record of its own addresses, and is not cut as no record"
+            );
+        }
+    });
+}
+
+/// **A read that ends after the budget of the DHT is still cut.** The read has 10 s of the 12 s of
+/// the probe, and a get of 11 s is no answer: the holder hears `Unknown(NoRecord)`, as it does for a
+/// record that is not there, and the probe is over before the next heal tick.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[test]
+fn a_holder_whose_record_read_ends_after_11_s_hears_unknown() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (_, answer) = answer_of_a_record_read_after(std_Duration::from_secs(11)).await;
+        assert_eq!(
+            answer,
+            WhoAnswer::Unknown(Cause::NoRecord),
+            "a get that ends after the read wait of the probe is cut"
+        );
+    });
+}
+
+/// **The budgets of a probe follow what it reads.** The ask of an address keeps the 5 s of
+/// `HEAL_PROBE`. The read of a record in the DHT has 12 s, and both stay under one heal tick, so at
+/// most one probe is outstanding when a test shortens the cadence.
+#[test]
+fn the_budget_of_a_probe_follows_what_it_reads_and_stays_under_a_heal_tick() {
+    let record = rival_probe::Dial::Record {
+        id: SecretKey::generate().public(),
+        own: BTreeSet::new(),
+        services: AddressLookupServices::default(),
+    };
+    let address = rival_probe::Dial::At(iroh::EndpointAddr::new(SecretKey::generate().public()));
+    let heal = tuning::heal_interval();
+    assert_eq!(
+        rival_probe::probe_budget(&address),
+        tuning::HEAL_PROBE.min(heal),
+        "the ask of an address keeps the budget of a heal probe"
+    );
+    assert_eq!(
+        rival_probe::probe_budget(&record),
+        tuning::DHT_HOLDER_PROBE.min(heal),
+        "the read of a record has the budget of the DHT"
+    );
+    assert!(
+        rival_probe::probe_budget(&record) <= heal,
+        "a probe is over before the next heal tick"
+    );
+}
+
+/// **A holder that reads only its own addresses binds no prober.** The ask of a holder with no relay
+/// reads the record first. A record of its own addresses names nobody else: the answer is `Ours`
+/// and nothing is dialed, so a throwaway endpoint for it is a bind and a close for nothing, each 15 s.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[test]
+fn a_holder_that_reads_only_its_own_addresses_binds_no_prober() {
+    let (capture, _guard) = testing::LogCapture::start(tracing::Level::INFO);
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+        let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(
+            net::SocketAddr::from(([127, 0, 0, 1], 4001)),
+        )]);
+        let services = AddressLookupServices::default();
+        services.add(OneRecord {
+            addresses: own.iter().cloned().collect(),
+        });
+        let probe =
+            super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
+                .await
+                .expect("a probe");
+
+        let (purpose, answer) = super::probe_outcome(&mut Some(probe)).await;
+
+        assert_eq!(
+            purpose,
+            ProbePurpose::OfHolder,
+            "the probe of a holder answers for a holder"
+        );
+        assert_eq!(answer, WhoAnswer::Ours, "a record of its own addresses");
+        let logs = capture.text();
+        assert!(
+            !logs.contains("role=\"dialer\""),
+            "the ask bound a prober endpoint for a record that names nobody else: {logs}"
+        );
+    });
+}
+
+/// **A dropped probe that reads a record closes the prober that its task bound.** The probe holds no
+/// handle to that endpoint: the task binds it after the read, for a foreign address, and the drop of
+/// the probe only cancels the task, which closes the endpoint itself. A prober that is dropped open
+/// makes iroh log an ungraceful-abort error, which the guard of the test refuses. The foreign address
+/// is a loopback socket that never answers, so the task is in the middle of its dial when the probe
+/// drops.
+#[cfg(all(feature = "host", feature = "dht"))]
+#[test]
+fn a_dropped_record_probe_closes_the_prober_that_its_task_bound() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let silent =
+            net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a silent loopback socket");
+        let foreign: net::SocketAddr = silent.local_addr().expect("its address");
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
+        let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(
+            net::SocketAddr::from(([127, 0, 0, 1], 4001)),
+        )]);
+        let services = AddressLookupServices::default();
+        services.add(OneRecord {
+            addresses: vec![iroh::TransportAddr::Ip(foreign)],
+        });
+        let probe =
+            super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
+                .await
+                .expect("a probe");
+        // The task reads the record, binds its prober and dials the address that does not answer.
+        tokio_time::sleep(std_Duration::from_millis(600)).await;
+
+        drop(probe);
+
+        // A close in the middle of a handshake drains for about 3 s.
+        tokio_time::sleep(std_Duration::from_millis(4500)).await;
+    });
 }
 
 /// A probe that is dropped, not asked to close, is what a crash leaves: the loop is aborted and
@@ -1056,8 +1398,11 @@ fn the_rival_probe_of_a_free_ladder_reads_free_at_once() {
         params.bind_ports = ports;
         let mut probe = spawn_rival_probe(&params, SecretKey::generate().public()).await;
         let started = Instant::now();
-        let verdict =
-            n0future_time::timeout(std_Duration::from_secs(5), probe_verdict(&mut probe)).await;
+        let verdict = n0future_time::timeout(
+            std_Duration::from_secs(5),
+            rival_probe::probe_verdict(&mut probe),
+        )
+        .await;
         assert!(matches!(verdict, Ok(false)), "a free ladder: {verdict:?}");
         assert!(
             started.elapsed() < std_Duration::from_millis(500),
@@ -1140,6 +1485,7 @@ fn abort_and_close_lets_a_probe_finish_closing_its_own_endpoint() {
             task,
             endpoints: vec![prober.clone()],
             cancel: None,
+            purpose: ProbePurpose::BeforeClaim,
         };
 
         probe.abort_and_close().await;
@@ -1176,9 +1522,9 @@ fn shed_and_wait_mid_rewalk_closes_the_monitor_probe_endpoint() {
             task: n0future_task::spawn(future::pending()),
             monitor: Some(monitor),
             endpoint,
-            lane: None,
             arrivals: mpsc::channel(1).1,
             released: false,
+            republished: 0,
             generation: lookup::Generation::next(),
         };
 
@@ -1620,8 +1966,11 @@ async fn rival_verdict_past_another_meshs_rung(foreign_lower: bool) -> Option<bo
 
     let node = SecretKey::generate().public();
     let mut rival = spawn_rival_probe(&params, node).await;
-    let verdict =
-        n0future_time::timeout(std_Duration::from_secs(20), probe_verdict(&mut rival)).await;
+    let verdict = n0future_time::timeout(
+        std_Duration::from_secs(20),
+        rival_probe::probe_verdict(&mut rival),
+    )
+    .await;
 
     if let Some(held) = beacon.take() {
         held.shed_and_wait().await;
@@ -1992,7 +2341,7 @@ fn forgetting_a_rung_leaves_the_address_of_another_host_with_the_same_port() {
 }
 
 /// The rungs that `endpoint` knows for `id`.
-async fn rungs_known_to(endpoint: &Endpoint, id: iroh::EndpointId) -> Vec<u16> {
+async fn rungs_known_to(endpoint: &Endpoint, id: EndpointId) -> Vec<u16> {
     let Some(info) = endpoint.remote_info(id).await else {
         return Vec::new();
     };
@@ -2385,14 +2734,353 @@ fn a_rival_probe_from_another_rung_finds_the_beacon() {
         on_a.bootstrap_relay = Some(relay_a);
         let node = SecretKey::generate().public();
         let mut probe = spawn_rival_probe(&on_a, node).await;
-        let verdict =
-            n0future_time::timeout(std_Duration::from_secs(20), probe_verdict(&mut probe)).await;
+        let verdict = n0future_time::timeout(
+            std_Duration::from_secs(20),
+            rival_probe::probe_verdict(&mut probe),
+        )
+        .await;
 
         drop(beacon);
         peer.close().await;
         assert!(
             matches!(verdict, Ok(true)),
             "the probe from rung A did not find the beacon on rung B: {verdict:?}"
+        );
+    });
+}
+
+/// **A claim again binds a new beacon and closes the old one.**
+///
+/// The new beacon binds with no probe before it, so the claim reads `Claimed`; the old endpoint is
+/// closed and the new one is live: the node has 1 endpoint of the id.
+#[test]
+fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
+    use super::{Held, RungWatch};
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        // The new claim displaces the old session of the same node on the relay.
+        ::habilis_network_test_tracing::allow_warn(
+            "iroh::socket::transports::relay::actor",
+            "Another endpoint connected with the same endpoint id",
+        );
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.bootstrap_relay = Some(relay);
+        let peer = loopback_endpoint().await;
+        let book = lookup::address_book(&peer);
+        let mut beacon = None;
+        assert!(
+            claim::claim(&params, &peer, &book, &mut beacon).await,
+            "the beacon stands up"
+        );
+        let old: Endpoint = beacon.as_ref().expect("a beacon").endpoint.clone();
+        let (reports, _arrivals) = mpsc::unbounded_channel();
+        let mut rungs = RungWatch::new(reports);
+
+        let mut closing = None;
+        let result =
+            claim::claim_again(&params, &peer, &book, &mut beacon, &mut rungs, &mut closing).await;
+
+        let new: Endpoint = beacon.as_ref().expect("a beacon").endpoint.clone();
+        settle(&old).await;
+        let old_closed = old.is_closed();
+        let new_live = !new.is_closed();
+        let moved = old.bound_sockets() != new.bound_sockets();
+        drop(beacon);
+        peer.close().await;
+        assert_eq!(result, Held::Claimed, "the claim again binds");
+        assert!(old_closed, "the old endpoint closed");
+        assert!(new_live, "the new endpoint is live");
+        assert!(moved, "the new beacon is another endpoint");
+    });
+}
+
+/// **A claimed beacon names the member that serves it.**
+///
+/// Two holders of one rendezvous id are the same endpoint id, so a dial that connects does not say
+/// which of them answered. The beacon answers the question "who serves you?" with the endpoint id
+/// of its own member, 32 bytes on a unidirectional stream.
+#[test]
+fn a_beacon_names_the_member_that_serves_it() {
+    use super::BEACON_WHO_ALPN;
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+    use iroh::RelayMode;
+    use iroh::endpoint::presets;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.bootstrap_relay = Some(relay.clone());
+        let peer = loopback_endpoint().await;
+        let member = peer.id();
+        let book = lookup::address_book(&peer);
+        let mut beacon = None;
+        let claimed = claim::claim(&params, &peer, &book, &mut beacon).await;
+        assert!(claimed, "the beacon stands up");
+
+        let prober = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::custom([relay]))
+            .bind()
+            .await
+            .expect("a prober");
+        let address = rendezvous_addr(&params).expect("an address");
+        let frame = n0future_time::timeout(std_Duration::from_secs(10), async {
+            let connection = prober.connect(address, BEACON_WHO_ALPN).await.ok()?;
+            let mut recv = connection.accept_uni().await.ok()?;
+            recv.read_to_end(64).await.ok()
+        })
+        .await;
+
+        drop(beacon);
+        prober.close().await;
+        peer.close().await;
+        assert_eq!(
+            frame.ok().flatten(),
+            Some(member.as_bytes().to_vec()),
+            "the beacon did not name the member that serves it"
+        );
+    });
+}
+
+/// **An asker with a relay path only gets the answer inside the probe budget.**
+///
+/// A holder behind a NAT can reach the rendezvous by the relay alone. The beacon-who handler has no
+/// path gate of its own (the gate of the rendezvous applies to its gossip accepts), so the 32 bytes
+/// come at once: the asker is neither held for the path deadline nor closed as relay-only.
+#[test]
+fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
+    use super::BEACON_WHO_ALPN;
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+    use iroh::RelayMode;
+    use iroh::endpoint::presets;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.bootstrap_relay = Some(relay.clone());
+        let peer = loopback_endpoint().await;
+        let member = peer.id();
+        let book = lookup::address_book(&peer);
+        let mut beacon = None;
+        let claimed = claim::claim(&params, &peer, &book, &mut beacon).await;
+        assert!(claimed, "the beacon stands up");
+
+        let prober: Endpoint = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::custom([relay]))
+            .bind()
+            .await
+            .expect("a prober with no IP socket");
+        let address = rendezvous_addr(&params).expect("an address");
+        let started = Instant::now();
+        let frame = n0future_time::timeout(tuning::HEAL_PROBE, async {
+            let connection = prober.connect(address, BEACON_WHO_ALPN).await.ok()?;
+            let mut recv = connection.accept_uni().await.ok()?;
+            recv.read_to_end(64).await.ok()
+        })
+        .await;
+        let took = started.elapsed();
+
+        drop(beacon);
+        prober.close().await;
+        peer.close().await;
+        assert_eq!(
+            frame.ok().flatten(),
+            Some(member.as_bytes().to_vec()),
+            "an asker with a relay path only did not get the member inside the probe budget"
+        );
+        eprintln!("relay-only ask took {took:?}");
+    });
+}
+
+/// A beacon-who handler that writes 5 bytes: a frame that is not an endpoint id.
+#[derive(Debug, Clone, Copy)]
+struct ShortFrame;
+
+impl ProtocolHandler for ShortFrame {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        if let Ok(mut send) = connection.open_uni().await {
+            let _ = send.write_all(b"short").await;
+            let _ = send.finish();
+            let _ = n0future_time::timeout(std_Duration::from_secs(2), connection.closed()).await;
+        }
+        Ok(())
+    }
+}
+
+/// A beacon-who handler that takes the dial and never answers: a slow or wedged beacon.
+#[derive(Debug, Clone, Copy)]
+struct StalledBeacon;
+
+impl ProtocolHandler for StalledBeacon {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let _ = n0future_time::timeout(std_Duration::from_secs(10), connection.closed()).await;
+        Ok(())
+    }
+}
+
+/// **The ask names who serves a beacon, and reads silence as unknown.**
+///
+/// `Ours` and `Rival` need the answer of a real beacon. Every other outcome is `Unknown` (nobody
+/// reached: a refusal of the ALPN, nobody there) or `Reached` (a connection came up and no valid
+/// frame followed: a frame that is not an id, a beacon that stalls). The ask never reads a rival from
+/// an absence.
+#[test]
+fn the_ask_names_who_serves_a_beacon_and_reads_silence_as_unknown() {
+    use super::{BEACON_WHO_ALPN, WhoAnswer, beacon_who};
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+    use iroh::endpoint::{Builder, presets};
+    use iroh::protocol::Router;
+    use iroh::{EndpointAddr, RelayMode};
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let budget = std_Duration::from_secs(5);
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.bootstrap_relay = Some(relay.clone());
+        let peer = loopback_endpoint().await;
+        let member = peer.id();
+        let book = lookup::address_book(&peer);
+        let mut beacon = None;
+        let claimed = claim::claim(&params, &peer, &book, &mut beacon).await;
+        assert!(claimed, "the beacon stands up");
+        let prober: Endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::custom([relay.clone()]))
+            .bind()
+            .await
+            .expect("a prober");
+        let address = rendezvous_addr(&params).expect("an address");
+        let stranger = SecretKey::generate().public();
+
+        let by_stranger = beacon_who::ask_who(&prober, address.clone(), stranger, budget).await;
+        let by_member = beacon_who::ask_who(&prober, address, member, budget).await;
+        drop(beacon);
+
+        // Nobody serves this id: the dial finds nothing in the budget.
+        let nobody = SecretKey::generate().public();
+        let nobody_addr = EndpointAddr::new(nobody).with_relay_url(relay.clone());
+        let by_silence =
+            beacon_who::ask_who(&prober, nobody_addr, stranger, std_Duration::from_secs(2)).await;
+
+        // An endpoint that does not know the ALPN refuses the dial.
+        let unaware_builder: Builder = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::custom([relay.clone()]))
+            .alpns(vec![b"habilis-mesh/other/1".to_vec()]);
+        let unaware = unaware_builder.bind().await.expect("an endpoint");
+        unaware.online().await;
+        let unaware_addr = EndpointAddr::new(unaware.id()).with_relay_url(relay.clone());
+        let by_refusal = beacon_who::ask_who(&prober, unaware_addr, stranger, budget).await;
+
+        // An endpoint that answers with 5 bytes: not an id.
+        let relay_for_stall = relay.clone();
+        let short_builder: Builder =
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom([relay]));
+        let short = short_builder.bind().await.expect("an endpoint");
+        short.online().await;
+        let router = Router::builder(short.clone())
+            .accept(BEACON_WHO_ALPN, ShortFrame)
+            .spawn();
+        let short_addr = short.addr();
+        let by_short_frame = beacon_who::ask_who(&prober, short_addr, stranger, budget).await;
+
+        // An endpoint that takes the dial and never answers.
+        let stalled_builder: Builder =
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom([relay_for_stall]));
+        let stalled = stalled_builder.bind().await.expect("an endpoint");
+        stalled.online().await;
+        let stalled_router = Router::builder(stalled.clone())
+            .accept(BEACON_WHO_ALPN, StalledBeacon)
+            .spawn();
+        let by_stall = beacon_who::ask_who(
+            &prober,
+            stalled.addr(),
+            stranger,
+            std_Duration::from_secs(1),
+        )
+        .await;
+
+        stalled_router.shutdown().await.expect("the router stops");
+        router.shutdown().await.expect("the router stops");
+        unaware.close().await;
+        prober.close().await;
+        peer.close().await;
+        assert_eq!(
+            by_stranger,
+            WhoAnswer::Rival(member),
+            "a stranger reads the member as a rival"
+        );
+        assert_eq!(
+            by_member,
+            WhoAnswer::Ours,
+            "the member reads its own beacon as ours"
+        );
+        assert!(
+            matches!(by_silence, WhoAnswer::Unknown(_)),
+            "nobody there: {by_silence:?}"
+        );
+        assert!(
+            matches!(by_refusal, WhoAnswer::Unknown(_)),
+            "a refusal of the ALPN: {by_refusal:?}"
+        );
+        assert!(
+            matches!(by_short_frame, WhoAnswer::Reached(_)),
+            "a frame that is not an id: {by_short_frame:?}"
+        );
+        assert!(
+            matches!(by_stall, WhoAnswer::Reached(_)),
+            "a beacon that stalls: {by_stall:?}"
+        );
+    });
+}
+
+/// **A probe before a claim reads a beacon that stalls as held, not as free.**
+///
+/// The connection comes up and no frame follows. Someone is there; a claim on the other reading
+/// stands up a second holder, and the contest has to undo it.
+#[test]
+fn a_probe_before_a_claim_reads_a_stalled_beacon_as_held() {
+    use super::BEACON_WHO_ALPN;
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+    use iroh::RelayMode;
+    use iroh::endpoint::{Builder, presets};
+    use iroh::protocol::Router;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let stalled_builder: Builder =
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom([relay.clone()]));
+        let stalled = stalled_builder.bind().await.expect("an endpoint");
+        stalled.online().await;
+        let router = Router::builder(stalled.clone())
+            .accept(BEACON_WHO_ALPN, StalledBeacon)
+            .spawn();
+        let mut params = public_params();
+        params.id = stalled.id();
+        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.bootstrap_relay = Some(relay);
+        let node = SecretKey::generate().public();
+
+        let mut probe = spawn_rival_probe(&params, node).await;
+        let verdict = n0future_time::timeout(
+            std_Duration::from_secs(20),
+            rival_probe::probe_verdict(&mut probe),
+        )
+        .await;
+
+        router.shutdown().await.expect("the router stops");
+        assert!(
+            matches!(verdict, Ok(true)),
+            "a beacon that stalls was read as free: {verdict:?}"
         );
     });
 }
@@ -2417,8 +3105,11 @@ fn a_member_with_no_reachable_rung_reads_the_rendezvous_as_held() {
         let node = SecretKey::generate().public();
 
         let mut probe = spawn_rival_probe(&params, node).await;
-        let verdict =
-            n0future_time::timeout(std_Duration::from_secs(20), probe_verdict(&mut probe)).await;
+        let verdict = n0future_time::timeout(
+            std_Duration::from_secs(20),
+            rival_probe::probe_verdict(&mut probe),
+        )
+        .await;
 
         assert!(
             matches!(verdict, Ok(true)),
@@ -2467,9 +3158,12 @@ fn nothing_to_name_is_none_not_a_bare_id() {
 #[test]
 fn an_answered_probe_is_taken_at_its_word() {
     let _guard = ::habilis_network_test_tracing::init();
-    assert!(rival_probe::verdict_of(Ok(true)), "a rival answered");
     assert!(
-        !rival_probe::verdict_of(Ok(false)),
+        rival_probe::verdict_of(Ok(WhoAnswer::Reached(Cause::RungAnsweredAsId))),
+        "a rival answered"
+    );
+    assert!(
+        !rival_probe::verdict_of(Ok(WhoAnswer::Unknown(Cause::NoRungAnswered))),
         "nobody answered; the id is free"
     );
     // `RecvError` cannot be constructed here, so the unanswered case is
@@ -2482,9 +3176,13 @@ fn a_verdict_is_delivered_once_and_frees_the_slot() {
         let (tx, rx) = oneshot::channel();
         let (probe, endpoint) = probe_for(rx).await;
         let mut slot = Some(probe);
-        tx.send(false).expect("verdict accepted");
+        tx.send(WhoAnswer::Unknown(Cause::NoRungAnswered))
+            .expect("verdict accepted");
 
-        assert!(!probe_verdict(&mut slot).await, "the rendezvous is free");
+        assert!(
+            !rival_probe::probe_verdict(&mut slot).await,
+            "the rendezvous is free"
+        );
         // Cleared, or the loop's arm would re-fire on the closed channel
         // forever and no later tick could ever start a fresh probe.
         assert!(slot.is_none(), "the slot is free for the next probe");
@@ -2509,7 +3207,7 @@ fn an_unanswerable_probe_reads_held_not_free() {
             "the probe reports a verdict, it does not vanish"
         );
         assert!(
-            probe_verdict(&mut slot).await,
+            rival_probe::probe_verdict(&mut slot).await,
             "an unanswerable probe reads as held, never as free"
         );
     });
@@ -2518,13 +3216,14 @@ fn an_unanswerable_probe_reads_held_not_free() {
 #[test]
 fn a_probe_whose_task_dies_frees_the_slot_too() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let (tx, rx): (oneshot::Sender<bool>, oneshot::Receiver<bool>) = oneshot::channel();
+        let (tx, rx): (oneshot::Sender<WhoAnswer>, oneshot::Receiver<WhoAnswer>) =
+            oneshot::channel();
         let (probe, endpoint) = probe_for(rx).await;
         let mut slot = Some(probe);
         drop(tx);
 
         assert!(
-            probe_verdict(&mut slot).await,
+            rival_probe::probe_verdict(&mut slot).await,
             "could not tell; stay a peer"
         );
         assert!(slot.is_none(), "a dead probe must not wedge the slot");
@@ -2536,8 +3235,11 @@ fn a_probe_whose_task_dies_frees_the_slot_too() {
 fn no_probe_means_the_arm_never_fires() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         let mut slot: Option<RivalProbe> = None;
-        let pending =
-            tokio_time::timeout(std_Duration::from_millis(50), probe_verdict(&mut slot)).await;
+        let pending = tokio_time::timeout(
+            std_Duration::from_millis(50),
+            rival_probe::probe_verdict(&mut slot),
+        )
+        .await;
         assert!(pending.is_err(), "an empty slot pends instead of firing");
     });
 }
@@ -2578,6 +3280,10 @@ fn shed_then_resolves_when_the_endpoint_is_closed() {
 #[test]
 fn a_shed_close_that_does_not_end_is_abandoned_at_the_bound() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        ::habilis_network_test_tracing::expect_warn(
+            "habilis_network::lookup",
+            "a close did not end in time",
+        );
         let (held, held_watch): (oneshot::Sender<()>, _) = oneshot::channel();
         let closed =
             super::rendezvous::spawn_bounded_close(std_Duration::from_millis(50), async move {
@@ -2661,9 +3367,9 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
             task: task::spawn(future::pending()),
             monitor: None,
             endpoint: endpoint.clone(),
-            lane: None,
             arrivals: mpsc::channel(1).1,
             released: false,
+            republished: 0,
             generation: lookup::Generation::next(),
         });
 
@@ -2699,9 +3405,12 @@ fn a_rendezvous_does_not_dial_its_own_peer() {
             tuning::MAX_CONNECTIONS,
             None,
             None,
+            PathGate::SelectedOnly,
             habilis_network_iroh_transport_util::ProtocolSet::default(),
-            false,
-            false,
+            lookup::GatePolicy {
+                relay_transport: false,
+                needs_session: false,
+            },
         );
         let (_sender, mut receiver) = gossip
             .subscribe(params.topic_id, Vec::new())
@@ -2760,9 +3469,12 @@ fn a_holder_reaches_its_own_public_rendezvous_without_lookups() {
             tuning::MAX_CONNECTIONS,
             None,
             None,
+            PathGate::SelectedOnly,
             habilis_network_iroh_transport_util::ProtocolSet::default(),
-            false,
-            false,
+            lookup::GatePolicy {
+                relay_transport: false,
+                needs_session: false,
+            },
         );
         let (sender, mut receiver) = gossip
             .subscribe(params.topic_id, Vec::new())
@@ -2822,9 +3534,12 @@ fn a_member_that_links_to_the_beacon_is_reported_to_its_holder() {
             tuning::MAX_CONNECTIONS,
             None,
             None,
+            PathGate::SelectedOnly,
             habilis_network_iroh_transport_util::ProtocolSet::default(),
-            false,
-            false,
+            lookup::GatePolicy {
+                relay_transport: false,
+                needs_session: false,
+            },
         );
         let (sender, mut receiver) = gossip
             .subscribe(params.topic_id, Vec::new())
@@ -2960,10 +3675,201 @@ fn a_rung_watch_that_asks_and_then_finishes_leaves_no_open_endpoint() {
 }
 
 /// The ports that the book of `peer` holds for the endpoint `id`.
-fn booked_rungs(book: &memory::MemoryLookup, id: iroh::EndpointId) -> Vec<u16> {
+fn booked_rungs(book: &memory::MemoryLookup, id: EndpointId) -> Vec<u16> {
     let info: Option<EndpointInfo> = book.get_endpoint_info(id);
     let Some(info) = info else {
         return Vec::new();
     };
     info.ip_addrs().map(net::SocketAddr::port).collect()
+}
+
+/// A holder prober reuses one endpoint while the relay rung is unchanged, retires it cleanly when
+/// the rung changes, and closes cleanly on shutdown without dropping an open endpoint.
+#[cfg(feature = "host")]
+#[test]
+fn a_holder_prober_reuses_one_endpoint_across_probes_and_closes_on_retire() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let errors = testing::errors_through_runtime_drop(async {
+        let params = public_params();
+        let endpoint = rival_probe::build_prober(&params, ProbePurpose::OfHolder)
+            .await
+            .expect("build prober");
+        let id = endpoint.id();
+        let mut prober = super::HolderProber::default();
+        let mut closes = Vec::new();
+
+        prober.store(None, endpoint, &mut closes);
+        assert!(closes.is_empty(), "first store closes nothing");
+        let first = prober
+            .for_rung(None, &mut closes)
+            .expect("reused endpoint is returned for matching rung");
+        assert_eq!(first.id(), id, "same endpoint id on reuse");
+        let second = prober
+            .for_rung(None, &mut closes)
+            .expect("reused endpoint stays available across probes");
+        assert_eq!(second.id(), id, "same endpoint id on second reuse");
+        drop((first, second));
+
+        let other_rung: iroh::RelayUrl = "https://relay.example.com/"
+            .parse()
+            .expect("valid relay url");
+        assert!(
+            prober.for_rung(Some(&other_rung), &mut closes).is_none(),
+            "rung change retires the cached endpoint"
+        );
+        assert_eq!(closes.len(), 1, "retired endpoint close is queued");
+        for closed in closes {
+            let _ = closed.await;
+        }
+        prober.close().await;
+    });
+    assert!(
+        !errors.contains("Endpoint dropped without calling"),
+        "a holder prober endpoint reached runtime drop open:\n{errors}"
+    );
+}
+
+/// **A reused holder prober must still see a rival that claimed the rendezvous on the relay.**
+/// If the reused prober kept IP transports enabled, probe 1's hole-punching would cache our own
+/// beacon's local UDP address in `MagicSock` and probe 2 would answer `Ours` over localhost UDP
+/// instead of traversing the relay to the rival.
+#[cfg(feature = "host")]
+#[test]
+fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+
+    ::habilis_network_test_tracing::run_multi_thread(
+        ::habilis_network_test_tracing::init(),
+        4,
+        async {
+            // Beacon B intentionally displaces Beacon A's session on the relay.
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh::socket::transports::relay::actor",
+                "Another endpoint connected with the same endpoint id",
+            );
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let mut params = public_params();
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.bootstrap_relay = Some(relay.clone());
+
+            let peer_a = loopback_endpoint().await;
+            let book_a = lookup::address_book(&peer_a);
+            let mut beacon_a = None;
+            assert!(
+                claim::claim(&params, &peer_a, &book_a, &mut beacon_a).await,
+                "beacon A claims the rendezvous on the relay"
+            );
+            let Some(ref held_a) = beacon_a else {
+                panic!("beacon A was claimed");
+            };
+            let _ =
+                n0future_time::timeout(std_Duration::from_secs(5), held_a.endpoint.online()).await;
+            let lookups_a = held_a.endpoint.address_lookup().expect("beacon A lookups");
+            let services_a: AddressLookupServices = lookups_a.clone();
+            let own_a = held_a.endpoint.addr().addrs;
+
+            // Probe 1 via HolderProber: binds endpoint, sees Beacon A (`Ours`), caches it.
+            let mut holder_prober = super::HolderProber::default();
+            let mut closes = Vec::new();
+            let slot_1 = holder_prober.prepare(params.bootstrap_relay.as_ref(), &mut closes);
+            let mut probe_1 = super::spawn_holder_probe_with(
+                &params,
+                peer_a.id(),
+                own_a.clone(),
+                services_a.clone(),
+                Some(slot_1),
+            )
+            .await;
+            let (_, answer_1) = super::probe_outcome(&mut probe_1).await;
+            assert_eq!(answer_1, WhoAnswer::Ours, "probe 1 sees beacon A as Ours");
+            holder_prober.accept_pending(params.bootstrap_relay.as_ref(), &mut closes);
+            assert!(
+                holder_prober
+                    .for_rung(params.bootstrap_relay.as_ref(), &mut closes)
+                    .is_some(),
+                "probe 1 cached the reusable prober endpoint"
+            );
+
+            // Now Beacon B claims the same rendezvous id on the same relay (taking over the relay slot).
+            let peer_b = loopback_endpoint().await;
+            let book_b = lookup::address_book(&peer_b);
+            let mut beacon_b = None;
+            assert!(
+                claim::claim(&params, &peer_b, &book_b, &mut beacon_b).await,
+                "beacon B claims the rendezvous on the same relay"
+            );
+            let Some(ref held_b) = beacon_b else {
+                panic!("beacon B was claimed");
+            };
+            let _ =
+                n0future_time::timeout(std_Duration::from_secs(5), held_b.endpoint.online()).await;
+
+            // Probe 2 reusing the cached HolderProber MUST traverse the relay and see Rival(peer_b).
+            let slot_2 = holder_prober.prepare(params.bootstrap_relay.as_ref(), &mut closes);
+            let mut probe_2 = super::spawn_holder_probe_with(
+                &params,
+                peer_a.id(),
+                own_a,
+                services_a,
+                Some(slot_2),
+            )
+            .await;
+            let (_, answer_2) = super::probe_outcome(&mut probe_2).await;
+
+            holder_prober.close().await;
+            for closed in closes {
+                let _ = closed.await;
+            }
+            if let Some(beacon) = beacon_a.take() {
+                beacon.shed_and_wait().await;
+            }
+            if let Some(beacon) = beacon_b.take() {
+                beacon.shed_and_wait().await;
+            }
+            peer_a.close().await;
+            peer_b.close().await;
+
+            assert_eq!(
+                answer_2,
+                WhoAnswer::Rival(peer_b.id()),
+                "reused holder prober must see the rival on the relay, not our own cached local UDP"
+            );
+        },
+    );
+}
+
+/// **An off-loop public rendezvous bind closes its endpoint cleanly on teardown or stale drop.**
+#[cfg(feature = "host")]
+#[test]
+fn a_pending_rendezvous_bind_finishes_off_loop_and_aborts_cleanly_on_teardown() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let errors = testing::errors_through_runtime_drop(async {
+        let params = public_params();
+        let node = SecretKey::generate().public();
+
+        // 1. Happy path: completes off-loop and hands back the bound endpoint + lane.
+        let mut pending = Some(super::spawn_public_bind(
+            &params,
+            node,
+            super::BindKind::Claim,
+        ));
+        let outcome = super::bind_outcome(&mut pending).await;
+        assert!(pending.is_none(), "bind_outcome clears the pending slot");
+        assert_eq!(outcome.kind, super::BindKind::Claim, "preserves bind kind");
+        assert!(!outcome.stale, "fresh bind is not stale");
+        let (endpoint, _lane) = outcome.built.expect("public bind builds an endpoint");
+        endpoint.close().await;
+
+        // 2. Teardown path: abort_and_close drains and closes even if the bind already finished.
+        let mut cancelled = super::spawn_public_bind(&params, node, super::BindKind::Rebind);
+        cancelled.mark_stale();
+        // Give the bind task a moment to complete and send into rx before abort_and_close runs.
+        n0future_time::sleep(std_Duration::from_millis(200)).await;
+        cancelled.abort_and_close().await;
+    });
+    assert!(
+        !errors.contains("Endpoint dropped without calling"),
+        "a pending rendezvous bind reached runtime drop with an open endpoint:\n{errors}"
+    );
 }
