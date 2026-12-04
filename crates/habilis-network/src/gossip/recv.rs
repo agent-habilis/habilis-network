@@ -1036,6 +1036,7 @@ async fn dispatch_infra(
             )
             .await;
             if matches!(subtype, PresenceSubtype::Alive | PresenceSubtype::Joined)
+                && !update.stale
                 && state.in_roster(&message.key())
             {
                 app.on_peer_sync(&message.key(), state, context).await;
