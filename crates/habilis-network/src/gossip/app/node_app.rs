@@ -115,4 +115,19 @@ pub trait NodeApp: Send {
     ) {
         let _ = (key, nickname, state, context);
     }
+
+    /// A roster peer synced with this node by sending its anti-entropy digest root
+    /// addressed to us over unicast. Lets an app resend any pending per-peer
+    /// terminal state (for example a task cancel whose leg the peer missed)
+    /// without waiting for a long keepalive beat.
+    ///
+    /// Defaults to a no-op — an app with no per-peer sync work leaves it empty.
+    async fn on_peer_sync(
+        &mut self,
+        peer: &AuthorKey,
+        state: &mut EventLoopState,
+        context: &HandlerCtx<'_>,
+    ) {
+        let _ = (peer, state, context);
+    }
 }
