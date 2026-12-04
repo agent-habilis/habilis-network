@@ -41,6 +41,8 @@ pub fn mesh_prefix(mesh_id: &str) -> String {
 ///
 /// # Examples
 ///
+/// The product name maps to an uppercase snake-case environment variable name.
+///
 /// ```
 /// use habilis_network_util::runtime_base_env_var;
 ///

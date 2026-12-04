@@ -364,12 +364,12 @@ fn quit_channel(handle_signals: SignalHandling, _exit_on_quit: bool) -> mpsc::Re
     never_quit()
 }
 
-/// Whether the member key and the run counter stay at a clean end. A clean leave removes the key
-/// files beside the state file so private key material does not linger on disk until reboot; a
-/// crash (`SIGKILL`) skips `StateFile::remove`, so crash-restarts still keep their member identity.
+/// Whether the member key and the run counter stay at a clean end. A state file that the caller named, or an
+/// owner of the run, is what ties a kept member key to one node: the default path of a run with neither is
+/// not named by anyone, and the key leaves with the run.
 #[cfg(feature = "host")]
-fn keeps_identity(_explicit_state_file: bool, _has_owner: bool) -> bool {
-    false
+fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
+    explicit_state_file || has_owner
 }
 
 /// What a host daemon claims before it creates a file: the lock of the one live daemon of this nickname on the mesh.
@@ -2336,17 +2336,22 @@ mod tests {
         }
     }
 
-    /// A clean leave removes the member key and run counter even when the run had an owner or a
-    /// named state file: key files must not linger on disk until reboot after a deliberate leave.
-    /// A crash (`SIGKILL`) skips `StateFile::remove`, so crash-restarts still keep their identity.
+    /// A run keeps its member key at a clean end when it has an owner or a state file that the caller
+    /// named, and a run with neither loses it with the run.
     #[cfg(feature = "host")]
     #[test]
-    fn a_clean_leave_removes_the_member_key_for_every_run() {
+    fn a_run_keeps_its_member_key_only_with_an_owner_or_a_named_state_file() {
         let _guard = ::habilis_network_test_tracing::init();
-        for (explicit, owner) in [(true, false), (false, true), (true, true), (false, false)] {
-            assert!(
-                !super::keeps_identity(explicit, owner),
-                "clean leave must not keep key files (explicit state file: {explicit}, owner: {owner})"
+        for (explicit, owner, kept) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            assert_eq!(
+                super::keeps_identity(explicit, owner),
+                kept,
+                "explicit state file: {explicit}, owner: {owner}"
             );
         }
     }

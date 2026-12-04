@@ -778,8 +778,9 @@ struct Asker {
     key: AuthorKey,
 }
 
-/// A holder's root is for this node when it names this node: the roots that differ are noted for
-/// the round. Returns `true` when the root was accepted as a unicast sync addressed to this node.
+/// A holder's root is for this node when it names this node and comes from a roster peer: the
+/// roots that differ are noted for the round. Returns `true` when the root was accepted as a
+/// unicast sync from a roster peer addressed to this node.
 fn note_digest_root(
     message: &Verified,
     to: &AuthorKey,
@@ -790,7 +791,7 @@ fn note_digest_root(
     let Some(endpoint) = state.unicast_arrival else {
         return false;
     };
-    if *to != state.identity.author_key() {
+    if *to != state.identity.author_key() || !state.in_roster(&message.key()) {
         return false;
     }
     let roots = [(Channel::State, root_state), (Channel::Meta, root_meta)];
@@ -1034,6 +1035,11 @@ async fn dispatch_infra(
                 context,
             )
             .await;
+            if matches!(subtype, PresenceSubtype::Alive | PresenceSubtype::Joined)
+                && state.in_roster(&message.key())
+            {
+                app.on_peer_sync(&message.key(), state, context).await;
+            }
         }
         MessageKind::App { .. } => unreachable!("the app seam is handled by `ingest`"),
         MessageKind::ProofRequest { to } => {
