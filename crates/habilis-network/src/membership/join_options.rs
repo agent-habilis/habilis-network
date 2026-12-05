@@ -5,6 +5,7 @@ use crate::daemon::SetupError;
 use std::sync::Arc;
 
 use crate::embed::NodeSink;
+use crate::protocol::crypto::Password;
 use crate::protocol::{
     DirectorySelection, JoinTarget, Lookup, MeshConfig, MeshName, Nickname, RelayLadder, Transport,
 };
@@ -89,6 +90,11 @@ pub struct JoinOptions {
     /// Cap on the direct connections of the node, and the size of the gossip active view. An
     /// absent value is the engine default of 16. A number below 8, `0` too, is a setup error.
     pub max_connections: usize,
+    /// The mesh password. On a create, the id carries its verifier, and the password keys the
+    /// state, meta and blob channels. On a join by id, it must open the id's verifier. A topic
+    /// mesh is public, so it takes none. Not in the JSON shape: a browser tab passes no password.
+    #[serde(skip)]
+    pub password: Option<Password>,
     /// Where the node listens. Tests only: a node of the product listens on every interface. A
     /// test that runs on one machine keeps its members off the network with `Bind::Loopback`.
     #[cfg(feature = "iroh-test-utils")]
@@ -108,6 +114,7 @@ impl Default for JoinOptions {
             transport: Vec::new(),
             relay_urls: Vec::new(),
             max_connections: tuning::MAX_CONNECTIONS,
+            password: None,
             #[cfg(feature = "iroh-test-utils")]
             bind: Bind::default(),
         }
@@ -132,6 +139,13 @@ impl JoinOptions {
     #[must_use]
     pub fn bind(mut self, bind: Bind) -> Self {
         self.bind = bind;
+        self
+    }
+
+    /// Set the mesh password.
+    #[must_use]
+    pub fn password(mut self, password: Option<Password>) -> Self {
+        self.password = password;
         self
     }
 
@@ -427,9 +441,12 @@ pub fn resolve_kind(
                 .parse()
                 .map_err(|error| SetupError::internal(anyhow::anyhow!("{error}")))?;
             let Resolved { kind, author, .. } =
-                JoinParams::new(target, nickname, None).resolve()?;
+                JoinParams::new(target, nickname, options.password.clone()).resolve()?;
             Ok((kind, author))
         }
+        (None, Some(_)) if options.password.is_some() => Err(SetupError::internal(
+            anyhow::anyhow!("a topic mesh is public, so it takes no password"),
+        )),
         (None, Some(string)) => {
             // Note what this ignores: `lookup`. `TopicParams::resolve` always
             // derives through the all-on preset, so a topic mesh is always
@@ -465,7 +482,7 @@ pub fn resolve_kind(
                 .map_err(|error| SetupError::internal(anyhow::anyhow!("{error}")))?;
             let Resolved { kind, author, .. } =
                 CreateParams::new(name, nickname, config, DirectorySelection::Unset)
-                    .password(None)
+                    .password(options.password.clone())
                     .invite_only(false)
                     .resolve()
                     .map_err(|error| SetupError::internal(anyhow::Error::from(error)))?;
@@ -933,5 +950,106 @@ mod resolve_tests {
             expected.to_string(),
             "a bare topic derives the same mesh as the public preset"
         );
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::{JoinOptions, SetupKind, resolve_kind};
+    use crate::protocol::Seed;
+    use crate::protocol::crypto::Password;
+    use crate::protocol::meshes::{Mesh, MeshConfig, MeshName, UnlockError};
+    use crate::runtime::SetupError;
+
+    fn password() -> Password {
+        Password::new("hunter2".to_owned())
+    }
+
+    /// A passworded id, as a joiner is handed it.
+    fn passworded_id() -> String {
+        let mut mesh = Mesh::try_new(
+            Seed::new([9u8; 32]),
+            MeshName::try_new("pw").expect("a literal mesh name is valid"),
+            MeshConfig::loopback(),
+        )
+        .expect("the test mesh config is valid");
+        mesh.set_password(password());
+        mesh.to_string()
+    }
+
+    #[test]
+    fn a_create_keeps_the_password_for_the_setup() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (kind, _) = resolve_kind(&JoinOptions::default().password(Some(password())), None)
+            .expect("a create with a password resolves");
+        match kind {
+            SetupKind::Create { password, .. } => assert_eq!(
+                password.as_ref().map(Password::as_str),
+                Some("hunter2"),
+                "the create carries the password, so the setup bakes its verifier into the id"
+            ),
+            SetupKind::Join { .. } | SetupKind::Topic { .. } => {
+                panic!("no selector must resolve to SetupKind::Create")
+            }
+        }
+    }
+
+    #[test]
+    fn a_join_with_the_right_password_unlocks_the_id() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let options = JoinOptions::default()
+            .mesh(Some(passworded_id()))
+            .password(Some(password()));
+        let (kind, _) = resolve_kind(&options, None).expect("the right password unlocks the id");
+        assert!(
+            matches!(
+                kind,
+                SetupKind::Join {
+                    password: Some(_),
+                    ..
+                }
+            ),
+            "the join keeps the password, so the daemon keys its blob tickets with it"
+        );
+    }
+
+    #[test]
+    fn a_join_with_a_wrong_password_fails_locally() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let options = JoinOptions::default()
+            .mesh(Some(passworded_id()))
+            .password(Some(Password::new("wrong".to_owned())));
+        let error = resolve_kind(&options, None).expect_err("a wrong password is refused");
+        assert!(
+            matches!(error, SetupError::Unlock(UnlockError::WrongPassword)),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn a_join_without_the_password_is_password_required() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let options = JoinOptions::default().mesh(Some(passworded_id()));
+        let error = resolve_kind(&options, None).expect_err("a protected id needs the password");
+        assert!(
+            matches!(error, SetupError::PasswordRequired),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn a_topic_with_a_password_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let options = JoinOptions::default()
+            .topic(Some("standup".to_owned()))
+            .password(Some(password()));
+        let error = resolve_kind(&options, None).expect_err("a topic mesh is public");
+        assert!(error.to_string().contains("password"), "got: {error}");
+    }
+
+    #[test]
+    fn debug_hides_the_password() {
+        let options = JoinOptions::default().password(Some(password()));
+        assert!(!format!("{options:?}").contains("hunter2"), "{options:?}");
     }
 }
