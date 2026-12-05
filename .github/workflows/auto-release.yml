@@ -16,6 +16,9 @@ concurrency:
 
 jobs:
   release:
+    # Guard manual workflow_dispatch runs so a feature branch cannot push
+    # unmerged commits straight to main through the bypass App.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       # The App is a bypass actor on the "Protect main" ruleset, so the
