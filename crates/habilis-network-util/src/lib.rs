@@ -36,12 +36,13 @@ pub use runtime_dir::mesh_prefix;
 #[cfg(feature = "host")]
 pub use runtime_dir::{
     ensure_mesh_runtime_dir, ensure_parent_private, ensure_runtime_base, is_under_runtime_base,
-    mesh_runtime_dir, runtime_base,
+    mesh_runtime_dir, runtime_base, runtime_base_env_var,
 };
 
 #[cfg(test)]
 mod tests {
-    use super::{is_under_runtime_base, mesh_prefix, runtime_base};
+    use super::{is_under_runtime_base, mesh_prefix, runtime_base_env_var};
+    use std::ffi::OsStr;
     use std::path::Path;
 
     #[test]
@@ -52,36 +53,67 @@ mod tests {
         // different context (cron/sudo/statusline) have to agree, or the CLI can't
         // find the socket.
         assert_eq!(
-            runtime_base("demo"),
-            runtime_base("demo"),
+            super::runtime_dir::runtime_base_with("demo", None),
+            super::runtime_dir::runtime_base_with("demo", None),
             "the runtime base is deterministic for one name"
         );
-        let shown = runtime_base("demo").to_string_lossy().into_owned();
+        let shown = super::runtime_dir::runtime_base_with("demo", None)
+            .to_string_lossy()
+            .into_owned();
         assert!(shown.starts_with("/tmp/demo-"), "unexpected base: {shown}");
         // …and two embedders never share a base, so their daemons can never
         // collide on a socket or read each other's state files.
         assert_ne!(
-            runtime_base("demo"),
-            runtime_base("other"),
+            super::runtime_dir::runtime_base_with("demo", None),
+            super::runtime_dir::runtime_base_with("other", None),
             "different names give different runtime bases"
+        );
+    }
+
+    #[test]
+    fn runtime_base_env_var_and_override_respect_absolute_paths_only() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            runtime_base_env_var("agent-gossip"),
+            "AGENT_GOSSIP_RUNTIME_DIR",
+            "product name maps to uppercase snake_case env var"
+        );
+        let default = super::runtime_dir::runtime_base_with("agent-gossip", None);
+        assert_eq!(
+            super::runtime_dir::runtime_base_with(
+                "agent-gossip",
+                Some(OsStr::new("/tmp/custom-base")),
+            ),
+            Path::new("/tmp/custom-base"),
+            "an absolute override replaces the default runtime base"
+        );
+        assert_eq!(
+            super::runtime_dir::runtime_base_with("agent-gossip", Some(OsStr::new(""))),
+            default,
+            "an empty override falls back to the default runtime base"
+        );
+        assert_eq!(
+            super::runtime_dir::runtime_base_with("agent-gossip", Some(OsStr::new("relative/dir"))),
+            default,
+            "a relative override falls back to the default so the base stays absolute"
         );
     }
 
     #[test]
     fn is_under_runtime_base_discriminates() {
         let _guard = ::habilis_network_test_tracing::init();
-        let base = runtime_base("demo");
+        let base = Path::new("/tmp/demo-1000");
         assert!(
-            is_under_runtime_base(&base, &base.join("abcdefghijkmnp/nick.state.json")),
+            is_under_runtime_base(base, &base.join("abcdefghijkmnp/nick.state.json")),
             "a path under the runtime base is discriminated as inside"
         );
         assert!(
-            !is_under_runtime_base(&base, Path::new("/etc/passwd")),
+            !is_under_runtime_base(base, Path::new("/etc/passwd")),
             "a password path is not under the runtime base"
         );
         // The un-suffixed sibling is a different directory, not a parent.
         assert!(
-            !is_under_runtime_base(&base, Path::new("/tmp/demo/sessions/x.json")),
+            !is_under_runtime_base(base, Path::new("/tmp/demo/sessions/x.json")),
             "a path under another directory is not under the runtime base"
         );
     }

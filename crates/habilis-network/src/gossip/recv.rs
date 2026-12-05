@@ -778,19 +778,21 @@ struct Asker {
     key: AuthorKey,
 }
 
-/// A holder's root is for this node when it names this node: the roots that differ are noted for the round.
+/// A holder's root is for this node when it names this node and comes from a roster peer: the
+/// roots that differ are noted for the round. Returns `true` when the root was accepted as a
+/// unicast sync from a roster peer addressed to this node.
 fn note_digest_root(
     message: &Verified,
     to: &AuthorKey,
     root_state: &DigestRoot,
     root_meta: &DigestRoot,
     state: &mut EventLoopState,
-) {
+) -> bool {
     let Some(endpoint) = state.unicast_arrival else {
-        return;
+        return false;
     };
-    if *to != state.identity.author_key() {
-        return;
+    if *to != state.identity.author_key() || !state.in_roster(&message.key()) {
+        return false;
     }
     let roots = [(Channel::State, root_state), (Channel::Meta, root_meta)];
     digest_round::on_root(
@@ -801,6 +803,7 @@ fn note_digest_root(
         Instant::now(),
         digest_round::settle_jitter(),
     );
+    true
 }
 
 /// A page of a holder's digest is for this node when it names this node: the round pulls and asks on.
@@ -1032,6 +1035,12 @@ async fn dispatch_infra(
                 context,
             )
             .await;
+            if matches!(subtype, PresenceSubtype::Alive | PresenceSubtype::Joined)
+                && !update.stale
+                && state.in_roster(&message.key())
+            {
+                app.on_peer_sync(&message.key(), state, context).await;
+            }
         }
         MessageKind::App { .. } => unreachable!("the app seam is handled by `ingest`"),
         MessageKind::ProofRequest { to } => {
@@ -1055,7 +1064,9 @@ async fn dispatch_infra(
             state: root_state,
             meta: root_meta,
         } => {
-            note_digest_root(message, to, root_state, root_meta, state);
+            if note_digest_root(message, to, root_state, root_meta, state) {
+                app.on_peer_sync(&message.key(), state, context).await;
+            }
             return ControlFlow::Break(());
         }
         MessageKind::SlicePage { to, channel, page } => {
@@ -7715,6 +7726,72 @@ mod first_contact_tests {
                 requests_after_settle(&mut state),
                 2,
                 "both channels of the roster peer's root are noted"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_root_addressed_to_this_node_fires_on_peer_sync_and_one_to_another_peer_does_not() {
+        #[derive(Default)]
+        struct SyncRecorder(Vec<AuthorKey>);
+
+        #[async_trait::async_trait]
+        impl NodeApp for SyncRecorder {
+            fn classify(&self, message: &Authored) -> AppClass {
+                Inert.classify(message)
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                _frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _context: &HandlerCtx<'_>,
+            ) -> bool {
+                false
+            }
+
+            async fn on_peer_sync(
+                &mut self,
+                peer: &AuthorKey,
+                _state: &mut EventLoopState,
+                _context: &HandlerCtx<'_>,
+            ) {
+                self.0.push(*peer);
+            }
+        }
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = SyncRecorder::default();
+            let alice = Identity::generate();
+            let bob = Identity::generate();
+            state.peers.insert(alice.author_key());
+            let same = DigestRoot::new(ContentHash::of(b"same"), 1).expect("a root of one page");
+
+            let to_other = root_frame(&node.mesh, &alice, bob.author_key(), &same, &same);
+            state.unicast_arrival = Some(endpoint_id(84));
+            ingest_from(to_other, &mut state, &mut app, &context).await;
+            assert!(
+                app.0.is_empty(),
+                "a root addressed to another peer must not fire on_peer_sync"
+            );
+
+            let to_us = root_frame(
+                &node.mesh,
+                &alice,
+                state.identity.author_key(),
+                &same,
+                &same,
+            );
+            ingest_from(to_us, &mut state, &mut app, &context).await;
+            state.unicast_arrival = None;
+            assert_eq!(
+                app.0,
+                vec![alice.author_key()],
+                "a unicast root addressed to this node fires on_peer_sync with the sender's key"
             );
             node.endpoint.close().await;
         });
