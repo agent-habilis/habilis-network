@@ -363,6 +363,23 @@ Nineteen `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the
 
 Write every script in TypeScript, and run it with Bun (`bun scripts/<name>.ts`). CI fails on any `.sh`, `.bash` or `.py` file, or a shell or Python shebang file. Do not write a new shell script or Python script. A test for a script is a `bun test` file next to it. A script in another language is a fault to port, not a model to copy.
 
+## Releasing
+
+A release is declared by a change file and cut by merging a PR. `knope` (`knope.toml`) does the versioning. Nothing publishes to crates.io, npm or Homebrew — a release updates `[workspace.package].version` in `Cargo.toml`, syncs every workspace-versioned crate across all tracked `Cargo.lock` files, writes `CHANGELOG.md`, and creates a `v<version>` Git tag and GitHub Release. Downstream Rust consumers pin releases with `tag = "v<version>"`.
+
+1. In the feature PR, add a change file with `knope document-change`, or write `.changeset/<summary>.md` by hand:
+   ```md
+   ---
+   default: patch
+   ---
+
+   # Short summary of the change
+   ```
+   The key is `default`, not a crate name, so knope tags `v<version>`. Commit messages do not count (`[changes] ignore_conventional_commits = true`). While the version is `0.x`, knope shifts levels down one as Cargo's semver does: `major` bumps `0.6.0` to `0.7.0`, and `minor` and `patch` both bump `0.6.0` to `0.6.1`.
+2. Merge the feature PR. On each push to `main` with change files, `.github/workflows/auto-release.yml` runs `knope release`: it bumps `Cargo.toml`, runs `bun scripts/bump-lockfiles/bump-lockfiles.ts --stage` to sync the root and standalone example `Cargo.lock` files, updates `CHANGELOG.md`, deletes the consumed change files, commits `"chore: release <version>"`, pushes straight to `main`, and creates the GitHub Release and its `v<version>` tag. The push uses the release GitHub App (secrets `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY`), which is a bypass actor on the `"Protect main"` ruleset.
+
+If a second merge lands during a run, the push to `main` fails and the next push to `main` releases the change files that are still there. If the bump commit reaches `main` but the tag/release step fails, the next run sees no change files and no `v<version>` tag, and runs `knope publish` (the `Release` step only). The push of the bump starts that run; to retry by hand, trigger `auto-release.yml` with **Run workflow**.
+
 ## Newtypes
 
 A newtype is a struct with one field that gives a primitive a domain meaning. This section holds the rules for newtypes on this branch.
