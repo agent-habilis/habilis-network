@@ -188,8 +188,9 @@ pub struct HandleConfig {
     /// relay is for lookup alone: the forwarder drops a cell it would send, and
     /// one it receives, unless the connection's selected path is not the relay.
     pub relay_payload: bool,
-    /// How long a link-vector stays without a newer one, how old a vector may be
-    /// when it arrives, and how long a removed peer is remembered. See
+    /// How long a link-vector stays without a newer one, how far the `seq` of a
+    /// vector may be from our clock when it arrives, and half of how long a removed
+    /// peer is remembered. See
     /// [`Topology::with_max_age`] for the trade.
     pub vector_max_age: Duration,
     /// How long the gate may go without a direct path to a hop (the hop waits, and its cells wait in the
