@@ -17,7 +17,7 @@ use iroh_base::{PublicKey, Signature};
 use super::InviteError;
 use crate::base58check::{self, take_array};
 use crate::crypto::{self, Password, SymmetricKey};
-use crate::meshes::{LockedMesh, Mesh};
+use crate::meshes::{LockedMesh, Mesh, MeshId};
 use crate::{identity, seal_error};
 use habilis_network_util::unix_secs::UnixSecs;
 use zeroize::Zeroizing;
@@ -161,6 +161,18 @@ impl InviteTicket {
     #[must_use]
     pub fn requires_password(&self) -> bool {
         self.password
+    }
+
+    /// The id of the mesh this invite opens. The id is not secret, so a protected
+    /// invite gives it without the password: a joiner can see that it is already a
+    /// member before it asks for the password.
+    ///
+    /// # Errors
+    /// [`InviteError::Source`] if the embedded id is malformed.
+    pub fn mesh_id(&self) -> Result<MeshId, InviteError> {
+        self.mesh_hash
+            .parse()
+            .map_err(InviteError::with_step("invite carries an invalid mesh id"))
     }
 
     fn encode(&self) -> String {
@@ -636,6 +648,19 @@ mod tests {
             )
             .to_string();
         assert!(error.contains("expired"), "got: {error}");
+    }
+
+    // A joiner checks that it is not already in the mesh before it asks the user
+    // for the password, so the id must be readable without the password.
+    #[test]
+    fn a_password_wrapped_invite_names_its_mesh_without_the_password() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let ticket = minted(&mesh, None, Some(&pw("hunter2")));
+        let id = ticket
+            .mesh_id()
+            .expect("a minted ticket carries the id of the mesh that minted it");
+        assert_eq!(id.as_str(), mesh.to_string());
     }
 
     // ── adversarial: password wrap ────────────────────────────────────────
