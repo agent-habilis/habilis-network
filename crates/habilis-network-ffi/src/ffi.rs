@@ -39,7 +39,7 @@ pub use habilis_network_stream_opts::HabilisNetworkStreamOpts;
 pub use habilis_network_streams::HabilisNetworkStreams;
 
 /// Capacity of [`HabilisNetworkMsg::nick`], including the NUL. A minted nickname is two
-/// short words; a longer chosen one is truncated to 63 bytes.
+/// short words; a longer chosen one is cut to 63 bytes at most, at a character boundary.
 const NICK_CAP: usize = 64;
 
 /// Capacity of [`HabilisNetworkMsg::key`]: the 64 hex digits of an author key and the NUL.
@@ -201,11 +201,11 @@ unsafe fn copy_out(text: &str, buffer: *mut c_char, cap: usize) -> c_long {
     c_long::try_from(needed).unwrap_or(c_long::MAX)
 }
 
-/// Fill `HabilisNetworkMsg::nick`, truncating a pathologically long nickname rather than
-/// overflowing the caller's fixed array.
+/// Fill `HabilisNetworkMsg::nick`. A nickname longer than the field is cut at the last character
+/// boundary that fits, so the caller always reads valid UTF-8.
 fn write_nick(field: &mut [c_char; NICK_CAP], nick: &str) {
     let bytes = nick.as_bytes();
-    let take = bytes.len().min(NICK_CAP - 1);
+    let take = nick.floor_char_boundary(NICK_CAP - 1);
     let destination: *mut u8 = field.as_mut_ptr().cast();
     // SAFETY: `take < NICK_CAP` elements are written into an array of that size,
     // from a distinct Rust-owned allocation.
@@ -958,5 +958,30 @@ fn report(outcome: anyhow::Result<()>) -> c_int {
             set_error(&format!("{error:#}"));
             -1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{CStr, c_char};
+
+    use habilis_network::protocol::Nickname;
+
+    use super::{NICK_CAP, write_nick};
+
+    /// A valid nickname of 32 four-byte characters (128 bytes) must reach the C caller as valid UTF-8.
+    #[test]
+    fn a_long_nickname_is_cut_between_two_characters() {
+        let nick = "\u{1F600}".repeat(32);
+        Nickname::try_new(&nick).expect("32 characters is a valid nickname");
+        let mut field: [c_char; NICK_CAP] = [0; NICK_CAP];
+        write_nick(&mut field, &nick);
+        // SAFETY: `write_nick` NUL-terminates the field.
+        let written = unsafe { CStr::from_ptr(field.as_ptr()) };
+        assert_eq!(
+            written.to_str(),
+            Ok("\u{1F600}".repeat(15).as_str()),
+            "the nick field holds the 15 whole characters that fit 63 bytes"
+        );
     }
 }

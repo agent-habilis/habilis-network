@@ -83,7 +83,7 @@ typedef struct {
  * The struct has no size field: the caller allocates it with this header. It has
  * 144 bytes and alignment 8 on a 64-bit target (140 bytes with a 4-byte size_t):
  *
- *   offset   0  char nick[64]   the author's nickname, truncated to 63 bytes
+ *   offset   0  char nick[64]   the author's nickname, cut to 63 bytes at a character boundary
  *   offset  64  char key[65]    64 lowercase hex digits and the NUL
  *   offset 129  3 bytes of padding
  *   offset 132  int directed
