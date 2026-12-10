@@ -8449,6 +8449,53 @@ mod parked_link_state_tests {
         });
     }
 
+    // The old body of a link vector has no `usig`, the signature of the underlay key that says the
+    // underlay belongs to the origin. Without it an origin could name the underlay of another
+    // member, so the body is refused. The control is the same vector with the signature.
+    #[test]
+    fn a_link_vector_with_no_underlay_signature_is_refused() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::messages::MessageBody;
+
+            let bob = Identity::generate();
+            let origin = SecretKey::from_bytes(&[77; 32]);
+            let ours = handle_for(&SecretKey::from_bytes(&[78; 32])).await;
+            let theirs = handle_for(&origin).await;
+            let mut state = fresh_state();
+            state.multihop = Some(ours.clone());
+            state.peers.insert(bob.author_key());
+            state.note_proven_endpoint(bob.author_key(), origin.public(), UnixSecs::from(1));
+
+            let whole = vector_message("bob-uu", &theirs, Vec::new());
+            let mut old: serde_json::Value =
+                serde_json::from_str(whole.body.as_str()).expect("the body is JSON");
+            let fields = old.as_object_mut().expect("the body is an object");
+            assert!(
+                fields.remove("usig").is_some(),
+                "the premise: the body carries the underlay signature"
+            );
+            let body = MessageBody::try_new(&old.to_string()).expect("a body");
+            let old_form = Message::new_link_state(&MeshId::from("test"), &nick("bob-uu"), body);
+            assert!(
+                !super::handle_link_state(&old_form.sign(&bob), &mut state),
+                "a vector with no underlay signature changed the topology"
+            );
+            assert_eq!(
+                ours.underlay_addr_of(habilis_network_iroh_multihop_transport::AppId::new(
+                    origin.public()
+                )),
+                None,
+                "a vector with no underlay signature is held"
+            );
+            assert!(
+                super::handle_link_state(&whole.sign(&bob), &mut state),
+                "the control: the vector with its underlay signature is taken in"
+            );
+            ours.close().await;
+            theirs.close().await;
+        });
+    }
+
     // One park slot per key: the vector of the second key of a nickname waits beside the vector of
     // the first, and neither the park of the first nor its proof takes it away.
     #[test]

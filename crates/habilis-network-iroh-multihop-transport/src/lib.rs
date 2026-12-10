@@ -136,8 +136,9 @@ pub use habilis_network_iroh_transport_util::MULTIHOP_TRANSPORT_ID;
 ///
 /// Derived with a fixed domain label, so the same peer always has the same
 /// underlay id across restarts, and no two peers share one. The link-vector the
-/// peer advertises names this id and is signed by `app`, which is what binds the
-/// underlay to the peer for everyone else.
+/// peer advertises names this id and is signed by `app` and by this key, which is
+/// what binds the underlay to the peer for everyone else: the first signature
+/// says that the peer names the underlay, and the second that the underlay is its own.
 ///
 /// # Examples
 ///

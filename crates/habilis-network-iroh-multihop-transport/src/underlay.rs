@@ -645,7 +645,7 @@ mod tests {
     use std::sync::RwLock;
     use tokio::sync::mpsc;
 
-    use crate::topology;
+    use crate::{topology, underlay_secret};
     use iroh::protocol;
     use std::time::Instant as std_Instant;
     use tokio::{sync, time, time as tokio_time};
@@ -676,11 +676,15 @@ mod tests {
     /// as it is in production.
     async fn forwarder() -> (Forwarder, AppId, mpsc::Receiver<Delivered>) {
         let loopback: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
-        let builder = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled);
+        let app_secret = SecretKey::from_bytes(&[99; 32]);
+        let underlay_key = underlay_secret(&app_secret);
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(underlay_key)
+            .relay_mode(RelayMode::Disabled);
         let bound = builder.bind_addr(loopback).expect("valid bind addr");
         let underlay: Endpoint = bound.bind().await.expect("bind underlay endpoint");
         close_at_end(&underlay);
-        let app_id = AppId::new(SecretKey::from_bytes(&[99; 32]).public());
+        let app_id = AppId::new(app_secret.public());
         let (inbound, received) = mpsc::channel(4);
         (
             Forwarder::new(
@@ -734,7 +738,7 @@ mod tests {
 
     /// The address that a node of `seed` would advertise for its underlay: its id, and no way to dial it.
     fn underlay_of(seed: u8) -> EndpointAddr {
-        EndpointAddr::new(SecretKey::from_bytes(&[seed.wrapping_add(100); 32]).public())
+        EndpointAddr::new(underlay_secret(&SecretKey::from_bytes(&[seed; 32])).public())
     }
 
     /// Whether a writer for the underlay `key` is live.
@@ -1192,8 +1196,10 @@ mod tests {
     }
 
     async fn relay_node(seed: u8, url: &iroh::RelayUrl, allow_relay: bool) -> RelayNode {
+        let app_secret = SecretKey::from_bytes(&[seed.wrapping_add(100); 32]);
+        let underlay_key = underlay_secret(&app_secret);
         let builder = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::from_bytes(&[seed; 32]))
+            .secret_key(underlay_key)
             .relay_mode(RelayMode::custom([url.clone()]));
         let underlay = builder
             .clear_ip_transports()
@@ -1204,7 +1210,6 @@ mod tests {
         tokio_time::timeout(Duration::from_secs(10), underlay.online())
             .await
             .expect("the underlay reaches the relay");
-        let app_secret = SecretKey::from_bytes(&[seed.wrapping_add(100); 32]);
         let app_id = AppId::new(app_secret.public());
         let (inbound, received) = mpsc::channel(8);
         // the forwarder is shared with the accept loop the test runs
@@ -1695,8 +1700,7 @@ mod tests {
             let (forwarder, _app, _received) = forwarder().await;
             let neighbor = stranger(5);
             let signed: EndpointAddr =
-                EndpointAddr::new(SecretKey::from_bytes(&[124; 32]).public())
-                    .with_ip_addr("10.0.0.9:4000".parse().expect("an address"));
+                underlay_of(5).with_ip_addr("10.0.0.9:4000".parse().expect("an address"));
             learn_vector(&forwarder, 5, &signed, &[]);
 
             forwarder.enqueue(
@@ -1925,8 +1929,9 @@ mod tests {
         selector: Option<Arc<dyn PathSelector>>,
     ) -> RelayNode {
         let loopback: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
-        let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::from_bytes(&[seed; 32]))
+        let app_secret = SecretKey::from_bytes(&[seed.wrapping_add(100); 32]);
+        let keyed = Endpoint::builder(presets::Minimal).secret_key(underlay_secret(&app_secret));
+        let mut builder = keyed
             .relay_mode(RelayMode::Disabled)
             .bind_addr(loopback)
             .expect("valid bind addr");
@@ -1935,7 +1940,6 @@ mod tests {
         }
         let underlay = builder.bind().await.expect("bind a loopback underlay");
         close_at_end(&underlay);
-        let app_secret = SecretKey::from_bytes(&[seed.wrapping_add(100); 32]);
         let app_id = AppId::new(app_secret.public());
         let (inbound, received) = mpsc::channel(8);
         // the forwarder is shared with the accept loop the test runs

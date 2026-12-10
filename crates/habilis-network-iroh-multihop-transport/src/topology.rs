@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use iroh::{EndpointAddr, SecretKey};
+use iroh::{EndpointAddr, EndpointId, SecretKey};
 use iroh_base::Signature;
 use n0_future::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,10 @@ pub(crate) fn wall_clock_ms() -> u64 {
 /// with the same key can never be replayed as one.
 const LINK_VECTOR_DOMAIN: &[u8] = b"habilis-network-iroh-multihop-transport link-vector v1\0";
 
+/// What the signature of an underlay key covers, with its own label for the same reason.
+const UNDERLAY_BINDING_DOMAIN: &[u8] =
+    b"habilis-network-iroh-multihop-transport underlay binding v1\0";
+
 /// One peer's advertised view of its **own** outbound links plus how to dial its
 /// multihop underlay — the gossiped payload. `seq` orders successive vectors
 /// from the same `origin`; it is the origin's wall-clock time in milliseconds,
@@ -46,16 +50,23 @@ const LINK_VECTOR_DOMAIN: &[u8] = b"habilis-network-iroh-multihop-transport link
 /// the proof needs nothing else: a node cannot advertise an underlay address, or
 /// a link, in another peer's name.
 ///
+/// Signed by the underlay key too. The signature of the origin does not say whose
+/// endpoint the underlay id is, so an origin could name the underlay of another
+/// peer as its own. The underlay key signs the origin that it belongs to, and the
+/// underlay id is the verifying key: a node can advertise only an underlay
+/// endpoint whose key it holds.
+///
 /// # Examples
 ///
 /// A link vector is signed by its origin, and its origin is the key that signed it.
 ///
 /// ```
-/// use habilis_network_iroh_multihop_transport::{AppId, LinkVector};
+/// use habilis_network_iroh_multihop_transport::{AppId, LinkVector, underlay_secret};
 /// use iroh_base::{EndpointAddr, SecretKey};
 ///
 /// let secret = SecretKey::from_bytes(&[1u8; 32]);
-/// let vector = LinkVector::signed(&secret, 1, EndpointAddr::new(secret.public()), Vec::new());
+/// let underlay = EndpointAddr::new(underlay_secret(&secret).public());
+/// let vector = LinkVector::signed(&secret, 1, underlay, Vec::new());
 /// assert_eq!(vector.origin(), AppId::new(secret.public()));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +78,10 @@ pub struct LinkVector {
     /// dropped.
     pub(crate) underlay: EndpointAddr,
     pub(crate) links: Vec<(AppId, LinkMetric)>,
-    /// The origin's signature over every field above.
+    /// The signature of the underlay key over the origin, the `seq` and the underlay id.
+    #[serde(rename = "usig")]
+    pub(crate) underlay_signature: Signature,
+    /// The origin's signature over the origin, the `seq`, the underlay address and the links.
     #[serde(rename = "sig")]
     pub(crate) signature: Signature,
 }
@@ -85,11 +99,21 @@ fn signing_bytes(
     bytes
 }
 
+fn binding_bytes(origin: &AppId, seq: u64, underlay: &EndpointId) -> Vec<u8> {
+    let mut bytes = UNDERLAY_BINDING_DOMAIN.to_vec();
+    bytes.extend(
+        postcard::to_allocvec(&(origin, seq, underlay)).expect("an underlay binding serializes"),
+    );
+    bytes
+}
+
 impl LinkVector {
     /// Build a vector from this node's direct neighbours and their measured
     /// costs, signed with `secret`, whose public key becomes the origin.
     /// `underlay` is our own underlay [`EndpointAddr`], advertised so peers can
-    /// route through us.
+    /// route through us. Its id must be the public key of
+    /// [`underlay_secret(secret)`](crate::underlay_secret), which signs the vector
+    /// too: a receiver refuses a vector that names any other underlay endpoint.
     #[must_use]
     pub fn signed(
         secret: &SecretKey,
@@ -103,11 +127,14 @@ impl LinkVector {
             .map(|(id, cost)| (id, LinkMetric::new(cost)))
             .collect();
         let signature = secret.sign(&signing_bytes(&origin, seq, &underlay, &links));
+        let underlay_signature =
+            crate::underlay_secret(secret).sign(&binding_bytes(&origin, seq, &underlay.id));
         Self {
             origin,
             seq,
             underlay,
             links,
+            underlay_signature,
             signature,
         }
     }
@@ -123,6 +150,15 @@ impl LinkVector {
         let bytes = signing_bytes(&self.origin, self.seq, &self.underlay, &self.links);
         self.origin.get().verify(&bytes, &self.signature).is_ok()
     }
+
+    /// Whether the key of the underlay endpoint signed that it belongs to the origin.
+    fn is_signed_by_underlay(&self) -> bool {
+        let bytes = binding_bytes(&self.origin, self.seq, &self.underlay.id);
+        self.underlay
+            .id
+            .verify(&bytes, &self.underlay_signature)
+            .is_ok()
+    }
 }
 
 /// The received link-vectors, kept freshest-per-origin — the routing table's raw
@@ -135,17 +171,21 @@ impl LinkVector {
 /// ```
 /// use std::time::Duration;
 ///
-/// use habilis_network_iroh_multihop_transport::{LinkVector, Topology};
+/// use habilis_network_iroh_multihop_transport::{LinkVector, Topology, underlay_secret};
 /// use iroh_base::{EndpointAddr, SecretKey};
 ///
 /// let secret = SecretKey::from_bytes(&[1u8; 32]);
-/// let vector = LinkVector::signed(&secret, 1, EndpointAddr::new(secret.public()), Vec::new());
+/// let underlay = EndpointAddr::new(underlay_secret(&secret).public());
+/// let vector = LinkVector::signed(&secret, 1, underlay, Vec::new());
 /// let mut topology = Topology::with_max_age(Duration::from_secs(60));
 /// assert!(topology.ingest_at(vector, tokio::time::Instant::now(), 1));
 /// ```
 #[derive(Debug)]
 pub struct Topology {
     vectors: HashMap<AppId, Held>,
+    /// The origin of the held vector that names each underlay id, for [`Self::app_id_of`]. An
+    /// underlay id has one origin: a second origin that names it is refused.
+    by_underlay: HashMap<UnderlayId, AppId>,
     /// Origins removed or expired, with the highest `seq` held for each. A vector
     /// at or below it is refused for two max ages, so the last vector of a peer
     /// that left cannot come back as if new (a late joiner gets it again at its
@@ -192,6 +232,7 @@ impl Topology {
     pub fn with_max_age(max_age: Duration) -> Self {
         Self {
             vectors: HashMap::new(),
+            by_underlay: HashMap::new(),
             tombstones: HashMap::new(),
             max_age,
             last_skew_report: None,
@@ -221,7 +262,7 @@ impl Topology {
         true
     }
 
-    /// Ingest a received vector, keeping it only if its origin signed it, its
+    /// Ingest a received vector, keeping it only if its origin and its underlay key signed it, its
     /// `seq` is within the max age of our clock, it is above what we removed for that origin,
     /// and it is newer (`seq`) than what we hold. Returns whether the store
     /// changed.
@@ -233,7 +274,7 @@ impl Topology {
     /// vector is fresh: a peer that has gone cannot be kept alive by a copy of
     /// its last vector turning up again.
     pub fn ingest_at(&mut self, vector: LinkVector, now: Instant, wall_ms: u64) -> bool {
-        if !vector.is_signed_by_origin() {
+        if !vector.is_signed_by_origin() || !vector.is_signed_by_underlay() {
             return false;
         }
         // A `seq` ahead of our clock has the same bound as one behind it. With no bound ahead, a
@@ -273,21 +314,36 @@ impl Topology {
         {
             return false;
         }
-        match self.vectors.get(&vector.origin) {
-            Some(existing) if existing.vector.seq >= vector.seq => false,
-            _ => {
-                self.tombstones.remove(&vector.origin);
-                self.generation += 1;
-                self.vectors.insert(
-                    vector.origin,
-                    Held {
-                        vector,
-                        received: now,
-                    },
-                );
-                true
-            }
+        // Each of the two origins has the signature of the underlay key, so one holder of that key
+        // runs both. The origin that came first keeps the id, and the index stays one to one.
+        let underlay = UnderlayId::new(vector.underlay.id);
+        if self
+            .by_underlay
+            .get(&underlay)
+            .is_some_and(|holder| *holder != vector.origin)
+        {
+            return false;
         }
+        if self
+            .vectors
+            .get(&vector.origin)
+            .is_some_and(|existing| existing.vector.seq >= vector.seq)
+        {
+            return false;
+        }
+        let origin = vector.origin;
+        self.tombstones.remove(&origin);
+        self.generation += 1;
+        let held = Held {
+            vector,
+            received: now,
+        };
+        if let Some(replaced) = self.vectors.insert(origin, held) {
+            self.by_underlay
+                .remove(&UnderlayId::new(replaced.vector.underlay.id));
+        }
+        self.by_underlay.insert(underlay, origin);
+        true
     }
 
     /// Drop an origin's advertised links (e.g. when the peer leaves the mesh) and
@@ -301,6 +357,8 @@ impl Topology {
             return false;
         };
         self.generation += 1;
+        self.by_underlay
+            .remove(&UnderlayId::new(held.vector.underlay.id));
         self.tombstones.insert(
             origin,
             Tombstone {
@@ -349,10 +407,7 @@ impl Topology {
     /// `underlay_id`, if we hold a vector from it.
     #[must_use]
     pub fn app_id_of(&self, underlay_id: UnderlayId) -> Option<AppId> {
-        self.vectors
-            .iter()
-            .find(|(_, held)| UnderlayId::new(held.vector.underlay.id) == underlay_id)
-            .map(|(origin, _)| *origin)
+        self.by_underlay.get(&underlay_id).copied()
     }
 
     /// The next hop of a cell at `node` for `dst`, from the vectors that we hold, with the hops that are stuck
@@ -494,13 +549,25 @@ mod tests {
             .expect("the id was made by `eid`")
     }
 
+    /// The id of the underlay endpoint of `origin`: the public key that its application key derives.
+    fn underlay_id(origin: AppId) -> UnderlayId {
+        UnderlayId::new(crate::underlay_secret(&secret_of(origin)).public())
+    }
+
     fn vector(origin: AppId, seq: u64, links: &[(AppId, u32)]) -> LinkVector {
         LinkVector::signed(
             &secret_of(origin),
             seq,
-            EndpointAddr::new(origin.get()),
+            EndpointAddr::new(underlay_id(origin).get()),
             links.iter().map(|(to, cost)| (*to, *cost)).collect(),
         )
+    }
+
+    /// Sign the fields of `vector` again with the key of its origin, as an origin that changes its own vector does.
+    fn sign_again(vector: &mut LinkVector) {
+        let bytes =
+            super::signing_bytes(&vector.origin, vector.seq, &vector.underlay, &vector.links);
+        vector.signature = secret_of(vector.origin).sign(&bytes);
     }
 
     /// Ingest a vector as if it arrived when its own clock said it was made.
@@ -889,37 +956,125 @@ mod tests {
     fn a_known_underlay_maps_to_its_app_id() {
         let _guard = ::habilis_network_test_tracing::init();
         let (alice, bob) = (eid(1), eid(2));
-        let (alice_underlay, bob_underlay) = (eid(101), eid(102));
         let mut store = Topology::default();
-        for (origin, underlay) in [(alice, alice_underlay), (bob, bob_underlay)] {
-            let signed = LinkVector::signed(
-                &secret_of(origin),
-                1,
-                EndpointAddr::new(underlay.get()),
-                Vec::new(),
-            );
-            ingest(&mut store, signed);
+        for origin in [alice, bob] {
+            ingest(&mut store, vector(origin, 1, &[]));
         }
-        let underlay = |id: AppId| UnderlayId::new(id.get());
         assert_eq!(
-            store.app_id_of(underlay(bob_underlay)),
+            store.app_id_of(underlay_id(bob)),
             Some(bob),
             "a known underlay maps to bob's app id"
         );
         assert_eq!(
-            store.app_id_of(underlay(alice_underlay)),
+            store.app_id_of(underlay_id(alice)),
             Some(alice),
             "a known underlay maps to alice's app id"
         );
         assert_eq!(
-            store.app_id_of(underlay(eid(103))),
+            store.app_id_of(underlay_id(eid(103))),
             None,
             "an unknown underlay"
         );
         assert_eq!(
-            store.app_id_of(underlay(bob)),
+            store.app_id_of(UnderlayId::new(bob.get())),
             None,
             "the key of an app endpoint is not an underlay id"
+        );
+        assert!(store.remove(bob), "bob left");
+        assert_eq!(
+            store.app_id_of(underlay_id(bob)),
+            None,
+            "the underlay of a peer that left maps to nothing"
+        );
+    }
+
+    /// The signature of an origin proves the origin, and not whose endpoint the underlay id is. An
+    /// impostor that signs the underlay id of a victim into its own vector has no signature of the
+    /// underlay key of the victim for its own origin, so the vector is refused. The order does not
+    /// matter: an impostor that comes first takes nothing from the victim.
+    #[test]
+    fn an_origin_cannot_claim_the_underlay_of_another_origin() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (victim, impostor) = (eid(1), eid(2));
+        let real = vector(victim, 1, &[]);
+        // The best forgery: the underlay address of the victim, and the underlay signature that the
+        // victim made for its own origin.
+        let mut copied = vector(impostor, 1, &[]);
+        copied.underlay = real.underlay.clone();
+        copied.underlay_signature = real.underlay_signature;
+        sign_again(&mut copied);
+        // The other forgery: the underlay key of the impostor signs for the underlay id of the victim.
+        let mut signed_by_wrong_key = vector(impostor, 1, &[]);
+        signed_by_wrong_key.underlay = real.underlay.clone();
+        signed_by_wrong_key.underlay_signature = crate::underlay_secret(&secret_of(impostor))
+            .sign(&super::binding_bytes(&impostor, 1, &real.underlay.id));
+        sign_again(&mut signed_by_wrong_key);
+
+        let mut impostor_first = Topology::default();
+        for forged in [&copied, &signed_by_wrong_key] {
+            assert!(
+                !ingest(&mut impostor_first, forged.clone()),
+                "a vector with the underlay id of another origin is refused"
+            );
+        }
+        assert!(
+            ingest(&mut impostor_first, real.clone()),
+            "the owner is taken in after the impostor tried"
+        );
+        let mut victim_first = Topology::default();
+        assert!(ingest(&mut victim_first, real), "the owner is taken in");
+        for forged in [copied, signed_by_wrong_key] {
+            assert!(
+                !ingest(&mut victim_first, forged),
+                "a vector with the underlay id of a held origin is refused"
+            );
+        }
+        for store in [impostor_first, victim_first] {
+            assert_eq!(
+                store.app_id_of(underlay_id(victim)),
+                Some(victim),
+                "the underlay of the victim maps to the victim"
+            );
+            assert_eq!(
+                store.underlay_of(impostor),
+                None,
+                "the impostor is no hop: no vector of it is held"
+            );
+        }
+    }
+
+    /// One holder of an underlay key can sign it to two origins that it runs. The table keeps the
+    /// first, so an underlay id never maps to two origins.
+    #[test]
+    fn an_underlay_id_has_one_origin() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (first, second) = (eid(1), eid(2));
+        let held = vector(first, 1, &[]);
+        let mut twin = vector(second, 1, &[]);
+        twin.underlay = held.underlay.clone();
+        twin.underlay_signature = crate::underlay_secret(&secret_of(first))
+            .sign(&super::binding_bytes(&second, 1, &held.underlay.id));
+        sign_again(&mut twin);
+        let mut store = Topology::default();
+        assert!(ingest(&mut store, held), "the first origin is taken in");
+        assert!(
+            !ingest(&mut store, twin.clone()),
+            "a second origin of a held underlay id is refused"
+        );
+        assert_eq!(
+            store.app_id_of(underlay_id(first)),
+            Some(first),
+            "the id maps to the origin that came first"
+        );
+        assert!(store.remove(first), "the first origin left");
+        assert!(
+            ingest(&mut store, twin),
+            "the id is free when its origin left"
+        );
+        assert_eq!(
+            store.app_id_of(underlay_id(first)),
+            Some(second),
+            "the id maps to the origin that holds it now"
         );
     }
 
