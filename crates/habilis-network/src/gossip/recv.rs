@@ -7951,6 +7951,52 @@ mod first_contact_tests {
             node.endpoint.close().await;
         });
     }
+
+    /// **A `PeerInfo` of a key outside the roster keeps no seal key.** On the receive path
+    /// `observe` gives the signer of each frame a nickname before `handle_peer_info` runs, so a
+    /// nickname is no sign of membership: a holder of the mesh id that signs frames with new keys
+    /// would add one seal key for each. The key waits in the bounded queue.
+    #[test]
+    fn a_peer_info_of_a_key_outside_the_roster_keeps_no_seal_key() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let strangers = 20;
+            for seed in 0..strangers {
+                let stranger = Identity::generate();
+                let address = iroh::EndpointAddr::new(endpoint_id(100 + seed));
+                let json = address_json_with_seal(&address);
+                let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+                let mut info = Message::new_peer_info(&node.mesh, &nick("bob"), body);
+                // Two hours old: the frame proves no presence, so its signer joins nothing.
+                info.timestamp = UnixSecs::now() - Duration::from_hours(2);
+                let frame = info.sign(&stranger).serialize().expect("a frame");
+                ingest(frame.into_bytes(), &mut state, &mut app, &context).await;
+            }
+            assert!(
+                state.peers.is_empty() && state.quiet.is_empty(),
+                "the premise: no stranger is in the roster"
+            );
+            heartbeat::tick_sweep(&mut state, &SilentSink);
+            assert!(
+                state.names.is_empty(),
+                "the premise: the sweep dropped the name of each stranger"
+            );
+            assert_eq!(
+                state.seal_keys.len(),
+                0,
+                "a key that is not in the roster must keep no seal key"
+            );
+            assert_eq!(
+                state.pending_seal_key_count(),
+                usize::from(strangers),
+                "the seal key of each stranger waits for a join"
+            );
+            node.endpoint.close().await;
+        });
+    }
 }
 
 #[cfg(all(test, feature = "host"))]

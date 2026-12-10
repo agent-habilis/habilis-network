@@ -701,8 +701,9 @@ pub struct EventLoopState {
     /// key leaves, and the sweep releases the endpoint of a signer that left the roster.
     pub(crate) refused_endpoints: HashMap<AuthorKey, EndpointAddr>,
     /// The x25519 key that each known key published in its signed `PeerInfo`. A directed body for
-    /// the key is sealed to it. The map holds a key that is a peer, quiet or named, so the roster
-    /// bounds it, and the key leaves with `forget_key`.
+    /// the key is sealed to it. The map holds only a key in the roster (a peer, quiet or lapsed), so
+    /// the roster bounds it. The key leaves with `forget_key`, or with the sweep when its key left
+    /// the roster by silence.
     pub(crate) seal_keys: HashMap<AuthorKey, x25519_dalek::PublicKey>,
     /// The seal key of a `PeerInfo` whose signer is not known yet, with the time that it came, oldest
     /// first. A `PeerInfo` can come before the `joined` frame of its key, and the next one is a
@@ -2848,9 +2849,10 @@ impl EventLoopState {
 
     /// Keep the seal key that the signed `PeerInfo` of `key` names. A key that said goodbye never
     /// speaks again, so its `PeerInfo` is a replay and binds nothing. A member mints keys for free,
-    /// so only a key that is a peer, quiet or named is kept: the roster bounds the map. The key of an
-    /// unknown signer waits in a small queue for the join of its signer
-    /// ([`Self::apply_pending_seal_key`]). A newer `PeerInfo` of a key replaces its key.
+    /// so only a key in the roster is kept: the roster bounds the map. A nickname is no membership,
+    /// because every signed frame gives its signer one. The key of a signer outside the roster
+    /// waits in a small queue for the join of its signer ([`Self::apply_pending_seal_key`]). A
+    /// newer `PeerInfo` of a key replaces its key.
     pub(crate) fn note_seal_key(
         &mut self,
         key: AuthorKey,
@@ -2862,9 +2864,7 @@ impl EventLoopState {
         }
         self.pending_seal_keys
             .retain(|(waiting, _, _)| *waiting != key);
-        let known =
-            self.peers.contains(&key) || self.quiet.contains(&key) || self.names.contains_key(&key);
-        if known {
+        if self.in_roster(&key) {
             self.seal_keys.insert(key, seal);
             return;
         }
