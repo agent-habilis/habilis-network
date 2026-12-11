@@ -31,7 +31,11 @@ jobs:
       - uses: oven-sh/setup-bun@v2
 
       # Reads rust-toolchain.toml — do not duplicate the version here.
+      # `cache: false`: the action caches `./target` by itself, which with the explicit
+      # `rust-cache` below is a second, un-keyed cache that races across jobs.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
 
       # One cache per job (`shared-key`): the jobs build different things, and sharing one key
       # would make each of them overwrite the cache of the others.
@@ -168,6 +172,7 @@ jobs:
       # only exists on wasm32 and would otherwise compile nowhere.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
+          cache: false
           target: wasm32-unknown-unknown
 
       # One cache per job (`shared-key`): the jobs build different things, and sharing one key
@@ -291,6 +296,8 @@ jobs:
 
       # Reads rust-toolchain.toml — do not duplicate the version here.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
 
       # One cache per job (`shared-key`): the jobs build different things, and sharing one key
       # would make each of them overwrite the cache of the others.
@@ -379,6 +386,8 @@ jobs:
 
       # Reads rust-toolchain.toml — do not duplicate the version here.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
 
       # One cache per job (`shared-key`): the jobs build different things, and sharing one key
       # would make each of them overwrite the cache of the others.
@@ -490,6 +499,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
+          cache: false
           # `llvm-nm` that matches rustc: with thin LTO the C ABI lives in
           # LLVM bitcode, which an older system `nm` cannot read.
           components: llvm-tools
@@ -511,6 +521,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
       - uses: Swatinem/rust-cache@v2
 
       - name: Test
@@ -653,6 +665,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
+          cache: false
           target: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
 
