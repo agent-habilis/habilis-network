@@ -22,6 +22,7 @@ fn custom_config() -> MeshConfig {
         lookups: LookupOpts {
             mdns: true,
             dht: false,
+            tailscale: false,
             relay_lookup: RelayChoice::Custom(vec![
                 "https://a.example"
                     .parse()
@@ -134,6 +135,7 @@ fn ladder_config(count: usize) -> MeshConfig {
         lookups: LookupOpts {
             mdns: false,
             dht: false,
+            tailscale: false,
             relay_lookup: RelayChoice::Custom(ladder),
         },
         password: None,
@@ -173,6 +175,7 @@ fn validate_rejects_a_relay_url_over_the_wire_ceiling() {
         lookups: LookupOpts {
             mdns: false,
             dht: false,
+            tailscale: false,
             relay_lookup: RelayChoice::Custom(vec![
                 format!("https://{host}.example")
                     .parse()

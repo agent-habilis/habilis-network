@@ -1,5 +1,5 @@
 //! The mesh-wide config carried in the mesh id — the lookup allowlist
-//! (`mdns`/`dht`/`relay`) and the relay ladder it may carry — plus its byte
+//! (`mdns`/`dht`/`relay`/`tailscale`) and the relay ladder it may carry — plus its byte
 //! codec and the `--advertise` directory selection. A mesh's network reach is
 //! fully described by its lookups: no lookups means loopback-only; any lookup
 //! means reachable across machines. The transport policy the id also carries
@@ -71,6 +71,8 @@ pub struct LookupOpts {
     /// With no relay lookup next to it, the record holds every address of the beacon, its private LAN
     /// addresses too, so they are public in the DHT.
     pub dht: bool,
+    /// Whether peers are found on the same tailnet.
+    pub tailscale: bool,
     /// How the relay is used to find peers.
     pub relay_lookup: RelayChoice,
 }
@@ -95,6 +97,7 @@ impl LookupOpts {
         Self {
             mdns: false,
             dht: false,
+            tailscale: false,
             relay_lookup,
         }
     }
@@ -121,6 +124,17 @@ impl LookupOpts {
         self
     }
 
+    /// Turn the tailscale lookup on or off.
+    #[must_use]
+    pub fn tailscale(
+        mut self,
+        // true turns the tailscale lookup on
+        tailscale: bool,
+    ) -> Self {
+        self.tailscale = tailscale;
+        self
+    }
+
     /// Loopback-only: no address-lookups, no relay (the seed-derived
     /// port ladder bootstraps everything on one machine).
     #[must_use]
@@ -128,6 +142,7 @@ impl LookupOpts {
         LookupOpts {
             mdns: false,
             dht: false,
+            tailscale: false,
             relay_lookup: RelayChoice::Disabled,
         }
     }
@@ -139,6 +154,7 @@ impl LookupOpts {
         LookupOpts {
             mdns: true,
             dht: true,
+            tailscale: false,
             relay_lookup: RelayChoice::Pinned,
         }
     }
@@ -146,7 +162,7 @@ impl LookupOpts {
     /// True when nothing reaches off-machine — the mesh is loopback-only.
     #[must_use]
     pub fn is_loopback(&self) -> bool {
-        !self.mdns && !self.dht && self.relay_lookup == RelayChoice::Disabled
+        !self.mdns && !self.dht && !self.tailscale && self.relay_lookup == RelayChoice::Disabled
     }
 
     /// Human/JSON label for the mesh's reach. Derived from the lookups —
@@ -208,6 +224,9 @@ impl LookupOpts {
         if self.dht {
             flags |= 0b0010;
         }
+        if self.tailscale {
+            flags |= LOOKUP_TAILSCALE;
+        }
         match &self.relay_lookup {
             RelayChoice::Disabled => {}
             RelayChoice::Pinned => flags |= 0b0100,
@@ -242,8 +261,17 @@ impl LookupOpts {
             .get(*position)
             .ok_or(ConfigError::Truncated("truncated lookup flags"))?;
         *position += 1;
+        // An unknown bit is refused, not dropped: `Mesh::topic_id` hashes the
+        // re-encoded config, so a build that dropped a bit would sit in another,
+        // empty topic.
+        if flags & !KNOWN_LOOKUP_BITS != 0 {
+            return Err(ConfigError::Invalid(format!(
+                "unsupported lookup flags {flags:#04x} — upgrade to a newer build"
+            )));
+        }
         let mdns = flags & 0b0001 != 0;
         let dht = flags & 0b0010 != 0;
+        let tailscale = flags & LOOKUP_TAILSCALE != 0;
         let relay_enabled = flags & 0b0100 != 0;
         let relay_custom = flags & 0b1000 != 0;
         if relay_custom && !relay_enabled {
@@ -276,6 +304,7 @@ impl LookupOpts {
         Ok(LookupOpts {
             mdns,
             dht,
+            tailscale,
             relay_lookup,
         })
     }
@@ -325,6 +354,13 @@ pub(super) fn read_u16(bytes: &[u8], position: &mut usize) -> Result<u16, Config
     Ok(u16::from_le_bytes(pair))
 }
 
+/// The tailscale bit of the lookup flags. It follows the relay's two bits, so an
+/// id without tailscale keeps its bytes.
+const LOOKUP_TAILSCALE: u8 = 0b1_0000;
+
+/// Every bit that the lookup flags define. Another bit is an id from a newer build.
+const KNOWN_LOOKUP_BITS: u8 = 0b0001 | 0b0010 | 0b0100 | 0b1000 | LOOKUP_TAILSCALE;
+
 /// Feature byte appended after the lookups when a mesh carries a password
 /// and/or is invite-only. Appended — not a spare lookup-flags bit — because
 /// old binaries ignore unknown flag bits (they would silently decode a
@@ -355,7 +391,13 @@ pub(super) const TRANSPORT_GOSSIP: u8 = 0b1_0000;
 pub(super) const KNOWN_TRANSPORT_BITS: u8 =
     TRANSPORT_UDP | TRANSPORT_WEBRTC | TRANSPORT_MULTIHOP | TRANSPORT_RELAY | TRANSPORT_GOSSIP;
 
-const KNOWN_FEATURES: u8 = FEATURE_PASSWORD | FEATURE_INVITE_ONLY;
+/// Feature bit of a mesh with the tailscale lookup. It carries no field. The
+/// lookup flag alone is not enough: an older build drops the unknown lookup bit
+/// and would join an empty topic, but it refuses a feature bit it does not know.
+/// The two always agree, so one id has one encoding.
+const FEATURE_TAILSCALE: u8 = 0b0100;
+
+const KNOWN_FEATURES: u8 = FEATURE_PASSWORD | FEATURE_INVITE_ONLY | FEATURE_TAILSCALE;
 
 /// Byte length of the Ed25519 issuer public key an invite-only mesh carries.
 const ISSUER_PUBKEY_LEN: usize = 32;
@@ -544,6 +586,9 @@ impl MeshConfig {
         if self.issuer_pubkey.is_some() {
             features |= FEATURE_INVITE_ONLY;
         }
+        if self.lookups.tailscale {
+            features |= FEATURE_TAILSCALE;
+        }
         if features != 0 {
             buffer.push(features);
             // Fixed field order so the encoding is canonical: password verifier
@@ -566,11 +611,18 @@ impl TryFrom<&[u8]> for MeshConfig {
     /// (no trailing slack within the length-delimited region we were given).
     ///
     /// # Errors
-    /// # Errors
     /// A [`ConfigError::Truncated`] when the bytes end before a field, or
     /// [`ConfigError::Invalid`] for a non-canonical or unknown feature byte or trailing
     /// bytes. A [`ConfigError::Source`] when a nested field does not decode.
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Self::decode(bytes, KNOWN_FEATURES)
+    }
+}
+
+impl MeshConfig {
+    /// Decode a config region that may carry only the `known` feature bits. A build
+    /// knows [`KNOWN_FEATURES`]; a test names an older set to read an id as that build does.
+    fn decode(bytes: &[u8], known: u8) -> Result<Self, ConfigError> {
         let mut position = 0;
         let lookups = LookupOpts::decode_from(bytes, &mut position)?;
         let transport_byte = *bytes.get(position).ok_or(ConfigError::Truncated(
@@ -578,12 +630,12 @@ impl TryFrom<&[u8]> for MeshConfig {
         ))?;
         position += 1;
         let transport = TransportPolicy::try_from(transport_byte)?;
-        let (password, issuer_pubkey) = if position == bytes.len() {
-            (None, None)
+        let features = if position == bytes.len() {
+            0
         } else {
             let features = bytes[position];
             position += 1;
-            if features & !KNOWN_FEATURES != 0 {
+            if features & !known != 0 {
                 return Err(ConfigError::Invalid(format!(
                     "unsupported mesh feature flags {features:#04x} — upgrade to a newer build"
                 )));
@@ -596,35 +648,43 @@ impl TryFrom<&[u8]> for MeshConfig {
                     "non-canonical mesh config: zero feature flags".to_owned(),
                 ));
             }
-            let password = if features & FEATURE_PASSWORD != 0 {
-                let end = position
-                    .checked_add(PASSWORD_VERIFIER_LEN)
-                    .ok_or(ConfigError::Truncated("password verifier length overflow"))?;
-                let raw = bytes
-                    .get(position..end)
-                    .ok_or(ConfigError::Truncated("truncated password verifier"))?;
-                position = end;
-                let mut verifier = [0u8; PASSWORD_VERIFIER_LEN];
-                verifier.copy_from_slice(raw);
-                Some(verifier)
-            } else {
-                None
-            };
-            let issuer_pubkey = if features & FEATURE_INVITE_ONLY != 0 {
-                let end = position
-                    .checked_add(ISSUER_PUBKEY_LEN)
-                    .ok_or(ConfigError::Truncated("issuer pubkey length overflow"))?;
-                let raw = bytes
-                    .get(position..end)
-                    .ok_or(ConfigError::Truncated("truncated issuer pubkey"))?;
-                position = end;
-                let mut pubkey = [0u8; ISSUER_PUBKEY_LEN];
-                pubkey.copy_from_slice(raw);
-                Some(pubkey)
-            } else {
-                None
-            };
-            (password, issuer_pubkey)
+            features
+        };
+        if (features & FEATURE_TAILSCALE != 0) != lookups.tailscale {
+            // The lookup bit and the feature bit name one fact, so an id that
+            // names it once re-encodes to other bytes and another topic.
+            return Err(ConfigError::Invalid(
+                "non-canonical mesh config: the tailscale lookup and the tailscale feature disagree"
+                    .to_owned(),
+            ));
+        }
+        let password = if features & FEATURE_PASSWORD != 0 {
+            let end = position
+                .checked_add(PASSWORD_VERIFIER_LEN)
+                .ok_or(ConfigError::Truncated("password verifier length overflow"))?;
+            let raw = bytes
+                .get(position..end)
+                .ok_or(ConfigError::Truncated("truncated password verifier"))?;
+            position = end;
+            let mut verifier = [0u8; PASSWORD_VERIFIER_LEN];
+            verifier.copy_from_slice(raw);
+            Some(verifier)
+        } else {
+            None
+        };
+        let issuer_pubkey = if features & FEATURE_INVITE_ONLY != 0 {
+            let end = position
+                .checked_add(ISSUER_PUBKEY_LEN)
+                .ok_or(ConfigError::Truncated("issuer pubkey length overflow"))?;
+            let raw = bytes
+                .get(position..end)
+                .ok_or(ConfigError::Truncated("truncated issuer pubkey"))?;
+            position = end;
+            let mut pubkey = [0u8; ISSUER_PUBKEY_LEN];
+            pubkey.copy_from_slice(raw);
+            Some(pubkey)
+        } else {
+            None
         };
         if position != bytes.len() {
             return Err(ConfigError::Invalid(
@@ -858,10 +918,12 @@ pub enum Lookup {
     /// Rendezvous through a relay server. A lookup only: whether the relay
     /// may also carry payload is the transport policy's call.
     Relay,
+    /// The tailnet: peers of the same Tailscale network.
+    Tailscale,
 }
 
 impl Lookup {
-    const NAMES: &[&str] = &["mdns", "dht", "relay"];
+    const NAMES: &[&str] = &["mdns", "dht", "relay", "tailscale"];
 
     /// The name the list spells this lookup by.
     #[must_use]
@@ -870,6 +932,7 @@ impl Lookup {
             Self::Mdns => "mdns",
             Self::Dht => "dht",
             Self::Relay => "relay",
+            Self::Tailscale => "tailscale",
         }
     }
 }
@@ -882,6 +945,7 @@ impl FromStr for Lookup {
             "mdns" => Ok(Self::Mdns),
             "dht" => Ok(Self::Dht),
             "relay" => Ok(Self::Relay),
+            "tailscale" => Ok(Self::Tailscale),
             other => Err(ChoiceError::new("lookup", other, Self::NAMES)),
         }
     }
@@ -894,7 +958,7 @@ impl fmt::Display for Lookup {
 }
 
 /// The lookups a create selected, before they become the [`LookupOpts`] in
-/// the id. `mdns`/`dht` are address-lookups; `relay_lookup` is the
+/// the id. `mdns`/`dht`/`tailscale` are address-lookups; `relay_lookup` is the
 /// rendezvous through a relay, bare or with a custom ladder.
 ///
 /// # Examples
@@ -915,6 +979,8 @@ pub struct LookupSet {
     pub mdns: bool,
     /// Whether peers are found on the mainline DHT.
     pub dht: bool,
+    /// Whether peers are found on the same tailnet.
+    pub tailscale: bool,
     /// How the relay is used to find peers.
     pub relay_lookup: RelaySelection,
 }
@@ -945,6 +1011,7 @@ impl LookupSet {
         Ok(Self {
             mdns: lookups.contains(&Lookup::Mdns),
             dht: lookups.contains(&Lookup::Dht),
+            tailscale: lookups.contains(&Lookup::Tailscale),
             relay_lookup,
         })
     }
@@ -955,7 +1022,7 @@ impl LookupSet {
     /// of the rule.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.mdns || self.dht || self.relay_lookup.is_set()
+        self.mdns || self.dht || self.tailscale || self.relay_lookup.is_set()
     }
 }
 
@@ -987,6 +1054,7 @@ pub fn resolve_lookups(lookups: LookupSet) -> LookupOpts {
     LookupOpts {
         mdns: lookups.mdns,
         dht: lookups.dht,
+        tailscale: lookups.tailscale,
         relay_lookup,
     }
 }
@@ -1104,8 +1172,9 @@ impl fmt::Display for RelayLadder {
 #[cfg(test)]
 mod lookup_tests {
     use super::{
-        Lookup, LookupOpts, LookupSet, MeshConfig, RelayChoice, RelayLadder, RelaySelection,
-        Transport, TransportPolicy, resolve_lookups,
+        FEATURE_INVITE_ONLY, FEATURE_PASSWORD, FEATURE_TAILSCALE, ISSUER_PUBKEY_LEN,
+        KNOWN_FEATURES, Lookup, LookupOpts, LookupSet, MeshConfig, PASSWORD_VERIFIER_LEN,
+        RelayChoice, RelayLadder, RelaySelection, Transport, TransportPolicy, resolve_lookups,
     };
     use std::collections::HashSet;
 
@@ -1113,6 +1182,7 @@ mod lookup_tests {
         LookupSet {
             mdns,
             dht,
+            tailscale: false,
             relay_lookup,
         }
     }
@@ -1256,6 +1326,7 @@ mod lookup_tests {
             lookups: LookupOpts {
                 mdns: true,
                 dht: false,
+                tailscale: false,
                 relay_lookup: RelayChoice::Custom(vec![
                     "https://a.example"
                         .parse()
@@ -1329,6 +1400,221 @@ mod lookup_tests {
             MeshConfig::public_preset().to_bytes(),
             vec![0b0111, 0b1111],
             "a public preset without a password encodes no feature byte"
+        );
+    }
+
+    fn config_with(lookups: LookupOpts) -> MeshConfig {
+        let transport = MeshConfig::default_transport(&lookups);
+        MeshConfig::new(lookups, None, None, transport)
+    }
+
+    /// Every lookup set that an older build could mint encodes to the bytes it always did:
+    /// the flags byte, the transport byte and no feature byte.
+    #[test]
+    fn a_lookup_set_without_tailscale_keeps_its_bytes() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for mdns in [false, true] {
+            for dht in [false, true] {
+                for relay in [RelayChoice::Disabled, RelayChoice::Pinned] {
+                    let flags = u8::from(mdns)
+                        | u8::from(dht) << 1
+                        | if relay == RelayChoice::Disabled {
+                            0
+                        } else {
+                            0b0100
+                        };
+                    let config = config_with(LookupOpts::new(relay).mdns(mdns).dht(dht));
+                    let bytes = config.to_bytes();
+                    assert_eq!(
+                        bytes.len(),
+                        2,
+                        "a config without tailscale has a flags byte and a transport byte only"
+                    );
+                    assert_eq!(
+                        bytes[0], flags,
+                        "the lookup flags of mdns={mdns} dht={dht} are unchanged"
+                    );
+                    assert_eq!(
+                        MeshConfig::try_from(&bytes[..])
+                            .expect("the bytes in this test were just encoded"),
+                        config,
+                        "the config survives a round trip"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tailscale_lookup_is_bit_five_of_the_flags_and_bit_three_of_the_features() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let config = config_with(LookupOpts::loopback().tailscale(true));
+        let bytes = config.to_bytes();
+        assert_eq!(
+            bytes,
+            vec![0b1_0000, 0b0111, 0b0100],
+            "tailscale alone sets its lookup bit and its feature bit and carries no payload"
+        );
+        assert_eq!(
+            MeshConfig::try_from(&bytes[..]).expect("the bytes in this test were just encoded"),
+            config,
+            "tailscale alone survives a round trip"
+        );
+        assert!(
+            !config.lookups.is_loopback(),
+            "a mesh with tailscale on is not loopback"
+        );
+        assert_eq!(
+            config.lookups.network_label(),
+            "public",
+            "a mesh with tailscale on is labelled public"
+        );
+        assert!(
+            LookupOpts::loopback().is_loopback() && !LookupOpts::public_preset().tailscale,
+            "loopback and the public preset leave tailscale off"
+        );
+    }
+
+    #[test]
+    fn tailscale_combines_with_every_other_lookup_and_the_features() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let ladder: RelayLadder = "https://a.example"
+            .parse()
+            .expect("the literal is a valid relay ladder");
+        let relays = [
+            RelayChoice::Disabled,
+            RelayChoice::Pinned,
+            RelayChoice::Custom(ladder.as_urls().to_vec()),
+        ];
+        for mdns in [false, true] {
+            for dht in [false, true] {
+                for relay in &relays {
+                    let config = config_with(
+                        LookupOpts::new(relay.clone())
+                            .mdns(mdns)
+                            .dht(dht)
+                            .tailscale(true),
+                    );
+                    let decoded = MeshConfig::try_from(config.to_bytes().as_slice())
+                        .expect("the bytes in this test were just encoded");
+                    assert_eq!(decoded, config, "tailscale with other lookups round trips");
+                }
+            }
+        }
+        let with_features = MeshConfig {
+            password: Some([7u8; PASSWORD_VERIFIER_LEN]),
+            issuer_pubkey: Some([9u8; ISSUER_PUBKEY_LEN]),
+            ..config_with(LookupOpts::public_preset().tailscale(true))
+        };
+        let bytes = with_features.to_bytes();
+        assert_eq!(
+            MeshConfig::try_from(&bytes[..]).expect("the bytes in this test were just encoded"),
+            with_features,
+            "tailscale with a password and an invite round trips"
+        );
+    }
+
+    #[test]
+    fn a_lookup_byte_with_an_unknown_bit_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for flags in [0b10_0000u8, 0b100_0000, 0b1000_0000, 0b1011_0111] {
+            let mut position = 0;
+            let error = LookupOpts::decode_from(&[flags], &mut position)
+                .expect_err("a lookup bit that no build defines is refused, not dropped");
+            assert!(
+                error.to_string().contains("upgrade to a newer build"),
+                "got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tailscale_lookup_and_its_feature_bit_agree() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let lookup_only = [0b1_0000u8, 0b0111];
+        let lookup_error = MeshConfig::try_from(&lookup_only[..])
+            .expect_err("the lookup bit without the feature bit is refused");
+        assert!(
+            lookup_error.to_string().contains("disagree"),
+            "got: {lookup_error}"
+        );
+        let lookup_only_with_other_feature = {
+            let mut bytes = vec![0b1_0000u8, 0b0111, FEATURE_PASSWORD];
+            bytes.extend_from_slice(&[0u8; PASSWORD_VERIFIER_LEN]);
+            bytes
+        };
+        let mixed_error = MeshConfig::try_from(&lookup_only_with_other_feature[..])
+            .expect_err("the lookup bit with another feature and not its own is refused");
+        assert!(
+            mixed_error.to_string().contains("disagree"),
+            "got: {mixed_error}"
+        );
+        let feature_only = [0b0001u8, 0b0111, FEATURE_TAILSCALE];
+        let feature_error = MeshConfig::try_from(&feature_only[..])
+            .expect_err("the feature bit without the lookup bit is refused");
+        assert!(
+            feature_error.to_string().contains("disagree"),
+            "got: {feature_error}"
+        );
+    }
+
+    /// An older build knows two feature bits, so it refuses an id with tailscale loudly instead of
+    /// dropping the lookup bit and joining an empty topic.
+    #[test]
+    fn a_build_that_does_not_know_the_tailscale_feature_refuses_the_id() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let older = FEATURE_PASSWORD | FEATURE_INVITE_ONLY;
+        assert_eq!(
+            older & FEATURE_TAILSCALE,
+            0,
+            "the older set does not hold the tailscale bit"
+        );
+        let bytes = config_with(LookupOpts::loopback().tailscale(true)).to_bytes();
+        let error = MeshConfig::decode(&bytes, older)
+            .expect_err("a decoder without the tailscale feature refuses the id");
+        assert!(
+            error.to_string().contains("unsupported mesh feature flags"),
+            "got: {error}"
+        );
+        MeshConfig::decode(&bytes, KNOWN_FEATURES)
+            .expect("this build knows the tailscale feature, so the same bytes decode");
+    }
+
+    #[test]
+    fn the_lookup_list_names_tailscale() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let lookup: Lookup = "tailscale"
+            .parse()
+            .expect("tailscale is a known lookup name");
+        assert_eq!(lookup, Lookup::Tailscale, "the name parses");
+        assert_eq!(
+            lookup.to_string(),
+            "tailscale",
+            "the lookup displays as its name"
+        );
+        let set = LookupSet::choose(&[Lookup::Tailscale, Lookup::Mdns], None)
+            .expect("tailscale and mdns are a valid lookup list");
+        assert!(set.any(), "a set with tailscale names a lookup");
+        let options = resolve_lookups(set);
+        assert!(
+            options.tailscale && options.mdns && !options.dht,
+            "the options hold exactly the lookups that the list names"
+        );
+        assert!(
+            !resolve_lookups(
+                LookupSet::choose(&[Lookup::Tailscale], None)
+                    .expect("tailscale alone is a valid lookup list")
+            )
+            .is_loopback(),
+            "tailscale alone is not loopback"
+        );
+        let error = "tailscal"
+            .parse::<Lookup>()
+            .expect_err("a typo is not a lookup")
+            .to_string();
+        assert!(
+            error.contains("mdns, dht, relay, tailscale"),
+            "the error lists tailscale, got: {error}"
         );
     }
 
