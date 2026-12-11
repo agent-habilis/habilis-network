@@ -399,6 +399,9 @@ pub(crate) fn apply(update: &MembershipUpdate, key: AuthorKey, state: &mut Event
         state.peers.insert(key);
     }
     if update.returned || update.joined_new {
+        // A key that lapsed quiet and is a peer again is not lapsed: its place in the bounded set
+        // belongs to a key that is.
+        state.clock_evidence.lapsed_quiet.remove(&key);
         state.promote_stored_proof(key);
         state.apply_pending_seal_key(key, Instant::now());
         state.write_peer_count();
@@ -427,6 +430,7 @@ mod tests {
     use iroh::{EndpointId, SecretKey};
 
     use crate::util::clock::Instant;
+    use crate::util::tuning::QUIET_CAP;
 
     use super::{
         MembershipUpdate, MessageKind, PresenceSubtype, STEP_BACK_FRAMES, UnixSecs, apply, compute,
@@ -557,6 +561,33 @@ mod tests {
         assert!(
             state.peers.contains(&test_key("swift-cedar")),
             "applying a returned update puts the peer in the roster"
+        );
+    }
+
+    /// A key that lapsed quiet and is a peer again holds no place in the bounded set of the lapsed
+    /// keys. With its place held, the cap drops a key that lapsed before it, and that key leaves the
+    /// roster while the lapsed keys are not more than the cap.
+    #[test]
+    fn a_peer_that_is_back_holds_no_place_among_the_lapsed_keys() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let (oldest, back) = (test_key("oldest-lapse"), test_key("back-again"));
+        state.clock_evidence.lapsed_quiet.insert(oldest);
+        state.clock_evidence.lapsed_quiet.insert(back);
+        let update = MembershipUpdate {
+            returned: false,
+            joined_new: true,
+            stale: false,
+        };
+        apply(&update, back, &mut state);
+        // With `oldest`, the lapsed keys are now as many as the cap.
+        for index in 0..QUIET_CAP - 1 {
+            let lapsed = test_key(&format!("lapsed-{index}"));
+            state.clock_evidence.lapsed_quiet.insert(lapsed);
+        }
+        assert!(
+            state.in_roster(&oldest),
+            "a peer that is back held a place of the lapsed keys, and the cap dropped an older one"
         );
     }
 
