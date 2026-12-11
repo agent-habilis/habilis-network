@@ -1281,7 +1281,8 @@ fn fs_bindings_survive_reopening_the_store() {
         "trailing\\",
     ];
     let mut files = Vec::new();
-    for (offset, key) in keys.iter().enumerate() {
+    let numbered_keys = keys.iter().enumerate();
+    for (offset, key) in numbered_keys {
         let size = 1024 + u64::try_from(offset).expect("a small index");
         let mtime = 1_700_000_000 + i64::try_from(offset).expect("a small index");
         files.push(FileId::new((*key).to_owned(), size, mtime));

@@ -1,9 +1,8 @@
 use std::future::Future;
 use std::path::Path;
 
-use habilis_network_chunks::fs::max_read_window;
 use habilis_network_chunks::{
-    CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkSource, DiskOrigin, FileId, chunk_hash,
+    CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkSource, DiskOrigin, FileId, chunk_hash, fs as chunks_fs,
 };
 
 use std::{env, fs, path, process, time};
@@ -553,7 +552,7 @@ fn an_unknown_mtime_is_not_compared() {
 #[test]
 fn the_read_window_is_one_chunk() {
     assert_eq!(
-        max_read_window(),
+        chunks_fs::max_read_window(),
         CHUNK_BYTES,
         "the largest read window is one chunk"
     );
