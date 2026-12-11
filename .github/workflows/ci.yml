@@ -274,6 +274,7 @@ jobs:
           printf '%s\n' 'disallowed-methods = [{ path = "tokio::time::sleeeep" }]' > "$probe/clippy.toml"
           cargo clean -p $crate --target wasm32-unknown-unknown
           out=$(CLIPPY_CONF_DIR="$probe" cargo clippy --target wasm32-unknown-unknown -p $crate 2>&1 || true)
+          rm -rf "$probe"
           if ! grep -q "$dead" <<< "$out"; then
             echo "clippy did not warn about a path that names no function: has its message changed?"
             exit 1
@@ -560,7 +561,7 @@ jobs:
 
       # The root rust-toolchain.toml applies (rustup walks up from this
       # workspace), so the version lives in exactly one place, same as the root
-      # `check` job. `cache-workspaces` has to be spelled out, since it otherwise
+      # `lint` and `test` jobs. `cache-workspaces` has to be spelled out, since it otherwise
       # defaults to `rust-src-dir`, which is unset here.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -668,7 +669,7 @@ jobs:
         run: bun run typecheck
 
   # The IndexedDB backend in a real browser: the cases of idb_browser/cases.rs.
-  # `Check` only compiles them. Chrome and its chromedriver come from one Chrome
+  # `Wasm` only compiles them. Chrome and its chromedriver come from one Chrome
   # for Testing release (the Stable channel, as tasks/src/util/cdp.rs reads it),
   # so the two versions match by construction.
   idb-browser:
