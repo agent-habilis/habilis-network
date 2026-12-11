@@ -11,9 +11,12 @@
 //! nobody else can. The ephemeral key gives forward secrecy; **sender
 //! authenticity comes from the frame's Ed25519 signature**, not the box.
 //!
-//! The envelope is a small JSON object with Base58 fields, so it is a valid
-//! [`MessageBody`] (UTF-8, no control characters).
+//! The envelope is a small JSON object with Base64 fields, so it is a valid
+//! [`MessageBody`] (UTF-8, no control characters). Base64 costs a time in proportion to the length
+//! of the body, which a body of many shards needs.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use rand::RngCore;
@@ -25,6 +28,7 @@ use zeroize::Zeroizing;
 
 use super::MessageBody;
 use super::crypto::{SymmetricKey, derive_secret};
+use habilis_network_util::consts::MAX_SEALED_BODY_BYTES;
 
 /// KDF label separating the seal key from every other seed-derived secret, and
 /// the AEAD associated data (bound into the tag).
@@ -46,7 +50,7 @@ struct Sealed {
     ct: Vec<u8>,
 }
 
-/// The on-wire JSON form of a [`Sealed`] — Base58 fields keep it MessageBody-safe.
+/// The on-wire JSON form of a [`Sealed`] — Base64 fields keep it MessageBody-safe.
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     #[serde(rename = "v")]
@@ -203,20 +207,17 @@ pub fn seal_to_body(recipient_pub: &PublicKey, plaintext: &str) -> Result<Messag
     let sealed = seal(recipient_pub, plaintext.as_bytes());
     let envelope: Envelope = Envelope {
         version: ENVELOPE_VERSION.to_string(),
-        epk: bs58::encode(sealed.epk).into_string(),
-        nonce: bs58::encode(sealed.nonce).into_string(),
-        ct: bs58::encode(sealed.ct).into_string(),
+        epk: sealed_text(&sealed.epk),
+        nonce: sealed_text(&sealed.nonce),
+        ct: sealed_text(&sealed.ct),
     };
     let json = serde_json::to_string(&envelope).expect("Envelope always serializes");
     MessageBody::try_new(&json).map_err(|error| SealError::Invalid(error.to_string()))
 }
 
 /// The escaped length of the sealed body that [`seal_to_body`] makes for a plain body of `plain_len`
-/// bytes, at the longest Base58 text that each field can take.
-///
-/// A seal draws a fresh ephemeral key and nonce, and the Base58 text of one field can be a byte or
-/// two shorter or longer than the text of the next seal of the same length. A caller that checks a
-/// size needs one number, so it takes this bound.
+/// bytes. The Base64 text of a field has one length for one count of bytes, so the bound is the
+/// length itself.
 ///
 /// # Examples
 ///
@@ -232,12 +233,10 @@ pub fn seal_to_body(recipient_pub: &PublicKey, plaintext: &str) -> Result<Messag
 /// ```
 #[must_use]
 pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
-    // Base58 takes at most 1.3657 characters per byte, and 138 percent is the bound used here. The
-    // tag of the AEAD adds 16 bytes to the ciphertext. A Base58 text has no character to escape, so
-    // the escaped length is the one of the envelope with empty fields plus the length of each text.
-    // The sums saturate: a count of bytes that passes the width of a 32-bit target gives the
-    // largest bound, not a wrapped one.
-    let longest = |bytes: usize| bytes.saturating_mul(138) / 100 + 1;
+    // The tag of the AEAD adds 16 bytes to the ciphertext. A Base64 text has no character to
+    // escape, so the escaped length is the one of the envelope with empty fields plus the length
+    // of each text. The sums saturate: a count of bytes that passes the width of a 32-bit target
+    // gives the largest bound, not a wrapped one.
     let empty: Envelope = Envelope {
         version: ENVELOPE_VERSION.to_string(),
         epk: String::new(),
@@ -247,9 +246,66 @@ pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
     let body = serde_json::to_string(&empty).unwrap_or_default();
     let fixed = serde_json::to_string(&body).map_or(usize::MAX, |escaped| escaped.len());
     fixed
-        .saturating_add(longest(32))
-        .saturating_add(longest(12))
-        .saturating_add(longest(plain_len.saturating_add(16)))
+        .saturating_add(sealed_text_len(32))
+        .saturating_add(sealed_text_len(12))
+        .saturating_add(sealed_text_len(plain_len.saturating_add(16)))
+}
+
+/// The text form of sealed bytes inside a body: standard Base64 with padding. Each sealed body
+/// (the envelope of [`seal_to_body`], and the mesh-key envelope of the channel bodies) writes
+/// its bytes with this one function.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::seal_error::{sealed_bytes, sealed_text};
+///
+/// let text = sealed_text(b"sealed");
+/// assert_eq!(sealed_bytes(&text).expect("the text decodes"), b"sealed");
+/// ```
+#[must_use]
+pub fn sealed_text(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+/// The length of the text that [`sealed_text`] makes for `byte_len` bytes. The count saturates.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::seal_error::{sealed_text, sealed_text_len};
+///
+/// assert_eq!(sealed_text_len(5), sealed_text(&[0u8; 5]).len());
+/// ```
+#[must_use]
+pub fn sealed_text_len(byte_len: usize) -> usize {
+    byte_len.div_ceil(3).saturating_mul(4)
+}
+
+/// The bytes of a text that [`sealed_text`] made. The length of the text is checked before the
+/// decode, so a text above [`MAX_SEALED_BODY_BYTES`] costs no decode and no allocation.
+///
+/// # Errors
+/// A [`SealError::Invalid`] when the text is longer than [`MAX_SEALED_BODY_BYTES`], and a
+/// [`SealError::Source`] when the text is not Base64.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::seal_error::sealed_bytes;
+///
+/// assert!(sealed_bytes("not base64!").is_err());
+/// ```
+pub fn sealed_bytes(text: &str) -> Result<Vec<u8>, SealError> {
+    if text.len() > MAX_SEALED_BODY_BYTES {
+        return Err(SealError::Invalid(format!(
+            "sealed text of {} bytes is over the limit of {MAX_SEALED_BODY_BYTES}",
+            text.len()
+        )));
+    }
+    STANDARD
+        .decode(text)
+        .map_err(SealError::with_step("invalid Base64"))
 }
 
 /// Open a sealed directed `body` with our static X25519 secret, recovering the
@@ -284,19 +340,18 @@ pub fn unseal_from_body(
         decode_array(&envelope.epk).map_err(SealError::with_step("bad ephemeral key"))?;
     let nonce: [u8; 12] =
         decode_array(&envelope.nonce).map_err(SealError::with_step("bad nonce"))?;
-    let ct = bs58::decode(&envelope.ct)
-        .into_vec()
-        .map_err(SealError::with_step("bad ciphertext"))?;
+    let ct = sealed_bytes(&envelope.ct).map_err(SealError::with_step("bad ciphertext"))?;
     let plaintext = unseal(our_secret, &Sealed { epk, nonce, ct })?;
     String::from_utf8(plaintext)
         .map_err(SealError::with_step("decrypted payload is not valid UTF-8"))
 }
 
 fn decode_array<const N: usize>(encoded: &str) -> Result<[u8; N], SealError> {
-    let bytes = bs58::decode(encoded)
-        .into_vec()
-        .map_err(SealError::with_step("invalid Base58"))?;
-    bytes
+    // The text of `N` bytes has one length, so a text of another length costs no decode.
+    if encoded.len() != sealed_text_len(N) {
+        return Err(SealError::Invalid(format!("expected {N} bytes")));
+    }
+    sealed_bytes(encoded)?
         .try_into()
         .map_err(|_| SealError::Invalid(format!("expected {N} bytes")))
 }
@@ -394,8 +449,9 @@ pub fn open_symmetric(key: &SymmetricKey, blob: &[u8]) -> Result<Vec<u8>, SealEr
 #[cfg(test)]
 mod tests {
     use super::{
-        ENVELOPE_VERSION, Envelope, SEAL_SYMMETRIC_OVERHEAD, open_symmetric, seal_symmetric,
-        seal_to_body, sealed_to_body_len_bound, unseal_from_body,
+        ENVELOPE_VERSION, Envelope, MAX_SEALED_BODY_BYTES, SEAL_SYMMETRIC_OVERHEAD, SealError,
+        open_symmetric, seal_symmetric, seal_to_body, sealed_bytes, sealed_text,
+        sealed_to_body_len_bound, unseal_from_body,
     };
     use crate::crypto::SymmetricKey;
     use x25519_dalek::{PublicKey, StaticSecret};
@@ -404,15 +460,14 @@ mod tests {
         SymmetricKey::from([byte; 32])
     }
 
-    /// The bound of the sealed length does not overflow, whatever the plain length: on a 32-bit
-    /// target the product by 138 passes `usize::MAX` above about 31 MB, and a debug build panics. It
-    /// is the same number as the length of the text that it stands for, for every length that a
-    /// string can be built for, and it never falls when the plain length grows.
+    /// The bound of the sealed length does not overflow, whatever the plain length. It is the same
+    /// number as the length of the text that it stands for, for every length that a string can be
+    /// built for, and it never falls when the plain length grows.
     #[test]
     fn the_directed_length_bound_does_not_overflow_and_equals_the_built_text() {
         let _guard = ::habilis_network_test_tracing::init();
         let built = |plain_len: usize| {
-            let longest = |bytes: usize| "1".repeat(bytes * 138 / 100 + 1);
+            let longest = |bytes: usize| sealed_text(&vec![0u8; bytes]);
             let envelope = Envelope {
                 version: ENVELOPE_VERSION.to_string(),
                 epk: longest(32),
@@ -435,6 +490,62 @@ mod tests {
         assert!(
             huge >= sealed_to_body_len_bound(70_000),
             "the bound fell for a longer plain body"
+        );
+    }
+
+    /// The sealed bytes of a body are Base64 text, whose cost is in proportion to its length. The
+    /// Base58 of a body costs the square of the length: 128 `KiB` took 17 s to seal on the event loop.
+    /// The text is pinned by its alphabet and its length, and a body of 128 `KiB` round trips.
+    #[test]
+    fn a_directed_body_of_128_kib_is_sealed_as_base64_and_round_trips() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (secret, public) = keypair(5);
+        let plain = "a".repeat(128 * 1024);
+        let body = seal_to_body(&public, &plain).expect("a body sealed to a peer");
+        let envelope: Envelope = serde_json::from_str(body.as_str()).expect("an envelope");
+        for (field, bytes) in [
+            (&envelope.epk, 32),
+            (&envelope.nonce, 12),
+            (&envelope.ct, plain.len() + 16),
+        ] {
+            assert_eq!(
+                field.len(),
+                bytes.div_ceil(3) * 4,
+                "a field of {bytes} bytes is not Base64 text with padding"
+            );
+            let in_alphabet = |byte: u8| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte);
+            assert!(
+                field.bytes().all(in_alphabet),
+                "a field has a character outside the Base64 alphabet"
+            );
+        }
+        let escaped = serde_json::to_string(body.as_str()).expect("a string");
+        assert_eq!(
+            escaped.len(),
+            sealed_to_body_len_bound(plain.len()),
+            "the bound is not the escaped length of the sealed body"
+        );
+        assert_eq!(
+            unseal_from_body(&secret, &body).expect("the body opens"),
+            plain,
+            "a sealed body of 128 KiB does not round trip"
+        );
+    }
+
+    /// A sealed text above the limit is refused by its length, before the decode. The text here is
+    /// valid Base64, so a decode would give its bytes.
+    #[test]
+    fn a_sealed_text_above_the_limit_is_refused_before_the_decode() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let at_limit = "A".repeat(MAX_SEALED_BODY_BYTES);
+        assert!(
+            sealed_bytes(&at_limit).is_ok(),
+            "a text at the limit is decoded"
+        );
+        let above = "A".repeat(MAX_SEALED_BODY_BYTES + 4);
+        assert!(
+            matches!(sealed_bytes(&above), Err(SealError::Invalid(_))),
+            "a text above the limit was decoded"
         );
     }
 
@@ -524,9 +635,9 @@ mod tests {
         let body = crate::MessageBody::try_new(
             concat!(
                 r#"{"v":"x25519-chacha20poly1305/1","#,
-                r#""epk":"EuHtd9yCn95edmJqLKFeyXeoPw9nPzp1HTwdJEWEw9YL","#,
-                r#""n":"AtaLN3mCmEyUj5ur","#,
-                r#""ct":"79cUk28wvxuqaGBndLf5927gRbiTXuUAaSgPKp2Sho86SQcf1iSKCvXJnj9gvLrpDjSoUarapYeiR"}"#,
+                r#""epk":"zo060cy2M+x7cMF4FKXHbs0CloUFDTRHRboFhw5YfVk=","#,
+                r#""n":"CQkJCQkJCQkJCQkJ","#,
+                r#""ct":"4wmFaOkmQsqDUOC0TO19Rcn9uwOjLrhXyzcsctzUwNCR+B0vWFWKX5pBIIqKDYu59HSKdavRkb4="}"#,
             ),
         )
         .expect("the JSON built in this test is a valid message body");
@@ -557,7 +668,7 @@ mod tests {
         let (secret, public) = keypair(3);
         let body = seal_to_body(&public, "the quick brown fox")
             .expect("the literal plaintext is valid input to seal");
-        // Flip the last Base58 char of the `ct` field.
+        // Change the last character of the `ct` field.
         let mut json: serde_json::Value =
             serde_json::from_str(body.as_str()).expect("the body text in this test is valid JSON");
         let ct = json["ct"]
