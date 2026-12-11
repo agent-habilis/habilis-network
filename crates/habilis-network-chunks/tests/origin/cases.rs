@@ -531,7 +531,8 @@ fn an_unknown_mtime_is_not_compared() {
     let origin = DiskOrigin::new();
 
     block_on(async {
-        let unknown = FileId::new(path.display().to_string(), bytes.len() as u64, 0);
+        let size: u64 = u64::try_from(bytes.len()).expect("a file length fits in u64");
+        let unknown = FileId::new(path.display().to_string(), size, 0);
         let root = origin.adopt(&unknown, &path).expect("adopt");
 
         set_mtime(&path, 1_000_000_000);

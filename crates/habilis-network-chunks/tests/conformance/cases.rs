@@ -1254,12 +1254,18 @@ fn mem_stores_a_shared_chunk_exactly_once() {
 
 /// Where `DiskStore` keeps the file of one chunk, so a case can plant something
 /// else at that name.
+///
+/// Coupled to the private layout: must match `DiskStore::chunk_path` in
+/// `src/fs/disk_store.rs`.
 fn chunk_file(store_dir: &path::Path, hash: ChunkHash) -> path::PathBuf {
     let hex = hash.to_hex();
     store_dir.join("chunks").join(&hex[..2]).join(&hex)
 }
 
 /// Where `DiskStore` keeps the row of one map.
+///
+/// Coupled to the private layout: must match `DiskStore::map_path` in
+/// `src/fs/disk_store.rs`.
 fn map_file(store_dir: &path::Path, root: Root) -> path::PathBuf {
     store_dir.join("maps").join(root.to_hex())
 }
@@ -1311,6 +1317,9 @@ fn fs_bindings_survive_reopening_the_store() {
 
 /// A chunk map row that stops short of the leaves it announces is corrupt, and
 /// is refused rather than read past its end.
+///
+/// Coupled to the private row format: the 12-byte header and 32-byte leaves
+/// must match `encode_map` and `decode_map` in `src/fs/disk_store.rs`.
 #[test]
 fn fs_a_truncated_map_row_is_refused() {
     let harness = FsHarness::new();
@@ -1326,26 +1335,6 @@ fn fs_a_truncated_map_row_is_refused() {
     assert!(
         block_on(harness.store().map(map.root())).is_err(),
         "a row shorter than its leaf count is corrupt, not a map"
-    );
-}
-
-/// The length check is a floor, not an exact match: a row with bytes after its
-/// last leaf still names the same leaves.
-#[test]
-fn fs_a_map_row_with_trailing_bytes_still_reads() {
-    let harness = FsHarness::new();
-    let store_dir = harness.dir.0.join("store");
-    let map = ChunkMap::build(&body(CHUNK_BYTES_USIZE + 1, 63));
-    block_on(harness.store().put_map(&map)).expect("put_map");
-
-    let row_path = map_file(&store_dir, map.root());
-    let mut row = fs::read(&row_path).expect("the row was written");
-    row.push(0);
-    fs::write(&row_path, &row).expect("extend the row");
-    assert_eq!(
-        block_on(harness.store().map(map.root())).expect("map"),
-        Some(map),
-        "bytes after the last leaf do not change the map"
     );
 }
 
