@@ -13,8 +13,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: Check
+  # The split of the old `Check` job (35 steps in one serial job) into four that run side by
+  # side. `lint` is everything that reads the host build without running a test: format,
+  # advisories, clippy, the style scripts, doc links and the check matrix. `wasm` is the wasm32
+  # half, `test` runs the workspace tests, and `test-features` runs the test rows that need a
+  # feature set the workspace run does not have. Each has its own cache key.
+  #
+  # A branch protection rule that names the old `Check` job as required must name these four.
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
 
     steps:
@@ -24,13 +31,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
 
       # Reads rust-toolchain.toml — do not duplicate the version here.
-      # The extra target is for `habilis-network-chunks`, whose IndexedDB backend
-      # only exists on wasm32 and would otherwise compile nowhere.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          target: wasm32-unknown-unknown
 
+      # One cache per job (`shared-key`): the jobs build different things, and sharing one key
+      # would make each of them overwrite the cache of the others.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint
 
       - name: Format
         run: cargo fmt --check
@@ -57,10 +64,7 @@ jobs:
       - name: Omitted patterns
         env:
           RUSTFLAGS: -Zcrate-attr=feature(non_exhaustive_omitted_patterns_lint) -D non_exhaustive_omitted_patterns
-        run: |
-          cargo check --workspace --all-targets
-          cargo check --target wasm32-unknown-unknown -p habilis-network-bench-wasm
-          cargo check --target wasm32-unknown-unknown -p habilis-network-chunks --test idb_browser --test origin --test conformance
+        run: cargo check --workspace --all-targets
 
       # The rules of the Rust style guide that no lint checks (issue #29).
       - name: Style rules without a lint
@@ -145,6 +149,41 @@ jobs:
 
       - name: Clippy (webrtc, native backend)
         run: cargo clippy -p habilis-network-iroh-webrtc-transport --features native,bench --all-targets -- -D warnings
+
+      # `--all-targets` is what the plain Clippy step above has and the
+      # `--all-features` check step lacks, so the `mesh` feature's e2e suites
+      # (~1,100 lines under tasks/src/e2e/) are compiled by CI but never linted.
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  wasm:
+    name: Wasm
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Reads rust-toolchain.toml — do not duplicate the version here.
+      # The extra target is for `habilis-network-chunks`, whose IndexedDB backend
+      # only exists on wasm32 and would otherwise compile nowhere.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-unknown-unknown
+
+      # One cache per job (`shared-key`): the jobs build different things, and sharing one key
+      # would make each of them overwrite the cache of the others.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm
+
+      # The wasm32 half of the omitted-patterns check: the same flags, on the crates that only
+      # build for wasm32 (see the step of the same name in the `lint` job).
+      - name: Omitted patterns (wasm32)
+        env:
+          RUSTFLAGS: -Zcrate-attr=feature(non_exhaustive_omitted_patterns_lint) -D non_exhaustive_omitted_patterns
+        run: |
+          cargo check --target wasm32-unknown-unknown -p habilis-network-bench-wasm
+          cargo check --target wasm32-unknown-unknown -p habilis-network-chunks --test idb_browser --test origin --test conformance
 
       # Six crates are reachable on wasm32 and nowhere else, and between them
       # that is a substantial amount of code no other job compiles:
@@ -241,6 +280,22 @@ jobs:
             exit 1
           fi
 
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Reads rust-toolchain.toml — do not duplicate the version here.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      # One cache per job (`shared-key`): the jobs build different things, and sharing one key
+      # would make each of them overwrite the cache of the others.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+
       # Runs habilis-network-stream's integration tests too, relay and WebRTC-only ones
       # included, on purpose: they are the only CI proof of the stream's
       # direct-path gate. habilis-network-stream's dev-dependency turns on
@@ -313,7 +368,23 @@ jobs:
           done < <(cat "$logs"/*.result)
           exit $status
 
-      # Not covered by `--workspace` above: `blob` is off by default, so its
+  test-features:
+    name: Test (features)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Reads rust-toolchain.toml — do not duplicate the version here.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      # One cache per job (`shared-key`): the jobs build different things, and sharing one key
+      # would make each of them overwrite the cache of the others.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-features
+
+      # Not covered by the `--workspace` run of the `test` job: `blob` is off by default, so its
       # ticket round-trips and the loopback offload→fetch test never run there.
       # `RUST_LOG` is one filter for the whole test binary, and a test that fails prints the lines it
       # captured. The beacon and relay lines are the trace of the `Another endpoint connected with
@@ -325,7 +396,7 @@ jobs:
           RUST_LOG: habilis_network::beacon=debug,iroh::socket::transports::relay=debug,iroh_relay=debug
         run: cargo test -p habilis-network --features blob
 
-      # Not covered by `Test` above: these relay follower tests are ignored, because
+      # Not covered by the `test` job: these relay follower tests are ignored, because
       # each waits 20-60 s for real relay timers. a_peer_on_a_healthy_rung_without_qad_is_not_evicted
       # is the CI proof of the fix in the iroh fork (agent-habilis/iroh#7): an
       # incremental net report must measure a relay with no QUIC address discovery,
@@ -349,20 +420,20 @@ jobs:
           lookup::relay::tests::a_peer_endpoint_moves_to_the_next_rung_when_its_rung_dies
           lookup::relay::tests::the_old_relay_connection_of_a_beacon_that_moved_in_place_closes_when_idle
 
-      # Not covered by `--workspace` above: the loopback suite is behind
+      # Not covered by the `--workspace` run of the `test` job: the loopback suite is behind
       # `required-features = ["native"]`, so a default-feature test run skips
       # it. It stands up two real endpoints and completes a QUIC handshake over
       # a str0m data channel, offline via `IceConfig::host_only()`.
       - name: Test (webrtc, native backend)
         run: cargo test -p habilis-network-iroh-webrtc-transport --features native
 
-      # Not covered by `--workspace` above: the runner's page helpers, and
+      # Not covered by the `--workspace` run of the `test` job: the runner's page helpers, and
       # their tests, are behind the `mesh` and `bench` features, and `bench`
       # is the lighter of the two.
       - name: Test (tasks, bench)
         run: cargo test -p tasks --features bench
 
-      # `Test` above already runs the relay-policy proofs
+      # The `test` job already runs the relay-policy proofs
       # (`tests/relay_lookup_only_*.rs`, `tests/mesh_transport_lists.rs`):
       # habilis-network-stream's dev-dependency on habilis-network
       # (`crates/habilis-network-stream/Cargo.toml`) turns on `iroh-test-utils`, and cargo
@@ -370,12 +441,6 @@ jobs:
       # that help, so they cannot rot if habilis-network-stream drops the feature.
       - name: Check (relay-policy tests compile)
         run: cargo test -p habilis-network --features iroh-test-utils --all-targets --no-run
-
-      # `--all-targets` is what the plain Clippy step above has and the
-      # `--all-features` check step lacks, so the `mesh` feature's e2e suites
-      # (~1,100 lines under tasks/src/e2e/) are compiled by CI but never linted.
-      - name: Clippy (all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   # The TypeScript half of the workspace — `packages/*` and `examples/chat/*`.
   # Nothing ran it before: the only other Bun steps live in `light-cycles (web)`
