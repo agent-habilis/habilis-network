@@ -976,8 +976,9 @@ mod tests {
         Nickname::try_new(&nick).expect("32 characters is a valid nickname");
         let mut field: [c_char; NICK_CAP] = [0; NICK_CAP];
         write_nick(&mut field, &nick);
-        // SAFETY: `write_nick` NUL-terminates the field.
-        let written = unsafe { CStr::from_ptr(field.as_ptr()) };
+        let bytes = field.map(|byte| byte.to_ne_bytes()[0]);
+        let written =
+            CStr::from_bytes_until_nul(&bytes).expect("write_nick ends the field with a NUL");
         assert_eq!(
             written.to_str(),
             Ok("\u{1F600}".repeat(15).as_str()),
