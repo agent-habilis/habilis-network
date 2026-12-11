@@ -17,8 +17,8 @@ the other.
   key proved (a client with no member key) can be used by two members, and it is refused only
   while two of them are there. `habilis_network_msg_send_to_key` names the member itself: it takes
   the 64 lowercase hex digits of the key that `habilis_network_msg_recv` gave in
-  `habilis_network_msg.key`. The struct has 144 bytes and no size field. A caller built with an
-  older header must be rebuilt.
+  `habilis_network_msg.key`. The struct has 208 bytes and no size field. The `nick` field holds
+  each valid nickname whole (128 bytes at most, and the NUL).
 - Buffers are sized by asking: pass a NULL buffer to get the length, then
   call again with one that fits.
 - A handle belongs to one thread. Distinct handles are independent.

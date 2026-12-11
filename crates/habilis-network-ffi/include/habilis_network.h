@@ -81,20 +81,16 @@ typedef struct {
  * habilis_network_msg_send_to_key() sends to it.
  *
  * The struct has no size field: the caller allocates it with this header. It has
- * 144 bytes and alignment 8 on a 64-bit target (140 bytes with a 4-byte size_t):
+ * 208 bytes and alignment 8 on a 64-bit target (204 bytes with a 4-byte size_t):
  *
- *   offset   0  char nick[64]   the author's nickname, cut to 63 bytes at a character boundary
- *   offset  64  char key[65]    64 lowercase hex digits and the NUL
- *   offset 129  3 bytes of padding
- *   offset 132  int directed
- *   offset 136  size_t len
- *
- * This layout replaced one of 80 bytes that had no key (nick at 0, directed at 64,
- * len at 72). Every caller built with the old header must be rebuilt: an old
- * caller allocates 80 bytes, and habilis_network_msg_recv() writes 144.
+ *   offset   0  char nick[129]  the author's nickname, whole: a nickname has 128 bytes at most
+ *   offset 129  char key[65]    64 lowercase hex digits and the NUL
+ *   offset 194  2 bytes of padding
+ *   offset 196  int directed
+ *   offset 200  size_t len
  */
 typedef struct {
-  char nick[64];
+  char nick[129];
   char key[65];
   int directed;   /* 1 = addressed to us specifically, 0 = broadcast */
   size_t len;

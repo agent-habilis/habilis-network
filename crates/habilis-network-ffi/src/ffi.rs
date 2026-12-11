@@ -38,9 +38,10 @@ pub use habilis_network_reader::HabilisNetworkReader;
 pub use habilis_network_stream_opts::HabilisNetworkStreamOpts;
 pub use habilis_network_streams::HabilisNetworkStreams;
 
-/// Capacity of [`HabilisNetworkMsg::nick`], including the NUL. A minted nickname is two
-/// short words; a longer chosen one is cut to 63 bytes at most, at a character boundary.
-const NICK_CAP: usize = 64;
+/// Capacity of [`HabilisNetworkMsg::nick`], including the NUL. A nickname has 32 characters at
+/// most, of 4 bytes at most each, so each valid nickname fits whole. A cut name would be valid
+/// UTF-8 that reads as a complete name, and it could be the nickname of another member.
+const NICK_CAP: usize = 32 * 4 + 1;
 
 /// Capacity of [`HabilisNetworkMsg::key`]: the 64 hex digits of an author key and the NUL.
 const KEY_CAP: usize = 65;
@@ -201,8 +202,9 @@ unsafe fn copy_out(text: &str, buffer: *mut c_char, cap: usize) -> c_long {
     c_long::try_from(needed).unwrap_or(c_long::MAX)
 }
 
-/// Fill `HabilisNetworkMsg::nick`. A nickname longer than the field is cut at the last character
-/// boundary that fits, so the caller always reads valid UTF-8.
+/// Fill `HabilisNetworkMsg::nick`. Each valid nickname fits whole. A text longer than the field,
+/// which is no valid nickname, is cut at the last character boundary that fits, so the write stays
+/// in the field and the caller always reads valid UTF-8.
 fn write_nick(field: &mut [c_char; NICK_CAP], nick: &str) {
     let bytes = nick.as_bytes();
     let take = nick.floor_char_boundary(NICK_CAP - 1);
@@ -969,11 +971,17 @@ mod tests {
 
     use super::{NICK_CAP, write_nick};
 
-    /// A valid nickname of 32 four-byte characters (128 bytes) must reach the C caller as valid UTF-8.
+    /// The longest valid nickname, 32 four-byte characters (128 bytes), reaches the C caller whole.
+    /// A cut name is valid UTF-8 and reads as a complete name: a reply to it with
+    /// `habilis_network_msg_send` can reach another member, whose nickname is that prefix.
     #[test]
-    fn a_long_nickname_is_cut_between_two_characters() {
+    fn the_longest_valid_nickname_reaches_the_caller_whole() {
         let nick = "\u{1F600}".repeat(32);
         Nickname::try_new(&nick).expect("32 characters is a valid nickname");
+        assert!(
+            Nickname::try_new(&"\u{1F600}".repeat(33)).is_err(),
+            "33 characters is a valid nickname, so 128 bytes is not the longest one"
+        );
         let mut field: [c_char; NICK_CAP] = [0; NICK_CAP];
         write_nick(&mut field, &nick);
         let bytes = field.map(|byte| byte.to_ne_bytes()[0]);
@@ -981,8 +989,25 @@ mod tests {
             CStr::from_bytes_until_nul(&bytes).expect("write_nick ends the field with a NUL");
         assert_eq!(
             written.to_str(),
-            Ok("\u{1F600}".repeat(15).as_str()),
-            "the nick field holds the 15 whole characters that fit 63 bytes"
+            Ok(nick.as_str()),
+            "the nick field does not hold the whole nickname"
+        );
+    }
+
+    /// A text longer than the field is no valid nickname. The write still stays in the field, and
+    /// the C caller still reads valid UTF-8: the cut is between two characters.
+    #[test]
+    fn a_text_longer_than_the_field_is_cut_between_two_characters() {
+        let nick = format!("{}ab", "\u{1F600}".repeat(32));
+        let mut field: [c_char; NICK_CAP] = [0; NICK_CAP];
+        write_nick(&mut field, &nick);
+        let bytes = field.map(|byte| byte.to_ne_bytes()[0]);
+        let written =
+            CStr::from_bytes_until_nul(&bytes).expect("write_nick ends the field with a NUL");
+        assert_eq!(
+            written.to_str(),
+            Ok("\u{1F600}".repeat(32).as_str()),
+            "the nick field holds the 32 whole characters that fit 128 bytes"
         );
     }
 }
