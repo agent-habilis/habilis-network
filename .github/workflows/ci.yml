@@ -247,8 +247,71 @@ jobs:
       # `iroh-test-utils`, so habilis-network's relay-policy proofs run here as well.
       # It also runs the binaries-only end to end
       # (habilis-network-stream-cli/tests/binary.rs); the browser one is e2e.yml.
+      #
+      # The binaries run four at a time, not one after another: the suites wait on real timers and
+      # relays, so a serial `cargo test --workspace` took 1553 s of which the compile was 209 s.
+      # Measured on 106 binaries, five runs each: 4 at a time 380-406 s and no failure, 8 at a time
+      # 227-313 s and two runs failed a test on a relay `Ping timeout` WARN (the test-tracing guard
+      # fails a test on any WARN), so 4 it is. `cargo task test` does the same in Rust
+      # (tasks/src/gate/parallel_test.rs): keep the two in step, including the START_FIRST names.
+      - name: Test (build)
+        run: cargo test --workspace --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+
       - name: Test
-        run: cargo test --workspace
+        env:
+          TEST_JOBS: 4
+        run: |
+          set -uo pipefail
+          logs="$RUNNER_TEMP/test-logs"
+          rm -rf "$logs"
+          mkdir -p "$logs"
+          export logs
+          # Every test executable and the manifest of its package, from the build above: a new test
+          # file is run without a list to edit. `cargo test` runs a binary in its package dir with
+          # CARGO_MANIFEST_DIR set, so each one here does the same.
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
+                 | [.executable, .manifest_path] | @tsv' "$RUNNER_TEMP/build.json" | sort -u > "$logs/list.tsv"
+          if [ ! -s "$logs/list.tsv" ]; then
+            echo "::error::cargo built no test binaries"
+            exit 1
+          fi
+          # The binaries that hold a test of 100 s or more start first; a binary that starts last
+          # stretches the whole run. The doctests (cargo compiles them as it runs them) go last.
+          heavy='webrtc_full_roster_loopback|underlay_above_cap_loopback|rendezvous_release_loopback|mesh_transport_lists|relay_lookup_only_refusal'
+          {
+            awk -F'\t' -v re="/($heavy)-[0-9a-f]+\$" '{ print (($1 ~ re) ? 0 : 1) "\t" $0 }' "$logs/list.tsv" \
+              | sort -s -k1,1 | cut -f2-
+            printf 'doctests\t-\n'
+          } > "$logs/order.tsv"
+          echo "Running $(($(wc -l < "$logs/order.tsv") - 1)) test binaries and the doctests, $TEST_JOBS at a time"
+          run_one() {
+            exe=$1
+            manifest=$2
+            start=$SECONDS
+            if [ "$exe" = doctests ]; then
+              name=doctests
+              cargo test --workspace --doc > "$logs/$name.log" 2>&1
+            else
+              name=$(basename "$exe")
+              dir=$(dirname "$manifest")
+              (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" > "$logs/$name.log" 2>&1)
+            fi
+            echo "$? $((SECONDS - start)) $name" > "$logs/$name.result"
+          }
+          export -f run_one
+          xargs -P "$TEST_JOBS" -L1 bash -c 'run_one "$0" "$1"' < "$logs/order.tsv"
+          # One line per binary, slowest first, then the log of each one that failed.
+          cat "$logs"/*.result | sort -k2,2nr | awk '{ printf "%-7s %5ss  %s\n", ($1 == 0 ? "passed" : "FAILED"), $2, $3 }'
+          status=0
+          while read -r code seconds name; do
+            if [ "$code" -ne 0 ]; then
+              status=1
+              echo "::group::FAILED $name"
+              cat "$logs/$name.log"
+              echo "::endgroup::"
+            fi
+          done < <(cat "$logs"/*.result)
+          exit $status
 
       # Not covered by `--workspace` above: `blob` is off by default, so its
       # ticket round-trips and the loopback offload→fetch test never run there.

@@ -13,10 +13,12 @@
 //! description of what a crate needs.
 
 pub(crate) use kind::Kind;
+pub(crate) use parallel_test::ParallelTest;
 pub(crate) use scope::Scope;
 pub(crate) use step::Step;
 
 mod kind;
+mod parallel_test;
 mod scope;
 mod step;
 

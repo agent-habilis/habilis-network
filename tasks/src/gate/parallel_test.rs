@@ -1,0 +1,399 @@
+//! Running the test binaries of a `cargo test` row concurrently.
+//!
+//! `cargo test` runs one test binary after another, and every binary waits for its slowest test.
+//! The suites of this workspace wait on real timers and relays, so the machine is idle for most of
+//! that wait: a measured `cargo test --workspace` took 25.9 minutes, of which the compile was 3.5
+//! and a few single tests of 100 to 240 seconds were most of the rest. This module builds once with
+//! `--no-run`, reads the executables from cargo's JSON, and runs them with a bounded number at a
+//! time, as `.github/workflows/ci.yml` does in bash.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use std::{env, error, io, thread};
+
+use crate::TaskOutcome;
+use crate::util::output;
+
+/// Binaries that start first, because each holds a test of 100 seconds or more and a binary that
+/// starts last stretches the whole run. The names are the stem of the executable, without the hash
+/// cargo appends.
+const START_FIRST: &[&str] = &[
+    "webrtc_full_roster_loopback",
+    "underlay_above_cap_loopback",
+    "rendezvous_release_loopback",
+    "mesh_transport_lists",
+    "relay_lookup_only_refusal",
+];
+
+/// Binaries that run alone, after the concurrent ones, each with the reason it cannot share the
+/// machine. A test that passes alone and flakes beside others belongs here, not in a retry.
+const RUN_ALONE: &[(&str, &str)] = &[];
+
+/// How many binaries run at once when `TASK_TEST_JOBS` does not say. Measured on 106 binaries, five
+/// runs each: 4 at a time took 380 to 406 seconds with no failure, 8 at a time took 227 to 313
+/// seconds and two of the five runs failed a test on a relay `Ping timeout` warning, which the
+/// test-tracing guard turns into a failure. Serial took 1553 seconds.
+const DEFAULT_JOBS: usize = 4;
+
+/// One test binary that cargo built.
+struct Executable {
+    path: PathBuf,
+    /// The directory of the owning package, where `cargo test` runs the binary.
+    package_dir: PathBuf,
+}
+
+impl Executable {
+    /// The file name without cargo's hash, which is what a person recognises.
+    fn name(&self) -> String {
+        let stem = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match stem.rsplit_once('-') {
+            Some((name, _hash)) => name.to_owned(),
+            None => stem,
+        }
+    }
+}
+
+/// What one binary did.
+struct Finished {
+    name: String,
+    passed: bool,
+    elapsed: Duration,
+    tests: usize,
+    output: String,
+}
+
+/// The two fields of a cargo build message that matter here.
+#[derive(serde::Deserialize)]
+struct Message {
+    reason: String,
+    profile: Option<Profile>,
+    executable: Option<PathBuf>,
+    manifest_path: Option<PathBuf>,
+    target: Option<Target>,
+}
+
+#[derive(serde::Deserialize)]
+struct Profile {
+    test: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct Target {
+    kind: Vec<String>,
+}
+
+/// What `cargo test --no-run` built.
+struct Built {
+    executables: Vec<Executable>,
+    /// Whether a library was built. Only a library has doctests, and `cargo test --doc` fails on a
+    /// package with none, as `cargo test -p tasks` shows.
+    has_library: bool,
+}
+
+/// A `cargo test` row, run with its binaries concurrent.
+pub(crate) struct ParallelTest {
+    /// The arguments after `cargo`, as [`super::Step::command`] builds them.
+    arguments: Vec<String>,
+}
+
+impl ParallelTest {
+    pub(crate) fn new(arguments: Vec<String>) -> Self {
+        Self { arguments }
+    }
+
+    /// Whether the row can be split by binary: it must not name libtest arguments (after `--`) or
+    /// ask for no run, because those belong to one cargo invocation and not to each binary.
+    pub(crate) fn applies_to(arguments: &[String]) -> bool {
+        arguments.first().is_some_and(|first| first == "test")
+            && !arguments
+                .iter()
+                .any(|argument| argument == "--" || argument == "--no-run")
+    }
+
+    /// Build once, run every binary and the doctests, and fail if any failed.
+    pub(crate) fn run(&self) -> TaskOutcome {
+        let started = Instant::now();
+        let built = self.build()?;
+        let mut executables = built.executables;
+        executables.sort_by_key(|executable| {
+            let name = executable.name();
+            (!START_FIRST.contains(&name.as_str()), name)
+        });
+        let (alone, together): (Vec<Executable>, Vec<Executable>) = executables
+            .into_iter()
+            .partition(|executable| RUN_ALONE.iter().any(|(name, _)| *name == executable.name()));
+
+        let jobs = jobs();
+        let doctests = if built.has_library {
+            " and the doctests"
+        } else {
+            ""
+        };
+        output::status(
+            "Running",
+            &format!(
+                "{} test binaries{doctests}, {jobs} at a time",
+                together.len() + alone.len()
+            ),
+        );
+        let mut finished = self.run_together(together, built.has_library, jobs);
+        for executable in alone {
+            finished.push(report(run_binary(&executable)));
+        }
+        output::status("Finished", &summary(&finished, started.elapsed()));
+
+        let failed: Vec<&str> = finished
+            .iter()
+            .filter(|binary| !binary.passed)
+            .map(|binary| binary.name.as_str())
+            .collect();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        Err(format!("test binaries failed: {}", failed.join(", ")).into())
+    }
+
+    /// `cargo test <row> --no-run`, and the executables it names.
+    fn build(&self) -> Result<Built, Box<dyn error::Error>> {
+        let build = Command::new("cargo")
+            .args(&self.arguments)
+            .args(["--no-run", "--message-format=json-render-diagnostics"])
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !build.status.success() {
+            return Err("cargo test --no-run failed".into());
+        }
+
+        let mut executables: Vec<Executable> = Vec::new();
+        let mut has_library = false;
+        for line in String::from_utf8_lossy(&build.stdout).lines() {
+            let Ok(message) = serde_json::from_str::<Message>(line) else {
+                continue;
+            };
+            if message.reason != "compiler-artifact" {
+                continue;
+            }
+            let is_test = message.profile.is_some_and(|profile| profile.test);
+            let is_library = message.target.is_some_and(|target| {
+                target
+                    .kind
+                    .iter()
+                    .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "proc-macro"))
+            });
+            let (Some(path), Some(manifest)) = (message.executable, message.manifest_path) else {
+                continue;
+            };
+            let Some(package_dir) = manifest.parent().map(PathBuf::from) else {
+                continue;
+            };
+            if is_test && !executables.iter().any(|known| known.path == path) {
+                has_library |= is_library;
+                executables.push(Executable { path, package_dir });
+            }
+        }
+        if executables.is_empty() {
+            return Err("cargo built no test binaries".into());
+        }
+        Ok(Built {
+            executables,
+            has_library,
+        })
+    }
+
+    /// Run the binaries and the doctests, `jobs` at a time, in the order given.
+    fn run_together(
+        &self,
+        executables: Vec<Executable>,
+        with_doctests: bool,
+        jobs: usize,
+    ) -> Vec<Finished> {
+        let pending: VecDeque<Executable> = executables.into();
+        let queue = Mutex::new(pending);
+        let doctests = Mutex::new(with_doctests.then(|| self.arguments.clone()));
+        let results = Mutex::new(Vec::new());
+
+        thread::scope(|scope| {
+            for _ in 0..jobs {
+                scope.spawn(|| {
+                    loop {
+                        let next = queue.lock().expect("the queue lock").pop_front();
+                        let finished = match next {
+                            Some(executable) => run_binary(&executable),
+                            None => match doctests.lock().expect("the doctest lock").take() {
+                                Some(arguments) => run_doctests(&arguments),
+                                None => return,
+                            },
+                        };
+                        results
+                            .lock()
+                            .expect("the results lock")
+                            .push(report(finished));
+                    }
+                });
+            }
+        });
+        results.into_inner().expect("the results lock")
+    }
+}
+
+/// How many binaries run at once.
+fn jobs() -> usize {
+    env::var("TASK_TEST_JOBS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or(DEFAULT_JOBS)
+}
+
+/// Run one binary where `cargo test` would, with its output kept apart from the others.
+fn run_binary(executable: &Executable) -> Finished {
+    let started = Instant::now();
+    let result = Command::new(&executable.path)
+        .current_dir(&executable.package_dir)
+        .env("CARGO_MANIFEST_DIR", &executable.package_dir)
+        .output();
+    finish(executable.name(), started, result)
+}
+
+/// `cargo test <row> --doc`: the doctests, which cargo compiles as it runs them.
+fn run_doctests(arguments: &[String]) -> Finished {
+    let started = Instant::now();
+    let result = Command::new("cargo").args(arguments).arg("--doc").output();
+    finish("doctests".to_owned(), started, result)
+}
+
+fn finish(name: String, started: Instant, result: io::Result<Output>) -> Finished {
+    let elapsed = started.elapsed();
+    match result {
+        Ok(output) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Finished {
+                name,
+                passed: output.status.success(),
+                elapsed,
+                tests: count_tests(&text),
+                output: text,
+            }
+        }
+        Err(error) => Finished {
+            name,
+            passed: false,
+            elapsed,
+            tests: 0,
+            output: format!("could not start: {error}"),
+        },
+    }
+}
+
+/// The tests a binary ran, from its `test result:` lines. A binary with doctests prints more than
+/// one.
+fn count_tests(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.starts_with("test result:"))
+        .filter_map(|line| {
+            let before = line.split("passed;").next()?;
+            let word = before.rsplit(' ').find(|word| !word.is_empty())?;
+            let count: Result<usize, _> = word.parse();
+            count.ok()
+        })
+        .sum()
+}
+
+/// Print one finished binary at once, and the output of a failed one under its line.
+fn report(finished: Finished) -> Finished {
+    let line = format!(
+        "{} ({} tests, {:.1}s)",
+        finished.name,
+        finished.tests,
+        finished.elapsed.as_secs_f64()
+    );
+    if finished.passed {
+        output::status("Passed", &line);
+    } else {
+        output::failure("FAILED", &line);
+        output::verbatim(&finished.output);
+    }
+    finished
+}
+
+fn summary(finished: &[Finished], wall: Duration) -> String {
+    let tests: usize = finished.iter().map(|binary| binary.tests).sum();
+    let busy: f64 = finished
+        .iter()
+        .map(|binary| binary.elapsed.as_secs_f64())
+        .sum();
+    let failed = finished.iter().filter(|binary| !binary.passed).count();
+    format!(
+        "{} binaries, {tests} tests, {failed} failed, {:.1}s wall, {busy:.1}s summed",
+        finished.len(),
+        wall.as_secs_f64()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{Executable, ParallelTest, count_tests};
+
+    fn arguments(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_tests_of_a_binary_are_the_sum_of_its_result_lines() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let text = "running 3 tests\n\
+                    test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n\
+                    test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+
+        assert_eq!(count_tests(text), 5);
+    }
+
+    #[test]
+    fn a_failed_result_line_still_counts_the_tests_that_passed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let text = "test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
+
+        assert_eq!(count_tests(text), 4);
+    }
+
+    #[test]
+    fn the_name_of_a_binary_drops_the_hash_cargo_appends() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let executable = Executable {
+            path: PathBuf::from("/target/debug/deps/mesh_transport_lists-2bd6acf0153be7d3"),
+            package_dir: PathBuf::from("/crates/habilis-network"),
+        };
+
+        assert_eq!(executable.name(), "mesh_transport_lists");
+    }
+
+    #[test]
+    fn a_row_with_libtest_arguments_or_no_run_stays_one_cargo_call() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(ParallelTest::applies_to(&arguments(&[
+            "test",
+            "--workspace"
+        ])));
+        assert!(!ParallelTest::applies_to(&arguments(&[
+            "test", "-p", "x", "--", "--exact"
+        ])));
+        assert!(!ParallelTest::applies_to(&arguments(&[
+            "test", "-p", "x", "--no-run"
+        ])));
+        assert!(!ParallelTest::applies_to(&arguments(&["clippy"])));
+    }
+}
