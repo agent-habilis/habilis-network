@@ -484,6 +484,36 @@ fn golden_passwordless_id_and_topic_are_pinned() {
     );
 }
 
+// The golden id and topic of a mesh with the tailscale lookup, for the fixture of the golden above.
+// It sits next to that golden, which stays as it was: an id without tailscale keeps its bytes.
+#[test]
+fn golden_tailscale_id_and_topic_are_pinned() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut config = MeshConfig::public_preset();
+    config.lookups.tailscale = true;
+    let mesh = Mesh::try_new(dummy_seed(), dummy_name(), config)
+        .expect("the fixture seed, name and tailscale config form a valid mesh");
+    assert_eq!(
+        mesh.to_string(),
+        "ygcm7i6ZRpAx9QiqJdjGx3E2QCbjyCPRi6osHncLkGVXusApZ6JEeVaM5wpaqvP",
+        "the tailscale id is pinned to its golden text"
+    );
+    let topic =
+        crypto::derive_topic_id(Keying::Wire(mesh.seed()), mesh.name(), &mesh.config_bytes());
+    assert_eq!(
+        format!("{topic:?}"),
+        "TopicId(03bfd017a2461f7123e44d69a44aa9fd22f89932dea070f97f95f50934cbfc22)",
+        "the tailscale topic is pinned to its golden text"
+    );
+    let plain = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::public_preset())
+        .expect("the fixture seed, name and public config form a valid mesh");
+    assert_ne!(
+        mesh.to_string(),
+        plain.to_string(),
+        "tailscale on derives another id"
+    );
+}
+
 // The golden derivations of a passworded mesh, for a fixed seed and password. They equal what the
 // code before the newtype refactor (795c4f88) gives: the password key replaces the seed in every
 // derivation, and none of the outputs moved.
@@ -766,7 +796,7 @@ mod prop {
         bool as arb_bool, prop_assert, prop_assert_eq, prop_assert_ne, prop_assume, proptest,
     };
 
-    use super::{Mesh, MeshConfig, MeshName, SEED_LEN};
+    use super::{Mesh, MeshConfig, MeshName, RelayChoice, SEED_LEN};
     use crate::crypto::Seed;
 
     use crate::proptest_support;
@@ -782,15 +812,36 @@ mod prop {
     }
 
     fn arb_config() -> impl Strategy<Value = MeshConfig> {
-        (arb_bool::ANY, option::of(uniform16(0u8..))).prop_map(build_config)
+        (
+            arb_bool::ANY,
+            option::of(uniform16(0u8..)),
+            arb_bool::ANY,
+            arb_bool::ANY,
+        )
+            .prop_map(build_config)
     }
 
-    fn build_config((public, verifier): (bool, Option<[u8; 16]>)) -> MeshConfig {
+    /// A config of the two presets, with a password or not, tailscale on or off, and the pinned
+    /// relay swapped for a custom ladder or not.
+    fn build_config(
+        (public, verifier, tailscale, custom_ladder): (bool, Option<[u8; 16]>, bool, bool),
+    ) -> MeshConfig {
         let mut config = if public {
             MeshConfig::public_preset()
         } else {
             MeshConfig::loopback()
         };
+        if public && custom_ladder {
+            config.lookups.relay_lookup = RelayChoice::Custom(vec![
+                "https://a.example"
+                    .parse()
+                    .expect("the literal is a valid relay URL"),
+                "https://b.example"
+                    .parse()
+                    .expect("the literal is a valid relay URL"),
+            ]);
+        }
+        config.lookups.tailscale = tailscale;
         config.password = verifier;
         config
     }

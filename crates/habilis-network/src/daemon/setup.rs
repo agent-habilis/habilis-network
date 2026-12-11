@@ -693,6 +693,11 @@ fn validated_mesh_config(kind: &SetupKind) -> Result<&MeshConfig> {
     // Decode already validated a joined id; a minted config has had no check
     // yet, and an invalid one would produce an id every joiner rejects.
     mesh_config.validate()?;
+    // The id and the tickets already carry the lookup, but no lookup serves it yet: the mesh would
+    // get an empty port ladder and no rendezvous, and never meet.
+    if mesh_config.lookups.tailscale {
+        anyhow::bail!("the tailscale lookup is not implemented yet");
+    }
     Ok(mesh_config)
 }
 
@@ -3814,6 +3819,31 @@ mod tests {
     }
 
     use crate::testing::{errors_through_runtime_drop, silent_relay_rung};
+
+    // A mesh with the tailscale lookup is refused until a lookup serves it: it would never meet.
+    #[test]
+    fn a_mesh_with_the_tailscale_lookup_is_refused_until_it_is_implemented() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let options = membership::JoinOptions {
+                lookup: vec![Lookup::Tailscale],
+                ..membership::JoinOptions::default()
+            };
+            let (kind, author) = membership::resolve_kind(&options, None)
+                .expect("a create with a tailscale lookup resolves to a kind");
+            let error = super::setup_mesh(
+                kind,
+                super::SetupParams::new(author, embed::SilentSink).max_connections(8),
+            )
+            .await
+            .expect_err("a tailscale mesh is refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("the tailscale lookup is not implemented yet"),
+                "got: {error}"
+            );
+        });
+    }
 
     // The mesh policy decides multi-hop: the default list has it, a list that
     // leaves it out has none, and no flag says otherwise.

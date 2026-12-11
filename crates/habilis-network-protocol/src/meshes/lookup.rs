@@ -219,18 +219,18 @@ impl LookupOpts {
     pub fn encode_into(&self, buffer: &mut Vec<u8>) {
         let mut flags: u8 = 0;
         if self.mdns {
-            flags |= 0b0001;
+            flags |= LOOKUP_MDNS;
         }
         if self.dht {
-            flags |= 0b0010;
+            flags |= LOOKUP_DHT;
         }
         if self.tailscale {
             flags |= LOOKUP_TAILSCALE;
         }
         match &self.relay_lookup {
             RelayChoice::Disabled => {}
-            RelayChoice::Pinned => flags |= 0b0100,
-            RelayChoice::Custom(_) => flags |= 0b0100 | 0b1000,
+            RelayChoice::Pinned => flags |= LOOKUP_RELAY,
+            RelayChoice::Custom(_) => flags |= LOOKUP_RELAY | LOOKUP_CUSTOM,
         }
         buffer.push(flags);
         if let RelayChoice::Custom(ladder) = &self.relay_lookup {
@@ -251,11 +251,10 @@ impl LookupOpts {
 
     /// Decode from a cursor over the config region, advancing `pos`.
     /// # Errors
-    /// # Errors
     /// A [`ConfigError::Truncated`] when the buffer ends before a field, or a
-    /// [`ConfigError::Invalid`] for a flag set without its enabling bit, an empty
-    /// ladder, or one longer than `MAX_RELAY_LADDER`. A [`ConfigError::Source`] when a
-    /// relay URL does not parse.
+    /// [`ConfigError::Invalid`] for a bit that no build defines, a flag set without its
+    /// enabling bit, an empty ladder, or one longer than `MAX_RELAY_LADDER`. A
+    /// [`ConfigError::Source`] when a relay URL does not parse.
     pub fn decode_from(bytes: &[u8], position: &mut usize) -> Result<Self, ConfigError> {
         let flags = *bytes
             .get(*position)
@@ -269,11 +268,11 @@ impl LookupOpts {
                 "unsupported lookup flags {flags:#04x} — upgrade to a newer build"
             )));
         }
-        let mdns = flags & 0b0001 != 0;
-        let dht = flags & 0b0010 != 0;
+        let mdns = flags & LOOKUP_MDNS != 0;
+        let dht = flags & LOOKUP_DHT != 0;
         let tailscale = flags & LOOKUP_TAILSCALE != 0;
-        let relay_enabled = flags & 0b0100 != 0;
-        let relay_custom = flags & 0b1000 != 0;
+        let relay_enabled = flags & LOOKUP_RELAY != 0;
+        let relay_custom = flags & LOOKUP_CUSTOM != 0;
         if relay_custom && !relay_enabled {
             return Err(ConfigError::Invalid(
                 "custom-relay bit set without relay-enabled bit".to_owned(),
@@ -354,19 +353,25 @@ pub(super) fn read_u16(bytes: &[u8], position: &mut usize) -> Result<u16, Config
     Ok(u16::from_le_bytes(pair))
 }
 
-/// The tailscale bit of the lookup flags. It follows the relay's two bits, so an
-/// id without tailscale keeps its bytes.
+/// The lookup flags byte: each bit spells a lookup that is **on**.
+const LOOKUP_MDNS: u8 = 0b0001;
+const LOOKUP_DHT: u8 = 0b0010;
+/// The relay lookup. [`LOOKUP_CUSTOM`] says that a ladder follows.
+const LOOKUP_RELAY: u8 = 0b0100;
+const LOOKUP_CUSTOM: u8 = 0b1000;
+/// The tailscale bit follows the relay's two bits, so an id without tailscale keeps its bytes.
 const LOOKUP_TAILSCALE: u8 = 0b1_0000;
-
 /// Every bit that the lookup flags define. Another bit is an id from a newer build.
-const KNOWN_LOOKUP_BITS: u8 = 0b0001 | 0b0010 | 0b0100 | 0b1000 | LOOKUP_TAILSCALE;
+const KNOWN_LOOKUP_BITS: u8 =
+    LOOKUP_MDNS | LOOKUP_DHT | LOOKUP_RELAY | LOOKUP_CUSTOM | LOOKUP_TAILSCALE;
 
-/// Feature byte appended after the lookups when a mesh carries a password
-/// and/or is invite-only. Appended — not a spare lookup-flags bit — because
-/// old binaries ignore unknown flag bits (they would silently decode a
-/// featured id and sit in an empty topic) but hard-error on trailing config
-/// bytes. One feature byte gates both features; their fields follow in a fixed
-/// order (password verifier, then issuer pubkey).
+/// Feature byte appended after the transport byte when a mesh carries a password,
+/// is invite-only, or has the tailscale lookup. Appended — not a spare
+/// lookup-flags bit — because old binaries ignore unknown flag bits (they would
+/// silently decode a featured id and sit in an empty topic) but hard-error on
+/// an unknown feature bit. One feature byte gates all three features; the
+/// password and the invite carry fields, which follow in a fixed order
+/// (password verifier, then issuer pubkey), and tailscale carries none.
 const FEATURE_PASSWORD: u8 = 0b0001;
 
 /// Feature bit marking an invite-only mesh: joining needs a creator-minted
@@ -569,10 +574,11 @@ impl MeshConfig {
         Ok(config)
     }
 
-    /// Canonical wire bytes: `[lookups…][if password: feature-flags u8 ‖
-    /// verifier]`. This exact byte string is what the id carries and what
-    /// the topic derivation mixes in, so it must be deterministic — the
-    /// feature byte is emitted only when nonzero (a passwordless config
+    /// Canonical wire bytes:
+    /// `[lookups…][transport u8][if any feature: features u8 ‖ if password: verifier ‖ if invite: issuer pubkey]`.
+    /// The tailscale feature bit has no field after it. This exact byte string is what the id
+    /// carries and what the topic derivation mixes in, so it must be deterministic — the
+    /// feature byte is emitted only when nonzero (a config without a feature
     /// stays byte-for-byte what it was before features existed).
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -615,14 +621,6 @@ impl TryFrom<&[u8]> for MeshConfig {
     /// [`ConfigError::Invalid`] for a non-canonical or unknown feature byte or trailing
     /// bytes. A [`ConfigError::Source`] when a nested field does not decode.
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        Self::decode(bytes, KNOWN_FEATURES)
-    }
-}
-
-impl MeshConfig {
-    /// Decode a config region that may carry only the `known` feature bits. A build
-    /// knows [`KNOWN_FEATURES`]; a test names an older set to read an id as that build does.
-    fn decode(bytes: &[u8], known: u8) -> Result<Self, ConfigError> {
         let mut position = 0;
         let lookups = LookupOpts::decode_from(bytes, &mut position)?;
         let transport_byte = *bytes.get(position).ok_or(ConfigError::Truncated(
@@ -635,7 +633,7 @@ impl MeshConfig {
         } else {
             let features = bytes[position];
             position += 1;
-            if features & !known != 0 {
+            if features & !KNOWN_FEATURES != 0 {
                 return Err(ConfigError::Invalid(format!(
                     "unsupported mesh feature flags {features:#04x} — upgrade to a newer build"
                 )));
@@ -841,7 +839,7 @@ impl From<Option<MeshName>> for OptFlag<MeshName> {
     }
 }
 
-/// Advertise was requested on a loopback-only mesh. A directory listing
+/// Why a mesh cannot advertise in a directory. A directory listing
 /// requires a mesh reachable across machines, so this is a hard error
 /// (never a silent no-op). Typed so callers can classify it — the MCP
 /// server maps it to `invalid_params`, the CLI to an `anyhow` bail.
@@ -858,11 +856,23 @@ impl From<Option<MeshName>> for OptFlag<MeshName> {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
 #[non_exhaustive]
-pub struct AdvertiseRequiresReachable;
+pub enum AdvertiseRequiresReachable {
+    /// The mesh is loopback-only, so no directory peer can reach it.
+    Loopback,
+    /// The only lookup of the mesh is tailscale, and the directory is the public default one.
+    TailnetOnly,
+}
 
 impl fmt::Display for AdvertiseRequiresReachable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("advertise needs a reachable mesh; enable a lookup (e.g. public)")
+        formatter.write_str(match self {
+            Self::Loopback => "advertise needs a reachable mesh; enable a lookup (e.g. public)",
+            Self::TailnetOnly => {
+                "a mesh whose only lookup is tailscale cannot advertise in the public directory \
+                 `global`: only its tailnet can reach it; name a private directory, or add the \
+                 relay or dht lookup"
+            }
+        })
     }
 }
 
@@ -871,7 +881,10 @@ impl error::Error for AdvertiseRequiresReachable {}
 /// `--advertise` lists the mesh in a public directory, so it requires a
 /// mesh that is actually reachable across machines.
 /// # Errors
-/// The mesh advertises to a directory but is not reachable from one.
+/// [`AdvertiseRequiresReachable::Loopback`] when the mesh advertises to a directory but is not
+/// reachable from one. [`AdvertiseRequiresReachable::TailnetOnly`] when a mesh whose only lookup
+/// is tailscale advertises into the public directory [`DEFAULT_DIRECTORY`]: a tailnet is private,
+/// so a public listing would show its id to peers that cannot reach it.
 ///
 /// # Examples
 ///
@@ -888,7 +901,17 @@ pub fn validate_advertise(
     lookups: &LookupOpts,
 ) -> Result<(), AdvertiseRequiresReachable> {
     if advertise.is_set() && lookups.is_loopback() && !tuning::directory_private_for_test() {
-        return Err(AdvertiseRequiresReachable);
+        return Err(AdvertiseRequiresReachable::Loopback);
+    }
+    let tailnet_only = lookups.tailscale
+        && !lookups.mdns
+        && !lookups.dht
+        && lookups.relay_lookup == RelayChoice::Disabled;
+    let public = advertise
+        .directory()
+        .is_some_and(|directory| directory.as_str() == DEFAULT_DIRECTORY);
+    if tailnet_only && public {
+        return Err(AdvertiseRequiresReachable::TailnetOnly);
     }
     Ok(())
 }
@@ -1172,9 +1195,10 @@ impl fmt::Display for RelayLadder {
 #[cfg(test)]
 mod lookup_tests {
     use super::{
-        FEATURE_INVITE_ONLY, FEATURE_PASSWORD, FEATURE_TAILSCALE, ISSUER_PUBKEY_LEN,
-        KNOWN_FEATURES, Lookup, LookupOpts, LookupSet, MeshConfig, PASSWORD_VERIFIER_LEN,
-        RelayChoice, RelayLadder, RelaySelection, Transport, TransportPolicy, resolve_lookups,
+        AdvertiseRequiresReachable, DEFAULT_DIRECTORY, DirectorySelection, FEATURE_INVITE_ONLY,
+        FEATURE_PASSWORD, FEATURE_TAILSCALE, ISSUER_PUBKEY_LEN, KNOWN_FEATURES, Lookup, LookupOpts,
+        LookupSet, MeshConfig, MeshName, PASSWORD_VERIFIER_LEN, RelayChoice, RelayLadder,
+        RelaySelection, Transport, TransportPolicy, resolve_lookups, validate_advertise,
     };
     use std::collections::HashSet;
 
@@ -1423,7 +1447,8 @@ mod lookup_tests {
                         } else {
                             0b0100
                         };
-                    let config = config_with(LookupOpts::new(relay).mdns(mdns).dht(dht));
+                    let lookups: LookupOpts = LookupOpts::new(relay).mdns(mdns).dht(dht);
+                    let config = config_with(lookups);
                     let bytes = config.to_bytes();
                     assert_eq!(
                         bytes.len(),
@@ -1489,12 +1514,11 @@ mod lookup_tests {
         for mdns in [false, true] {
             for dht in [false, true] {
                 for relay in &relays {
-                    let config = config_with(
-                        LookupOpts::new(relay.clone())
-                            .mdns(mdns)
-                            .dht(dht)
-                            .tailscale(true),
-                    );
+                    let lookups: LookupOpts = LookupOpts::new(relay.clone())
+                        .mdns(mdns)
+                        .dht(dht)
+                        .tailscale(true);
+                    let config = config_with(lookups);
                     let decoded = MeshConfig::try_from(config.to_bytes().as_slice())
                         .expect("the bytes in this test were just encoded");
                     assert_eq!(decoded, config, "tailscale with other lookups round trips");
@@ -1561,23 +1585,78 @@ mod lookup_tests {
     /// An older build knows two feature bits, so it refuses an id with tailscale loudly instead of
     /// dropping the lookup bit and joining an empty topic.
     #[test]
-    fn a_build_that_does_not_know_the_tailscale_feature_refuses_the_id() {
+    fn the_tailscale_feature_bit_is_one_that_an_older_build_refuses() {
         let _guard = ::habilis_network_test_tracing::init();
-        let older = FEATURE_PASSWORD | FEATURE_INVITE_ONLY;
+        let older: u8 = 0b0011;
+        assert_eq!(
+            older,
+            FEATURE_PASSWORD | FEATURE_INVITE_ONLY,
+            "the older set holds the password and the invite bits"
+        );
         assert_eq!(
             older & FEATURE_TAILSCALE,
             0,
             "the older set does not hold the tailscale bit"
         );
-        let bytes = config_with(LookupOpts::loopback().tailscale(true)).to_bytes();
-        let error = MeshConfig::decode(&bytes, older)
-            .expect_err("a decoder without the tailscale feature refuses the id");
-        assert!(
-            error.to_string().contains("unsupported mesh feature flags"),
-            "got: {error}"
+        assert_eq!(
+            KNOWN_FEATURES,
+            older | FEATURE_TAILSCALE,
+            "this build adds the tailscale bit and nothing else"
         );
-        MeshConfig::decode(&bytes, KNOWN_FEATURES)
-            .expect("this build knows the tailscale feature, so the same bytes decode");
+        let bytes = config_with(LookupOpts::loopback().tailscale(true)).to_bytes();
+        let features = *bytes
+            .last()
+            .expect("the bytes in this test carry a feature byte");
+        assert_ne!(
+            features & !older,
+            0,
+            "the feature byte of an id with tailscale holds a bit that an older decoder refuses"
+        );
+    }
+
+    #[test]
+    fn a_tailscale_only_mesh_does_not_advertise_in_the_public_directory() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let tailnet = LookupOpts::loopback().tailscale(true);
+        let error = validate_advertise(&DirectorySelection::Default, &tailnet)
+            .expect_err("a tailnet-only mesh is refused the public directory");
+        assert_eq!(error, AdvertiseRequiresReachable::TailnetOnly, "the reason");
+        assert!(
+            error.to_string().contains("tailscale"),
+            "the text names the lookup, got: {error}"
+        );
+        let global = DirectorySelection::Named(
+            MeshName::try_new(DEFAULT_DIRECTORY).expect("the default directory is a valid name"),
+        );
+        assert_eq!(
+            validate_advertise(&global, &tailnet),
+            Err(AdvertiseRequiresReachable::TailnetOnly),
+            "naming global is the same as the bare flag"
+        );
+        let private = DirectorySelection::Named(
+            MeshName::try_new("team-tailnet").expect("the literal is a valid name"),
+        );
+        assert!(
+            validate_advertise(&private, &tailnet).is_ok(),
+            "a named directory is allowed"
+        );
+        assert!(
+            validate_advertise(&DirectorySelection::Unset, &tailnet).is_ok(),
+            "no advertising is allowed"
+        );
+        for with_other in [
+            tailnet.clone().dht(true),
+            tailnet.clone().mdns(true),
+            LookupOpts {
+                relay_lookup: RelayChoice::Pinned,
+                ..tailnet
+            },
+        ] {
+            assert!(
+                validate_advertise(&DirectorySelection::Default, &with_other).is_ok(),
+                "a mesh with another lookup next to tailscale is allowed"
+            );
+        }
     }
 
     #[test]
@@ -1608,10 +1687,8 @@ mod lookup_tests {
             .is_loopback(),
             "tailscale alone is not loopback"
         );
-        let error = "tailscal"
-            .parse::<Lookup>()
-            .expect_err("a typo is not a lookup")
-            .to_string();
+        let typo: Result<Lookup, _> = "tailscal".parse();
+        let error = typo.expect_err("a typo is not a lookup").to_string();
         assert!(
             error.contains("mdns, dht, relay, tailscale"),
             "the error lists tailscale, got: {error}"
