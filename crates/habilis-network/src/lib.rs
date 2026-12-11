@@ -88,8 +88,7 @@ pub(crate) use habilis_network_protocol::reassembly;
 pub(crate) mod transport;
 
 /// Shared unit-test fixtures. `#[cfg(test)]` so it costs a normal build
-/// nothing; the modules that used to each carry their own copies reach it as
-/// `crate::testing::…`.
+/// nothing; the modules reach it as `crate::testing::…`.
 #[cfg(test)]
 pub(crate) mod testing;
 

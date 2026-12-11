@@ -2172,10 +2172,10 @@ mod tests {
     #[test]
     fn a_writer_retires_itself_and_releases_its_bytes_when_it_gives_up() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // The unpruned-map leak: every next-hop id a peer ever names used to
-            // leave an entry behind, and its queued bytes charged, for the life of
-            // the process. The hop here is unreachable, so the writer gives up after
-            // its dial backoff and must clean up after itself.
+            // A next-hop id that a peer names must not leave an entry behind, with
+            // its queued bytes charged, for the life of the process. The hop here is
+            // unreachable, so the writer gives up after its dial backoff and must
+            // clean up after itself.
             let (forwarder, _app, _received) = forwarder().await;
             let source = stranger(1);
             let next = stranger(7);

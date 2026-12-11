@@ -75,10 +75,9 @@ fn log(direction: &'static str, message: &Message) {
         );
     };
     match &message.kind {
-        // Keyed on the frame's **shape**, not on any tag name. This used to match
-        // the shipped app's tag strings, which meant the engine's redaction log
-        // silently stopped working for any other consumer — and would break the
-        // moment those tags were renamed. `to`/`corr` are engine-owned fields, so
+        // Keyed on the frame's **shape**, not on any tag name, so the redaction
+        // log works for every consumer, whatever its tags. `to`/`corr` are
+        // engine-owned fields, so
         // the same three shapes fall out for every application:
         //   broadcast          -> a body line (redacted)
         //   directed, no corr  -> a directed line (redacted) + addressee

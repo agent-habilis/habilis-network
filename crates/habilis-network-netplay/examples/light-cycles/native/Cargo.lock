@@ -1444,7 +1444,6 @@ dependencies = [
  "futures-util",
  "habilis-network-chunks",
  "habilis-network-doc",
- "habilis-network-iroh-gossip-transport",
  "habilis-network-iroh-multihop-transport",
  "habilis-network-iroh-transport-util",
  "habilis-network-iroh-webrtc-transport",
@@ -1497,23 +1496,6 @@ dependencies = [
  "habilis-network-util",
  "serde",
  "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "habilis-network-iroh-gossip-transport"
-version = "0.6.1"
-dependencies = [
- "bytes",
- "habilis-network-iroh-transport-util",
- "iroh",
- "iroh-base",
- "iroh-gossip",
- "n0-future",
- "n0-watcher",
- "noq-udp",
- "num-traits",
- "tokio",
  "tracing",
 ]
 

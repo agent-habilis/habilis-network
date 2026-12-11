@@ -41,17 +41,9 @@ pub(crate) fn selected_kind(connection: &Connection) -> PathKind {
 pub(crate) fn custom_kind(id: u64) -> PathKind {
     if id == habilis_network_iroh_webrtc_transport::WEBRTC_TRANSPORT_ID {
         PathKind::WebRtc
-    } else if id == habilis_network_iroh_gossip_transport::GOSSIP_TRANSPORT_ID {
-        PathKind::Gossip
     } else {
         PathKind::Multihop
     }
-}
-
-/// Pure: whether the gossip transport may carry frames to a pair whose selected path is `kind`.
-/// The admission table calls it on the best path of each peer (see `gossip_view`).
-pub(crate) fn allow_for(kind: PathKind) -> bool {
-    !matches!(kind, PathKind::Ip | PathKind::WebRtc | PathKind::Multihop)
 }
 
 /// Pure: the kind that stands for a peer whose connections read as `kinds`: the best of them, in
@@ -65,9 +57,8 @@ pub(crate) fn best_kind(kinds: impl IntoIterator<Item = PathKind>) -> Option<Pat
         PathKind::Ip => 0,
         PathKind::WebRtc => 1,
         PathKind::Multihop => 2,
-        PathKind::Gossip => 3,
-        PathKind::Relay => 4,
-        PathKind::None => 5,
+        PathKind::Relay => 3,
+        PathKind::None => 4,
     };
     kinds
         .into_iter()

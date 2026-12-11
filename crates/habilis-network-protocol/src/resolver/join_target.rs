@@ -39,7 +39,7 @@ impl FromStr for JoinTarget {
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let trimmed = input.trim();
-        // Neither token is branded, so classification is try-decode. The
+        // Neither token has a prefix, so classification is try-decode. The
         // invite goes first because it is the more specific parse: its payload
         // carries a kind byte, and its checksum makes a false positive on a
         // mesh id a ~2^-32 event. Only then does the id decoder see the input.

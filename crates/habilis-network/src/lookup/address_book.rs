@@ -10,8 +10,7 @@ use iroh::{Endpoint, EndpointAddr};
 /// (a home relay comes late, an interface changes) and are told again, so a lookup per call would
 /// add one service to the endpoint for each of them.
 ///
-/// An endpoint that exposes no lookup services gets a book that nothing reads, as a call of
-/// `add_peer_addr` used to fail and be ignored.
+/// An endpoint that exposes no lookup services gets a book that nothing reads.
 ///
 /// # Examples
 ///

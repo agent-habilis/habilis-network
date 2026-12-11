@@ -18,10 +18,8 @@ pub(crate) enum PathAction {
 pub(crate) fn path_action(selected: PathKind, has_session: bool) -> PathAction {
     match selected {
         PathKind::Ip if has_session => PathAction::Detach,
-        // A pair on multihop or on gossip is off the relay but has no lane: race for one.
-        PathKind::Relay | PathKind::None | PathKind::Multihop | PathKind::Gossip => {
-            PathAction::Rerace
-        }
+        // A pair on multihop is off the relay but has no lane: race for one.
+        PathKind::Relay | PathKind::None | PathKind::Multihop => PathAction::Rerace,
         PathKind::Ip | PathKind::WebRtc => PathAction::Proven,
     }
 }

@@ -9,9 +9,6 @@ pub(crate) enum PathKind {
     /// pair on it has no lane of its own: an IP path or a `WebRTC` session ranks
     /// above it.
     Multihop,
-    /// The gossip rung: frames of the mesh topic carry the pair's QUIC. It is not on the relay
-    /// either, and it ranks below multihop and above the relay.
-    Gossip,
     Relay,
     None,
 }

@@ -402,10 +402,9 @@ mod tests {
         );
     }
 
-    /// Regression: the room code used to be uppercased for display, but
-    /// `crypto::topic_seed` hashes the topic byte-for-byte. A player who
-    /// retyped what the screen showed derived a different mesh and waited
-    /// forever. The label may shout; the code may not.
+    /// The room code is shown as given, because `crypto::topic_seed` hashes
+    /// the topic byte-for-byte: a player who retypes an uppercased code derives
+    /// a different mesh and waits forever. The label can shout; the code cannot.
     #[test]
     fn the_room_code_is_shown_exactly_as_given() {
         let _guard = ::habilis_network_test_tracing::init();

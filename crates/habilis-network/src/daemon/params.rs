@@ -156,12 +156,10 @@ mod topic_derivation_tests {
     }
 
     /// Reach is part of the mesh id, and that is the point: peers on one mesh
-    /// have provably agreed where to rendezvous. It is also the deliberate wire
-    /// change — a share served with narrowed lookups now derives a different
-    /// mesh than it did when the derivation hardcoded the public preset.
+    /// have provably agreed where to rendezvous: a share served with narrowed
+    /// lookups derives a different mesh than one served with the public preset.
     ///
-    /// The default share is unaffected: `serve` with no flags resolves to
-    /// `public_preset()`, which is byte-identical to the old behaviour.
+    /// The default share: `serve` with no flags resolves to `public_preset()`.
     #[test]
     fn stating_a_narrower_reach_changes_the_id() {
         let _guard = ::habilis_network_test_tracing::init();

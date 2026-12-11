@@ -222,11 +222,6 @@ pub(crate) const STEPS: &[Step] = &[
     },
     Step {
         kind: Kind::WasmClippy,
-        scope: Scope::Crate("habilis-network-iroh-gossip-transport"),
-        args: &[],
-    },
-    Step {
-        kind: Kind::WasmClippy,
         scope: Scope::Crate("habilis-network-doc"),
         args: &["--no-default-features"],
     },

@@ -21,8 +21,7 @@ import type { GameEvent, HudDto } from './types.ts'
 
 /// Formats the outcome the wasm side already decided. Deliberately not
 /// re-derived from `roster` here: `sim::outcome` is the game's central
-/// rule, and the TypeScript copy that used to live here had already
-/// drifted from it (it never reported the tick-cap draw).
+/// rule, and a TypeScript copy would drift from it.
 function outcomeLabel(hud: HudDto | null): string {
   if (!hud) return ''
   if (hud.desynced) return 'desynced'

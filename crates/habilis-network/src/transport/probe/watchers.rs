@@ -171,8 +171,8 @@ pub(crate) fn nudge_climbing_pairs(
                 state.path_kinds.get(&address.id).copied(),
                 state.webrtc_admission.selected_kind(address.id),
             )?;
-            // The relay and gossip are the two rungs that a route can still climb from.
-            matches!(kind, PathKind::Relay | PathKind::Gossip).then(|| {
+            // The relay is the rung that a route can still climb from.
+            (kind == PathKind::Relay).then(|| {
                 let has_session = state
                     .webrtc
                     .as_ref()
@@ -187,9 +187,8 @@ pub(crate) fn nudge_climbing_pairs(
         })
         .collect();
     close_pinned_without_route(state);
-    let gossip_on = state.gossip_handle.is_some();
     for (peer, addrs) in
-        pair_to_climb::plan_relay_dials(pairs, &mut state.route_dialed, only_changed, gossip_on)
+        pair_to_climb::plan_relay_dials(pairs, &mut state.route_dialed, only_changed)
     {
         tracing::debug!(
             target: transport::LOG_TARGET,
@@ -231,7 +230,7 @@ pub(crate) fn forget_route_unless_climbing(
     peer: EndpointId,
     kind: PathKind,
 ) {
-    if !matches!(kind, PathKind::Relay | PathKind::Gossip) {
+    if kind != PathKind::Relay {
         route_dialed.remove(&peer);
     }
 }
@@ -304,10 +303,6 @@ pub(crate) async fn on_path_change(
     // session now, not at the alive tick.
     #[cfg(feature = "multihop")]
     underlay_webrtc::tick_now(state);
-    // The fast path of the gossip drop rule for a watched pair: the table reads the pair from
-    // all of its connections, so that this path and the sweep never disagree on what to tell
-    // the gossip transport.
-    state.webrtc_admission.sync_gossip();
     let Some(handle) = &state.webrtc else {
         return;
     };
@@ -316,7 +311,6 @@ pub(crate) async fn on_path_change(
         kind,
         has_session,
         route: route_to(state, peer),
-        gossip_on: state.gossip_handle.is_some(),
     });
     let action = ladder.action;
     match action {
@@ -328,7 +322,7 @@ pub(crate) async fn on_path_change(
             mark_proven(state, peer);
         }
         PathAction::Rerace => {
-            if matches!(kind, PathKind::Multihop | PathKind::Gossip) {
+            if kind == PathKind::Multihop {
                 // Off the relay, so frames may flow; but the pair has no lane yet.
                 mark_proven(state, peer);
                 tracing::info!(target: transport::LOG_TARGET, %peer, ?kind, "pair is off the relay; racing for a lane");
@@ -366,11 +360,6 @@ pub(crate) fn nudge_known(peer: EndpointId, addrs: &NudgeAddrs) -> Vec<iroh::Tra
         ));
     }
     known.extend(addrs.route.clone());
-    if addrs.gossip {
-        known.push(iroh::TransportAddr::Custom(
-            habilis_network_iroh_gossip_transport::gossip_addr(peer),
-        ));
-    }
     known
 }
 
@@ -378,8 +367,7 @@ pub(crate) fn nudge_known(peer: EndpointId, addrs: &NudgeAddrs) -> Vec<iroh::Tra
 /// IP-less end has no path watcher (`ensure_watchers` skips it), and its session is its proof
 /// (`ensure_direct`); when the session is refused or gone, the pair can still ride a multihop
 /// route, and nothing else reads that. A peer is returned when it is not proven, has no watcher,
-/// and its selected path is multihop (not gossip: the recursion rule closes gossip links on that
-/// rung, so it proves nothing). A peer that is watched is left to its watcher, which also
+/// and its selected path is multihop. A peer that is watched is left to its watcher, which also
 /// revokes; here nothing is revoked. Nothing revokes the proof of an unwatched peer except the paths
 /// that remove its entry when a session ends.
 pub(crate) fn proven_by_route(
@@ -417,7 +405,7 @@ pub(crate) fn prove_by_route(
 }
 
 /// Flush what waited for the proof of `peer`. The proof must not remove the trigger of the session:
-/// a held frame used to open it, and a pair that is proven is no longer held. A multihop route has
+/// a held frame opens it, and a pair that is proven is not held. A multihop route has
 /// no lane of its own, so the pair keeps racing for one, as the watcher's report of a multihop path
 /// does.
 pub(crate) fn open_lane_after_proof(

@@ -7,11 +7,11 @@ use iroh_base::SecretKey;
 
 /// The mesh's derivation secret.
 ///
-/// One enum rather than three `Option` fields, because at most one of them was
-/// ever meant to be set: an invite-only mesh's password wraps its tickets and
-/// never folds into the topic, so "invite root" and "stretched password key"
-/// are alternatives, not a pair. The old shape let a caller set both and left
-/// `Mesh::effective_seed` to pick, which is a precedence rule nothing stated.
+/// One enum rather than three `Option` fields, because at most one of them is
+/// set: an invite-only mesh's password wraps its tickets and never folds into
+/// the topic, so "invite root" and "stretched password key" are alternatives,
+/// not a pair. Fields would let a caller set both and leave
+/// `Mesh::effective_seed` to pick, which is a precedence rule nothing states.
 #[derive(Clone)]
 pub(super) enum MeshSecret {
     /// No password applied and no invite redeemed: derivations use the wire

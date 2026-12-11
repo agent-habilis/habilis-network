@@ -23,10 +23,9 @@ const SYNC_ROUNDTRIPS: u32 = 5;
 
 /// Ticks between resends of an unanswered sync request.
 ///
-/// A request used to go out on every tick until it was answered, which is a
-/// feedback loop: the peer echoes each one, only the reply matching the
-/// current token advances the handshake, and the rest are discarded. When the
-/// loop ticks faster than the transport drains — a slow machine, a busy
+/// A request on every tick until it is answered is a feedback loop: the
+/// peer echoes each one, only the reply matching the current token advances
+/// the handshake, and the rest are discarded. When the loop ticks faster than the transport drains — a slow machine, a busy
 /// runner — the queue grows faster than the useful reply can reach the front,
 /// and the handshake stops converging at all. Measured on a two-peer
 /// loopback match: 4 discarded replies per peer on a developer laptop, 256 on
@@ -530,11 +529,10 @@ mod tests {
         );
     }
 
-    /// The bytes an older peer sent for a packet with no ack. The `-1` is not
-    /// a frame, so a new peer refuses the packet; it does not read it as
-    /// [`Frame::NULL`] and play on.
+    /// A packet with a `-1` ack frame. The `-1` is not a frame, so a peer
+    /// refuses the packet; it does not read it as [`Frame::NULL`] and play on.
     #[test]
-    fn an_old_packet_with_the_minus_one_ack_frame_is_a_parse_error() {
+    fn a_packet_with_the_minus_one_ack_frame_is_a_parse_error() {
         let _guard = ::habilis_network_test_tracing::init();
         let old = r#"{"magic":2882343476,"body":{"Input":{"start_frame":5,"ack_frame":-1,"inputs":[7]}}}"#;
         let parsed: Result<Message<test_game::TestInput>, serde_json::Error> =
@@ -688,7 +686,7 @@ mod tests {
     }
 
     /// A session that gave up on its peer must not keep answering sync
-    /// requests: it can never latch any more, so an answer only invites a
+    /// requests: it can never latch, so an answer only invites a
     /// handshake it cannot finish.
     #[test]
     fn a_disconnected_peer_that_never_latched_stops_answering_requests() {

@@ -54,7 +54,7 @@ pub(crate) use latch::Latch;
 pub(crate) use mesh_chunks::MeshChunks;
 pub(crate) use mesh_secrets::MeshSecrets;
 pub(crate) use ping_round::PingRound;
-pub(crate) use socket_bytes::{GossipPathBytes, SocketBytes, gossip_path_delta, socket_delta};
+pub(crate) use socket_bytes::{SocketBytes, socket_delta};
 pub(crate) use state_init::{FrameOverheads, RunKeys, StateInit};
 #[cfg(test)]
 pub(crate) use wire_out_tally::FrameClass;
@@ -2032,33 +2032,6 @@ mod tests {
         }
     }
 
-    /// The recursion rule closes a gossip link on the gossip rung, and no re-graft follows (see
-    /// `a_pair_that_rides_the_gossip_rung_is_not_regrafted`). The pair must be raced again then,
-    /// or nothing brings a link back while the IP path is gone.
-    #[test]
-    fn a_proven_pair_on_the_gossip_rung_is_raced_again_when_its_link_goes_down() {
-        use crate::transport::probe::PathKind;
-        let _guard = ::habilis_network_test_tracing::init();
-        let (bob, now) = (endpoint_id(1), Instant::now());
-        let address = iroh::EndpointAddr::new(bob)
-            .with_relay_url("https://relay.invalid".parse().expect("relay url"));
-        let mut node = fresh_state();
-        node.names.insert(test_key("bob"), nick("bob"));
-        node.bind_peer_endpoint(test_key("bob"), nick("bob"), address.clone());
-        node.direct.insert(bob, DirectState::Direct);
-        node.path_kinds.insert(bob, PathKind::Gossip);
-
-        assert_eq!(
-            node.relay_race_on_link_loss(bob, now),
-            Some(address),
-            "the gossip rung race returns the address to dial again"
-        );
-        assert!(
-            node.lane_session_wanted(bob, now),
-            "the offer is not held back"
-        );
-    }
-
     /// A proven pair that loses its link is re-grafted in about a second, whatever the other links
     /// of the node are,
     /// not at the heal tick (10 to 15 s). A pair that flaps is paced by the relink cooldown.
@@ -2158,27 +2131,6 @@ mod tests {
         assert!(
             lost(PathKind::Ip).plan_regraft_on_link_loss(bob, now, 0.0),
             "an IP path is grafted again"
-        );
-    }
-
-    /// A gossip link on the gossip rung is closed by the recursion rule, so a graft of the pair
-    /// only makes the gossip layer dial a link that dies.
-    #[test]
-    fn a_pair_that_rides_the_gossip_rung_is_not_regrafted() {
-        use crate::transport::probe::PathKind;
-        let _guard = ::habilis_network_test_tracing::init();
-        let (bob, now) = (endpoint_id(1), Instant::now());
-        let mut node = fresh_state();
-        node.direct.insert(bob, DirectState::Direct);
-        node.path_kinds.insert(bob, PathKind::Gossip);
-
-        assert!(
-            node.rides_gossip_rung(bob),
-            "the pair is seen to ride the gossip rung"
-        );
-        assert!(
-            !node.plan_regraft_on_link_loss(bob, now, 0.0),
-            "no re-graft is planned for a pair on the gossip rung"
         );
     }
 
