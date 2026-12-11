@@ -1,9 +1,10 @@
 use super::transport::Transport;
 use super::{
-    LockedMesh, LookupOpts, Mesh, MeshConfig, MeshName, RelayChoice, SEED_LEN, TransportPolicy,
-    UnlockError,
+    LockedMesh, LookupOpts, Mesh, MeshConfig, MeshId, MeshName, RelayChoice, SEED_LEN,
+    TransportPolicy, UnlockError,
 };
 use crate::crypto::{Password, Seed};
+use crate::invite::{self, InviteTicket};
 use crate::meshes::lookup::MAX_RELAY_URL_BYTES;
 use iroh_base::RelayUrl;
 
@@ -163,6 +164,58 @@ fn validate_rejects_a_ladder_the_count_byte_cannot_hold() {
         .validate()
         .expect_err("the ladder with 300 rungs is refused by validate");
     assert!(error.to_string().contains("relay ladder"), "got: {error}");
+}
+
+// Base58 decoding costs the square of the text length, so a text longer than
+// any id is refused before it is decoded.
+#[test]
+fn a_text_longer_than_any_mesh_id_is_refused_before_it_is_decoded() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let parsed: Result<LockedMesh, _> = "2".repeat(1_000_000).parse();
+    let error = parsed
+        .expect_err("no mesh id is a million characters long")
+        .to_string();
+    assert!(error.contains("too long"), "got: {error}");
+}
+
+// Every mesh that `validate` accepts must have an id that `MeshId` accepts, or a
+// joiner cannot name a mesh its creator was allowed to make.
+#[test]
+fn the_largest_mesh_the_config_allows_has_a_valid_id() {
+    let _guard = ::habilis_network_test_tracing::init();
+    // Each rung is a distinct host label that fills the URL to its byte ceiling.
+    let label_len = MAX_RELAY_URL_BYTES - "https://x.example/".len();
+    let ladder: Vec<RelayUrl> = (b'a'..=b'p')
+        .map(|letter| {
+            let host = char::from(letter).to_string().repeat(label_len);
+            format!("https://x{host}.example/")
+                .parse()
+                .expect("the relay URL in this test is valid")
+        })
+        .collect();
+    let config = MeshConfig {
+        lookups: LookupOpts {
+            mdns: true,
+            dht: true,
+            relay_lookup: RelayChoice::Custom(ladder),
+        },
+        password: None,
+        issuer_pubkey: None,
+        transport: TransportPolicy::default(),
+    };
+    config
+        .validate()
+        .expect("each rung is at the URL ceiling, not past it");
+    let name = MeshName::try_new(&"\u{1F600}".repeat(32)).expect("32 emoji are a valid name");
+    let mut mesh = Mesh::try_new(dummy_seed(), name, config).expect("the config is valid");
+    mesh.set_password(Password::new("pw".to_owned()));
+    mesh.set_invite();
+    let text = mesh.to_string();
+    MeshId::try_new(&text).expect("the id of a valid mesh is a valid mesh id");
+    let ticket = invite::mint(&mesh, None, Some(&Password::new("pw".to_owned())))
+        .expect("the largest mesh is invite-only, so its creator mints a ticket");
+    InviteTicket::decode(&ticket)
+        .expect("the ticket of the largest mesh is under the ticket length cap");
 }
 
 #[test]

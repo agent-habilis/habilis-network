@@ -80,6 +80,16 @@ pub struct LookupOpts {
 pub(super) const MAX_RELAY_LADDER: usize = 16;
 /// Wire ceiling on a single relay URL's byte length.
 pub(super) const MAX_RELAY_URL_BYTES: usize = 512;
+/// The longest config that [`MeshConfig::to_bytes`] writes for a config that
+/// passes [`LookupOpts::validate`]: lookup flags, rung count, each rung's `u16`
+/// length and URL, transport, features, verifier and issuer key.
+pub(super) const MAX_CONFIG_BYTES: usize = 1
+    + 1
+    + MAX_RELAY_LADDER * (2 + MAX_RELAY_URL_BYTES)
+    + 1
+    + 1
+    + PASSWORD_VERIFIER_LEN
+    + ISSUER_PUBKEY_LEN;
 
 impl Default for LookupOpts {
     /// Loopback: nothing reaches off the machine until a caller asks for it.

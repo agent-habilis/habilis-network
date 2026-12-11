@@ -5,7 +5,9 @@ use std::str::FromStr;
 
 use super::mesh::Mesh;
 use super::mesh_secret::MeshSecret;
-use super::{ConfigError, MeshConfig, MeshName, NAME_MAX_BYTES, SEED_LEN, VERSION};
+use super::{
+    ConfigError, MAX_ID_TEXT_LEN, MeshConfig, MeshName, NAME_MAX_BYTES, SEED_LEN, VERSION,
+};
 use crate::base58check;
 use crate::crypto::{self, Seed, SymmetricKey};
 
@@ -296,6 +298,12 @@ impl FromStr for LockedMesh {
     type Err = ConfigError;
 
     fn from_str(s: &str) -> Result<Self, ConfigError> {
+        if s.len() > MAX_ID_TEXT_LEN {
+            return Err(ConfigError::Invalid(format!(
+                "mesh identifier too long: {} chars, the longest id has {MAX_ID_TEXT_LEN}",
+                s.len()
+            )));
+        }
         let bytes = base58check::decode(s, "mesh identifier")
             .map_err(|error| ConfigError::Invalid(error.to_string()))?;
         Self::decode_bytes(&bytes)
