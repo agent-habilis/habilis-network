@@ -591,9 +591,6 @@ pub struct EventLoopState {
     /// grafts on it (`transport::probe::on_outcome`). A detached sender until
     /// the real loop installs its channel.
     pub(crate) direct_proven: mpsc::UnboundedSender<probe::DirectOutcome>,
-    /// The gossip transport, when the engine installs one (Phase 6, step 10). The split of the
-    /// mesh topic hands it the frames, and counts a lag on it.
-    pub(crate) gossip_handle: Option<habilis_network_iroh_gossip_transport::GossipHandle>,
     /// Where a path watcher reports a change of the selected path to a peer
     /// the race covers (`transport::probe::on_path_change`).
     pub(crate) path_changes: mpsc::UnboundedSender<probe::PathChange>,
@@ -621,7 +618,7 @@ pub struct EventLoopState {
     /// kept *across* `NeighborDown` (unlike `linked_endpoints`). When a
     /// node loses all links because the rendezvous/relay is unreachable,
     /// the healer re-dials these directly — iroh still holds their cached
-    /// addresses — so the re-bridge no longer depends on the rendezvous.
+    /// addresses — so the re-bridge does not depend on the rendezvous.
     /// Bounded FIFO (cap `KNOWN_ENDPOINTS_CAP`) so it can't grow without limit.
     pub(crate) known_endpoints: BoundedFifoSet<EndpointId>,
     /// The endpoint each signing key proved in its `PeerInfo`: the only
@@ -1115,7 +1112,6 @@ impl EventLoopState {
             direct: HashMap::new(),
             relay_transport: transport::PayloadPath::DirectOnly,
             direct_proven: mpsc::unbounded_channel().0,
-            gossip_handle: None,
             path_changes: mpsc::unbounded_channel().0,
             send_started: mpsc::unbounded_channel().0,
             sends_started_handled: 0,
@@ -1488,9 +1484,8 @@ impl EventLoopState {
             .is_some_and(|since| now.saturating_duration_since(*since) < LANE_WANTED)
     }
 
-    /// A proven pair lost its gossip link while its path reads as the relay or as the gossip
-    /// rung (the recursion rule closes a link on that rung). Returns the address to offer a
-    /// session to, now, and marks the session wanted.
+    /// A proven pair lost its gossip link while its path reads as the relay. Returns the address
+    /// to offer a session to, now, and marks the session wanted.
     ///
     /// The path comes from [`Self::pair_path_kind`]: the watcher's report if there is one, else
     /// the admission table, which is the source for a pair that only gossips. A loss that nobody
@@ -1500,12 +1495,8 @@ impl EventLoopState {
         peer: EndpointId,
         now: Instant,
     ) -> Option<EndpointAddr> {
-        use crate::transport::probe::PathKind;
         if self.direct.get(&peer) != Some(&DirectState::Direct)
-            || !matches!(
-                self.pair_path_kind(peer),
-                Some(PathKind::Relay | PathKind::Gossip)
-            )
+            || self.pair_path_kind(peer) != Some(probe::PathKind::Relay)
         {
             return None;
         }
@@ -1530,7 +1521,6 @@ impl EventLoopState {
     ) -> bool {
         if self.direct.get(&peer) != Some(&DirectState::Direct)
             || self.pair_path_kind(peer) == Some(probe::PathKind::Relay)
-            || self.rides_gossip_rung(peer)
             || self.relink_on_cooldown(peer, now)
         {
             return false;
@@ -2719,18 +2709,6 @@ impl EventLoopState {
         )
     }
 
-    /// Whether the selected path of `peer` is the gossip rung. The recursion rule closes a gossip
-    /// link on that path, so a graft only makes the gossip layer dial a link that dies at once.
-    /// Not while a session is attached: it carries the pair whatever one connection reads, and the
-    /// link rides it once iroh moves the connection.
-    pub(crate) fn rides_gossip_rung(&self, peer: EndpointId) -> bool {
-        self.pair_path_kind(peer) == Some(probe::PathKind::Gossip)
-            && !self
-                .webrtc
-                .as_ref()
-                .is_some_and(|handle| handle.has_session(&peer))
-    }
-
     /// Record a peer's endpoint address, learned from its published card.
     ///
     /// The whole address, not just the id: the retry pass has to know whether a
@@ -2839,8 +2817,7 @@ impl EventLoopState {
     }
 
     /// The x25519 key that `key` published in its `PeerInfo`, which a directed body for `key` is
-    /// sealed to. `None` before the first `PeerInfo` of the key, for a node of an older version, and
-    /// for a key that left.
+    /// sealed to. `None` before the first `PeerInfo` of the key, and for a key that left.
     #[must_use]
     pub fn seal_key_of(&self, key: &AuthorKey) -> Option<&x25519_dalek::PublicKey> {
         self.seal_keys.get(key)

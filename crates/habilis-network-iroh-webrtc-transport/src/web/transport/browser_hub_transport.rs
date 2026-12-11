@@ -170,7 +170,7 @@ impl BrowserHubTransport {
             let mut inbound_tx = self.inbound_tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 while let Some(payload) = inbound_receiver.next().await {
-                    // Await rather than try_send: a single full queue used to
+                    // Await rather than try_send: a single full queue must not
                     // tear down the whole pump and kill the WebRTC lane.
                     if inbound_tx
                         .send(InboundPacket {
@@ -206,7 +206,7 @@ impl BrowserHubTransport {
                         });
                         continue;
                     }
-                    // `send` throws, and this used to swallow it. Chrome raises
+                    // `send` throws, and this must not swallow it. Chrome raises
                     // `InvalidStateError` once the channel is no longer open and
                     // `OperationError` when its send buffer is exceeded, and a
                     // channel that has started refusing every write is
@@ -263,8 +263,8 @@ impl BrowserHubTransport {
     /// without attempting a duplicate `attach` and reading the error.
     ///
     /// A session still waiting for its channel to open does not count. It is
-    /// not yet a path anything can be sent over, and reporting it as one is how
-    /// a failed ICE run used to pin a pair to the relay forever.
+    /// not yet a path anything can be sent over, and reporting it as one lets
+    /// a failed ICE run pin a pair to the relay forever.
     #[must_use]
     pub fn has_session(&self, remote: &EndpointId) -> bool {
         self.sessions.is_live(remote)

@@ -85,8 +85,7 @@ pub(crate) use webrtc::{IceProfile, MESH_WEBRTC_SIGNAL_ALPN, UdpTransport, WebRt
 /// the application's own bridge ALPN. Version 2 sends each frame on one bidirectional QUIC stream,
 /// in two steps: the length and the frame, `HELD` from the receiver, the commit (the finish of the
 /// stream of the sender), and the end of the stream of the receiver when its loop took the frame.
-/// That end is the acknowledgement. Version 1 used one unidirectional stream and no
-/// acknowledgement. Version 2 is not released, so its format changed in place.
+/// That end is the acknowledgement.
 /// Wire-load-bearing: a node of another version cannot exchange unicast frames with this one, so
 /// it moves only with a deliberate protocol break.
 pub(crate) const UNICAST_ALPN: &[u8] = b"habilis-mesh/unicast/2";

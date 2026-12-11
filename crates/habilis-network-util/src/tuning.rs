@@ -12,7 +12,7 @@ use std::time::Duration;
 use std::sync;
 /// How many completed shard groups are remembered, so that a group is surfaced once. A group
 /// that a repeat of its shards would re-complete is not surfaced again. It stays 1000 as the
-/// count of groups a member keeps; the old log size it was tied to no longer exists.
+/// count of groups a member keeps.
 pub const REASSEMBLED_GROUPS_CAP: usize = 1000;
 
 /// How many recently-seen message ids are retained for duplicate suppression. Shard frames are
@@ -852,11 +852,6 @@ pub const LANE_OFFERS_IN_FLIGHT: usize = 4;
 /// and keeps the subscription (the engine counts the lag). It is also the size of the queue of
 /// mesh messages to the event loop. This is iroh's default, 2048: at most 8 MB of queued events
 /// (each holds a message of up to 3840 bytes).
-///
-/// The load run on real gossip (`docs/perf/benchmark.md`, "The split of the mesh topic under
-/// load") found no difference in the frames lost between 2048 and 8192 at 64 or 128 MiB/s. The
-/// topic does not lag below about 64 MiB/s with the split (about 16 MiB/s before it), and at
-/// 128 MiB/s the split cuts the frames lost from 22% to 0.1% to 0.4%.
 pub const MESH_TOPIC_EVENTS_CAP: usize = 2048;
 
 /// How long a node may hold fewer than G peers, and how long it waits between two fallbacks,
@@ -1040,7 +1035,7 @@ pub const RELAY_HOME_SETTLE: Duration = Duration::from_secs(30);
 /// the walk stops at the first one. Kept tight so a contended-rung walk
 /// cannot stall the event loop for long.
 ///
-/// One attempt is enough because a silence no longer binds: the answer that
+/// One attempt is enough because a silence does not bind: the answer that
 /// authorizes an irreversible bind is a failed identity check
 /// (`ProbeAnswer::Foreign`: a key that the verifier rejected, or an identity
 /// that iroh reads as another), or a rung that has stayed silent for the whole
@@ -1059,9 +1054,7 @@ pub const SETUP_RUNG_READ: Duration = Duration::from_millis(250);
 /// (`beacon::Rendezvous::shed_and_wait`, `beacon::RivalProbe::abort_and_close`).
 ///
 /// Bounded because shutdown must not hang on a relay that stopped answering.
-/// Exceeding the bound abandons the endpoint exactly as it was abandoned
-/// before this wait existed — a fallback to the old behaviour, never worse
-/// than it. [`NODE_LEAVE`] is derived from this, so the two cannot drift.
+/// Exceeding the bound abandons the endpoint, as a shutdown with no wait would. [`NODE_LEAVE`] is derived from this, so the two cannot drift.
 ///
 /// **Not a round number picked for looks.** At 1s it timed out on a live
 /// three-peer share: an endpoint homed on two relay rungs spends most of a

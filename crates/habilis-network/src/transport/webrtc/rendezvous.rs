@@ -19,7 +19,7 @@ use iroh::address_lookup;
 /// A webrtc-shaped node on a lookup-only mesh must never graft on a timer:
 /// the beacon's accept gate holds a relay-only connection and closes it
 /// after its deadline, so a timer graft costs a whole hold for nothing. (It
-/// no longer wedges the link: the pinned iroh-gossip drops a peer whose
+/// does not wedge the link: the pinned iroh-gossip drops a peer whose
 /// connection died before the handshake and redials on the next send.)
 /// `has_session` is no defence either: a holder that claims again rebuilds the
 /// rendezvous endpoint, leaving a session that is locally held but dead on

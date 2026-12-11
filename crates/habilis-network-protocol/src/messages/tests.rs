@@ -352,8 +352,8 @@ fn test_missing_ext_defaults_to_empty_object() {
 #[test]
 fn test_version_mismatch_rejected() {
     let _guard = ::habilis_network_test_tracing::init();
-    // A `1.0` (pre-merge) message must be rejected by this `2.0` binary — the
-    // rolling-upgrade guard: cross-version state never silently folds.
+    // A message of another version is refused, so the state of two versions
+    // never folds silently.
     let json = format!(
         r#"{{"v":"1.0","id":"{FIXTURE_ID}","type":"msg","mesh":"test","author":"a-b","ts":0,"body":"hi","ext":{{}}}}"#
     );
@@ -447,7 +447,7 @@ fn parse_rejects_malformed_integrity_fields() {
         Message::parse(ok.as_bytes()).is_ok(),
         "a message with well formed integrity fields parses"
     );
-    // A pubkey alone no longer parses: a message holds a key and its signature, or neither.
+    // A pubkey alone does not parse: a message holds a key and its signature, or neither.
     let key_only = base(&format!(r#","pubkey":"{}""#, "ab".repeat(32)));
     assert!(
         Message::parse(key_only.as_bytes()).is_err(),
@@ -607,8 +607,8 @@ mod signing {
     #[test]
     fn unsigned_wire_omits_signature_fields() {
         let _guard = ::habilis_network_test_tracing::init();
-        // The skip-if-empty fields keep an unsigned message byte-identical
-        // to the v1 wire, so existing snapshots are unaffected.
+        // The skip-if-empty fields keep the signature fields out of an
+        // unsigned message.
         let bytes = Message::fixture(MessageKind::app_broadcast("app_msg"), "hi")
             .serialize()
             .expect("the fixture arguments are valid, so the fixture message builds");
@@ -859,16 +859,16 @@ mod prop {
 /// The wire form of a signed message, captured from the code at the base commit with a fixed key
 /// (`SecretKey::from_bytes(&[7; 32])`). A change that moves one byte of it is a wire change.
 // The verified.rs doctests repeat this literal, so a change to it touches both files.
-const SIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"4add2e3a115a5e480369cac972fab7faa194cc381ec75ccf36840623e57ce83c5d043bf794a93e21050867070a697f02de794fd17d49bafcdd659215cb6eb30e","ext":{}}"#;
+const SIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"6f65d6bd27ae8cc52b7c8c4466b36ee8313d9cb1dca0408cb12e843391586457d96d4ec301a204e602af1c7c1caa3e5918522df3ad847150e2818da6d67dc105","ext":{}}"#;
 
 /// The same message with no `pubkey` and no `sig` key: the canonical pre-signing form.
-const UNSIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"hello, golden","ext":{}}"#;
+const UNSIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","ext":{}}"#;
 
 /// [`UNSIGNED_WIRE`] with both keys present and empty.
-const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
+const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
 
 /// [`SIGNED_WIRE`] with the `sig` key removed: a key and no signature.
-const KEY_ONLY_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
+const KEY_ONLY_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
 
 const SIGNED_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
 /// The canonical bytes of [`SIGNED_WIRE`], hex, one line per piece: a 4-byte little-endian length,
@@ -878,7 +878,7 @@ const SIGNED_CANONICAL_HEX: &str = concat!(
     "0400000031382e30",
     "2400000030303030303030302d303030302d303030302d303030302d303030303030303030303031",
     "1e0000007b2274797065223a22617070222c22746167223a226170705f6d7367227d",
-    "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a36777937325039777641647375376b67774736",
+    "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a367779373250397776416473734b6352374239",
     "09000000616c6963652d626f74",
     "0800000000f1536500000000",
     "0d00000068656c6c6f2c20676f6c64656e",
@@ -892,7 +892,7 @@ const UNSIGNED_CANONICAL_HEX: &str = concat!(
     "0400000031382e30",
     "2400000030303030303030302d303030302d303030302d303030302d303030303030303030303031",
     "1e0000007b2274797065223a22617070222c22746167223a226170705f6d7367227d",
-    "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a36777937325039777641647375376b67774736",
+    "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a367779373250397776416473734b6352374239",
     "09000000616c6963652d626f74",
     "0800000000f1536500000000",
     "0d00000068656c6c6f2c20676f6c64656e",
@@ -906,10 +906,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn a_message_of_version_15_is_refused_and_the_error_names_both_versions() {
+fn a_message_of_another_version_is_refused_and_the_error_names_both_versions() {
     let _guard = ::habilis_network_test_tracing::init();
-    let previous = SIGNED_WIRE.replacen(r#""v":"18.0""#, r#""v":"15.0""#, 1);
-    let Err(error) = Message::parse(previous.as_bytes()) else {
+    let other = SIGNED_WIRE.replacen(r#""v":"18.0""#, r#""v":"15.0""#, 1);
+    let Err(error) = Message::parse(other.as_bytes()) else {
         panic!("a 18.0 build parsed a message of version 15.0");
     };
     assert!(
@@ -919,24 +919,6 @@ fn a_message_of_version_15_is_refused_and_the_error_names_both_versions() {
     assert_eq!(
         error.to_string(),
         "unsupported protocol version: 15.0 (this build reads 18.0)",
-        "the error names the wire version and the version of this build"
-    );
-}
-
-#[test]
-fn a_message_of_version_16_is_refused_and_the_error_names_both_versions() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let previous = SIGNED_WIRE.replacen(r#""v":"18.0""#, r#""v":"16.0""#, 1);
-    let Err(error) = Message::parse(previous.as_bytes()) else {
-        panic!("a 18.0 build parsed a message of version 16.0");
-    };
-    assert!(
-        matches!(&error, MessageError::UnsupportedVersion(version) if version == "16.0"),
-        "the refusal is an unsupported version: {error}"
-    );
-    assert_eq!(
-        error.to_string(),
-        "unsupported protocol version: 16.0 (this build reads 18.0)",
         "the error names the wire version and the version of this build"
     );
 }
@@ -972,7 +954,7 @@ fn a_signed_message_keeps_its_wire_form() {
     );
     assert_eq!(
         parsed.content_hash().to_string(),
-        "5ee62b82484108cab5d53b4596de38cdd387ef482b901af36a9e1cf9e907b0d2",
+        "d1f382faf2013c0423de1f53c4511cbbdb7e34c7463398e1bde94c30d3d4a13f",
         "the content hash keeps its hex form"
     );
     assert_eq!(
@@ -1009,7 +991,7 @@ fn a_message_with_no_key_fields_parses_as_unsigned() {
     );
     assert_eq!(
         parsed.content_hash().to_string(),
-        "66de54570ad12bae1887cd1124aa7f66c75bb203bd8a12c50547eb369c0d6efc",
+        "50e41a4c2af6e577dec747586dd9821af1816d0994e04608b9b1604fd23848e5",
         "the unsigned content hash keeps its hex form"
     );
 }
@@ -1256,46 +1238,16 @@ fn a_nickname_as_the_recipient_of_a_frame_is_refused_at_parse() {
     }
 }
 
-/// A peer of the old wire sends a directed frame whose recipient is a nickname. The new build
-/// names the cause: the version of the frame. A parse error on the recipient would hide it.
+/// A frame of another wire version is refused by its version. The frame has a kind that this version
+/// does not know, so the parse fails on the kind too: the version is the cause to name.
 #[test]
-fn a_frame_of_wire_version_12_0_is_refused_by_its_version() {
+fn a_frame_of_another_version_is_refused_by_its_version_before_its_kind() {
     let _guard = ::habilis_network_test_tracing::init();
-    for (kind, extra) in [("app", r#""tag":"app_msg","#), ("pong", r#""probe":"x","#)] {
-        let json = format!(
-            r#"{{"v":"12.0","id":"{FIXTURE_ID}","type":"{kind}",{extra}"to":"bob","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"","ext":{{}}}}"#
-        );
-        let refused = Message::parse(json.as_bytes()).expect_err("a 12.0 frame parses");
-        assert!(
-            matches!(&refused, MessageError::UnsupportedVersion(version) if version == "12.0"),
-            "the {kind} frame of the old wire was not refused by its version: {refused:?}"
-        );
-    }
-}
-
-/// A frame of the `13.0` wire is refused by its version. The frame is a chat `digest`, the kind that
-/// `13.0` still carried, so the parse fails on the kind too: the version is the cause to name.
-#[test]
-fn a_frame_of_wire_version_13_0_is_refused_by_its_version() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let frame = r#"{"v":"13.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
-    let refused = Message::parse(frame.as_bytes()).expect_err("a 13.0 frame parses");
+    let frame = r#"{"v":"13.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
+    let refused = Message::parse(frame.as_bytes()).expect_err("a frame of another version parses");
     assert!(
         matches!(&refused, MessageError::UnsupportedVersion(version) if version == "13.0"),
         "the 13.0 frame was not refused by its version: {refused:?}"
-    );
-}
-
-/// A frame of the `17.0` wire is refused by its version. The frame is a `state` slice, which `17.0`
-/// carried, so a `17.0` peer and an `18.0` peer must not read each other's frames silently.
-#[test]
-fn a_17_0_frame_is_refused() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let frame = r#"{"v":"17.0","id":"00000000-0000-0000-0000-000000000001","type":"state","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"{\"version\":1,\"value\":{}}","ext":{}}"#;
-    let refused = Message::parse(frame.as_bytes()).expect_err("a 17.0 frame parses");
-    assert!(
-        matches!(&refused, MessageError::UnsupportedVersion(version) if version == "17.0"),
-        "the 17.0 frame was not refused by its version: {refused:?}"
     );
 }
 
@@ -1465,50 +1417,16 @@ fn the_golden_key_signs_the_unsigned_fixture_to_the_signed_fixture() {
     );
 }
 
-/// Golden: the chat digest kind is gone. A `digest` frame at the current version is not a message
-/// kind, so it fails in the JSON, not in the version, and the text names the unknown kind.
+/// A frame of an unknown kind at the current version fails in the JSON, not in the version, and the
+/// text names the unknown kind.
 #[test]
-fn a_digest_frame_is_not_a_message_kind_any_more() {
+fn a_frame_of_an_unknown_kind_is_refused_by_its_kind() {
     let _guard = ::habilis_network_test_tracing::init();
-    let frame = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
+    let frame = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
     let refused = Message::parse(frame.as_bytes()).expect_err("a digest frame parses");
     assert!(
         matches!(&refused, MessageError::Source { .. })
             && format!("{refused:?}").contains("unknown variant `digest`"),
         "a digest frame at 18.0 was not refused as an unknown kind: {refused:?}"
-    );
-}
-
-/// A frame of the `14.0` wire, the one before this change, is refused by its version. The frame still
-/// carries the `seq` and `prev` fields. A control frame of the same fields at the current version parses.
-#[test]
-fn a_frame_of_wire_version_14_0_is_refused_by_its_version() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let fields = r#""type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"hello","seq":3,"prev":"1111111111111111111111111111111111111111111111111111111111111111","ext":{}"#;
-    let old = format!(r#"{{"v":"14.0","id":"00000000-0000-0000-0000-000000000001",{fields}}}"#);
-    let refused = Message::parse(old.as_bytes()).expect_err("a 14.0 frame parses");
-    assert!(
-        matches!(&refused, MessageError::UnsupportedVersion(version) if version == "14.0"),
-        "the 14.0 frame was not refused by its version: {refused:?}"
-    );
-    let current = format!(r#"{{"v":"18.0","id":"00000000-0000-0000-0000-000000000001",{fields}}}"#);
-    assert!(
-        Message::parse(current.as_bytes()).is_ok(),
-        "the control frame of the same fields at 15.0 does not parse"
-    );
-}
-
-/// The signed wire form of the `14.0` build, captured before the wire change: it carries `seq` and
-/// `prev`. Kept so that the old frame is refused by its version, as the `13.0` test does.
-const OLD_14_0_SIGNED_WIRE: &str = r#"{"v":"14.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdsu7kgwG6","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"7f640d1c198f65d7c272b7206ce3d7ed31c289eca9e09a1c8e28adf770ec02499a7a4b68d837c774a3b8d4bd9a6358e2bd67278f98dbac3ce5fe2e60e5f99006","seq":3,"prev":"1111111111111111111111111111111111111111111111111111111111111111","parents":["2222222222222222222222222222222222222222222222222222222222222222"],"ext":{}}"#;
-
-/// A frame of the `14.0` wire is refused by its version, exactly: the version is the cause to name.
-#[test]
-fn the_old_14_0_signed_literal_is_refused_by_its_version() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let refused = Message::parse(OLD_14_0_SIGNED_WIRE.as_bytes()).expect_err("a 14.0 frame parses");
-    assert!(
-        matches!(&refused, MessageError::UnsupportedVersion(version) if version == "14.0"),
-        "the 14.0 golden was not refused by its version: {refused:?}"
     );
 }

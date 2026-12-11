@@ -112,23 +112,21 @@ pub(crate) fn detach_sessions_under_udp(
 }
 
 /// Whether the proof of a direct path is stale: the pair was `proven` direct, and its selected
-/// path now reads as the relay, as multihop or as gossip, all below a session. Only a path
+/// path now reads as the relay or as multihop, both below a session. Only a path
 /// watcher takes a proof back, and only the lower id has one, so the reading of the admission
 /// table is the only sign of the loss that a pair can have.
 pub(crate) fn proof_is_stale(kind: Option<probe::PathKind>, proven: bool) -> bool {
     proven
         && matches!(
             kind,
-            Some(probe::PathKind::Multihop | probe::PathKind::Gossip | probe::PathKind::Relay)
+            Some(probe::PathKind::Multihop | probe::PathKind::Relay)
         )
 }
 
-/// Whether a proven pair reads as a path that a session replaces and that no peer-to-peer
-/// transport carries: the relay, or the gossip rung (the recursion rule closes a gossip link on
-/// it).
+/// Whether a `proven` pair reads as the relay: a path that a session replaces and that no
+/// peer-to-peer transport carries.
 pub(crate) fn reads_below_a_session(kind: Option<probe::PathKind>, proven: bool) -> bool {
-    proof_is_stale(kind, proven)
-        && matches!(kind, Some(probe::PathKind::Relay | probe::PathKind::Gossip))
+    proven && kind == Some(probe::PathKind::Relay)
 }
 
 /// Whether this node leaves the offer of a session to its peer. The higher id waits to be

@@ -35,12 +35,8 @@
 //   covers the time since its endpoint started. There is no send counter for the custom transports.
 // - net_paths_custom / net_ip_added / net_ip_removed / net_relay_added / net_relay_removed /
 //   net_custom_added / net_custom_removed: the sums of the `idle_net_*` path counters: custom paths
-//   made, and paths opened and closed by kind of transport (a custom path is a WebRTC, multihop or
-//   gossip path).
-// - gt_frames_out / gt_bytes_out / gt_frames_in / gt_bytes_in / gt_not_for_us / gt_dropped: the sums
-//   of the `idle_gt_*` deltas: the gossip transport, which carries QUIC packets as frames on the mesh
-//   topic for a pair with no other path. All zero when the mesh has none. gt_of_udp_in / gt_of_udp_out:
-//   its bytes over the socket bytes of the same direction.
+//   made, and paths opened and closed by kind of transport (a custom path is a WebRTC or multihop
+//   path).
 // - gm_ctrl_out / gm_data_out / gm_ctrl_in / gm_data_in: the sums of the `idle_gm_*` deltas: the bytes of
 //   the iroh-gossip protocol messages that the gossip actor wrote and read, control (membership and
 //   ihave, graft, prune) and data (the `gossip` message, which carries our frames), with the 4 bytes of
@@ -105,12 +101,6 @@ const TOTALS: [string, string][] = [
   ["net_relay_removed", "idle_net_relay_removed"],
   ["net_custom_added", "idle_net_custom_added"],
   ["net_custom_removed", "idle_net_custom_removed"],
-  ["gt_frames_out", "idle_gt_frames_out"],
-  ["gt_bytes_out", "idle_gt_bytes_out"],
-  ["gt_frames_in", "idle_gt_frames_in"],
-  ["gt_bytes_in", "idle_gt_bytes_in"],
-  ["gt_not_for_us", "idle_gt_not_for_us"],
-  ["gt_dropped", "idle_gt_dropped"],
   ["gm_ctrl_out", "idle_gm_ctrl_out"],
   ["gm_data_out", "idle_gm_data_out"],
   ["gm_ctrl_in", "idle_gm_ctrl_in"],
@@ -272,7 +262,6 @@ function summarize(run: string): string {
     `gm_bin=${pairsText(kinds.gmBytesIn)} gm_bout=${pairsText(kinds.gmBytesOut)} ` +
     `gm_nin=${pairsText(kinds.gmCountIn)} gm_nout=${pairsText(kinds.gmCountOut)}`;
   const wireText =
-    `gt_of_udp_in=${percent(totals.get("gt_bytes_in") ?? 0, netIn)} gt_of_udp_out=${percent(totals.get("gt_bytes_out") ?? 0, netOut)} ` +
     `frames_of_udp_in=${percent(wireIn, netIn)} frames_of_udp_out=${percent(wireOut, netOut)} ` +
     `dup_share=${percent(total(kinds.dup), received)} ` +
     `d_share=${percent(total(kinds.dup) + total(kinds.cdup), received)} d_by_kind=${dByKind} ` +

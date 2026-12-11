@@ -803,8 +803,8 @@ fn the_walk_of_a_claim_tick_returns_at_once_on_a_rung_that_says_nothing() {
     });
 }
 
-/// A free rung is claimed, and a taken rung of our own mesh is read as a holder that is not us.
-/// The second answer used to be `false`, the same as "nothing happened".
+/// A free rung is claimed, and a taken rung of our own mesh is read as a holder that is not us,
+/// not as `false`, which means "nothing happened".
 #[test]
 fn a_walk_that_reads_a_holder_of_our_mesh_says_so() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -1859,9 +1859,8 @@ fn a_joiner_finds_a_beacon_that_binds_after_its_setup_within_one_probe() {
 
 /// Another mesh holds a rung of the ladder of the joiner, a rung that was free at setup. The dial
 /// of the rendezvous connects at the first try, and the rung of the other mesh never enters the
-/// book. Before the fix the book offered the whole ladder, and the dial ended on the answer of the
-/// other mesh with `UnknownIssuer`: the warning of the 24-mesh load test, which runs 24 ladders of 8
-/// ports in one host.
+/// book. A book that offers the whole ladder ends the dial on the answer of the other mesh with
+/// `UnknownIssuer`: the 24-mesh load test, which runs 24 ladders of 8 ports in one host, shows it.
 #[test]
 fn a_dial_of_the_rendezvous_does_not_meet_another_mesh_that_holds_a_rung_free_at_setup() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -3340,11 +3339,11 @@ fn shed_and_wait_closes_before_it_returns() {
 #[test]
 fn clearing_a_dead_beacon_closes_its_endpoint() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // Regression: this slot used to be cleared with `*current = None`.
-        // The co-host task ending says nothing about the endpoint, so the
-        // plain drop abandoned a live socket — iroh's `Endpoint dropped
-        // without calling Endpoint::close`, and peers linked to a corpse
-        // until the QUIC idle timeout.
+        // The slot is not cleared with `*current = None`. The co-host task
+        // ending says nothing about the endpoint, so a plain drop abandons a
+        // live socket — iroh's `Endpoint dropped without calling
+        // Endpoint::close`, and peers linked to a corpse until the QUIC idle
+        // timeout.
         let endpoint = loopback_endpoint().await;
         let mut slot = Some(dead_beacon(endpoint.clone()).await);
 
@@ -3598,10 +3597,9 @@ fn a_member_that_links_to_the_beacon_is_reported_to_its_holder() {
 #[test]
 fn ensure_starts_the_probe_instead_of_waiting_for_it() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // The invariant the departure bug came down to: `ensure` runs on the
-        // sole event loop, so it must not block on the probe. It used to,
-        // for the full `HEAL_PROBE` — long enough that `Node::leave`'s
-        // 3s budget expired and the graceful `Left` was never sent.
+        // `ensure` runs on the sole event loop, so it must not block on the
+        // probe: a block for the full `HEAL_PROBE` outlasts the 3s budget of
+        // `Node::leave`, and the graceful `Left` is never sent.
         let params = public_params();
         let peer = loopback_endpoint().await;
         let book = lookup::address_book(&peer);

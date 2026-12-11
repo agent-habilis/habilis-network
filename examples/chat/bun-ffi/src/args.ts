@@ -22,7 +22,7 @@ export const USAGE = `usage: bun src/main.ts <how to reach the mesh> [options]
   options:
     --nick <string>       nickname (default: random word-word)
     --transport <list>    what payload may ride: udp,webrtc,multihop,relay (default),
-                          webrtc, or any with gossip
+                          or another list such as webrtc
                           (part of the mesh id, so every member must pass the
                           same list; relay needs relay in --lookup)
     --relay-url <url>     custom relay ladder, repeatable (which relay, nothing

@@ -176,9 +176,9 @@ fn decode_address(
 ///
 /// Every server is asked concurrently and the first Binding Success wins.
 /// This gather sits on the answerer's critical path — a browser's signal
-/// round waits for the native answer envelope, which waits for this — so the
-/// old shape, servers tried in order with a full timeout each, taxed every
-/// connect by a whole timeout per dead server. The probes still share the one
+/// round waits for the native answer envelope, which waits for this — so
+/// servers tried in order with a full timeout each would tax every connect by
+/// a whole timeout per dead server. The probes still share the one
 /// media socket (see the module docs), which is why this is a single receive
 /// loop matching transaction ids rather than racing futures that would steal
 /// each other's datagrams.

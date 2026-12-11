@@ -69,12 +69,12 @@ pub struct JoinOptions {
     /// any uses only those; naming none is a loopback mesh. Ignored with a
     /// `topic` (always all three) or a `mesh` id (which carries its own).
     pub lookup: Vec<Lookup>,
-    /// What may carry payload: any of `udp`, `webrtc`, `multihop`, `gossip`, `relay`, with
+    /// What may carry payload: any of `udp`, `webrtc`, `multihop`, `relay`, with
     /// `udp` or `webrtc` among them, and `udp` with `multihop`. Empty ⇒
     /// `udp,webrtc,multihop,relay`: data goes peer to peer, through other members when no
     /// direct path exists, and over the relay as the last path. Without a relay lookup the
     /// default has no `relay`. A list names what it carries: without `relay` the relay serves
-    /// lookup only, and without `gossip` there is none.
+    /// lookup only.
     /// `relay`, or
     /// a list without `udp`,
     /// needs `relay` in `lookup`. Part of the mesh id, so a joiner inherits
@@ -500,8 +500,8 @@ mod tests {
     }
 
     /// The JSON a browser tab hands over is this struct verbatim, so its
-    /// shape is a contract: the three lists and the ladder. A field from
-    /// before the split is a typo now, not a silent no-op.
+    /// shape is a contract: the three lists and the ladder. An unknown field
+    /// is an error, not a silent no-op.
     #[test]
     fn the_json_shape_is_the_three_choices() {
         let _guard = ::habilis_network_test_tracing::init();

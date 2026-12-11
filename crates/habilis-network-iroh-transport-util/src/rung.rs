@@ -90,7 +90,7 @@ fn stays(kept: &PathSelectionData<'_>, best: &PathSelectionData<'_>) -> bool {
 }
 
 /// One rung of the path ladder, best first: a direct IP path, then `WebRTC`, then
-/// multihop, then gossip, then the relay. A node with every rung climbs to the
+/// multihop, then the relay. A node with every rung climbs to the
 /// highest one it has, and falls one rung when that path goes away.
 ///
 /// The order is the declaration order, and both selectors take it from here, so
@@ -114,10 +114,6 @@ pub enum Rung {
     WebRtc,
     /// A path that hops through other members.
     Multihop,
-    /// QUIC packets carried as frames on the mesh gossip topic. It stands above
-    /// the relay, which is infrastructure, and below every path between two
-    /// members.
-    Gossip,
     /// The relay, the last resort.
     Relay,
     /// A custom transport that the caller does not name, below every other rung.
@@ -126,11 +122,10 @@ pub enum Rung {
 
 impl Rung {
     /// Every rung, best first.
-    pub const LADDER: [Self; 6] = [
+    pub const LADDER: [Self; 5] = [
         Self::Ip,
         Self::WebRtc,
         Self::Multihop,
-        Self::Gossip,
         Self::Relay,
         Self::Other,
     ];
@@ -165,12 +160,10 @@ pub fn rung_of(path: &PathSelectionData<'_>, custom: impl Fn(u64) -> Rung) -> Ru
 pub const WEBRTC_TRANSPORT_ID: u64 = 0x5752_5443;
 /// Transport id of the multihop custom transport.
 pub const MULTIHOP_TRANSPORT_ID: u64 = 0x6d68;
-/// Transport id of the gossip custom transport.
-pub const GOSSIP_TRANSPORT_ID: u64 = 0x6773;
 
 /// The rung of a custom transport id: the one function every selector asks, so
 /// that no selector ranks a transport it does not know below the relay or above
-/// its place. An id that none of the three names is [`Rung::Other`].
+/// its place. An id that neither of the two names is [`Rung::Other`].
 ///
 /// The ids live here because this crate is below the transport crates, which
 /// cannot name each other. Each transport crate keeps its own constant, and a
@@ -190,7 +183,6 @@ pub fn custom_rung(id: u64) -> Rung {
     match id {
         WEBRTC_TRANSPORT_ID => Rung::WebRtc,
         MULTIHOP_TRANSPORT_ID => Rung::Multihop,
-        GOSSIP_TRANSPORT_ID => Rung::Gossip,
         _ => Rung::Other,
     }
 }

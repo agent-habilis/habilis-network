@@ -224,45 +224,30 @@ mod tests {
         );
     }
 
-    // The recursion rule closes a gossip link on the gossip rung, so a pair that reads as the
-    // gossip rung is raced as one that reads as the relay: its proof is taken back and the
-    // session round reports at once, not after it judges the connection for UDP.
+    // Only the relay reads below a session: multihop is peer to peer, so its proof stays, and an
+    // unproven pair has no proof to take back.
     #[test]
-    fn a_proven_pair_on_gossip_is_demoted_as_one_on_the_relay() {
+    fn only_a_proven_pair_on_the_relay_reads_below_a_session() {
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
             session_policy::reads_below_a_session(Some(PathKind::Relay), true),
-            "a proven pair on gossip is demoted as one on the relay"
+            "a proven pair on the relay is demoted"
         );
         assert!(
-            session_policy::reads_below_a_session(Some(PathKind::Gossip), true),
-            "a proven pair on gossip reads below a session"
+            !session_policy::reads_below_a_session(Some(PathKind::Relay), false),
+            "an unproven pair on the relay has no proof to take back"
         );
-        assert!(
-            !session_policy::reads_below_a_session(Some(PathKind::Gossip), false),
-            "a proven pair on gossip is not demoted further"
-        );
-        for kind in [Some(PathKind::Ip), Some(PathKind::WebRtc), None] {
+        for kind in [
+            Some(PathKind::Ip),
+            Some(PathKind::WebRtc),
+            Some(PathKind::Multihop),
+            None,
+        ] {
             assert!(
                 !session_policy::reads_below_a_session(kind, true),
                 "{kind:?}"
             );
         }
-    }
-
-    // A pair on gossip is below a session as a pair on multihop is: its proof of a direct path is
-    // stale, and it asks for a session.
-    #[test]
-    fn a_pair_on_gossip_is_offered_a_session_even_when_proven_direct() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert!(
-            session_policy::proof_is_stale(Some(PathKind::Gossip), true),
-            "the proof of a pair on gossip is stale"
-        );
-        assert!(
-            session_policy::wants_session(false, Some(PathKind::Gossip), true),
-            "a pair on gossip is offered a session even when proven direct"
-        );
     }
 
     // A pair that multihop carries is off the relay, so it is proven direct, but a
@@ -301,11 +286,10 @@ mod tests {
             "a native-shaped peer does not need the webrtc lane"
         );
 
-        // Nothing advertised at all used to be treated as browser-shaped, on
-        // the grounds that a native peer with its IP transports cleared looks
-        // the same. It does not: that peer keeps its relay transport, which is
+        // Nothing advertised at all is not browser-shaped: a native peer with
+        // its IP transports cleared keeps its relay transport, which is
         // `browser_shaped` above. An address with no transports at all only
-        // ever means "not known yet", and reading it as a browser is what let
+        // ever means "not known yet", and reading it as a browser would let
         // the retry pass open a lane with every native peer. See
         // `an_address_with_no_transports_is_unknown_not_a_browser`.
         assert!(
@@ -1772,7 +1756,7 @@ mod tests {
         );
     }
 
-    /// The same for a lane peer: its session is no longer kept for ever. It goes at the backstop
+    /// The same for a lane peer: its session is not kept for ever. It goes at the backstop
     /// like any other, and the pair waits for a held frame to be offered one again.
     #[test]
     fn a_lane_session_nothing_uses_is_detached_at_the_backstop() {
@@ -2779,14 +2763,6 @@ mod tests {
                     state.direct.get(&bob),
                     Some(&DirectState::Direct),
                     "a session carries the pair: the reading of one connection does not take the proof back"
-                );
-
-                // The same for a connection that reads the gossip rung: the graft is not skipped, as the
-                // gossip link will ride the session and not the rung.
-                state.path_kinds.insert(bob, PathKind::Gossip);
-                assert!(
-                    !state.rides_gossip_rung(bob),
-                    "a session carries the pair: a connection on the gossip rung does not stop the graft"
                 );
 
                 router.shutdown().await.expect("shutdown");

@@ -36,8 +36,8 @@ use std::{fmt, sync};
 /// [`setup_mesh`](crate::daemon::setup::setup_mesh) and handed to
 /// [`Node::spawn`](crate::daemon::node::Node::spawn) or [`run`](crate::daemon::run) unmodified. The
 /// fields are crate-private both because most are `iroh` types the surface must
-/// not expose, and because three of them used to be patched in after
-/// construction — a window in which the value was knowingly wrong.
+/// not expose, and because a field patched in after construction leaves a
+/// window in which the value is knowingly wrong.
 ///
 /// # Examples
 ///

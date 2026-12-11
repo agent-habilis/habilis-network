@@ -81,10 +81,8 @@ pub fn directory_config(lookups: LookupOpts) -> MeshConfig {
         password: None,
         issuer_pubkey: None,
         // Whatever the advertised mesh chose: the directory is a separate rendezvous mesh that
-        // carries advertisements, not data. It always uses gossip, which is how advertisers and
-        // discoverers meet, and never the relay for payload, which its lookups may not have.
-        transport: TransportPolicy::default()
-            .relay_transport(false)
-            .gossip(true),
+        // carries advertisements, not data, and never uses the relay for payload, which its
+        // lookups may not have.
+        transport: TransportPolicy::default().relay_transport(false),
     }
 }

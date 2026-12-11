@@ -39,7 +39,7 @@ const UNREACHABLE: &str = "does not refer to a reachable function";
 
 /// The crate that the list check lints: it depends on Tokio, which the list names, and clippy says
 /// the line once for each crate that depends on the crate in the path.
-const LIST_CRATE: &str = "habilis-network-iroh-gossip-transport";
+const LIST_CRATE: &str = "habilis-network-iroh-multihop-transport";
 
 /// A path in `clippy.toml` that names no function is only a warning, which `-D warnings` leaves
 /// alone, so a typo would switch one entry of the list off and fail nothing. This looks for the

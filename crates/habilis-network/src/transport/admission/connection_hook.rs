@@ -1,7 +1,9 @@
 //! The hook that admits or refuses a connection at the endpoint.
 use std::future::{self, Future};
 
-use crate::transport::{PathGate, direct_only_gossip, payload_path};
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::transport::payload_path;
+use crate::transport::{PathGate, direct_only_gossip};
 
 use std::sync::atomic::Ordering;
 
@@ -25,12 +27,8 @@ impl EndpointHooks for ConnectionHook {
         connection: &'a Connection,
     ) -> impl Future<Output = AfterHandshakeOutcome> + Send + 'a {
         self.admission.note_connection(connection);
-        // A gossip connection on the gossip rung would carry the gossip that its frames need:
-        // both ends close it, whatever the mesh policy says, and before the relay watch, which is
-        // policy-gated.
+        #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
         if connection.alpn() == net::GOSSIP_ALPN {
-            payload_path::watch_gossip_recursion(connection, self.admission.clone());
-            #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             payload_path::track_gossip_conn(connection);
         }
         // The accept side watches the gossip connections it holds
