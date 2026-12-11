@@ -96,6 +96,7 @@ mod tests {
         FileId, Root, chunk_count, chunk_hash,
     };
     use std::error::Error as _;
+    use std::io;
 
     /// Bytes that differ per position and per seed, so a chunk taken from one
     /// place cannot accidentally equal a chunk taken from another.
@@ -663,7 +664,7 @@ mod tests {
         );
         let store = ChunkError::Store {
             step: "reading a chunk".to_owned(),
-            source: Box::new(std::io::Error::other("disk gone")),
+            source: Box::new(io::Error::other("disk gone")),
         };
         assert_eq!(
             store.to_string(),
@@ -677,7 +678,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let store = ChunkError::Store {
             step: "reading a chunk".to_owned(),
-            source: Box::new(std::io::Error::other("disk gone")),
+            source: Box::new(io::Error::other("disk gone")),
         };
         let source = store.source().expect("a store error carries its source");
         assert_eq!(
