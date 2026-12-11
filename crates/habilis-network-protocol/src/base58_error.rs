@@ -54,12 +54,22 @@ impl fmt::Display for Base58Error {
 
 impl error::Error for Base58Error {}
 
-fn checksum(bytes: &[u8]) -> [u8; 4] {
+pub(crate) const CHECKSUM_LEN: usize = 4;
+
+/// The longest text that `encode` writes for a payload of `payload_bytes`.
+/// Base58 writes at most 138 characters for each 100 bytes (log 256 / log 58 is
+/// about 1.366). Decoding costs the square of the text length, so a decoder checks
+/// this cap before it decodes.
+pub(crate) const fn max_text_len(payload_bytes: usize) -> usize {
+    (payload_bytes + CHECKSUM_LEN) * 138 / 100 + 1
+}
+
+fn checksum(bytes: &[u8]) -> [u8; CHECKSUM_LEN] {
     use sha2::Digest;
     let first = Sha256::digest(bytes);
     let second = Sha256::digest(first);
-    let mut out = [0u8; 4];
-    out.copy_from_slice(&second[..4]);
+    let mut out = [0u8; CHECKSUM_LEN];
+    out.copy_from_slice(&second[..CHECKSUM_LEN]);
     out
 }
 
@@ -112,10 +122,10 @@ pub fn decode(encoded: &str, what: &str) -> Result<Vec<u8>, Base58Error> {
     let Ok(decoded) = bs58::decode(encoded).into_vec() else {
         return Err(Base58Error::Alphabet(what.to_owned()));
     };
-    if decoded.len() < 4 {
+    if decoded.len() < CHECKSUM_LEN {
         return Err(Base58Error::Short(what.to_owned()));
     }
-    let (payload, received) = decoded.split_at(decoded.len() - 4);
+    let (payload, received) = decoded.split_at(decoded.len() - CHECKSUM_LEN);
     if received != checksum(payload) {
         return Err(Base58Error::Checksum(what.to_owned()));
     }

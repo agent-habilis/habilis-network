@@ -17,7 +17,7 @@ use iroh_base::{PublicKey, Signature};
 use super::InviteError;
 use crate::base58check::{self, take_array};
 use crate::crypto::{self, Password, SymmetricKey};
-use crate::meshes::{LockedMesh, Mesh, MeshId};
+use crate::meshes::{LockedMesh, MAX_ID_TEXT_LEN, Mesh, MeshId, SEED_LEN};
 use crate::{identity, seal_error};
 use habilis_network_util::unix_secs::UnixSecs;
 use zeroize::Zeroizing;
@@ -36,6 +36,11 @@ const PASSWORD_BIT: u8 = 0b0000_0001;
 /// Domain-separation prefix on the issuer-signed bytes, so an invite signature
 /// can never be replayed as any other Ed25519 signature in the system.
 const SIG_DOMAIN: &[u8] = b"habilis-mesh/invite/v1";
+
+/// The longest ticket payload: version, kind, expiry, flags, signature, the id
+/// length and text, and a root sealed under a password.
+const MAX_TICKET_BYTES: usize =
+    1 + 1 + 8 + 1 + 64 + 2 + MAX_ID_TEXT_LEN + SEED_LEN + seal_error::SEAL_SYMMETRIC_OVERHEAD;
 
 /// A decoded invite ticket. Parsing (`decode`) is structural only — verifying
 /// the issuer signature, checking expiry, and unwrapping the root all happen in
@@ -94,7 +99,6 @@ fn signing_bytes(mesh_hash: &str, root: &SymmetricKey, expiry: UnixSecs) -> Vec<
 /// ttl of one millisecond is not already spent. `password` (the mesh's, if it
 /// has one) wraps the root so a scraped invite still needs it.
 ///
-/// # Errors
 /// # Errors
 /// [`InviteError::Refused`] when this session is not the creator (holds no issuer
 /// key), or when `mesh` is not invite-only.
@@ -163,13 +167,24 @@ impl InviteTicket {
         self.password
     }
 
-    /// The id of the mesh this invite opens. The id is not secret, so a protected
-    /// invite gives it without the password: a joiner can see that it is already a
-    /// member before it asks for the password.
+    /// The id of the mesh this invite opens, read without the password, so a joiner
+    /// can see that it is already a member before it asks for the password.
+    ///
+    /// It runs every check that needs no password: the mesh is invite-only, the
+    /// invite has not expired, and a plain invite has the issuer's signature. The
+    /// signature of a protected invite covers the root that only the password
+    /// unwraps, so that ticket is not proven genuine until [`Self::redeem`].
     ///
     /// # Errors
-    /// [`InviteError::Source`] if the embedded id is malformed.
+    /// [`InviteError::Source`] if the embedded id is malformed, and
+    /// [`InviteError::Refused`] if a check that needs no password fails.
     pub fn mesh_id(&self) -> Result<MeshId, InviteError> {
+        let locked = self.invite_only_mesh()?;
+        if self.password {
+            self.check_expiry()?;
+        } else {
+            self.verify(&locked, None)?;
+        }
         self.mesh_hash
             .parse()
             .map_err(InviteError::with_step("invite carries an invalid mesh id"))
@@ -196,14 +211,16 @@ impl InviteTicket {
     /// Decode a bare base58 invite ticket — structural parse only.
     ///
     /// # Errors
-    /// # Errors
     /// [`InviteError::Base58`] for a bad Base58 text or checksum, [`InviteError::Truncated`]
     /// when the ticket ends early, [`InviteError::UnsupportedVersion`] for another
     /// version, [`InviteError::Refused`] for the wrong kind, and [`InviteError::Source`]
     /// for a field that does not decode.
     pub fn decode(token: &str) -> Result<Self, InviteError> {
-        let framed =
-            base58check::decode(token.trim(), "invite ticket").map_err(InviteError::Base58)?;
+        let token = token.trim();
+        if token.len() > base58check::max_text_len(MAX_TICKET_BYTES) {
+            return Err(InviteError::Refused("invite ticket too long"));
+        }
+        let framed = base58check::decode(token, "invite ticket").map_err(InviteError::Base58)?;
         let version = *framed
             .first()
             .ok_or(InviteError::Truncated("ticket too short"))?;
@@ -266,19 +283,36 @@ impl InviteTicket {
     /// expired invite. Returns a mesh ready to join.
     ///
     /// # Errors
-    /// # Errors
     /// [`InviteError::Source`] for a malformed embedded hash or a bad issuer key,
     /// [`InviteError::Refused`] for a missing or unexpected password, an invalid issuer
     /// signature (not creator-minted or tampered), or an expired invite.
     pub fn redeem(&self, password: Option<&Password>) -> Result<Mesh, InviteError> {
+        let locked = self.invite_only_mesh()?;
+        let root = self.verify(&locked, password)?;
+        Ok(locked.redeem_with(root))
+    }
+
+    fn invite_only_mesh(&self) -> Result<LockedMesh, InviteError> {
         let locked: LockedMesh = self
             .mesh_hash
             .parse()
             .map_err(InviteError::with_step("invite carries an invalid mesh id"))?;
+        if !locked.requires_invite() {
+            return Err(InviteError::Refused("invite is for a non-invite-only mesh"));
+        }
+        Ok(locked)
+    }
+
+    /// Unwrap the root, check the issuer's signature over it, and check the expiry.
+    fn verify(
+        &self,
+        locked: &LockedMesh,
+        password: Option<&Password>,
+    ) -> Result<SymmetricKey, InviteError> {
         let issuer_pubkey = *locked
             .issuer_pubkey()
             .ok_or(InviteError::Refused("invite is for a non-invite-only mesh"))?;
-        let root = self.unwrap_root(&locked, password)?;
+        let root = self.unwrap_root(locked, password)?;
         let pubkey = PublicKey::from_bytes(&issuer_pubkey)
             .map_err(InviteError::with_step("invalid issuer public key"))?;
         let signature = Signature::from_bytes(&self.signature);
@@ -291,10 +325,15 @@ impl InviteTicket {
                 "invalid invite signature — not creator-minted, or tampered",
             ));
         }
+        self.check_expiry()?;
+        Ok(root)
+    }
+
+    fn check_expiry(&self) -> Result<(), InviteError> {
         if self.expiry != UnixSecs::ZERO && UnixSecs::now() >= self.expiry {
             return Err(InviteError::Refused("this invite has expired"));
         }
-        Ok(locked.redeem_with(root))
+        Ok(())
     }
 
     fn unwrap_root(
@@ -650,6 +689,61 @@ mod tests {
         assert!(error.contains("expired"), "got: {error}");
     }
 
+    // Base58 decoding costs the square of the text length, so a text longer than
+    // any ticket is refused before it is decoded.
+    #[test]
+    fn a_token_longer_than_any_ticket_is_refused_before_it_is_decoded() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let error = InviteTicket::decode(&"2".repeat(1_000_000))
+            .expect_err("no ticket is a million characters long")
+            .to_string();
+        assert!(error.contains("too long"), "got: {error}");
+    }
+
+    // `mesh_id` runs every check that needs no password, so a joiner never takes a
+    // forged, expired or open-mesh ticket as the name of a mesh it holds.
+    #[test]
+    fn a_plain_invite_with_a_forged_signature_names_no_mesh() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let mut ticket = minted(&mesh, Some(Duration::from_hours(1)), None);
+        ticket.signature = [0u8; 64];
+        assert!(
+            ticket.mesh_id().is_err(),
+            "a plain invite carries its root, so its signature is checked"
+        );
+    }
+
+    #[test]
+    fn an_expired_protected_invite_names_no_mesh() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let mut ticket = minted(&mesh, Some(Duration::from_hours(1)), Some(&pw("hunter2")));
+        ticket.expiry = UnixSecs::now() - Duration::from_secs(100);
+        let error = ticket
+            .mesh_id()
+            .expect_err("the expiry needs no password, so it is checked")
+            .to_string();
+        assert!(error.contains("expired"), "got: {error}");
+    }
+
+    #[test]
+    fn an_invite_for_an_open_mesh_names_no_mesh() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut ticket = minted(&creator(), None, Some(&pw("hunter2")));
+        ticket.mesh_hash = Mesh::try_new(
+            Seed::new([2u8; 32]),
+            MeshName::try_new("t").expect("the literal \"t\" is a valid mesh name"),
+            MeshConfig::loopback(),
+        )
+        .expect("the fixture seed, name and config form a valid mesh")
+        .to_string();
+        assert!(
+            ticket.mesh_id().is_err(),
+            "only an invite-only mesh is joined by invite"
+        );
+    }
+
     // A joiner checks that it is not already in the mesh before it asks the user
     // for the password, so the id must be readable without the password.
     #[test]
@@ -660,7 +754,11 @@ mod tests {
         let id = ticket
             .mesh_id()
             .expect("a minted ticket carries the id of the mesh that minted it");
-        assert_eq!(id.as_str(), mesh.to_string());
+        assert_eq!(
+            id.as_str(),
+            mesh.to_string(),
+            "the invite names the mesh that minted it"
+        );
     }
 
     // ── adversarial: password wrap ────────────────────────────────────────
