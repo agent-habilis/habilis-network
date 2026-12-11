@@ -93,6 +93,51 @@ fn test_alive_round_trip() {
     );
 }
 
+/// Only an app frame is cut into shards: the receive path hands a joined group to the app, and a
+/// shard skips the handler of an engine kind. A shard header on any other kind does not parse.
+#[test]
+fn parse_rejects_a_shard_header_on_a_kind_that_is_not_an_app_frame() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let group = super::ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+        .expect("a valid group");
+    let header = || Some(super::Shard::new(group.clone(), 2).index(0));
+    for message in [
+        Message::new_alive(&sid(), &nick("word-word")),
+        Message::new_joined(&sid(), &nick("word-word")),
+        Message::new_ping(&sid(), &nick("word-word")),
+    ] {
+        let kind = message.kind.clone();
+        let bytes = message
+            .shard(header())
+            .serialize()
+            .expect("the fixture message is well formed, so it serializes");
+        let error = Message::parse(&bytes).expect_err(&format!("should reject: {kind:?}"));
+        assert_eq!(
+            error.to_string(),
+            "a shard header on a kind that is not an app frame",
+            "for: {kind:?}"
+        );
+    }
+    let app = Message::new_app(
+        &sid(),
+        &nick("word-word"),
+        AppFrameParams {
+            tag: AppTag::try_new("app_msg").expect("a valid app tag"),
+            to: None,
+            corr: None,
+            body: MessageBody::from("hello "),
+        },
+    );
+    let bytes = app
+        .shard(header())
+        .serialize()
+        .expect("the fixture message is well formed, so it serializes");
+    assert!(
+        Message::parse(&bytes).is_ok(),
+        "a shard of an app frame parses"
+    );
+}
+
 #[test]
 fn test_ping_round_trip() {
     let _guard = ::habilis_network_test_tracing::init();

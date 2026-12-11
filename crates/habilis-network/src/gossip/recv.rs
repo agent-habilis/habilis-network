@@ -641,11 +641,11 @@ pub(crate) async fn ingest_from(
     // signing its own message under a **victim's** id gets a different key and
     // cannot suppress the victim's genuine message. Re-broadcasts of
     // `joined`/`Alive` mint fresh ids so they are never falsely suppressed
-    // here. Only authenticated messages reach this gate. A shard stays out of the set: the
-    // reassembly store dedups its own slots, and a reaped group must complete when a shard is served again.
+    // here. Only authenticated messages reach this gate.
     // A slice that answers a pull skips this gate, because the store is idempotent and takes it once.
     let pulled = take_pulled_answer(&verified, state, Instant::now());
-    if verified.shard.is_none() && !pulled && state.mark_seen(&verified) {
+    let repeat = !pulled && state.mark_seen(&verified);
+    if repeat && verified.shard.is_none() {
         note_repeat(state, &shape);
         restore_lost_proof(&verified, state, app, context).await;
         return;
@@ -654,15 +654,13 @@ pub(crate) async fn ingest_from(
     if test_hook_drops(state, &verified) {
         return;
     }
-    // A shard of a group already surfaced is a repeat, and it is not a sighting of its author. A repeat
-    // of a partial shard still counts as a sighting and reaches the lifecycle. That is accepted, because
-    // a partial group lives at most one reassembly TTL.
-    if verified.shard.as_ref().is_some_and(|shard| {
-        state
-            .receive_memory
-            .reassembled_groups
-            .contains(&(verified.key(), shard.group.clone()))
-    }) {
+    // A shard of a group already surfaced is a repeat, and it is not a sighting of its author.
+    if of_surfaced_group(&verified, state) {
+        return;
+    }
+    if repeat {
+        note_repeat(state, &shape);
+        serve_shard_again(&verified, state, app, context).await;
         return;
     }
     state.idle.fresh += 1;
@@ -1404,6 +1402,41 @@ fn pong_for(
         .or_else(|| proofs.get(&signer))
         .filter(|eid| Some(*eid) != state.rendezvous_id);
     (answer, target)
+}
+
+/// Whether `message` is a shard of a group that was already joined and surfaced.
+fn of_surfaced_group(message: &Verified, state: &EventLoopState) -> bool {
+    message.shard.as_ref().is_some_and(|shard| {
+        state
+            .receive_memory
+            .reassembled_groups
+            .contains(&(message.key(), shard.group.clone()))
+    })
+}
+
+/// A repeat of a shard whose group is not surfaced. It is not a sighting of its author, so it does
+/// not reach the lifecycle: a copy that a relay held would keep a dead peer in the roster. It
+/// still reaches the reassembly store, which dedups its own slots, because a reaped group must
+/// complete when a shard is served again. A group that this copy completes surfaces as the roster
+/// gate decides for a first copy: for an admitted session, past the join horizon.
+async fn serve_shard_again(
+    message: &Verified,
+    state: &mut EventLoopState,
+    app: &mut dyn NodeApp,
+    context: &HandlerCtx<'_>,
+) {
+    let surfaceable =
+        state.admits_session(message, context.author) && state.is_surfaceable(message.timestamp);
+    handle_shard(
+        InboundFrame {
+            message,
+            surfaceable,
+        },
+        state,
+        app,
+        context,
+    )
+    .await;
 }
 
 struct InboundFrame<'message> {
@@ -6932,6 +6965,62 @@ mod first_contact_tests {
                 state.last_seen.get(&key),
                 Some(&surfaced),
                 "a repeat of a surfaced shard refreshed the sighting of its author"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A repeat of a shard whose group is not complete does not reach the lifecycle. A copy that a
+    /// relay held is not a sighting of its author: it would keep a dead peer in the roster.
+    #[test]
+    fn a_repeat_of_a_partial_shard_does_not_refresh_its_author() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let mut message = Message::new_app(
+                &node.mesh,
+                &nick("bob"),
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("hello "),
+                ),
+            );
+            message.shard = Some(Shard::new(group, 2).index(0));
+            let first = message.sign(&author);
+            let wire = first.serialize().expect("serialize").into_bytes();
+            let key = first.key();
+            let mut app = Inert;
+            let mut state = fresh_state();
+            ingest(wire.clone(), &mut state, &mut app, &context).await;
+            assert!(state.peers.contains(&key), "the first shard is a sighting");
+            let heard = clock::Instant::now();
+            state.last_seen.insert(key, heard);
+            tokio_time::sleep(Duration::from_millis(5)).await;
+
+            ingest(wire.clone(), &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.last_seen.get(&key),
+                Some(&heard),
+                "a repeat of a partial shard refreshed the sighting of its author"
+            );
+
+            // The same copy after the store reaped the partial group.
+            let reaped_at =
+                clock::Instant::now() + consts::REASSEMBLY_STALE + Duration::from_secs(1);
+            assert!(
+                state.reassembly.sweep_stale(reaped_at) > 0,
+                "the partial group was not reaped"
+            );
+            ingest(wire, &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.last_seen.get(&key),
+                Some(&heard),
+                "a repeat of a reaped shard refreshed the sighting of its author"
             );
             node.endpoint.close().await;
         });
