@@ -76,25 +76,11 @@ struct Message {
     profile: Option<Profile>,
     executable: Option<PathBuf>,
     manifest_path: Option<PathBuf>,
-    target: Option<Target>,
 }
 
 #[derive(serde::Deserialize)]
 struct Profile {
     test: bool,
-}
-
-#[derive(serde::Deserialize)]
-struct Target {
-    kind: Vec<String>,
-}
-
-/// What `cargo test --no-run` built.
-struct Built {
-    executables: Vec<Executable>,
-    /// Whether a library was built. Only a library has doctests, and `cargo test --doc` fails on a
-    /// package with none, as `cargo test -p tasks` shows.
-    has_library: bool,
 }
 
 /// A `cargo test` row, run with its binaries concurrent.
@@ -120,8 +106,7 @@ impl ParallelTest {
     /// Build once, run every binary and the doctests, and fail if any failed.
     pub(crate) fn run(&self) -> TaskOutcome {
         let started = Instant::now();
-        let built = self.build()?;
-        let mut executables = built.executables;
+        let mut executables = self.build()?;
         executables.sort_by_key(|executable| {
             let name = executable.name();
             (!START_FIRST.contains(&name.as_str()), name)
@@ -131,19 +116,14 @@ impl ParallelTest {
             .partition(|executable| RUN_ALONE.iter().any(|(name, _)| *name == executable.name()));
 
         let jobs = jobs();
-        let doctests = if built.has_library {
-            " and the doctests"
-        } else {
-            ""
-        };
         output::status(
             "Running",
             &format!(
-                "{} test binaries{doctests}, {jobs} at a time",
+                "{} test binaries and the doctests, {jobs} at a time",
                 together.len() + alone.len()
             ),
         );
-        let mut finished = self.run_together(together, built.has_library, jobs);
+        let mut finished = self.run_together(together, jobs);
         for executable in alone {
             finished.push(report(run_binary(&executable)));
         }
@@ -161,7 +141,7 @@ impl ParallelTest {
     }
 
     /// `cargo test <row> --no-run`, and the executables it names.
-    fn build(&self) -> Result<Built, Box<dyn error::Error>> {
+    fn build(&self) -> Result<Vec<Executable>, Box<dyn error::Error>> {
         let build = Command::new("cargo")
             .args(&self.arguments)
             .args(["--no-run", "--message-format=json-render-diagnostics"])
@@ -172,7 +152,6 @@ impl ParallelTest {
         }
 
         let mut executables: Vec<Executable> = Vec::new();
-        let mut has_library = false;
         for line in String::from_utf8_lossy(&build.stdout).lines() {
             let Ok(message) = serde_json::from_str::<Message>(line) else {
                 continue;
@@ -181,12 +160,6 @@ impl ParallelTest {
                 continue;
             }
             let is_test = message.profile.is_some_and(|profile| profile.test);
-            let is_library = message.target.is_some_and(|target| {
-                target
-                    .kind
-                    .iter()
-                    .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "proc-macro"))
-            });
             let (Some(path), Some(manifest)) = (message.executable, message.manifest_path) else {
                 continue;
             };
@@ -194,29 +167,20 @@ impl ParallelTest {
                 continue;
             };
             if is_test && !executables.iter().any(|known| known.path == path) {
-                has_library |= is_library;
                 executables.push(Executable { path, package_dir });
             }
         }
         if executables.is_empty() {
             return Err("cargo built no test binaries".into());
         }
-        Ok(Built {
-            executables,
-            has_library,
-        })
+        Ok(executables)
     }
 
     /// Run the binaries and the doctests, `jobs` at a time, in the order given.
-    fn run_together(
-        &self,
-        executables: Vec<Executable>,
-        with_doctests: bool,
-        jobs: usize,
-    ) -> Vec<Finished> {
+    fn run_together(&self, executables: Vec<Executable>, jobs: usize) -> Vec<Finished> {
         let pending: VecDeque<Executable> = executables.into();
         let queue = Mutex::new(pending);
-        let doctests = Mutex::new(with_doctests.then(|| self.arguments.clone()));
+        let doctests = Mutex::new(Some(self.arguments.clone()));
         let results = Mutex::new(Vec::new());
 
         thread::scope(|scope| {
@@ -225,16 +189,18 @@ impl ParallelTest {
                     loop {
                         let next = queue.lock().expect("the queue lock").pop_front();
                         let finished = match next {
-                            Some(executable) => run_binary(&executable),
+                            Some(executable) => Some(run_binary(&executable)),
                             None => match doctests.lock().expect("the doctest lock").take() {
                                 Some(arguments) => run_doctests(&arguments),
                                 None => return,
                             },
                         };
-                        results
-                            .lock()
-                            .expect("the results lock")
-                            .push(report(finished));
+                        if let Some(finished) = finished {
+                            results
+                                .lock()
+                                .expect("the results lock")
+                                .push(report(finished));
+                        }
                     }
                 });
             }
@@ -262,11 +228,20 @@ fn run_binary(executable: &Executable) -> Finished {
     finish(executable.name(), started, result)
 }
 
-/// `cargo test <row> --doc`: the doctests, which cargo compiles as it runs them.
-fn run_doctests(arguments: &[String]) -> Finished {
+/// What cargo says of `cargo test --doc` on a package with no library, such as `tasks`: the row
+/// has no doctests, which is no failure.
+const NO_LIBRARY: &str = "no library targets found";
+
+/// `cargo test <row> --doc`: the doctests, which cargo compiles as it runs them. `None` when the
+/// row selects no library, so a row cannot fail on doctests that do not exist.
+fn run_doctests(arguments: &[String]) -> Option<Finished> {
     let started = Instant::now();
     let result = Command::new("cargo").args(arguments).arg("--doc").output();
-    finish("doctests".to_owned(), started, result)
+    let finished = finish("doctests".to_owned(), started, result);
+    if !finished.passed && finished.output.contains(NO_LIBRARY) {
+        return None;
+    }
+    Some(finished)
 }
 
 fn finish(name: String, started: Instant, result: io::Result<Output>) -> Finished {
