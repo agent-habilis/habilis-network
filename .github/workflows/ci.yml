@@ -273,7 +273,9 @@ jobs:
             echo "clippy did not warn about a path that names no function: has its message changed?"
             exit 1
           fi
-          cargo clean -p $crate --target wasm32-unknown-unknown
+          # No clean here: clippy tracks CLIPPY_CONF_DIR, so the run below, with the real config, lints
+          # the crate again after the probe run (checked: it prints `Checking <crate>` and none of the
+          # probe's warning). The clean before the probe is the one that is needed.
           out=$(cargo clippy --target wasm32-unknown-unknown -p $crate -- -D warnings -D clippy::disallowed_methods 2>&1)
           if grep "$dead" <<< "$out"; then
             echo "clippy.toml lists a path that names no function"
