@@ -540,10 +540,6 @@ fn wire_transports(
     // The direct-path transport the session manager fills; `None` leaves
     // every pair to iroh's own paths.
     state.webrtc = transports.webrtc_enabled.then_some(transports.webrtc);
-    // The gossip transport of the member endpoint, when the mesh has gossip: the admission table
-    // made it with the endpoint and keeps it, to tell it which peers are established and which
-    // pairs a higher rung carries.
-    state.gossip_handle = state.webrtc_admission.gossip_handle();
     state.unicast_pool =
         transport::UnicastPool::new(endpoint.clone(), transports.relay_transport.relay_allowed());
     state
@@ -660,17 +656,14 @@ async fn start_rendezvous(
     (rendezvous, rival_probe, rung_reports)
 }
 
-/// Joins the gossip topic and starts the tasks that carry its frames: the split of the receiver,
-/// and the drain of the topic frames, so that the loop never waits for the gossip actor.
+/// Joins the gossip topic and starts the split of its receiver, so that the loop never waits for
+/// the gossip actor.
 fn join_gossip(
     state: &mut EventLoopState,
     topic: GossipTopic,
 ) -> (MeshSender, gossip::split::MeshReceiver<GossipReceiver>) {
     let (gossip_sender, receiver) = topic.split();
-    if let Some(handle) = &state.gossip_handle {
-        handle.attach_gossip(gossip_sender.clone());
-    }
-    let receiver = gossip::split::spawn_split(receiver, state.gossip_handle.clone());
+    let receiver = gossip::split::spawn_split(receiver);
 
     let sender = MeshSender::new(gossip_sender).counting(state.idle.wire_out.clone());
     (sender, receiver)

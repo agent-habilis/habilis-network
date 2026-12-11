@@ -25,8 +25,6 @@ mod browser;
 #[cfg(feature = "bench")]
 mod engine;
 #[cfg(feature = "bench")]
-mod gossip;
-#[cfg(feature = "bench")]
 mod multihop;
 #[cfg(feature = "bench")]
 mod native;
@@ -106,14 +104,9 @@ pub(crate) enum Cell {
     LadderMultihopThird,
     /// The ladder's relay rung: no IP transport, a local relay between.
     LadderRelay,
-    /// One pair on IP with the gossip path open under it: the flood it costs.
-    GossipBackupPath,
-    /// The ladder's gossip rung: a QUIC connection between two members with no IP
-    /// path, carried by the real gossip flood through a third member.
-    LadderGossip,
 }
 
-const CELLS: [Cell; 16] = [
+const CELLS: [Cell; 14] = [
     Cell::HabilisNetworkChromeChrome,
     Cell::HabilisNetworkChromeNative,
     Cell::HabilisNetworkSafariNative,
@@ -128,8 +121,6 @@ const CELLS: [Cell; 16] = [
     Cell::LadderMultihopDirect,
     Cell::LadderMultihopThird,
     Cell::LadderRelay,
-    Cell::GossipBackupPath,
-    Cell::LadderGossip,
 ];
 
 impl Cell {
@@ -149,8 +140,6 @@ impl Cell {
             Self::LadderMultihopDirect => "ladder multihop (direct)",
             Self::LadderMultihopThird => "ladder multihop (via third)",
             Self::LadderRelay => "ladder relay",
-            Self::GossipBackupPath => "gossip backup path",
-            Self::LadderGossip => "ladder gossip",
         }
     }
 }

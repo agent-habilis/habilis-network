@@ -205,8 +205,7 @@ mod mesh_id_tests {
     #[test]
     fn rejects_invalid_base58_chars() {
         let _guard = ::habilis_network_test_tracing::init();
-        // `0`, `O`, `I`, `l` are not in the Base58 alphabet — and neither is
-        // the glyph prefix ids used to carry, so a stale paste lands here too.
+        // `0`, `O`, `I`, `l` are not in the Base58 alphabet.
         assert!(
             matches!(MeshId::try_new("AbCdEf0xyz"), Err(MeshIdError::Charset(_))),
             "a mesh id with non-base58 characters is a charset error"

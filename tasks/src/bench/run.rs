@@ -17,7 +17,7 @@ use crate::TaskOutcome;
 use crate::util::{output, repo_root, wasm};
 
 use super::engine::Engine::{Chrome, Safari};
-use super::{Args, Cell, Direction, browser, gossip, multihop, native, serve, wanted};
+use super::{Args, Cell, Direction, browser, multihop, native, serve, wanted};
 
 pub(crate) use measured::Measured;
 pub(crate) use outcome::Outcome;
@@ -43,12 +43,8 @@ impl Cell {
             | Self::HabilisNetworkSafariChrome
             | Self::HabilisNetworkNativeNativeWebRtc
             | Self::LadderWebRtc => "webrtc",
-            Self::HabilisNetworkNativeNative
-            | Self::IrohNativeNative
-            | Self::LadderUdp
-            | Self::GossipBackupPath => "ip",
+            Self::HabilisNetworkNativeNative | Self::IrohNativeNative | Self::LadderUdp => "ip",
             Self::LadderMultihopDirect | Self::LadderMultihopThird => "multihop",
-            Self::LadderGossip => "gossip",
             Self::LadderRelay => "relay",
             Self::RawChromeChrome | Self::RawChromeChromeDatagram => "data-channel",
         }
@@ -65,8 +61,6 @@ impl Cell {
                 | Self::LadderMultihopDirect
                 | Self::LadderMultihopThird
                 | Self::LadderRelay
-                | Self::GossipBackupPath
-                | Self::LadderGossip
         )
     }
 }
@@ -375,8 +369,6 @@ pub(crate) fn run(args: &Args) -> TaskOutcome {
             Cell::LadderMultihopDirect => runtime.block_on(multihop::ladder_multihop_direct(args)),
             Cell::LadderMultihopThird => runtime.block_on(multihop::ladder_multihop_third(args)),
             Cell::LadderRelay => runtime.block_on(native::ladder_relay(args)),
-            Cell::GossipBackupPath => runtime.block_on(gossip::ladder_gossip_backup(args)),
-            Cell::LadderGossip => runtime.block_on(gossip::ladder_gossip(args)),
         };
         let row = Row { cell, outcome };
         let line = format!("{}  {}", row.cell.label(), row.headline());

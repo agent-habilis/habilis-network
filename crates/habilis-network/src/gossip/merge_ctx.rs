@@ -682,11 +682,11 @@ pub(crate) async fn send_tombstones(state: &mut EventLoopState, context: &MergeC
 /// owns, so a peer known only by its card is left to gossip. The same holds for a second key under a
 /// nickname whose hint another key owns. The gossip
 /// overlay can be silently linkless (a post-join flap heals in seconds, but a
-/// leaver exits first), and a farewell that dies with the leaver can never be
-/// repaired by no mechanism until the loss repair lands — no live replica holds it. Receiver-side dedup
+/// leaver exits first), and no mechanism repairs a farewell that dies with the
+/// leaver — no live replica holds it. Receiver-side dedup
 /// makes the double delivery a no-op; the unicast acceptor feeds the same
 /// `ingest` path as gossip. Spawned dials that outlive the shutdown window
-/// die with the endpoint — still best-effort, just no longer single-path.
+/// die with the endpoint — best-effort, but not single-path.
 ///
 /// For channel-event farewells (the meta retraction) ONLY — never presence:
 /// a mirrored `Left` from a beacon host can land while a survivor's gossip

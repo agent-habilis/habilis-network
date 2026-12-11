@@ -25,24 +25,6 @@ fn a_stream_node_refuses_multihop() {
     });
 }
 
-// A stream node never joins a gossip mesh: a list that names `gossip` is refused too.
-#[test]
-fn a_stream_node_refuses_gossip() {
-    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let options = StreamOpts {
-            transport: vec![Transport::Udp, Transport::Gossip],
-            ..StreamOpts::default()
-        };
-        let refused = StreamNode::bind(&options)
-            .await
-            .expect_err("gossip is refused");
-        assert!(
-            refused.to_string().contains("no gossip"),
-            "the error names the reason: {refused}"
-        );
-    });
-}
-
 // The mesh default has `multihop`. An empty list for a stream must not take it.
 #[test]
 fn an_empty_list_is_udp_and_webrtc_for_a_stream() {

@@ -66,7 +66,6 @@ pub(crate) async fn nudge_session(endpoint: &Endpoint, peer: EndpointId) {
     let session = probe::NudgeAddrs {
         session: true,
         route: None,
-        gossip: false,
     };
     nudge_with(endpoint, peer, &session).await;
 }

@@ -5,7 +5,6 @@
 
 use std::mem;
 
-use habilis_network_iroh_gossip_transport::{GossipHandle, Stats};
 use iroh::Endpoint;
 
 /// The bytes of an `IPv4` header (20) and a `UDP` header (8), which the socket counters do not
@@ -37,7 +36,7 @@ pub(crate) struct SocketBytes {
     /// `QUIC` datagrams received. The send side has no such counter.
     pub(crate) recv_datagrams: u64,
     /// Paths opened and closed, by kind of transport, and the custom paths that were made. A
-    /// custom path is a `WebRTC`, multihop or gossip path.
+    /// custom path is a `WebRTC` or multihop path.
     pub(crate) paths_custom: u64,
     pub(crate) ip_paths_added: u64,
     pub(crate) ip_paths_removed: u64,
@@ -138,82 +137,12 @@ impl SocketBytes {
     }
 }
 
-/// What the gossip transport counted: `QUIC` packets that the mesh topic carried for a pair with
-/// no other path, from [`GossipHandle::stats`]. Totals since the handle was made, or the difference
-/// of two readings. A frame here is a flood on the topic, so its bytes are paid by every member.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(crate) struct GossipPathBytes {
-    pub(crate) frames_out: u64,
-    pub(crate) bytes_out: u64,
-    pub(crate) frames_in: u64,
-    pub(crate) bytes_in: u64,
-    /// Frames of the topic that were for another member.
-    pub(crate) not_for_us: u64,
-    /// Frames and datagrams that were dropped, whatever the reason.
-    pub(crate) dropped: u64,
-}
-
-impl From<Stats> for GossipPathBytes {
-    fn from(stats: Stats) -> Self {
-        let dropped = [
-            stats.queue_full,
-            stats.dropped_no_sink,
-            stats.dropped_too_large,
-            stats.dropped_empty,
-            stats.dropped_sink_refused,
-            stats.dropped_not_allowed,
-            stats.dropped_budget,
-            stats.dropped_oversized_in,
-        ];
-        Self {
-            frames_out: stats.frames_out,
-            bytes_out: stats.bytes_out,
-            frames_in: stats.frames_in,
-            bytes_in: stats.bytes_in,
-            not_for_us: stats.not_for_us,
-            dropped: dropped
-                .iter()
-                .fold(0, |sum, count| sum.saturating_add(*count)),
-        }
-    }
-}
-
-impl GossipPathBytes {
-    /// The counts since `earlier`, field by field. Zero, not a wrap, if a field went back.
-    pub(crate) fn since(self, earlier: Self) -> Self {
-        Self {
-            frames_out: u64::saturating_sub(self.frames_out, earlier.frames_out),
-            bytes_out: u64::saturating_sub(self.bytes_out, earlier.bytes_out),
-            frames_in: u64::saturating_sub(self.frames_in, earlier.frames_in),
-            bytes_in: u64::saturating_sub(self.bytes_in, earlier.bytes_in),
-            not_for_us: u64::saturating_sub(self.not_for_us, earlier.not_for_us),
-            dropped: u64::saturating_sub(self.dropped, earlier.dropped),
-        }
-    }
-}
-
-/// What the gossip transport counted since the reading in `mark`, which becomes the new reading:
-/// all zero when the mesh has no gossip transport. The mark belongs to the loop that owns
-/// `handle`. The first call, with a zero mark, covers the time since the handle was made.
-pub(crate) fn gossip_path_delta(
-    mark: &mut GossipPathBytes,
-    handle: Option<&GossipHandle>,
-) -> GossipPathBytes {
-    let Some(handle) = handle else {
-        return GossipPathBytes::default();
-    };
-    let now = GossipPathBytes::from(handle.stats());
-    now.since(mem::replace(mark, now))
-}
-
 #[cfg(test)]
 mod tests {
     use iroh::endpoint::{self, presets};
     use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 
-    use habilis_network_iroh_gossip_transport::Stats;
-
-    use super::{GossipPathBytes, SocketBytes, gossip_path_delta, socket_delta};
+    use super::{SocketBytes, socket_delta};
     use crate::lookup;
 
     const ALPN: &[u8] = b"socket-bytes-test";
@@ -256,45 +185,6 @@ mod tests {
             received(0, 0).header_bytes_in(),
             4 * 28,
             "no bytes to tell by"
-        );
-    }
-
-    #[test]
-    fn the_gossip_transport_stats_are_summed_and_differenced() {
-        let mut stats = Stats::default();
-        stats.frames_out = 4;
-        stats.bytes_out = 4_000;
-        stats.frames_in = 9;
-        stats.bytes_in = 9_000;
-        stats.not_for_us = 5;
-        stats.queue_full = 1;
-        stats.dropped_budget = 2;
-        stats.dropped_empty = 3;
-        let reading = GossipPathBytes::from(stats);
-        assert_eq!(reading.dropped, 6, "every kind of drop is in the sum");
-        assert_eq!(
-            reading.bytes_in, 9_000,
-            "the bytes in are read as they were set"
-        );
-
-        stats.frames_out = 7;
-        stats.bytes_out = 5_500;
-        let later = GossipPathBytes::from(stats).since(reading);
-        assert_eq!(
-            (later.frames_out, later.bytes_out),
-            (3, 1_500),
-            "the second reading is 3 frames and 1500 bytes above the first"
-        );
-        assert_eq!(later.frames_in, 0, "nothing came in since");
-        assert_eq!(
-            GossipPathBytes::default().since(reading).bytes_in,
-            0,
-            "saturates"
-        );
-        assert_eq!(
-            gossip_path_delta(&mut GossipPathBytes::default(), None),
-            GossipPathBytes::default(),
-            "no handle, no count"
         );
     }
 

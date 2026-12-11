@@ -63,7 +63,7 @@ typedef struct {
   const char *name;       /* mesh name on create; NULL falls back to "habilis-network" */
   const char *lookup;     /* "mdns,dht,relay", any subset; NULL = none, a
                              loopback mesh reachable from this machine only */
-  const char *transport;  /* "udp,webrtc,multihop,gossip,relay", any subset with
+  const char *transport;  /* "udp,webrtc,multihop,relay", any subset with
                              "udp" or "webrtc"; NULL = "udp,webrtc,multihop,
                              relay" ("relay" is left out when `lookup` has no
                              "relay"). "relay", or a list without "udp",

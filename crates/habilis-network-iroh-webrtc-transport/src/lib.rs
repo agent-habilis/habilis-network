@@ -58,7 +58,7 @@ mod ice_uri;
 // webdriver), so its decisions were pulled out into a payload-generic type that
 // `cargo test` reaches whatever features are on.
 //
-// "Cheaply", not "at all", as this used to say: `tests/browser_loopback.rs`
+// "Cheaply", not "at all": `tests/browser_loopback.rs`
 // does drive the browser backend end to end against Chrome, and it is where a
 // question about the *transport* — as opposed to this registry's bookkeeping —
 // gets answered. It is a local run, not a CI one.

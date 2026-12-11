@@ -74,11 +74,6 @@ impl StreamNode {
                 "a stream has no multihop: it is one direct lane",
             ));
         }
-        if options.transport.contains(&Transport::Gossip) {
-            return Err(StreamError::Options(
-                "a stream has no gossip: its node never joins a gossip mesh",
-            ));
-        }
         // An empty list is `udp,webrtc` for a stream: the mesh default has multihop.
         let list = if options.transport.is_empty() {
             &[Transport::Udp, Transport::WebRtc][..]

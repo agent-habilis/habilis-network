@@ -1,40 +1,5 @@
 use crate::protocol::meshes::{Transport, TransportPolicy};
 
-/// Whether gossip is one of the paths of an instance: a two-way choice, kept as an enum so that
-/// [`TransportOpts`] holds no more than three bools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum GossipPath {
-    /// Gossip carries no data.
-    #[default]
-    Off,
-    /// Gossip carries data.
-    On,
-}
-
-impl GossipPath {
-    /// Whether gossip carries data.
-    #[must_use]
-    pub fn is_on(self) -> bool {
-        matches!(self, Self::On)
-    }
-
-    /// Make the gossip path from a flag.
-    #[must_use]
-    pub fn from_bool(
-        // `true` makes gossip carry data (`On`); `false` keeps it off (`Off`).
-        on: bool,
-    ) -> Self {
-        if on { Self::On } else { Self::Off }
-    }
-}
-
-impl From<bool> for GossipPath {
-    fn from(on: bool) -> Self {
-        Self::from_bool(on)
-    }
-}
-
 /// Which transports this *instance* may carry data on.
 ///
 /// Deliberately **not** part of the mesh id. [`LookupOpts`](crate::protocol::meshes::LookupOpts) is mixed into
@@ -77,10 +42,6 @@ pub struct TransportOpts {
     /// on the endpoint, no offer is answered and none is made — so a pair
     /// with IP cleared too has the relay as its only path.
     pub webrtc: bool,
-    /// Gossip as a path: the mesh's own topic carries the QUIC packets of a pair that has no
-    /// other path. Off by default, and set only by [`Self::within`]: it is a choice of the
-    /// mesh, which every member makes the same way, and not a limit of this node.
-    pub gossip: GossipPath,
     /// Where the endpoint listens. Tests only.
     #[cfg(feature = "iroh-test-utils")]
     pub bind: super::Bind,
@@ -131,17 +92,6 @@ impl TransportOpts {
         self.webrtc = webrtc;
         self
     }
-
-    /// Set the gossip transport.
-    #[must_use]
-    pub fn gossip(
-        mut self,
-        // true enables the gossip transport
-        gossip: bool,
-    ) -> Self {
-        self.gossip = GossipPath::from(gossip);
-        self
-    }
 }
 
 /// Whether the endpoint of a node with these options listens on this host only.
@@ -167,7 +117,7 @@ pub(crate) fn stays_on_this_host(loopback_mesh: bool, options: TransportOpts) ->
 
 /// The options of an endpoint that a node builds beside its own and that has no transport choice of
 /// its own (a rendezvous endpoint, a prober): the defaults, with the bind of the node. The other
-/// fields (`udp`, relay, `WebRTC`, gossip) are choices of the member endpoint and do not reach it.
+/// fields (`udp`, relay, `WebRTC`) are choices of the member endpoint and do not reach it.
 #[must_use]
 pub(crate) fn bind_only(options: TransportOpts) -> TransportOpts {
     #[cfg(feature = "iroh-test-utils")]
@@ -185,7 +135,6 @@ impl Default for TransportOpts {
             udp: true,
             relay: true,
             webrtc: true,
-            gossip: GossipPath::Off,
             #[cfg(feature = "iroh-test-utils")]
             bind: super::Bind::AllInterfaces,
         }
@@ -227,7 +176,6 @@ impl TransportOpts {
             udp: false,
             relay: true,
             webrtc: true,
-            gossip: GossipPath::Off,
             #[cfg(feature = "iroh-test-utils")]
             bind: super::Bind::AllInterfaces,
         }
@@ -240,17 +188,9 @@ impl TransportOpts {
     /// a browser has no UDP at all.
     #[must_use]
     pub fn within(self, policy: &TransportPolicy) -> Self {
-        let udp = policy.allows(Transport::Udp);
-        let webrtc = policy.allows(Transport::WebRtc);
         Self {
-            udp: self.udp && udp && !cfg!(target_arch = "wasm32"),
-            webrtc: self.webrtc && webrtc,
-            // Set, not narrowed: the mesh decides, and it needs a direct path to ride.
-            gossip: GossipPath::from(
-                policy.allows(Transport::Gossip)
-                    && (udp || webrtc)
-                    && !cfg!(target_arch = "wasm32"),
-            ),
+            udp: self.udp && policy.allows(Transport::Udp) && !cfg!(target_arch = "wasm32"),
+            webrtc: self.webrtc && policy.allows(Transport::WebRtc),
             ..self
         }
     }

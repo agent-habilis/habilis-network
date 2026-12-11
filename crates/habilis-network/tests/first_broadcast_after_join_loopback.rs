@@ -14,7 +14,7 @@
 //! - only the creator: the flood stopped at the first hop;
 //! - the creator missed it and the other joiner got it: the creator's inbound path.
 //!
-//! `transport: Vec::new()` is the default list of the mesh (udp, webrtc, multihop, gossip).
+//! `transport: Vec::new()` is the default list of the mesh (udp, webrtc, multihop).
 //!
 //! Debug greps for a run: `RUST_LOG=habilis_network::messages=info,habilis_network::gossip=debug`.
 //! Every test is `#[ignore]`: each stands up three real members and runs under a host grant, with

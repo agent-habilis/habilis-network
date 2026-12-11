@@ -31,7 +31,7 @@ use iroh::endpoint::transports::{
 };
 
 use iroh::endpoint::transports;
-/// Prefers, in order: direct IP, `WebRTC`, multihop, gossip, relay.
+/// Prefers, in order: direct IP, `WebRTC`, multihop, relay.
 ///
 /// On a browser target the first rung is always empty — iroh's whole IP stack
 /// is `cfg(not(wasm_browser))`, and ICE *is* the tab's hole punch. A browser has

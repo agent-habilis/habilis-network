@@ -184,8 +184,7 @@ impl MessageKind {
     }
 
     /// A broadcast [`App`](MessageKind::App) kind (no addressee, no correlation)
-    /// with tag `tag` — the test/fixture ergonomic for what used to be a bare
-    /// unit variant per app tag.
+    /// with tag `tag`, for tests and fixtures.
     ///
     /// # Panics
     /// `tag` is not a valid [`AppTag`]. A fixture names a fixed literal.

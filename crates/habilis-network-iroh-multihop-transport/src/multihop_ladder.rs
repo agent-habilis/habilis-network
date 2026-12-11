@@ -1,5 +1,5 @@
 //! Path selection for an endpoint that has multihop and no `WebRTC`: the same
-//! ladder as the `WebRTC` selector, IP, then multihop, then gossip, then the relay.
+//! ladder as the `WebRTC` selector, IP, then multihop, then the relay.
 //!
 //! iroh's default selector treats a custom transport as primary. This one puts
 //! multihop below a direct path and above the relay: a route through other

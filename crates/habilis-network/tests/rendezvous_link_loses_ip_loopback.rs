@@ -2,13 +2,12 @@
 //!
 //! The relay policy closes a gossip link that stays on the relay for the probe
 //! deadline (15 s). The rendezvous link is such a link. The `WebRTC` session to
-//! the rendezvous used to be offered only after that close, so each holder of
-//! the link paid one `NeighborDown` and a re-graft. The offer now comes when
-//! the link leaves its direct path, and a session that attaches inside the
-//! deadline gives the link a path again.
+//! the rendezvous is offered when the link leaves its direct path, not after
+//! that close, so a holder of the link pays no `NeighborDown` and no re-graft:
+//! a session that attaches inside the deadline gives the link a path again.
 //!
-//! Two members on a local relay, the transport list `udp,webrtc,multihop,gossip`: the default
-//! before the relay became a payload transport. The joiner holds
+//! Two members on a local relay, the transport list `udp,webrtc,multihop`: the relay carries
+//! no payload. The joiner holds
 //! the rendezvous link: it has one link, below the release count of three.
 //! UDP is taken away from every connection of the process, so both ends of the
 //! rendezvous link lose IP. The block is a selection block only: it removes no
@@ -36,15 +35,9 @@ use tokio::time;
 const WINDOW: Duration = Duration::from_secs(25);
 
 /// The scenario of this test is a mesh whose relay carries no payload: the relay policy closes a
-/// link that stays on the relay, and the `WebRTC` session takes its place. That is the transport
-/// list that was the default before the relay became a default transport and gossip left it, so
-/// the test names it. With the relay on, a link on the relay is allowed, and no session is owed.
-const OLD_DEFAULT: [Transport; 4] = [
-    Transport::Udp,
-    Transport::WebRtc,
-    Transport::Multihop,
-    Transport::Gossip,
-];
+/// link that stays on the relay, and the `WebRTC` session takes its place. With the relay on, a
+/// link on the relay is allowed, and no session is owed.
+const NO_RELAY_PAYLOAD: [Transport; 3] = [Transport::Udp, Transport::WebRtc, Transport::Multihop];
 
 fn logs() -> String {
     habilis_network_test_tracing::captured_logs()
@@ -98,7 +91,7 @@ impl Member {
             .lookup(vec![Lookup::Relay]);
         let relay_urls = vec![relay.to_string()];
         let options = options.relay_urls(relay_urls);
-        let options = options.transport(OLD_DEFAULT.to_vec());
+        let options = options.transport(NO_RELAY_PAYLOAD.to_vec());
         Self::open(&options).await
     }
 

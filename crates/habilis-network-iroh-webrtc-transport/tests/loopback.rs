@@ -207,11 +207,10 @@ fn detach_then_reattach() -> anyhow::Result<()> {
 /// A refused duplicate must not disturb the session that refused it.
 ///
 /// `detach_then_reattach` above asserts the duplicate attach returns `Err`, but
-/// not that the survivor survives — and that is the half that matters. The
-/// browser hub used to fail exactly here: it installed the new channel's
-/// handlers *before* checking for a duplicate, so the loser's `onclose` stayed
-/// live on an orphan channel and later removed the winner's entry, killing a
-/// working data path mid-transfer.
+/// not that the survivor survives — and that is the half that matters. A hub
+/// that installs the new channel's handlers *before* it checks for a duplicate
+/// leaves the loser's `onclose` live on an orphan channel, and that later
+/// removes the winner's entry and kills a working data path mid-transfer.
 ///
 /// This pins the host behaviour that the browser side is being made to match.
 /// Duplicates are ordinary here, not exotic: the mount lane and the mesh lane

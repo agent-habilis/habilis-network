@@ -6,14 +6,12 @@ use super::path_action::PathAction;
 use super::path_kind::PathKind;
 
 /// What [`step`] reads, by name: the kind of the selected path, whether the pair has a session,
-/// the multihop route that the topology has now (`None` if it has none), and whether the mesh
-/// has gossip.
+/// and the multihop route that the topology has now (`None` if it has none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StepInput {
     pub(crate) kind: PathKind,
     pub(crate) has_session: bool,
     pub(crate) route: Option<iroh::TransportAddr>,
-    pub(crate) gossip_on: bool,
 }
 
 /// The answer to a pair whose selected path is `kind`: the race action and what
@@ -38,22 +36,16 @@ pub(crate) fn step(input: StepInput) -> Step {
         kind,
         has_session,
         route,
-        gossip_on,
     } = input;
     let action = path_action(kind, has_session);
     let route = match kind {
-        PathKind::Relay | PathKind::None | PathKind::Gossip => route,
+        PathKind::Relay | PathKind::None => route,
         PathKind::Ip | PathKind::WebRtc | PathKind::Multihop => None,
     };
-    let gossip = gossip_on && matches!(kind, PathKind::Relay | PathKind::None) && route.is_none();
-    let climbing = matches!(
-        kind,
-        PathKind::Relay | PathKind::None | PathKind::Multihop | PathKind::Gossip
-    );
-    let nudge = (climbing && (has_session || route.is_some() || gossip)).then_some(NudgeAddrs {
+    let climbing = matches!(kind, PathKind::Relay | PathKind::None | PathKind::Multihop);
+    let nudge = (climbing && (has_session || route.is_some())).then_some(NudgeAddrs {
         session: has_session,
         route,
-        gossip,
     });
     Step { action, nudge }
 }

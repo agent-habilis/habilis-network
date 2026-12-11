@@ -3,12 +3,11 @@ use web_sys::RtcPeerConnection;
 use std::{fmt, ops};
 /// An `RTCPeerConnection` that closes itself unless it is released.
 ///
-/// Every early return on the way to a session used to drop an open peer
-/// connection without closing it, leaving a live ICE agent — and, when the
+/// An early return on the way to a session must not drop an open peer
+/// connection without closing it: that leaves a live ICE agent — and, when the
 /// public TURN fallback is in play, a live TURN allocation — for as long as the
 /// tab lives. Failures here are routine by design (ICE fails, a peer vanishes
-/// mid-handshake, the offerer never opens its channel), so "routine" was
-/// leaking.
+/// mid-handshake, the offerer never opens its channel).
 ///
 /// The newtype goes on the *field* rather than the outer struct because `Drop`
 /// and destructuring `let Self { .. } = self` cannot coexist.

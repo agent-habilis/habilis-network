@@ -47,22 +47,9 @@ impl<S> MeshReceiver<S> {
     }
 
     /// The most mesh messages that the data queue held at once.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the tests and the load run of the split")
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the tests"))]
     pub(crate) fn high_water(&self) -> usize {
         self.high_water.load(Ordering::Relaxed)
-    }
-
-    /// The reading of [`Self::high_water`] for a task that outlives the receiver.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the tests and the load run of the split")
-    )]
-    // the gauge is a shared handle to the receiver's high-water mark
-    pub(crate) fn high_water_gauge(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.high_water)
     }
 
     /// The topic receiver of a subscription that ended, for the drain of what it buffered. It does

@@ -3,10 +3,9 @@
 //!
 //! **Flat by design.** The implementation is split across submodules (message
 //! envelope, mesh identifier, nickname, crypto, sealing, address codec), but
-//! they are crate-private and everything lands here: a consumer that needed a
-//! `Message` and a `MeshName` and a `Password` used to write three import paths
-//! into the engine's file layout, which then could not be rearranged without
-//! churning every one of them.
+//! they are crate-private and everything lands here: a consumer imports a
+//! `Message`, a `MeshName` and a `Password` from one path, so the file layout
+//! can change without a change in any consumer.
 
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
