@@ -28,7 +28,8 @@ enum SealedBody {
 /// Seal a plain body under `key`, and wrap the Base64 of the sealed bytes in the `enc` envelope.
 ///
 /// # Errors
-/// The envelope does not encode, or the sealed body exceeds the size limit.
+/// The envelope does not encode, or the sealed text would pass `MAX_SEALED_BODY_BYTES`: no reader
+/// opens such a body. The length is checked before the encryption.
 ///
 /// # Examples
 ///
@@ -45,12 +46,19 @@ enum SealedBody {
 /// assert_eq!(decrypt_body(sealed.as_str(), Some(&key)).as_deref(), Some("hello"));
 /// ```
 pub fn encrypt_body(plain: &MessageBody, key: &SymmetricKey) -> Result<MessageBody, DocError> {
+    refuse_above_limit(plain.as_str().len())?;
     let blob = seal_error::seal_symmetric(key, plain.as_str().as_bytes());
     let json = serde_json::to_string(&SealedBody::Enc {
         data: seal_error::sealed_text(&blob),
     })
     .map_err(DocError::encode)?;
     Ok(MessageBody::try_new(&json)?)
+}
+
+/// Refuse a plain body of `plain_len` bytes whose sealed text [`decrypt_body`] would not decode.
+fn refuse_above_limit(plain_len: usize) -> Result<(), DocError> {
+    let blob_len = plain_len.saturating_add(seal_error::SEAL_SYMMETRIC_OVERHEAD);
+    seal_error::sealed_text_fits(blob_len).map_err(DocError::Seal)
 }
 
 /// The escaped length of the sealed body that [`encrypt_body`] makes for a plain body of `plain_len`
@@ -128,8 +136,11 @@ pub fn decrypt_body(body: &str, key: Option<&SymmetricKey>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SealedBody, decrypt_body, encrypt_body, sealed_body_len_bound};
+    use super::{
+        DocError, SealedBody, decrypt_body, encrypt_body, refuse_above_limit, sealed_body_len_bound,
+    };
     use habilis_network_protocol::{MessageBody, SymmetricKey, seal_error};
+    use habilis_network_util::consts::MAX_SEALED_BODY_BYTES;
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
@@ -218,6 +229,26 @@ mod tests {
             decrypt_body(enc.as_str(), Some(&key)).as_deref(),
             Some(text.as_str()),
             "a sealed body of 128 KiB does not round trip"
+        );
+    }
+
+    /// The producer and the reader agree on the limit of a sealed text. The largest plain body
+    /// that the producer takes makes a text that the reader decodes, and 1 byte more is refused by
+    /// the producer, before the encryption: it would make a body that no reader opens. The rule is
+    /// read through the length, because a body at the limit takes 20 s to seal in a debug build.
+    #[test]
+    fn the_largest_plain_body_fits_the_reader_and_one_byte_more_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let largest = MAX_SEALED_BODY_BYTES / 4 * 3 - seal_error::SEAL_SYMMETRIC_OVERHEAD;
+        assert!(refuse_above_limit(largest).is_ok(), "the largest body");
+        assert_eq!(
+            seal_error::sealed_text_len(largest + seal_error::SEAL_SYMMETRIC_OVERHEAD),
+            MAX_SEALED_BODY_BYTES,
+            "the text of the largest body is not the longest that the reader decodes"
+        );
+        assert!(
+            matches!(refuse_above_limit(largest + 1), Err(DocError::Seal(_))),
+            "a body whose sealed text no reader opens was taken"
         );
     }
 

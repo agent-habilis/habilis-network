@@ -38,6 +38,9 @@ const SEAL_LABEL: &[u8] = b"habilis-mesh/seal/v1";
 /// label), so this only pins the construction version.
 const SYM_AAD: &[u8] = b"habilis-mesh/sym/v1";
 
+/// The bytes that the AEAD tag adds to a ciphertext.
+const TAG_LEN: usize = 16;
+
 /// Envelope construction tag — bumped only on a breaking crypto change.
 const ENVELOPE_VERSION: &str = "x25519-chacha20poly1305/1";
 
@@ -184,7 +187,8 @@ fn unseal(our_secret: &StaticSecret, sealed: &Sealed) -> Result<Vec<u8>, SealErr
 /// # Errors
 /// # Errors
 /// A [`SealError::Invalid`] when the envelope (pure ASCII JSON) fails `MessageBody`
-/// validation.
+/// validation, or when the text of the ciphertext would pass [`MAX_SEALED_BODY_BYTES`]: no reader
+/// opens such a body. The length is checked before the encryption.
 /// # Panics
 /// If `Envelope` fails to serialize. Its fields are `String`s and a version
 /// tag, so serialization cannot fail short of an allocator failure.
@@ -203,6 +207,7 @@ fn unseal(our_secret: &StaticSecret, sealed: &Sealed) -> Result<Vec<u8>, SealErr
 /// assert_eq!(text, "hello");
 /// ```
 pub fn seal_to_body(recipient_pub: &PublicKey, plaintext: &str) -> Result<MessageBody, SealError> {
+    sealed_text_fits(plaintext.len().saturating_add(TAG_LEN))?;
     let sealed = seal(recipient_pub, plaintext.as_bytes());
     let envelope: Envelope = Envelope {
         version: ENVELOPE_VERSION.to_string(),
@@ -247,7 +252,7 @@ pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
     fixed
         .saturating_add(sealed_text_len(32))
         .saturating_add(sealed_text_len(12))
-        .saturating_add(sealed_text_len(plain_len.saturating_add(16)))
+        .saturating_add(sealed_text_len(plain_len.saturating_add(TAG_LEN)))
 }
 
 /// The text form of sealed bytes inside a body: standard Base64 with padding. Each sealed body
@@ -282,6 +287,35 @@ pub fn sealed_text_len(byte_len: usize) -> usize {
     byte_len.div_ceil(3).saturating_mul(4)
 }
 
+/// Whether the text that [`sealed_text`] makes for `byte_len` sealed bytes is one that
+/// [`sealed_bytes`] decodes. A producer asks before it encrypts, so it never makes a sealed body
+/// that no reader opens.
+///
+/// # Errors
+/// A [`SealError::Invalid`] when the text would be longer than [`MAX_SEALED_BODY_BYTES`].
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::seal_error::sealed_text_fits;
+///
+/// assert!(sealed_text_fits(1024).is_ok());
+/// assert!(sealed_text_fits(usize::MAX).is_err());
+/// ```
+pub fn sealed_text_fits(byte_len: usize) -> Result<(), SealError> {
+    refuse_above_limit(sealed_text_len(byte_len))
+}
+
+/// The one limit of a sealed text, for the producer and for the reader.
+fn refuse_above_limit(text_len: usize) -> Result<(), SealError> {
+    if text_len > MAX_SEALED_BODY_BYTES {
+        return Err(SealError::Invalid(format!(
+            "sealed text of {text_len} bytes is over the limit of {MAX_SEALED_BODY_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
 /// The bytes of a text that [`sealed_text`] made. The length of the text is checked before the
 /// decode, so a text above [`MAX_SEALED_BODY_BYTES`] costs no decode and no allocation.
 ///
@@ -298,12 +332,7 @@ pub fn sealed_text_len(byte_len: usize) -> usize {
 /// ```
 pub fn sealed_bytes(text: &str) -> Result<Vec<u8>, SealError> {
     use base64::Engine as _;
-    if text.len() > MAX_SEALED_BODY_BYTES {
-        return Err(SealError::Invalid(format!(
-            "sealed text of {} bytes is over the limit of {MAX_SEALED_BODY_BYTES}",
-            text.len()
-        )));
-    }
+    refuse_above_limit(text.len())?;
     STANDARD
         .decode(text)
         .map_err(SealError::with_step("invalid Base64"))
@@ -451,8 +480,8 @@ pub fn open_symmetric(key: &SymmetricKey, blob: &[u8]) -> Result<Vec<u8>, SealEr
 mod tests {
     use super::{
         ENVELOPE_VERSION, Envelope, MAX_SEALED_BODY_BYTES, SEAL_SYMMETRIC_OVERHEAD, SealError,
-        open_symmetric, seal_symmetric, seal_to_body, sealed_bytes, sealed_text,
-        sealed_to_body_len_bound, unseal_from_body,
+        open_symmetric, seal_symmetric, seal_to_body, sealed_bytes, sealed_text, sealed_text_fits,
+        sealed_text_len, sealed_to_body_len_bound, unseal_from_body,
     };
     use crate::crypto::SymmetricKey;
     use x25519_dalek::{PublicKey, StaticSecret};
@@ -530,6 +559,39 @@ mod tests {
             unseal_from_body(&secret, &body).expect("the body opens"),
             plain,
             "a sealed body of 128 KiB does not round trip"
+        );
+    }
+
+    /// The producer and the reader agree on the limit of a sealed text. The largest count of sealed
+    /// bytes that the producer takes makes a text that the reader decodes, and 1 byte more is
+    /// refused by the producer: it would make a body that no reader opens. The rule is read through
+    /// the length, because a body at the limit takes 20 s to seal in a debug build.
+    #[test]
+    fn the_largest_sealed_bytes_fit_the_reader_and_one_byte_more_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let largest = MAX_SEALED_BODY_BYTES / 4 * 3;
+        assert!(sealed_text_fits(largest).is_ok(), "the largest count");
+        assert_eq!(
+            sealed_text_len(largest),
+            MAX_SEALED_BODY_BYTES,
+            "the text of the largest count is not the longest that the reader decodes"
+        );
+        assert!(
+            matches!(sealed_text_fits(largest + 1), Err(SealError::Invalid(_))),
+            "a count whose text no reader decodes was taken"
+        );
+    }
+
+    /// A directed body whose ciphertext text would pass the limit is refused by the producer,
+    /// before the encryption.
+    #[test]
+    fn a_directed_body_above_the_limit_is_not_sealed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_secret, public) = keypair(7);
+        let above = "a".repeat(MAX_SEALED_BODY_BYTES / 4 * 3 - 16 + 1);
+        assert!(
+            matches!(seal_to_body(&public, &above), Err(SealError::Invalid(_))),
+            "a body whose sealed text no reader opens was sealed"
         );
     }
 
