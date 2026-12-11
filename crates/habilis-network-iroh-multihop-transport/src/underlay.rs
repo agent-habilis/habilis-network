@@ -319,12 +319,26 @@ struct WriterPool {
 }
 
 impl WriterPool {
-    /// Drop `key`'s entry, but only if it is still `sender`'s. A writer that has
-    /// already been replaced must not delete its successor's channel — that race
-    /// is how a sibling transport grew a permanent phantom session.
+    /// Put the writer `sender` of `key` in the pool, in the place of a dead entry, and start the health of its
+    /// hop. `false` once [`MAX_WRITERS`] are live: nothing is put.
     ///
-    /// Says whether the entry was `sender`'s: a writer that was replaced must leave the health of its successor
-    /// alone too.
+    /// The entry and the health change under the lock of the writers, here and in [`Self::retire`], so a
+    /// writer that retires and its successor never see one without the other.
+    fn install(&self, key: UnderlayId, sender: mpsc::Sender<Charged>, app_id: AppId) -> bool {
+        let mut writers = self.writers.lock().expect("writers mutex poisoned");
+        if writers.len() >= MAX_WRITERS && !writers.contains_key(&key) {
+            return false;
+        }
+        writers.insert(key, sender);
+        self.track(key, app_id);
+        true
+    }
+
+    /// Drop `key`'s entry and the health of its hop, but only if the entry is still `sender`'s. A writer that
+    /// has already been replaced must not delete its successor's channel — that race is how a sibling
+    /// transport grew a permanent phantom session — and it must leave the health of its successor alone too.
+    ///
+    /// Says whether the entry was `sender`'s.
     fn retire(&self, key: UnderlayId, sender: &mpsc::Sender<Charged>) -> bool {
         let mut writers = self.writers.lock().expect("writers mutex poisoned");
         let mine = writers
@@ -332,6 +346,7 @@ impl WriterPool {
             .is_some_and(|live| live.same_channel(sender));
         if mine {
             writers.remove(&key);
+            self.forget(key);
         }
         mine
     }
@@ -512,9 +527,7 @@ async fn writer_task(
         tracing::debug!(hop = %dst.id.fmt_short(), %error, "multihop underlay writer stopping");
     }
     let key = UnderlayId::new(dst.id);
-    if pool.retire(key, &handle) {
-        pool.forget(key);
-    }
+    pool.retire(key, &handle);
     // Whatever never made it onto the wire is still charged: the charges of the queue go back with `rx`.
     rx.close();
 }
@@ -643,6 +656,7 @@ mod tests {
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
     use std::net::SocketAddr;
     use std::sync::RwLock;
+    use std::thread;
     use tokio::sync::mpsc;
 
     use crate::{topology, underlay_secret};
@@ -1820,6 +1834,44 @@ mod tests {
                 "the cell is queued for the neighbor"
             );
             forwarder.underlay.close().await;
+        });
+    }
+
+    /// A writer that retires drops its entry and the health of its hop in one step for a successor. With a gap
+    /// between the two, a successor puts its own entry and its health in the gap, and the old writer then
+    /// forgets the health of the successor: a hop with no health is stuck at its first refusal and is still
+    /// advertised as a link.
+    ///
+    /// The test holds the health lock, so the writer that retires stops before it forgets the health. For as
+    /// long as it is there, no other thread may read the writers without the entry: that is the gap.
+    #[test]
+    fn a_writer_that_retires_leaves_no_gap_between_its_entry_and_the_health_of_its_hop() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (hop, app) = (stranger(71).underlay_id, stranger(72).app_id);
+        let pool = super::WriterPool::default();
+        let (old, _old_rx) = mpsc::channel(1);
+        assert!(pool.install(hop, old.clone(), app), "the first writer");
+        thread::scope(|scope| {
+            let health = pool.health.lock().expect("health mutex poisoned");
+            let retiring = scope.spawn(|| pool.retire(hop, &old));
+            let deadline = std_Instant::now() + Duration::from_millis(200);
+            let mut gap = false;
+            while !gap && std_Instant::now() < deadline {
+                gap = pool
+                    .writers
+                    .try_lock()
+                    .is_ok_and(|writers| !writers.contains_key(&hop));
+                thread::yield_now();
+            }
+            drop(health);
+            assert!(
+                retiring.join().expect("the writer retires"),
+                "its own entry"
+            );
+            assert!(
+                !gap,
+                "a successor can start between the entry of the old writer and the health of its hop"
+            );
         });
     }
 
