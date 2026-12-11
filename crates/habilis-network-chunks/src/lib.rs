@@ -641,11 +641,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let mut coverage = Coverage::complete(24);
         coverage.remove(17);
-        assert_eq!(
-            coverage.missing().collect::<Vec<usize>>(),
-            vec![17],
-            "only the removed chunk is missing"
-        );
+        let missing: Vec<usize> = coverage.missing().collect();
+        assert_eq!(missing, vec![17], "only the removed chunk is missing");
         assert_eq!(coverage.count(), 23, "the other chunks are still held");
     }
 
