@@ -22,13 +22,11 @@ pub(crate) const SAFARI_TP: &str =
 
 /// A free port, taken fresh for each driver.
 ///
-/// This used to be a fixed 9615, and the fixed port let someone else's driver
-/// answer for ours. A run killed with SIGKILL leaves its driver behind — the
-/// `Drop` guard below never runs — and the next run's readiness probe cannot
-/// tell that corpse from the process it just spawned. A cell duly came back
-/// reporting a browser it had never launched, which is only visible at all
-/// because the version is read back from whatever answered rather than taken
-/// from the cell's name.
+/// A fixed port lets someone else's driver answer for ours. A run killed with
+/// SIGKILL leaves its driver behind — the `Drop` guard below never runs — and
+/// the next run's readiness probe cannot tell that corpse from the process it
+/// just spawned. The version is read back from whatever answered rather than
+/// taken from the cell's name, so such a mix-up is visible.
 ///
 /// Binding to port 0 and immediately releasing leaves a window where something
 /// else could take it. That window is microseconds and the alternative is a

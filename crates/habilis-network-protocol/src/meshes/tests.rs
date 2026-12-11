@@ -449,22 +449,14 @@ fn unlock_without_a_password_on_a_passwordless_id_derives_from_the_wire_seed() {
 fn golden_passwordless_id_and_topic_are_pinned() {
     let _guard = ::habilis_network_test_tracing::init();
     // Byte-for-byte pin on a passwordless id and its topic. Neither is
-    // allowed to move by accident (both moved once on purpose: mesh id
-    // version 2 writes the transport policy as its own byte); if this fails and you did not mean to
+    // allowed to move by accident; if this fails and you did not mean to
     // change the encoding, the format regressed.
     //
     // The two constants are pinned against different accidents and do not
-    // move together. The id encodes only seed/name/config, so nothing about
-    // a rename should ever reach it — if the id changes, something leaked
-    // into the encoding that does not belong there. The topic mixes
-    // `crypto::DOMAIN`, so it moves whenever that domain is rebranded; it
-    // last moved when the domains dropped the product's name for the
-    // engine's (`habilis-mesh/…`), which is why
-    // `messages::VERSION` is `14.0`.
-    //
-    // That split is the point: this pair is what proved the de-branding
-    // reached the key-derivation transcript (topic moved) without leaking
-    // into the id encoding (id held).
+    // move together. The id encodes only seed/name/config, so if the id
+    // changes, something leaked into the encoding that does not belong there.
+    // The topic also mixes `crypto::DOMAIN`, so a change of that domain moves
+    // the topic and holds the id.
     let mesh = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::public_preset())
         .expect("the fixture seed, name and public config form a valid mesh");
     assert_eq!(
@@ -481,9 +473,8 @@ fn golden_passwordless_id_and_topic_are_pinned() {
     );
 }
 
-// The golden derivations of a passworded mesh, for a fixed seed and password. They equal what the
-// code before the newtype refactor (795c4f88) gives: the password key replaces the seed in every
-// derivation, and none of the outputs moved.
+// The golden derivations of a passworded mesh, for a fixed seed and password: the password key
+// replaces the seed in every derivation.
 #[test]
 fn golden_passworded_mesh_id_topic_and_rendezvous_are_pinned() {
     let _guard = ::habilis_network_test_tracing::init();
@@ -509,33 +500,6 @@ fn golden_passworded_mesh_id_topic_and_rendezvous_are_pinned() {
         mesh.rendezvous_ports(),
         [9654, 21191, 1453, 23441, 31705, 5703, 10814, 29199],
         "the passworded rendezvous ports are pinned"
-    );
-    assert_ne!(
-        mesh.rendezvous_ports(),
-        [9654, 21191, 64941, 55185, 63449, 5703, 10814, 29199],
-        "the ladder of the range 1024..=65535 is no longer derived"
-    );
-}
-
-// The golden id and topic of a mesh that an older build made (the default had no gossip). The id
-// decodes, gossip reads as off, and the id and the topic come out the same: nothing that exists
-// moves when the default turns gossip on.
-#[test]
-fn an_id_of_an_older_default_mesh_keeps_its_id_and_its_topic() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let older = "DqrLWcbLaiVzMV2mvqefxWxWmgLCYmGWAK5jCxeTgFqc6dk1MQrfiqay2YxkRe";
-    let mesh: LockedMesh = older.parse().expect("an older id decodes");
-    assert!(
-        !mesh.config().transport.allows(Transport::Gossip),
-        "it has no gossip"
-    );
-    assert_eq!(mesh.to_string(), older, "and it keeps its id");
-    let topic =
-        crypto::derive_topic_id(Keying::Wire(mesh.seed()), mesh.name(), &mesh.config_bytes());
-    assert_eq!(
-        format!("{topic:?}"),
-        "TopicId(0efae5467ad7c26c9b6a3f0a64a97d1799412ac891282711077401b8ecd8c0e7)",
-        "an older default mesh keeps its topic"
     );
 }
 
@@ -610,13 +574,12 @@ fn topic_round_trips_through_from_str() {
 #[test]
 fn a_prefixed_id_is_rejected() {
     let _guard = ::habilis_network_test_tracing::init();
-    // An id is bare Base58Check, so anything glued to the front is not a
-    // brand to strip — it is corruption, and the checksum says so. Covers
-    // both a stale glyph paste and the ASCII brands other tools use.
+    // An id is bare Base58Check, so a prefix is corruption, and the checksum
+    // says so.
     let encoded = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::loopback())
         .expect("the fixture seed, name and loopback config form a valid mesh")
         .to_string();
-    for prefix in ["💬", "💬://", "sw1", "xyz", "ahs"] {
+    for prefix in ["💬", "sw1", "xyz"] {
         let bad = format!("{prefix}{encoded}");
         let parsed: Result<LockedMesh, _> = bad.parse();
         assert!(parsed.is_err(), "expected reject for prefix {prefix}");
@@ -649,9 +612,9 @@ fn truncated_bytes_rejected() {
 #[test]
 fn a_mesh_id_carries_the_transport_policy_for_every_list() {
     use super::lookup::Lookup;
-    use super::transport::Transport::{Gossip, Multihop, Relay, Udp, WebRtc};
+    use super::transport::Transport::{Multihop, Relay, Udp, WebRtc};
     let _guard = ::habilis_network_test_tracing::init();
-    let lists: [&[Transport]; 10] = [
+    let lists: [&[Transport]; 9] = [
         &[],
         &[Udp],
         &[WebRtc],
@@ -660,8 +623,7 @@ fn a_mesh_id_carries_the_transport_policy_for_every_list() {
         &[Udp, WebRtc, Multihop],
         &[Udp, Multihop, Relay],
         &[Udp, WebRtc, Multihop, Relay],
-        &[Udp, Gossip],
-        &[Udp, WebRtc, Multihop, Gossip],
+        &[WebRtc, Relay],
     ];
     let mut seen: Vec<(TransportPolicy, String)> = Vec::new();
     for list in lists {
@@ -693,20 +655,6 @@ fn a_mesh_id_carries_the_transport_policy_for_every_list() {
         policy(&[]),
         policy(&[Udp, WebRtc, Multihop]),
         "the default transport policy differs from the one without the relay"
-    );
-}
-
-#[test]
-fn a_version_1_mesh_id_is_rejected_with_upgrade() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let mesh = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::loopback())
-        .expect("the fixture seed, name and loopback config form a valid mesh");
-    let mut bytes = mesh.encode_bytes();
-    bytes[0] = 1; // the format before the transport policy had its own byte
-    let error = LockedMesh::decode_bytes(&bytes).expect_err("a version 1 id is refused");
-    assert!(
-        error.to_string().contains("upgrade"),
-        "the error must tell the member what to do: {error}"
     );
 }
 

@@ -168,11 +168,7 @@ async fn spawn_with(
     .expect("derive");
     let author = Nickname::try_new(nick).expect("valid nickname");
     let topic_string = topic.to_owned();
-    let transports: TransportOpts = TransportOpts::default()
-        .udp(true)
-        .relay(true)
-        .webrtc(false)
-        .gossip(false);
+    let transports: TransportOpts = TransportOpts::default().udp(true).relay(true).webrtc(false);
     let config = setup_mesh(
         SetupKind::Topic { mesh, topic_string },
         SetupParams::new(author, sink)

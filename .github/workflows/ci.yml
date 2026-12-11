@@ -208,7 +208,6 @@ jobs:
           cargo clippy --target wasm32-unknown-unknown -p habilis-network-protocol --no-default-features -- -D warnings -D clippy::disallowed_methods
           cargo clippy --target wasm32-unknown-unknown -p habilis-network-util --no-default-features -- -D warnings -D clippy::disallowed_methods
           cargo clippy --target wasm32-unknown-unknown -p habilis-network-iroh-transport-util -- -D warnings -D clippy::disallowed_methods
-          cargo clippy --target wasm32-unknown-unknown -p habilis-network-iroh-gossip-transport -- -D warnings -D clippy::disallowed_methods
           cargo clippy --target wasm32-unknown-unknown -p habilis-network-doc --no-default-features -- -D warnings -D clippy::disallowed_methods
           cargo clippy --target wasm32-unknown-unknown -p habilis-network-logging --no-default-features -- -D warnings -D clippy::disallowed_methods
           cargo clippy --target wasm32-unknown-unknown -p habilis-network-test-tracing -- -D warnings -D clippy::disallowed_methods
@@ -221,7 +220,7 @@ jobs:
       # reworded message fails there instead of passing the real check.
       - name: Clippy list names only functions
         run: |
-          crate=habilis-network-iroh-gossip-transport
+          crate=habilis-network-iroh-multihop-transport
           dead='does not refer to a reachable function'
           probe=$(mktemp -d)
           # The probe replaces clippy.toml, so the run below can fail on a lint that the real

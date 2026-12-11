@@ -121,8 +121,7 @@ async fn spawn(
     let transports: TransportOpts = TransportOpts::default()
         .udp(false)
         .relay(true)
-        .webrtc(false)
-        .gossip(false);
+        .webrtc(false);
     let params = SetupParams::new(author, sink)
         .max_connections(16)
         .transports(transports);

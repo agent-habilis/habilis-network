@@ -48,10 +48,6 @@ pub struct TransportHandles {
     /// QUIC over a `WebRTC` data channel. The browser's only way onto the
     /// mesh, and an opportunistic extra path for a native peer.
     pub webrtc: Option<habilis_network_iroh_webrtc_transport::WebRtcHandle>,
-    /// Gossip as a path: QUIC packets carried as frames on the mesh topic, below every
-    /// direct path and above the relay. On the member endpoint only: the beacon, the
-    /// blob endpoint and the multihop underlay never carry it.
-    pub gossip: Option<habilis_network_iroh_gossip_transport::GossipHandle>,
     /// The table that decides who holds a direct-peer slot. When set, the
     /// endpoint reports every connection to it, so that it can drop the ones
     /// that are gone.

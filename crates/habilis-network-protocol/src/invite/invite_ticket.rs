@@ -198,7 +198,7 @@ impl InviteTicket {
         if version != VERSION {
             return Err(InviteError::UnsupportedVersion(format!(
                 "unsupported invite ticket version {version}, this build reads version {VERSION}: \
-                 upgrade, then ask for a new invite (a ticket names a mesh id, and mesh ids changed)"
+                 upgrade, then ask for a new invite"
             )));
         }
         let kind = *framed
@@ -335,17 +335,16 @@ mod tests {
         Password::new(text.to_owned())
     }
 
-    // A ticket names a mesh id, and mesh ids changed with version 2 of the id: an
-    // old ticket must tell the member to upgrade, not fail as a malformed token.
+    // A ticket of another version tells the member to upgrade, not that the token is malformed.
     #[test]
-    fn a_ticket_of_version_1_fails_with_the_upgrade_text() {
+    fn a_ticket_of_another_version_fails_with_the_upgrade_text() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();
         let mut framed = base58check::decode(&minted(&mesh, None, None).encode(), "invite ticket")
             .expect("a minted ticket decodes");
         framed[0] = 1;
         let old = base58check::encode(&framed);
-        let error = InviteTicket::decode(&old).expect_err("a version 1 ticket is refused");
+        let error = InviteTicket::decode(&old).expect_err("a ticket of another version is refused");
         assert!(error.to_string().contains("upgrade"), "{error}");
     }
 

@@ -2,7 +2,7 @@
 //! three types, and [`Game`], which drives a lobby and one rollback
 //! session per match.
 //!
-//! There is no `NodeApp`/`NodeDriver` here any more — `RollbackDriver` is
+//! There is no `NodeApp`/`NodeDriver` here — `RollbackDriver` is
 //! one, and it is what `main.rs` hands to `Node::spawn`. Nor is there any
 //! netcode: prediction, rollback, input redundancy, acks and desync
 //! detection all live in the library. What is left is a game.

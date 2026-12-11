@@ -83,8 +83,8 @@ pub(crate) async fn exchange_envelopes(
     }
 }
 
-/// Whether the peer closed `conn` to tell us to back off: it refused at its cap (the code of
-/// older peers), or it evicted us lately.
+/// Whether the peer closed `conn` to tell us to back off: it refused at its cap, or it evicted
+/// us lately.
 pub(crate) fn refused_at_cap(connection: &Connection) -> bool {
     matches!(
         connection.close_reason(),
@@ -293,7 +293,6 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                     admission.note_success(remote);
                     admission.report_answered(remote);
                     register_session_addr(&book, remote);
-                    admission.sync_gossip();
                     connection.close(0u32.into(), b"jsep done");
                     // A connection that we dialed before the attach moves onto the
                     // session only after a path event of our own endpoint, and the

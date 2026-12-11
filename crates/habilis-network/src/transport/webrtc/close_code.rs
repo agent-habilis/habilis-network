@@ -1,8 +1,8 @@
 //! The application close codes of the transport plane, in one list.
 //!
-//! A code is wire-load-bearing only weakly: a peer too old to know it just sees
-//! a closed connection and retries, which is the behaviour it had before. But
-//! two meanings on one number would be a silent bug, so every code of the plane
+//! A code is wire-load-bearing only weakly: a peer that does not know it sees a
+//! closed connection and retries. But two meanings on one number would be a
+//! silent bug, so every code of the plane
 //! lives here and a test holds them apart. Each ALPN reads its own subset.
 
 /// We are at our direct-peer ceiling.
@@ -18,10 +18,6 @@ pub(crate) const SIGNAL_ABORTED: u32 = 3;
 pub(crate) const GOSSIP_RELAY_REFUSED: u32 = 4;
 /// A unicast connection whose path may not carry payload.
 pub(crate) const UNICAST_RELAY_REFUSED: u32 = 5;
-// 6 was `EVICTED` on this branch (removed in 597dedf), and builds of the PR
-// sent it. Do not reuse it while those builds can still be in a mesh.
-// 7 was `RENDEZVOUS_RELEASED`, sent by builds of the PR that closed the link
-// to the rendezvous themselves; the same applies.
 /// A unicast connection nothing sent on for the idle timeout: closed by the
 /// pool on the dial side, by the acceptor on the other.
 pub(crate) const IDLE: u32 = 8;
@@ -33,16 +29,12 @@ pub(crate) const NOT_A_NEIGHBOR: u32 = 9;
 /// connections and this one was the least recently used. The dialer backs off
 /// before it dials this peer on its own again: a send still dials at once.
 pub(crate) const EVICTED: u32 = 11;
-/// A gossip connection whose selected path is the gossip rung: gossip would carry the
-/// frames that gossip needs to carry itself.
-pub(crate) const GOSSIP_ON_GOSSIP_PATH: u32 = 10;
-// The next free number is 12.
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CAP_REFUSED, EVICTED, GOSSIP_ON_GOSSIP_PATH, GOSSIP_RELAY_REFUSED, IDLE, NOT_A_NEIGHBOR,
-        SIGNAL_ABORTED, SIGNAL_FAILED, UNICAST_RELAY_REFUSED,
+        CAP_REFUSED, EVICTED, GOSSIP_RELAY_REFUSED, IDLE, NOT_A_NEIGHBOR, SIGNAL_ABORTED,
+        SIGNAL_FAILED, UNICAST_RELAY_REFUSED,
     };
     use std::collections::HashSet;
 
@@ -57,7 +49,6 @@ mod tests {
             UNICAST_RELAY_REFUSED,
             IDLE,
             NOT_A_NEIGHBOR,
-            GOSSIP_ON_GOSSIP_PATH,
             EVICTED,
         ];
         let distinct: HashSet<_> = all.into_iter().collect();

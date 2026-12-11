@@ -27,7 +27,6 @@
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
-mod common;
 use habilis_network::net;
 use habilis_network::net::Bind;
 use tokio::time;
@@ -35,7 +34,6 @@ mod until_known;
 
 use std::time::{Duration, Instant};
 
-use common::GOSSIP_INSTALLED;
 use habilis_network::iroh::{EndpointId, RelayUrl};
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectHost, InspectTest, Membership, Messaging, Request,
@@ -72,9 +70,6 @@ enum Blocked {
     Ip,
     IpWebRtc,
     IpWebRtcMultihop,
-    /// The gossip rung too. It can be blocked per node only, so the cut is made on every
-    /// member.
-    IpWebRtcMultihopGossip,
 }
 
 /// What a cell sends. Only a directed message for now; the gossip and stream
@@ -148,13 +143,6 @@ enum Cut {
     MultihopBob,
     /// The whole multihop rung of carol's application endpoint: see `WebRtcCarol`.
     MultihopCarol,
-    /// The gossip rung of alice. The block table is per node and rung, not per remote, so bob
-    /// and carol are cut too: see `GossipBob` and `GossipCarol`.
-    GossipAlice,
-    /// The gossip rung of bob.
-    GossipBob,
-    /// The gossip rung of carol.
-    GossipCarol,
 }
 
 impl Cut {
@@ -172,9 +160,6 @@ impl Cut {
             Self::MultihopAlice => Some((Rung::Multihop, Who::Alice, None)),
             Self::MultihopBob => Some((Rung::Multihop, Who::Bob, None)),
             Self::MultihopCarol => Some((Rung::Multihop, Who::Carol, None)),
-            Self::GossipAlice => Some((Rung::Gossip, Who::Alice, None)),
-            Self::GossipBob => Some((Rung::Gossip, Who::Bob, None)),
-            Self::GossipCarol => Some((Rung::Gossip, Who::Carol, None)),
         }
     }
 }
@@ -200,9 +185,6 @@ impl Cell {
         if self.blocked >= Blocked::IpWebRtcMultihop {
             cuts.extend([Cut::MultihopAlice, Cut::MultihopBob, Cut::MultihopCarol]);
         }
-        if self.blocked >= Blocked::IpWebRtcMultihopGossip {
-            cuts.extend([Cut::GossipAlice, Cut::GossipBob, Cut::GossipCarol]);
-        }
         if self.via_third {
             cuts.extend([
                 Cut::IpUnderlays,
@@ -220,7 +202,7 @@ impl Cell {
 
     /// How long the expected rung must be read before the cell counts as settled.
     fn settle(self, expected: Rung) -> Duration {
-        let allowed_above = [Rung::Ip, Rung::WebRtc, Rung::Multihop, Rung::Gossip]
+        let allowed_above = [Rung::Ip, Rung::WebRtc, Rung::Multihop]
             .into_iter()
             .any(|rung| rung < expected && self.allows(rung));
         if allowed_above {
@@ -236,7 +218,6 @@ impl Cell {
             Rung::Ip => Some(Transport::Udp),
             Rung::WebRtc => Some(Transport::WebRtc),
             Rung::Multihop => Some(Transport::Multihop),
-            Rung::Gossip => Some(Transport::Gossip),
             Rung::Relay => Some(Transport::Relay),
             Rung::Other | _ => None,
         };
@@ -253,7 +234,6 @@ impl Cell {
                 Rung::Ip => self.blocked < Blocked::Ip,
                 Rung::WebRtc => self.blocked < Blocked::IpWebRtc,
                 Rung::Multihop => self.blocked < Blocked::IpWebRtcMultihop,
-                Rung::Gossip => self.blocked < Blocked::IpWebRtcMultihopGossip,
                 Rung::Relay => true,
                 Rung::Other | _ => false,
             },
@@ -266,7 +246,6 @@ fn rung_name(rung: Rung) -> &'static str {
         Rung::Ip => "ip",
         Rung::WebRtc => "webrtc",
         Rung::Multihop => "multihop",
-        Rung::Gossip => "gossip",
         Rung::Relay => "relay",
         Rung::Other => "other",
         _ => "unknown",
@@ -411,15 +390,6 @@ impl Member {
             .request(|reply| Request::InspectHost(InspectHost::RouteDiag { reply }))
             .await
             .expect("the loop answers")
-    }
-
-    /// Cells that this member refused to write on a hop that stays on the relay.
-    async fn refused_on_relay(&self) -> u64 {
-        self.membership
-            .request(|reply| Request::Routing(Routing::MultihopCounters { reply }))
-            .await
-            .expect("the loop answers")
-            .refused_on_relay
     }
 
     async fn forwarded_cells(&self) -> u64 {
@@ -609,10 +579,7 @@ async fn apply(cut: Cut, alice: &Member, bob: &Member, carol: &Member) {
         | Cut::WebRtcCarolToAlice
         | Cut::MultihopAlice
         | Cut::MultihopBob
-        | Cut::MultihopCarol
-        | Cut::GossipAlice
-        | Cut::GossipBob
-        | Cut::GossipCarol => {
+        | Cut::MultihopCarol => {
             let (rung, from, toward) = cut
                 .rung_cut()
                 .expect("a cut that takes a rung from a member says so in rung_cut");
@@ -730,10 +697,6 @@ const STAYS_ON_RELAY: (&str, &str) = (
     "multihop underlay stays on the relay: this hop is not advertised as a link",
 );
 
-/// The cell whose WARN depends on a cell tried on the cut hop: it is logged only if some member
-/// refused a cell on the relay.
-const STAYS_ON_RELAY_IF_REFUSED: &str = "udp_multihop_gossip_ip_webrtc_via_third";
-
 /// The cells that always log the WARN for the pair that the cuts leave without a direct hop.
 fn stays_on_relay(name: &str) -> bool {
     matches!(
@@ -758,10 +721,6 @@ fn run_cell(cell: Cell, name: &str, sender_id: SenderId) {
 }
 
 async fn run(cell: Cell, name: &str, sender_id: SenderId) {
-    if cell.has(Transport::Gossip) && !GOSSIP_INSTALLED {
-        eprintln!("SKIPPED {name}: the engine does not install the gossip transport yet");
-        return;
-    }
     assert!(
         !cell.target_full && !cell.kinds.is_empty(),
         "{name}: a cell with a full target has no test before Phase 2"
@@ -803,7 +762,7 @@ async fn run(cell: Cell, name: &str, sender_id: SenderId) {
                     let waiting = Instant::now();
                     while matches!(
                         alice.rung_to("bob").await,
-                        Some("ip" | "webrtc" | "multihop" | "gossip")
+                        Some("ip" | "webrtc" | "multihop")
                     ) {
                         assert!(
                             waiting.elapsed() < LEAVE_DIRECT_DEADLINE,
@@ -852,18 +811,7 @@ async fn run(cell: Cell, name: &str, sender_id: SenderId) {
         }
     }
 
-    let refused = if name == STAYS_ON_RELAY_IF_REFUSED {
-        alice.refused_on_relay().await
-            + bob.refused_on_relay().await
-            + carol.refused_on_relay().await
-    } else {
-        0
-    };
-    if refused > 0 {
-        // A cell was refused on the relay, so a hop was refused and the WARN is due.
-        habilis_network_test_tracing::expect_warn(STAYS_ON_RELAY.0, STAYS_ON_RELAY.1);
-    }
-    if stays_on_relay(name) || refused > 0 {
+    if stays_on_relay(name) {
         // The underlay logs the WARN 20 s after its first refusal of the cut pair, which can be
         // later than the checks of the cell end.
         let warned_after = Instant::now();
@@ -1466,91 +1414,6 @@ const CELLS: &[(&str, Cell)] = &[
             target_full: false,
         },
     ),
-    (
-        "udp_gossip_ip_direct",
-        Cell {
-            transports: &[Transport::Udp, Transport::Gossip],
-            blocked: Blocked::Ip,
-            kinds: &[Kind::Unicast],
-            via_third: false,
-            target_full: false,
-        },
-    ),
-    (
-        "udp_webrtc_gossip_ip_webrtc_direct",
-        Cell {
-            transports: &[Transport::Udp, Transport::WebRtc, Transport::Gossip],
-            blocked: Blocked::IpWebRtc,
-            kinds: &[Kind::Unicast],
-            via_third: false,
-            target_full: false,
-        },
-    ),
-    (
-        "udp_multihop_gossip_ip_webrtc_multihop_direct",
-        Cell {
-            transports: &[Transport::Udp, Transport::Multihop, Transport::Gossip],
-            blocked: Blocked::IpWebRtcMultihop,
-            kinds: &[Kind::Unicast],
-            via_third: false,
-            target_full: false,
-        },
-    ),
-    (
-        "udp_webrtc_multihop_gossip_ip_webrtc_multihop_direct",
-        Cell {
-            transports: &[
-                Transport::Udp,
-                Transport::WebRtc,
-                Transport::Multihop,
-                Transport::Gossip,
-            ],
-            blocked: Blocked::IpWebRtcMultihop,
-            kinds: &[Kind::Unicast],
-            via_third: false,
-            target_full: false,
-        },
-    ),
-    (
-        "udp_multihop_gossip_ip_webrtc_via_third",
-        Cell {
-            transports: &[Transport::Udp, Transport::Multihop, Transport::Gossip],
-            blocked: Blocked::IpWebRtc,
-            kinds: &[Kind::Unicast],
-            via_third: true,
-            target_full: false,
-        },
-    ),
-    (
-        "udp_gossip_relay_ip_direct",
-        Cell {
-            transports: &[Transport::Udp, Transport::Gossip, Transport::Relay],
-            blocked: Blocked::Ip,
-            kinds: &[Kind::Unicast],
-            via_third: false,
-            target_full: false,
-        },
-    ),
-    (
-        "udp_gossip_relay_all_blocked",
-        Cell {
-            transports: &[Transport::Udp, Transport::Gossip, Transport::Relay],
-            blocked: Blocked::IpWebRtcMultihopGossip,
-            kinds: &[Kind::Unicast],
-            via_third: false,
-            target_full: false,
-        },
-    ),
-    (
-        "udp_gossip_all_blocked",
-        Cell {
-            transports: &[Transport::Udp, Transport::Gossip],
-            blocked: Blocked::IpWebRtcMultihopGossip,
-            kinds: &[Kind::Unicast],
-            via_third: false,
-            target_full: false,
-        },
-    ),
 ];
 
 #[test]
@@ -1968,100 +1831,6 @@ fn webrtc_multihop_relay_ip_webrtc_multihop_direct() {
     );
 }
 
-// The gossip cells. Gossip sits between multihop and the relay: it wins over the relay,
-// and loses to multihop. See `GOSSIP_INSTALLED`.
-#[test]
-#[ignore = "run by cargo task matrix"]
-fn udp_gossip_ip_direct() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_gossip_ip_direct")
-        .expect("the cell is in the table");
-    run_cell(*cell, "udp_gossip_ip_direct", SenderId::Any);
-}
-
-#[test]
-#[ignore = "run by cargo task matrix"]
-fn udp_webrtc_gossip_ip_webrtc_direct() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_webrtc_gossip_ip_webrtc_direct")
-        .expect("the cell is in the table");
-    run_cell(*cell, "udp_webrtc_gossip_ip_webrtc_direct", SenderId::Any);
-}
-
-#[test]
-#[ignore = "run by cargo task matrix"]
-fn udp_multihop_gossip_ip_webrtc_multihop_direct() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_multihop_gossip_ip_webrtc_multihop_direct")
-        .expect("the cell is in the table");
-    run_cell(
-        *cell,
-        "udp_multihop_gossip_ip_webrtc_multihop_direct",
-        SenderId::Any,
-    );
-}
-
-#[test]
-#[ignore = "run by cargo task matrix"]
-fn udp_webrtc_multihop_gossip_ip_webrtc_multihop_direct() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_webrtc_multihop_gossip_ip_webrtc_multihop_direct")
-        .expect("the cell is in the table");
-    run_cell(
-        *cell,
-        "udp_webrtc_multihop_gossip_ip_webrtc_multihop_direct",
-        SenderId::Any,
-    );
-}
-
-#[test]
-#[ignore = "run by cargo task matrix"]
-fn udp_multihop_gossip_ip_webrtc_via_third() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_multihop_gossip_ip_webrtc_via_third")
-        .expect("the cell is in the table");
-    run_cell(
-        *cell,
-        "udp_multihop_gossip_ip_webrtc_via_third",
-        SenderId::Any,
-    );
-}
-
-#[test]
-#[ignore = "run by cargo task matrix"]
-fn udp_gossip_relay_ip_direct() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_gossip_relay_ip_direct")
-        .expect("the cell is in the table");
-    run_cell(*cell, "udp_gossip_relay_ip_direct", SenderId::Any);
-}
-
-#[test]
-#[ignore = "run by cargo task matrix"]
-fn udp_gossip_relay_all_blocked() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_gossip_relay_all_blocked")
-        .expect("the cell is in the table");
-    run_cell(*cell, "udp_gossip_relay_all_blocked", SenderId::Any);
-}
-
-#[test]
-#[ignore = "run by cargo task matrix"]
-fn udp_gossip_all_blocked() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_gossip_all_blocked")
-        .expect("the cell is in the table");
-    run_cell(*cell, "udp_gossip_all_blocked", SenderId::Any);
-}
-
 /// The matrix covers exactly the lists that the protocol accepts: every valid
 /// subset of the four transports is in a cell, and no cell names an invalid one.
 /// The empty list is the default, `udp,webrtc,multihop`, and so already there.
@@ -2091,11 +1860,11 @@ fn the_cells_cover_every_valid_transport_list_and_no_other() {
 /// one full text.
 const LOOKUP_ONLY: &str = "lookup only on this mesh";
 
-/// With `gossip` off in the list, a pair that has no direct path is refused with a clear error:
+/// A pair that has no direct path, on a list without the relay, is refused with a clear error:
 /// no silence, no delivery. The pair is alice and bob with IP between them cut, on `udp` alone.
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn a_send_with_gossip_off_and_no_direct_path_fails_with_a_clear_error() {
+fn a_send_with_no_direct_path_fails_with_a_clear_error() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         const NAME: &str = "udp_ip_direct_clear_error";
@@ -2105,8 +1874,8 @@ fn a_send_with_gossip_off_and_no_direct_path_fails_with_a_clear_error() {
             .expect("the cell is in the table");
 
         assert!(
-            !cell.has(Transport::Gossip) && cell.expected().is_none(),
-            "that cell has no gossip rung and expects the clear error"
+            cell.expected().is_none(),
+            "that cell has no rung left and expects the clear error"
         );
         let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
         let (alice, mut bob, carol) = members(&relay, cell.transports, SenderId::Any).await;
@@ -2142,57 +1911,6 @@ fn a_send_with_gossip_off_and_no_direct_path_fails_with_a_clear_error() {
             member.leave().await;
         }
     });
-}
-
-/// The gossip cells use lists that the protocol accepts, each with a direct path next to gossip,
-/// and each expects the rung that the ladder names: gossip above the relay, below multihop.
-#[test]
-fn the_gossip_cells_use_valid_lists_and_the_ladder_orders_gossip_between_multihop_and_the_relay() {
-    let gossip_cells: Vec<_> = CELLS
-        .iter()
-        .filter(|(_, cell)| cell.has(Transport::Gossip))
-        .collect();
-    assert_eq!(gossip_cells.len(), 8, "the eight cells of the design");
-    for (name, cell) in &gossip_cells {
-        assert!(
-            cell.has(Transport::Udp) || cell.has(Transport::WebRtc),
-            "{name}: gossip rides the links that another path carries"
-        );
-        assert!(
-            MeshConfig::resolve(&[Lookup::Relay], None, cell.transports).is_ok(),
-            "{name}: the transport list {:?}",
-            cell.transports
-        );
-    }
-    let expected = |name: &str| {
-        let found = CELLS.iter().find(|(cell, _)| *cell == name);
-        found.and_then(|(_, cell)| cell.expected())
-    };
-    assert_eq!(
-        expected("udp_gossip_ip_direct"),
-        Some(Rung::Gossip),
-        "the udp gossip cell expects its valid list"
-    );
-    assert_eq!(
-        expected("udp_multihop_gossip_ip_webrtc_via_third"),
-        Some(Rung::Multihop),
-        "gossip does not win while multihop is available"
-    );
-    assert_eq!(
-        expected("udp_gossip_relay_ip_direct"),
-        Some(Rung::Gossip),
-        "gossip wins over the relay"
-    );
-    assert_eq!(
-        expected("udp_gossip_relay_all_blocked"),
-        Some(Rung::Relay),
-        "the relay is what is left when gossip is blocked"
-    );
-    assert_eq!(
-        expected("udp_gossip_all_blocked"),
-        None,
-        "the relay gossip cell expects gossip ordered after multihop"
-    );
 }
 
 /// The cuts of a cell that goes through a third member close every rung of the

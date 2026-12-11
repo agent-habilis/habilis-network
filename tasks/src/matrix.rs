@@ -3,8 +3,7 @@
 //! The matrix is `crates/habilis-network/tests/send_ladder_matrix.rs`: one test per
 //! cell of transport list, blocked rungs and path of the third member. The D11 gate is
 //! `crates/habilis-network/tests/d11_gate_loopback.rs`: a node at a ceiling of two direct
-//! connections, and a lane pair. `crates/habilis-network/tests/gossip_only.rs` runs the
-//! features over the gossip rung between two members with no other path.
+//! connections, and a lane pair.
 //! `crates/habilis-network/tests/first_broadcast_after_join_loopback.rs` sends a broadcast
 //! right after join and watches when the creator gets it.
 //! `crates/habilis-network/tests/simultaneous_topic_start.rs` starts members of one topic
@@ -13,7 +12,7 @@
 //! at a time, and with a rung probe that reads "not ours", and checks the same.
 //! `crates/habilis-network/tests/periodic_return_loopback.rs` shortens the period of the return to
 //! the rendezvous, and checks that a member that let go of it comes back and lets go again.
-//! Every test of the seven files is `#[ignore]`, because each stands up several real members
+//! Every test of the six files is `#[ignore]`, because each stands up several real members
 //! and must not run next to another test, so a full run takes a while. The gate runs two
 //! cells by name (a row of [`crate::gate::STEPS`]). This task runs them all, and the nightly
 //! workflow runs this task.
@@ -30,10 +29,9 @@ use crate::TaskOutcome;
 use crate::util::output;
 
 /// The test binaries of the run, in order. Each is `#[ignore]` throughout.
-const TESTS: [&str; 7] = [
+const TESTS: [&str; 6] = [
     "send_ladder_matrix",
     "d11_gate_loopback",
-    "gossip_only",
     "first_broadcast_after_join_loopback",
     "simultaneous_topic_start",
     "loopback_room_split",

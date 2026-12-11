@@ -502,10 +502,10 @@ mod tests {
         });
     }
 
-    /// A route to a peer, for the tests of a pinned dial: the dial itself fails, as the test
-    /// endpoints run no multihop transport.
+    /// A custom address that stands for a route to a peer, for the tests of a pinned dial: the
+    /// dial itself fails, as the test endpoints run no custom transport.
     fn a_route() -> iroh::TransportAddr {
-        iroh::TransportAddr::Custom(habilis_network_iroh_gossip_transport::gossip_addr(
+        iroh::TransportAddr::Custom(habilis_network_iroh_webrtc_transport::custom_addr(
             testing::endpoint_id(9),
         ))
     }
@@ -1719,7 +1719,7 @@ mod tests {
     }
 
     /// A background send during a dial is not dropped: it waits for the dial and is delivered after
-    /// it. It used to return `false` and send nothing.
+    /// it. It does not return `false` and send nothing.
     #[test]
     fn a_background_frame_during_a_dial_is_delivered_after_it() {
         ::habilis_network_test_tracing::run_multi_thread(

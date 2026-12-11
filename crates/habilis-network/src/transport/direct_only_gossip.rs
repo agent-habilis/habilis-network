@@ -464,8 +464,7 @@ mod watcher_tests {
                         super::gate_of(super::PathGate::SelectedOnly),
                     );
                     // The caller holds its handle only inside a read that ends at the close and
-                    // then drops it, as the gossip transport does: the report must not depend on
-                    // who drops first.
+                    // then drops it: the report must not depend on who drops first.
                     tokio::spawn(async move {
                         connection.closed().await;
                         drop(connection);

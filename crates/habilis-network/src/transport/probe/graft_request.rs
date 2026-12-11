@@ -181,9 +181,9 @@ mod tests {
     /// The state that the at-cap flake reaches (2 of 100 runs): a node with no neighbor, and every
     /// other node full and silent. A retry at each alive tick (15 s) asks each of them with a
     /// `Neighbor` request. The silence is read as a refusal 20 s after the first ask, and the
-    /// node, with no neighbor and a refusal read, asks with a `Join` at once. Before the fix the
-    /// clock of an ask restarted with each retry, so no refusal was read and the node asked
-    /// `Neighbor` for ever.
+    /// node, with no neighbor and a refusal read, asks with a `Join` at once. If the clock of an
+    /// ask restarted with each retry, no refusal would be read and the node would ask `Neighbor`
+    /// for ever.
     #[test]
     fn a_node_with_no_neighbor_that_every_peer_leaves_unanswered_asks_a_join_by_the_second_retry() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -254,8 +254,8 @@ mod tests {
     }
 
     /// A refusal counts for `STARVED` after it was read. A node at G - 1 whose last refusal is
-    /// older than that asks no `Join`: the refusal is not a reason any more (the peer may have a
-    /// free slot now), and a record that never ended made the guard true for almost every node.
+    /// older than that asks no `Join`: the refusal is not a reason then (the peer can have a free
+    /// slot now), and a record that never ends would make the guard true for almost every node.
     #[test]
     fn a_refusal_older_than_five_minutes_does_not_make_a_node_at_g_minus_one_ask_a_join() {
         let _guard = ::habilis_network_test_tracing::init();

@@ -10,8 +10,8 @@ use iroh::Endpoint;
 use iroh_gossip::net::Gossip;
 
 use super::state::{
-    EventLoopState, GossipMsgs, GossipPathBytes, IdleCounters, SocketBytes, WireOut, by_arrival,
-    by_class, by_variant, gossip_msgs_delta, gossip_path_delta, socket_delta,
+    EventLoopState, GossipMsgs, IdleCounters, SocketBytes, WireOut, by_arrival, by_class,
+    by_variant, gossip_msgs_delta, socket_delta,
 };
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::util::clock::{Instant, millis_saturating};
@@ -19,7 +19,6 @@ use crate::util::{resident_memory, tuning, unix_secs};
 
 use crate::gossip::PathSummary;
 use crate::net;
-use crate::transport::payload_path;
 /// The warn-only resident-memory leak check, run on the slow (1-minute)
 /// housekeeping tick (see `run`'s `intervals.prune`). Kept on this tick now
 /// that rate-limiter pruning — its original co-tenant — is gone.
@@ -71,7 +70,7 @@ pub(crate) async fn tick_state_refresh(
     // own arm columns. Do not "correct" it by adding one here; that
     // double-counts the census iteration and inflates the total every interval.
     let reading = state.idle.take();
-    let (socket, gossip_path, gossip_msgs) = read_deltas(state, endpoint, gossip);
+    let (socket, gossip_msgs) = read_deltas(state, endpoint, gossip);
     let idle = reading.loop_arms;
     let ext = idle.ext;
     let cpu = reading.cpu.unwrap_or_default();
@@ -153,19 +152,10 @@ pub(crate) async fn tick_state_refresh(
         idle_duplicates = idle.duplicates,
         idle_fresh = idle.fresh,
         idle_broadcasts = idle.broadcasts,
-        // A total since the process started, unlike the idle fields above, which are per interval.
-        gossip_recursion_closes_total = payload_path::gossip_recursion_closes(),
         "mesh census"
     );
     let join_phase = in_join_phase(state.joined_at, unix_secs::UnixSecs::now());
-    log_wire_census(
-        &idle,
-        &reading.wire_out,
-        socket,
-        gossip_path,
-        &gossip_msgs,
-        join_phase,
-    );
+    log_wire_census(&idle, &reading.wire_out, socket, &gossip_msgs, join_phase);
 
     // The per-peer conn classification feeds only the DEBUG census
     // below, and each `conn_path` is a `remote_info` actor round-trip.
@@ -266,17 +256,15 @@ fn in_join_phase(joined_at: unix_secs::UnixSecs, now: unix_secs::UnixSecs) -> bo
     now.since(joined_at) < JOIN_PHASE
 }
 
-/// What the socket, the gossip transport and the gossip actor of this loop moved since the last
-/// census.
+/// What the socket and the gossip actor of this loop moved since the last census.
 fn read_deltas(
     state: &mut EventLoopState,
     endpoint: &Endpoint,
     gossip: &Gossip,
-) -> (SocketBytes, GossipPathBytes, GossipMsgs) {
+) -> (SocketBytes, GossipMsgs) {
     let idle = &mut state.idle;
     (
         socket_delta(&mut idle.socket_mark, endpoint),
-        gossip_path_delta(&mut idle.gossip_path_mark, state.gossip_handle.as_ref()),
         gossip_msgs_delta(&mut idle.gossip_msgs_mark, gossip.metrics()),
     )
 }
@@ -337,7 +325,6 @@ fn log_wire_census(
     idle: &IdleCounters,
     sent: &WireOut,
     socket: SocketBytes,
-    gossip_path: GossipPathBytes,
     msgs: &GossipMsgs,
     join_phase: bool,
 ) {
@@ -376,14 +363,6 @@ fn log_wire_census(
         idle_net_relay_removed = socket.relay_paths_removed,
         idle_net_custom_added = socket.custom_paths_added,
         idle_net_custom_removed = socket.custom_paths_removed,
-        // The gossip transport: QUIC packets carried as frames on the mesh topic, for a pair with no
-        // other path. All zero when the mesh has none.
-        idle_gt_frames_out = gossip_path.frames_out,
-        idle_gt_bytes_out = gossip_path.bytes_out,
-        idle_gt_frames_in = gossip_path.frames_in,
-        idle_gt_bytes_in = gossip_path.bytes_in,
-        idle_gt_not_for_us = gossip_path.not_for_us,
-        idle_gt_dropped = gossip_path.dropped,
         // The messages of the iroh-gossip protocol, by variant: the number and the bytes of what the
         // actor wrote and read, with the 4 bytes of length prefix of each. `gossip` carries our
         // frames; the others are the membership and the control of the broadcast layer.

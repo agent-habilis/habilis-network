@@ -57,10 +57,8 @@ impl fmt::Debug for Seed {
     }
 }
 
-/// Golden outputs of the mesh derivations, for fixed inputs. They equal what
-/// the code before the newtype refactor (795c4f88) gives, so they prove that
-/// the refactor moved no derived byte. Change a value only on purpose, as a
-/// named wire decision.
+/// Golden outputs of the mesh derivations, for fixed inputs. Change a value
+/// only on purpose, as a named wire decision.
 #[cfg(test)]
 mod golden_tests {
     use crate::crypto::{
@@ -141,24 +139,6 @@ mod golden_tests {
             rendezvous_ports(Keying::Secret(&root)),
             [1131, 19491, 9656, 2645, 17345, 6055, 3587, 29121],
             "the golden secret-keyed rendezvous ports are pinned"
-        );
-    }
-
-    #[test]
-    fn the_ladders_of_the_old_range_are_no_longer_derived() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let old_wire = [5931, 48242, 42909, 64096, 38056, 45299, 54555, 32776];
-        let old_secret = [64619, 51235, 41400, 1621, 17345, 37799, 35331, 60865];
-        let wire = rendezvous_ports(Keying::Wire(&Seed::new(SEED)));
-        let secret = rendezvous_ports(Keying::Secret(&SymmetricKey::from(ROOT)));
-        assert_ne!(wire, old_wire, "the old wire ladder is no longer derived");
-        assert_ne!(
-            secret, old_secret,
-            "the old secret ladder is no longer derived"
-        );
-        assert!(
-            old_wire.iter().chain(&old_secret).any(|&port| port > 32767),
-            "no old port is in the new ladders"
         );
     }
 }

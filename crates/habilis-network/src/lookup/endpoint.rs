@@ -31,14 +31,9 @@ pub(crate) fn install_transports(
     // multihop path. The handle's app id must match this endpoint's key — the
     // caller (`build_peer_multihop`) pins the same secret.
     #[cfg(feature = "multihop")]
-    let mut selector_set = false;
-    #[cfg(feature = "multihop")]
     if let Some(handle) = transports.multihop {
         builder = builder.preset(handle);
-        selector_set = true;
     }
-    #[cfg(not(feature = "multihop"))]
-    let mut selector_set = false;
     // WebRTC is additive: it joins IP and relay as another candidate path
     // rather than replacing them. Two native peers are better served by iroh's
     // own hole-punching; this is the browser's only path, and a fallback for
@@ -52,24 +47,11 @@ pub(crate) fn install_transports(
             // multihop, relay), whichever one is installed. Do not "tidy" this
             // above the preset.
             builder = builder.path_selector(handle.path_selector());
-            selector_set = true;
         } else if cfg!(feature = "iroh-test-utils") {
             // Tests only: a mesh whose list leaves out `webrtc` still takes the
             // selector, without the transport, so that a test can take IP paths
             // away from one node to others (`Blocking::BlockIpTo`). Without it
             // such a node uses iroh's own selector, which the hook cannot reach.
-            builder = builder.path_selector(handle.path_selector());
-            selector_set = true;
-        }
-    }
-    // Gossip is the lowest custom rung, and the member endpoint only. The selector of the
-    // multihop or the `WebRTC` transport already ranks it; with neither, iroh's default
-    // would put gossip above IP, so the ladder of the gossip handle is the selector.
-    if let Some(handle) = transports.gossip {
-        builder = builder
-            .add_custom_transport(handle.custom_transport())
-            .address_lookup(handle.address_lookup());
-        if !selector_set {
             builder = builder.path_selector(handle.path_selector());
         }
     }

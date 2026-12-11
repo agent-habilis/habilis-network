@@ -1600,7 +1600,6 @@ dependencies = [
  "futures-util",
  "habilis-network-chunks",
  "habilis-network-doc",
- "habilis-network-iroh-gossip-transport",
  "habilis-network-iroh-multihop-transport",
  "habilis-network-iroh-transport-util",
  "habilis-network-iroh-webrtc-transport",
@@ -1692,25 +1691,6 @@ dependencies = [
  "n0-future",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "habilis-network-iroh-gossip-transport"
-version = "0.6.1"
-dependencies = [
- "bytes",
- "habilis-network-iroh-transport-util",
- "habilis-network-test-tracing",
- "habilis-network-util",
- "iroh",
- "iroh-base",
- "iroh-gossip",
- "n0-future",
- "n0-watcher",
- "noq-udp",
- "num-traits",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4286,9 +4266,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4672,7 +4652,6 @@ dependencies = [
  "anstyle",
  "clap",
  "habilis-network",
- "habilis-network-iroh-gossip-transport",
  "habilis-network-iroh-multihop-transport",
  "habilis-network-iroh-webrtc-transport",
  "habilis-network-test-tracing",

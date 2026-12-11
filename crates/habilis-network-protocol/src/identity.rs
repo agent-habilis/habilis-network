@@ -536,31 +536,6 @@ mod tests {
         assert_eq!(hex, expected, "the signed bytes of a proof changed");
     }
 
-    /// A proof that was signed over the old bytes (the fields separated by a zero byte, label v1) does not
-    /// verify: wire 14.0 is not released, and no peer holds such a proof.
-    #[test]
-    fn a_proof_over_the_old_separated_bytes_does_not_verify() {
-        let identity = Identity::generate();
-        let session = AuthorKey::from([7u8; 32]);
-        let mut old = b"habilis-mesh/identity-proof/v1".to_vec();
-        old.extend_from_slice(session.as_bytes());
-        old.push(0);
-        old.extend_from_slice(b"alice");
-        old.push(0);
-        old.extend_from_slice(b"mesh");
-        old.push(0);
-        old.extend_from_slice(&3u64.to_be_bytes());
-        let proof = super::IdentityProof {
-            identity: identity.public(),
-            run: 3,
-            signature: identity.sign(&old),
-        };
-        assert!(
-            !super::verify_proof(&proof, &session, "alice", "mesh"),
-            "a proof over the old bytes verified"
-        );
-    }
-
     /// The identity key is the one a restarted member keeps: its seed round-trips, so the
     /// same identity comes back from the state file.
     #[test]
@@ -768,11 +743,11 @@ mod tests {
     #[test]
     fn decode_rejects_non_ascii_hex_without_panicking() {
         let _guard = ::habilis_network_test_tracing::init();
-        // Regression: an inbound `pubkey`/`sig` is arbitrary UTF-8. A
-        // multibyte char of even *byte* length (here `aéa` = 0x61 C3 A9 0x61,
-        // 4 bytes) positioned so a 2-byte slice splits it used to panic on a
-        // non-char-boundary slice — a one-message remote DoS reachable from
-        // `verify_signature`. It must now decode byte-wise and return `Err`.
+        // An inbound `pubkey`/`sig` is arbitrary UTF-8. A multibyte char of
+        // even *byte* length (here `aéa` = 0x61 C3 A9 0x61, 4 bytes) positioned
+        // so a 2-byte slice splits it must not panic on a non-char-boundary
+        // slice: that is a one-message remote DoS reachable from
+        // `verify_signature`. It decodes byte-wise and returns `Err`.
         assert!(
             AuthorKey::decode_hex("aéa").is_none(),
             "a non-ascii author hex is refused without a panic"

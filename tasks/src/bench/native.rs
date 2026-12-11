@@ -14,7 +14,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use habilis_network_iroh_gossip_transport::GOSSIP_TRANSPORT_ID;
 use habilis_network_iroh_multihop_transport::MULTIHOP_TRANSPORT_ID;
 use habilis_network_iroh_webrtc_transport::bench::{
     BENCH_ALPN, Bench, exchange, on_webrtc, rtt_samples,
@@ -127,8 +126,6 @@ fn custom_name(id: u64) -> &'static str {
         "webrtc"
     } else if id == MULTIHOP_TRANSPORT_ID {
         "multihop"
-    } else if id == GOSSIP_TRANSPORT_ID {
-        "gossip"
     } else {
         "other"
     }

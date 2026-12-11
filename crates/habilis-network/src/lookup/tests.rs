@@ -7,13 +7,8 @@ use crate::transport::{PathGate, PayloadPath};
 #[cfg(feature = "host")]
 use std::collections::HashSet;
 
-#[cfg(feature = "host")]
-use crate::transport;
-#[cfg(feature = "host")]
-use crate::transport::payload_path;
 use crate::transport::webrtc;
 #[cfg(feature = "host")]
-use habilis_network_iroh_gossip_transport::hub;
 use iroh::address_lookup::memory;
 #[cfg(feature = "host")]
 use iroh::endpoint;
@@ -21,8 +16,6 @@ use iroh::endpoint;
 use iroh::endpoint::presets;
 #[cfg(all(feature = "host", feature = "mdns"))]
 use iroh::endpoint_info;
-#[cfg(feature = "host")]
-use iroh::protocol;
 #[cfg(all(feature = "host", feature = "mdns"))]
 use iroh_gossip::api;
 #[cfg(all(feature = "host", feature = "mdns"))]
@@ -36,8 +29,6 @@ use std::time::Duration as std_Duration;
 use tokio::sync::mpsc;
 #[cfg(feature = "host")]
 use tokio::time as tokio_time;
-#[cfg(feature = "host")]
-use tokio::time::Instant as tokio_Instant;
 /// R1: the tag of a mesh is the same for one topic, differs between topics (the topic id
 /// folds in the password: two rooms of one name with two passwords are two topics) and fits the
 /// user data of an endpoint.
@@ -557,167 +548,6 @@ fn loopback_all_off_binds() {
     });
 }
 
-// Gossip is a choice of the mesh: the opts follow the policy, and it needs a direct path.
-#[test]
-fn the_mesh_policy_decides_gossip_for_the_opts() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let policy = |gossip: bool, udp: bool, webrtc: bool| {
-        TransportPolicy::default()
-            .gossip(gossip)
-            .udp(udp)
-            .webrtc(webrtc)
-    };
-    let within = |mesh: TransportPolicy| TransportOpts::default().within(&mesh).gossip.is_on();
-    assert!(
-        !TransportOpts::default().gossip.is_on(),
-        "off until the mesh asks"
-    );
-    assert!(
-        within(policy(true, true, true)),
-        "the mesh policy decides gossip when it is within reach"
-    );
-    assert!(within(policy(true, false, true)), "webrtc is a direct path");
-    assert!(
-        !within(policy(false, true, true)),
-        "the mesh policy does not decide gossip outside reach"
-    );
-    assert!(
-        !within(policy(true, false, false)),
-        "no direct path to ride"
-    );
-}
-
-// The gossip transport is on the member endpoint and nowhere else: not on the multihop
-// underlay. iroh does not list the address of a custom transport in `Endpoint::addr` (the
-// `WebRTC` one is not there either), so the reading is the admission table, which keeps the
-// handle that the member endpoint was built with: the member's table has it, and the
-// underlay's does not. The member of a mesh without gossip has none. A beacon is built from
-// `TransportHandles::default()`, which has no gossip, and from opts that never name it.
-#[cfg(feature = "host")]
-#[test]
-fn only_the_member_endpoint_has_the_gossip_handle() {
-    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let build = |gossip: bool| async move {
-            let options = TransportOpts {
-                gossip: gossip.into(),
-                ..TransportOpts::default()
-            };
-            let table = transport::SignalAdmission::new(8);
-            let (endpoint, handle, _webrtc, leg, _mdns) = super::build_peer_multihop_with(
-                &LookupOpts::loopback(),
-                options,
-                Some(&table),
-                super::multihop_handle_config(PayloadPath::DirectOnly),
-                Some(5),
-            )
-            .await
-            .expect("a multihop peer binds");
-            handle.close().await;
-            endpoint.close().await;
-            (table, leg.expect("a leg when a cap is given"))
-        };
-
-        let (member_table, leg) = build(true).await;
-        assert!(
-            member_table.gossip_handle().is_some(),
-            "the member endpoint has the handle"
-        );
-        assert!(
-            leg.admission.gossip_handle().is_none(),
-            "the multihop underlay does not"
-        );
-        let (table_without, _leg) = build(false).await;
-        assert!(
-            table_without.gossip_handle().is_none(),
-            "a mesh without gossip has none"
-        );
-        assert!(
-            super::TransportHandles::default().gossip.is_none(),
-            "a default handles value has no gossip handle"
-        );
-    });
-}
-
-// The list `udp,gossip` has no WebRTC and no multihop, so no other selector is installed: the
-// member still gets the gossip handle (the admission table keeps it), the gossip address,
-// and the ladder of the gossip handle, which keeps IP above gossip.
-#[cfg(feature = "host")]
-#[test]
-fn the_member_of_a_udp_and_gossip_list_keeps_ip_above_gossip() {
-    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        use habilis_network_iroh_gossip_transport;
-        use std::time::Duration;
-
-        use iroh::protocol::{AcceptError, ProtocolHandler};
-
-        const ALPN: &[u8] = b"habilis-network/test-udp-gossip-list/0";
-        #[derive(Debug, Clone, Copy)]
-        struct Hold;
-        impl ProtocolHandler for Hold {
-            async fn accept(&self, connection: endpoint::Connection) -> Result<(), AcceptError> {
-                connection.closed().await;
-                Ok(())
-            }
-        }
-        let options = TransportOpts {
-            webrtc: false,
-            gossip: true.into(),
-            ..TransportOpts::default()
-        };
-        let hub = hub::Hub::new();
-        let mut members = Vec::new();
-        for _ in 0..2 {
-            let table = transport::SignalAdmission::new(8);
-            let (endpoint, _webrtc, _mdns) =
-                super::build_peer_webrtc_with(&LookupOpts::loopback(), options, Some(&table))
-                    .await
-                    .expect("a member binds");
-            let handle = table
-                .gossip_handle()
-                .expect("the table keeps the gossip handle");
-            hub.join(&handle);
-            members.push(endpoint);
-        }
-        let (alice, bob) = (members.remove(0), members.remove(0));
-        let router = protocol::Router::builder(bob.clone())
-            .accept(ALPN, Hold)
-            .spawn();
-        let bob_addr = bob.addr();
-        let both = bob_addr
-            .addrs
-            .into_iter()
-            .chain([iroh::TransportAddr::Custom(
-                habilis_network_iroh_gossip_transport::gossip_addr(bob.id()),
-            )]);
-        let connection = alice
-            .connect(iroh::EndpointAddr::from_parts(bob.id(), both), ALPN)
-            .await
-            .expect("connect");
-
-        let paths_deadline = tokio_Instant::now() + Duration::from_secs(5);
-        while connection.paths().len() < 2 && tokio_Instant::now() < paths_deadline {
-            tokio_time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(connection.paths().len() >= 2, "IP and gossip are both open");
-        let selected_deadline = tokio_Instant::now() + Duration::from_secs(5);
-        while connection
-            .paths()
-            .iter()
-            .find(endpoint::Path::is_selected)
-            .is_none()
-            && tokio_Instant::now() < selected_deadline
-        {
-            tokio_time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(
-            payload_path::selected_is_ip(&connection),
-            "IP is above gossip: the ladder of the gossip handle is the selector"
-        );
-        router.shutdown().await.expect("shutdown");
-        alice.close().await;
-    });
-}
-
 // The underlay gets a `WebRTC` leg only when it is asked for, and only when
 // this instance has `WebRTC` on. Its table takes the cap it is given (G).
 // A browser advertises its links at ten times the cost; every other number is the engine's.
@@ -887,8 +717,8 @@ fn the_endpoint_of_a_loopback_mesh_listens_on_loopback_sockets_only() {
 }
 
 /// **The application endpoint of a node that asks for a loopback bind listens on this host only,
-/// whatever its mesh looks up.** The members of a test that runs on one machine used to listen on
-/// every interface of it, because their mesh names a relay, and a host on the network could send a
+/// whatever its mesh looks up.** A member of a test that runs on one machine must not listen on
+/// every interface of it because its mesh names a relay: a host on the network could then send a
 /// handshake to a test member. The other sockets of the node have a test each: the underlay, the
 /// rendezvous endpoint, and the session of a `WebRTC` link.
 #[test]

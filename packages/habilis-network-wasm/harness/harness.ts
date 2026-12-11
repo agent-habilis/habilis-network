@@ -10,7 +10,7 @@
  * - `relay` — a custom relay URL (repeatable); with `topic` it is part of
  *   the derived id, so the native side must pass the same.
  * - `transport` — what payload may ride, `udp,webrtc,multihop,relay` (the default),
- *   `webrtc`, or any with `gossip` (id-changing, same rule). A tab needs
+ *   or another list such as `webrtc` (id-changing, same rule). A tab needs
  *   `webrtc` or `relay`, and ignores `multihop`.
  * - `maxConnections` — the cap on this tab's direct connections (the engine default
  *   of 16 when omitted; a number below 8 is an error). At the cap, a send to a new peer rides a multihop route.
