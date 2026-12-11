@@ -300,6 +300,7 @@ struct ServeSlot {
 }
 
 impl ServeSlot {
+    // each serve and the accept loop share the in-flight count
     fn take(inflight: &Arc<AtomicUsize>) -> Self {
         inflight.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -500,12 +501,14 @@ mod tests {
     #[test]
     fn a_serve_task_that_does_not_return_gives_its_place_back() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            // the test and each serve task share the in-flight count
             let inflight = Arc::new(AtomicUsize::new(0));
 
             let slot = ServeSlot::take(&inflight);
             let cancelled = tokio::spawn(async move {
                 let _slot = slot;
-                future::pending::<()>().await;
+                let never: future::Pending<()> = future::pending();
+                never.await;
             });
             assert_eq!(
                 inflight.load(Ordering::Relaxed),

@@ -15,7 +15,6 @@
 //! [`MessageBody`] (UTF-8, no control characters). Base64 costs a time in proportion to the length
 //! of the body, which a body of many shards needs.
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -265,6 +264,7 @@ pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
 /// ```
 #[must_use]
 pub fn sealed_text(bytes: &[u8]) -> String {
+    use base64::Engine as _;
     STANDARD.encode(bytes)
 }
 
@@ -297,6 +297,7 @@ pub fn sealed_text_len(byte_len: usize) -> usize {
 /// assert!(sealed_bytes("not base64!").is_err());
 /// ```
 pub fn sealed_bytes(text: &str) -> Result<Vec<u8>, SealError> {
+    use base64::Engine as _;
     if text.len() > MAX_SEALED_BODY_BYTES {
         return Err(SealError::Invalid(format!(
             "sealed text of {} bytes is over the limit of {MAX_SEALED_BODY_BYTES}",
