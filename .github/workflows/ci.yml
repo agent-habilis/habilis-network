@@ -363,10 +363,13 @@ jobs:
             echo "$? $((SECONDS - start)) $name" > "$logs/$name.result"
           }
           export -f run_one
-          xargs -P "$TEST_JOBS" -L1 bash -c 'run_one "$0" "$1"' < "$logs/order.tsv"
-          # One line per binary, slowest first, then the log of each one that failed.
-          cat "$logs"/*.result | sort -k2,2nr | awk '{ printf "%-7s %5ss  %s\n", ($1 == 0 ? "passed" : "FAILED"), $2, $3 }'
+          # The step runs with `-e`, and xargs exits non-zero when a child is killed (an OOM kill, a
+          # signal) before it wrote its result: keep going, so the summary and the logs below are
+          # printed, and fail at the end.
           status=0
+          xargs -P "$TEST_JOBS" -L1 bash -c 'run_one "$0" "$1"' < "$logs/order.tsv" || status=1
+          # One line per binary, slowest first, then the log of each one that failed.
+          cat "$logs"/*.result 2>/dev/null | sort -k2,2nr | awk '{ printf "%-7s %5ss  %s\n", ($1 == 0 ? "passed" : "FAILED"), $2, $3 }' || true
           while read -r code seconds name; do
             if [ "$code" -ne 0 ]; then
               status=1
@@ -374,7 +377,19 @@ jobs:
               cat "$logs/$name.log"
               echo "::endgroup::"
             fi
-          done < <(cat "$logs"/*.result)
+          done < <(cat "$logs"/*.result 2>/dev/null)
+          # A binary with no result file never finished (killed before the echo of `run_one`): that
+          # is a failure too, and its log is what it printed before it died.
+          while IFS=$'\t' read -r exe manifest; do
+            if [ "$exe" = doctests ]; then name=doctests; else name=$(basename "$exe"); fi
+            if [ ! -f "$logs/$name.result" ]; then
+              status=1
+              echo "::error::$name left no result: it was killed before it finished"
+              echo "::group::NO RESULT $name"
+              cat "$logs/$name.log" 2>/dev/null || true
+              echo "::endgroup::"
+            fi
+          done < "$logs/order.tsv"
           exit $status
 
   test-features:
