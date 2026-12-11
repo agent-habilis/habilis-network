@@ -788,6 +788,28 @@ async fn a_call_does_its_work_when_it_is_made(harness: &impl Harness) {
     );
 }
 
+/// A restarted pass starts from nothing: marks made before `start_marking` must
+/// not protect anything in the pass that follows, or a sweep would keep chunks
+/// the new pass never found live.
+async fn restarting_a_pass_discards_the_marks_made_before_it(harness: &impl Harness) {
+    let store = harness.store();
+    let bytes = body(1024, 60);
+    let map = ChunkMap::build(&bytes);
+    let leaf = map.leaf(0).expect("one chunk");
+    store.put_map(&map).await.expect("put_map");
+    store.put(leaf, &bytes).await.expect("put");
+
+    store.start_marking().await.expect("start");
+    store.mark(map.root()).await.expect("mark");
+    // Restart before sweeping: the mark above belongs to the abandoned pass.
+    store.start_marking().await.expect("restart");
+    store.sweep().await.expect("sweep");
+    assert!(
+        !store.has(leaf).await.expect("has"),
+        "a mark made before a restart must not protect the chunk"
+    );
+}
+
 /// A throwaway directory, removed on drop.
 ///
 /// Hand-rolled rather than pulling `tempfile` in: a dev-dependency is still a
@@ -1027,6 +1049,13 @@ mod mem {
             InMemoryStore::new(),
         )));
     }
+
+    #[test]
+    fn restarting_a_pass_discards_the_marks_made_before_it() {
+        block_on(super::restarting_a_pass_discards_the_marks_made_before_it(
+            &MemHarness(InMemoryStore::new()),
+        ));
+    }
 }
 
 /// The filesystem backend, held to exactly the same contract.
@@ -1196,6 +1225,13 @@ mod fs_store {
             &FsHarness::new(),
         ));
     }
+
+    #[test]
+    fn restarting_a_pass_discards_the_marks_made_before_it() {
+        block_on(super::restarting_a_pass_discards_the_marks_made_before_it(
+            &FsHarness::new(),
+        ));
+    }
 }
 
 /// Dedup is a storage-level claim, so assert it at storage level too: the
@@ -1214,4 +1250,143 @@ fn mem_stores_a_shared_chunk_exactly_once() {
             "a shared chunk is stored once in memory"
         );
     });
+}
+
+/// Where `DiskStore` keeps the file of one chunk, so a case can plant something
+/// else at that name.
+fn chunk_file(store_dir: &path::Path, hash: ChunkHash) -> path::PathBuf {
+    let hex = hash.to_hex();
+    store_dir.join("chunks").join(&hex[..2]).join(&hex)
+}
+
+/// Where `DiskStore` keeps the row of one map.
+fn map_file(store_dir: &path::Path, root: Root) -> path::PathBuf {
+    store_dir.join("maps").join(root.to_hex())
+}
+
+/// A binding is the table that spares re-hashing the tree, so it must come back
+/// after a restart, whatever characters the key holds. Tabs and newlines are
+/// the row separators of the file it is saved in; backslashes are its escape.
+#[test]
+fn fs_bindings_survive_reopening_the_store() {
+    let dir = TempDir::new("reopen");
+    let store_dir = dir.0.join("store");
+    let map = ChunkMap::build(&body(1024, 61));
+    let keys = [
+        "plain.bin",
+        "with\ttab",
+        "with\nnewline",
+        "with\\backslash",
+        "literal\\t and \\n",
+        "trailing\\",
+    ];
+    let mut files = Vec::new();
+    for (offset, key) in keys.iter().enumerate() {
+        let size = 1024 + u64::try_from(offset).expect("a small index");
+        let mtime = 1_700_000_000 + i64::try_from(offset).expect("a small index");
+        files.push(FileId::new((*key).to_owned(), size, mtime));
+    }
+
+    let store = DiskStore::open(&store_dir).expect("open");
+    block_on(async {
+        for file in &files {
+            store.set_bind(file, map.root()).await.expect("set_bind");
+        }
+    });
+    drop(store);
+
+    let reopened = DiskStore::open(&store_dir).expect("reopen");
+    block_on(async {
+        for file in &files {
+            assert_eq!(
+                reopened.bind(file).await.expect("bind"),
+                Some(map.root()),
+                "the binding of {:?} must survive reopening the store",
+                file.key
+            );
+        }
+    });
+}
+
+/// A chunk map row that stops short of the leaves it announces is corrupt, and
+/// is refused rather than read past its end.
+#[test]
+fn fs_a_truncated_map_row_is_refused() {
+    let harness = FsHarness::new();
+    let store_dir = harness.dir.0.join("store");
+    let map = ChunkMap::build(&body(CHUNK_BYTES_USIZE + 1, 62));
+    assert_eq!(map.len(), 2, "the map under test has two leaves");
+    block_on(harness.store().put_map(&map)).expect("put_map");
+
+    let row_path = map_file(&store_dir, map.root());
+    let row = fs::read(&row_path).expect("the row was written");
+    // Header (12 bytes) plus one leaf of the two it announces.
+    fs::write(&row_path, &row[..12 + 32]).expect("truncate the row");
+    assert!(
+        block_on(harness.store().map(map.root())).is_err(),
+        "a row shorter than its leaf count is corrupt, not a map"
+    );
+}
+
+/// The length check is a floor, not an exact match: a row with bytes after its
+/// last leaf still names the same leaves.
+#[test]
+fn fs_a_map_row_with_trailing_bytes_still_reads() {
+    let harness = FsHarness::new();
+    let store_dir = harness.dir.0.join("store");
+    let map = ChunkMap::build(&body(CHUNK_BYTES_USIZE + 1, 63));
+    block_on(harness.store().put_map(&map)).expect("put_map");
+
+    let row_path = map_file(&store_dir, map.root());
+    let mut row = fs::read(&row_path).expect("the row was written");
+    row.push(0);
+    fs::write(&row_path, &row).expect("extend the row");
+    assert_eq!(
+        block_on(harness.store().map(map.root())).expect("map"),
+        Some(map),
+        "bytes after the last leaf do not change the map"
+    );
+}
+
+/// "Not found" is absence; any other failure to read is an error. A directory
+/// sitting where a chunk belongs fails to read for a reason that is not absence.
+#[test]
+fn fs_an_unreadable_chunk_is_an_error_not_absence() {
+    let harness = FsHarness::new();
+    let hash = chunk_hash(b"unreadable chunk");
+    fs::create_dir_all(chunk_file(&harness.dir.0.join("store"), hash))
+        .expect("a directory in place of the chunk file");
+    assert!(
+        block_on(harness.store().get(hash)).is_err(),
+        "a chunk that cannot be read is an error, not an absent chunk"
+    );
+}
+
+/// The same rule for a map row.
+#[test]
+fn fs_an_unreadable_map_is_an_error_not_absence() {
+    let harness = FsHarness::new();
+    let map = ChunkMap::build(&body(1024, 64));
+    fs::create_dir_all(map_file(&harness.dir.0.join("store"), map.root()))
+        .expect("a directory in place of the row file");
+    assert!(
+        block_on(harness.store().map(map.root())).is_err(),
+        "a map row that cannot be read is an error, not an absent map"
+    );
+}
+
+/// Dropping a map that is not there is fine; failing to remove one that is
+/// there is not, and must be reported.
+#[test]
+fn fs_a_map_that_cannot_be_removed_is_an_error() {
+    let harness = FsHarness::new();
+    let map = ChunkMap::build(&body(1024, 65));
+    block_on(harness.store().drop_map(map.root())).expect("dropping an absent map is fine");
+
+    fs::create_dir_all(map_file(&harness.dir.0.join("store"), map.root()))
+        .expect("a directory in place of the row file");
+    assert!(
+        block_on(harness.store().drop_map(map.root())).is_err(),
+        "a map row that cannot be removed is an error"
+    );
 }

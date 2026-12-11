@@ -1,7 +1,10 @@
 use std::future::Future;
 use std::path::Path;
 
-use habilis_network_chunks::{CHUNK_BYTES_USIZE, ChunkSource, DiskOrigin, FileId, chunk_hash};
+use habilis_network_chunks::fs::max_read_window;
+use habilis_network_chunks::{
+    CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkSource, DiskOrigin, FileId, chunk_hash,
+};
 
 use std::{env, fs, path, process, time};
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -455,4 +458,103 @@ fn adopting_records_a_binding_that_a_version_change_breaks() {
             "the moved file no longer binds"
         );
     });
+}
+
+/// Forgetting one root drops only its addresses. Another file's addresses keep
+/// answering, or serving two files would break the first time one was dropped.
+#[test]
+fn forgetting_a_root_keeps_the_addresses_of_the_others() {
+    let dir = TempDir::new("forget-one");
+    let gone_bytes = body(CHUNK_BYTES_USIZE, 12);
+    let kept_bytes = body(CHUNK_BYTES_USIZE, 13);
+    let gone_path = write(&dir, "gone.bin", &gone_bytes);
+    let kept_path = write(&dir, "kept.bin", &kept_bytes);
+    let origin = DiskOrigin::new();
+
+    block_on(async {
+        let gone_root = origin
+            .adopt(&describe(&gone_path), &gone_path)
+            .expect("adopt");
+        let kept_root = origin
+            .adopt(&describe(&kept_path), &kept_path)
+            .expect("adopt");
+
+        origin.forget(gone_root).expect("forget");
+        assert_eq!(
+            origin.get(chunk_hash(&gone_bytes)).await.expect("get"),
+            None,
+            "the forgotten file's address is gone"
+        );
+        assert_eq!(
+            origin.get(chunk_hash(&kept_bytes)).await.expect("get"),
+            Some(kept_bytes),
+            "the other file's address still answers"
+        );
+        assert!(
+            origin.map(kept_root).await.expect("map").is_some(),
+            "the other file keeps its map"
+        );
+    });
+}
+
+/// The mtime half of the version gate: a file saved over with the same length
+/// but a different mtime is no longer the file that was hashed.
+#[test]
+fn a_changed_mtime_ends_coverage_when_the_mtime_was_recorded() {
+    let dir = TempDir::new("mtime-recorded");
+    let path = write(&dir, "stamped.bin", &body(2048, 14));
+    let origin = DiskOrigin::new();
+
+    block_on(async {
+        let described = describe(&path);
+        assert_ne!(described.mtime, 0, "a freshly written file has an mtime");
+        let root = origin.adopt(&described, &path).expect("adopt");
+        assert!(
+            origin.coverage(root).await.expect("cov").is_complete(),
+            "an untouched file is covered"
+        );
+
+        set_mtime(&path, 1_000_000_000);
+        assert_eq!(
+            origin.coverage(root).await.expect("cov").count(),
+            0,
+            "a different mtime than the recorded one ends coverage"
+        );
+    });
+}
+
+/// A recorded mtime of 0 means "unknown", and then size alone is the gate.
+#[test]
+fn an_unknown_mtime_is_not_compared() {
+    let dir = TempDir::new("mtime-unknown");
+    let bytes = body(2048, 15);
+    let path = write(&dir, "unstamped.bin", &bytes);
+    let origin = DiskOrigin::new();
+
+    block_on(async {
+        let unknown = FileId::new(path.display().to_string(), bytes.len() as u64, 0);
+        let root = origin.adopt(&unknown, &path).expect("adopt");
+
+        set_mtime(&path, 1_000_000_000);
+        assert!(
+            origin.coverage(root).await.expect("cov").is_complete(),
+            "with an unknown mtime only the size is compared"
+        );
+        assert_eq!(
+            origin.get(chunk_hash(&bytes)).await.expect("get"),
+            Some(bytes),
+            "the chunk of a file with an unknown mtime is still served"
+        );
+    });
+}
+
+/// Callers size their buffers from this, so it must be the chunk size and not
+/// merely a positive number.
+#[test]
+fn the_read_window_is_one_chunk() {
+    assert_eq!(
+        max_read_window(),
+        CHUNK_BYTES,
+        "the largest read window is one chunk"
+    );
 }
