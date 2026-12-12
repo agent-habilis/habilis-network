@@ -117,7 +117,7 @@ fn open_existing(lock_path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use std::fs::{OpenOptions, TryLockError};
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -134,6 +134,8 @@ mod tests {
             let dir = env::temp_dir().join(format!("{name}-{}", process::id()));
             drop(fs::remove_dir_all(&dir));
             fs::create_dir_all(&dir).expect("a temp dir");
+            // Set, not left to the umask: a base that group or others can write to is refused.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("a private dir");
             Self(dir)
         }
 
@@ -179,6 +181,78 @@ mod tests {
             listed,
             vec![locks.join("a-member.lock"), locks.join("b-member.lock")],
             "two regular files: no folder, no link"
+        );
+    }
+
+    /// Plant a lock file with a record in `<base>/locks`.
+    fn plant_a_lock(base: &Path) -> PathBuf {
+        let locks = base.join("locks");
+        fs::create_dir_all(&locks).expect("a locks folder");
+        let lock = locks.join("planted-member.lock");
+        fs::write(&lock, "").expect("a lock file");
+        lock
+    }
+
+    /// The number of lock files that the registry lists for `base`: none when it refuses the base.
+    fn listed_in(base: &Path) -> usize {
+        registry(base).map_or(0, |entries| entries.count())
+    }
+
+    /// A base that is a link is not trusted, so the lock files behind it are not listed: another user
+    /// could have made the link, and a record in its target says where a client connects.
+    #[test]
+    fn a_base_that_is_a_link_lists_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-link-base");
+        let target = dir.path().join("target");
+        fs::create_dir(&target).expect("the target folder");
+        plant_a_lock(&target);
+        let base = dir.path().join("base");
+        symlink(&target, &base).expect("a link as the base");
+
+        assert_eq!(
+            listed_in(&base),
+            0,
+            "a lock file behind a link as the base is not listed"
+        );
+    }
+
+    /// A base that others can write to is not trusted: any user could plant a lock file in it.
+    #[test]
+    fn a_base_that_others_can_write_to_lists_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-open-base");
+        let base = dir.path().join("base");
+        fs::create_dir(&base).expect("the base folder");
+        plant_a_lock(&base);
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).expect("an open base");
+
+        assert_eq!(
+            listed_in(&base),
+            0,
+            "a lock file in a base with mode 0777 is not listed"
+        );
+    }
+
+    /// The guard of the two tests above: a private base of the user, with a lock file, is listed.
+    #[test]
+    fn a_private_base_of_the_user_lists_its_lock_file() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-private-base");
+        let base = dir.path().join("base");
+        fs::create_dir(&base).expect("the base folder");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("a private base");
+        let lock = plant_a_lock(&base);
+
+        let entries = registry(&base).expect("a private base is read");
+        let listed: Vec<PathBuf> = entries
+            .map(|entry| entry.expect("an entry is read"))
+            .collect();
+
+        assert_eq!(
+            listed,
+            vec![lock],
+            "the lock file of a private base is listed"
         );
     }
 
