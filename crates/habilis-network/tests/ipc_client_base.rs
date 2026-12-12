@@ -7,7 +7,7 @@
 #![cfg(all(unix, feature = "host"))]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{self as unix_fs, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{self as unix_fs, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,10 +17,17 @@ use std::time::Duration;
 use std::{fs, process};
 
 use habilis_network::protocol::{MeshId, Nickname};
-use habilis_network::runtime::ipc::{Addressed, IpcError, active_socket_paths, send};
+use habilis_network::runtime::ipc::{
+    Addressed, IpcError, UnsafeRuntimeBase, active_socket_paths, send,
+};
 use habilis_network::util;
+use rustix::process as process_ids;
 use serde::Serialize;
 
+/// How often the planted socket looks for a client. A client that connected is accepted within
+/// one poll, so a test waits several polls before it concludes that nobody connected.
+const SERVER_POLL: Duration = Duration::from_millis(5);
+const SETTLE: Duration = Duration::from_millis(100);
 const MESH: &str = "ipcbasemesh";
 const NICKNAME: &str = "planted";
 /// The warn of every refusal: a test of a refused base expects it, the suite fails on any other.
@@ -132,7 +139,7 @@ fn serve_until_stopped(listener: &UnixListener, stop: &AtomicBool, connected: &A
                 let _ = BufReader::new(&stream).read_line(&mut request);
                 let _ = writeln!(stream, "{PLANTED_REPLY}");
             }
-            Err(_) => thread::sleep(Duration::from_millis(5)),
+            Err(_) => thread::sleep(SERVER_POLL),
         }
     }
 }
@@ -158,6 +165,7 @@ async fn assert_send_does_not_reach(fixture: &Fixture) {
         !refused.reason.is_empty(),
         "the error says why the base was refused"
     );
+    thread::sleep(SETTLE);
     assert!(
         !fixture.connected.load(Ordering::SeqCst),
         "send connected to a socket planted under an unsafe base"
@@ -253,22 +261,128 @@ fn an_absent_base_is_no_daemon_and_lists_nothing() {
 
 /// A base of another user, with nothing planted: `/usr` is owned by root. As root it is an own folder
 /// that others cannot write to, so the check has nothing to refuse.
+fn running_as_root() -> bool {
+    process_ids::geteuid().is_root()
+}
+
+/// `send` under `base` is refused with the typed error; returns it, so a test can read the reason.
+async fn assert_send_refuses(base: &Path) -> UnsafeRuntimeBase {
+    let answer = send_ping(base).await;
+    match answer {
+        Err(IpcError::UnsafeRuntimeBase(refused)) => refused,
+        other => panic!(
+            "send under {} is UnsafeRuntimeBase, got {other:?}",
+            base.display()
+        ),
+    }
+}
+
+fn assert_lists_nothing(base: &Path) {
+    let listed: Vec<PathBuf> = active_socket_paths(base).collect();
+    assert!(
+        listed.is_empty(),
+        "a base that is refused listed {listed:?}"
+    );
+}
+
 #[test]
 fn send_refuses_a_base_of_another_user() {
     let guard = ::habilis_network_test_tracing::init();
-    let probe = PathBuf::from("/tmp").join(format!("hn40-{}-owner", process::id()));
-    fs::create_dir(&probe).expect("the probe folder is new");
-    let owner = fs::metadata(&probe).expect("the probe folder exists").uid();
-    fs::remove_dir(&probe).expect("the probe folder is empty");
-    if owner == 0 {
+    if running_as_root() {
         return;
     }
     guard.expect_warn(LIFECYCLE, REFUSAL);
     ::habilis_network_test_tracing::run(guard, async {
-        let answer = send_ping(Path::new("/usr")).await;
+        assert_send_refuses(Path::new("/usr")).await;
+    });
+}
+
+#[test]
+fn active_socket_paths_lists_nothing_under_a_base_of_another_user() {
+    let guard = ::habilis_network_test_tracing::init();
+    if running_as_root() {
+        return;
+    }
+    guard.expect_warn(LIFECYCLE, REFUSAL);
+    assert_lists_nothing(Path::new("/usr"));
+}
+
+/// A regular file where the base should be.
+struct FileAsBase(PathBuf);
+
+impl FileAsBase {
+    fn new(tag: &str) -> Self {
+        let path = PathBuf::from("/tmp").join(format!("hn40-{}-{tag}", process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "not a folder").expect("a file under /tmp");
+        Self(path)
+    }
+}
+
+impl Drop for FileAsBase {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn send_refuses_a_base_that_is_a_file() {
+    let guard = ::habilis_network_test_tracing::init();
+    guard.expect_warn(LIFECYCLE, REFUSAL);
+    let base = FileAsBase::new("file-send");
+    ::habilis_network_test_tracing::run(guard, async {
+        assert_send_refuses(&base.0).await;
+    });
+}
+
+#[test]
+fn active_socket_paths_lists_nothing_when_the_base_is_a_file() {
+    let guard = ::habilis_network_test_tracing::init();
+    guard.expect_warn(LIFECYCLE, REFUSAL);
+    let base = FileAsBase::new("file-list");
+    assert_lists_nothing(&base.0);
+}
+
+/// An own folder with mode 0o000, so that a path under it cannot be read: `lstat` fails with
+/// `EACCES` (root is not stopped by the mode, so the tests skip as root). The mode is restored
+/// before the folder is removed.
+struct ClosedFolder(PathBuf);
+
+impl ClosedFolder {
+    fn new(tag: &str) -> Self {
+        let path = PathBuf::from("/tmp").join(format!("hn40-{}-{tag}", process::id()));
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).expect("the closed folder is new");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))
+            .expect("the owner may close its own folder");
+        Self(path)
+    }
+}
+
+impl Drop for ClosedFolder {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The check itself fails (the base cannot be read): the client fails closed.
+#[test]
+fn send_refuses_a_base_that_cannot_be_read() {
+    let guard = ::habilis_network_test_tracing::init();
+    if running_as_root() {
+        return;
+    }
+    guard.expect_warn(LIFECYCLE, REFUSAL);
+    let closed = ClosedFolder::new("closed-send");
+    let base = closed.0.join("base");
+    ::habilis_network_test_tracing::run(guard, async {
+        let refused = assert_send_refuses(&base).await;
         assert!(
-            matches!(answer, Err(IpcError::UnsafeRuntimeBase(_))),
-            "send under a base of another user is UnsafeRuntimeBase, got {answer:?}"
+            refused.reason.starts_with("the check failed"),
+            "the error of the check itself is a refusal, got: {}",
+            refused.reason
         );
     });
 }
