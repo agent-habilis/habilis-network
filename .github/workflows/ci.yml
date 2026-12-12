@@ -319,80 +319,16 @@ jobs:
       # fails a test on any WARN), so 4 is the local default (`DEFAULT_JOBS` in
       # tasks/src/gate/parallel_test.rs). The hosted runner has 4 vCPUs. Test failed in 2 of 3 warm
       # runs at 4 before the flaky-test fixes (#84), and passed 5 of 5 at 4 with them (wall 9.0-10.1 min,
-      # Test 8.1-9.7 min; at 2 Test took about 15 min), so CI uses 4. Without those fixes, set 2. Keep the START_FIRST names of the two in step.
+      # Test 8.1-9.7 min; at 2 Test took about 15 min), so CI uses 4. Without those fixes, set 2. The runner is
+      # `.github/scripts/run-test-binaries.sh`, shared with `Test (blob)`; keep its `heavy` names and
+      # the START_FIRST names of the two in step.
       - name: Test (build)
         run: cargo test --workspace --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
 
       - name: Test
         env:
           TEST_JOBS: 4
-        run: |
-          set -uo pipefail
-          logs="$RUNNER_TEMP/test-logs"
-          rm -rf "$logs"
-          mkdir -p "$logs"
-          export logs
-          # Every test executable and the manifest of its package, from the build above: a new test
-          # file is run without a list to edit. `cargo test` runs a binary in its package dir with
-          # CARGO_MANIFEST_DIR set, so each one here does the same.
-          jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
-                 | [.executable, .manifest_path] | @tsv' "$RUNNER_TEMP/build.json" | sort -u > "$logs/list.tsv"
-          if [ ! -s "$logs/list.tsv" ]; then
-            echo "::error::cargo built no test binaries"
-            exit 1
-          fi
-          # The binaries that hold a test of 100 s or more start first; a binary that starts last
-          # stretches the whole run. The doctests (cargo compiles them as it runs them) go last.
-          heavy='webrtc_full_roster_loopback|underlay_above_cap_loopback|rendezvous_release_loopback|mesh_transport_lists|relay_lookup_only_refusal'
-          {
-            awk -F'\t' -v re="/($heavy)-[0-9a-f]+\$" '{ print (($1 ~ re) ? 0 : 1) "\t" $0 }' "$logs/list.tsv" \
-              | sort -s -k1,1 | cut -f2-
-            printf 'doctests\t-\n'
-          } > "$logs/order.tsv"
-          echo "Running $(($(wc -l < "$logs/order.tsv") - 1)) test binaries and the doctests, $TEST_JOBS at a time"
-          run_one() {
-            exe=$1
-            manifest=$2
-            start=$SECONDS
-            if [ "$exe" = doctests ]; then
-              name=doctests
-              cargo test --workspace --doc > "$logs/$name.log" 2>&1
-            else
-              name=$(basename "$exe")
-              dir=$(dirname "$manifest")
-              (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" > "$logs/$name.log" 2>&1)
-            fi
-            echo "$? $((SECONDS - start)) $name" > "$logs/$name.result"
-          }
-          export -f run_one
-          # The step runs with `-e`, and xargs exits non-zero when a child is killed (an OOM kill, a
-          # signal) before it wrote its result: keep going, so the summary and the logs below are
-          # printed, and fail at the end.
-          status=0
-          xargs -P "$TEST_JOBS" -L1 bash -c 'run_one "$0" "$1"' < "$logs/order.tsv" || status=1
-          # One line per binary, slowest first, then the log of each one that failed.
-          cat "$logs"/*.result 2>/dev/null | sort -k2,2nr | awk '{ printf "%-7s %5ss  %s\n", ($1 == 0 ? "passed" : "FAILED"), $2, $3 }' || true
-          while read -r code seconds name; do
-            if [ "$code" -ne 0 ]; then
-              status=1
-              echo "::group::FAILED $name"
-              cat "$logs/$name.log"
-              echo "::endgroup::"
-            fi
-          done < <(cat "$logs"/*.result 2>/dev/null)
-          # A binary with no result file never finished (killed before the echo of `run_one`): that
-          # is a failure too, and its log is what it printed before it died.
-          while IFS=$'\t' read -r exe manifest; do
-            if [ "$exe" = doctests ]; then name=doctests; else name=$(basename "$exe"); fi
-            if [ ! -f "$logs/$name.result" ]; then
-              status=1
-              echo "::error::$name left no result: it was killed before it finished"
-              echo "::group::NO RESULT $name"
-              cat "$logs/$name.log" 2>/dev/null || true
-              echo "::endgroup::"
-            fi
-          done < "$logs/order.tsv"
-          exit $status
+        run: .github/scripts/run-test-binaries.sh "$RUNNER_TEMP/build.json" --workspace
 
   test-features:
     name: Test (features)
@@ -419,14 +355,21 @@ jobs:
       # the same endpoint id` WARN, which failed a test of this row once and did not come back in 130
       # local runs. A passing test prints nothing, and the suite takes the same time (measured, 2 runs
       # each: 77.2 to 78.1 s without, 77.6 and 77.7 s with).
+      # The binaries run `TEST_JOBS` (4) at a time with the runner of the `test` job, as the `blob`
+      # row of `tasks/src/gate.rs` does through `cargo task test`; one at a time the step took
+      # 289 s.
       # Drift with `tasks/src/gate.rs`, left as it is until the owner decides (it changes which
       # tests a gate runs): the `RUST_LOG` above is set here and not in the `blob` row of
       # `STEPS`; the relay rung follower step below has no row there; and the `send_ladder_matrix`
       # row there (two `--include-ignored` cells) has no step in this file.
+      - name: Test (blob build)
+        run: cargo test -p habilis-network --features blob --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build-blob.json"
+
       - name: Test (blob)
         env:
           RUST_LOG: habilis_network::beacon=debug,iroh::socket::transports::relay=debug,iroh_relay=debug
-        run: cargo test -p habilis-network --features blob
+          TEST_JOBS: 4
+        run: .github/scripts/run-test-binaries.sh "$RUNNER_TEMP/build-blob.json" -p habilis-network --features blob
 
       # Not covered by the `test` job: these relay follower tests are ignored, because
       # each waits 20-60 s for real relay timers. a_peer_on_a_healthy_rung_without_qad_is_not_evicted
