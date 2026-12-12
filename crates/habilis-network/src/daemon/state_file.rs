@@ -278,6 +278,12 @@ impl StateFile {
         // No fsync: statusline is best-effort; kernel buffer-writeback
         // is plenty. Atomic rename still gives readers a consistent view.
         let temp = tmp_sibling(&self.path);
+        // A stale temp file only remains here after a crash between a past open and its rename
+        // (the happy path's rename, and the error path below, both already clear it). `remove_file`
+        // unlinks the name itself and never follows a symlink, so this cannot be tricked into
+        // touching another path; it only keeps a past crash of this same daemon from wedging every
+        // later write behind the `create_new` open below.
+        let _ = fs::remove_file(&temp);
         // 0o600 at create, not chmod-after: an app's discovery fields may carry
         // a bearer token, and a create-then-chmod sequence leaves a
         // window where the token is written at the umask-default mode (often
@@ -290,7 +296,18 @@ impl StateFile {
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 let mut options = fs::OpenOptions::new();
-                options.write(true).create(true).truncate(true).mode(0o600);
+                // `create_new` (O_EXCL): the rename above always clears this path after a
+                // successful write, and the error path below clears it after a failed one, so
+                // anything already at the path is a stranger's plant, not a leftover of ours —
+                // refuse it rather than truncate and write into it. `custom_flags` adds
+                // O_NOFOLLOW: a symlink planted at the path is refused rather than followed to
+                // whatever it points at. Together they close the TOCTOU window between the
+                // path's `tmp_sibling` name becoming predictable and this open.
+                options
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(no_follow_flag());
                 options.open(&temp)?
             }
             #[cfg(not(unix))]
@@ -547,6 +564,14 @@ pub fn read_snapshot(path: &Path) -> Result<Option<ReadySnapshot>, StateFileErro
         ready,
         last_updated,
     }))
+}
+
+/// `O_NOFOLLOW` as the raw flag value `custom_flags` needs: a symlink planted at the state
+/// file's temp path is refused rather than followed to whatever it points at.
+#[cfg(unix)]
+fn no_follow_flag() -> i32 {
+    use rustix::fs::OFlags;
+    i32::try_from(OFlags::NOFOLLOW.bits()).unwrap_or(0)
 }
 
 fn tmp_sibling(path: &Path) -> PathBuf {
