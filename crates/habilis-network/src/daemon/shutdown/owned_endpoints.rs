@@ -104,6 +104,7 @@ async fn close_router_within(role: &'static str, router: &protocol::Router, boun
         // the loop is ending either way.
         Ok(Err(error)) => {
             tracing::debug!(%error, role, "the router failed while it shut down");
+            report_close(role, started.elapsed());
         }
         Ok(Ok(())) => report_close(role, started.elapsed()),
         Err(_) => {
