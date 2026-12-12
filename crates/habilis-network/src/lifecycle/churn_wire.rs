@@ -64,7 +64,7 @@ fn data_frame(mesh: &MeshId, us: &protocol::Nickname, identity: &Identity, len: 
 /// The bytes of one `PeerInfo` frame that the host and the key of the node do not decide: the
 /// envelope, the nickname, the stamp, the proof and the signature. The address of the node and the
 /// Base58 text of its seal key vary per run, so each frame counts them from its own body.
-const ANNOUNCE_FIXED_BYTES: usize = 563;
+const ANNOUNCE_FIXED_BYTES: usize = 565;
 
 /// The bytes that one `PeerInfo` frame has on top of [`ANNOUNCE_FIXED_BYTES`], read back from the
 /// frame itself.
@@ -122,9 +122,9 @@ fn assert_no_other_frame_and_exact_bytes(counter: &WireCounter, varying_bytes: u
     }
     let announce = 5 * ANNOUNCE_FIXED_BYTES + varying_bytes;
     for (class, bytes) in [
-        (FrameClass::Data, 4655),
+        (FrameClass::Data, 4665),
         (FrameClass::Announce, announce),
-        (FrameClass::Alive, 852),
+        (FrameClass::Alive, 856),
     ] {
         assert_eq!(
             counter.bytes(class),
@@ -134,7 +134,7 @@ fn assert_no_other_frame_and_exact_bytes(counter: &WireCounter, varying_bytes: u
     }
     assert_eq!(
         counter.total_bytes(),
-        4655 + announce + 852,
+        4665 + announce + 856,
         "the bytes of the minute moved: {counter}"
     );
 }

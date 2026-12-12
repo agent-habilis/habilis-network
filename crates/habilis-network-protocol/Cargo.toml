@@ -48,6 +48,7 @@ tracing.workspace = true
 uuid.workspace = true
 bs58.workspace = true
 sha2.workspace = true
+blake3.workspace = true
 rand.workspace = true
 # Argon2id password stretching for `--password`. default-features off: no
 # `password-hash` string format — only the raw `hash_password_into` KDF.

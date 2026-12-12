@@ -625,7 +625,7 @@ pub(crate) async fn ingest_from(
     // crafted onto our topic could stamp an arbitrary (signed) `mesh` string
     // that would otherwise flow unchecked into the `--output json` agent API.
     // Drop anything not stamped with our own mesh id.
-    if verified.mesh != *context.mesh {
+    if verified.mesh != context.mesh.wire_tag() {
         tracing::warn!(target: "habilis_network::gossip", author = %verified.author, "dropping message stamped with a foreign mesh id");
         return;
     }

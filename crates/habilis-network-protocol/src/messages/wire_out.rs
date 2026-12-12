@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::{Message, MessageBody, MessageId, MessageKind, Shard};
 use crate::identity;
-use crate::meshes::MeshId;
+use crate::meshes::MeshTag;
 use crate::nickname_error::Nickname;
 
 /// A [`Message`] as the wire has it, written. The field order is the order of the JSON text.
@@ -16,7 +16,7 @@ pub(super) struct WireOut<'message> {
     id: &'message MessageId,
     #[serde(flatten)]
     kind: &'message MessageKind,
-    mesh: &'message MeshId,
+    mesh: &'message MeshTag,
     author: &'message Nickname,
     #[serde(rename = "ts")]
     timestamp: i64,

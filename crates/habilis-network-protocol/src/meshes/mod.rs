@@ -46,10 +46,12 @@ mod choice_error;
 mod locked_mesh;
 mod mesh;
 mod mesh_secret;
+mod mesh_tag;
 
 pub use choice_error::ChoiceError;
 pub use locked_mesh::{LockedMesh, UnlockError};
 pub use mesh::Mesh;
+pub use mesh_tag::MeshTag;
 
 #[cfg(test)]
 #[path = "tests.rs"]

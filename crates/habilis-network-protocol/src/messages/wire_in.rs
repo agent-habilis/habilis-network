@@ -4,7 +4,7 @@ use habilis_network_util::unix_secs::UnixSecs;
 use serde::Deserialize;
 
 use super::{Message, MessageBody, MessageId, MessageKind, Shard, Signer, default_ext};
-use crate::meshes::MeshId;
+use crate::meshes::MeshTag;
 use crate::nickname_error::Nickname;
 use crate::{AuthorKey, identity};
 
@@ -18,7 +18,7 @@ pub(super) struct WireIn {
     id: MessageId,
     #[serde(flatten)]
     kind: MessageKind,
-    mesh: MeshId,
+    mesh: MeshTag,
     author: Nickname,
     #[serde(rename = "ts")]
     timestamp: i64,

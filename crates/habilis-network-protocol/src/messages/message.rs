@@ -6,7 +6,7 @@ use iroh_base::Signature;
 use habilis_network_util::unix_secs::UnixSecs;
 
 use crate::identity::{self, Identity};
-use crate::meshes::MeshId;
+use crate::meshes::{MeshId, MeshTag};
 use crate::nickname_error::Nickname;
 use crate::{AuthorKey, ContentHash, DedupKey};
 
@@ -37,8 +37,10 @@ pub struct Message {
     pub id: MessageId,
     /// What the message carries.
     pub kind: MessageKind,
-    /// The mesh that the message belongs to.
-    pub mesh: MeshId,
+    /// The one-way tag of the mesh the message belongs to ([`MeshId::wire_tag`]), never the mesh
+    /// id itself: the id is the mesh's join credential, and a frame is readable by anyone who
+    /// finds the gossip topic, member or not.
+    pub mesh: MeshTag,
     /// The member that signed the message.
     pub author: Nickname,
     /// Unix timestamp (seconds, UTC).
@@ -66,7 +68,7 @@ impl Message {
             version: VERSION.to_string(),
             id: MessageId::random(),
             kind,
-            mesh: mesh.clone(),
+            mesh: mesh.wire_tag(),
             author: author.clone(),
             timestamp: UnixSecs::now(),
             body,
@@ -304,7 +306,7 @@ impl Message {
         field(self.version.as_bytes());
         field(self.id.as_str().as_bytes());
         field(&serde_json::to_vec(&self.kind).unwrap_or_default());
-        field(self.mesh.as_str().as_bytes());
+        field(self.mesh.as_bytes());
         field(self.author.as_str().as_bytes());
         field(&self.timestamp.to_le_bytes());
         field(self.body.as_str().as_bytes());
@@ -478,11 +480,12 @@ impl Message {
     /// A fixed test message of `kind` with `body`, from `alice-bot` on mesh `test`.
     #[must_use]
     pub fn fixture(kind: MessageKind, body: &str) -> Self {
+        let mesh = MeshId::from("test").wire_tag();
         Message {
             version: VERSION.to_string(),
             id: "00000000-0000-0000-0000-000000000001".into(),
             kind,
-            mesh: MeshId::from("test"),
+            mesh,
             author: "alice-bot".into(),
             timestamp: UnixSecs::from(1_700_000_000),
             body: body.into(),

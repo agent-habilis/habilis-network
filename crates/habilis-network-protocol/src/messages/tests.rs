@@ -313,7 +313,7 @@ fn test_ext_round_trip() {
 /// A valid UUID for the hand-written wire-JSON fixtures below (the
 /// validating `MessageId` deserialize rejects non-UUID ids).
 const FIXTURE_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
-const FIXTURE_MESH: &str = "DqrLWcbLaiVzMV2mvqefxWxWmgLCYmGWAK5jCxeTgFqc6dk1MQrfiqay2YxkRe";
+const FIXTURE_MESH: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
 
 #[test]
 fn test_unknown_ext_fields_ignored() {
@@ -859,26 +859,27 @@ mod prop {
 /// The wire form of a signed message, captured from the code at the base commit with a fixed key
 /// (`SecretKey::from_bytes(&[7; 32])`). A change that moves one byte of it is a wire change.
 // The verified.rs doctests repeat this literal, so a change to it touches both files.
-const SIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"6f65d6bd27ae8cc52b7c8c4466b36ee8313d9cb1dca0408cb12e843391586457d96d4ec301a204e602af1c7c1caa3e5918522df3ad847150e2818da6d67dc105","ext":{}}"#;
+const SIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"5cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"dd69a94edb56931a8086947b7cce7066e438816dd669947686da3f0148de1e6c4bddf9421d34980eb35746c5862f7c465b423cc004dbc6fb4173574237d9e702","ext":{}}"#;
 
 /// The same message with no `pubkey` and no `sig` key: the canonical pre-signing form.
-const UNSIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","ext":{}}"#;
+const UNSIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"5cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127","author":"alice-bot","ts":1700000000,"body":"hello, golden","ext":{}}"#;
 
 /// [`UNSIGNED_WIRE`] with both keys present and empty.
-const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
+const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"5cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
 
 /// [`SIGNED_WIRE`] with the `sig` key removed: a key and no signature.
-const KEY_ONLY_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
+const KEY_ONLY_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"5cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
 
 const SIGNED_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
 /// The canonical bytes of [`SIGNED_WIRE`], hex, one line per piece: a 4-byte little-endian length,
-/// then the field.
+/// then the field. The mesh piece is now the 32 raw bytes of the wire's [`MeshTag`](super::super::MeshTag),
+/// not the mesh id's own text.
 const SIGNED_CANONICAL_HEX: &str = concat!(
     "10000000686162696c69732d6d6573682f6d7367",
     "0400000031382e30",
     "2400000030303030303030302d303030302d303030302d303030302d303030303030303030303031",
     "1e0000007b2274797065223a22617070222c22746167223a226170705f6d7367227d",
-    "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a367779373250397776416473734b6352374239",
+    "200000005cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127",
     "09000000616c6963652d626f74",
     "0800000000f1536500000000",
     "0d00000068656c6c6f2c20676f6c64656e",
@@ -892,7 +893,7 @@ const UNSIGNED_CANONICAL_HEX: &str = concat!(
     "0400000031382e30",
     "2400000030303030303030302d303030302d303030302d303030302d303030303030303030303031",
     "1e0000007b2274797065223a22617070222c22746167223a226170705f6d7367227d",
-    "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a367779373250397776416473734b6352374239",
+    "200000005cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127",
     "09000000616c6963652d626f74",
     "0800000000f1536500000000",
     "0d00000068656c6c6f2c20676f6c64656e",
@@ -954,7 +955,7 @@ fn a_signed_message_keeps_its_wire_form() {
     );
     assert_eq!(
         parsed.content_hash().to_string(),
-        "d1f382faf2013c0423de1f53c4511cbbdb7e34c7463398e1bde94c30d3d4a13f",
+        "4399b1bbda9c0029715be07aa8d9d77906ba8d7f468af5174ac39ce28fcbd7e5",
         "the content hash keeps its hex form"
     );
     assert_eq!(
@@ -991,7 +992,7 @@ fn a_message_with_no_key_fields_parses_as_unsigned() {
     );
     assert_eq!(
         parsed.content_hash().to_string(),
-        "50e41a4c2af6e577dec747586dd9821af1816d0994e04608b9b1604fd23848e5",
+        "639540b1031df0dafbd46666aaf66dd01bec985841c31b6dedbfa83538dfc505",
         "the unsigned content hash keeps its hex form"
     );
 }
@@ -1243,7 +1244,7 @@ fn a_nickname_as_the_recipient_of_a_frame_is_refused_at_parse() {
 #[test]
 fn a_frame_of_another_version_is_refused_by_its_version_before_its_kind() {
     let _guard = ::habilis_network_test_tracing::init();
-    let frame = r#"{"v":"13.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
+    let frame = r#"{"v":"13.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"5cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
     let refused = Message::parse(frame.as_bytes()).expect_err("a frame of another version parses");
     assert!(
         matches!(&refused, MessageError::UnsupportedVersion(version) if version == "13.0"),
@@ -1422,7 +1423,7 @@ fn the_golden_key_signs_the_unsigned_fixture_to_the_signed_fixture() {
 #[test]
 fn a_frame_of_an_unknown_kind_is_refused_by_its_kind() {
     let _guard = ::habilis_network_test_tracing::init();
-    let frame = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
+    let frame = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"5cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
     let refused = Message::parse(frame.as_bytes()).expect_err("a digest frame parses");
     assert!(
         matches!(&refused, MessageError::Source { .. })

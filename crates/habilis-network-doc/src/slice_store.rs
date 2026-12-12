@@ -113,20 +113,22 @@ fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
         .map_or(usize::MAX, |frame| frame.into_bytes().len())
 }
 
-/// The frame overhead of the worst case: a State event with the longest mesh id (511 bytes) and the longest
-/// nickname (32 emoji). A test pins it against the probe. Pass it to [`SliceStore::new`] only where no probe
-/// of the session is possible.
-const WORST_FRAME_OVERHEAD: usize = 979;
+/// The frame overhead of the worst case: a State event with the longest nickname (32 emoji). The
+/// wire `mesh` field is a fixed-size tag (see [`Message::mesh`](habilis_network_protocol::Message)),
+/// so the mesh id's own length no longer moves this; a test pins it against the probe at both a
+/// short and the longest real mesh id. Pass it to [`SliceStore::new`] only where no probe of the
+/// session is possible.
+const WORST_FRAME_OVERHEAD: usize = 531;
 
-/// The frame overhead of the worst case: the longest mesh id and the longest nickname. Use it
-/// only where no probe is possible, because it is larger than most sessions need.
+/// The frame overhead of the worst case: the longest nickname (the mesh id's own length does not
+/// move it). Use it only where no probe is possible, because it is larger than most sessions need.
 ///
 /// # Examples
 ///
 /// ```
 /// use habilis_network_doc::worst_frame_overhead;
 ///
-/// assert!(worst_frame_overhead() > 900);
+/// assert!(worst_frame_overhead() > 500);
 /// ```
 #[must_use]
 pub fn worst_frame_overhead() -> usize {
@@ -1446,9 +1448,6 @@ mod tests {
     use habilis_network_util::tuning;
     use serde_json::{Map, Value, json};
     use std::time::{Duration, Instant};
-
-    /// The longest mesh id text, in bytes. It is `MeshId`'s own limit.
-    const MAX_MESH_ID_LEN: usize = 512;
 
     /// The longest nickname, in bytes: 32 characters of up to 4 bytes each.
     const MAX_NICKNAME_LEN: usize = 128;
@@ -2839,7 +2838,11 @@ mod tests {
             SliceStore::new(Channel::Meta, SliceLimits::default(), overhead)
                 .with_key(Some(SymmetricKey::from([3u8; 32])))
         };
-        let card = object(json!({"card": "x".repeat(2300)}));
+        // The wire `mesh` field is now a fixed-size tag, so the gap between a typical and the
+        // worst-case overhead is only the nickname length (measured: 438 vs. 531 bytes) — far
+        // narrower than before the fix. 2350 bytes is the measured window that still fits one
+        // and not the other.
+        let card = object(json!({"card": "x".repeat(2350)}));
         let typical = super::frame_overhead(
             Channel::Meta,
             &MeshId::from("test"),
@@ -2847,7 +2850,7 @@ mod tests {
         );
         assert!(
             sealed(typical).body_len(&key(1), card.clone()).is_ok(),
-            "a card of about 2.3 KB fits the frame of a session with a typical mesh id and nickname"
+            "a card of about 2.35 KB fits the frame of a session with a typical mesh id and nickname"
         );
         assert!(
             matches!(
@@ -3629,7 +3632,7 @@ mod tests {
             page,
         };
         let mut message = Message::fixture(kind, "");
-        message.mesh = mesh.clone();
+        message.mesh = mesh.wire_tag();
         message.author = nickname.clone();
         Verified::fixture_unchecked(message, key(9))
             .serialize()
@@ -3977,14 +3980,23 @@ mod tests {
         );
     }
 
+    /// The wire `mesh` field is now a fixed-size [`MeshTag`](habilis_network_protocol::meshes::MeshTag),
+    /// not the mesh id's own text, so a frame's overhead no longer grows with the id's length — a
+    /// short test id and the longest real id probe to the same overhead.
     #[test]
     fn the_worst_case_overhead_covers_the_longest_mesh_id_and_nickname() {
-        let mesh = MeshId::from("test");
+        let short = MeshId::from("test");
+        let long = longest_mesh_id();
         let nickname = Nickname::from(&*"\u{1F600}".repeat(32));
-        let probe = probe_overhead(&mesh, &nickname);
+        let probe_short = probe_overhead(&short, &nickname);
+        let probe_long = probe_overhead(&long, &nickname);
+        assert_eq!(
+            probe_short, probe_long,
+            "the wire mesh field is a fixed-size tag, so its length must not move the overhead"
+        );
         assert!(
-            probe + (MAX_MESH_ID_LEN - mesh.as_str().len()) <= WORST_FRAME_OVERHEAD,
-            "the worst case must cover a mesh id of {MAX_MESH_ID_LEN} bytes"
+            probe_long <= WORST_FRAME_OVERHEAD,
+            "the worst case must cover the longest nickname at any mesh id"
         );
     }
 
