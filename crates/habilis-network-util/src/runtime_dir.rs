@@ -77,10 +77,39 @@ pub(crate) fn runtime_base_with(product: &str, override_dir: Option<&OsStr>) -> 
     {
         let candidate = path::Path::new(raw);
         if candidate.is_absolute() {
-            return candidate.to_path_buf();
+            return lexical(candidate);
         }
     }
     path::PathBuf::from(format!("/tmp/{product}-{}", current_uid()))
+}
+
+/// `path` without a trailing separator or a `.` part, and without resolving any
+/// link. The OS follows a link that a path ends in `/` or `/.`, so `lstat` of
+/// `link/` describes the folder it points to and a check would take that for
+/// the base itself. Built from the components, the path names the link.
+#[cfg(feature = "host")]
+fn lexical(path: &path::Path) -> path::PathBuf {
+    path.components().collect()
+}
+
+/// The refusal of a base with a `..` part, which can cross a link and which is
+/// not normalised away.
+#[cfg(feature = "host")]
+fn climbs(base: &path::Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "runtime dir {} has a `..` part: write the path without it",
+            base.display()
+        ),
+    )
+}
+
+/// Whether `base` has a `..` part.
+#[cfg(feature = "host")]
+fn has_parent_part(base: &path::Path) -> bool {
+    base.components()
+        .any(|part| part == path::Component::ParentDir)
 }
 
 /// The per-user runtime base for `product` — every per-mesh folder lives under
@@ -167,6 +196,12 @@ fn current_uid() -> u32 {
 pub fn ensure_runtime_base(base: &path::Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
+    // Every check below looks at the link itself, so a trailing `/` or `/.` is dropped.
+    if has_parent_part(base) {
+        return Err(climbs(base));
+    }
+    let base = lexical(base);
+    let base = base.as_path();
     // Deliberately *not* cached: a long-running daemon writes on every heartbeat,
     // and the OS `/tmp` reaper (systemd-tmpfiles, macOS periodic) can delete the
     // base mid-run. Re-creating + re-validating every call — a handful of cheap
@@ -272,6 +307,13 @@ pub fn check_runtime_base(base: &path::Path) -> io::Result<RuntimeBaseCheck> {
 fn check_runtime_base_owned_by(base: &path::Path, uid: u32) -> io::Result<RuntimeBaseCheck> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
+    // The OS follows a link written as `link/` or `link/.`, so the path is made
+    // lexical first, and a `..` part, which can cross a link, is refused.
+    if has_parent_part(base) {
+        return Ok(RuntimeBaseCheck::Refused(climbs(base)));
+    }
+    let base = lexical(base);
+    let base = base.as_path();
     // `symlink_metadata` does not follow a link, as in `ensure_runtime_base`.
     let meta = match fs::symlink_metadata(base) {
         Ok(meta) => meta,
@@ -649,6 +691,26 @@ mod tests {
             );
             assert_eq!(mode_of(&real), 0o755, "{form}: the target keeps its mode");
         }
+    }
+
+    #[test]
+    fn a_base_with_a_parent_part_is_refused_by_both_checks() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_root, link, real) = link_and_real("parent-part");
+        let climbing = link.join("..").join("real");
+        assert_eq!(
+            refused(check_runtime_base(&climbing)),
+            io::ErrorKind::InvalidInput,
+            "a base with .. is refused by the client check"
+        );
+        assert_eq!(
+            ensure_runtime_base(&climbing)
+                .expect_err("a base with .. is refused by the daemon")
+                .kind(),
+            io::ErrorKind::InvalidInput,
+            "the daemon names the same reason"
+        );
+        assert_eq!(mode_of(&real), 0o755, "the refusal changes no mode");
     }
 
     #[test]
