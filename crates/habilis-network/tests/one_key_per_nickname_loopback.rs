@@ -141,7 +141,7 @@ async fn rows_named(member: &Member, nickname: &str) -> usize {
         .await
         .unwrap_or_default();
     let roster: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let rows = roster["peers"].as_array().cloned().unwrap_or_default();
+    let rows: Vec<serde_json::Value> = roster["peers"].as_array().cloned().unwrap_or_default();
     rows.iter()
         .filter(|row| row["nickname"].as_str() == Some(nickname))
         .count()
@@ -158,7 +158,7 @@ async fn binding_settled(alpha: &mut Member, beta: &mut Member, observer: &Membe
     while started.elapsed() < SETTLE_DEADLINE {
         alpha.saw("");
         beta.saw("");
-        let held = alpha
+        let held: bool = alpha
             .event_lines
             .iter()
             .chain(&beta.event_lines)
