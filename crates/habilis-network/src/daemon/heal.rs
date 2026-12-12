@@ -185,9 +185,6 @@ pub(super) async fn resubscribe_tick(
     match try_resubscribe(env, state, link.attempts).await {
         Resubscribe::Restored(new_sender, new_receiver) => {
             let mut dead_receiver = mem::replace(link.receiver, new_receiver);
-            if let Some(handle) = &state.gossip_handle {
-                handle.attach_gossip(new_sender.clone());
-            }
             link.sender.replace_gossip(new_sender);
             state.standing.insert(Standing::GossipOpen);
             // The dead subscription's link view is void; the fresh one
@@ -251,7 +248,7 @@ pub(super) async fn try_resubscribe(
                 "gossip stream restored; rejoining the mesh".to_owned(),
             ));
             let (sender, receiver) = topic.split();
-            let receiver = gossip::split::spawn_split(receiver, state.gossip_handle.clone());
+            let receiver = gossip::split::spawn_split(receiver);
             Resubscribe::Restored(sender, receiver)
         }
         Err(error) => {
@@ -419,7 +416,7 @@ mod tests {
                 .expect("subscribe while the actor lives");
                 let (gossip_sender, gossip_receiver) = topic.split();
                 let mut sender = transport::MeshSender::new(gossip_sender);
-                let mut receiver = split::spawn_split(gossip_receiver, None);
+                let mut receiver = split::spawn_split(gossip_receiver);
                 node.stop_gossip().await;
 
                 let secret = iroh::SecretKey::generate();

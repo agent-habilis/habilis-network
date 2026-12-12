@@ -8,10 +8,9 @@
 //! the saved state — shows up here rather than as a desync between two
 //! real players.
 //!
-//! It is also what would have caught the bug this example used to have:
-//! the arena was laid out from a *live* estimate of who was present, so
-//! two peers could derive different spawns for the same round and diverge
-//! immediately. The roster is now fixed by the lobby before a match
+//! It also catches an arena laid out from a *live* estimate of who is
+//! present: two peers can then derive different spawns for the same round
+//! and diverge immediately. The lobby fixes the roster before a match
 //! starts.
 
 use habilis_network_netplay::{PlayerHandle, Request, RollbackError, SyncTestSession};

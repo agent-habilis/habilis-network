@@ -43,9 +43,6 @@ pub enum Transport {
     /// members. It forwards over a direct path, so the list names `udp` or `webrtc` next to it.
     /// Native only; a browser ignores it, as it ignores `udp`.
     Multihop,
-    /// Reach a peer with no other path through the frames of the mesh's own gossip topic. It
-    /// rides the links that other paths carry, so the list names `udp` or `webrtc` next to it.
-    Gossip,
     /// Let payload also fall back to the relay when no direct path exists. On by default.
     /// Without it the relay is kept for lookup alone — the bootstrap dial, JSEP signalling and
     /// the NAT-traversal frames of a freshly opened connection still cross it — and every
@@ -61,7 +58,7 @@ pub enum Transport {
 pub(super) const MULTIHOP_ALONE: &str = "transport `multihop` cannot be the only transport: it forwards over a direct path, name `udp` or `webrtc`";
 
 impl Transport {
-    const NAMES: &[&str] = &["udp", "webrtc", "multihop", "gossip", "relay"];
+    const NAMES: &[&str] = &["udp", "webrtc", "multihop", "relay"];
 
     /// The name the list spells this transport by.
     #[must_use]
@@ -70,7 +67,6 @@ impl Transport {
             Self::Udp => "udp",
             Self::WebRtc => "webrtc",
             Self::Multihop => "multihop",
-            Self::Gossip => "gossip",
             Self::Relay => "relay",
         }
     }
@@ -81,7 +77,6 @@ impl Transport {
             Self::Udp => super::lookup::TRANSPORT_UDP,
             Self::WebRtc => super::lookup::TRANSPORT_WEBRTC,
             Self::Multihop => super::lookup::TRANSPORT_MULTIHOP,
-            Self::Gossip => super::lookup::TRANSPORT_GOSSIP,
             Self::Relay => super::lookup::TRANSPORT_RELAY,
         }
     }
@@ -95,7 +90,6 @@ impl FromStr for Transport {
             "udp" => Ok(Self::Udp),
             "webrtc" => Ok(Self::WebRtc),
             "multihop" => Ok(Self::Multihop),
-            "gossip" => Ok(Self::Gossip),
             "relay" => Ok(Self::Relay),
             other => Err(ChoiceError::new("transport", other, Self::NAMES)),
         }
@@ -132,7 +126,7 @@ pub struct TransportPolicy {
 
 impl Default for TransportPolicy {
     /// `udp,webrtc,multihop,relay`: every direct path, multi-hop, and the relay as the last
-    /// path for payload. Gossip is off.
+    /// path for payload.
     fn default() -> Self {
         Self {
             transports: BTreeSet::from([
@@ -191,16 +185,6 @@ impl TransportPolicy {
         multihop: bool,
     ) -> Self {
         self.set(Transport::Multihop, multihop)
-    }
-
-    /// Set the gossip transport.
-    #[must_use]
-    pub fn gossip(
-        self,
-        // true enables the gossip transport
-        gossip: bool,
-    ) -> Self {
-        self.set(Transport::Gossip, gossip)
     }
 
     /// Set whether the relay carries payload.
@@ -279,7 +263,6 @@ impl TryFrom<u8> for TransportPolicy {
             Transport::Udp,
             Transport::WebRtc,
             Transport::Multihop,
-            Transport::Gossip,
             Transport::Relay,
         ]
         .into_iter()

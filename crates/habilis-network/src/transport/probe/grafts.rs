@@ -129,10 +129,6 @@ pub(crate) async fn request_graft(
     peer: EndpointId,
     paced: bool,
 ) -> Result<(), api::ApiError> {
-    if peer != context.rendezvous_id && state.rides_gossip_rung(peer) {
-        tracing::debug!(target: transport::LOG_TARGET, %peer, "graft skipped: the pair rides the gossip rung");
-        return Ok(());
-    }
     let request = graft_request(
         state,
         GraftTarget {

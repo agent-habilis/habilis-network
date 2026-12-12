@@ -28,18 +28,15 @@ pub use crate::lookup::{
 pub use crate::lookup::{NetworkCapability, capability_probe};
 pub use crate::protocol::peer_addr_error::{endpoint_addr_from_json, endpoint_addr_to_json};
 /// The default of `max_connections`, the one cap on the direct connections of a node, so a
-/// consumer renders the same denominator the engine checks. It used to be written out
-/// once here and again in each frontend, and the UI's copy drifted from the
-/// one that was enforced.
+/// consumer renders the same denominator the engine checks. A copy in each frontend
+/// would drift from the one that is enforced.
 pub use crate::util::tuning::MAX_CONNECTIONS;
 /// The ids of the custom transports, so a consumer that names the path of a
 /// peer (`TransportAddr::Custom(addr)` with `addr.id()`) reads the engine's
 /// values. A copy in the consumer would drift with no error. They are here
 /// with any set of features: a peer can reach this node over multihop even
 /// when this build does not register it.
-pub use habilis_network_iroh_transport_util::{
-    GOSSIP_TRANSPORT_ID, MULTIHOP_TRANSPORT_ID, WEBRTC_TRANSPORT_ID,
-};
+pub use habilis_network_iroh_transport_util::{MULTIHOP_TRANSPORT_ID, WEBRTC_TRANSPORT_ID};
 
 /// A direct lane to one peer, without a mesh: the `WebRTC` endpoint, both
 /// halves of the JSEP round, and the gate that holds payload until iroh

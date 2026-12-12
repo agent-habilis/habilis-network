@@ -439,14 +439,6 @@ pub enum InspectTest {
         /// Gets the endpoint id.
         reply: oneshot::Sender<iroh::EndpointId>,
     },
-    /// Tests only: how many gossip connections the recursion rule has closed since the process
-    /// started (the census field `gossip_recursion_closes_total`): a total, shared by every
-    /// member of the process. A pair that cannot leave the gossip path closes and dials again,
-    /// so a count that grows without a bound is that loop.
-    GossipRecursionCloses {
-        /// Gets the count.
-        reply: oneshot::Sender<u64>,
-    },
     /// Tests only: the rung of the selected path on this node's pooled
     /// connection to the member `peer`: `ip`, `webrtc`, `multihop` or `relay`.
     /// It opens the connection first if there is none. This is the connection
@@ -1165,10 +1157,6 @@ impl MembershipApp {
         context: &HandlerCtx<'_>,
     ) -> bool {
         match request {
-            InspectTest::GossipRecursionCloses { reply } => {
-                let _ = reply.send(payload_path::gossip_recursion_closes());
-                false
-            }
             InspectTest::EndpointId { reply } => {
                 let _ = reply.send(context.endpoint.id());
                 false

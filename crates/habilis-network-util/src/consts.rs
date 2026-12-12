@@ -6,26 +6,18 @@
 //! with, so it changes for everyone or for no one. A knob that only affects
 //! this process's timing, capacity or policy belongs in `tuning` instead,
 //! next to the accessor that reads it.
-//!
-//! The rule used to be invisible: a constant lived here if it happened to have
-//! a hidden CLI flag, and its doc was restated on the accessor in `tuning` that
-//! read it. The two copies had already drifted.
 
 use std::time::Duration;
 
 // The runtime base for per-mesh files is per-user and computed at runtime —
-// see [`crate::runtime_base`] / [`crate::ensure_runtime_base`].
-// It used to be a hardcoded shared product-named const; that let other
-// local users traverse it and read per-member logs, so it moved to a
-// uid-scoped, `0700` directory.
+// see [`crate::runtime_base`] / [`crate::ensure_runtime_base`]. It is a
+// uid-scoped, `0700` directory, so other local users cannot traverse it and
+// read per-member logs.
 
 // Mesh ids and tickets carry no sigil and no `://` separator: both are bare
 // Base58Check, told apart by the kind byte inside the payload (see
-// `protocol::meshes`, `blob::ticket`, `invite::ticket`). They used to be branded
-// with an emoji glyph, which cost a percent-encode in every URL, a non-ASCII
-// component in every runtime path, and a variation-selector workaround in both
-// ticket decoders. Being pure ASCII, an id now drops into a path, a URL, or a
-// shell word verbatim.
+// `protocol::meshes`, `blob::ticket`, `invite::ticket`). Being pure ASCII, an
+// id drops into a path, a URL, or a shell word verbatim.
 
 /// Default lifetime of a minted invite ticket when `--ttl` is omitted (24h).
 /// A finite window by default so a forgotten invite stops admitting; the
@@ -227,9 +219,8 @@ pub const PASSWORD_KDF_P_COST: u32 = 1;
 
 // ── Daemon tuning defaults ────────────────────────────────────────
 //
-// Behavioural knobs that used to be environment-overridable. They now live
-// here as constants: an experiment is an *edit + commit* (under version
-// control, with history), never an ephemeral shell var. Each is the default
+// Behavioural knobs, as constants: an experiment is an *edit + commit* (under
+// version control, with history), never an ephemeral shell var. Each is the default
 // for the matching hidden CLI flag (`--alive-timeout-secs`, …) that the
 // subprocess test suite passes to run with short timings; production reads the
 // const. See `habilis_network::util::tuning`.

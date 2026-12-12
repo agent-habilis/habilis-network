@@ -17,9 +17,8 @@ fn advertised_id(name: &str) -> MeshId {
         .expect("directory mesh id is valid")
 }
 
-// The golden id, topic and rendezvous of the `global` directory. They equal what the code
-// before the newtype refactor (795c4f88) gives. The rendezvous holds for both lookups, and the
-// topic differs, because only the topic mixes in the config.
+// The golden id, topic and rendezvous of the `global` directory. The rendezvous holds for both
+// lookups, and the topic differs, because only the topic mixes in the config.
 #[test]
 fn golden_global_directory_is_pinned() {
     let _guard = ::habilis_network_test_tracing::init();
@@ -28,22 +27,22 @@ fn golden_global_directory_is_pinned() {
     let loopback = directory_mesh(&name, LookupOpts::loopback());
     assert_eq!(
         public.to_string(),
-        "6V2BWDBYyzZ2JSgSeNnSuaDLLyeWXYsCMx51Rrx6uAahPifGmAhw4oGrZ7X4fAAoK",
+        "6V2BWDBYyzZ2JSgSeNnSuaDLLyeWXYsCMx51Rrx6uAahPifGmAhw4oGrZ7VF6gAK5",
         "the golden global directory id is pinned"
     );
     assert_eq!(
         format!("{:?}", public.topic_id()),
-        "TopicId(0ac3690b9968f8fd7f2183337984af2629df292a94165f0405135ed001db0dc7)",
+        "TopicId(34aac8df1929f7f55e51250e7401ed4c4bbd0c75fd76a0f724fda3cd67000dff)",
         "the golden global directory topic is pinned"
     );
     assert_eq!(
         loopback.to_string(),
-        "6V2BWDBYyzZ2JSgSeNnSuaDLLyeWXYsCMx51Rrx6uAahPifGmAhw4oGrZ42xQmkfY",
+        "6V2BWDBYyzZ2JSgSeNnSuaDLLyeWXYsCMx51Rrx6uAahPifGmAhw4oGrZ418moUKf",
         "the golden loopback directory id is pinned"
     );
     assert_eq!(
         format!("{:?}", loopback.topic_id()),
-        "TopicId(14a8001b57bb1cbcc7b94f936c71cb94c2ab39a8c9b0423dbad0da809f93db8f)",
+        "TopicId(e22a89179f6383f613822db0dbe52ee59a5a21aa70eb93b6df798cbfa8c1691b)",
         "the golden loopback directory topic is pinned"
     );
     for mesh in [&public, &loopback] {

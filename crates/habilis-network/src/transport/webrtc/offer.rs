@@ -86,11 +86,9 @@ pub(crate) fn spawn_offer_round(
                 if handle.detach(&peer) {
                     tracing::debug!(target: LOG_TARGET, %peer, "udp won the race; webrtc session detached");
                 }
-                admission.sync_gossip();
                 return;
             }
             admission.note_success(peer);
-            admission.sync_gossip();
             let _ = proven.send(probe::DirectOutcome {
                 peer,
                 direct: true,
@@ -100,7 +98,6 @@ pub(crate) fn spawn_offer_round(
         }
         // The peer took the round: it is not refusing us, so its wait starts over.
         admission.note_success(peer);
-        admission.sync_gossip();
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
         }

@@ -1418,9 +1418,9 @@ mod tests {
 
     /// **A peer endpoint does not wait for the relay probes to bind.**
     ///
-    /// The choice of the rung used to run before the bind, one probe of up to 10 s after the other.
-    /// With every rung of the ladder out of reach, the bind took the sum of the probes, and the
-    /// member was not ready for that long. The choice now runs after the bind.
+    /// The choice of the rung runs after the bind. Before the bind, with every rung of the ladder
+    /// out of reach, the bind would take the sum of the probes (up to 10 s each, one after the
+    /// other), and the member would not be ready for that long.
     #[test]
     fn a_peer_endpoint_binds_at_once_when_every_rung_is_out_of_reach() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {

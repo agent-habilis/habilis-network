@@ -329,13 +329,7 @@ mod tests {
     #[test]
     fn a_pinned_connection_takes_the_multihop_rung_only() {
         let _guard = ::habilis_network_test_tracing::init();
-        for rung in [
-            Rung::Ip,
-            Rung::WebRtc,
-            Rung::Gossip,
-            Rung::Relay,
-            Rung::Other,
-        ] {
+        for rung in [Rung::Ip, Rung::WebRtc, Rung::Relay, Rung::Other] {
             assert!(
                 !pin_allows(true, rung),
                 "a pinned connection refuses {rung:?}"

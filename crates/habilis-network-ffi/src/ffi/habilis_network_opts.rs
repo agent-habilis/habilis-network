@@ -20,7 +20,7 @@ pub struct HabilisNetworkOpts {
     /// Comma-separated lookups, any of `mdns`, `dht`, `relay`; NULL ⇒ none
     /// (a loopback mesh on create).
     pub lookup: *const c_char,
-    /// Comma-separated transports, any of `udp`, `webrtc`, `multihop`, `gossip`, `relay`;
+    /// Comma-separated transports, any of `udp`, `webrtc`, `multihop`, `relay`;
     /// NULL ⇒ `udp,webrtc,multihop,relay` (no `relay` without a relay lookup).
     pub transport: *const c_char,
     /// Comma-separated custom relay ladder; NULL ⇒ the default ladder.

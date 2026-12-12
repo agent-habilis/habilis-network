@@ -209,7 +209,6 @@ pub(crate) async fn build_peer_webrtc_with(
 )> {
     let secret = mint_secret();
     let handle = build_webrtc_handle(secret.public());
-    let gossip = build_gossip_handle(options, secret.public(), admission);
     let (endpoint, mdns) = super::build_endpoint_keeping_mdns(
         lookups,
         Some(secret),
@@ -219,7 +218,6 @@ pub(crate) async fn build_peer_webrtc_with(
             #[cfg(feature = "multihop")]
             multihop: None,
             webrtc: Some(handle.clone()),
-            gossip,
             admission: admission.cloned(),
             role: super::EndpointRole::Peer,
             options,
@@ -232,28 +230,6 @@ pub(crate) async fn build_peer_webrtc_with(
         "the WebRTC transport must advertise this endpoint's identity"
     );
     Ok((endpoint, handle, mdns))
-}
-
-/// The gossip handle of a member endpoint, made from the key that the endpoint will bind, when
-/// `opts` has gossip. The budget is set here: the crate's default is none, and the engine never
-/// runs without one. The admission table keeps the handle: the table sees the connections, so
-/// it is what tells the handle which peers are established and which pairs a higher rung
-/// carries, and the event loop reads the handle back from it.
-fn build_gossip_handle(
-    options: super::TransportOpts,
-    local: iroh::EndpointId,
-    admission: Option<&transport::SignalAdmission>,
-) -> Option<habilis_network_iroh_gossip_transport::GossipHandle> {
-    options.gossip.is_on().then(|| {
-        let handle = habilis_network_iroh_gossip_transport::GossipHandle::new(local);
-        handle.set_budget(Some(
-            habilis_network_iroh_gossip_transport::DEFAULT_BUDGET_BYTES_PER_SEC,
-        ));
-        if let Some(admission) = admission {
-            admission.set_gossip(handle.clone());
-        }
-        handle
-    })
 }
 
 /// Build the target's `WebRtcHandle`. The constructors differ — str0m natively,
@@ -365,7 +341,6 @@ pub(crate) async fn build_peer_multihop_with(
 )> {
     let secret = mint_secret();
     let webrtc = build_webrtc_handle(secret.public());
-    let gossip = build_gossip_handle(options, secret.public(), admission);
     let underlay_secret = habilis_network_iroh_multihop_transport::underlay_secret(&secret);
     // The `WebRTC` leg of the underlay: the handle and the table are made before
     // the endpoint, because the endpoint takes the transport and reports its
@@ -442,7 +417,6 @@ pub(crate) async fn build_peer_multihop_with(
         super::TransportHandles {
             multihop: Some(handle.clone()),
             webrtc: Some(webrtc.clone()),
-            gossip,
             admission: admission.cloned(),
             role: super::EndpointRole::Peer,
             options,

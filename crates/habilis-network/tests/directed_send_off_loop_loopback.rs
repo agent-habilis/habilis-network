@@ -537,7 +537,7 @@ fn the_reply_of_a_send_that_fails_on_its_dial_task_names_the_relay_refusal() {
 
 /// **A send to an unprobed pair whose only path is the relay is refused and delivers nothing.**
 ///
-/// A directed send is no longer held for want of a probe: the node reads no path for the pair, so
+/// A directed send is not held for want of a probe: the node reads no path for the pair, so
 /// it dials and waits for a direct path. The safety of a lookup-only mesh is the live path of the
 /// connection, so the frame must not go out while the path reads relay. The test cuts IP, erases
 /// the proof of the pair, and sends. The send fails inside the path budget, with the relay refusal

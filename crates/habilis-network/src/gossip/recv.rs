@@ -136,9 +136,8 @@ pub(crate) async fn handle_gossip_event(
                 // `linked_endpoints`: it must mirror the *live* overlay
                 // links, because the silent-partition WARN and the
                 // re-bridge gate read it as link truth. (A `PeerInfo`
-                // used to insert here optimistically — before any link
-                // formed — leaving permanent ghosts that suppressed
-                // both; see the 2026-06-12 roster-collapse review.)
+                // that inserted here before any link formed would leave
+                // permanent ghosts that suppress both.)
                 state.link(node_id);
                 // A linked neighbour is a path for a proof request (the send dials it in the background):
                 // the asks that waited for one to this endpoint go now, and not at the next sweep tick.
@@ -364,17 +363,9 @@ pub(crate) async fn drain_dead_receiver(
     let mut recovered = 0usize;
     loop {
         match receiver.next().now_or_never() {
-            Some(Some(item @ Ok(Event::Received(_)))) => {
-                // A buffered frame goes to the transport, as in the split: it is not a message.
-                if super::split::route_and_deliver(&item, state.gossip_handle.as_ref())
-                    != super::split::Route::Data
-                {
-                    continue;
-                }
-                if let Ok(Event::Received(incoming)) = item {
-                    ingest(incoming.content, state, app, context).await;
-                    recovered += 1;
-                }
+            Some(Some(Ok(Event::Received(incoming)))) => {
+                ingest(incoming.content, state, app, context).await;
+                recovered += 1;
             }
             // Skip stale membership events / errors; stop on a terminal
             // `None` (the stream's actual end) or an empty buffer.
@@ -1302,9 +1293,9 @@ fn handle_link_state(message: &Verified, state: &mut EventLoopState) -> bool {
 /// owns this — no agent involvement.
 ///
 /// Over a warm connection, or a background dial to a linked neighbor — never
-/// an inline dial. Anyone who reaches this mesh can ping, and a pinger
-/// advertising an address nothing answers on used to buy a full dial timeout
-/// here — on the sole event loop, so every timer, IPC call and other peer's
+/// an inline dial. Anyone who reaches this mesh can ping, and an inline dial
+/// would let a pinger that advertises an address nothing answers on buy a full
+/// dial timeout here — on the sole event loop, so every timer, IPC call and other peer's
 /// traffic waited with it, once per identity the pinger cared to mint. A pong
 /// nobody receives is the right outcome: the pinger's round misses us and
 /// tries again.
@@ -3525,7 +3516,7 @@ mod first_contact_tests {
     }
 
     /// A frame of another protocol version does not parse. The error line names the version that
-    /// the frame carries, so an operator can tell a peer that runs an older build from a corrupt
+    /// the frame carries, so an operator can tell a peer that runs another build from a corrupt
     /// frame, and a second frame of the same version adds no line.
     #[test]
     fn a_frame_of_another_wire_version_is_reported_by_its_version_once() {
@@ -5380,7 +5371,7 @@ mod first_contact_tests {
                 rx.recv().await.map(|item| (item, rx))
             })
             .boxed();
-            let mut receiver = split::spawn_split(events, None);
+            let mut receiver = split::spawn_split(events);
             for message in &frames {
                 let wire = message.serialize().expect("serialize").into_bytes();
                 let delivered = GossipMessage {

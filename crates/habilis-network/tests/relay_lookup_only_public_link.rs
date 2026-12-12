@@ -161,11 +161,7 @@ fn two_ip_peers_link_through_the_gated_rendezvous() {
         let alice_saw = Arc::new(Joined::default());
         // each member's sink is shared with the node that writes to it, and the test reads it
         let bob_saw = Arc::new(Joined::default());
-        let ip_only: TransportOpts = TransportOpts::default()
-            .udp(true)
-            .relay(true)
-            .webrtc(false)
-            .gossip(false);
+        let ip_only: TransportOpts = TransportOpts::default().udp(true).relay(true).webrtc(false);
         let alice = spawn_with(&topic, "alice", &relay, Arc::clone(&alice_saw), ip_only).await;
         assert!(
             wait_for_log("beacon role active", Duration::from_mins(1)).await,
@@ -206,11 +202,8 @@ fn a_webrtc_only_peer_links_through_the_beacon_lane() {
         let alice_saw = Arc::new(Joined::default());
         // each member's sink is shared with the node that writes to it, and the test reads it
         let bob_saw = Arc::new(Joined::default());
-        let alice_transports: TransportOpts = TransportOpts::default()
-            .udp(true)
-            .relay(true)
-            .webrtc(true)
-            .gossip(false);
+        let alice_transports: TransportOpts =
+            TransportOpts::default().udp(true).relay(true).webrtc(true);
         let alice = spawn_with(
             &topic,
             "alice",
@@ -223,11 +216,8 @@ fn a_webrtc_only_peer_links_through_the_beacon_lane() {
         // finds it held. Simultaneous starts race both into the claim and leave
         // two same-id rendezvous copies that must first settle by the contest.
         time::sleep(Duration::from_secs(10)).await;
-        let bob_transports: TransportOpts = TransportOpts::default()
-            .udp(false)
-            .relay(true)
-            .webrtc(true)
-            .gossip(false);
+        let bob_transports: TransportOpts =
+            TransportOpts::default().udp(false).relay(true).webrtc(true);
         let bob = spawn_with(&topic, "bob", &relay, Arc::clone(&bob_saw), bob_transports).await;
 
         let deadline = Duration::from_secs(75);

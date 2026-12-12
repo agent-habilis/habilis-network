@@ -235,7 +235,7 @@ Model a state as one value (an enum), not as several booleans, so that a state w
 
 ## Compatibility
 
-Until version 1.0, we do not care about backward compatibility. Before 1.0, break compatibility when it gives a better design, better performance, or better reliability. Do not keep a shim, an alias, or a fallback only for old versions.
+Until version 1.0, we do not care about backward compatibility. Before 1.0, break compatibility when it gives a better design, better performance, or better reliability. Do not keep a shim, an alias, or a fallback only for old versions. Do not keep a test for an old format. Do not write about an old version in a doc or a comment. Describe only the current behavior.
 
 ## Logging
 
@@ -289,7 +289,7 @@ Issue #29 records each decision.
 - U14, `replace_` methods: the `accessor_name` rule refuses a `replace_*` method with no return value. A probe `pub fn replace_x(&mut self, v: u8)` makes the rule count 1 (red), and `-> u8` counts 0.
 - N1, method names with a `self` receiver: the `self_convention` rule of `scripts/style-check/style-check.ts` counts a public `as_`/`to_` method that takes self by value and an `into_` method that takes a reference. The guide lets a Copy type take self by value, so the rule skips the impl of a type that derives Copy in the same file. Clippy's `wrong_self_convention` did not fire in two probes (`as_x(self)` on a non-Copy type, and `into_x(&self)`), so the rule carries the check. Probes: `cargo clippy -p habilis-network-util -- -D warnings` on each.
 - Operator overloads (Z14): the `operator` rule of `scripts/style-check/style-check.ts` counts an `Index` or `IndexMut` impl, which hides a lookup that can fail. An arithmetic or logic operator keeps its math meaning by name, so `Add`, `Sub`, `BitOr` and the like are not flagged. A probe `impl Index<usize> for Demo` makes the rule count 1 (red), and `impl Add<u8> for Demo` counts 0.
-- N7, generic parameter names: the `generic_name` rule of `scripts/style-check/style-check.ts` counts a generic that is not T, U, E, K, V, F, I, R or S and not a CamelCase word of three letters or more. Its 43 hits (A, C, D, H, W, X, O, Q) were renamed to words (Driver, Peer, Decoder, Handle, Writer, Link, Reply, Query, Cmd). A probe `pub struct Wrap<A>` makes the rule count 1 (red), and the renamed form counts 0.
+- N7, generic parameter names: the `generic_name` rule of `scripts/style-check/style-check.ts` counts a generic that is not T, U, E, K, V, F, I, R or S and not a CamelCase word of three letters or more. A probe `pub struct Wrap<A>` makes the rule count 1 (red), and the renamed form counts 0.
 - N13, letter-deleted abbreviations: the `abbrev_name` rule of `scripts/style-check/style-check.ts` counts a declared or used identifier named ctx, addr, conn, msg, buf, opts, prev, req, resp, idx, cfg, tmp, attr, cmd, ident, rng, pos or sig (not in a string, comment, attribute or path). A probe `let ctx = 1;` makes it count 1 (red); `let context = 1;` counts 0. Serde fields keep the old JSON key with `#[serde(rename)]`.
 
 - A public fn is `const` only where a const or static initializer calls it: `pub_const_fn` reads every `const` and `static` line of the crates for the names they call, and flags a `pub const fn` none of them calls (Z7). A newtype or trivial accessor is not exempt by its shape.
@@ -433,7 +433,7 @@ A newtype is a struct with one field that gives a primitive a domain meaning. Th
 
 - Make a newtype serialize as the value it wraps, with `#[serde(transparent)]` or by hand, so the bytes do not change.
 - Treat a wire change as a named decision. Name it in the commit message.
-- Pin each wire form with a golden test. When a golden changes, keep the old literal in a second test that asserts the parse error.
+- Pin each wire form with a golden test. Before 1.0, update a golden in place when the wire form changes on purpose. Do not keep the old literal, and do not add code or tests for an older version.
 
 ### Where a bare primitive stays
 
@@ -515,9 +515,7 @@ A type that the guide asks to derive a trait, and that cannot derive it, is list
 | R16 | `PeerAddrError` | `habilis-network-protocol/src/peer_addr_error.rs` | holds a `dyn` field, which is not Clone |
 | R16 | `ShardCache` | `habilis-network-protocol/src/reassembly/shard_cache.rs` | holds a field type that is not Clone |
 | R16 | `SealError` | `habilis-network-protocol/src/seal_error.rs` | holds a `dyn` field, which is not Clone |
-| R16 | `Counters` | `habilis-network-iroh-gossip-transport/src/counters.rs` | holds a field type that is not Clone |
 | R16 | `DocError` | `habilis-network-doc/src/doc_error.rs` | holds a `dyn` field, which is not Clone |
-| R16 | `Shared` | `habilis-network-iroh-gossip-transport/src/shared.rs` | holds a `Mutex` field, which is not Clone |
 | R16 | `MultihopTransport` | `habilis-network-iroh-multihop-transport/src/multihop_transport.rs` | holds a `Mutex` field, which is not Clone |
 | R16 | `Topology` | `habilis-network-iroh-multihop-transport/src/topology.rs` | holds a field type that is not Clone |
 | R16 | `Forwarder` | `habilis-network-iroh-multihop-transport/src/underlay/forwarder.rs` | holds a `Mutex` field, which is not Clone |

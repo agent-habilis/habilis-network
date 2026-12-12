@@ -146,13 +146,6 @@ impl LockedMesh {
         self.config.lookups.network_label()
     }
 
-    /// The canonical config bytes mixed into the topic derivation (test-only:
-    /// the derivation runs on an unlocked [`Mesh`]).
-    #[cfg(test)]
-    pub(crate) fn config_bytes(&self) -> Vec<u8> {
-        self.config.to_bytes()
-    }
-
     /// The id's canonical text (`Base58Check`), the same as `Display`.
     #[must_use]
     pub fn encode(&self) -> String {
