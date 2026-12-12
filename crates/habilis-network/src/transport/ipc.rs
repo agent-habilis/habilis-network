@@ -10,6 +10,8 @@ mod listener;
 pub(crate) use listener::{bind, serve, socket_path};
 mod no_daemon;
 pub use no_daemon::NoDaemon;
+mod unsafe_runtime_base;
+pub use unsafe_runtime_base::UnsafeRuntimeBase;
 
 #[cfg(test)]
 mod tests {
