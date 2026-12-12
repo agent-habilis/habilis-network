@@ -18,11 +18,11 @@ use crate::util::line_read::{self, LineRead};
 use std::{fs, path};
 use tokio::io;
 /// Client-side: send an IPC command to the running server and return the raw JSON response.
+/// The base is checked first, and nothing connects under one that is not
+/// private to this user (see [`UnsafeRuntimeBase`]).
 ///
 /// # Panics
 /// If called with a command that carries no mesh id — never: `Info` uses `send_to_path`.
-/// The base is checked first, and nothing connects under one that is not
-/// private to this user (see [`UnsafeRuntimeBase`]).
 ///
 /// # Errors
 /// [`NoDaemon`] when no server is listening, or the base is absent;
