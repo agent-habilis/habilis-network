@@ -429,7 +429,10 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::{env, fs, io, process};
 
-    use super::{RuntimeBaseCheck, check_runtime_base, check_runtime_base_owned_by, current_uid};
+    use super::{
+        RuntimeBaseCheck, check_runtime_base, check_runtime_base_owned_by, current_uid,
+        ensure_runtime_base, runtime_base_with,
+    };
 
     /// A test folder under the temp dir, removed also when an assertion fails.
     struct TempRoot(PathBuf);
@@ -582,5 +585,85 @@ mod tests {
             io::ErrorKind::PermissionDenied,
             "/usr belongs to root, so it is refused for a user"
         );
+    }
+
+    /// `path` with a trailing separator, which the OS resolves through a link.
+    fn with_trailing_slash(path: &Path) -> PathBuf {
+        PathBuf::from(format!("{}/", path.display()))
+    }
+
+    /// A link and a real folder, both of this user at `0755`, in a new test folder.
+    fn link_and_real(tag: &str) -> (TempRoot, PathBuf, PathBuf) {
+        let root = TempRoot::new(tag);
+        let real = root.0.join("real");
+        folder_with_mode(&real, 0o755);
+        let link = root.0.join("link");
+        unix_fs::symlink(&real, &link).expect("make the link");
+        (root, link, real)
+    }
+
+    #[test]
+    fn a_link_is_refused_also_with_a_trailing_slash_or_dot() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_root, link, _real) = link_and_real("link-forms");
+        for (form, base) in [
+            ("link", link.clone()),
+            ("link/", with_trailing_slash(&link)),
+            ("link/.", link.join(".")),
+        ] {
+            assert_eq!(
+                refused(check_runtime_base(&base)),
+                io::ErrorKind::AlreadyExists,
+                "a link written as {form} is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_folder_is_private_also_with_a_trailing_slash_or_dot() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_root, _link, real) = link_and_real("real-forms");
+        for (form, base) in [
+            ("real", real.clone()),
+            ("real/", with_trailing_slash(&real)),
+            ("real/.", real.join(".")),
+        ] {
+            assert!(
+                matches!(check_runtime_base(&base), Ok(RuntimeBaseCheck::Private)),
+                "a folder written as {form} is private"
+            );
+        }
+    }
+
+    #[test]
+    fn the_daemon_refuses_a_link_with_a_trailing_slash_or_dot_and_leaves_its_target() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_root, link, real) = link_and_real("ensure-forms");
+        for (form, base) in [
+            ("link/", with_trailing_slash(&link)),
+            ("link/.", link.join(".")),
+        ] {
+            assert!(
+                ensure_runtime_base(&base).is_err(),
+                "a link written as {form} is refused"
+            );
+            assert_eq!(mode_of(&real), 0o755, "{form}: the target keeps its mode");
+        }
+    }
+
+    #[test]
+    fn an_override_loses_its_trailing_separator() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for (given, expected) in [
+            ("/run/hn/link/", "/run/hn/link"),
+            ("/run/hn/link/.", "/run/hn/link"),
+            ("/run/hn/link", "/run/hn/link"),
+        ] {
+            assert_eq!(
+                runtime_base_with("chat", Some(given.as_ref())).as_os_str(),
+                expected,
+                "{given} is kept as {expected}"
+            );
+        }
     }
 }
