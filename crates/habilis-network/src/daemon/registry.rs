@@ -78,8 +78,9 @@ pub fn registry(base: &Path) -> io::Result<impl Iterator<Item = io::Result<PathB
         RuntimeBaseCheck::Refused(error) => return Err(refuse(base, error)),
         // The enum is `non_exhaustive`: a result this code does not know is refused, not trusted.
         _ => {
-            return Err(io::Error::other(
-                "the runtime base check gave an unknown result",
+            return Err(refuse(
+                base,
+                io::Error::other("the runtime base check gave an unknown result"),
             ));
         }
     };

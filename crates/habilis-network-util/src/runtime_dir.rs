@@ -219,7 +219,7 @@ fn squatted(base: &path::Path) -> io::Error {
     io::Error::new(
         ErrorKind::PermissionDenied,
         format!(
-            "runtime dir {} is owned by another user (squatted): point the runtime dir elsewhere with its variable, for example AGENT_GOSSIP_RUNTIME_DIR",
+            "runtime dir {} is owned by another user (squatted): point the runtime dir elsewhere with the program's runtime-dir variable (<PRODUCT>_RUNTIME_DIR, for example AGENT_GOSSIP_RUNTIME_DIR)",
             base.display()
         ),
     )
