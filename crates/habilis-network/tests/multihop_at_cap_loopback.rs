@@ -10,12 +10,14 @@
 //! alice to the far member has no free unit, and the route alice > hub > far exists, so the dial
 //! must take that route and pin the peer.
 //!
-//! The setup has up to 3 tries. A try is void only when the far member is a neighbor of alice at
-//! the read before the send, while the frames go, or at the read of the snapshot that the asserts
-//! use: the view of a node changes during a run, and a member that the hub reaches can enter it.
-//! A void try prints both views and leaves all its members, and the next try builds a new mesh. The
-//! asserts run in full on the first try that held, and the eviction assert reads the log of that
-//! try only. Three void tries fail the test.
+//! The setup has up to 3 tries. A try is void in two cases. At the formation, when the view of alice
+//! stays short of the cap for a minute (`SETTLE_DEADLINE`) with no unit over the ceiling: a view
+//! that no full member can fill. And when the far member is a neighbor of alice at the read before
+//! the send, while the frames go, or at the read of the snapshot that the asserts use: the view of
+//! a node changes during a run, and a member that the hub reaches can enter it. A void try prints
+//! the views and leaves all its members, and the next try builds a new mesh. The asserts run in
+//! full on the first try that held, and the eviction assert reads the log of that try only. Three
+//! void tries of either kind, in any mix, fail the test.
 //!
 //! What the run shows:
 //! - both frames arrive, and bob forwards cells for them;
@@ -471,8 +473,9 @@ const SETTLE_DEADLINE: Duration = Duration::from_mins(1);
 
 /// Alice holds a full ceiling: `CAP` gossip neighbors for `CAP` units. The gossip view is random, so
 /// the test waits until the same neighbors stay for three reads, and the member of `nicks` that is
-/// not one of them is the far one. A view that does not fill in [`SETTLE_DEADLINE`] is the text of a
-/// void try.
+/// not one of them is the far one. A view that stays short of the cap for [`SETTLE_DEADLINE`], with
+/// no unit over the ceiling and no more units than the cap, is the text of a void try; any other
+/// view that does not settle fails the test.
 async fn far_member(
     alice: &Member,
     joined: &[(&str, Member)],
@@ -500,6 +503,17 @@ async fn far_member(
             let mut members: Vec<(&str, &Member)> = vec![("alice", alice)];
             members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
             let all_views = views_of_all(&members).await;
+            // Only a view that is short of the cap with no unit over it is the stuck formation. A
+            // view at the cap that keeps changing, a unit count that is not the neighbors', or a
+            // unit over the ceiling is the fault that this test guards, and it fails.
+            let stuck_short =
+                neighbors.len() < CAP && snapshot.over_ceiling == 0 && snapshot.direct_units <= CAP;
+            assert!(
+                stuck_short,
+                "alice never settled with {CAP} neighbors ({neighbors:?}), units {} over {}. \
+                 all members: {all_views}",
+                snapshot.direct_units, snapshot.over_ceiling
+            );
             return Err(format!(
                 "premise void at the formation: alice never settled with {CAP} neighbors \
                  ({neighbors:?}). all members: {all_views}"
