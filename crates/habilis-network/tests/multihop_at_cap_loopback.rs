@@ -461,10 +461,23 @@ fn assert_far_is_pinned_through_hub(snapshot: &TopologySnapshot, far: &str, hub:
     );
 }
 
+/// How long alice may take to hold a full ceiling. A mesh of ten at a cap of 8 forms in seconds. A view
+/// that is still short of the cap after this is stuck, and it stays so: when every member that is
+/// not a neighbor of alice holds `CAP` links already, none of them has a slot to give, and gossip
+/// asks a full member for no swap. That is how a loaded run ended in 1 of 24 (12 at once): alice at
+/// 7, one member at 5, all the others at 8, for the 3 minutes of the step. The try is void then, and
+/// the next try forms a new mesh.
+const SETTLE_DEADLINE: Duration = Duration::from_mins(1);
+
 /// Alice holds a full ceiling: `CAP` gossip neighbors for `CAP` units. The gossip view is random, so
 /// the test waits until the same neighbors stay for three reads, and the member of `nicks` that is
-/// not one of them is the far one.
-async fn far_member(alice: &Member, joined: &[(&str, Member)], nicks: &[&str]) -> String {
+/// not one of them is the far one. A view that does not fill in [`SETTLE_DEADLINE`] is the text of a
+/// void try.
+async fn far_member(
+    alice: &Member,
+    joined: &[(&str, Member)],
+    nicks: &[&str],
+) -> Result<String, String> {
     let started = Instant::now();
     let mut previous: Vec<String> = Vec::new();
     let mut stable = 0_u32;
@@ -479,22 +492,19 @@ async fn far_member(alice: &Member, joined: &[(&str, Member)], nicks: &[&str]) -
         stable = if settled { stable + 1 } else { 0 };
         if stable >= 3 {
             let far = nicks.iter().find(|nick| !names.contains(nick));
-            return far
+            return Ok(far
                 .expect("nine joiners and eight neighbors leave one far")
-                .to_string();
+                .to_string());
         }
-        let expired = started.elapsed() >= STEP_DEADLINE;
-        let all_views = if expired {
+        if started.elapsed() >= SETTLE_DEADLINE {
             let mut members: Vec<(&str, &Member)> = vec![("alice", alice)];
             members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
-            views_of_all(&members).await
-        } else {
-            String::new()
-        };
-        assert!(
-            !expired,
-            "alice never settled with {CAP} neighbors ({neighbors:?}). all members: {all_views}"
-        );
+            let all_views = views_of_all(&members).await;
+            return Err(format!(
+                "premise void at the formation: alice never settled with {CAP} neighbors \
+                 ({neighbors:?}). all members: {all_views}"
+            ));
+        }
         previous = neighbors;
         time::sleep(Duration::from_millis(500)).await;
     }
@@ -563,6 +573,15 @@ const TRIES: u32 = 3;
 /// Every member of a try leaves.
 async fn end_try(alice: Member, hub: Member, far: Member, joined: Vec<(&str, Member)>) {
     let mut everyone: Vec<Member> = vec![alice, hub, far];
+    everyone.extend(joined.into_iter().map(|(_, member)| member));
+    for member in everyone {
+        let _ = member.membership.node.leave().await;
+    }
+}
+
+/// The end of a try that never settled: nobody is far, hub or cut yet, so everyone leaves as they are.
+async fn end_formation(alice: Member, joined: Vec<(&str, Member)>) {
+    let mut everyone: Vec<Member> = vec![alice];
     everyone.extend(joined.into_iter().map(|(_, member)| member));
     for member in everyone {
         let _ = member.membership.node.leave().await;
@@ -654,7 +673,13 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         "the ten members never formed a mesh"
     );
     let nicks: Vec<&str> = joined.iter().map(|(nick, _)| *nick).collect();
-    let far_nick: String = far_member(&alice, &joined, &nicks).await;
+    let far_nick: String = match far_member(&alice, &joined, &nicks).await {
+        Ok(far) => far,
+        Err(views) => {
+            end_formation(alice, joined).await;
+            return Err(views);
+        }
+    };
     let far_nick: &str = &far_nick;
     let position = joined
         .iter()
