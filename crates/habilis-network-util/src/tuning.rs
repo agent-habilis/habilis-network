@@ -25,9 +25,10 @@ pub const SEEN_IDS_CAP: usize = 2000;
 /// How many recently-seen shard ids are retained for duplicate suppression. It is the largest
 /// count of shards that the reassembly store can hold at one time, because each held shard is
 /// charged at least [`consts::REASSEMBLY_SLOT_MIN_CHARGE_BYTES`] of
-/// [`consts::REASSEMBLY_TOTAL_BUDGET_BYTES`]. Thus the id of each shard of a partial group stays
-/// in the set while the store holds the group, and a full legal body fits several times. The
-/// count is 196,608, and one id is 16 bytes, so the full set is below 9 `MiB`.
+/// [`consts::REASSEMBLY_TOTAL_BUDGET_BYTES`]. The set also takes the ids of shards that the store
+/// does not hold, such as a directed shard for another peer, so this many newer shards push an id
+/// out while its group is still partial. A full legal body fits several times. The count is
+/// 196,608, and one id is 16 bytes, so the full set is below 9 `MiB`.
 pub const SEEN_SHARDS_CAP: usize =
     consts::REASSEMBLY_TOTAL_BUDGET_BYTES / consts::REASSEMBLY_SLOT_MIN_CHARGE_BYTES;
 
