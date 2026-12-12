@@ -537,7 +537,7 @@ fn e10_a_third_authors_small_group_is_refused_once_two_others_fill_the_global_bu
     );
 }
 
-/// flooder exhausts its own allowance and leaves everyone else's alone.
+/// A flooder exhausts its own allowance and leaves everyone else's alone.
 ///
 /// `author_budget_evicts_the_stalest_group` above drives a single author,
 /// so it pins *which* group goes without pinning *whose*. Named to match
