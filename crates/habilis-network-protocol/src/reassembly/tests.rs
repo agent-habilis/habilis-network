@@ -7,8 +7,8 @@ use super::{ReassemblyStore, ShardIngest};
 use crate::messages::Verified;
 use crate::{AppFrameParams, AuthorKey, MeshId, Message, MessageBody, Nickname, Shard, ShardGroup};
 use habilis_network_util::consts::{
-    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE,
-    REASSEMBLY_TOTAL_BUDGET_BYTES,
+    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_SLOT_OVERHEAD_BYTES,
+    REASSEMBLY_STALE, REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
 
 use crate::messages;
@@ -452,6 +452,91 @@ fn global_budget_refuses_the_newcomer() {
 }
 
 /// The Sybil property, and the reason the budget is per author at all: a
+/// Security assessment E10: two honest authors, each filling its own 3x budget with incomplete
+/// groups, exactly fill the 6x global budget (by design: `admit` refuses a global breach
+/// outright, with no cross-author eviction). A third author's own small, otherwise-complete
+/// 2-shard group must still complete.
+#[test]
+fn e10_a_third_authors_small_group_is_refused_once_two_others_fill_the_global_budget() {
+    let _guard = ::habilis_network_test_tracing::init();
+    ::habilis_network_test_tracing::expect_warn(
+        "habilis_network::gossip",
+        "global reassembly budget breached; incoming shard group dropped",
+    );
+    let now = Instant::now();
+    let mut store = ReassemblyStore::default();
+    // Two groups per author, each charged at exactly half the author budget, so the author
+    // budget is hit on the dot (no self-eviction) and the two authors together hit the global
+    // budget on the dot.
+    let charge_per_group = REASSEMBLY_AUTHOR_BUDGET_BYTES / 2;
+    let body_len = charge_per_group - REASSEMBLY_SLOT_OVERHEAD_BYTES;
+    assert_eq!(
+        super::slot_charge(body_len),
+        charge_per_group,
+        "premise: the charge of a body this size is exactly half the author budget"
+    );
+    let chunk = "x".repeat(body_len);
+    let groups_per_author = 2;
+    for author_index in 0..2u32 {
+        for group_index in 0..groups_per_author {
+            let serial = author_index * 1000 + u32::try_from(group_index).expect("small index");
+            let group_id = group(&format!("00000000-0000-4000-8000-{serial:012x}"));
+            let outcome = ingest(
+                &mut store,
+                &shard_msg(
+                    &chunk,
+                    &format!("author-{author_index}"),
+                    Shard {
+                        group: group_id,
+                        index: 0,
+                        total: 2,
+                    },
+                ),
+                now,
+            );
+            assert!(
+                matches!(outcome, ShardIngest::Buffered),
+                "premise: author {author_index}'s group {group_index} is buffered: {outcome:?}"
+            );
+        }
+    }
+    println!(
+        "E10: after 2 authors filled their own budgets, store.total_bytes = {} (global budget {})",
+        store.total_bytes, REASSEMBLY_TOTAL_BUDGET_BYTES
+    );
+
+    let third_group = group("00000000-0000-4000-8000-000000ffffff");
+    let first_shard = shard_msg(
+        "hi",
+        "author-third",
+        Shard {
+            group: third_group.clone(),
+            index: 0,
+            total: 2,
+        },
+    );
+    let second_shard = shard_msg(
+        "!!",
+        "author-third",
+        Shard {
+            group: third_group,
+            index: 1,
+            total: 2,
+        },
+    );
+    let first_outcome = ingest(&mut store, &first_shard, now);
+    let second_outcome = ingest(&mut store, &second_shard, now);
+    println!(
+        "E10: a third author's small 2-shard group: first={first_outcome:?} second={second_outcome:?}"
+    );
+
+    assert!(
+        matches!(second_outcome, ShardIngest::Complete(_)),
+        "a third author's small 2-shard group did not complete while two others held the global \
+         budget: first={first_outcome:?} second={second_outcome:?}"
+    );
+}
+
 /// flooder exhausts its own allowance and leaves everyone else's alone.
 ///
 /// `author_budget_evicts_the_stalest_group` above drives a single author,

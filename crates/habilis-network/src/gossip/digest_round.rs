@@ -733,4 +733,42 @@ mod tests {
         assert_eq!(planned, vec![member], "only the roster key is pulled");
         assert!(!planned.contains(&stranger), "a stranger is not pulled");
     }
+
+    /// Security assessment E15: a malicious root claims the reading slot of a channel with a
+    /// huge `total`. `self.reading` is keyed only by channel, so an honest holder's difference on
+    /// the same channel is skipped on every tick for as long as the malicious reading runs.
+    #[test]
+    fn e15_a_huge_total_reading_starves_an_honest_holders_difference_on_the_same_channel() {
+        let now = Instant::now();
+        let mut round = DigestRound::default();
+        let malicious = holder(90);
+        let honest = holder(2);
+        let in_roster = |key: &AuthorKey| *key == malicious || *key == honest;
+
+        note(&mut round, malicious, 90, Channel::State, now, 1 << 62);
+        let claimed = round.advance(now + DIGEST_SETTLE, in_roster, |_, _| false);
+        assert_eq!(
+            claimed.len(),
+            1,
+            "premise: the malicious reading claims the channel's slot"
+        );
+
+        let mut later = now + DIGEST_SETTLE;
+        for _ in 0..3 {
+            round.page_read(Channel::State, later);
+            later += DIGEST_SERVE_WINDOW / 4;
+        }
+        note(&mut round, honest, 2, Channel::State, later, 1);
+
+        let after_pages = round.advance(later + DIGEST_SETTLE, in_roster, |_, _| false);
+        println!(
+            "E15 after the malicious reading (total 2^62) ran 3 pages: requests = {after_pages:?}"
+        );
+
+        assert!(
+            after_pages.iter().any(|request| request.holder == honest),
+            "an honest holder's difference on the same channel got no page request while a huge-\
+             total reading occupied the channel's one reading slot"
+        );
+    }
 }

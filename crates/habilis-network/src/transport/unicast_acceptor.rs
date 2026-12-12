@@ -1211,4 +1211,60 @@ mod tests {
             client.close().await;
         });
     }
+
+    /// Security assessment E7: the inbox is one channel shared by every inbound connection, with
+    /// no per-sender share. One connection's frame fills it; a second, unrelated connection's
+    /// frame must still be delivered.
+    #[test]
+    fn e7_a_second_connections_frame_is_still_delivered_when_the_first_fills_the_inbox() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(1);
+            tx.try_send(UnicastFrame {
+                from: testing::endpoint_id(1),
+                bytes: bytes::Bytes::from_static(b"an outsider's frame fills the inbox"),
+            })
+            .expect("fill the inbox");
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler)
+                .spawn();
+
+            let bob = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
+            let bob_pool = UnicastPool::new(bob.clone(), true);
+            bob_pool
+                .warm_or_dial(server.id())
+                .await
+                .expect("a warm connection");
+
+            let verdict = bob_pool
+                .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"bob's frame"))
+                .await;
+            let outcome = SendVerdict::of(verdict);
+            println!(
+                "E7 bob's send verdict while an outsider's frame filled the inbox: {outcome:?}"
+            );
+
+            router.shutdown().await.expect("shutdown");
+            bob.close().await;
+            let _ = frames.try_recv();
+
+            assert!(
+                matches!(
+                    outcome,
+                    SendVerdict::Unconfirmed(_) | SendVerdict::Delivered
+                ),
+                "a real member's own connection could not deliver its frame because an unrelated \
+                 connection had already filled the one shared inbox: {outcome:?}"
+            );
+        });
+    }
 }

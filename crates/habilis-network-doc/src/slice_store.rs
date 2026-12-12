@@ -4173,4 +4173,79 @@ mod tests {
             "a taken frame is not held again"
         );
     }
+
+    /// Applies `frame` on the live path, which spends a token for a new-version write.
+    fn live_apply(store: &mut SliceStore, frame: &Verified) -> SliceIngest {
+        store.ingest(frame, true, Instant::now())
+    }
+
+    /// Security assessment E9: the store is full at its author cap (the default, 1024), seated by
+    /// 1024 distinct roster keys. A new, honest roster key's first write must still get a seat.
+    #[test]
+    fn e9_a_new_honest_author_is_not_locked_out_when_the_store_is_full() {
+        let mut store = store();
+        let max_authors = store.limits().max_authors;
+        for index in 0..max_authors {
+            let outcome = live_apply(
+                &mut store,
+                &frame(many_key(index), 1, json!({"seat": index})),
+            );
+            assert_eq!(
+                outcome,
+                SliceIngest::Applied,
+                "seat {index} of {max_authors} must take its slice"
+            );
+        }
+        let newcomer = many_key(max_authors);
+        let outcome = live_apply(&mut store, &frame(newcomer, 1, json!({"new": true})));
+        println!("E9 newcomer outcome at {max_authors} seated authors: {outcome:?}");
+        assert_eq!(
+            outcome,
+            SliceIngest::Applied,
+            "a new honest roster key could not get a seat when the store was full ({outcome:?})"
+        );
+    }
+
+    /// Security assessment E13: 50 more frames of one key at the version it already holds (some
+    /// apply by a lower content hash, the rest conflict by a higher one). Neither outcome reaches
+    /// `ingest`'s `live && is_new` guard, so neither ever spends a rate-limit token.
+    #[test]
+    fn e13_equal_version_frames_skip_the_rate_limit() {
+        let limits = SliceLimits {
+            burst: 3,
+            write_interval: Duration::from_secs(60),
+            ..SliceLimits::default()
+        };
+        let mut store = small_store(limits);
+        let author = key(7);
+        assert_eq!(
+            live_apply(&mut store, &frame(author, 1, json!({"n": "seed"}))),
+            SliceIngest::Applied,
+            "premise: the first write at version 1 applies and spends 1 of 3 tokens"
+        );
+
+        let mut rate_limited = 0;
+        let mut other = 0;
+        for index in 0..50 {
+            match live_apply(&mut store, &frame(author, 1, json!({"n": index}))) {
+                SliceIngest::Refused(SliceError::RateLimited) => rate_limited += 1,
+                SliceIngest::Applied | SliceIngest::Conflict | SliceIngest::Duplicate => {
+                    other += 1;
+                }
+                outcome @ (SliceIngest::Stale | SliceIngest::Refused(_)) => {
+                    panic!("unexpected outcome: {outcome:?}")
+                }
+            }
+        }
+        println!(
+            "E13: of 50 more writes at the already-held version 1 (burst was 3, 1 token already \
+             spent), {rate_limited} were rate-limited, {other} were not"
+        );
+
+        assert!(
+            rate_limited >= 40,
+            "a write that repeats an already-held version took no rate-limit token: only \
+             {rate_limited} of 50 were rate-limited"
+        );
+    }
 }

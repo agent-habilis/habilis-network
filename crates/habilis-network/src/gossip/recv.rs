@@ -10757,8 +10757,8 @@ mod dedup_counter_tests {
         use crate::gossip::event::{NodeSink, SilentSink};
         use crate::protocol::identity::Identity;
         use crate::protocol::messages::{AppFrameParams, Authored, MessageBody};
-        use crate::protocol::{AppTag, AuthorKey, MeshId, Message, seal_error};
-        use crate::testing::{endpoint_id, fresh_state, nick};
+        use crate::protocol::{AppTag, AuthorKey, MeshId, Message, MessageKind, seal_error};
+        use crate::testing::{address_json_with_seal, endpoint_id, fresh_state, nick};
         use crate::transport::MeshSender;
         use crate::util::tuning;
 
@@ -11090,6 +11090,157 @@ mod dedup_counter_tests {
                 vec![(honest.author_key(), "still here".to_owned())],
                 "the frame of the peer is delivered after the error"
             );
+        }
+
+        /// E8: 500 fresh keys, each sending one app frame under its own distinct nickname, with
+        /// no `joined` and no proof of any kind.
+        #[test]
+        fn e8_500_fresh_keys_broadcast_a_bounded_number_of_peerinfos_and_stay_under_a_cap() {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                let mesh = MeshId::from("test");
+                let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                    .bind()
+                    .await
+                    .expect("bind a local endpoint");
+                let gossip = Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = MeshSender::new(gossip_sender);
+                let author = nick("reader");
+                let identity = Identity::generate();
+                let context = HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey: identity.author_key(),
+                    max_connections: 16,
+                    rendezvous_id: endpoint_id(9),
+                    external_msg_tx: None,
+                    sink: &SilentSink,
+                };
+                let mut state = fresh_state();
+                let mut app = Recording::default();
+                for index in 0..500 {
+                    let fresh = Identity::generate();
+                    let bytes = app_frame(
+                        &fresh,
+                        &format!("agent{index}"),
+                        "plain_tag",
+                        None,
+                        text("hi"),
+                    );
+                    gossip::ingest_from(bytes, &mut state, &mut app, &context).await;
+                }
+                let is_peer_info = |bytes: &Vec<u8>| {
+                    Message::parse(bytes)
+                        .is_ok_and(|message| matches!(message.kind, MessageKind::PeerInfo))
+                };
+                let broadcasts = sender.broadcast_frames();
+                let peer_infos = broadcasts
+                    .iter()
+                    .filter(|bytes| is_peer_info(bytes))
+                    .count();
+                println!(
+                    "E8 500 fresh keys: {} PeerInfo broadcasts, {} peers",
+                    peer_infos,
+                    state.peers.len()
+                );
+                endpoint.close().await;
+                assert!(
+                    peer_infos <= 10,
+                    "500 fresh keys with no proof made this node broadcast its own PeerInfo \
+                     {peer_infos} times"
+                );
+                assert!(
+                    state.peers.len() <= 100,
+                    "500 fresh keys with no proof filled the roster to {} peers, with no cap",
+                    state.peers.len()
+                );
+            });
+        }
+
+        /// E11: a `PeerInfo`, signed by a key with no relation to `b`, names `b`'s endpoint id
+        /// and a forged address.
+        #[test]
+        fn e11_a_peerinfo_of_an_unrelated_signer_overwrites_the_remembered_address_of_another_key()
+        {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                let mesh = MeshId::from("test");
+                let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                    .bind()
+                    .await
+                    .expect("bind a local endpoint");
+                let gossip = Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([8u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = MeshSender::new(gossip_sender);
+                let author = nick("reader");
+                let own_identity = Identity::generate();
+                let context = HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &own_identity,
+                    our_pubkey: own_identity.author_key(),
+                    max_connections: 16,
+                    rendezvous_id: endpoint_id(9),
+                    external_msg_tx: None,
+                    sink: &SilentSink,
+                };
+                let (b_signer, mallory) = (Identity::generate(), Identity::generate());
+                let b_id = endpoint_id(201);
+                let real_addr = iroh::EndpointAddr::new(b_id)
+                    .with_ip_addr("127.0.0.1:1".parse().expect("a socket addr"));
+                let forged_addr = iroh::EndpointAddr::new(b_id)
+                    .with_ip_addr("203.0.113.1:9".parse().expect("a socket addr"));
+                let peer_info_of = |address: &iroh::EndpointAddr,
+                                    nickname: &str,
+                                    signer: &Identity| {
+                    let body = MessageBody::try_new(&address_json_with_seal(address).to_string())
+                        .expect("an address body");
+                    Message::new_peer_info(&mesh, &nick(nickname), body).sign(signer)
+                };
+
+                let mut state = fresh_state();
+                super::super::handle_peer_info(
+                    &peer_info_of(&real_addr, "bob", &b_signer),
+                    &mut state,
+                    &context,
+                )
+                .await;
+                assert!(
+                    state.unicast_pool.remembers_address(&real_addr),
+                    "premise: b's real address is on file"
+                );
+
+                super::super::handle_peer_info(
+                    &peer_info_of(&forged_addr, "mallory", &mallory),
+                    &mut state,
+                    &context,
+                )
+                .await;
+
+                println!(
+                    "E11 remembers real: {}, remembers forged: {}",
+                    state.unicast_pool.remembers_address(&real_addr),
+                    state.unicast_pool.remembers_address(&forged_addr)
+                );
+                endpoint.close().await;
+                assert!(
+                    state.unicast_pool.remembers_address(&real_addr),
+                    "a PeerInfo signed by an unrelated key, naming another key's endpoint id, \
+                     replaced that key's remembered address"
+                );
+            });
         }
     }
 }
