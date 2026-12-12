@@ -526,10 +526,10 @@ fn topic_name_is_the_sanitized_string() {
     )
     .expect("the fixture topic is a valid mesh topic");
     // Scheme stripped, `/`s kept; the 38-char URL exceeds the 32-char cap,
-    // so the tail truncates to `…`.
+    // so the tail truncates to `...`.
     assert_eq!(
         mesh.name().as_str(),
-        "github.com/example-org/example…",
+        "github.com/example-org/exampl...",
         "a long topic name is sanitized to its prefix"
     );
 }
@@ -672,27 +672,33 @@ fn unknown_version_rejected() {
 }
 
 #[test]
-fn mesh_id_round_trips_unicode_name() {
+fn mesh_id_round_trips_full_charset_name() {
     let _guard = ::habilis_network_test_tracing::init();
-    let name = MeshName::try_new("café-日本-🎉").expect("the literal name is a valid mesh name");
+    // Security assessment E1/H1: a mesh name is an ASCII allow-list, so this
+    // exercises the charset's own breadth (letters, digits, path separators,
+    // RFC 3986 URL punctuation) rather than a non-ASCII script, which
+    // `a_non_ascii_script_is_forbidden_in_a_mesh_name` now covers instead.
+    let name = MeshName::try_new("a-_.~:/?[]@!$&'()*+,;=%\\b")
+        .expect("the literal name is a valid mesh name");
     let mesh = Mesh::try_new(dummy_seed(), name.clone(), MeshConfig::loopback())
         .expect("the fixture seed, name and loopback config form a valid mesh");
     let decoded: LockedMesh = mesh.to_string().parse().expect("decode failed");
     assert_eq!(
         decoded.name(),
         &name,
-        "a unicode name survives a round trip"
+        "a name using the full allowed charset survives a round trip"
     );
 }
 
 #[test]
-fn mesh_id_round_trips_max_byte_name() {
+fn mesh_id_round_trips_max_char_name() {
     let _guard = ::habilis_network_test_tracing::init();
-    // 32 four-byte scalars = 128 bytes = the most the 1-byte name
-    // length field can carry; exercises the encode/decode upper edge.
-    let name = MeshName::try_new(&"🎉".repeat(32))
-        .expect("the literal repeated name is a valid mesh name");
-    assert_eq!(name.as_bytes().len(), 128, "the largest name is 128 bytes");
+    // 32 ASCII scalars = 32 bytes = the most `MAX_CHARS` allows (security
+    // assessment E1/H1 narrowed the charset to ASCII, so a scalar is always
+    // one byte; the 1-byte wire length field still has headroom to spare).
+    let name =
+        MeshName::try_new(&"a".repeat(32)).expect("the literal repeated name is a valid mesh name");
+    assert_eq!(name.as_bytes().len(), 32, "the largest name is 32 bytes");
     let mesh = Mesh::try_new(dummy_seed(), name.clone(), MeshConfig::public_preset())
         .expect("the fixture seed, name and public config form a valid mesh");
     let decoded: LockedMesh = mesh.to_string().parse().expect("decode failed");

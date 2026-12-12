@@ -182,12 +182,15 @@ A frame also carries `mproof`, a keyed BLAKE3 MAC over the frame's canonical byt
 Only a holder of the mesh id can compute a valid proof for a frame's own content, so a copied tag with no matching proof fails the mesh gate on receive.
 Message wire version 19.0 added the field; an older peer gets a loud `UnsupportedVersion` error instead of a silently-accepted forged frame.
 
+The mesh's display name carried in the id is an ASCII allow-list, not a deny-list (security assessment E1/H1): ASCII letters and digits, the path separators `/ \`, and RFC 3986 URL punctuation other than `< > #`. A non-ASCII script, including a confusable look-alike of another mesh's name, is refused. **Breaking change**: an id encoded by an older build with a non-ASCII name no longer decodes; the seed and the cryptographic identity of the mesh are unaffected (the name is a label, never an input of the seed), so a creator can re-mint the same mesh under an ASCII name.
+
 ### 4.4 Topic meshes
 
 A topic mesh derives its seed from an arbitrary shared string: `SHA256(domain ‖ trimmed string)`.
 The only normalization is a trim.
 Case-folding is platform-dependent and URL paths are case-sensitive, so any stronger normalization breaks convergence across machines.
 Two callers that pass the same string converge with zero coordination.
+The mesh's *display* name is a separate, deterministic function of the same string (`MeshName::sanitize_topic`): a leading URL scheme and, for an http(s) URL, the query/fragment are dropped for readability only (the seed above still hashes the full string), then every run of characters outside the ASCII allow-list becomes a single `-`, capped at 32 characters with the overlong tail marked `...`, falling back to `topic` when nothing valid survives.
 
 ### 4.5 Passwords and invites
 
