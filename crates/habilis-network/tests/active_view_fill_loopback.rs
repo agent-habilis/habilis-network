@@ -19,11 +19,14 @@ use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{self, Inspect, Membership, Request};
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
-use habilis_network::util::tuning::{MIN_MAX_CONNECTIONS, STARVED};
+use habilis_network::util::tuning::{
+    self, MIN_MAX_CONNECTIONS, ROUTER_SHUTDOWN_LOADED, STARVED, Tuning,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use futures_util::future;
 use habilis_network::net::test_relay;
-use std::future;
+use std::future as std_future;
 use tokio::{task, time};
 /// Long enough for a mesh of ten to form and for the alive ticks to fill what the
 /// first grafts missed.
@@ -137,7 +140,7 @@ async fn mesh(count: usize, max_connections: usize) -> (Vec<Member>, task::JoinH
     let (relay, server) = test_relay::spawn_plain().await.expect("local relay");
     let keep = tokio::spawn(async move {
         let _server = server;
-        let forever: future::Pending<()> = future::pending();
+        let forever: std_future::Pending<()> = std_future::pending();
         forever.await;
     });
     let first = Member::create("m0", &relay, max_connections).await;
@@ -177,6 +180,41 @@ async fn until_every_view_holds(
     }
 }
 
+/// The close of an endpoint waits for the closing period of its connections, which a loaded host
+/// stretches past the 8 s of a leave: 2 to 6 of 20 copies of the ten-member test at once failed on
+/// the WARN of that bound. The members of the test leave together, and each leave has the bound of
+/// a loaded host. Production keeps 8 s.
+fn leave_on_a_loaded_host() {
+    tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
+}
+
+/// The closes that ended past the 8 s production bound, from the lifecycle INFO line of
+/// `OwnedEndpoints::close`: printed at the end of the test, so a close that has slowed from 8 s to
+/// 60 s shows in the output of a failing run or of a run with `--nocapture`, even though the longer
+/// bound of the test lets it pass.
+fn report_slow_closes() {
+    let logs = habilis_network_test_tracing::captured_logs();
+    let slow: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("past the production bound"))
+        .collect();
+    println!("closes past the production bound: {}", slow.len());
+    for line in slow {
+        println!("{line}");
+    }
+}
+
+/// All members leave at once. Each leave has its own bound, so one after the other the bounds
+/// add up: ten leaves of a loaded host take minutes where together they take the longest one.
+async fn leave_together(members: Vec<Member>) {
+    future::join_all(
+        members
+            .into_iter()
+            .map(|member| member.membership.node.leave()),
+    )
+    .await;
+}
+
 /// The relay can report that another endpoint connected with the same endpoint id. Measured
 /// cause: 2 or more members re-claim the rendezvous within a few ms after its holder left, the
 /// rival check sheds all but the lowest id in 0.36 to 0.39 s (4 of 5 double claims, 16 members),
@@ -192,8 +230,9 @@ fn allow_double_claim_warn() {
 
 #[test]
 fn a_mesh_of_ten_links_every_member_to_every_other() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        leave_on_a_loaded_host();
         allow_double_claim_warn();
         let (members, keep) = mesh(10, 32).await;
 
@@ -204,9 +243,8 @@ fn a_mesh_of_ten_links_every_member_to_every_other() {
             result.expect_err("the message prints only when is_ok failed")
         );
 
-        for member in members {
-            let _ = member.membership.node.leave().await;
-        }
+        leave_together(members).await;
+        report_slow_closes();
         keep.abort();
     });
 }
@@ -216,8 +254,9 @@ fn a_mesh_of_ten_links_every_member_to_every_other() {
 /// or the holder stays at G - 1 peers forever and, by parity, so does one member more.
 #[test]
 fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        leave_on_a_loaded_host();
         let (members, keep) = mesh(VIEW_CAP + 1, VIEW_CAP).await;
 
         let result = until_every_view_holds(&members, VIEW_CAP, FILL_DEADLINE).await;
@@ -228,9 +267,8 @@ fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too(
             result.expect_err("the message prints only when is_ok failed")
         );
 
-        for member in members {
-            let _ = member.membership.node.leave().await;
-        }
+        leave_together(members).await;
+        report_slow_closes();
         keep.abort();
     });
 }
@@ -252,8 +290,9 @@ fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too(
 #[test]
 #[ignore = "eighteen minutes: the views are sampled"]
 fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        leave_on_a_loaded_host();
         allow_double_claim_warn();
         let (members, keep) = mesh(CHURN_MEMBERS, VIEW_CAP).await;
 
@@ -314,9 +353,8 @@ fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
          at most {MAX_LINK_UPS_PER_MEMBER_PER_MINUTE} allowed"
         );
 
-        for member in members {
-            let _ = member.membership.node.leave().await;
-        }
+        leave_together(members).await;
+        report_slow_closes();
         keep.abort();
     });
 }
@@ -329,8 +367,9 @@ fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
 #[test]
 #[ignore = "eighteen minutes: the views are sampled"]
 fn a_mesh_larger_than_g_plus_one_reaches_g_everywhere_and_the_churn_is_reported() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        leave_on_a_loaded_host();
         allow_double_claim_warn();
         let (members, keep) = mesh(STABLE_MEMBERS, VIEW_CAP).await;
 
@@ -381,9 +420,8 @@ fn a_mesh_larger_than_g_plus_one_reaches_g_everywhere_and_the_churn_is_reported(
             "fewer than half of the samples had a view at G: {at_cap} of {samples}"
         );
 
-        for member in members {
-            let _ = member.membership.node.leave().await;
-        }
+        leave_together(members).await;
+        report_slow_closes();
         keep.abort();
     });
 }

@@ -243,8 +243,14 @@ fn a_beacon_returns_to_rung_0_in_place_and_a_joiner_meshes_with_it() {
         let alice_nick = Nickname::try_new("alice").expect("valid");
         let alice_ok = alice_saw.wait_for(&bob_nick, Duration::from_secs(75)).await;
         let bob_ok = bob_saw.wait_for(&alice_nick, Duration::from_secs(75)).await;
-        let _ = alice.leave().await;
+        // Bob leaves first and alice, who holds the beacon, last. If the holder left first, bob
+        // would claim the rendezvous while the relay still held the connection of the holder's
+        // closing endpoint, and the relay would tell that connection "Another endpoint connected
+        // with the same endpoint id": a WARN of the handover (4 of 24 runs, 12 at once). The test
+        // makes no assertion on the handover. The tracing guard still fails the test on that WARN,
+        // which is not allowed, so the order keeps it from happening.
         let _ = bob.leave().await;
+        let _ = alice.leave().await;
 
         assert!(moved, "the beacon never returned to rung 0 in place");
         assert_eq!(claims_after, claims, "the return claimed a new beacon");
