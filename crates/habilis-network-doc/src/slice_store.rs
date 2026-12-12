@@ -2846,7 +2846,7 @@ mod tests {
         let typical = super::frame_overhead(
             Channel::Meta,
             &MeshId::from("test"),
-            &nickname_with_quotes(9, 0),
+            &nickname_of_emoji_and_ascii(9, 0),
         );
         assert!(
             sealed(typical).body_len(&key(1), card.clone()).is_ok(),
@@ -3468,10 +3468,12 @@ mod tests {
         }
     }
 
-    /// A nickname of `emoji` four-byte characters and `quotes` quote characters. Each quote is one byte in
-    /// the nickname, and two bytes on the wire, where JSON escapes it.
-    fn nickname_with_quotes(emoji: usize, quotes: usize) -> Nickname {
-        let text = format!("{}{}", "\u{1F600}".repeat(emoji), "\"".repeat(quotes));
+    /// A nickname of `emoji` four-byte characters and `ascii` one-byte characters. A quote or a
+    /// backslash would cost more per character (JSON escapes each to two bytes), but a nickname
+    /// can no longer hold either (H2 forbids every shell metacharacter), so the worst per-character
+    /// cost left is a four-byte emoji with no escaping.
+    fn nickname_of_emoji_and_ascii(emoji: usize, ascii: usize) -> Nickname {
+        let text = format!("{}{}", "\u{1F600}".repeat(emoji), "a".repeat(ascii));
         Nickname::try_new(&text).expect("a nickname of 1 to 32 characters")
     }
 
@@ -3484,7 +3486,7 @@ mod tests {
     #[test]
     fn a_worst_shape_page_frame_is_the_probe_plus_its_rows_exactly() {
         let mesh = MeshId::from("test");
-        let nickname = nickname_with_quotes(9, 0);
+        let nickname = nickname_of_emoji_and_ascii(9, 0);
         let overhead = super::page_frame_overhead(&mesh, &nickname);
         let sorted: Vec<DigestEntry> = (0..999u64 * 16 + 2)
             .map(|index| {
@@ -3522,13 +3524,15 @@ mod tests {
         }
     }
 
-    /// The largest local draft that the cap takes, on each channel, with a nickname of 32 quotes, is a
-    /// signed channel event that serializes. The cap is the limit of the body, so a frame that does not
-    /// serialize at the cap is a draft that the store took and the wire refuses.
+    /// The largest local draft that the cap takes, on each channel, with a nickname of 32 emoji
+    /// (the worst per-character byte cost a nickname can hold, see
+    /// [`nickname_of_emoji_and_ascii`]), is a signed channel event that serializes. The cap is the
+    /// limit of the body, so a frame that does not serialize at the cap is a draft that the store
+    /// took and the wire refuses.
     #[test]
-    fn a_draft_at_the_cap_serializes_on_both_channels_with_quotes() {
+    fn a_draft_at_the_cap_serializes_on_both_channels_with_the_worst_nickname() {
         let mesh = MeshId::from("test");
-        let nickname = nickname_with_quotes(0, 32);
+        let nickname = nickname_of_emoji_and_ascii(32, 0);
         for channel in [Channel::Meta, Channel::State] {
             let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(1), 256, 5);
             let draft_of = |len: usize| {
@@ -3558,22 +3562,22 @@ mod tests {
             let frame = signed.serialize();
             assert!(
                 frame.is_ok(),
-                "a draft at the cap on {channel:?} with 32 quotes does not serialize: {:?}",
+                "a draft at the cap on {channel:?} with the worst nickname does not serialize: {:?}",
                 frame.err()
             );
         }
     }
 
-    /// Every page of both channels fits one frame at every nickname that holds quote characters. The quote
-    /// is escaped in the JSON, so its frame is longer than its raw byte count. The sweep takes the most
-    /// characters that fit 32 with each count of quotes, at both mesh ids.
+    /// Every page of both channels fits one frame at every mix of emoji and ascii characters in a
+    /// nickname: the sweep exercises every ratio of the two byte widths a nickname can hold, at
+    /// both mesh ids, so the overhead probe is shown to generalize beyond the pure-emoji worst case.
     #[test]
-    fn every_page_on_both_channels_fits_for_a_nickname_with_quotes() {
+    fn every_page_on_both_channels_fits_for_every_nickname_byte_shape() {
         let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(1), 256, 5);
         let meshes = [MeshId::from("test"), longest_mesh_id()];
         for mesh in &meshes {
-            for quotes in 0..=32 {
-                let nickname = nickname_with_quotes(32 - quotes, quotes);
+            for ascii in 0..=32 {
+                let nickname = nickname_of_emoji_and_ascii(32 - ascii, ascii);
                 let page_overhead = super::page_frame_overhead(mesh, &nickname);
                 for channel in [Channel::Meta, Channel::State] {
                     let mut store = SliceStore::new(
@@ -3593,7 +3597,7 @@ mod tests {
                         let size = slice_page_frame(page, channel, mesh, &nickname);
                         assert!(
                             size.as_ref().is_ok_and(|size| *size <= MAX_MESSAGE_SIZE),
-                            "a page on {channel:?} with {quotes} quotes is refused: {size:?}"
+                            "a page on {channel:?} with {ascii} ascii chars in the nickname is refused: {size:?}"
                         );
                     }
                 }
@@ -3645,7 +3649,7 @@ mod tests {
     /// A store that no probe sized still leaves room for a page of the worst nickname, at both mesh ids.
     #[test]
     fn the_default_page_overhead_covers_the_probe_at_the_worst_nickname() {
-        let nickname = nickname_with_quotes(0, 32);
+        let nickname = nickname_of_emoji_and_ascii(32, 0);
         for mesh in [MeshId::from("test"), longest_mesh_id()] {
             let probe = super::page_frame_overhead(&mesh, &nickname);
             let default =

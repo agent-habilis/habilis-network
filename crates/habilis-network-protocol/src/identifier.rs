@@ -37,12 +37,55 @@ pub(super) fn is_forbidden_mesh_name(ch: char) -> bool {
 }
 
 /// Forbidden in a [`Nickname`](crate::Nickname): the mesh-name rule
-/// plus the path separators `/ \`. A nickname is embedded raw in the per-member
-/// filenames (`<prefix>/<nick>.ipc.sock`, `<nick>.tracing.log`,
-/// `<nick>.state.json`), and clients recompute those paths to reach the daemon,
-/// so a path separator would break the socket bind/connect.
+/// plus the path separators `/ \`, the shell metacharacters, and the extra
+/// zero-width scalars ([`is_shell_metachar`], [`is_extra_zero_width`]). A
+/// nickname is embedded raw in the per-member filenames
+/// (`<prefix>/<nick>.ipc.sock`, `<nick>.tracing.log`, `<nick>.state.json`),
+/// and clients recompute those paths to reach the daemon, so a path
+/// separator would break the socket bind/connect. Unlike a `MeshName`,
+/// a nickname is never a URL, so there is no RFC 3986 charset to keep: the
+/// shell metacharacters are forbidden outright.
 pub(super) fn is_forbidden(ch: char) -> bool {
-    is_forbidden_mesh_name(ch) || matches!(ch, '/' | '\\')
+    is_forbidden_mesh_name(ch)
+        || matches!(ch, '/' | '\\')
+        || is_shell_metachar(ch)
+        || is_extra_zero_width(ch)
+}
+
+/// Characters a shell gives syntactic meaning to: expansion (`$`), grouping
+/// (`( ) { }`), command separation (`; | &`), quoting (`"`, `'`, a
+/// backtick), globbing (`* ?`), history/negation (`! ~`), and assignment
+/// (`=`). A nickname that
+/// a script embeds unescaped in a command line must not be mistaken for any
+/// of this.
+fn is_shell_metachar(ch: char) -> bool {
+    matches!(
+        ch,
+        '$' | '('
+            | ')'
+            | ';'
+            | '|'
+            | '&'
+            | '"'
+            | '\''
+            | '{'
+            | '}'
+            | '`'
+            | '*'
+            | '?'
+            | '!'
+            | '~'
+            | '='
+    )
+}
+
+/// Zero-width scalars with no joining role, unlike ZWJ/ZWNJ
+/// (U+200C/U+200D), which stay allowed for emoji sequences: zero width
+/// space (U+200B), word joiner (U+2060), and zero width no-break space /
+/// BOM (U+FEFF). Left unchecked, one of these can hide a forbidden
+/// character inside what displays as a plain nickname.
+fn is_extra_zero_width(ch: char) -> bool {
+    matches!(ch, '\u{200B}' | '\u{2060}' | '\u{FEFF}')
 }
 
 /// The Unicode `Bidi_Control` set: invisible scalars that reorder

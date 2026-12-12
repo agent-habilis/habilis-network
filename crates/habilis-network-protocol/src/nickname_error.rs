@@ -187,7 +187,8 @@ mod tests {
             "日本語",   // CJK
             "agent-💬", // emoji
             "👨‍👩‍👧",       // ZWJ emoji sequence
-            "alice!",   // punctuation symbol
+            "alice.bot", // punctuation symbol (dot; shell metacharacters are forbidden, see
+                        // `rejects_shell_metacharacters_and_extra_zero_width_chars`)
         ] {
             Nickname::try_new(ok).unwrap_or_else(|_| panic!("expected {ok} to validate"));
         }
@@ -272,6 +273,38 @@ mod tests {
             Nickname::try_new("a#b").is_err(),
             "a hash sign in a nickname is refused"
         ); // reserved for #mesh
+    }
+
+    #[test]
+    fn rejects_shell_metacharacters_and_extra_zero_width_chars() {
+        let _guard = ::habilis_network_test_tracing::init();
+        // A nickname is embedded raw in a filename (`<nick>.ipc.sock`,
+        // `<nick>.tracing.log`) and surfaced in `--output json` and the
+        // display conventions; a shell metacharacter in it must never be
+        // mistaken for shell syntax by a script that builds a command line
+        // from one.
+        for ch in [
+            '$', '(', ')', ';', '|', '&', '"', '\'', '{', '}', '`', '*', '?', '!', '~', '=',
+        ] {
+            let candidate = format!("a{ch}b");
+            assert!(
+                Nickname::try_new(&candidate).is_err(),
+                "a nickname with the shell metacharacter {ch:?} must be refused"
+            );
+        }
+        // Zero-width scalars with no joining role (unlike ZWJ/ZWNJ, kept for
+        // emoji sequences) can hide a shell metacharacter inside what looks
+        // like a plain nickname.
+        for ch in ['\u{200B}', '\u{2060}', '\u{FEFF}'] {
+            let candidate = format!("a{ch}b");
+            assert!(
+                Nickname::try_new(&candidate).is_err(),
+                "a nickname with the zero-width scalar {ch:?} must be refused"
+            );
+        }
+        // Emoji ZWJ sequences still validate: the hardening targets only the
+        // shell metacharacters and the extra zero-width scalars above.
+        Nickname::try_new("👨\u{200D}👩\u{200D}👧").expect("a ZWJ emoji sequence stays valid");
     }
 
     #[test]
