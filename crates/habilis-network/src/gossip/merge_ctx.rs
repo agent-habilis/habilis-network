@@ -276,7 +276,9 @@ pub async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
 
 /// Start an RTT round: arm it and broadcast the first probe. The event loop sends the second probe
 /// at the middle of the window (`send_second_probe`); the round ends at its deadline and reports
-/// the first pong of each peer. This is the one place that starts a round.
+/// the first pong of each peer. This is the one place that starts a round. If a round is in
+/// flight, the call joins it and sends no probe: `response` gets the rows of that round, and the
+/// round is reported once.
 ///
 /// # Examples
 ///
@@ -295,6 +297,10 @@ pub async fn start_ping_round(
     context: &HandlerCtx<'_>,
     response: Option<oneshot::Sender<Vec<(Nickname, u64)>>>,
 ) {
+    if let Some(round) = state.ping_round.as_mut() {
+        round.join(response);
+        return;
+    }
     let now = n0future_Instant::now();
     let window = tuning::ping_window();
     let probe = Message::new_ping(context.mesh, context.author).sign(context.identity);

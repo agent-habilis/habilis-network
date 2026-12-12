@@ -2696,7 +2696,7 @@ impl EventLoopState {
         self.mint_mesh.as_ref()
     }
 
-    /// Arm a ping round, replacing any already in flight.
+    /// Arm a ping round. No round is in flight: `start_ping_round` joins a round in flight.
     pub(crate) fn arm_ping_round(&mut self, round: PingRound) {
         self.ping_round = Some(Box::new(round));
     }

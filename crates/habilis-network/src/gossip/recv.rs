@@ -2254,6 +2254,7 @@ mod first_contact_tests {
         ChannelEvent, Gated, SliceIngest, dispatch_channel, dispatch_infra, gate_and_decrypt,
         handle_gossip_event, ingest, maybe_push_inbound, pong_for, promote_pending,
     };
+    use crate::daemon::event_loop;
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{EventLoopState, PingRound};
     use crate::gossip::app::{AppClass, AppFrameError, InboundApp, NodeApp};
@@ -2273,6 +2274,7 @@ mod first_contact_tests {
         DIGEST_PULL_TTL, DIGEST_PULLS_OPEN, DIGEST_SERVES_PER_WINDOW, DIGEST_SETTLE,
         DIGEST_SETTLE_JITTER,
     };
+    use tokio::sync::oneshot;
 
     use crate::daemon::state::DirectState;
     /// Gives the state a channel for the messages of the directed sends, as the loop does.
@@ -3359,6 +3361,43 @@ mod first_contact_tests {
                 state.proofs.deferred_len(),
                 0,
                 "nothing waits: the one asked is out, and the old one expired"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A ping that starts while a round is in flight joins that round: it sends no probe of its
+    /// own, and each caller gets the rows when the round is finalized.
+    #[test]
+    fn a_ping_that_starts_in_a_round_in_flight_joins_it_and_each_caller_gets_the_rows() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let (first, mut first_rows) = oneshot::channel();
+            let (second, mut second_rows) = oneshot::channel();
+
+            gossip::start_ping_round(&mut state, &context, Some(first)).await;
+            let deadline = state.ping_round.as_ref().map(|round| round.deadline);
+            gossip::start_ping_round(&mut state, &context, Some(second)).await;
+            let round = state.ping_round.as_ref().expect("a round in flight");
+            assert_eq!(round.probes.len(), 1, "the second ping sent its own probe");
+            assert_eq!(
+                Some(round.deadline),
+                deadline,
+                "the round got a new deadline"
+            );
+
+            event_loop::finalize_ping_round(&mut state, &node.sink);
+            assert_eq!(
+                first_rows.try_recv(),
+                Ok(Vec::new()),
+                "the caller that started the round got no answer"
+            );
+            assert_eq!(
+                second_rows.try_recv(),
+                Ok(Vec::new()),
+                "the caller that joined the round got no answer"
             );
             node.endpoint.close().await;
         });

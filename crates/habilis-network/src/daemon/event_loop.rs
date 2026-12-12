@@ -1020,9 +1020,12 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         webrtc::rendezvous::offer_rendezvous_off_tick(&mut self.state, &context);
     }
 
-    /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
-    /// run asked for it. An error ends the run as it returns.
+    /// Finalizes the ping round in flight, releases the beacon and the endpoints that the loop
+    /// owns, then exits the process when the run asked for it. An error ends the run as it returns.
     async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+        // No deadline fires after the loop: the round in flight ends here, so its callers get the
+        // pongs that it has.
+        finalize_ping_round(&mut self.state, self.parts.sink);
         release_rendezvous(
             &mut self.rendezvous,
             &mut self.rival_probe,
@@ -2094,9 +2097,9 @@ fn underlay_slot_freed_of(_state: &EventLoopState) -> Arc<Notify> {
     Arc::new(Notify::new())
 }
 
-/// Build and emit the `ping_report` for the elapsed round, then clear
+/// Build and emit the `ping_report` for the round in flight, then clear
 /// it. RTT is each pong's local arrival minus the probe broadcast time.
-fn finalize_ping_round(state: &mut EventLoopState, sink: &dyn NodeSink) {
+pub(crate) fn finalize_ping_round(state: &mut EventLoopState, sink: &dyn NodeSink) {
     let Some(round) = state.ping_round.take() else {
         return;
     };
@@ -2114,10 +2117,10 @@ fn finalize_ping_round(state: &mut EventLoopState, sink: &dyn NodeSink) {
         let by_nickname = left.0.as_str().cmp(right.0.as_str());
         by_nickname.then(left.1.cmp(&right.1))
     });
-    // The in-process `ping` request waits on this channel (no event stream to
-    // read the report from); the CLI/IPC path leaves it unset and consumes the
-    // `ping_report` event below instead.
-    if let Some(response) = round.response {
+    // Each in-process `ping` request waits on its channel (no event stream to
+    // read the report from); the CLI/IPC path consumes the `ping_report` event
+    // below instead.
+    for response in round.responses {
         let _ = response.send(peers.clone());
     }
     // `known` must never be less than the number that responded: a peer can
