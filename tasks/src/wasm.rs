@@ -54,6 +54,12 @@ fn check_disallowed_list(sh: &Shell) -> TaskOutcome {
         probe.join("clippy.toml"),
         "disallowed-methods = [{ path = \"tokio::time::sleeeep\" }]\n",
     )?;
+    // One clean, before the probe: it makes sure the crate is linted, so the probe sees the
+    // warning even when an earlier row left the crate fresh. The run after it needs none, because
+    // clippy tracks `CLIPPY_CONF_DIR`: a run with another config dir lints the crate again.
+    cmd!(sh, "cargo clean -p {LIST_CRATE} --target {TARGET}")
+        .quiet()
+        .run()?;
     let probed = clippy_stderr(sh, Some(&probe));
     fs::remove_dir_all(&probe)?;
     if !probed?.contains(UNREACHABLE) {
@@ -78,13 +84,10 @@ fn check_disallowed_list(sh: &Shell) -> TaskOutcome {
     Err("clippy.toml lists a path that names no function".into())
 }
 
-/// What clippy printed on [`LIST_CRATE`], with the config from `config_dir` if there is one. The
-/// crate is cleaned first: clippy prints the warning only when it lints the crate, and a crate
-/// that an earlier row left fresh would not print it.
+/// What clippy printed on [`LIST_CRATE`], with the config from `config_dir` if there is one.
+/// Clippy prints the warning only when it lints the crate, so the caller cleans the crate before
+/// the first run.
 fn clippy_stderr(sh: &Shell, config_dir: Option<&Path>) -> Result<String, Box<dyn Error>> {
-    cmd!(sh, "cargo clean -p {LIST_CRATE} --target {TARGET}")
-        .quiet()
-        .run()?;
     let _config = config_dir.map(|dir| sh.push_env("CLIPPY_CONF_DIR", dir));
     let out = cmd!(
         sh,
