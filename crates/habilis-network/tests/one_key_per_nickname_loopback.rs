@@ -10,8 +10,13 @@
 //! sends again, up to `ROUNDS` times, until one message reaches both holders: the proof that the mesh is up and that
 //! each holder hears the observer. The messages of the two holders must reach nobody under the other
 //! one's name. The 2 holder-to-holder asserts hold with the gate off too, because another layer drops the frames of
-//! an unproven session: they pin the end result between the holders. The observer hears exactly 1 of the 2
-//! holders: the end result of the binding of a nickname to its first key. Turning off the 2 sites of the gate
+//! an unproven session: they pin the end result between the holders. The product admits the first key
+//! before a proof binds the nickname, and ends that session when the proof of the other key arrives
+//! (`proof_exchange.rs:240-243`), so for a moment the observer can hear both. The test waits until the
+//! binding has settled at the observer (a holder raised the held event, and the roster of the observer
+//! holds one `dup` row for `SETTLE_STABLE`), and only then counts: the observer hears exactly 1 of the 2
+//! holders, the end result of the binding of a nickname to one key, and not what it heard in the window.
+//! Turning off the 2 sites of the gate
 //! (the binding of the first proof, and the claim of our own nickname) does not change what the observer
 //! hears, because another layer keeps the second key out as well; the held event is the assert that fails when
 //! those 2 sites are off.
@@ -21,7 +26,7 @@
 use std::time::{Duration, Instant};
 
 use habilis_network::iroh::RelayUrl;
-use habilis_network::membership::{self, Membership, Messaging, Request};
+use habilis_network::membership::{self, Inspect, Membership, Messaging, Request};
 use habilis_network::net::{Bind, test_relay};
 use habilis_network::protocol::Lookup;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -31,6 +36,15 @@ use tokio::time;
 const ROUNDS: usize = 6;
 /// How long the test waits for a message to come, or for a message that must not come.
 const WAIT: Duration = Duration::from_secs(5);
+/// How long the test waits for the binding of the nickname to settle at the observer. The window that
+/// it waits out is the time between the first frame of the first key and the proof of the other key: it
+/// measured about 30 ms in a failing run with 24 copies of this test at once, so this is 2000 times that:
+/// a run that does not settle in a minute has a proof that never arrives, which is a fault and not load.
+const SETTLE_DEADLINE: Duration = Duration::from_secs(60);
+/// How long the roster of the observer must hold the same single holder before the binding counts as
+/// settled: 100 times the window of the failing run, so that a proof that is still on its way
+/// shows as a change of the roster.
+const SETTLE_STABLE: Duration = Duration::from_secs(3);
 
 struct Member {
     membership: Membership,
@@ -119,8 +133,52 @@ async fn arrives(member: &mut Member, text: &str) -> bool {
     false
 }
 
+/// How many rows of the roster of `member` use `nickname`.
+async fn rows_named(member: &Member, nickname: &str) -> usize {
+    let json: String = member
+        .membership
+        .request(|reply| Request::Inspect(Inspect::Peers { reply }))
+        .await
+        .unwrap_or_default();
+    let roster: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+    let rows = roster["peers"].as_array().cloned().unwrap_or_default();
+    rows.iter()
+        .filter(|row| row["nickname"].as_str() == Some(nickname))
+        .count()
+}
+
+/// Whether the binding of the nickname has settled at the observer: a holder raised the held event,
+/// and the roster of the observer holds exactly one `dup` row, unchanged for `SETTLE_STABLE`. Before
+/// that the product allows the first key in, until the proof of the other key binds the name and ends that
+/// session (`ProofExchange::admits`, `proof_exchange.rs:240-243`), so a message heard then proves nothing
+/// about the end state.
+async fn binding_settled(alpha: &mut Member, beta: &mut Member, observer: &Member) -> bool {
+    let started = Instant::now();
+    let mut stable_since: Option<Instant> = None;
+    while started.elapsed() < SETTLE_DEADLINE {
+        alpha.saw("");
+        beta.saw("");
+        let held = alpha
+            .event_lines
+            .iter()
+            .chain(&beta.event_lines)
+            .any(|line| line.contains("is held by another member"));
+        if held && rows_named(observer, "dup").await == 1 {
+            let since = *stable_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= SETTLE_STABLE {
+                return true;
+            }
+        } else {
+            stable_since = None;
+        }
+        time::sleep(Duration::from_millis(250)).await;
+    }
+    false
+}
+
 /// How many of the 2 holders the observer hears: both holders send in each round, and the observer
-/// counts the distinct texts of the first round that reaches it, after `WAIT` more for the other.
+/// counts the distinct texts of the first round that reaches it, after `WAIT` more for the other. Call it
+/// after [`binding_settled`]: the messages are sent after the binding, not in the window before it.
 async fn heard_from_holders(alpha: &mut Member, beta: &mut Member, observer: &mut Member) -> usize {
     for round in 0..ROUNDS {
         let (from_alpha, from_beta) = (
@@ -166,6 +224,9 @@ fn a_second_key_under_a_nickname_is_not_admitted_and_the_two_holders_do_not_see_
                 break;
             }
         }
+        // The count of the holders heard goes after the binding settles, not in the window where the first
+        // key is admitted before the proof of the other key ends it.
+        let settled = binding_settled(&mut alpha, &mut beta, &observer).await;
         // The isolation probes go once the mesh is up: a probe sent before the links exist is lost, and its
         // absence would prove nothing.
         alpha.broadcast("from-alpha").await;
@@ -189,6 +250,10 @@ fn a_second_key_under_a_nickname_is_not_admitted_and_the_two_holders_do_not_see_
         assert!(
             meshed,
             "the observer never reached both holders in {ROUNDS} rounds: the mesh does not work at all"
+        );
+        assert!(
+            settled,
+            "the binding of the nickname did not settle at the observer in {SETTLE_DEADLINE:?}: one `dup` row and the held event"
         );
         assert!(
             !beta_saw_alpha,
