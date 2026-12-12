@@ -47,7 +47,8 @@ use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
     KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,
-    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
+    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNPROVEN_ROSTER_CAP,
+    UNSUPPORTED_VERSION_CAP,
 };
 
 use crate::gossip::lan;
@@ -775,6 +776,11 @@ pub struct EventLoopState {
     /// Last time we broadcast anything. Lets idle daemons suppress
     /// their `Alive` keepalive when they're already chatty.
     pub(crate) last_sent_at: Instant,
+    /// Last time [`greet_new_peer`](crate::gossip::recv) broadcast our `PeerInfo` for a newcomer's
+    /// first frame. A burst of newcomers in one `ALIVE_INTERVAL` window shares one broadcast
+    /// (security assessment E8): each one already learns our address from the single flood, so
+    /// repeating it once per newcomer answers nobody new.
+    pub(crate) last_peer_info_greet: Option<Instant>,
     /// Wall-clock unix seconds when this daemon started — its join
     /// instant. The node still receives & relays older messages
     /// (the backfill keeps the mesh's set uniform), but messages
@@ -1157,6 +1163,7 @@ impl EventLoopState {
             left_keys: Goodbyes::default(),
             surfaced: HashSet::new(),
             last_sent_at: now,
+            last_peer_info_greet: None,
             joined_at: UnixSecs::now(),
             standing: BTreeSet::from([Standing::GossipOpen]),
             rendezvous_flags: BTreeSet::from([RendezvousFlag::AnswersJsep]),
@@ -2165,6 +2172,71 @@ impl EventLoopState {
             .collect();
         for key in &strangers {
             self.docs.release(key);
+        }
+    }
+
+    /// Whether `key` has shown any identity proof of its claimed nickname, active or pending.
+    ///
+    /// Security assessment E8: a proof is self-made, so a holder of the mesh credential can sign
+    /// one for any nickname it likes. "Proven" is not a trust level here, only a bound on the cost
+    /// of a flood of fresh keys, each with its own nickname and no proof at all.
+    fn roster_entry_is_proven(&self, key: &AuthorKey) -> bool {
+        self.names
+            .get(key)
+            .is_some_and(|nickname| self.proofs.proof_for_admission(key, nickname).is_some())
+    }
+
+    /// Removes `key` from the roster to make room, as [`crate::lifecycle::heartbeat::tick_sweep`]'s
+    /// quiet-TTL lapse does: the key can return, so it keeps its name and loses no trust, only its
+    /// roster entry and the slices that [`Self::release_strangers`] would otherwise drop at the
+    /// next sweep.
+    fn evict_for_roster_cap(&mut self, key: AuthorKey) {
+        let was_peer = self.peers.remove(&key);
+        self.quiet.remove(&key);
+        self.quiet_since.remove(&key);
+        self.clock_evidence.quiet_aged.remove(&key);
+        self.clock_evidence.lapsed_quiet.remove(&key);
+        self.clock_evidence.lapsed_quiet.insert(key);
+        if was_peer {
+            self.surfaced.remove(&key);
+            self.write_peer_count();
+        }
+        self.release_strangers();
+    }
+
+    /// Makes room in the roster for `key`, new under `nickname`, before [`lifecycle::observe`]
+    /// admits it. Security assessment E8: a flood of fresh, unproven keys must not grow the
+    /// roster past [`UNPROVEN_ROSTER_CAP`] unproven entries, nor the whole roster (`peers` +
+    /// `quiet`) past [`QUIET_CAP`] (the slice store's own author cap, architecture doc section 8).
+    /// `key` is never refused: the least recently heard entry makes room for it, an unproven one
+    /// first, and the own key is never a victim.
+    pub(crate) fn make_room_for_newcomer(&mut self, key: AuthorKey, nickname: &Nickname) {
+        let own = self.identity.author_key();
+        if key == own || self.peers.contains(&key) || self.quiet.contains(&key) {
+            return;
+        }
+        let incoming_proven = self.proofs.proof_for_admission(&key, nickname).is_some();
+        let others = self.peers.iter().chain(self.quiet.iter());
+        let held_keys = others.filter(|held| **held != own);
+        let entries: Vec<(AuthorKey, bool)> = held_keys
+            .map(|held| (*held, self.roster_entry_is_proven(held)))
+            .collect();
+        let unproven_count = entries.iter().filter(|(_, proven)| !proven).count();
+        let needs_room = entries.len() >= QUIET_CAP
+            || (!incoming_proven && unproven_count >= UNPROVEN_ROSTER_CAP);
+        if !needs_room {
+            return;
+        }
+        let now = Instant::now();
+        let last_heard = |held: &AuthorKey| self.last_seen.get(held).copied().unwrap_or(now);
+        let unproven_entries = entries.iter().filter(|(_, proven)| !proven);
+        let oldest_overall = || entries.iter().min_by_key(|(held, _)| last_heard(held));
+        let victim: Option<AuthorKey> = unproven_entries
+            .min_by_key(|(held, _)| last_heard(held))
+            .or_else(oldest_overall)
+            .map(|(held, _)| *held);
+        if let Some(victim) = victim {
+            self.evict_for_roster_cap(victim);
         }
     }
 

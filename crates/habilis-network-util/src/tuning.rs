@@ -869,6 +869,15 @@ pub const NO_RUNG_REPEAT: Duration = Duration::from_mins(5);
 /// realistic live roster.
 pub const QUIET_CAP: usize = 1024;
 
+/// Max live-or-quiet roster entries that hold no identity proof of their own nickname (security
+/// assessment E8). A proof is self-made: a holder of the mesh credential signs one for any
+/// nickname it likes, so "proven" bounds the cost of a flood of fresh keys, not its trust. The
+/// total roster (`peers` + `quiet`) still has its own ceiling, [`QUIET_CAP`]; this is a sub-cap of
+/// it for the unproven share, well below a realistic live roster, so a flood of unproven sessions
+/// cannot itself grow the roster, let alone the slice store seated behind it, past a small
+/// fraction of either cap.
+pub const UNPROVEN_ROSTER_CAP: usize = 100;
+
 /// Max protocol versions that the loop has named in an error line. A frame that names another
 /// version does not parse, so the key of its sender is not proven: the line is once for each
 /// version. The set takes no version past the cap, and one line says that many are unknown, so a

@@ -21,6 +21,7 @@ use crate::protocol::{
     AuthorKey, Channel, MeshId, Message, MessageKind, Nickname, PresenceSubtype,
 };
 use crate::util::clock::Instant;
+use crate::util::tuning::ALIVE_INTERVAL;
 use crate::{chunk_fetch, lifecycle, lookup};
 use habilis_network_doc::SliceIngest;
 // The timer-driver clock the ping round's deadlines are kept in — distinct from
@@ -1105,6 +1106,9 @@ async fn roster_gate(
     end_displaced_sessions(verified, state, app, context).await;
     let admitted = state.admits_session(verified, context.author);
     if admitted {
+        // E8: a nickname-admitted session that is new to the roster can still need room made for
+        // it, below the roster's own caps — never refused, unlike the nickname gate above.
+        state.make_room_for_newcomer(verified.key(), &verified.author);
         // A pending proof (valid, inactive: its sender was not live when it came) is activated when the sender
         // is admitted and live: it binds the nickname, replaces the older runs of its member, and ends the
         // sessions of other members, before the arrival of the sender is shown. Before the report of a newer run
@@ -1843,9 +1847,18 @@ async fn greet_new_peer(message: &Verified, state: &mut EventLoopState, context:
             subtype: PresenceSubtype::Joined
         }
     ) {
-        tracing::debug!(target: "habilis_network::gossip", author = %message.author, "flooded our address on a new peer's first frame");
-        broadcast_peer_info(state, context).await;
-        state.last_sent_at = Instant::now();
+        // E8: a burst of newcomers (fresh, unproven keys included) shares one broadcast per
+        // ALIVE_INTERVAL, rather than one for each of them: every one of them already learns our
+        // address from the single flood.
+        let coalesced = state
+            .last_peer_info_greet
+            .is_some_and(|last| last.elapsed() < ALIVE_INTERVAL);
+        if !coalesced {
+            tracing::debug!(target: "habilis_network::gossip", author = %message.author, "flooded our address on a new peer's first frame");
+            broadcast_peer_info(state, context).await;
+            state.last_sent_at = Instant::now();
+            state.last_peer_info_greet = Some(state.last_sent_at);
+        }
     }
 }
 
