@@ -50,9 +50,53 @@ async fn bare_gossip_node() -> (Router, Gossip, iroh::Endpoint) {
     (router, gossip, endpoint)
 }
 
+/// `bytes` as lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+/// Neither the mesh id text, nor the raw seed in any of its 3 common encodings, appears
+/// anywhere in `frame`'s raw wire bytes: a wire change that put either in cleartext, even
+/// outside the `mesh` field, would still leak the join credential to the outsider who reads it.
+fn assert_no_mesh_secret_on_the_wire(frame: &[u8], mesh: &Mesh, mesh_seed: &Seed) {
+    let haystack = String::from_utf8_lossy(frame);
+    let mesh_text = mesh.to_string();
+    assert!(
+        !haystack.contains(mesh_text.as_str()),
+        "the mesh id text appeared, verbatim, in the raw wire bytes of a frame"
+    );
+    let raw = mesh_seed.as_bytes();
+    assert!(
+        !bytes_contain(frame, raw),
+        "the raw seed bytes appeared, byte for byte, in the raw wire bytes of a frame"
+    );
+    let seed_hex = hex(raw);
+    assert!(
+        !haystack.to_lowercase().contains(&seed_hex),
+        "the seed appeared hex-encoded in the raw wire bytes of a frame"
+    );
+    let seed_b58 = bs58::encode(raw).into_string();
+    assert!(
+        !haystack.contains(&seed_b58),
+        "the seed appeared base58-encoded in the raw wire bytes of a frame"
+    );
+}
+
+/// Whether `needle` occurs anywhere inside `haystack`, byte for byte.
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
 /// E6: an outsider with only the topic id and one member's address, and no `Mesh` value, joins
 /// the gossip overlay and reads the member's `mesh` field off the wire.
-async fn outsider_reads_the_mesh_field(mesh: &Mesh) -> (String, String) {
+async fn outsider_reads_the_mesh_field(mesh: &Mesh) -> (String, String, Vec<u8>) {
     let mesh_id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
     let topic = proto::TopicId::from_bytes(*mesh.topic_id().as_bytes());
 
@@ -107,7 +151,7 @@ async fn outsider_reads_the_mesh_field(mesh: &Mesh) -> (String, String) {
     member_router.shutdown().await.ok();
     outsider_router.shutdown().await.ok();
 
-    (parsed.mesh.to_string(), mesh.to_string())
+    (parsed.mesh.to_string(), mesh.to_string(), received.to_vec())
 }
 
 fn nick(text: &str) -> Nickname {
@@ -119,14 +163,15 @@ fn nick(text: &str) -> Nickname {
 async fn e6_plain_mesh_outsider_reads_the_full_mesh_id_off_the_wire() {
     let _guard = habilis_network_test_tracing::init();
     let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
+    let mesh_seed = fresh_seed(1);
     let mesh = Mesh::try_new(
-        fresh_seed(1),
+        mesh_seed,
         MeshName::try_new("e6-plain").expect("a name"),
         config,
     )
     .expect("a mesh");
 
-    let (seen, real) = outsider_reads_the_mesh_field(&mesh).await;
+    let (seen, real, wire_bytes) = outsider_reads_the_mesh_field(&mesh).await;
     println!("E6 plain: outsider saw mesh id {seen}");
 
     assert_ne!(
@@ -134,6 +179,7 @@ async fn e6_plain_mesh_outsider_reads_the_full_mesh_id_off_the_wire() {
         "the outsider, with only a topic id and one member's address, read the full mesh id \
          (the join credential) off the wire"
     );
+    assert_no_mesh_secret_on_the_wire(&wire_bytes, &mesh, &mesh_seed);
 }
 
 /// E6, password mesh: a password changes nothing about the `mesh` field.
@@ -141,21 +187,23 @@ async fn e6_plain_mesh_outsider_reads_the_full_mesh_id_off_the_wire() {
 async fn e6_password_mesh_outsider_reads_the_full_mesh_id_off_the_wire() {
     let _guard = habilis_network_test_tracing::init();
     let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
+    let mesh_seed = fresh_seed(2);
     let mut mesh = Mesh::try_new(
-        fresh_seed(2),
+        mesh_seed,
         MeshName::try_new("e6-pw").expect("a name"),
         config,
     )
     .expect("a mesh");
     mesh.set_password(Password::new("secret".to_owned()));
 
-    let (seen, real) = outsider_reads_the_mesh_field(&mesh).await;
+    let (seen, real, wire_bytes) = outsider_reads_the_mesh_field(&mesh).await;
     println!("E6 password: outsider saw mesh id {seen}");
 
     assert_ne!(
         seen, real,
         "a password did not stop the mesh id from leaking off the wire"
     );
+    assert_no_mesh_secret_on_the_wire(&wire_bytes, &mesh, &mesh_seed);
 }
 
 /// E6, invite mesh: the issuer key changes nothing about the `mesh` field either.
@@ -163,19 +211,21 @@ async fn e6_password_mesh_outsider_reads_the_full_mesh_id_off_the_wire() {
 async fn e6_invite_mesh_outsider_reads_the_full_mesh_id_off_the_wire() {
     let _guard = habilis_network_test_tracing::init();
     let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
+    let mesh_seed = fresh_seed(3);
     let mut mesh = Mesh::try_new(
-        fresh_seed(3),
+        mesh_seed,
         MeshName::try_new("e6-invite").expect("a name"),
         config,
     )
     .expect("a mesh");
     mesh.set_invite();
 
-    let (seen, real) = outsider_reads_the_mesh_field(&mesh).await;
+    let (seen, real, wire_bytes) = outsider_reads_the_mesh_field(&mesh).await;
     println!("E6 invite: outsider saw mesh id {seen}");
 
     assert_ne!(
         seen, real,
         "an invite-only mesh still put its full mesh id on the wire in clear"
     );
+    assert_no_mesh_secret_on_the_wire(&wire_bytes, &mesh, &mesh_seed);
 }

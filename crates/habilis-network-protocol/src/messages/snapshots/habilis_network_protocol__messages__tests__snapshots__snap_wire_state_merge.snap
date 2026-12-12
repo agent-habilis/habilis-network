@@ -2,4 +2,4 @@
 source: crates/habilis-network-protocol/src/messages/tests.rs
 expression: wire
 ---
-{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"state","mesh":"5cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127","author":"alice-bot","ts":1700000000,"body":"{\"version\":2,\"value\":{\"turn\":\"b\"}}","ext":{}}
+{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"state","mesh":"5cae8d758ff71d43904f7a9b943181c1c1a62b4248f4bba8d1a48d75c0d4f127","author":"alice-bot","ts":1700000000,"body":"{\"version\":2,\"value\":{\"turn\":\"b\"}}","mproof":"0000000000000000000000000000000000000000000000000000000000000000","ext":{}}

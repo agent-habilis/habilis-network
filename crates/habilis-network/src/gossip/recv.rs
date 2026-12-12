@@ -601,7 +601,7 @@ pub(crate) async fn ingest_from(
     // stops a forged/unsigned message from poisoning the dedup window with a replayed id and
     // suppressing the genuine signed copy. Relayed copies keep their original
     // author's signature, so they verify here too.
-    let verified = match message.verify() {
+    let (verified, canonical) = match message.verify_canonical() {
         Ok(checked) => checked,
         Err(message) => {
             tracing::warn!(target: "habilis_network::gossip", author = %message.author, "dropping message with missing/invalid signature");
@@ -627,6 +627,15 @@ pub(crate) async fn ingest_from(
     // Drop anything not stamped with our own mesh id.
     if verified.mesh != context.mesh.wire_tag() {
         tracing::warn!(target: "habilis_network::gossip", author = %verified.author, "dropping message stamped with a foreign mesh id");
+        return;
+    }
+    // Mesh proof gate: the tag above is a *static* value — anyone who ever subscribed to our
+    // topic (no `MeshId` required, see `docs/mesh-hash.md`) can read it off one signed frame and
+    // copy it, verbatim, into a frame of their own, signed with their own key. `mesh_proof` is a
+    // keyed MAC over these same canonical bytes, under a key only a holder of the real `MeshId`
+    // can derive: a copied tag alone can never reproduce it for *this* frame's content.
+    if !verified.mesh_proof.verify(context.mesh, &canonical) {
+        tracing::warn!(target: "habilis_network::gossip", author = %verified.author, "dropping message with no valid proof of the mesh credential");
         return;
     }
     // Starvation watchdog signal, *before* dedup: even a duplicate
@@ -3545,7 +3554,7 @@ mod first_contact_tests {
             let text = frame.serialize().expect("serialize").into_bytes();
             let old = String::from_utf8(text.to_vec())
                 .expect("a frame is text")
-                .replacen(r#""v":"18.0""#, r#""v":"12.0""#, 1);
+                .replacen(r#""v":"19.0""#, r#""v":"12.0""#, 1);
             assert!(old.contains("12.0"), "the test frame names version 12.0");
 
             ingest(Bytes::from(old.clone()), &mut state, &mut app, &context).await;
@@ -3769,7 +3778,7 @@ mod first_contact_tests {
             let wire: Bytes = frame.serialize().expect("serialize").into_bytes();
             let text = String::from_utf8(wire.to_vec()).expect("a frame is text");
             let version = format!(r"\u0007\u001b[31m{}", "x".repeat(500));
-            let hostile = text.replacen(r#""v":"18.0""#, &format!(r#""v":"{version}""#), 1);
+            let hostile = text.replacen(r#""v":"19.0""#, &format!(r#""v":"{version}""#), 1);
 
             ingest(Bytes::from(hostile), &mut state, &mut app, &context).await;
 
@@ -3826,7 +3835,7 @@ mod first_contact_tests {
 
             // Two passes over `cap + 1` versions: an evicting set names every frame of both.
             for version in (0..=cap).chain(0..=cap) {
-                let other = text.replacen(r#""v":"18.0""#, &format!(r#""v":"v{version}""#), 1);
+                let other = text.replacen(r#""v":"19.0""#, &format!(r#""v":"v{version}""#), 1);
                 ingest(Bytes::from(other), &mut state, &mut app, &context).await;
             }
 
@@ -5792,7 +5801,7 @@ mod first_contact_tests {
         });
     }
 
-    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 18.0 is not released,
+    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 19.0 is not released,
     /// so the seal key is part of the body. The literal below is the body before the seal key: an
     /// address and a proof. The frame is signed and its address is good, and the receiver still
     /// refuses it: no endpoint, no proof, no key.
@@ -11251,6 +11260,47 @@ mod dedup_counter_tests {
                      replaced that key's remembered address"
                 );
             });
+        }
+
+        /// E6: the `mesh` tag is a static value, readable off one wire frame by anyone on the
+        /// topic (see the `e6_*` tests of `tests/security_assessment.rs`); copying it into a
+        /// frame of one's own, signed with one's own key, must not be enough to pass the mesh
+        /// gate. Mallory has no credential of the real "test" mesh at all, only a throwaway
+        /// mesh of her own, used solely to get a `Message` to build; she then overwrites its
+        /// `mesh` field with the copied tag before signing, exactly as an outsider who sniffed
+        /// one frame would.
+        #[test]
+        fn e6_a_frame_with_the_real_tag_but_no_mesh_proof_is_not_delivered() {
+            let state = fresh_state();
+            let mallory = Identity::generate();
+            let decoy = MeshId::from("mallory-has-no-real-mesh-credential");
+            let params = AppFrameParams::new(
+                AppTag::try_new("plain_tag").expect("tag"),
+                None,
+                None,
+                text("forged"),
+            );
+            let mut frame = Message::new_app(&decoy, &nick("mallory"), params);
+            frame.mesh = MeshId::from("test").wire_tag();
+            let signed = frame.sign(&mallory);
+            let forged = signed.serialize().expect("serialize").into_bytes();
+
+            let (_, delivered) = run(
+                state,
+                vec![forged],
+                &SilentSink,
+                &[(
+                    "habilis_network::gossip",
+                    "dropping message with no valid proof of the mesh credential",
+                )],
+            );
+            println!("E6 delivered: {delivered:?}");
+
+            assert!(
+                delivered.is_empty(),
+                "a frame stamped with the real mesh tag, but signed by an outsider with no \
+                 proof of the mesh credential, was delivered to the app"
+            );
         }
     }
 }

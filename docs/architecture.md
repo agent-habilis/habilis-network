@@ -176,7 +176,11 @@ The mesh id is a bare Base58Check string, called the **join id** in user-facing 
 The decoded wire format is: one version byte, the 32-byte seed, the name length and name, the configuration length and configuration.
 No peer address is ever stored, so the mesh is creator-independent.
 The id carries the seed, so the id **is** the bearer credential.
-For this reason the logs print the derived topic id and never the mesh id.
+For this reason the logs print the derived topic id and never the mesh id, and a frame on the wire carries only the fixed-size `mesh` tag (`MeshId::wire_tag`), a one-way hash of the id, never the id itself.
+The tag alone is a static value: anyone on the gossip topic reads it off one frame and copies it, verbatim, into a frame of their own.
+A frame also carries `mproof`, a keyed BLAKE3 MAC over the frame's canonical bytes, under a key derived from the real mesh id and never from the tag.
+Only a holder of the mesh id can compute a valid proof for a frame's own content, so a copied tag with no matching proof fails the mesh gate on receive.
+Message wire version 19.0 added the field; an older peer gets a loud `UnsupportedVersion` error instead of a silently-accepted forged frame.
 
 ### 4.4 Topic meshes
 
@@ -201,6 +205,7 @@ A fresh ephemeral X25519 key agrees with the static key of the recipient, and Ch
 The ephemeral key gives forward secrecy.
 Sender authenticity comes from the Ed25519 signature of the frame, which covers the ciphertext.
 The seal's associated data also binds the sender's key, so a ciphertext copied into a frame signed by another key fails to open: the plaintext cannot be re-attributed to a different sender.
+This is envelope version `x25519-chacha20poly1305/2`; an older peer, computing the prior (label-only) associated data, gets a loud version mismatch instead of a silent AEAD failure.
 A relay forwards the frame and can verify the signature, but it cannot open the body.
 The app decides by tag which directed bodies are sealed, through `NodeApp::seals`.
 The engine seals such a body in `app_frame`, before it signs, and the receiver opens it by the same rule.
@@ -702,7 +707,7 @@ On a passworded mesh the body is sealed with the channel key, and the store open
 Authenticity is the job of the engine.
 
 The store has four caps:
-- A slice and its frame must fit the wire limit, `MAX_MESSAGE_SIZE` (3840 bytes). The cap of a body is that limit minus the frame overhead of the session, which holds the envelope, the mesh tag (a fixed 32 bytes; the wire never carries the mesh id itself) and the nickname. A value that does not fit is not refused: the engine cuts it into chunks, and the slice holds a pointer to them (section 8.3).
+- A slice and its frame must fit the wire limit, `MAX_MESSAGE_SIZE` (3840 bytes). The cap of a body is that limit minus the frame overhead of the session, which holds the envelope, the mesh tag (a fixed 32 bytes; the wire never carries the mesh id itself), the mesh proof (a fixed 32-byte MAC, see section 4.3) and the nickname. A value that does not fit is not refused: the engine cuts it into chunks, and the slice holds a pointer to them (section 8.3).
 - The encoded value of a slice is 1 MiB at most (`SLICE_VALUE_MAX_BYTES`), on both channels. The cap applies to the whole value after the merge, so a patch that makes the value larger than the cap is refused, and a shrink, a replace and a tombstone always work. The refusal is the error `ValueTooLarge`, and its text says to store the data as a blob and to put the ticket in the value.
 - The encoded value of a slice has 32768 structure units at most (`SLICE_VALUE_UNITS_MAX`), on both channels. A unit is one `{`, `[` or `,` outside a string, so a document has at most one node more than it has units. The byte cap does not bound the memory of the parsed value: nested small objects take up to 97 times their encoded size, and the parsed value takes up to 486 bytes for each unit. This cap holds one value to about 13 MB (12 times the byte cap). Like the byte cap, it applies to the whole value after the merge, and the refusal is the error `ValueTooComplex`, with the same advice. The cap is a constant, not a setting of the store: every member must refuse the same pointers, and a change of it needs a bump of the wire version (`messages::VERSION`).
 - A channel holds 1024 authors at most. This is the cap of the live roster.

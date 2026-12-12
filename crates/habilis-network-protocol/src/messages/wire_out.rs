@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::{Message, MessageBody, MessageId, MessageKind, Shard};
 use crate::identity;
-use crate::meshes::MeshTag;
+use crate::meshes::{MeshProof, MeshTag};
 use crate::nickname_error::Nickname;
 
 /// A [`Message`] as the wire has it, written. The field order is the order of the JSON text.
@@ -28,6 +28,8 @@ pub(super) struct WireOut<'message> {
     signature: Option<HexOut<'message>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shard: &'message Option<Shard>,
+    #[serde(rename = "mproof")]
+    mesh_proof: &'message MeshProof,
     ext: &'message serde_json::Value,
 }
 
@@ -70,6 +72,7 @@ impl Serialize for Wire<'_> {
             pubkey,
             signature: sig_bytes.as_ref().map(|bytes| HexOut(bytes)),
             shard: &message.shard,
+            mesh_proof: &message.mesh_proof,
             ext: &message.ext,
         }
         .serialize(serializer)

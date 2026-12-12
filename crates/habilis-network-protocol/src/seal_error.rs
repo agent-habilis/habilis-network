@@ -48,8 +48,10 @@ fn seal_aad(sender: &AuthorKey) -> [u8; SEAL_LABEL.len() + 32] {
 /// label), so this only pins the construction version.
 const SYM_AAD: &[u8] = b"habilis-mesh/sym/v1";
 
-/// Envelope construction tag — bumped only on a breaking crypto change.
-const ENVELOPE_VERSION: &str = "x25519-chacha20poly1305/1";
+/// Envelope construction tag — bumped only on a breaking crypto change. `/2` binds the AAD to the
+/// sender's key (see [`seal_aad`]); an old peer computing the old (label-only) AAD cannot open a
+/// `/2` envelope, and this tag makes that a loud version mismatch instead of a silent AEAD failure.
+const ENVELOPE_VERSION: &str = "x25519-chacha20poly1305/2";
 
 /// A sealed payload: the ephemeral X25519 public key, the AEAD nonce, and the
 /// ciphertext (with the 16-byte Poly1305 tag appended by the AEAD).
@@ -564,10 +566,10 @@ mod tests {
         let (secret, _public) = keypair(1);
         let body = crate::MessageBody::try_new(
             concat!(
-                r#"{"v":"x25519-chacha20poly1305/1","#,
-                r#""epk":"EuHtd9yCn95edmJqLKFeyXeoPw9nPzp1HTwdJEWEw9YL","#,
-                r#""n":"AtaLN3mCmEyUj5ur","#,
-                r#""ct":"79cUk28wvxuqaGBndLf5927gRbiTXuUAaSgPKp2Sho86SQcf1iSKCvX9h5CdMhYBSVeAxNNVYuCVe"}"#,
+                r#"{"v":"x25519-chacha20poly1305/2","#,
+                r#""epk":"64nFEYg36KzBAoaWyotZvjxEhQFg3DofWUsWdksqF62W","#,
+                r#""n":"5iHLWGkJQnnXLZvDq","#,
+                r#""ct":"4avgvNhQA4LQTfSS13tVoW9uJFqtgkUoRx5r3VixzNHEDmffePmJuDFwbWbhG5nY2zbia93Y8eZGs"}"#,
             ),
         )
         .expect("the JSON built in this test is a valid message body");

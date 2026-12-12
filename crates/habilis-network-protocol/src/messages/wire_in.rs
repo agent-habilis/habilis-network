@@ -4,7 +4,7 @@ use habilis_network_util::unix_secs::UnixSecs;
 use serde::Deserialize;
 
 use super::{Message, MessageBody, MessageId, MessageKind, Shard, Signer, default_ext};
-use crate::meshes::MeshTag;
+use crate::meshes::{MeshProof, MeshTag};
 use crate::nickname_error::Nickname;
 use crate::{AuthorKey, identity};
 
@@ -30,6 +30,8 @@ pub(super) struct WireIn {
     pub(super) signature: String,
     #[serde(default)]
     pub(super) shard: Option<Shard>,
+    #[serde(rename = "mproof")]
+    pub(super) mesh_proof: MeshProof,
     #[serde(default = "default_ext")]
     pub(super) ext: serde_json::Value,
 }
@@ -80,6 +82,8 @@ impl TryFrom<WireIn> for Message {
             body: wire.body,
             signer,
             shard: wire.shard,
+            mesh_proof: wire.mesh_proof,
+            proof_mesh: None,
             ext: wire.ext,
         })
     }

@@ -118,7 +118,7 @@ fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
 /// so the mesh id's own length no longer moves this; a test pins it against the probe at both a
 /// short and the longest real mesh id. Pass it to [`SliceStore::new`] only where no probe of the
 /// session is possible.
-const WORST_FRAME_OVERHEAD: usize = 531;
+const WORST_FRAME_OVERHEAD: usize = 607;
 
 /// The frame overhead of the worst case: the longest nickname (the mesh id's own length does not
 /// move it). Use it only where no probe is possible, because it is larger than most sessions need.
@@ -2838,19 +2838,19 @@ mod tests {
             SliceStore::new(Channel::Meta, SliceLimits::default(), overhead)
                 .with_key(Some(SymmetricKey::from([3u8; 32])))
         };
-        // The wire `mesh` field is now a fixed-size tag, so the gap between a typical and the
-        // worst-case overhead is only the nickname length (measured: 438 vs. 531 bytes) — far
-        // narrower than before the fix. 2350 bytes is the measured window that still fits one
+        // The wire `mesh` field is a fixed-size tag, so the gap between a typical and the
+        // worst-case overhead is only the nickname length (measured: 514 vs. 607 bytes) — far
+        // narrower than before that fix. 2300 bytes is the measured window that still fits one
         // and not the other.
-        let card = object(json!({"card": "x".repeat(2350)}));
         let typical = super::frame_overhead(
             Channel::Meta,
             &MeshId::from("test"),
             &nickname_of_emoji_and_ascii(9, 0),
         );
+        let card = object(json!({"card": "x".repeat(2300)}));
         assert!(
             sealed(typical).body_len(&key(1), card.clone()).is_ok(),
-            "a card of about 2.35 KB fits the frame of a session with a typical mesh id and nickname"
+            "a card of about 2.3 KB fits the frame of a session with a typical mesh id and nickname"
         );
         assert!(
             matches!(
