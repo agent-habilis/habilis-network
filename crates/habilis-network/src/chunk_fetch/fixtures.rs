@@ -103,7 +103,7 @@ fn ingest_body(state: &mut EventLoopState, peer: &Identity, body: MessageBody, v
     assert_eq!(
         state
             .docs
-            .ingest(Channel::State, &frame, true, Instant::now()),
+            .ingest(Channel::State, &frame, true, Instant::now(), |_| true),
         SliceIngest::Applied,
         "the slice of version {version} must apply"
     );

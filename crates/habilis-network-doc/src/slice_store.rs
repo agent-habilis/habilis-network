@@ -811,12 +811,19 @@ impl SliceStore {
     /// The key is the frame's author, so a frame only ever writes its own slice. A `live` frame
     /// that carries a new version spends one token of its author. A resend, with `live` false,
     /// never spends one. No caller sends a resend yet.
+    ///
+    /// The store is roster-blind: `is_live` is the caller's answer to "does a live roster member
+    /// still hold this key", asked only of the keys already seated when a new author arrives at a
+    /// full store. A new author takes the seat of the least recently written seat that `is_live`
+    /// refuses (a flood of keys that have since left the roster); when every seat is live, the new
+    /// author is refused (security assessment E8, E9).
     pub fn ingest(
         &mut self,
         frame: &Verified,
         // True for a live broadcast, false for a resend (no caller yet).
         live: bool,
         now: Instant,
+        is_live: impl Fn(&AuthorKey) -> bool,
     ) -> SliceIngest {
         let (version, value) = match self.read(frame) {
             Ok(read) => read,
@@ -838,9 +845,18 @@ impl SliceStore {
             },
         };
         if !self.slices.contains_key(&key) && self.slices.len() >= self.limits.max_authors {
-            return SliceIngest::Refused(SliceError::TooManyAuthors {
-                limit: self.limits.max_authors,
-            });
+            let not_live = self.slices.iter().filter(|(seat, _)| !is_live(seat));
+            let victim: Option<AuthorKey> = not_live
+                .min_by_key(|(_, slice)| slice.since)
+                .map(|(seat, _)| *seat);
+            match victim {
+                Some(seat) => self.release(&seat),
+                None => {
+                    return SliceIngest::Refused(SliceError::TooManyAuthors {
+                        limit: self.limits.max_authors,
+                    });
+                }
+            }
         }
         if live && is_new && !self.take_token(&key, now, self.receive_burst()) {
             return SliceIngest::Refused(SliceError::RateLimited);
@@ -1004,7 +1020,7 @@ impl SliceStore {
         if self.version(&key).unwrap_or(0) + 1 != version {
             return Err(SliceError::StaleDraft);
         }
-        match self.ingest(frame, false, now) {
+        match self.ingest(frame, false, now, |_| true) {
             SliceIngest::Applied => {
                 if let Some(value) = resolved {
                     self.resolve(&key, value);
@@ -1512,7 +1528,7 @@ mod tests {
 
     /// Applies `frame` on the resend path, which never spends a token. No caller yet.
     fn apply(store: &mut SliceStore, frame: &Verified) -> SliceIngest {
-        store.ingest(frame, false, Instant::now())
+        store.ingest(frame, false, Instant::now(), |_| true)
     }
 
     #[test]
@@ -2780,7 +2796,7 @@ mod tests {
         for version in 1..=11 {
             let body = format!(r#"{{"version":{version},"value":{{}}}}"#);
             let frame = frame_with_body(key(9), &body);
-            if let SliceIngest::Refused(error) = store.ingest(&frame, true, now) {
+            if let SliceIngest::Refused(error) = store.ingest(&frame, true, now, |_| true) {
                 refused.push((version, error));
             }
         }
@@ -2804,7 +2820,7 @@ mod tests {
             let frame = frame_with_body(key(9), &body);
             assert!(
                 matches!(
-                    store.ingest(&frame, true, start + late),
+                    store.ingest(&frame, true, start + late, |_| true),
                     SliceIngest::Applied
                 ),
                 "version {version} of the burst is applied"
@@ -2813,7 +2829,12 @@ mod tests {
         let sixth = frame_with_body(key(9), r#"{"version":6,"value":{}}"#);
         assert!(
             matches!(
-                store.ingest(&sixth, true, start + late + Duration::from_millis(500)),
+                store.ingest(
+                    &sixth,
+                    true,
+                    start + late + Duration::from_millis(500),
+                    |_| true
+                ),
                 SliceIngest::Applied
             ),
             "the sixth version, half an interval after the fifth, is applied"
@@ -2826,7 +2847,7 @@ mod tests {
         let frame = frame_with_body(key(9), r#"{"version":1,"value":{"k":1}}"#);
         assert!(
             matches!(
-                store.ingest(&frame, true, Instant::now()),
+                store.ingest(&frame, true, Instant::now(), |_| true),
                 SliceIngest::Applied
             ),
             "the first slice of a key that is not yet in the store applies"
@@ -2954,7 +2975,7 @@ mod tests {
         let mut store = small_store(SliceLimits::new(3072, Duration::from_secs(1), 1, 5));
         apply(&mut store, &frame(key(1), 1, json!({})));
         assert_eq!(
-            store.ingest(&frame(key(2), 1, json!({})), true, Instant::now()),
+            store.ingest(&frame(key(2), 1, json!({})), true, Instant::now(), |_| true),
             SliceIngest::Refused(SliceError::TooManyAuthors { limit: 1 }),
             "a live new key on a full store must be refused"
         );
@@ -2971,22 +2992,22 @@ mod tests {
             SliceLimits::new(3072, Duration::from_secs(1), 2, 5).tombstone_ttl(Duration::ZERO);
         let mut store = small_store(limits);
         let start = Instant::now();
-        store.ingest(&frame(key(1), 1, json!({})), false, start);
-        store.ingest(&frame(key(2), 1, json!({})), false, start);
-        store.ingest(&frame(key(2), 2, Value::Null), false, start);
+        store.ingest(&frame(key(1), 1, json!({})), false, start, |_| true);
+        store.ingest(&frame(key(2), 1, json!({})), false, start, |_| true);
+        store.ingest(&frame(key(2), 2, Value::Null), false, start, |_| true);
         store.expire(start);
         assert_eq!(
-            store.ingest(&frame(key(3), 1, json!({})), false, start),
+            store.ingest(&frame(key(3), 1, json!({})), false, start, |_| true),
             SliceIngest::Applied,
             "a freed slot must take a new author"
         );
         assert_eq!(
-            store.ingest(&frame(key(2), 3, json!({})), true, start),
+            store.ingest(&frame(key(2), 3, json!({})), true, start, |_| true),
             SliceIngest::Refused(SliceError::GoneKey),
             "a gone key must be refused before the store is found full"
         );
         assert_eq!(
-            store.ingest(&frame(key(4), 1, json!({})), true, start),
+            store.ingest(&frame(key(4), 1, json!({})), true, start, |_| true),
             SliceIngest::Refused(SliceError::TooManyAuthors { limit: 2 }),
             "a new key on a full store must be refused"
         );
@@ -2996,7 +3017,7 @@ mod tests {
     fn forget_removes_the_slice_and_the_bucket_and_refuses_the_key() {
         let mut store = store();
         let now = Instant::now();
-        store.ingest(&frame(key(1), 1, json!({})), true, now);
+        store.ingest(&frame(key(1), 1, json!({})), true, now, |_| true);
         assert_eq!(store.bucket_count(), 1, "a live write must keep a bucket");
         store.forget(&key(1), now);
         assert_eq!(store.authors(), 0, "forget must remove the slice");
@@ -3028,7 +3049,7 @@ mod tests {
         let now = Instant::now();
         for index in 0..1024 {
             assert_eq!(
-                store.ingest(&frame(many_key(index), 1, json!({})), true, now),
+                store.ingest(&frame(many_key(index), 1, json!({})), true, now, |_| true),
                 SliceIngest::Applied,
                 "author {index} must be accepted by the default store"
             );
@@ -3191,8 +3212,8 @@ mod tests {
     fn expire_frees_the_author_slot_after_the_ttl() {
         let mut store = store();
         let start = Instant::now();
-        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start);
-        store.ingest(&frame(key(1), 2, Value::Null), false, start);
+        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start, |_| true);
+        store.ingest(&frame(key(1), 2, Value::Null), false, start, |_| true);
         store.expire(start + Duration::from_mins(9));
         assert_eq!(
             store.authors(),
@@ -3211,8 +3232,8 @@ mod tests {
     fn ingest_refuses_a_slice_of_a_gone_key() {
         let mut store = store();
         let start = Instant::now();
-        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start);
-        store.ingest(&frame(key(1), 2, Value::Null), false, start);
+        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start, |_| true);
+        store.ingest(&frame(key(1), 2, Value::Null), false, start, |_| true);
         store.expire(start + Duration::from_mins(10));
         assert_eq!(
             apply(&mut store, &frame(key(1), 3, json!({"a": 3}))),
@@ -3250,7 +3271,12 @@ mod tests {
         let mut store = small_store(limits);
         let now = Instant::now();
         for index in 1..=500 {
-            store.ingest(&frame(many_key(index), 1, json!({"a": 1})), false, now);
+            store.ingest(
+                &frame(many_key(index), 1, json!({"a": 1})),
+                false,
+                now,
+                |_| true,
+            );
             store
                 .hold(&frame(many_key(index + 1000), 1, json!({})), now)
                 .expect("the frame is well formed");
@@ -3292,8 +3318,8 @@ mod tests {
         let start = Instant::now();
         for index in 1..=301 {
             let at = start + Duration::from_millis(u64::try_from(index).unwrap_or(0));
-            store.ingest(&frame(many_key(index), 1, json!({})), false, at);
-            store.ingest(&frame(many_key(index), 2, Value::Null), false, at);
+            store.ingest(&frame(many_key(index), 1, json!({})), false, at, |_| true);
+            store.ingest(&frame(many_key(index), 2, Value::Null), false, at, |_| true);
             store.expire(at);
         }
         assert_eq!(
@@ -3314,13 +3340,13 @@ mod tests {
         let now = Instant::now();
         for version in 1..=10 {
             assert_eq!(
-                store.ingest(&frame(key(1), version, json!({})), true, now),
+                store.ingest(&frame(key(1), version, json!({})), true, now, |_| true),
                 SliceIngest::Applied,
                 "the first ten live versions fit the receive burst of 10"
             );
         }
         assert_eq!(
-            store.ingest(&frame(key(1), 11, json!({})), true, now),
+            store.ingest(&frame(key(1), 11, json!({})), true, now, |_| true),
             SliceIngest::Refused(SliceError::RateLimited),
             "the eleventh live new version inside the receive burst must be rate limited"
         );
@@ -3332,7 +3358,7 @@ mod tests {
         let now = Instant::now();
         for version in 1..=7 {
             assert_eq!(
-                store.ingest(&frame(key(1), version, json!({})), false, now),
+                store.ingest(&frame(key(1), version, json!({})), false, now, |_| true),
                 SliceIngest::Applied,
                 "a resend of a new version must never spend a token"
             );
@@ -3979,8 +4005,8 @@ mod tests {
                 } else {
                     json!({"c": 2})
                 };
-                nodes[1].ingest(&first, false, now);
-                nodes[3].ingest(&second, false, now);
+                nodes[1].ingest(&first, false, now, |_| true);
+                nodes[3].ingest(&second, false, now, |_| true);
             } else if pick(&mut seed, 3) == 0 {
                 let author = pick(&mut seed, NODES);
                 let writes_left = if author == LEAVER {
@@ -4076,7 +4102,7 @@ mod tests {
             let pulled: Vec<Verified> = nodes[to].serve(&wanted).collect();
             for frame in &pulled {
                 if !lossy || pick(seed, 4) != 0 {
-                    nodes[from].ingest(frame, false, now);
+                    nodes[from].ingest(frame, false, now, |_| true);
                 }
             }
         }
@@ -4134,7 +4160,7 @@ mod tests {
 
     /// Applies `frame` on the live path, which spends a token for a new-version write.
     fn live_apply(store: &mut SliceStore, frame: &Verified) -> SliceIngest {
-        store.ingest(frame, true, Instant::now())
+        store.ingest(frame, true, Instant::now(), |_| true)
     }
 
     /// Security assessment E9: the store is full at its author cap (the default, 1024), seated by
@@ -4154,8 +4180,18 @@ mod tests {
                 "seat {index} of {max_authors} must take its slice"
             );
         }
+        // Security assessment E9 correction: the flood case is a store full of keys that have
+        // since left the live roster, not keys the roster still holds (evicting a live member's
+        // seat would let a member with fresh keys erase honest state). `is_live` here answers
+        // "no", as the roster would for every one of the 1024 seated keys above once it evicted
+        // them; the newcomer then takes the seat with the oldest `since`.
         let newcomer = many_key(max_authors);
-        let outcome = live_apply(&mut store, &frame(newcomer, 1, json!({"new": true})));
+        let outcome = store.ingest(
+            &frame(newcomer, 1, json!({"new": true})),
+            true,
+            Instant::now(),
+            |_| false,
+        );
         println!("E9 newcomer outcome at {max_authors} seated authors: {outcome:?}");
         assert_eq!(
             outcome,

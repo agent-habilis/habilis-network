@@ -1510,7 +1510,11 @@ fn dispatch_channel(
         }
         return None;
     }
-    let outcome = ingest_channel_event(event, &mut state.docs, Instant::now(), context);
+    let own = state.identity.author_key();
+    let peers = &state.peers;
+    let quiet = &state.quiet;
+    let is_live = |key: &AuthorKey| *key == own || peers.contains(key) || quiet.contains(key);
+    let outcome = ingest_channel_event(event, &mut state.docs, Instant::now(), context, is_live);
     if matches!(outcome, SliceIngest::Applied) && state.docs.is_unresolved(channel, &message.key())
     {
         chunk_fetch::start(state, context, Instant::now());
@@ -1580,6 +1584,7 @@ fn ingest_channel_event(
     docs: &mut ChannelDocs,
     now: Instant,
     context: &HandlerCtx<'_>,
+    is_live: impl Fn(&AuthorKey) -> bool,
 ) -> SliceIngest {
     let ChannelEvent {
         channel,
@@ -1587,7 +1592,7 @@ fn ingest_channel_event(
         surfaceable,
         live,
     } = event;
-    let outcome = docs.ingest(channel, message, live, now);
+    let outcome = docs.ingest(channel, message, live, now, is_live);
     let applied = matches!(outcome, SliceIngest::Applied);
     // A version that is only a pointer is shown when its value is whole, and not before.
     if applied && surfaceable && !docs.is_unresolved(channel, &message.key()) {
@@ -2507,7 +2512,9 @@ mod first_contact_tests {
             state.peers.insert(key);
             state.names.insert(key, nick("writer"));
             let now = clock::Instant::now();
-            let outcome = state.docs.ingest(Channel::Meta, &slice(2), true, now);
+            let outcome = state
+                .docs
+                .ingest(Channel::Meta, &slice(2), true, now, |_| true);
             assert!(
                 matches!(outcome, SliceIngest::Applied),
                 "the premise: the store holds version 2: {outcome:?}"
@@ -5117,9 +5124,10 @@ mod first_contact_tests {
             .await;
             // The store alone answers: the gate would drop the frame before the store sees it.
             let later = gate_slice(&node.mesh, &member, 2);
-            let answer = state
-                .docs
-                .ingest(Channel::Meta, &later, true, clock::Instant::now());
+            let answer =
+                state
+                    .docs
+                    .ingest(Channel::Meta, &later, true, clock::Instant::now(), |_| true);
             assert!(
                 matches!(
                     answer,
@@ -5152,9 +5160,10 @@ mod first_contact_tests {
             )
             .await;
             let later = gate_slice(&node.mesh, &member, 2);
-            let answer = state
-                .docs
-                .ingest(Channel::Meta, &later, true, clock::Instant::now());
+            let answer =
+                state
+                    .docs
+                    .ingest(Channel::Meta, &later, true, clock::Instant::now(), |_| true);
             assert!(
                 matches!(
                     answer,

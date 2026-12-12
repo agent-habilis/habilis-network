@@ -335,15 +335,18 @@ impl ChannelDocs {
         protocol::MessageBody::try_new(&body.to_string()).ok()
     }
 
-    /// Takes a signed slice frame of `channel` into the store.
+    /// Takes a signed slice frame of `channel` into the store. `is_live` is the caller's roster
+    /// check, asked only of an already-seated key when a new author arrives at a full store (see
+    /// [`SliceStore::ingest`]).
     pub(crate) fn ingest(
         &mut self,
         channel: protocol::Channel,
         frame: &Verified,
         live: bool,
         now: Instant,
+        is_live: impl Fn(&AuthorKey) -> bool,
     ) -> SliceIngest {
-        self.get_mut(channel).ingest(frame, live, now)
+        self.get_mut(channel).ingest(frame, live, now, is_live)
     }
 
     /// Holds a signed slice frame of `channel` for an author that is not in the roster yet.

@@ -3715,12 +3715,12 @@ mod tests {
             );
             assert!(
                 matches!(
-                    replica.ingest(&before, true, Instant::now()),
+                    replica.ingest(&before, true, Instant::now(), |_| true),
                     SliceIngest::Applied
                 ),
                 "the replica takes the first run"
             );
-            let outcome = replica.ingest(&after, true, Instant::now());
+            let outcome = replica.ingest(&after, true, Instant::now(), |_| true);
             assert!(
                 matches!(outcome, SliceIngest::Applied),
                 "the replica takes the restarted run, got {outcome:?}: the session key is new"
