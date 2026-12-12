@@ -586,3 +586,25 @@ async fn a_new_pass_begins_when_it_is_called() {
         "the pass begun at the call marked nothing, so the chunk is swept"
     );
 }
+
+/// A restarted pass starts from nothing: marks made before `start_marking` must
+/// not protect anything in the pass that follows.
+#[wasm_bindgen_test]
+async fn restarting_a_pass_discards_the_marks_made_before_it() {
+    let store = fresh("restart").await;
+    let bytes = body(1024, 60);
+    let map = ChunkMap::build(&bytes);
+    let leaf = map.leaf(0).expect("one chunk");
+    store.put_map(&map).await.expect("put_map");
+    store.put(leaf, &bytes).await.expect("put");
+
+    store.start_marking().await.expect("start");
+    store.mark(map.root()).await.expect("mark");
+    // Restart before sweeping: the mark above belongs to the abandoned pass.
+    store.start_marking().await.expect("restart");
+    store.sweep().await.expect("sweep");
+    assert!(
+        !store.has(leaf).await.expect("has"),
+        "a mark made before a restart must not protect the chunk"
+    );
+}
