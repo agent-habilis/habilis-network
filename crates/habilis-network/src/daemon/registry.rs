@@ -61,7 +61,8 @@ pub fn daemon_lock_path(base: &Path, mesh: &MeshId, nickname: &Nickname) -> Path
 ///
 /// The base is checked first with [`check_runtime_base`]: a base that is absent has no lock files, and a
 /// base that is a link, is not a folder, belongs to another user, or can be written to by group or others is
-/// refused, because another user could have planted the lock files in it.
+/// refused, because another user could have planted the lock files in it. The `locks` folder itself is not checked:
+/// inside a private base only the user can make it.
 ///
 /// # Errors
 /// The base is refused ([`io::ErrorKind::PermissionDenied`], or [`io::ErrorKind::AlreadyExists`] for a link or a
@@ -146,7 +147,7 @@ fn open_existing(lock_path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use std::fs::{OpenOptions, TryLockError};
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -250,6 +251,87 @@ mod tests {
             refusal_of(&base),
             io::ErrorKind::AlreadyExists,
             "a link as the base is refused, so the lock file behind it is not listed"
+        );
+    }
+
+    /// The user id that owns what this process creates, read from a file it makes in `dir`.
+    fn own_uid(dir: &Path) -> u32 {
+        let probe = dir.join("uid-probe");
+        fs::write(&probe, "").expect("a probe file");
+        fs::metadata(&probe).expect("the probe is read").uid()
+    }
+
+    /// A base of another user is refused: `/usr` belongs to root. Skipped as root, which owns it too.
+    #[test]
+    fn a_base_of_another_user_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-foreign-base");
+        if own_uid(dir.path()) == 0 {
+            return;
+        }
+
+        assert_eq!(
+            refusal_of(Path::new("/usr")),
+            io::ErrorKind::PermissionDenied,
+            "a base that root owns is refused for a user"
+        );
+    }
+
+    /// A regular file at the base path is not a base: it is refused.
+    #[test]
+    fn a_file_as_the_base_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-file-base");
+        let base = dir.path().join("base");
+        fs::write(&base, "").expect("a file at the base path");
+
+        assert_eq!(
+            refusal_of(&base),
+            io::ErrorKind::AlreadyExists,
+            "a regular file as the base is refused"
+        );
+    }
+
+    /// Gives a folder its mode back when the test ends, also when an assert fails, so that the
+    /// `TempDir` that holds it can be removed.
+    struct RestoreMode(PathBuf);
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            drop(fs::set_permissions(
+                &self.0,
+                fs::Permissions::from_mode(0o700),
+            ));
+        }
+    }
+
+    /// A base that cannot be read at all (no search permission on its parent) is an error of the
+    /// check itself, not a refusal: the registry passes it on and logs no WARN. Skipped as root,
+    /// who can search any folder.
+    #[test]
+    fn a_base_that_cannot_be_read_is_an_error() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-unreadable-base");
+        if own_uid(dir.path()) == 0 {
+            return;
+        }
+        let parent = dir.path().join("parent");
+        fs::create_dir(&parent).expect("the parent folder");
+        let base = parent.join("base");
+        fs::create_dir(&base).expect("the base folder");
+        // Declared after the `TempDir`, so that it drops first.
+        let _restore = RestoreMode(parent.clone());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).expect("close the parent");
+
+        let kind = match registry(&base) {
+            Err(error) => error.kind(),
+            Ok(entries) => panic!("expected an error, listed {} files", entries.count()),
+        };
+
+        assert_eq!(
+            kind,
+            io::ErrorKind::PermissionDenied,
+            "a base behind a folder that cannot be searched is an error"
         );
     }
 
