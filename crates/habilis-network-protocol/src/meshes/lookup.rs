@@ -349,11 +349,8 @@ pub(super) const TRANSPORT_MULTIHOP: u8 = 0b0100;
 /// only. In the mesh id rather than per node, because one relaying member
 /// would undo the saving for everyone it links.
 pub(super) const TRANSPORT_RELAY: u8 = 0b1000;
-/// Gossip as a path ([`Transport::Gossip`]). Written after the relay's bit, so an id that
-/// an older build made reads as gossip off and keeps its bytes.
-pub(super) const TRANSPORT_GOSSIP: u8 = 0b1_0000;
 pub(super) const KNOWN_TRANSPORT_BITS: u8 =
-    TRANSPORT_UDP | TRANSPORT_WEBRTC | TRANSPORT_MULTIHOP | TRANSPORT_RELAY | TRANSPORT_GOSSIP;
+    TRANSPORT_UDP | TRANSPORT_WEBRTC | TRANSPORT_MULTIHOP | TRANSPORT_RELAY;
 
 const KNOWN_FEATURES: u8 = FEATURE_PASSWORD | FEATURE_INVITE_ONLY;
 
@@ -573,9 +570,9 @@ impl TryFrom<&[u8]> for MeshConfig {
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         let mut position = 0;
         let lookups = LookupOpts::decode_from(bytes, &mut position)?;
-        let transport_byte = *bytes.get(position).ok_or(ConfigError::Truncated(
-            "missing transport policy byte: upgrade, this mesh id is from an older build",
-        ))?;
+        let transport_byte = *bytes
+            .get(position)
+            .ok_or(ConfigError::Truncated("missing transport policy byte"))?;
         position += 1;
         let transport = TransportPolicy::try_from(transport_byte)?;
         let (password, issuer_pubkey) = if position == bytes.len() {
@@ -1352,16 +1349,16 @@ mod lookup_tests {
         let _guard = ::habilis_network_test_tracing::init();
         let config = MeshConfig {
             transport: TransportPolicy::default()
-                .relay_transport(true)
-                .gossip(true),
+                .multihop(false)
+                .relay_transport(true),
             ..MeshConfig::public_preset()
         };
         let bytes = config.to_bytes();
-        // Lookups byte, then the policy byte with every path on, the relay and gossip
-        // included. No feature byte: no password and no invite.
+        // Lookups byte, then the policy byte with udp, webrtc and the relay. No feature byte:
+        // no password and no invite.
         assert_eq!(
             bytes,
-            vec![0b0111, 0b1_1111],
+            vec![0b0111, 0b1011],
             "a relay transport encodes as the expected bytes"
         );
         assert_eq!(
@@ -1373,7 +1370,7 @@ mod lookup_tests {
         assert_ne!(
             bytes,
             MeshConfig::public_preset().to_bytes(),
-            "turning gossip on besides the relay derives a different topic"
+            "turning multihop off besides the relay derives a different topic"
         );
     }
 
@@ -1396,7 +1393,7 @@ mod lookup_tests {
     }
 
     #[test]
-    fn udp_webrtc_multihop_and_relay_are_on_by_default_and_gossip_is_off() {
+    fn udp_webrtc_multihop_and_relay_are_on_by_default() {
         let _guard = ::habilis_network_test_tracing::init();
         let default = TransportPolicy::default();
         assert!(
@@ -1405,10 +1402,6 @@ mod lookup_tests {
                 && default.allows(Transport::Multihop)
                 && default.allows(Transport::Relay),
             "udp, webrtc, multihop and relay are on by default"
-        );
-        assert!(
-            !default.allows(Transport::Gossip),
-            "gossip is off by default"
         );
         assert_eq!(
             MeshConfig::public_preset().to_bytes(),
@@ -1422,21 +1415,6 @@ mod lookup_tests {
             decoded, default,
             "the default transport policy survives a round trip"
         );
-        let with_gossip = MeshConfig::try_from(&[0b0111, 0b1_1111])
-            .expect("the bits in this test name a valid transport set")
-            .transport;
-        for transport in [
-            Transport::Udp,
-            Transport::WebRtc,
-            Transport::Multihop,
-            Transport::Relay,
-            Transport::Gossip,
-        ] {
-            assert!(
-                with_gossip.allows(transport),
-                "the policy with gossip allows {transport:?}"
-            );
-        }
     }
 
     #[test]
@@ -1577,88 +1555,13 @@ mod lookup_tests {
         "a transport list needs a direct path: name `udp`, `webrtc`, or both";
     const MULTIHOP_ALONE: &str = "transport `multihop` cannot be the only transport: it forwards over a direct path, name `udp` or `webrtc`";
 
-    /// The gossip bit is the fifth: an id that an older build made has it clear, reads as gossip
-    /// off, and keeps its bytes, so its id and its topic do not move. The default has the bit
-    /// clear too, so only a mesh that names `gossip` carries it.
-    #[test]
-    fn the_gossip_bit_is_the_fifth_and_an_older_id_reads_as_gossip_off() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let with_gossip = MeshConfig {
-            transport: TransportPolicy::default().gossip(true),
-            ..MeshConfig::public_preset()
-        };
-        let bytes = with_gossip.to_bytes();
-        assert_eq!(
-            bytes,
-            vec![0b0111, 0b1_1111],
-            "the gossip bit encodes as the expected bytes"
-        );
-        assert_eq!(
-            MeshConfig::try_from(&bytes[..])
-                .expect("the bytes in this test are a valid encoded config"),
-            with_gossip,
-            "an id with the gossip bit decodes with gossip on"
-        );
-        let without_gossip = MeshConfig {
-            transport: TransportPolicy::default().gossip(false),
-            ..MeshConfig::public_preset()
-        };
-        assert_eq!(
-            without_gossip.to_bytes(),
-            vec![0b0111, 0b1111],
-            "a config without gossip encodes the expected bytes"
-        );
-        assert_ne!(
-            bytes,
-            without_gossip.to_bytes(),
-            "gossip on derives another id and another topic"
-        );
-        let older = [0b0111, 0b0111];
-        let decoded = MeshConfig::try_from(&older)
-            .expect("the older encoding in this test is a valid config");
-        assert!(
-            !decoded.transport.allows(Transport::Gossip),
-            "an older id has gossip off after decoding"
-        );
-        let older_config = MeshConfig {
-            transport: TransportPolicy::default()
-                .relay_transport(false)
-                .gossip(false),
-            ..MeshConfig::public_preset()
-        };
-        assert_eq!(
-            decoded, older_config,
-            "the decoded older config equals the config with neither relay nor gossip"
-        );
-        assert_eq!(decoded.to_bytes(), older, "an older id keeps its bytes");
-    }
-
-    /// A decoded id passes `validate` and not `from_transports`: gossip with no `udp` or `webrtc`
-    /// is refused the same way, whatever else the byte names.
-    #[test]
-    fn an_id_with_gossip_and_no_direct_path_is_refused() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let gossip_only = MeshConfig::try_from(&[0b0111, super::TRANSPORT_GOSSIP])
-            .expect_err("the transport list with gossip only is refused by try_from")
-            .to_string();
-        assert!(gossip_only.contains("needs a direct path"), "{gossip_only}");
-        let with_multihop =
-            MeshConfig::try_from(&[0b0111, super::TRANSPORT_GOSSIP | super::TRANSPORT_MULTIHOP])
-                .expect_err("the transport list with gossip and multihop is refused by try_from")
-                .to_string();
-        assert_eq!(
-            with_multihop, MULTIHOP_ALONE,
-            "an id with gossip and no direct path is refused as multihop alone"
-        );
-    }
-
-    /// Every subset of the five transports, each with its result: `Ok`, or the
+    /// Every subset of the four transports, each with its result: `Ok`, or the
     /// exact error. A relay lookup is on, so the relay rules do not speak here.
     #[test]
     fn every_subset_of_the_transports_resolves_or_names_its_error() {
-        use Transport::{Gossip, Multihop, Relay, Udp, WebRtc};
+        use Transport::{Multihop, Relay, Udp, WebRtc};
         let _guard = ::habilis_network_test_tracing::init();
-        let rows: [(&[Transport], Result<(), &str>); 32] = [
+        let rows: [(&[Transport], Result<(), &str>); 16] = [
             (&[], Ok(())),
             (&[Udp], Ok(())),
             (&[WebRtc], Ok(())),
@@ -1675,32 +1578,15 @@ mod lookup_tests {
             (&[Udp, Multihop, Relay], Ok(())),
             (&[WebRtc, Multihop, Relay], Ok(())),
             (&[Udp, WebRtc, Multihop, Relay], Ok(())),
-            // Gossip rides the links of a direct path: it adds nothing on its own.
-            (&[Gossip], Err(NEEDS_A_DIRECT_PATH)),
-            (&[Udp, Gossip], Ok(())),
-            (&[WebRtc, Gossip], Ok(())),
-            (&[Multihop, Gossip], Err(MULTIHOP_ALONE)),
-            (&[Relay, Gossip], Err(NEEDS_A_DIRECT_PATH)),
-            (&[Udp, WebRtc, Gossip], Ok(())),
-            (&[Udp, Multihop, Gossip], Ok(())),
-            (&[Udp, Relay, Gossip], Ok(())),
-            (&[WebRtc, Multihop, Gossip], Ok(())),
-            (&[WebRtc, Relay, Gossip], Ok(())),
-            (&[Multihop, Relay, Gossip], Err(MULTIHOP_ALONE)),
-            (&[Udp, WebRtc, Multihop, Gossip], Ok(())),
-            (&[Udp, WebRtc, Relay, Gossip], Ok(())),
-            (&[Udp, Multihop, Relay, Gossip], Ok(())),
-            (&[WebRtc, Multihop, Relay, Gossip], Ok(())),
-            (&[Udp, WebRtc, Multihop, Relay, Gossip], Ok(())),
         ];
         let mask: fn(&[Transport]) -> u8 = |list| {
-            let transports = [Udp, WebRtc, Multihop, Gossip, Relay];
+            let transports = [Udp, WebRtc, Multihop, Relay];
             let bits = transports.iter().enumerate();
             let present = bits.filter(|(_, transport)| list.contains(transport));
             present.fold(0u8, |mask, (bit, _)| mask | 1 << bit)
         };
         let covered: HashSet<u8> = rows.iter().map(|(list, _)| mask(list)).collect();
-        assert_eq!(covered.len(), 32, "the table names every subset once");
+        assert_eq!(covered.len(), 16, "the table names every subset once");
         for (list, expected) in rows {
             let got = MeshConfig::resolve(&[Lookup::Relay], None, list)
                 .map(|_| ())
@@ -1754,8 +1640,8 @@ mod lookup_tests {
     #[test]
     fn a_policy_byte_with_an_unknown_bit_asks_for_an_upgrade() {
         let _guard = ::habilis_network_test_tracing::init();
-        // Bit 4 is gossip now: the next one is the first unknown.
-        let error = MeshConfig::try_from(&[0b0111, 0b10_0111])
+        // Bit 4 is the first unknown.
+        let error = MeshConfig::try_from(&[0b0111, 0b1_0111])
             .expect_err("a bit past the known transports is refused by MeshConfig::try_from")
             .to_string();
         assert!(error.contains("upgrade"), "{error}");
@@ -1944,19 +1830,6 @@ mod choice_tests {
             Transport::Multihop,
             "the multihop name parses to the multihop transport"
         );
-        let gossip: Transport = "gossip"
-            .parse()
-            .expect("the literal \"gossip\" is a known transport name");
-        assert_eq!(
-            gossip,
-            Transport::Gossip,
-            "the gossip name parses to the gossip transport"
-        );
-        assert_eq!(
-            Transport::Gossip.to_string(),
-            "gossip",
-            "the gossip transport displays as gossip"
-        );
         for (name, lookup) in [
             ("mdns", Lookup::Mdns),
             ("dht", Lookup::Dht),
@@ -1999,7 +1872,7 @@ mod choice_tests {
             .to_string();
         assert!(
             transport_error.contains("tcp")
-                && transport_error.contains("udp, webrtc, multihop, gossip, relay"),
+                && transport_error.contains("udp, webrtc, multihop, relay"),
             "{transport_error}"
         );
     }
@@ -2195,10 +2068,6 @@ mod choice_tests {
         assert!(
             with_relay.transport.allows(Transport::Relay),
             "the default transports carry payload over the relay"
-        );
-        assert!(
-            !with_relay.transport.allows(Transport::Gossip),
-            "the default transports have no gossip"
         );
         let without_relay = MeshConfig::resolve(&[Lookup::Mdns], None, &[])
             .expect("a lookup with no relay and the default transports resolves");

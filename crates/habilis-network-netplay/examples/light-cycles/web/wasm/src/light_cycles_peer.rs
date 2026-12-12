@@ -27,7 +27,7 @@ pub struct LightCyclesPeer {
     // Never read directly — held only so the node's background task isn't
     // dropped.
     _node: Node<RollbackDriver<LightCycles>>,
-    /// `RefCell`, not `Arc<Mutex<_>>`: nothing shares this any more. The
+    /// `RefCell`, not `Arc<Mutex<_>>`: nothing shares this. The
     /// engine's event loop reaches the game through the transport's own
     /// mailboxes, so the only borrower is this tab's rAF loop.
     game: RefCell<Game>,

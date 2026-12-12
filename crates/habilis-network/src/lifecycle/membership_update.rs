@@ -714,7 +714,7 @@ mod tests {
 
     /// The clocks of two nodes differ, and the difference changes nothing: a replay is stale and a
     /// fresh frame returns a quiet peer, whether the clock of the peer runs 30 s ahead or behind.
-    /// The skew is not a margin any more: the check compares two stamps of the clock of the peer.
+    /// The skew is not a margin: the check compares two stamps of the clock of the peer.
     #[test]
     fn a_clock_30_secs_off_changes_nothing() {
         let _guard = ::habilis_network_test_tracing::init();

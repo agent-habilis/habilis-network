@@ -18,9 +18,8 @@ use std::{fmt, num};
 /// delays and the windows that are plain integers beside them.
 ///
 /// On the wire a frame is its number. A negative number is not a frame, so
-/// `Serialize` and `Deserialize` both refuse it: the `-1` that older peers
-/// sent for "no frame" is a parse error, and [`Frame::NULL`] cannot leave as
-/// `-1`.
+/// `Serialize` and `Deserialize` both refuse it: a `-1` for "no frame" is a
+/// parse error, and [`Frame::NULL`] cannot leave as `-1`.
 ///
 /// # Examples
 ///

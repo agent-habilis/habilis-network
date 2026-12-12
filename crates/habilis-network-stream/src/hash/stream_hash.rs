@@ -156,7 +156,6 @@ impl StreamHash {
         // A stream is one direct lane: its node has no multi-hop.
         let transport = policy
             .multihop(false)
-            .gossip(false)
             .relay_transport(flags & RELAY_TRANSPORT_BIT != 0);
         Ok(Self {
             address,

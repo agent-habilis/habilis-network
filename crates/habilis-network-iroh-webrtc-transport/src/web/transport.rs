@@ -213,19 +213,15 @@ async fn stats_rows(peer_connection: &RtcPeerConnection) -> Option<Vec<(String, 
 /// Id of the candidate pair actually carrying traffic, in preference order.
 ///
 /// The order matters and the *independence from iteration order* matters more.
-/// This used to be a single pass over the report that took whichever answer it
-/// met first, and `by_id` is a `HashMap` — so which row it met first was not
-/// stable between calls. Worse, a `transport` row without a
-/// `selectedCandidatePairId` assigned `None` over an id an earlier
-/// `candidate-pair` row had already supplied, throwing away a correct answer.
+/// `by_id` is a `HashMap`, so a single pass that took whichever answer it met
+/// first would not be stable between calls. And a `transport` row without a
+/// `selectedCandidatePairId` must not assign `None` over an id that a
+/// `candidate-pair` row already supplied.
 ///
-/// The symptom was a reader that intermittently described a pair that was not
-/// carrying anything: byte counters frozen at the handshake's few `KiB` while a
-/// megabyte demonstrably crossed the connection. Caught by
-/// `tests/browser_loopback.rs`, whose bulk case asserts the counters move —
-/// and it is worth knowing that "wire counters stay flat" was also the evidence
-/// a consumer reported for a transfer stall, which this could have produced on
-/// its own.
+/// A wrong answer here describes a pair that carries nothing: byte counters
+/// frozen at the handshake's few `KiB` while a megabyte crosses the
+/// connection. `tests/browser_loopback.rs` guards it: its bulk case asserts
+/// that the counters move.
 ///
 /// 1. `transport.selectedCandidatePairId` — the standard field, and the only
 ///    one Chrome reliably populates.
@@ -290,8 +286,8 @@ fn selected_pair_id(by_id: &HashMap<String, js_sys::Object>) -> Option<String> {
 /// `host` *and* `prflx` and names only `srflx`; Chrome withholds it for
 /// `prflx`. The candidate **type** is reported in every one of those cases, and
 /// "we paired on a host candidate whose address the browser will not name" is a
-/// far more useful answer than the `None` this used to return — which a caller
-/// cannot tell apart from "there is no session".
+/// far more useful answer than `None`, which a caller cannot tell apart from
+/// "there is no session".
 async fn selected_candidate_from_stats(
     peer_connection: &RtcPeerConnection,
     side: &str,
@@ -415,8 +411,8 @@ impl fmt::Debug for BrowserHubSender {
 
 impl CustomSender for BrowserHubSender {
     /// Live sessions only. A reserved slot has no pump behind it, so calling it
-    /// a valid address would have QUIC write into a channel that is not open —
-    /// which is exactly what a stuck phantom entry used to do, silently.
+    /// a valid address would have QUIC write into a channel that is not open,
+    /// silently.
     fn is_valid_send_addr(&self, address: &CustomAddr) -> bool {
         let Ok(remote) = crate::parse_custom_addr(address) else {
             return false;

@@ -340,12 +340,11 @@ pub(super) fn note_rival_holds(state: &mut EventLoopState, context: &HandlerCtx<
 /// other half is the *symmetric* loss: the beacon is alive and what we lost
 /// is our own gossip link to it — to somebody else's beacon, or to one we
 /// hold, which never dials its own peer (`beacon::claim`). `ensure` then
-/// returns `false`, which used to end the tick — leaving us off the mesh
-/// until the heal arm's re-graft came round, up to 15s later. On a loopback
-/// mesh that is the whole
-/// bootstrap: a peer whose rendezvous link drops in the first
-/// milliseconds sees an empty roster for 15s, and a two-peer mesh simply
-/// never forms in time. So the re-graft rides this ticker too.
+/// returns `false`. If that ended the tick, we would stay off the mesh until
+/// the heal arm's re-graft came round, up to 15s later. On a loopback mesh
+/// that is the whole bootstrap: a peer whose rendezvous link drops in the
+/// first milliseconds would see an empty roster for 15s, and a two-peer mesh
+/// would never form in time. So the re-graft rides this ticker too.
 pub(super) async fn maybe_reclaim(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
@@ -2684,12 +2683,11 @@ mod tests {
 
     #[test]
     fn directory_advertiser_claims_at_startup_with_probe() {
-        // Regression for the duplicate-beacon directory bug: an advertiser
-        // must co-host the shared rendezvous from t=0 *and* probe-first, so a
-        // second advertiser into the same directory defers instead of binding
-        // a duplicate (which partitioned the directory in public mode — only
-        // one mesh was discoverable). The pre-fix policy was the no-probe
-        // `Eager` (claims, doesn't probe), which the probe assertion guards.
+        // An advertiser must co-host the shared rendezvous from t=0 *and*
+        // probe-first, so a second advertiser into the same directory defers
+        // instead of binding a duplicate (which partitions the directory in
+        // public mode — only one mesh is discoverable). The probe assertion
+        // guards against the no-probe `Eager` policy (claims, doesn't probe).
         let _guard = ::habilis_network_test_tracing::init();
         let advertiser = config::DIRECTORY_ADVERTISER_COHOST;
         assert!(claims_at_startup(advertiser), "must claim at t=0");
@@ -2835,10 +2833,9 @@ mod tests {
             rival_recheck_applies(CoHostPolicy::EagerProbed, true),
             "an eager-probe policy with probed claims applies the rival recheck"
         );
-        // …and ordinary joiners (`Deferred`), which this used to exclude.
-        // Regression: a survivor of a departed origin claims on a probe like
-        // anyone else, and with the shed off there was nothing to re-arbitrate
-        // the duplicate beacons that followed. See `rival_recheck_applies`.
+        // …and ordinary joiners (`Deferred`): a survivor of a departed origin
+        // claims on a probe like anyone else, and with the shed off nothing
+        // else re-arbitrates the duplicate beacons that follow. See `rival_recheck_applies`.
         assert!(
             rival_recheck_applies(CoHostPolicy::Deferred, true),
             "a deferred policy applies the rival recheck when public"

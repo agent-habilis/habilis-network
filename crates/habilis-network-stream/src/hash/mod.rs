@@ -67,10 +67,7 @@ mod tests {
 
     fn policy(udp: bool, webrtc: bool, relay_transport: bool) -> TransportPolicy {
         let policy = TransportPolicy::default().udp(udp).webrtc(webrtc);
-        policy
-            .multihop(false)
-            .gossip(false)
-            .relay_transport(relay_transport)
+        policy.multihop(false).relay_transport(relay_transport)
     }
 
     #[test]

@@ -5,11 +5,10 @@
 //! reverses that and rejects a payload whose checksum does not match, which is
 //! what turns a mistyped id into an error instead of a wrong lookup.
 //!
-//! This lives in one module because it is a **wire contract**. It used to be
-//! copy-pasted into `mesh`, `invite::ticket` and the engine's `blob::ticket`;
-//! three copies of a checksum rule can drift, and a drifted copy is not a
-//! compile error — it is a ticket minted by one path that no longer decodes on
-//! another.
+//! This lives in one module because it is a **wire contract**: `mesh`,
+//! `invite::ticket` and the engine's `blob::ticket` share it. Two copies of a
+//! checksum rule can drift, and a drifted copy is not a compile error: it is a
+//! ticket that one path mints and another path does not decode.
 
 use std::fmt;
 

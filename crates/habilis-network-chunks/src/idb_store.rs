@@ -343,7 +343,7 @@ impl IdbStore {
         }
 
         // It exists, so opening cannot create it. Go through `open` so a
-        // database left without its stores by an older build still gets them.
+        // database without its stores gets them.
         let store = Self::open(name).await?;
         Ok(Some(store))
     }

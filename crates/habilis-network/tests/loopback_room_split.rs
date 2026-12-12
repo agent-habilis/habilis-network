@@ -764,8 +764,7 @@ fn is_taken_ladder_info(line: &str) -> bool {
 }
 
 /// A room whose eight ports are held by other processes. Nobody can serve its rendezvous, so
-/// nobody can join through it, and the only trace used to be a line at debug level (issue #11). The
-/// member must tell its app (an `Info` event) and the log (a `warn` line), once and not at every
+/// nobody can join through it. The member must tell its app (an `Info` event) and the log (a `warn` line), once and not at every
 /// heal tick, and it must bind nothing.
 async fn ladder_held_by_other_processes(
     round: &Round,

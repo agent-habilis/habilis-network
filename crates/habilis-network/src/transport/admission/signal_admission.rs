@@ -13,7 +13,6 @@ use n0_future::task::AbortHandle;
 use crate::util::clock::Instant;
 use crate::util::tuning;
 
-use super::inner::RUNG_CLOSE_MEMORY;
 use super::{
     AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Refusal, RefusalBackoff, Round,
     Sessions, sampler,
@@ -91,8 +90,6 @@ impl SignalAdmission {
                 proven_sink: None,
                 relay_refused_sink: None,
                 path_sink: None,
-                gossip: None,
-                closed_on_rung: HashMap::new(),
                 local: None,
             })),
             cap,
@@ -138,8 +135,8 @@ impl SignalAdmission {
     /// can sit beside one that is already direct. A pair that only gossips has no pooled
     /// connection, and this is how the engine sees it. `None` if the peer has no live
     /// connection with a selected path. On the underlay a peer that has a relay link beside a
-    /// session now reads as the session (`[Relay, WebRtc]` reads `WebRtc`), where the first
-    /// connection used to decide.
+    /// session reads as the session (`[Relay, WebRtc]` reads `WebRtc`), whatever connection
+    /// came first.
     pub(crate) fn selected_kind(&self, peer: EndpointId) -> Option<probe::PathKind> {
         let handles: Vec<WeakConnectionHandle> = {
             let inner = self.lock();
@@ -152,21 +149,7 @@ impl SignalAdmission {
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());
         let kinds = live.map(|connection| probe::selected_kind(&connection));
-        probe::best_kind(kinds).or_else(|| self.recently_closed_on_rung(peer))
-    }
-
-    /// The recursion rule closed a gossip connection of `peer`: for a while, the pair reads as
-    /// the gossip rung though no connection is left to read it from.
-    pub(crate) fn note_closed_on_rung(&self, peer: EndpointId) {
-        self.lock().closed_on_rung.insert(peer, Instant::now());
-    }
-
-    /// The gossip rung, if the recursion rule closed a connection of `peer` lately.
-    pub(crate) fn recently_closed_on_rung(&self, peer: EndpointId) -> Option<probe::PathKind> {
-        let inner = self.lock();
-        let at = inner.closed_on_rung.get(&peer)?;
-        (Instant::now().saturating_duration_since(*at) < RUNG_CLOSE_MEMORY)
-            .then_some(probe::PathKind::Gossip)
+        probe::best_kind(kinds)
     }
 
     /// Whether any live connection of `peer` with a selected path reads below IP: the relay, a
@@ -508,7 +491,6 @@ impl SignalAdmission {
             return;
         }
         inner.slot(peer).conns.push(handle);
-        inner.sync_gossip();
         let evictions: ceiling::Admission = if connection.alpn() != transport::UNICAST_ALPN {
             ceiling::Admission::default()
         } else if connection.side().is_client() {
@@ -736,24 +718,6 @@ impl SignalAdmission {
         let victims = inner.take_victims(&evictions, "a gossip neighbor");
         drop(inner);
         victims.end();
-    }
-
-    /// The gossip transport of this endpoint, kept by the table so that it can tell the transport
-    /// which peers are established and which pairs a higher rung carries.
-    pub(crate) fn set_gossip(&self, handle: habilis_network_iroh_gossip_transport::GossipHandle) {
-        self.lock().gossip = Some(handle);
-    }
-
-    /// The gossip transport that [`set_gossip`](Self::set_gossip) set, if the mesh has gossip.
-    pub(crate) fn gossip_handle(
-        &self,
-    ) -> Option<habilis_network_iroh_gossip_transport::GossipHandle> {
-        self.lock().gossip.clone()
-    }
-
-    /// [`Inner::sync_gossip`], now. The sweep and every new connection do it too.
-    pub(crate) fn sync_gossip(&self) {
-        self.lock().sync_gossip();
     }
 
     /// The event loop's channel for the sessions that this node answered.

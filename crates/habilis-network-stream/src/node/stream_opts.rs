@@ -27,8 +27,8 @@ pub struct StreamOpts {
     /// loopback node.
     pub lookup: Vec<Lookup>,
     /// What may carry bytes: any of `udp`, `webrtc`, `relay`, with `udp` or
-    /// `webrtc` among them. Empty ⇒ `udp,webrtc`. `multihop` and `gossip` are refused: a
-    /// stream is one direct lane, and its node never joins a gossip mesh.
+    /// `webrtc` among them. Empty ⇒ `udp,webrtc`. `multihop` is refused: a stream is one
+    /// direct lane, and its node never joins a gossip mesh.
     pub transport: Vec<Transport>,
     /// A custom relay ladder, first preferred. Empty is the default ladder.
     pub relay_urls: Vec<String>,

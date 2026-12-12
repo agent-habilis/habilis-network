@@ -39,9 +39,8 @@ pub use pin_set::{climb_pinned, is_pinned, multihop_remote_of, pin, pin_allows, 
 pub use protocol_set::ProtocolSet;
 
 pub use rung::{
-    GOSSIP_TRANSPORT_ID, MULTIHOP_TRANSPORT_ID, Rung, WEBRTC_TRANSPORT_ID, best_of, blocked, climb,
-    custom_rung, datagrams, expected_rung, ip_remote, remote_id, remote_id_of, rung_of,
-    split_segments,
+    MULTIHOP_TRANSPORT_ID, Rung, WEBRTC_TRANSPORT_ID, best_of, blocked, climb, custom_rung,
+    datagrams, expected_rung, ip_remote, remote_id, remote_id_of, rung_of, split_segments,
 };
 #[cfg(feature = "test-hooks")]
 pub use rung::{block_ip_paths, block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to};
@@ -51,8 +50,8 @@ pub use rung::{is_blocked, is_blocked_to};
 #[cfg(test)]
 mod tests {
     use super::{
-        GOSSIP_TRANSPORT_ID, MULTIHOP_TRANSPORT_ID, Rung, WEBRTC_TRANSPORT_ID, custom_rung,
-        expected_rung, remote_id_of, split_segments,
+        MULTIHOP_TRANSPORT_ID, Rung, WEBRTC_TRANSPORT_ID, custom_rung, expected_rung, remote_id_of,
+        split_segments,
     };
     #[cfg(feature = "test-hooks")]
     use super::{block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to};
@@ -71,8 +70,7 @@ mod tests {
             "the ip rung sits before the webrtc rung"
         );
         assert!(Rung::WebRtc < Rung::Multihop, "multihop is below WebRTC");
-        assert!(Rung::Multihop < Rung::Gossip, "gossip is below multihop");
-        assert!(Rung::Gossip < Rung::Relay, "the relay is below gossip");
+        assert!(Rung::Multihop < Rung::Relay, "the relay is below multihop");
         assert!(Rung::Relay < Rung::Other, "a foreign transport is last");
     }
 
@@ -82,17 +80,16 @@ mod tests {
     /// `LADDER` fails this test.
     #[test]
     fn the_expected_rung_is_the_best_rung_that_is_allowed_and_available() {
-        const ORDER: [Rung; 6] = [
+        const ORDER: [Rung; 5] = [
             Rung::Ip,
             Rung::WebRtc,
             Rung::Multihop,
-            Rung::Gossip,
             Rung::Relay,
             Rung::Other,
         ];
         let set = |mask: u8| move |rung: Rung| mask >> (rung as u8) & 1 == 1;
-        for allowed in 0..64u8 {
-            for available in 0..64u8 {
+        for allowed in 0..32u8 {
+            for available in 0..32u8 {
                 let expected = ORDER
                     .into_iter()
                     .find(|&rung| set(allowed)(rung) && set(available)(rung));
@@ -120,11 +117,6 @@ mod tests {
             custom_rung(MULTIHOP_TRANSPORT_ID),
             Rung::Multihop,
             "the multihop transport id names the multihop rung"
-        );
-        assert_eq!(
-            custom_rung(GOSSIP_TRANSPORT_ID),
-            Rung::Gossip,
-            "the gossip transport id names the gossip rung"
         );
         assert_eq!(custom_rung(0x1234), Rung::Other, "a foreign id is last");
     }

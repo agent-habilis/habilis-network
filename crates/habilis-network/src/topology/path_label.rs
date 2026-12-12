@@ -21,8 +21,6 @@ pub enum PathLabel {
     Multihop,
     /// The relay.
     Relay,
-    /// The frames of the gossip topic.
-    Gossip,
     /// No reading yet.
     Unknown,
 }
@@ -36,7 +34,6 @@ impl PathLabel {
             Self::Webrtc => "webrtc",
             Self::Multihop => "multihop",
             Self::Relay => "relay",
-            Self::Gossip => "gossip",
             Self::Unknown => "unknown",
         }
     }
@@ -48,7 +45,6 @@ impl From<PathKind> for PathLabel {
             PathKind::Ip => Self::Ip,
             PathKind::WebRtc => Self::Webrtc,
             PathKind::Multihop => Self::Multihop,
-            PathKind::Gossip => Self::Gossip,
             PathKind::Relay => Self::Relay,
             PathKind::None => Self::Unknown,
         }

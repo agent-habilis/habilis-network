@@ -9,7 +9,7 @@ use std::time::Duration;
 use iroh_gossip::api::{ApiError, Event};
 
 use super::gossip_msgs::GossipMsgs;
-use super::socket_bytes::{GossipPathBytes, SocketBytes};
+use super::socket_bytes::SocketBytes;
 use super::wire_out_tally::{WireIn, WireOut, WireOutTally};
 use crate::util::process_usage;
 
@@ -72,11 +72,10 @@ pub(crate) struct IdleCounters {
     pub wire_in: WireIn,
     /// The process CPU time at the last census. It is not reset by `take`.
     cpu_mark: Duration,
-    /// The readings of the socket, the gossip transport and the gossip actor at the last census.
+    /// The readings of the socket and the gossip actor at the last census.
     /// They belong to this loop, whose endpoint they read, so two loops in one process do not
     /// take each other's bytes. `take` keeps them.
     pub(crate) socket_mark: SocketBytes,
-    pub(crate) gossip_path_mark: GossipPathBytes,
     pub(crate) gossip_msgs_mark: Option<GossipMsgs>,
     /// The frames that the senders of this loop sent in the interval. The senders hold a clone.
     /// `take` keeps the handle and empties what it holds.
@@ -175,7 +174,6 @@ impl IdleCounters {
         let mut loop_arms = mem::take(self);
         self.cpu_mark = cpu_now.unwrap_or(mark);
         self.socket_mark = mem::take(&mut loop_arms.socket_mark);
-        self.gossip_path_mark = mem::take(&mut loop_arms.gossip_path_mark);
         self.gossip_msgs_mark = loop_arms.gossip_msgs_mark.take();
         self.wire_out = mem::take(&mut loop_arms.wire_out);
         let wire_out = self.wire_out.take();

@@ -79,7 +79,7 @@ impl Rendezvous {
 
     /// Tests only: make this beacon stop answering and keep its rung. The endpoint stays bound and
     /// the co-host task stays alive, as a stopped process or a wedged accept loop leaves them;
-    /// no connection of the gossip ALPN is taken any more.
+    /// no connection of the gossip ALPN is taken.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) fn stall(&self) {
         self.endpoint.set_alpns(Vec::new());
@@ -143,8 +143,8 @@ impl Rendezvous {
     }
 
     /// [`Self::shed`], and a receiver that resolves when the close of the endpoint is done. The
-    /// event loop waits on it to re-probe the id at once: the wait that the reclaim tick used to
-    /// give is the close, and the close is an event, not a time.
+    /// event loop waits on it to re-probe the id at once: the wait is the close, and the close is
+    /// an event, not a time.
     pub(crate) fn shed_then(mut self) -> oneshot::Receiver<()> {
         self.released = true;
         let endpoint = self.endpoint.clone();

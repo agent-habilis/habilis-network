@@ -92,9 +92,11 @@ pub use in_memory_store::InMemoryStore;
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkHash, ChunkMap, ChunkMapBuilder, Coverage, FileId,
-        Root, chunk_count, chunk_hash,
+        CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkError, ChunkHash, ChunkMap, ChunkMapBuilder, Coverage,
+        FileId, Root, chunk_count, chunk_hash,
     };
+    use std::error::Error as _;
+    use std::io;
 
     /// Bytes that differ per position and per seed, so a chunk taken from one
     /// place cannot accidentally equal a chunk taken from another.
@@ -553,5 +555,141 @@ mod tests {
         let mut builder = ChunkMapBuilder::new();
         builder.push(b"short");
         builder.push(b"another");
+    }
+
+    /// Upper-case hex digits decode to the same values as lower-case ones.
+    #[test]
+    fn upper_case_hex_decodes_to_the_same_bytes() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let upper = "0123456789ABCDEF".repeat(4);
+        let expected = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef].repeat(4);
+        let hash = ChunkHash::try_from(upper.as_str()).expect("upper-case hex is valid");
+        assert_eq!(
+            hash.as_bytes().as_slice(),
+            expected.as_slice(),
+            "upper-case hex decodes to the right bytes"
+        );
+        let lower = ChunkHash::try_from(upper.to_lowercase().as_str()).expect("lower-case hex");
+        assert_eq!(hash, lower, "both cases decode to the same chunk hash");
+        let root = Root::try_from(upper.as_str()).expect("upper-case hex is valid");
+        assert_eq!(
+            root.as_bytes().as_slice(),
+            expected.as_slice(),
+            "upper-case hex decodes to the right root bytes"
+        );
+    }
+
+    /// `as_bytes` hands back the bytes the value was made from.
+    #[test]
+    fn as_bytes_returns_the_bytes_the_value_holds() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            ChunkHash::from_bytes([7u8; 32]).as_bytes(),
+            &[7u8; 32],
+            "a chunk hash gives back its bytes"
+        );
+        assert_eq!(
+            Root::from_bytes([7u8; 32]).as_bytes(),
+            &[7u8; 32],
+            "a root gives back its bytes"
+        );
+    }
+
+    /// `Display` writes the lowercase hex, the same as `to_hex`.
+    #[test]
+    fn digests_display_as_their_hex() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let hash = chunk_hash(b"display");
+        assert_eq!(
+            format!("{hash}"),
+            hash.to_hex(),
+            "a chunk hash displays as its hex"
+        );
+        let root = ChunkMap::build(b"display").root();
+        assert_eq!(
+            format!("{root}"),
+            root.to_hex(),
+            "a root displays as its hex"
+        );
+    }
+
+    #[test]
+    fn a_map_is_empty_only_when_it_has_no_chunks() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert!(
+            ChunkMap::build(b"").is_empty(),
+            "a map of no bytes is empty"
+        );
+        assert!(
+            !ChunkMap::build(b"one chunk").is_empty(),
+            "a map with a chunk is not empty"
+        );
+    }
+
+    #[test]
+    fn coverage_is_empty_only_when_it_has_no_chunks() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert!(Coverage::empty(0).is_empty(), "no chunks is empty");
+        assert!(!Coverage::empty(3).is_empty(), "three chunks is not empty");
+        assert!(!Coverage::complete(1).is_empty(), "one chunk is not empty");
+    }
+
+    /// Removing one chunk in a later byte of the bitmap clears that chunk and
+    /// no other.
+    #[test]
+    fn removing_a_chunk_clears_only_that_bit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut coverage = Coverage::complete(24);
+        coverage.remove(17);
+        let missing: Vec<usize> = coverage.missing().collect();
+        assert_eq!(missing, vec![17], "only the removed chunk is missing");
+        assert_eq!(coverage.count(), 23, "the other chunks are still held");
+    }
+
+    #[test]
+    fn a_chunk_error_displays_its_message() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            ChunkError::Malformed("bad row".to_owned()).to_string(),
+            "bad row",
+            "a malformed error displays its message"
+        );
+        assert_eq!(
+            ChunkError::Poisoned("index").to_string(),
+            "the index lock was poisoned by a panic in another thread",
+            "a poisoned error names the lock"
+        );
+        let store = ChunkError::Store {
+            step: "reading a chunk".to_owned(),
+            source: Box::new(io::Error::other("disk gone")),
+        };
+        assert_eq!(
+            store.to_string(),
+            "reading a chunk",
+            "a store error displays its step"
+        );
+    }
+
+    #[test]
+    fn only_a_store_error_has_a_source() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let store = ChunkError::Store {
+            step: "reading a chunk".to_owned(),
+            source: Box::new(io::Error::other("disk gone")),
+        };
+        let source = store.source().expect("a store error carries its source");
+        assert_eq!(
+            source.to_string(),
+            "disk gone",
+            "the source is the backend error"
+        );
+        assert!(
+            ChunkError::Malformed("bad".to_owned()).source().is_none(),
+            "a malformed error has no source"
+        );
+        assert!(
+            ChunkError::Poisoned("index").source().is_none(),
+            "a poisoned error has no source"
+        );
     }
 }

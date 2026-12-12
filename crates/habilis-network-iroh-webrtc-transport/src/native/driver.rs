@@ -534,7 +534,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // The socket is reachable by anything that can route to the host
             // candidate we put in the SDP, so one garbage packet from a scanner
-            // used to kill a negotiation that was otherwise fine.
+            // must not kill a negotiation that is otherwise fine.
             let (socket, advertised) = bind_ephemeral_udp(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
                 .await
                 .expect("bind media socket");

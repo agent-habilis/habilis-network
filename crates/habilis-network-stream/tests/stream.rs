@@ -596,26 +596,3 @@ fn a_hash_minted_by_a_bind_for_node_carries_its_relay() {
         first.close().await;
     });
 }
-
-/// Gossip-only mesh: a stream is one direct lane between two endpoints that never join a mesh,
-/// so it cannot ride the gossip rung. A node that asks for `gossip` or `multihop` is refused
-/// at bind, with the reason.
-#[test]
-fn a_stream_node_refuses_the_gossip_and_multihop_transports() {
-    let guard = habilis_network_test_tracing::init();
-    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
-        for (transport, reason) in [
-            (Transport::Gossip, "a stream has no gossip"),
-            (Transport::Multihop, "a stream has no multihop"),
-        ] {
-            let options = StreamOpts::default().transport(vec![Transport::Udp, transport]);
-            let error = StreamNode::bind(&options)
-                .await
-                .expect_err("the transport must be refused");
-            assert!(
-                format!("{error:#}").contains(reason),
-                "{transport:?}: {error:#}"
-            );
-        }
-    });
-}

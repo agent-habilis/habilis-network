@@ -18,8 +18,6 @@ use iroh::endpoint;
 use n0_future::time as n0future_time;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use std::sync;
-use std::sync::atomic;
-use std::sync::atomic::Ordering;
 /// How long a hold waits for iroh to select a non-relay path. Hole punching
 /// starts as soon as the connection has both sides' candidates, and a first
 /// round lands within seconds; a punch that has not landed by now is
@@ -34,19 +32,6 @@ const RESELECT_TICK: Duration = Duration::from_millis(500);
 /// only and no direct path was selected within the deadline. Distinct from
 /// the blob lane's code so a log reader can tell the two refusals apart.
 pub(crate) const GOSSIP_RELAY_REFUSED_CODE: u32 = super::webrtc::close_code::GOSSIP_RELAY_REFUSED;
-
-/// Close code of a gossip connection whose selected path is the gossip rung. Such a
-/// connection would carry, inside gossip frames, the gossip that the frames need.
-pub(crate) const GOSSIP_RECURSION_REFUSED_CODE: u32 =
-    super::webrtc::close_code::GOSSIP_ON_GOSSIP_PATH;
-
-static GOSSIP_RECURSION_CLOSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
-
-/// How many gossip connections the recursion rule closed since the process started: a total,
-/// not a delta. A count that grows without bound is a pair that dials again after each close.
-pub(crate) fn gossip_recursion_closes() -> u64 {
-    GOSSIP_RECURSION_CLOSES.load(Ordering::Relaxed)
-}
 
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 static GOSSIP_CONNS: sync::Mutex<Vec<endpoint::WeakConnectionHandle>> =
@@ -76,24 +61,6 @@ pub(crate) fn close_gossip_links_to(remote: iroh::EndpointId) -> usize {
         })
         .map(|connection| connection.close(TEST_CLOSE_CODE.into(), b"closed by a test"))
         .count()
-}
-
-/// Close `conn` with [`GOSSIP_RECURSION_REFUSED_CODE`] once its selected path is the gossip
-/// rung, now or after a path change. Unconditional: it reads no mesh policy.
-pub(crate) fn watch_gossip_recursion(
-    connection: &Connection,
-    admission: super::admission::SignalAdmission,
-) {
-    let remote = connection.remote_id();
-    habilis_network_iroh_gossip_transport::watch_recursion(
-        connection,
-        GOSSIP_RECURSION_REFUSED_CODE,
-        move || {
-            GOSSIP_RECURSION_CLOSES.fetch_add(1, Ordering::Relaxed);
-            admission.note_closed_on_rung(remote);
-            tracing::info!(target: LOG_TARGET, %remote, "gossip connection closed: its path is the gossip rung");
-        },
-    );
 }
 
 /// Whether iroh's selected path to the remote is not the relay: a direct UDP
@@ -195,7 +162,6 @@ pub(crate) fn selected_rung(connection: &Connection) -> Option<&'static str> {
         PathKind::Ip => Some("ip"),
         PathKind::WebRtc => Some("webrtc"),
         PathKind::Multihop => Some("multihop"),
-        PathKind::Gossip => Some("gossip"),
         PathKind::Relay => Some("relay"),
         PathKind::None => None,
     }

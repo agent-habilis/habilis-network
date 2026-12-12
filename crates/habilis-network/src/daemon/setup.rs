@@ -3463,8 +3463,7 @@ mod tests {
     }
 
     /// A start that meets a live holder is refused at once, with no wait. A restart after a leave meets no
-    /// holder, because the leave waits for the daemon to end. (A spec change: the start used to try again for
-    /// 2 s, user decision.)
+    /// holder, because the leave waits for the daemon to end.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_start_that_meets_a_live_holder_is_refused_at_once() {
@@ -4381,7 +4380,6 @@ mod tests {
             lookup::TransportHandles {
                 multihop: Some(handle),
                 webrtc: Some(webrtc),
-                gossip: None,
                 admission: None,
                 role: lookup::EndpointRole::Peer,
                 options: lookup::TransportOpts::default(),
@@ -4408,7 +4406,6 @@ mod tests {
                     lookup::TransportHandles {
                         multihop,
                         webrtc,
-                        gossip: None,
                         admission: None,
                         role: lookup::EndpointRole::Peer,
                         options: lookup::TransportOpts::default(),
