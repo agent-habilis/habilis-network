@@ -7,7 +7,7 @@
 #![cfg(all(unix, feature = "host"))]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{self as unix_fs, PermissionsExt};
+use std::os::unix::fs::{self as unix_fs, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +23,9 @@ use serde::Serialize;
 
 const MESH: &str = "ipcbasemesh";
 const NICKNAME: &str = "planted";
+/// The warn of every refusal: a test of a refused base expects it, the suite fails on any other.
+const LIFECYCLE: &str = "habilis_network::lifecycle";
+const REFUSAL: &str = "unsafe runtime base";
 const PLANTED_REPLY: &str = "reply-of-the-planted-socket";
 
 #[derive(Serialize)]
@@ -141,12 +144,19 @@ async fn send_ping(base: &Path) -> Result<String, IpcError> {
     send(base, &command, &Nickname::from(NICKNAME)).await
 }
 
-/// `send` must not hand back the reply of the planted socket, and must not even connect.
+/// `send` must refuse the base with the typed error, and must not even connect.
 async fn assert_send_does_not_reach(fixture: &Fixture) {
     let answer = send_ping(&fixture.base).await;
+    let Err(IpcError::UnsafeRuntimeBase(refused)) = answer else {
+        panic!("send under an unsafe base is not UnsafeRuntimeBase: {answer:?}");
+    };
+    assert_eq!(
+        refused.base, fixture.base,
+        "the error names the base that the caller passed"
+    );
     assert!(
-        !matches!(&answer, Ok(reply) if reply == PLANTED_REPLY),
-        "send returned the reply of a socket planted under an unsafe base"
+        !refused.reason.is_empty(),
+        "the error says why the base was refused"
     );
     assert!(
         !fixture.connected.load(Ordering::SeqCst),
@@ -157,6 +167,7 @@ async fn assert_send_does_not_reach(fixture: &Fixture) {
 #[test]
 fn send_does_not_reach_a_socket_planted_under_a_linked_base() {
     let guard = ::habilis_network_test_tracing::init();
+    guard.expect_warn(LIFECYCLE, REFUSAL);
     let fixture = Fixture::plant("link-send", 0o700, true);
     ::habilis_network_test_tracing::run(guard, async {
         assert_send_does_not_reach(&fixture).await;
@@ -165,7 +176,8 @@ fn send_does_not_reach_a_socket_planted_under_a_linked_base() {
 
 #[test]
 fn active_socket_paths_lists_nothing_under_a_linked_base() {
-    let _guard = ::habilis_network_test_tracing::init();
+    let guard = ::habilis_network_test_tracing::init();
+    guard.expect_warn(LIFECYCLE, REFUSAL);
     let fixture = Fixture::plant("link-list", 0o700, true);
     let listed: Vec<PathBuf> = active_socket_paths(&fixture.base).collect();
     assert!(
@@ -177,6 +189,7 @@ fn active_socket_paths_lists_nothing_under_a_linked_base() {
 #[test]
 fn send_does_not_reach_a_socket_planted_under_a_world_writable_base() {
     let guard = ::habilis_network_test_tracing::init();
+    guard.expect_warn(LIFECYCLE, REFUSAL);
     let fixture = Fixture::plant("open-send", 0o777, false);
     ::habilis_network_test_tracing::run(guard, async {
         assert_send_does_not_reach(&fixture).await;
@@ -185,7 +198,8 @@ fn send_does_not_reach_a_socket_planted_under_a_world_writable_base() {
 
 #[test]
 fn active_socket_paths_lists_nothing_under_a_world_writable_base() {
-    let _guard = ::habilis_network_test_tracing::init();
+    let guard = ::habilis_network_test_tracing::init();
+    guard.expect_warn(LIFECYCLE, REFUSAL);
     let fixture = Fixture::plant("open-list", 0o777, false);
     let listed: Vec<PathBuf> = active_socket_paths(&fixture.base).collect();
     assert!(
@@ -233,6 +247,28 @@ fn an_absent_base_is_no_daemon_and_lists_nothing() {
         assert!(
             matches!(answer, Err(IpcError::NoDaemon(_))),
             "send on an absent base is NoDaemon, got {answer:?}"
+        );
+    });
+}
+
+/// A base of another user, with nothing planted: `/usr` is owned by root. As root it is an own folder
+/// that others cannot write to, so the check has nothing to refuse.
+#[test]
+fn send_refuses_a_base_of_another_user() {
+    let guard = ::habilis_network_test_tracing::init();
+    let probe = PathBuf::from("/tmp").join(format!("hn40-{}-owner", process::id()));
+    fs::create_dir(&probe).expect("the probe folder is new");
+    let owner = fs::metadata(&probe).expect("the probe folder exists").uid();
+    fs::remove_dir(&probe).expect("the probe folder is empty");
+    if owner == 0 {
+        return;
+    }
+    guard.expect_warn(LIFECYCLE, REFUSAL);
+    ::habilis_network_test_tracing::run(guard, async {
+        let answer = send_ping(Path::new("/usr")).await;
+        assert!(
+            matches!(answer, Err(IpcError::UnsafeRuntimeBase(_))),
+            "send under a base of another user is UnsafeRuntimeBase, got {answer:?}"
         );
     });
 }
