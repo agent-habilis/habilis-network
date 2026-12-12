@@ -169,7 +169,6 @@ async fn run_checked<Driver: NodeDriver>(
         },
         chunks,
     );
-    state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
     let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
     state.fetches = chunk_fetch::Fetches::new(fetch_tx);
     let (direct_rx, path_rx, send_started_rx) = wire_transports(

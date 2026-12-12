@@ -1,4 +1,4 @@
-//! Resolving a join target: a mesh id, or an invite to an invite-only mesh.
+//! Resolving a join target: a mesh id.
 
 mod join_target;
 mod join_target_error;
@@ -16,8 +16,7 @@ mod tests {
 
     // The consumer builds its own "use the topic command instead" hint off this
     // variant, so the trimmed input has to survive classification verbatim.
-    use crate::{crypto, invite, meshes};
-    use std::time;
+    use crate::crypto;
     #[test]
     fn a_non_token_string_is_unrecognized_and_echoes_its_input() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -79,49 +78,6 @@ mod tests {
         assert!(
             matches!(parsed, Ok(JoinTarget::Mesh(_))),
             "a valid id classifies as a mesh target"
-        );
-    }
-
-    fn invite_only_mesh() -> meshes::Mesh {
-        use crate::meshes::{Mesh, MeshConfig, MeshName};
-        let mut mesh = Mesh::try_new(
-            crypto::Seed::new([5u8; 32]),
-            MeshName::try_new("t").expect("the literal \"t\" is a valid mesh name"),
-            MeshConfig::loopback(),
-        )
-        .expect("the fixture seed, name and config form a valid mesh");
-        mesh.set_invite();
-        mesh
-    }
-
-    #[test]
-    fn a_bare_invite_only_hash_is_refused_at_unlock_with_a_pointer() {
-        let _guard = ::habilis_network_test_tracing::init();
-        // The attack: skip the invite and join with the raw hash. `unlock` must
-        // refuse, so no mesh is ever derived without its root.
-        let id = invite_only_mesh().to_string();
-        let target: JoinTarget = id.parse().expect("the id text in this test is a valid id");
-        let error: String = resolve(&target)
-            .expect("the target in this test is a valid resolvable id")
-            .unlock(None)
-            .expect_err("unlock refuses a password-protected mesh given no password")
-            .to_string();
-        assert!(error.contains("invite-only"), "got: {error}");
-    }
-
-    #[test]
-    fn a_minted_invite_classifies_as_invite() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let token = invite::mint(
-            &invite_only_mesh(),
-            Some(time::Duration::from_hours(1)),
-            None,
-        )
-        .expect("the fixture mesh is invite-only, so minting a ticket succeeds");
-        let parsed: Result<JoinTarget, _> = token.parse();
-        assert!(
-            matches!(parsed, Ok(JoinTarget::Invite(_))),
-            "a minted invite classifies as an invite target"
         );
     }
 }

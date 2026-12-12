@@ -18,13 +18,8 @@ use crate::tuning::MAX_CONNECTIONS;
 
 // Mesh ids and tickets carry no sigil and no `://` separator: both are bare
 // Base58Check, told apart by the kind byte inside the payload (see
-// `protocol::meshes`, `blob::ticket`, `invite::ticket`). Being pure ASCII, an
-// id drops into a path, a URL, or a shell word verbatim.
-
-/// Default lifetime of a minted invite ticket when `--ttl` is omitted (24h).
-/// A finite window by default so a forgotten invite stops admitting; the
-/// creator can override, and `--ttl none`/`0` mints a no-expiry invite.
-pub const INVITE_DEFAULT_TTL: Duration = Duration::from_hours(24);
+// `protocol::meshes`, `blob::ticket`). Being pure ASCII, an id drops into a
+// path, a URL, or a shell word verbatim.
 
 /// Maximum size in bytes of a serialized mesh message. A network-wide
 /// wire contract (must be uniform across members), so it lives here.

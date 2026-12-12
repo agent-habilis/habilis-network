@@ -10,7 +10,7 @@
 /// to a no-op and diverges. Change a domain or the envelope, bump this.
 ///
 /// The domains carry the **engine's** name (`habilis-mesh/…`): the unicast and blob ALPNs, the
-/// seal/sym/x25519/invite seeds, the message signing domain, the directory base seed, and the
+/// seal/sym/x25519 seeds, the message signing domain, the directory base seed, and the
 /// shared-document genesis actor. A consumer's own bridge ALPN carries the name of the application,
 /// because it belongs to the application, not to this engine.
 ///

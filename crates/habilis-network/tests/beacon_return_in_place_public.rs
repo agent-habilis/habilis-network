@@ -161,7 +161,6 @@ async fn spawn_with(
         MeshConfig::new(
             LookupOpts::new(RelayChoice::Custom(ladder.to_vec())),
             None,
-            None,
             TransportPolicy::default().relay_transport(false),
         ),
     )

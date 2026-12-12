@@ -6,8 +6,6 @@ use super::locked_mesh::LockedMesh;
 use super::mesh_secret::MeshSecret;
 use super::{ConfigError, LookupOpts, MeshConfig, MeshName, SEED_LEN, TransportPolicy, VERSION};
 use iroh_base::{EndpointId, SecretKey};
-use rand::RngCore;
-use zeroize::Zeroizing;
 
 use crate::crypto::{self, Keying, Seed, SymmetricKey};
 
@@ -43,9 +41,8 @@ pub struct Mesh {
 }
 
 impl fmt::Debug for Mesh {
-    // Redact all secret material — the seed *is* the join capability, and the
-    // invite root / issuer secret gate an invite-only mesh — so a stray `{:?}`
-    // in a log can never leak them (mirrors `crypto::Password`).
+    // Redact all secret material — the seed *is* the join capability — so a
+    // stray `{:?}` in a log can never leak it (mirrors `crypto::Password`).
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("Mesh");
         debug
@@ -56,14 +53,13 @@ impl fmt::Debug for Mesh {
     }
 }
 
-/// Refuse a config that names a secret the caller does not hold. A password
-/// verifier needs the password to unlock it, and an issuer needs the minting
-/// session, so neither may arrive with a bare [`Mesh`].
+/// Refuse a config that names a secret the caller does not hold: a password
+/// verifier needs the password to unlock it, so it may not arrive with a bare
+/// [`Mesh`].
 pub(super) fn refuse_secret_config(config: &MeshConfig) -> Result<(), ConfigError> {
-    if config.password.is_some() || config.issuer_pubkey.is_some() {
+    if config.password.is_some() {
         return Err(ConfigError::Invalid(
-            "a config with a password or an invite issuer is set by set_password or set_invite, \
-             or unlocked from a LockedMesh"
+            "a config with a password is set by set_password, or unlocked from a LockedMesh"
                 .to_owned(),
         ));
     }
@@ -74,10 +70,9 @@ impl Mesh {
     /// A mesh with the wire `seed` of its id.
     ///
     /// # Errors
-    /// # Errors
-    /// A [`ConfigError::Invalid`] when the config carries a password verifier or an
-    /// invite issuer. Such a mesh has a secret the caller does not hold, so it is set by
-    /// [`Mesh::set_password`] or [`Mesh::set_invite`], or unlocked from a [`LockedMesh`].
+    /// A [`ConfigError::Invalid`] when the config carries a password verifier.
+    /// Such a mesh has a secret the caller does not hold, so it is set by
+    /// [`Mesh::set_password`], or unlocked from a [`LockedMesh`].
     pub fn try_new(seed: Seed, name: MeshName, config: MeshConfig) -> Result<Self, ConfigError> {
         refuse_secret_config(&config)?;
         Ok(Mesh {
@@ -96,9 +91,8 @@ impl Mesh {
     /// same id with zero coordination.
     ///
     /// # Errors
-    /// # Errors
-    /// A [`ConfigError::Invalid`] when the config carries a password verifier or an
-    /// invite issuer (see [`Mesh::try_new`]). A topic's secret is the string itself.
+    /// A [`ConfigError::Invalid`] when the config carries a password verifier
+    /// (see [`Mesh::try_new`]). A topic's secret is the string itself.
     pub fn for_topic(topic: &str, config: MeshConfig) -> Result<Self, ConfigError> {
         refuse_secret_config(&config)?;
         let seed = crypto::topic_seed(topic);
@@ -119,18 +113,14 @@ impl Mesh {
         &self.seed
     }
 
-    /// The seed every derivation uses: the invite root for an invite-only
-    /// mesh, the stretched password key when a password is applied, else the
-    /// wire seed. (Invite-only and password are mutually exclusive in the id:
-    /// an invite-only mesh's password, if any, only wraps its invite tickets —
-    /// it never folds into the topic here.)
+    /// The seed every derivation uses: the stretched password key when a
+    /// password is applied, else the wire seed.
     ///
-    /// Derivations reach a secret only through [`LockedMesh::unlock`],
-    /// [`LockedMesh::redeem_with`], [`Mesh::set_password`] or [`Mesh::set_invite`],
-    /// and a [`LockedMesh`] has no derivation methods at all.
+    /// Derivations reach a secret only through [`LockedMesh::unlock`] or
+    /// [`Mesh::set_password`], and a [`LockedMesh`] has no derivation methods
+    /// at all.
     fn effective_seed(&self) -> Keying<'_> {
         match &self.secret {
-            MeshSecret::Invite { root, .. } => Keying::Secret(root),
             MeshSecret::Password(key) => Keying::Secret(key),
             MeshSecret::Open => Keying::Wire(&self.seed),
         }
@@ -174,7 +164,7 @@ impl Mesh {
     pub fn mesh_key(&self) -> Option<SymmetricKey> {
         match &self.secret {
             MeshSecret::Password(key) => Some(key.clone()),
-            MeshSecret::Open | MeshSecret::Invite { .. } => None,
+            MeshSecret::Open => None,
         }
     }
 
@@ -187,54 +177,6 @@ impl Mesh {
         drop(password);
         self.config.password = Some(crypto::password_verifier(&key));
         self.secret = MeshSecret::Password(key);
-    }
-
-    /// Whether this mesh is invite-only (the id carries an issuer pubkey, so
-    /// the bare hash cannot join — a creator-minted invite is required).
-    #[must_use]
-    pub fn requires_invite(&self) -> bool {
-        self.config.issuer_pubkey.is_some()
-    }
-
-    /// Create-side: turn this into an invite-only mesh. Mints a random invite
-    /// **root** (the derivation secret, held only in memory and in the invites
-    /// this creator issues) and an Ed25519 **issuer** keypair (the mint
-    /// authority), baking the issuer public key into the id. Both secrets stay
-    /// in-memory only, so a creator restart ends minting.
-    pub fn set_invite(&mut self) {
-        let mut root = Zeroizing::new([0u8; SEED_LEN]);
-        rand::rng().fill_bytes(&mut *root);
-        let mut issuer_bytes = Zeroizing::new([0u8; 32]);
-        rand::rng().fill_bytes(&mut *issuer_bytes);
-        let issuer = SecretKey::from_bytes(&issuer_bytes);
-        self.config.issuer_pubkey = Some(*issuer.public().as_bytes());
-        self.secret = MeshSecret::Invite {
-            root: SymmetricKey::from(root),
-            issuer: Some(Box::new(issuer)),
-        };
-    }
-
-    /// The issuer private key, for signing a minted invite (creator only).
-    pub(crate) fn issuer_secret(&self) -> Option<&SecretKey> {
-        match &self.secret {
-            MeshSecret::Invite { issuer, .. } => issuer.as_deref(),
-            MeshSecret::Open | MeshSecret::Password(_) => None,
-        }
-    }
-
-    /// The invite root secret to embed in a minted invite (creator only).
-    pub(crate) fn invite_key(&self) -> Option<&SymmetricKey> {
-        match &self.secret {
-            MeshSecret::Invite { root, .. } => Some(root),
-            MeshSecret::Open | MeshSecret::Password(_) => None,
-        }
-    }
-
-    /// The public identity salt (the wire seed) an invite ticket wraps its root
-    /// under when password-protected — public and in the hash, so both minter
-    /// and redeemer derive the same wrap key from the password alone.
-    pub(crate) fn wrap_salt(&self) -> &Seed {
-        &self.seed
     }
 
     /// The gossip `TopicId` — the one derivation entry point, so no caller

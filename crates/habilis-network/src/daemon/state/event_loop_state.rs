@@ -33,7 +33,6 @@ use crate::gossip::digest_round::DigestRound;
 use crate::gossip::outstanding_pulls::OutstandingPulls;
 use crate::gossip::serve_budget::ServeBudget;
 use crate::protocol::identity::{Identity, IdentityProof, verify_proof};
-use crate::protocol::meshes::Mesh;
 use crate::protocol::messages::{Authored, Message, Verified, WireFrame};
 use crate::protocol::{AuthorKey, DedupKey, MeshId, Nickname, ShardGroup, SymmetricKey, UnixSecs};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
@@ -1013,11 +1012,6 @@ pub struct EventLoopState {
     /// blob ticket inherits the same password — a scraped ticket then can't be
     /// redeemed without it. Kept out of logs (`Password` redacts its `Debug`).
     pub(crate) mesh_password: Option<crypto::Password>,
-    /// The invite-only **creator's** mesh (secrets and all), retained so the
-    /// `invite` IPC command can mint. `Some` only on the creator; set from
-    /// `EventLoopConfig` after construction, so `new` defaults it to `None`
-    /// and the many test call sites need no new argument.
-    pub(crate) mint_mesh: Option<Mesh>,
     /// Symmetric key for broadcast-chat app bodies on a passworded
     /// mesh, `derive_secret(mesh_key, "broadcast")` — domain-separated from
     /// the state/meta doc keys. `None` ⇒ chat stays plaintext. Wiped on drop.
@@ -1257,7 +1251,6 @@ impl EventLoopState {
             recovery_trips: 0,
             ping_round: None,
             mesh_password,
-            mint_mesh: None,
             broadcast_key,
             idle: IdleCounters::default(),
         }
@@ -2749,13 +2742,6 @@ impl EventLoopState {
     #[must_use]
     pub fn mesh_password(&self) -> Option<&crypto::Password> {
         self.mesh_password.as_ref()
-    }
-
-    /// The creator's invite-minting mesh; `Some` only on the creator of an
-    /// invite-only mesh.
-    #[must_use]
-    pub fn mint_mesh(&self) -> Option<&Mesh> {
-        self.mint_mesh.as_ref()
     }
 
     /// Arm a ping round, replacing any already in flight.

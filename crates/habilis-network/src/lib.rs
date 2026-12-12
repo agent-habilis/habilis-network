@@ -63,25 +63,20 @@ pub mod protocol {
     pub use habilis_network_protocol::{
         AdvertiseRequiresReachable, AppFrameParams, AppTag, AuthorKey, Authored, BodyError,
         Channel, ChoiceError, ContentHash, CorrId, DEFAULT_DIRECTORY, DedupKey, DirectorySelection,
-        IdError, Identity, InviteTicket, JoinTarget, JoinTargetError, LockedMesh, Lookup,
-        LookupOpts, LookupSet, Mesh, MeshConfig, MeshId, MeshIdError, MeshName, Message,
-        MessageBody, MessageId, MessageKind, NameError, Nickname, NicknameError, OptFlag, Password,
-        PresenceSubtype, Proof, RelayChoice, RelayLadder, RelayLadderError, RelaySelection, Seed,
-        Shard, ShardGroup, Signer, SymmetricKey, TicketAuth, TicketSecret, TopicId, Transport,
-        TransportPolicy, UnixSecs, UnlockError, Verified, base58check, crypto, ct_eq, directory,
-        encode_pubkey, identity, invite, iroh_base, meshes, messages, nickname_error,
-        peer_addr_error, reassembly, resolve_lookups, resolver, seal_error, seal_to_body,
-        sole_addressee, validate_advertise,
+        IdError, Identity, JoinTarget, JoinTargetError, LockedMesh, Lookup, LookupOpts, LookupSet,
+        Mesh, MeshConfig, MeshId, MeshIdError, MeshName, Message, MessageBody, MessageId,
+        MessageKind, NameError, Nickname, NicknameError, OptFlag, Password, PresenceSubtype, Proof,
+        RelayChoice, RelayLadder, RelayLadderError, RelaySelection, Seed, Shard, ShardGroup,
+        Signer, SymmetricKey, TicketAuth, TicketSecret, TopicId, Transport, TransportPolicy,
+        UnixSecs, UnlockError, Verified, base58check, crypto, ct_eq, directory, encode_pubkey,
+        identity, iroh_base, meshes, messages, nickname_error, peer_addr_error, reassembly,
+        resolve_lookups, resolver, seal_error, seal_to_body, sole_addressee, validate_advertise,
     };
     #[cfg(any(test, feature = "test-fixtures"))]
     pub use habilis_network_protocol::{BuildMsgParams, build_msg_bytes};
 }
 
-/// Creator-minted invites. The redeem + decode primitives back
-/// `resolver::JoinTarget::Invite`; `mint` is re-exported for consumers
-/// through [`ops::invite`](crate::ops::invite).
-pub(crate) use habilis_network_protocol::directory;
-pub(crate) use habilis_network_protocol::{invite, resolver};
+pub(crate) use habilis_network_protocol::{directory, resolver};
 
 pub(crate) use habilis_network_protocol::reassembly;
 

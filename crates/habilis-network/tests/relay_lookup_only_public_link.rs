@@ -129,7 +129,6 @@ async fn spawn_with(
         MeshConfig::new(
             LookupOpts::new(RelayChoice::Custom(vec![relay.clone()])),
             None,
-            None,
             TransportPolicy::default().relay_transport(false),
         ),
     )

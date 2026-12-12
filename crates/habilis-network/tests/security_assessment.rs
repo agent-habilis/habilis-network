@@ -205,27 +205,3 @@ async fn e6_password_mesh_outsider_reads_the_full_mesh_id_off_the_wire() {
     );
     assert_no_mesh_secret_on_the_wire(&wire_bytes, &mesh, &mesh_seed);
 }
-
-/// E6, invite mesh: the issuer key changes nothing about the `mesh` field either.
-#[tokio::test]
-async fn e6_invite_mesh_outsider_reads_the_full_mesh_id_off_the_wire() {
-    let _guard = habilis_network_test_tracing::init();
-    let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
-    let mesh_seed = fresh_seed(3);
-    let mut mesh = Mesh::try_new(
-        mesh_seed,
-        MeshName::try_new("e6-invite").expect("a name"),
-        config,
-    )
-    .expect("a mesh");
-    mesh.set_invite();
-
-    let (seen, real, wire_bytes) = outsider_reads_the_mesh_field(&mesh).await;
-    println!("E6 invite: outsider saw mesh id {seen}");
-
-    assert_ne!(
-        seen, real,
-        "an invite-only mesh still put its full mesh id on the wire in clear"
-    );
-    assert_no_mesh_secret_on_the_wire(&wire_bytes, &mesh, &mesh_seed);
-}

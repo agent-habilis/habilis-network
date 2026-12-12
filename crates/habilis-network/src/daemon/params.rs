@@ -98,13 +98,12 @@ pub fn derive_topic_mesh(string: &str) -> Result<Mesh, SetupError> {
 /// ```
 pub fn derive_topic_mesh_with(string: &str, lookups: LookupOpts) -> Result<Mesh, SetupError> {
     let transport = MeshConfig::default_transport(&lookups);
-    derive_topic_mesh_config(string, MeshConfig::new(lookups, None, None, transport))
+    derive_topic_mesh_config(string, MeshConfig::new(lookups, None, transport))
 }
 
 /// [`derive_topic_mesh_with`] for a caller with a whole [`MeshConfig`] to bake
-/// in — a topic mesh whose relay is lookup only, say. Password and invite
-/// fields are meaningless on a topic mesh (its secret is the string) and are
-/// dropped.
+/// in — a topic mesh whose relay is lookup only, say. The password field is
+/// meaningless on a topic mesh (its secret is the string) and is dropped.
 ///
 /// # Errors
 /// The string is empty or whitespace, or `config` fails
@@ -128,7 +127,7 @@ pub fn derive_topic_mesh_config(string: &str, config: MeshConfig) -> Result<Mesh
     config.validate().map_err(SetupError::Config)?;
     Mesh::for_topic(
         string,
-        MeshConfig::new(config.lookups, None, None, config.transport),
+        MeshConfig::new(config.lookups, None, config.transport),
     )
     .map_err(SetupError::Config)
 }
@@ -218,7 +217,6 @@ mod topic_derivation_tests {
             MeshConfig::new(
                 LookupOpts::public_preset(),
                 None,
-                None,
                 TransportPolicy::default().relay_transport(false),
             ),
         )
@@ -247,7 +245,6 @@ mod topic_derivation_tests {
         let _guard = ::habilis_network_test_tracing::init();
         let config = MeshConfig::new(
             LookupOpts::loopback(),
-            None,
             None,
             TransportPolicy::default().relay_transport(true),
         );

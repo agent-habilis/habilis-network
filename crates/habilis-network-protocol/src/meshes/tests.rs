@@ -32,7 +32,6 @@ fn custom_config() -> MeshConfig {
             ]),
         },
         password: None,
-        issuer_pubkey: None,
         transport: TransportPolicy::default(),
     }
 }
@@ -137,7 +136,6 @@ fn ladder_config(count: usize) -> MeshConfig {
             relay_lookup: RelayChoice::Custom(ladder),
         },
         password: None,
-        issuer_pubkey: None,
         transport: TransportPolicy::default(),
     }
 }
@@ -180,7 +178,6 @@ fn validate_rejects_a_relay_url_over_the_wire_ceiling() {
             ]),
         },
         password: None,
-        issuer_pubkey: None,
         transport: TransportPolicy::default(),
     };
     let error = config
@@ -251,7 +248,6 @@ fn password_verifier_yields_different_id_and_round_trips() {
     let passworded = MeshConfig {
         lookups: LookupOpts::public_preset(),
         password: Some([0x5au8; 16]),
-        issuer_pubkey: None,
         transport: TransportPolicy::default(),
     };
     let one = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::public_preset())
@@ -282,25 +278,19 @@ fn password_verifier_yields_different_id_and_round_trips() {
 #[test]
 fn constructors_refuse_a_config_that_names_a_secret() {
     let _guard = ::habilis_network_test_tracing::init();
-    let with_password = MeshConfig {
+    let config = MeshConfig {
         password: Some([1u8; 16]),
         ..MeshConfig::public_preset()
     };
-    let with_issuer = MeshConfig {
-        issuer_pubkey: Some([2u8; 32]),
-        ..MeshConfig::public_preset()
-    };
-    for config in [with_password, with_issuer] {
-        let by_new = Mesh::try_new(dummy_seed(), dummy_name(), config.clone())
-            .expect_err("the same config is refused as a mesh, as this test expects");
-        assert!(by_new.to_string().contains("set_password"), "got: {by_new}");
-        let by_topic = Mesh::for_topic("topic", config)
-            .expect_err("the topic in this test is refused by for_topic, as this test expects");
-        assert!(
-            by_topic.to_string().contains("set_invite"),
-            "got: {by_topic}"
-        );
-    }
+    let by_new = Mesh::try_new(dummy_seed(), dummy_name(), config.clone())
+        .expect_err("the same config is refused as a mesh, as this test expects");
+    assert!(by_new.to_string().contains("set_password"), "got: {by_new}");
+    let by_topic = Mesh::for_topic("topic", config)
+        .expect_err("the topic in this test is refused by for_topic, as this test expects");
+    assert!(
+        by_topic.to_string().contains("set_password"),
+        "got: {by_topic}"
+    );
 }
 
 #[test]
@@ -366,7 +356,7 @@ fn set_password_bakes_verifier_and_unlock_verifies_it() {
         .expect("a mesh serializes to text that parses back");
     let error = creator_locked
         .unlock(Some(&Password::new("hunter3".to_owned())))
-        .expect_err("unlock refuses the wrong password for an invite-only mesh");
+        .expect_err("unlock refuses the wrong password for a password-protected mesh");
     assert_eq!(
         error,
         UnlockError::WrongPassword,
@@ -404,23 +394,6 @@ fn unlock_without_the_password_on_a_passworded_id_is_rejected() {
         error,
         UnlockError::PasswordRequired,
         "a passworded id without its password is refused"
-    );
-}
-
-#[test]
-fn unlock_refuses_an_invite_only_id() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let mut creator = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::public_preset())
-        .expect("the fixture seed, name and public config form a valid mesh");
-    creator.set_invite();
-    let error = creator
-        .locked()
-        .unlock(None)
-        .expect_err("a password-protected mesh refuses to unlock with no password");
-    assert_eq!(
-        error,
-        UnlockError::InviteOnly,
-        "an invite-only id is refused on unlock"
     );
 }
 

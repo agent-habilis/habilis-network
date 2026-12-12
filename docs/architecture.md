@@ -111,7 +111,7 @@ The engine depends on `habilis-network-iroh-webrtc-transport` on both targets: t
 | Crate | Role |
 |---|---|
 | `habilis-network-util` | Host helpers: runtime directories, clock, tuning dials, bounded containers, every constant. |
-| `habilis-network-protocol` | Wire vocabulary: messages, mesh ids, identity, sealing, invites, multipart reassembly, the directory ad codec. Depends on `iroh-base` only. |
+| `habilis-network-protocol` | Wire vocabulary: messages, mesh ids, identity, sealing, multipart reassembly, the directory ad codec. Depends on `iroh-base` only. |
 | `habilis-network-doc` | The `state` and `meta` slice channels: one signed slice for each author, the slice store, and the pointer of a slice whose value is chunked. |
 | `habilis-network-logging` | Tracing sink and directive filter. |
 | `habilis-network` | The engine. The only crate that names `iroh` and `iroh-gossip`. |
@@ -192,14 +192,17 @@ Case-folding is platform-dependent and URL paths are case-sensitive, so any stro
 Two callers that pass the same string converge with zero coordination.
 The mesh's *display* name is a separate, deterministic function of the same string (`MeshName::sanitize_topic`): a leading URL scheme and, for an http(s) URL, the query/fragment are dropped for readability only (the seed above still hashes the full string), then every run of characters outside the ASCII allow-list becomes a single `-`, capped at 32 characters with the overlong tail marked `...`, falling back to `topic` when nothing valid survives.
 
-### 4.5 Passwords and invites
+### 4.5 Passwords
 
 A password mesh stretches the password with Argon2id.
 The salt is the mesh seed, and the parameters (19 MiB, 2 iterations, 1 lane) are a network-wide wire contract.
 A parameter change strands every existing password mesh, so the values are frozen.
 On a password mesh, receivers drop every plaintext broadcast body.
-An invite-only mesh holds its issuer key in memory only.
-An invite ticket has a default life of 24 hours.
+
+**Removed (security assessment E5)**: the invite-only mesh kind, its ticket, and the mint/redeem commands.
+For an invite with no password, the derivation root lived in the ticket itself, so an expiry bound only a cooperating client, not an attacker who captured the ticket.
+A password mesh gives the same gate with no such gap: the verifier is checked before any derivation, and a wrong or missing password never yields the mesh's secret.
+An id minted by an older build with the retired invite-only feature bit no longer decodes.
 
 ### 4.6 Sealed frames
 

@@ -7,16 +7,15 @@ use super::mesh::Mesh;
 use super::mesh_secret::MeshSecret;
 use super::{ConfigError, MeshConfig, MeshName, NAME_MAX_BYTES, SEED_LEN, VERSION};
 use crate::base58check;
-use crate::crypto::{self, Seed, SymmetricKey};
+use crate::crypto::{self, Seed};
 
 use std::{error, str};
 /// A decoded mesh id that has no secret yet.
 ///
 /// Decoding an id (`FromStr`) yields this, not a [`Mesh`]: the id declares
-/// what the mesh needs (a password verifier, an issuer key), but it cannot
-/// derive anything, so there is no `topic_id` or `rendezvous_id` to call. The
-/// secret is applied by [`LockedMesh::unlock`] (a password) or, for an
-/// invite-only mesh, by redeeming an invite ticket.
+/// what the mesh needs (a password verifier), but it cannot derive anything,
+/// so there is no `topic_id` or `rendezvous_id` to call. The secret is
+/// applied by [`LockedMesh::unlock`].
 ///
 /// A locked id has no derivation, so calling one does not compile:
 ///
@@ -64,8 +63,6 @@ pub struct LockedMesh {
 #[non_exhaustive]
 #[must_use]
 pub enum UnlockError {
-    /// The id is invite-only: a bare hash never joins, redeem an invite.
-    InviteOnly,
     /// The id carries a password verifier and none was given.
     PasswordRequired,
     /// The id carries no password verifier and one was given.
@@ -77,9 +74,6 @@ pub enum UnlockError {
 impl fmt::Display for UnlockError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::InviteOnly => {
-                "this mesh is invite-only — join with an invite ticket, not the bare hash"
-            }
             Self::PasswordRequired => "this mesh requires a password",
             Self::NoPassword => "this mesh has no password — drop --password",
             Self::WrongPassword => "wrong password",
@@ -127,13 +121,6 @@ impl LockedMesh {
         self.config.password.is_some()
     }
 
-    /// Whether the id carries an issuer key, so the bare id cannot join and an
-    /// invite is required.
-    #[must_use]
-    pub fn requires_invite(&self) -> bool {
-        self.config.issuer_pubkey.is_some()
-    }
-
     /// True when the mesh is loopback-only (no off-machine lookups).
     #[must_use]
     pub fn is_loopback(&self) -> bool {
@@ -162,12 +149,8 @@ impl LockedMesh {
     /// the stretched key. ~100ms of Argon2id by design.
     ///
     /// # Errors
-    /// See [`UnlockError`]: the id is invite-only, the password is missing,
-    /// unneeded or wrong.
+    /// See [`UnlockError`]: the password is missing, unneeded or wrong.
     pub fn unlock(self, password: Option<&crypto::Password>) -> Result<Mesh, UnlockError> {
-        if self.requires_invite() {
-            return Err(UnlockError::InviteOnly);
-        }
         let secret = match (&self.config.password, password) {
             (None, None) => MeshSecret::Open,
             (None, Some(_)) => return Err(UnlockError::NoPassword),
@@ -186,30 +169,6 @@ impl LockedMesh {
             secret,
             config: self.config,
         })
-    }
-
-    /// Redeem-side: the invite `root` a verified invite ticket carries becomes
-    /// the derivation secret. The redeemer holds no issuer secret, so it can
-    /// join but never mint.
-    pub(crate) fn redeem_with(self, root: SymmetricKey) -> Mesh {
-        Mesh {
-            name: self.name,
-            seed: self.seed,
-            secret: MeshSecret::Invite { root, issuer: None },
-            config: self.config,
-        }
-    }
-
-    /// The issuer public key the id carries — a redeemer verifies each invite's
-    /// signature against it.
-    pub(crate) fn issuer_pubkey(&self) -> Option<&[u8; 32]> {
-        self.config.issuer_pubkey.as_ref()
-    }
-
-    /// The public identity salt (the wire seed) an invite ticket wraps its root
-    /// under when password-protected.
-    pub(crate) fn wrap_salt(&self) -> &Seed {
-        &self.seed
     }
 }
 

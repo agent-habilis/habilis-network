@@ -5,10 +5,10 @@ use zeroize::Zeroizing;
 use super::derive;
 
 use std::fmt;
-/// A 32-byte key that encrypts, wraps or derives: the stretched password key,
-/// the invite root, and each key derived from them. Its bytes are wiped on
-/// drop, `Debug` prints no byte, and the type has no `PartialEq`: compare two
-/// with [`super::ct_eq`] on [`Self::as_bytes`].
+/// A 32-byte key that encrypts, wraps or derives: the stretched password key
+/// and each key derived from it. Its bytes are wiped on drop, `Debug` prints
+/// no byte, and the type has no `PartialEq`: compare two with
+/// [`super::ct_eq`] on [`Self::as_bytes`].
 ///
 /// # Examples
 ///

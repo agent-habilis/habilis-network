@@ -33,10 +33,6 @@ pub enum SetupKind {
         /// by the frontend: the verifier's salt is the seed, which is
         /// minted below.
         password: Option<Password>,
-        /// `--invite-only`: mint an invite root + issuer keypair here (the
-        /// issuer pubkey is baked into the id) so the bare hash can't join —
-        /// only creator-minted invites can.
-        invite_only: bool,
     },
     /// Join a mesh.
     Join {

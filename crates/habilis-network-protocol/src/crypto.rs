@@ -28,9 +28,7 @@ mod keying;
 pub(crate) use keying::Keying;
 mod password;
 pub use password::Password;
-pub(crate) use password::{
-    PASSWORD_VERIFIER_LEN, invite_wrap_key, password_verifier, stretch_mesh_password,
-};
+pub(crate) use password::{PASSWORD_VERIFIER_LEN, password_verifier, stretch_mesh_password};
 mod rendezvous;
 pub(crate) use rendezvous::{
     RENDEZVOUS_LADDER, rendezvous_id, rendezvous_ports, rendezvous_secret,

@@ -37,10 +37,12 @@ impl fmt::Display for JoinTargetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             JoinTargetError::MalformedMeshId(error) => error.fmt(formatter),
-            JoinTargetError::Unrecognized(input) => write!(
-                formatter,
-                "`{input}` is not a mesh id or invite (expected a base58 mesh id or invite ticket)"
-            ),
+            JoinTargetError::Unrecognized(input) => {
+                write!(
+                    formatter,
+                    "`{input}` is not a mesh id (expected a base58 mesh id)"
+                )
+            }
         }
     }
 }

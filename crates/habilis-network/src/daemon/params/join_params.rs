@@ -74,20 +74,6 @@ impl JoinParams {
                     }
                 })?
             }
-            // Redeem the invite: verify the creator's signature + expiry and
-            // unwrap the join root. An invite-only mesh carries no id-level
-            // password verifier — the invite's own `password` flag drives the
-            // prompt, and `redeem` unwraps the root with it.
-            JoinTarget::Invite(invite) => {
-                match (&self.password, invite.requires_password()) {
-                    (None, true) => return Err(SetupError::PasswordRequired),
-                    (Some(_), false) => return Err(SetupError::InviteNoPassword),
-                    _ => {}
-                }
-                invite
-                    .redeem(self.password.as_ref())
-                    .map_err(SetupError::Invite)?
-            }
             _ => {
                 return Err(SetupError::internal(anyhow::anyhow!(
                     "this join target is not supported by this build"
@@ -98,7 +84,7 @@ impl JoinParams {
             kind: SetupKind::Join {
                 mesh,
                 // Retained so the daemon can key blob-ticket protection with the
-                // same password (`None` for a passwordless id/invite).
+                // same password (`None` for a passwordless id).
                 password: self.password,
             },
             author: self.nickname.unwrap_or_else(Nickname::random),

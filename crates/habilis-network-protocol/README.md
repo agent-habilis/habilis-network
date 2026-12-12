@@ -1,7 +1,7 @@
 # habilis-network-protocol
 
 The wire vocabulary every habilis-network consumer speaks: messages, mesh ids,
-nicknames, seed-derived identity, sealing, and invites.
+nicknames, seed-derived identity, and sealing.
 
 Flat by design. The implementation is split across private submodules,
 and everything is re-exported at the crate root, so a consumer writes one

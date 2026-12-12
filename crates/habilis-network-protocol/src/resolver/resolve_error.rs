@@ -21,18 +21,12 @@ use std::fmt;
 pub enum ResolveError {
     /// The mesh id does not decode. The text names why.
     InvalidId(String),
-    /// An invite reached `resolve`, which takes only a mesh id. The join redeems
-    /// an invite in `JoinParams::resolve`.
-    InviteTarget,
 }
 
 impl fmt::Display for ResolveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidId(reason) => write!(formatter, "invalid mesh id: {reason}"),
-            Self::InviteTarget => {
-                formatter.write_str("internal: an invite target must be redeemed via JoinParams")
-            }
         }
     }
 }

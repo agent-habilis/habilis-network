@@ -600,9 +600,6 @@ struct Assembled {
     /// The Argon2id-stretched mesh key — retained to derive the state/meta/
     /// broadcast content-encryption keys. `None` when passwordless. Wiped on drop.
     mesh_key: Option<SymmetricKey>,
-    /// The invite-only creator's mesh (with its in-memory issuer key + root),
-    /// retained so `invite` can mint. `Some` only on an invite-only creator.
-    mint_mesh: Option<Mesh>,
     /// The multi-hop transport handle when the mesh policy has `multihop`, threaded
     /// into `EventLoopState` so the link-state tick can feed its routing table.
     /// Present with the `multihop` feature; the native underlay builder that fills
@@ -1716,7 +1713,6 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         cohost,
         mesh_password,
         mesh_key,
-        mint_mesh,
         #[cfg(feature = "multihop")]
             multihop: multihop_handle,
         #[cfg(feature = "multihop")]
@@ -1752,7 +1748,6 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             mesh: mesh_id,
             name: mesh_name,
             topic_string,
-            mint_mesh,
             author,
             // The mesh spec and the loop state both hold the keys, so they are shared.
             keys,
@@ -1818,7 +1813,6 @@ async fn assemble(
             config,
             advertise,
             password,
-            invite_only,
         } => {
             setup_create(
                 build,
@@ -1827,7 +1821,6 @@ async fn assemble(
                     config,
                     advertise,
                     password,
-                    invite_only,
                 },
                 injected,
             )
@@ -1899,7 +1892,6 @@ struct CreateSetup {
     config: MeshConfig,
     advertise: Option<MeshName>,
     password: Option<Password>,
-    invite_only: bool,
 }
 
 /// Mint a new mesh: seed + optional password stretch, then stand up the
@@ -1917,7 +1909,6 @@ async fn setup_create(
         config,
         advertise,
         password,
-        invite_only,
     } = create;
     let sink = build.sink;
     let author = build.author;
@@ -1935,24 +1926,17 @@ async fn setup_create(
     let (endpoint, multihop, webrtc, admission, underlay_webrtc, mdns) =
         build_member_endpoint(build, injected).await?;
 
-    let mut mesh = Mesh::try_new(Seed::new(seed), name.clone(), config)?;
-    // Invite-only: mint the invite root + issuer keypair and bake the issuer
-    // pubkey into the id BEFORE it is rendered. Cheap (random keys, no Argon2).
-    if invite_only {
-        mesh.set_invite();
-    }
-    // Password: on a plain mesh it stretches the topic (the verifier is baked
-    // into the id) off the async worker; on an invite-only mesh the topic is
-    // already gated by the invite root, so the password only wraps minted
-    // invites — retained, never folded into derivation. Either way the raw
-    // password is returned (not dropped) so the daemon can key tickets with it.
-    let (mesh, mesh_password) = match (password, invite_only) {
+    let mesh = Mesh::try_new(Seed::new(seed), name.clone(), config)?;
+    // The topic stretches the password (the verifier is baked into the id)
+    // off the async worker. The raw password is returned (not dropped) so
+    // the daemon can key tickets with it.
+    let (mesh, mesh_password) = match password {
         // Argon2id costs ~100ms, so on a host it goes to a blocking worker.
         // There is no such worker in a browser — `spawn_blocking` needs
         // `rt-multi-thread` — so it runs inline and janks the frame it lands on.
         // Acceptable: it happens once, at join, on a passworded mesh only.
         #[cfg(feature = "host")]
-        (Some(password), false) => {
+        Some(password) => {
             task::spawn_blocking(move || {
                 let mut mesh = mesh;
                 mesh.set_password(password.clone());
@@ -1961,16 +1945,14 @@ async fn setup_create(
             .await?
         }
         #[cfg(not(feature = "host"))]
-        (Some(password), false) => {
+        Some(password) => {
             let mut mesh = mesh;
             mesh.set_password(password.clone());
             (mesh, Some(password))
         }
-        (password, _) => (mesh, password),
+        None => (mesh, None),
     };
     let mesh_key = mesh.mesh_key();
-    // The creator alone retains its full mesh (issuer key + root) to mint from.
-    let mint_mesh = mesh.requires_invite().then(|| mesh.clone());
     let id_str = mesh.to_string();
     let mesh_id = MeshId::try_new(&id_str).expect("Mesh::to_string always produces a valid MeshId");
 
@@ -1980,11 +1962,6 @@ async fn setup_create(
     if mesh.requires_password() {
         sink.emit(NodeEvent::Info(
             "password-protected — joiners must present the password".to_owned(),
-        ));
-    }
-    if mesh.requires_invite() {
-        sink.emit(NodeEvent::Info(
-            "invite-only — joiners need a minted invite".to_owned(),
         ));
     }
     if let Some(directory) = &advertise {
@@ -2030,7 +2007,6 @@ async fn setup_create(
         cohost: CoHostPolicy::Eager,
         mesh_password,
         mesh_key,
-        mint_mesh,
         #[cfg(feature = "multihop")]
         multihop,
         #[cfg(feature = "multihop")]
@@ -2144,9 +2120,6 @@ async fn setup_join(
         cohost,
         mesh_password,
         mesh_key,
-        // A joiner holds no issuer key, so it can never mint — even after
-        // redeeming an invite-only mesh.
-        mint_mesh: None,
         #[cfg(feature = "multihop")]
         multihop,
         #[cfg(feature = "multihop")]
