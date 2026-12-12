@@ -1380,3 +1380,47 @@ fn fs_a_map_that_cannot_be_removed_is_an_error() {
         "a map row that cannot be removed is an error"
     );
 }
+
+/// `write_atomic`'s temp file used to sit at a fixed, guessable name
+/// (`.<stem>.tmp`, no suffix), which a local attacker could plant a symlink at
+/// ahead of any write. The fix draws an unpredictable name instead, so a link
+/// at the *old* name is just a stray file the write never visits: the put
+/// still succeeds, the chunk reads back correctly, and the link's target is
+/// untouched.
+#[cfg(unix)]
+#[test]
+fn fs_a_symlink_at_the_old_predictable_temp_name_is_simply_never_visited() {
+    use std::os::unix::fs::symlink;
+
+    let harness = FsHarness::new();
+    let bytes = body(4096, 70);
+    let hash = chunk_hash(&bytes);
+    let victim = harness.dir.0.join("victim");
+    fs::write(&victim, b"untouched").expect("the victim file can be written");
+
+    let chunk_path = chunk_file(&harness.dir.0.join("store"), hash);
+    fs::create_dir_all(chunk_path.parent().expect("a parent directory"))
+        .expect("the shard directory can be created");
+    let chunk_file_name = chunk_path.file_name().expect("a file name");
+    let stem = chunk_file_name.to_string_lossy();
+    let guessed = chunk_path.with_file_name(format!(".{stem}.tmp"));
+    symlink(&victim, &guessed).expect("the symlink can be planted");
+
+    let map = ChunkMap::build(&bytes);
+    block_on(store_chunk(harness.store(), &map, &bytes, 0));
+
+    let victim_contents = fs::read(&victim).expect("the victim still reads");
+    let stored = block_on(harness.store().get(hash)).expect("the chunk can be read back");
+    let _ = fs::remove_file(&guessed);
+
+    assert_eq!(
+        victim_contents, b"untouched",
+        "a symlink at the old guessable temp name was followed even though the write now draws \
+         an unpredictable name"
+    );
+    assert_eq!(
+        stored,
+        Some(bytes),
+        "the write must still land its real content despite an unrelated stray symlink"
+    );
+}

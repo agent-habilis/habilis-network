@@ -53,7 +53,7 @@ use crate::util::unix_secs;
 use crate::util;
 use std::io::ErrorKind;
 use std::sync::atomic;
-use std::{error, ffi, fmt, fs, io, process, sync};
+use std::{error, fmt, fs, io, process, sync};
 /// Owns a session state file for the lifetime of a daemon process.
 /// Drop removes the file (best effort), but because the daemon exits
 /// via `std::process::exit`, callers must also call `remove()`
@@ -220,7 +220,6 @@ impl StateFile {
         match self.try_write(peer_count, ready) {
             Ok(()) => self.write_failing.store(false, Ordering::Relaxed),
             Err(error) => {
-                let _ = fs::remove_file(tmp_sibling(&self.path));
                 // Warn once per failing streak: the heartbeat retries every
                 // few seconds, and a full disk fails every one of them.
                 if !self.write_failing.swap(true, Ordering::Relaxed) {
@@ -277,46 +276,30 @@ impl StateFile {
 
         // No fsync: statusline is best-effort; kernel buffer-writeback
         // is plenty. Atomic rename still gives readers a consistent view.
-        let temp = tmp_sibling(&self.path);
-        // A stale temp file only remains here after a crash between a past open and its rename
-        // (the happy path's rename, and the error path below, both already clear it). `remove_file`
-        // unlinks the name itself and never follows a symlink, so this cannot be tricked into
-        // touching another path; it only keeps a past crash of this same daemon from wedging every
-        // later write behind the `create_new` open below.
-        let _ = fs::remove_file(&temp);
-        // 0o600 at create, not chmod-after: an app's discovery fields may carry
-        // a bearer token, and a create-then-chmod sequence leaves a
-        // window where the token is written at the umask-default mode (often
-        // world-readable) — a local co-tenant polling the predictable tmp
-        // path could open an fd during that window (POSIX checks perms at
-        // open, not per read). Being born at 0o600 closes the window; the
-        // uniform mode also keeps the common (no-token) case indistinguishable.
-        let mut file = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let mut options = fs::OpenOptions::new();
-                // `create_new` (O_EXCL): the rename above always clears this path after a
-                // successful write, and the error path below clears it after a failed one, so
-                // anything already at the path is a stranger's plant, not a leftover of ours —
-                // refuse it rather than truncate and write into it. `custom_flags` adds
-                // O_NOFOLLOW: a symlink planted at the path is refused rather than followed to
-                // whatever it points at. Together they close the TOCTOU window between the
-                // path's `tmp_sibling` name becoming predictable and this open.
-                options
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(no_follow_flag());
-                options.open(&temp)?
-            }
-            #[cfg(not(unix))]
-            {
-                fs::File::create(&temp)?
-            }
-        };
-        file.write_all(&json)?;
-        fs::rename(&temp, &self.path)
+        //
+        // 0o600 at create, not chmod-after: an app's discovery fields may carry a bearer token,
+        // and a create-then-chmod sequence leaves a window where the token is written at the
+        // umask-default mode (often world-readable) — a local co-tenant that found the temp
+        // file's name (see below) could open an fd during that window (POSIX checks perms at
+        // open, not per read). Being born at 0o600 closes the window; the uniform mode also keeps
+        // the common (no-token) case indistinguishable.
+        //
+        // The temp name carries a random suffix rather than a fixed or pid-derived one: a
+        // predictable name lets a local attacker plant a symlink or a stranger's file at it ahead
+        // of the open below, every single time, which would either corrupt a hard-linked target
+        // or simply fail the write forever (a quiet, permanent denial of the statusline). An
+        // unpredictable name cannot be pre-planted; the open itself keeps the same `O_EXCL`
+        // (`create_new`) and `O_NOFOLLOW` guards as a second, redundant line of defense for the
+        // astronomically unlikely case that a name still collides with one a stranger already
+        // holds (see `habilis_network_util::private_temp`).
+        let (temp, mut file) = util::private_temp::create_private_temp(&self.path, 8)?;
+        let result = file
+            .write_all(&json)
+            .and_then(|()| fs::rename(&temp, &self.path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 
     /// Delete the state file, and the member key and the run counter that live beside it, unless this
@@ -566,21 +549,34 @@ pub fn read_snapshot(path: &Path) -> Result<Option<ReadySnapshot>, StateFileErro
     }))
 }
 
-/// `O_NOFOLLOW` as the raw flag value `custom_flags` needs: a symlink planted at the state
-/// file's temp path is refused rather than followed to whatever it points at.
-#[cfg(unix)]
-fn no_follow_flag() -> i32 {
-    use rustix::fs::OFlags;
-    i32::try_from(OFlags::NOFOLLOW.bits()).unwrap_or(0)
-}
+/// Every `.tmp.<hex>` sibling of `path` that [`util::private_temp::create_private_temp`] could
+/// have drawn, still sitting in `path`'s directory: a leftover from a crash between that create
+/// and the rename that was meant to follow it. Used only to prove a failed or finished write
+/// leaves none, since the name itself can no longer be guessed in advance.
+#[cfg(test)]
+fn stray_temp_siblings(path: &Path) -> Vec<PathBuf> {
+    use std::ffi;
 
-fn tmp_sibling(path: &Path) -> PathBuf {
-    let mut file_name = path
-        .file_name()
-        .map(ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    file_name.push(format!(".tmp.{}", process::id()));
-    path.with_file_name(file_name)
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = path.file_name().and_then(ffi::OsStr::to_str) else {
+        return Vec::new();
+    };
+    let prefix = format!("{stem}.tmp.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|candidate| {
+            candidate
+                .file_name()
+                .and_then(ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -659,14 +655,14 @@ mod tests {
         state_file.write(1, true);
         state_file.write(1, true);
         drop(guard);
-        let temp = super::tmp_sibling(&path);
-        let leftover = temp.exists();
-        let _ = fs::remove_file(&temp);
+        let stray = super::stray_temp_siblings(&path);
+        for leftover in &stray {
+            let _ = fs::remove_file(leftover);
+        }
         fs::remove_dir_all(&path).expect("the test directory can be removed");
         assert!(
-            !leftover,
-            "a failed write must not leave {}",
-            temp.display()
+            stray.is_empty(),
+            "a failed write must not leave a temp file, found {stray:?}"
         );
         let logged = logs.text();
         assert_eq!(
@@ -1397,16 +1393,29 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
-    /// Security assessment E14: the temp sibling path is planted with a symlink to a victim file
-    /// before the write. The open call has no `O_NOFOLLOW`/`O_EXCL`, so it follows the symlink.
+    /// Security assessment E14: the temp path used to be `<state>.tmp.<pid>`, a name any local
+    /// attacker could compute in advance and plant a symlink or a stranger's file at. The fix
+    /// (`util::private_temp::create_private_temp`) makes the name unpredictable, so that exact
+    /// attack has no path left to take: a symlink planted at the *old* guessed name is simply a
+    /// stray file the write never visits. This proves that: the write still lands its real
+    /// content, and the stray symlink's target is never touched. The open primitive's own refusal
+    /// of a symlink or a stranger's file that does land at the *actually drawn* name — which this
+    /// black-box test can no longer force, now that the name is unpredictable by design — is
+    /// proven directly, with an injectable draw, in `habilis_network_util::private_temp`'s own
+    /// tests (`a_symlink_at_the_drawn_name_is_refused_and_the_next_draw_still_succeeds` and the
+    /// stranger's-file counterpart).
     #[test]
-    fn e14_a_symlink_at_the_temp_path_is_not_followed() {
+    fn e14_a_symlink_at_the_old_predictable_temp_name_is_simply_never_visited() {
         let _guard = ::habilis_network_test_tracing::init();
         let path = unique_path("symlink-toctou");
         let victim = unique_path("symlink-toctou-victim");
         fs::write(&victim, b"untouched").expect("the victim file can be written");
-        let temp = super::tmp_sibling(&path);
-        unix_fs::symlink(&victim, &temp).expect("the symlink can be planted");
+        let guessed = {
+            let mut file_name = path.file_name().expect("a file name").to_os_string();
+            file_name.push(format!(".tmp.{}", process::id()));
+            path.with_file_name(file_name)
+        };
+        unix_fs::symlink(&victim, &guessed).expect("the symlink can be planted");
 
         let state_file = StateFile::new(
             path.clone(),
@@ -1418,15 +1427,19 @@ mod tests {
         state_file.write(1, true);
 
         let victim_contents = fs::read_to_string(&victim).unwrap_or_default();
-        println!("E14 victim file contents after the write: {victim_contents:?}");
-        let _ = fs::remove_file(&temp);
+        let written = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(&guessed);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&victim);
 
         assert_eq!(
             victim_contents, "untouched",
-            "a symlink planted at the state file's temp path was followed, and its target was \
-             overwritten by the write"
+            "a symlink at the old guessable temp name was followed even though the write now \
+             draws an unpredictable name"
+        );
+        assert!(
+            written.contains("treat-empire"),
+            "the write must still land its real content at an unrelated stray symlink: {written}"
         );
     }
 }

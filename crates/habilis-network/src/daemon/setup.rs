@@ -1297,19 +1297,26 @@ fn lock_run_counter_within(
 /// Keep `run` in `<state>.run`.
 #[cfg(all(unix, feature = "host"))]
 fn write_run(state: &Path, run: u64) -> Result<()> {
-    use std::fs::{self, File, OpenOptions};
+    use crate::util;
+    use std::fs::{self, File};
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let run_path = state.with_extension("run");
     // A crash after the write and before the rename leaves the old counter, never a cut short one.
-    let tmp_path = state.with_extension("run.tmp");
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true).mode(0o600);
-    options.custom_flags(no_link_flags());
-    let mut file = options.open(&tmp_path)?;
-    file.write_all(&run.to_le_bytes())?;
-    file.sync_all()?;
-    fs::rename(&tmp_path, &run_path)?;
+    //
+    // The temp name carries a random suffix rather than the fixed `run.tmp`: a fixed name lets a
+    // local attacker plant a hard-linked file there ahead of every single write (the old
+    // `truncate(true)` open had no `O_EXCL`, so it wrote straight through such a plant and into
+    // whatever it is linked to), or just park a plain file there to fail the write forever. See
+    // `habilis_network_util::private_temp` for the open's own `O_EXCL`/`O_NOFOLLOW` guards against
+    // the astronomically unlikely case that a drawn name still collides with one.
+    let (tmp_path, mut file) = util::private_temp::create_private_temp(&run_path, 8)?;
+    let bytes = run.to_le_bytes();
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    let result = written.and_then(|()| fs::rename(&tmp_path, &run_path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return result.map_err(Into::into);
+    }
     // Without this, a power loss can undo the rename, and the next start repeats a run that peers saw.
     if let Some(folder) = run_path
         .parent()
@@ -2337,12 +2344,16 @@ mod tests {
         );
     }
 
-    /// The lock files and the temporary file of the run counter are opened without following a link, as the key
-    /// file is: a link that is planted at one of those paths must not make a start lock, write or cut the file
-    /// that it points to. Each case is its own state path, with a target that must stay as it was.
+    /// The lock files are opened without following a link, as the key file is: a link that is
+    /// planted at one of those paths must not make a start lock or cut the file that it points
+    /// to. Each case is its own state path, with a target that must stay as it was. The run
+    /// counter's own temp file used to sit at this same kind of fixed, guessable name
+    /// (`<state>.run.tmp`); `write_run` now draws an unpredictable one instead
+    /// (`util::private_temp::create_private_temp`), so a link planted at the *old* name is just a
+    /// stray file the write never visits — proven below, alongside the two lock-file cases.
     #[cfg(all(unix, feature = "host"))]
     #[test]
-    fn the_lock_files_and_the_temporary_run_file_are_not_opened_through_a_link() {
+    fn the_lock_files_are_not_opened_through_a_link_and_the_old_run_tmp_name_is_unused() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
         let dir = TempDir::new("habilis-lock-links");
         let planted = |name: &str| {
@@ -2370,15 +2381,15 @@ mod tests {
 
         let (tmp_state, tmp_target) = planted("run-tmp");
         symlink(&tmp_target, tmp_state.with_extension("run.tmp"))
-            .expect("a link at the temporary file");
+            .expect("a link at the old, now-unused temp name");
         assert!(
-            super::next_run(Some(&tmp_state), false, &super::NEVER_CANCELLED).is_err(),
-            "the temporary run file was opened through a link"
+            super::next_run(Some(&tmp_state), false, &super::NEVER_CANCELLED).is_ok(),
+            "the run write must succeed: it no longer visits the old fixed temp name at all"
         );
         assert_eq!(
             fs::read(&tmp_target).expect("the target"),
             b"untouched",
-            "the counter was written through a link to its target"
+            "a stray link at the old temp name is simply never visited, so its target is untouched"
         );
     }
 
@@ -3245,10 +3256,21 @@ mod tests {
             0o600,
             "the counter file is private, like the key file"
         );
-        assert!(
-            !state.with_extension("run.tmp").exists(),
-            "no temp file stays"
-        );
+        let run_path = state.with_extension("run");
+        let run_file_name = run_path.file_name().expect("a file name");
+        let run_name = run_file_name.to_string_lossy();
+        let prefix = format!("{run_name}.tmp.");
+        let run_dir = run_path.parent().expect("a parent directory");
+        let entries = fs::read_dir(run_dir).expect("the directory can be read");
+        let paths = entries.filter_map(Result::ok).map(|entry| entry.path());
+        let stray: Vec<_> = paths
+            .filter(|candidate| {
+                let file_name = candidate.file_name();
+                let name = file_name.and_then(|name| name.to_str());
+                name.is_some_and(|name| name.starts_with(&prefix))
+            })
+            .collect();
+        assert!(stray.is_empty(), "no temp file stays, found {stray:?}");
     }
 
     /// A member whose run file is deleted keeps its member key. Peers hold the proof of its old

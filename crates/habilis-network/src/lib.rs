@@ -106,6 +106,8 @@ pub mod util {
     // are filesystem and uid work a browser has no equivalent of. The glob
     // this replaced forwarded them without saying so.
     #[cfg(feature = "host")]
+    pub use habilis_network_util::private_temp;
+    #[cfg(feature = "host")]
     pub use habilis_network_util::{
         ensure_mesh_runtime_dir, ensure_parent_private, ensure_runtime_base, is_under_runtime_base,
         mesh_runtime_dir, runtime_base, runtime_base_env_var,

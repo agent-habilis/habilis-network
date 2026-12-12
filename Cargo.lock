@@ -1657,6 +1657,8 @@ dependencies = [
  "habilis-network-test-tracing",
  "js-sys",
  "num-traits",
+ "rand 0.9.4",
+ "rustix",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
@@ -1864,6 +1866,7 @@ version = "0.7.0"
 dependencies = [
  "habilis-network-test-tracing",
  "libc",
+ "rand 0.9.4",
  "rustix",
  "tokio",
  "tracing",
