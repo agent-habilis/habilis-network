@@ -3,27 +3,36 @@
 //!
 //! Ten native members on a local relay, with the list `udp,webrtc,multihop`. Every member has the
 //! minimum cap of 8, so alice holds 8 gossip neighbors and one member is left out of her view. The
-//! gossip view is random, so the test reads which 8: the member outside her view is the far one,
-//! and a neighbor of alice that holds the far member in its own view is the hub. IP and `WebRTC`
-//! are cut between the far member and each of alice and the 7 other neighbors, on the application
-//! endpoints and on the underlays, and the relay too between alice and the far member. A send from
-//! alice to the far member has no free unit, and the route alice > hub > far exists, so the dial
-//! must take that route and pin the peer.
+//! gossip view is random, so the test reads which 8: the member outside her view is the far one.
+//! IP, `WebRTC` and the relay are cut between alice and the far member, on the application endpoints
+//! and on the underlays, and nothing else: the far member keeps its links to the 8 other members,
+//! so its own view stays full and it has no reason to ask alice for a slot. A send from alice to
+//! the far member has no free unit and no direct path, and the route alice > neighbor > far exists
+//! through any neighbor of alice that holds the far member, so the dial must take that route and pin
+//! the peer. The test reads the first hop from the snapshot of alice and does not name it before.
+//!
+//! The first version cut the far member from the 7 other neighbors too, so that the only way was
+//! alice > hub > far and the assert could name the hub (`06ca631f`). That cut left the far member
+//! with one neighbor, and a node with a near-empty view asks for neighbors over the routes that the
+//! hub gives it: it entered the view of alice and made the try void in 1 try of 3
+//! (24 voids in 72 tries at a load of 130 to 206).
 //!
 //! The setup has up to 3 tries. A try is void in two cases. At the formation, when the view of alice
 //! stays short of the cap for a minute (`SETTLE_DEADLINE`) with no unit over the ceiling: a view
 //! that no full member can fill. And when the far member is a neighbor of alice at the read before
-//! the send, while the frames go, or at the read of the snapshot that the asserts use: the view of
-//! a node changes during a run, and a member that the hub reaches can enter it. A void try prints
-//! the views and leaves all its members, and the next try builds a new mesh. The asserts run in
-//! full on the first try that held, and the eviction assert reads the log of that try only. Three
-//! void tries of either kind, in any mix, fail the test.
+//! the send, while the frames go, or at the read of the snapshot that the asserts use, or when no
+//! neighbor of alice holds the far member any more at the first two reads: the view of a node
+//! changes during a run. A void try prints the views and leaves all its members, and the next try
+//! builds a new mesh. The asserts run in full on the first try that held, and the eviction assert
+//! reads the log of that try only. Three void tries of either kind, in any mix, fail the test.
 //!
 //! What the run shows:
-//! - both frames arrive, and bob forwards cells for them;
+//! - both frames arrive, and the neighbors of alice forward cells for them (the sum over all of
+//!   them is above 0);
 //! - no member evicts a connection at its ceiling;
-//! - the snapshot of alice shows dave on the multihop path, pinned, with bob as the first hop, and
-//!   9 connections of the 16 that twice the cap allows;
+//! - the snapshot of alice shows dave on the multihop path, pinned, with a first hop that is a
+//!   current neighbor of alice and also a neighbor of dave, and 9 connections of the 16 that twice
+//!   the cap allows;
 //! - alice counts 8 direct units, none over the cap, after the send. A direct dial to dave would
 //!   take a ninth unit, and an eviction would take one of her neighbors.
 //!
@@ -285,7 +294,7 @@ async fn rosters_hold(members: &[&Member], peers: usize, deadline: Duration) -> 
 /// ends, and IP blocked on both ends, on the application endpoints and on the underlays. The block
 /// of a node REPLACES its earlier set, so each node gets one call with every port it must not
 /// reach: the far member the union of the ports of all `others`, and each other member the ports
-/// of the far member.
+/// of the far member. The test passes alice alone: the far member keeps the rest of its view.
 async fn cut_far_from(far: &Member, far_nick: &str, others: &[(&str, &Member)]) {
     let mut far_app_ports: Vec<u16> = Vec::new();
     let mut far_underlay_ports: Vec<u16> = Vec::new();
@@ -306,7 +315,7 @@ async fn cut_far_from(far: &Member, far_nick: &str, others: &[(&str, &Member)]) 
 
 /// The relay too, both ways, on the application endpoints and on the underlays: the pair has no
 /// direct path and no relay path. The far member can still enter the view of alice over a route
-/// through the hub, and then the try is void.
+/// through a neighbor, and then the try is void.
 async fn cut_relay_between(first: &Member, second: &Member) {
     for (from, to) in [(first, second), (second, first)] {
         habilis_network_iroh_webrtc_transport::block_rung_to(
@@ -333,6 +342,16 @@ async fn counters_of(members: &[(&str, &Member)]) -> String {
         parts.push(format!("{nick} units {units:?} {counters:?}"));
     }
     parts.join("; ")
+}
+
+/// The cells that the members forwarded since the start, summed: the neighbors of alice are the
+/// hops that a route from her can take.
+async fn forwarded_by(members: &[(&str, Member)]) -> u64 {
+    let mut total = 0_u64;
+    for (_, member) in members {
+        total += member.forwarded_cells().await;
+    }
+    total
 }
 
 /// Wait until `from` holds a multihop route to `nick`: a send that finds none dials as it always
@@ -391,22 +410,20 @@ async fn views_of_all(members: &[(&str, &Member)]) -> String {
     entries.join("; ")
 }
 
-/// Whether the first hop of the route to `far` is `hub`. The cut takes a moment to age the
-/// multihop link between the far member and the other neighbor out of the topology, and until it
-/// does the route can go through the other neighbor.
-fn first_hop_is(snapshot: &TopologySnapshot, far: &str, hub: &str) -> bool {
-    let find = |nick: &str| {
-        let links = snapshot.peers.iter();
-        links
-            .into_iter()
-            .find(|link| link.nickname.as_deref() == Some(nick))
-    };
-    match (find(far), find(hub)) {
-        (Some(far_link), Some(hub_link)) => {
-            far_link.via.as_deref() == Some(hub_link.endpoint.as_str())
-        }
-        _ => false,
-    }
+/// The nickname of the first hop of the route to `far` in the snapshot of alice, when that hop is a
+/// gossip neighbor of alice. The cut takes a moment to age the direct hop between alice and the far
+/// member out of the topology, so it is `None` until the route goes through a neighbor.
+fn first_hop_nick<'a>(snapshot: &'a TopologySnapshot, far: &str) -> Option<&'a str> {
+    let far_link = snapshot
+        .peers
+        .iter()
+        .find(|link| link.nickname.as_deref() == Some(far))?;
+    let via = far_link.via.as_deref()?;
+    let hop = snapshot
+        .peers
+        .iter()
+        .find(|link| link.endpoint == via && link.neighbor)?;
+    hop.nickname.as_deref()
 }
 
 /// Whether the snapshot lists `nick` as a pinned peer.
@@ -427,28 +444,28 @@ fn is_on_multihop(snapshot: &TopologySnapshot, nick: &str) -> bool {
     found.is_some_and(|link| link.path == PathLabel::Multihop)
 }
 
-/// The snapshot of alice: dave is on the multihop path, pinned, with bob as the first hop, and the
-/// pinned connection counts toward twice the cap and toward no direct unit.
-fn assert_far_is_pinned_through_hub(snapshot: &TopologySnapshot, far: &str, hub: &str) {
-    let link_of = |nick: &str| {
-        let found = snapshot
-            .peers
-            .iter()
-            .find(|link| link.nickname.as_deref() == Some(nick));
-        found.unwrap_or_else(|| panic!("the snapshot of alice has no peer {nick}: {snapshot:?}"))
-    };
-    let (dave_link, bob_link) = (link_of(far), link_of(hub));
+/// The snapshot of alice: dave is on the multihop path, pinned, with a current neighbor of alice as
+/// the first hop, and the pinned connection counts toward twice the cap and toward no direct unit.
+/// Returns the nickname of the first hop.
+fn assert_far_is_pinned_through_a_neighbor(snapshot: &TopologySnapshot, far: &str) -> String {
+    let found = snapshot
+        .peers
+        .iter()
+        .find(|link| link.nickname.as_deref() == Some(far));
+    let dave_link =
+        found.unwrap_or_else(|| panic!("the snapshot of alice has no peer {far}: {snapshot:?}"));
     assert_eq!(
         dave_link.path,
         PathLabel::Multihop,
         "dave is on the multihop path: {snapshot:?}"
     );
     assert!(dave_link.pinned, "dave is pinned: {snapshot:?}");
-    assert_eq!(
-        dave_link.via.as_deref(),
-        Some(bob_link.endpoint.as_str()),
-        "the first hop to dave is bob: {snapshot:?}"
+    assert!(
+        !dave_link.neighbor,
+        "dave is no gossip neighbor of alice: {snapshot:?}"
     );
+    let hop = first_hop_nick(snapshot, far)
+        .unwrap_or_else(|| panic!("the first hop to dave is a neighbor of alice: {snapshot:?}"));
     assert_eq!(
         (
             snapshot.max_connections,
@@ -463,6 +480,7 @@ fn assert_far_is_pinned_through_hub(snapshot: &TopologySnapshot, far: &str, hub:
         (CAP + 1, 2 * CAP),
         "the pinned connection counts toward 2N: {snapshot:?}"
     );
+    hop.to_owned()
 }
 
 /// How long alice may take to hold a full ceiling. A mesh of ten at a cap of 8 forms in seconds. A view
@@ -526,58 +544,43 @@ async fn far_member(
     }
 }
 
-/// How long the test waits for a hub: a neighbor of alice that is also a gossip neighbor of the far
-/// member. A mesh of 10 at cap 8 leaves each node one member outside its view, so the shape is not
-/// fixed by the size and the run reads it.
-const HUB_DEADLINE: Duration = Duration::from_mins(1);
-
-/// A neighbor of alice that holds the far member in its own view. A run that never gets one fails,
-/// with both views in the text: a skip in silence proves nothing.
-async fn hub_of(alice: &Member, joined: &[(&str, Member)], far: &str) -> String {
-    let started = Instant::now();
-    loop {
-        let alice_view = alice.snapshot().await;
-        let alice_names: Vec<&str> = neighbor_nicks(&alice_view);
-        let mut views: Vec<String> = Vec::new();
-        for (nick, member) in joined {
-            if *nick == far || !alice_names.contains(nick) {
-                continue;
-            }
-            let view = member.snapshot().await;
-            let names: Vec<&str> = neighbor_nicks(&view);
-            if names.contains(&far) {
-                return (*nick).to_owned();
-            }
-            views.push(format!("{nick}: {names:?}"));
+/// The neighbors of alice that hold `far` in their own view: the members a route from alice to the
+/// far member can take as its first hop. Each of them is read from its own snapshot.
+async fn holders_of<'a>(
+    alice_names: &[&str],
+    joined: &'a [(&'a str, Member)],
+    far: &str,
+) -> Vec<&'a str> {
+    let mut holders: Vec<&str> = Vec::new();
+    for (nick, member) in joined {
+        if !alice_names.contains(nick) {
+            continue;
         }
-        assert!(
-            started.elapsed() < HUB_DEADLINE,
-            "no hub: no neighbor of alice holds {far} in its view. alice: {alice_names:?}; \
-             neighbors of alice: {views:?}"
-        );
-        time::sleep(Duration::from_millis(500)).await;
+        let view = member.snapshot().await;
+        if neighbor_nicks(&view).contains(&far) {
+            holders.push(nick);
+        }
     }
+    holders
 }
 
-/// The premise at a read: the far member is no neighbor of alice, and the hub still holds it.
-/// `Err` names both views: the try is void, not failed.
+/// The premise at a read: the far member is no neighbor of alice, and at least one neighbor of alice
+/// still holds it. `Err` names the views: the try is void, not failed.
 async fn premise_holds(
     alice: &Member,
-    hub: &Member,
+    joined: &[(&str, Member)],
     far: &str,
-    hub_nick: &str,
     when: &str,
 ) -> Result<(), String> {
     let alice_view = alice.snapshot().await;
-    let hub_view = hub.snapshot().await;
     let alice_names: Vec<&str> = neighbor_nicks(&alice_view);
-    let hub_names: Vec<&str> = neighbor_nicks(&hub_view);
-    if !alice_names.contains(&far) && hub_names.contains(&far) {
+    let holders = holders_of(&alice_names, joined, far).await;
+    if !alice_names.contains(&far) && !holders.is_empty() {
         return Ok(());
     }
     Err(format!(
-        "premise void {when}: {far} must be no neighbor of alice and a neighbor of {hub_nick}. \
-         alice: {alice_names:?}; {hub_nick}: {hub_names:?}"
+        "premise void {when}: {far} must be no neighbor of alice and a neighbor of one of her \
+         neighbors. alice: {alice_names:?}; neighbors of alice that hold {far}: {holders:?}"
     ))
 }
 
@@ -587,8 +590,8 @@ async fn premise_holds(
 const TRIES: u32 = 3;
 
 /// Every member of a try leaves.
-async fn end_try(alice: Member, hub: Member, far: Member, joined: Vec<(&str, Member)>) {
-    let mut everyone: Vec<Member> = vec![alice, hub, far];
+async fn end_try(alice: Member, far: Member, joined: Vec<(&str, Member)>) {
+    let mut everyone: Vec<Member> = vec![alice, far];
     everyone.extend(joined.into_iter().map(|(_, member)| member));
     // Together: each leave has its own bound, and one after the other the bounds add up.
     future::join_all(
@@ -616,16 +619,14 @@ async fn end_formation(alice: Member, joined: Vec<(&str, Member)>) {
 /// members leave.
 async fn end_void_try(
     alice: Member,
-    hub: (&str, Member),
     far: (&str, Member),
     joined: Vec<(&str, Member)>,
     views: String,
 ) -> String {
-    let mut members: Vec<(&str, &Member)> =
-        vec![("alice", &alice), (hub.0, &hub.1), (far.0, &far.1)];
+    let mut members: Vec<(&str, &Member)> = vec![("alice", &alice), (far.0, &far.1)];
     members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
     let all_views = views_of_all(&members).await;
-    end_try(alice, hub.1, far.1, joined).await;
+    end_try(alice, far.1, joined).await;
     format!("{views}. all members: {all_views}")
 }
 
@@ -684,19 +685,19 @@ async fn assert_no_dial_evicted(alice: &Member, logs: &str, outsiders: &[String]
     );
 }
 
-/// The snapshot of alice once it shows the far member pinned on the multihop path through the hub,
+/// The snapshot of alice once it shows the far member pinned on the multihop path through a neighbor,
 /// or after the label deadline, or at once when the far member is a neighbor of alice.
-async fn snapshot_with_the_pin(alice: &Member, far_nick: &str, hub_nick: &str) -> TopologySnapshot {
+async fn snapshot_with_the_pin(alice: &Member, far_nick: &str) -> TopologySnapshot {
     // The path of a peer reaches the snapshot when its path watcher reports it, a moment after
     // the first frame arrives.
-    // A frame that goes while alice holds no connection to dave dials through bob and pins dave,
+    // A frame that goes while alice holds no connection to dave dials through a neighbor and pins dave,
     // so the frames go on until the snapshot shows the pin.
     let label_since = Instant::now();
     let mut snapshot = alice.snapshot().await;
     let mut nudge = 0_u32;
     while !(is_on_multihop(&snapshot, far_nick)
         && is_pinned(&snapshot, far_nick)
-        && first_hop_is(&snapshot, far_nick, hub_nick))
+        && first_hop_nick(&snapshot, far_nick).is_some())
         && label_since.elapsed() < LABEL_DEADLINE
         && !neighbor_nicks(&snapshot).contains(&far_nick)
     {
@@ -740,91 +741,82 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         .iter()
         .position(|(nick, _)| *nick == far_nick)
         .expect("the far member joined");
-    let hub_name: String = hub_of(&alice, &joined, far_nick).await;
     let (_, mut dave) = joined.remove(position);
-    let hub_position = joined
-        .iter()
-        .position(|(nick, _)| *nick == hub_name)
-        .expect("the hub joined");
-    let (hub_nick, bob) = joined.remove(hub_position);
 
-    // The far member keeps the hub and loses alice and the 7 other neighbors, so that the only
-    // way from alice to it is alice > hub > far.
-    let mut others: Vec<(&str, &Member)> = vec![("alice", &alice)];
-    others.extend(joined.iter().map(|(nick, member)| (*nick, member)));
-    cut_far_from(&dave, far_nick, &others).await;
+    // The far member loses alice only: its other links stay, so its view stays full and it asks
+    // nobody for a slot. The way from alice to it is alice > a neighbor that holds it > far.
+    let alice_only: Vec<(&str, &Member)> = vec![("alice", &alice)];
+    cut_far_from(&dave, far_nick, &alice_only).await;
     cut_relay_between(&alice, &dave).await;
     habilis_network_test_tracing::allow_warn(STUCK_TARGET, STUCK_TEXT);
     habilis_network_test_tracing::allow_relay_cell_refusal();
 
     // The first frame goes while no route may be known yet: a send that finds no route
     // dials as it always did, and the test waits for a route before it counts.
-    if let Err(views) = premise_holds(&alice, &bob, far_nick, hub_nick, "at the send").await {
-        return Err(end_void_try(alice, (hub_nick, bob), (far_nick, dave), joined, views).await);
+    if let Err(views) = premise_holds(&alice, &joined, far_nick, "at the send").await {
+        return Err(end_void_try(alice, (far_nick, dave), joined, views).await);
     }
     assert!(
         route_known(&alice, far_nick).await,
         "alice never learned a route to dave: {}",
-        counters_of(&[("alice", &alice), (hub_nick, &bob), (far_nick, &dave)]).await
+        counters_of(&[("alice", &alice), (far_nick, &dave)]).await
     );
     assert!(
-        delivered(&alice, &mut dave, far_nick, "to dave through bob").await,
+        delivered(&alice, &mut dave, far_nick, "to dave through a neighbor").await,
         "the frame of alice never reached dave: {}",
-        counters_of(&[("alice", &alice), (hub_nick, &bob), (far_nick, &dave)]).await
+        counters_of(&[("alice", &alice), (far_nick, &dave)]).await
     );
     let after_send = alice.direct_units().await;
     assert_eq!(
         after_send,
         (CAP, 0),
         "alice took a unit or evicted a peer for dave: {}",
-        counters_of(&[("alice", &alice), (hub_nick, &bob), (far_nick, &dave)]).await
+        counters_of(&[("alice", &alice), (far_nick, &dave)]).await
     );
 
     // Both ways. The cut takes a moment to remove a direct hop between alice and dave, and
-    // until it does a frame goes the short way. Frames go on until bob has forwarded cells
-    // for them.
-    let before = bob.forwarded_cells().await;
+    // until it does a frame goes the short way. Frames go on until a neighbor of alice has
+    // forwarded cells for them.
+    let before = forwarded_by(&joined).await;
     let forwarding_since = Instant::now();
     let mut round = 0_u32;
-    while bob.forwarded_cells().await == before {
+    while forwarded_by(&joined).await == before {
         // The far member in the view of alice sends the frames the short way: the same event as
         // before the send, so the try is void and not failed after the step limit.
-        if let Err(views) =
-            premise_holds(&alice, &bob, far_nick, hub_nick, "while the frames go").await
-        {
-            return Err(
-                end_void_try(alice, (hub_nick, bob), (far_nick, dave), joined, views).await,
-            );
+        if let Err(views) = premise_holds(&alice, &joined, far_nick, "while the frames go").await {
+            return Err(end_void_try(alice, (far_nick, dave), joined, views).await);
         }
         assert!(
             forwarding_since.elapsed() < STEP_DEADLINE,
-            "bob forwarded no cell for the frames of alice and dave: {}",
-            counters_of(&[("alice", &alice), (hub_nick, &bob), (far_nick, &dave)]).await
+            "no neighbor of alice forwarded a cell for the frames of alice and dave: {}",
+            counters_of(&[("alice", &alice), (far_nick, &dave)]).await
         );
         round += 1;
         let reply = format!("dave answers alice {round}");
         assert!(
             delivered(&dave, &mut alice, "alice", &reply).await,
             "the answer of dave never reached alice: {}",
-            counters_of(&[("alice", &alice), (hub_nick, &bob), (far_nick, &dave)]).await
+            counters_of(&[("alice", &alice), (far_nick, &dave)]).await
         );
         let text = format!("alice to dave {round}");
         assert!(
             delivered(&alice, &mut dave, far_nick, &text).await,
             "the frame of alice never reached dave: {}",
-            counters_of(&[("alice", &alice), (hub_nick, &bob), (far_nick, &dave)]).await
+            counters_of(&[("alice", &alice), (far_nick, &dave)]).await
         );
         time::sleep(Duration::from_secs(1)).await;
     }
+    let forwarded = forwarded_by(&joined).await - before;
+    assert!(forwarded > 0, "the neighbors of alice forwarded no cell");
     let after_answer = alice.direct_units().await;
     assert_eq!(
         after_answer,
         (CAP, 0),
         "the answer of dave changed the units of alice: {}",
-        counters_of(&[("alice", &alice), (hub_nick, &bob), (far_nick, &dave)]).await
+        counters_of(&[("alice", &alice), (far_nick, &dave)]).await
     );
 
-    let snapshot = snapshot_with_the_pin(&alice, far_nick, hub_nick).await;
+    let snapshot = snapshot_with_the_pin(&alice, far_nick).await;
     // The second premise read is the snapshot that the asserts read: a far member that the
     // view of alice took in during the run makes the try void.
     let alice_names: Vec<&str> = neighbor_nicks(&snapshot);
@@ -832,21 +824,27 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         let views = format!(
             "premise void at the arrival: {far_nick} is a neighbor of alice. alice: {alice_names:?}"
         );
-        return Err(end_void_try(alice, (hub_nick, bob), (far_nick, dave), joined, views).await);
+        return Err(end_void_try(alice, (far_nick, dave), joined, views).await);
     }
-    assert_far_is_pinned_through_hub(&snapshot, far_nick, hub_nick);
+    let hop = assert_far_is_pinned_through_a_neighbor(&snapshot, far_nick);
+    // The first hop is a neighbor of alice, and the far member holds it in its own view too.
+    let far_view = dave.snapshot().await;
+    assert!(
+        neighbor_nicks(&far_view).contains(&hop.as_str()),
+        "the first hop {hop} is no neighbor of {far_nick}: {far_view:?}"
+    );
     assert!(
         alice.dials_to(far_nick).await >= 1,
         "a pinned connection is the result of a dial of alice, and the pool counts it"
     );
 
     let captured = habilis_network_test_tracing::captured_logs();
-    let mut members: Vec<(&str, &Member)> = vec![(hub_nick, &bob), (far_nick, &dave)];
+    let mut members: Vec<(&str, &Member)> = vec![(far_nick, &dave)];
     members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
     let outsiders = outsiders_of(&members, &settled_neighbors, &alice_names).await;
     assert_no_dial_evicted(&alice, &captured[mark..], &outsiders).await;
 
-    end_try(alice, bob, dave, joined).await;
+    end_try(alice, dave, joined).await;
     Ok(())
 }
 
