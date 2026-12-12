@@ -10,12 +10,14 @@
 //! alice to the far member has no free unit, and the route alice > hub > far exists, so the dial
 //! must take that route and pin the peer.
 //!
-//! The setup has up to 3 tries. A try is void only when the far member is a neighbor of alice at
-//! the read before the send, while the frames go, or at the read of the snapshot that the asserts
-//! use: the view of a node changes during a run, and a member that the hub reaches can enter it.
-//! A void try prints both views and leaves all its members, and the next try builds a new mesh. The
-//! asserts run in full on the first try that held, and the eviction assert reads the log of that
-//! try only. Three void tries fail the test.
+//! The setup has up to 3 tries. A try is void in two cases. At the formation, when the view of alice
+//! stays short of the cap for a minute (`SETTLE_DEADLINE`) with no unit over the ceiling: a view
+//! that no full member can fill. And when the far member is a neighbor of alice at the read before
+//! the send, while the frames go, or at the read of the snapshot that the asserts use: the view of
+//! a node changes during a run, and a member that the hub reaches can enter it. A void try prints
+//! the views and leaves all its members, and the next try builds a new mesh. The asserts run in
+//! full on the first try that held, and the eviction assert reads the log of that try only. Three
+//! void tries of either kind, in any mix, fail the test.
 //!
 //! What the run shows:
 //! - both frames arrive, and bob forwards cells for them;
@@ -34,6 +36,8 @@ mod until_known;
 
 use std::time::{Duration, Instant};
 
+use futures_util::future;
+
 use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectHost, InspectTest, Membership, Messaging, Request,
@@ -43,7 +47,7 @@ use habilis_network::net;
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::topology::{PathLabel, TopologySnapshot};
-use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
+use habilis_network::util::tuning::{self, MIN_MAX_CONNECTIONS, ROUTER_SHUTDOWN_LOADED, Tuning};
 use habilis_network_iroh_multihop_transport::MultihopCounters;
 use habilis_network_iroh_webrtc_transport::Rung;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -461,10 +465,25 @@ fn assert_far_is_pinned_through_hub(snapshot: &TopologySnapshot, far: &str, hub:
     );
 }
 
+/// How long alice may take to hold a full ceiling. A mesh of ten at a cap of 8 forms in seconds. A view
+/// that is still short of the cap after this is stuck, and it stays so: when every member that is
+/// not a neighbor of alice holds `CAP` links already, none of them has a slot to give, and gossip
+/// asks a full member for no swap. That is how a loaded run ended in 1 of 24 (12 at once): alice at
+/// 7, one member at 5, all the others at 8, for the 3 minutes of the step. The try is void then, and
+/// the next try forms a new mesh.
+const SETTLE_DEADLINE: Duration = Duration::from_mins(1);
+
 /// Alice holds a full ceiling: `CAP` gossip neighbors for `CAP` units. The gossip view is random, so
 /// the test waits until the same neighbors stay for three reads, and the member of `nicks` that is
-/// not one of them is the far one.
-async fn far_member(alice: &Member, joined: &[(&str, Member)], nicks: &[&str]) -> String {
+/// not one of them is the far one. A view that stays short of the cap for [`SETTLE_DEADLINE`], with
+/// no unit over the ceiling and no more units than the cap, is the text of a void try; any other
+/// view that does not settle fails the test. The far member comes with the settled neighbors of
+/// alice, who are insiders of the eviction assert at the end.
+async fn far_member(
+    alice: &Member,
+    joined: &[(&str, Member)],
+    nicks: &[&str],
+) -> Result<(String, Vec<String>), String> {
     let started = Instant::now();
     let mut previous: Vec<String> = Vec::new();
     let mut stable = 0_u32;
@@ -479,22 +498,29 @@ async fn far_member(alice: &Member, joined: &[(&str, Member)], nicks: &[&str]) -
         stable = if settled { stable + 1 } else { 0 };
         if stable >= 3 {
             let far = nicks.iter().find(|nick| !names.contains(nick));
-            return far
-                .expect("nine joiners and eight neighbors leave one far")
-                .to_string();
+            let far = far.expect("nine joiners and eight neighbors leave one far");
+            return Ok(((*far).to_owned(), neighbors));
         }
-        let expired = started.elapsed() >= STEP_DEADLINE;
-        let all_views = if expired {
+        if started.elapsed() >= SETTLE_DEADLINE {
             let mut members: Vec<(&str, &Member)> = vec![("alice", alice)];
             members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
-            views_of_all(&members).await
-        } else {
-            String::new()
-        };
-        assert!(
-            !expired,
-            "alice never settled with {CAP} neighbors ({neighbors:?}). all members: {all_views}"
-        );
+            let all_views = views_of_all(&members).await;
+            // Only a view that is short of the cap with no unit over it is the stuck formation. A
+            // view at the cap that keeps changing, a unit count that is not the neighbors', or a
+            // unit over the ceiling is the fault that this test guards, and it fails.
+            let stuck_short =
+                neighbors.len() < CAP && snapshot.over_ceiling == 0 && snapshot.direct_units <= CAP;
+            assert!(
+                stuck_short,
+                "alice never settled with {CAP} neighbors ({neighbors:?}), units {} over {}. \
+                 all members: {all_views}",
+                snapshot.direct_units, snapshot.over_ceiling
+            );
+            return Err(format!(
+                "premise void at the formation: alice never settled with {CAP} neighbors \
+                 ({neighbors:?}). all members: {all_views}"
+            ));
+        }
         previous = neighbors;
         time::sleep(Duration::from_millis(500)).await;
     }
@@ -564,9 +590,26 @@ const TRIES: u32 = 3;
 async fn end_try(alice: Member, hub: Member, far: Member, joined: Vec<(&str, Member)>) {
     let mut everyone: Vec<Member> = vec![alice, hub, far];
     everyone.extend(joined.into_iter().map(|(_, member)| member));
-    for member in everyone {
-        let _ = member.membership.node.leave().await;
-    }
+    // Together: each leave has its own bound, and one after the other the bounds add up.
+    future::join_all(
+        everyone
+            .into_iter()
+            .map(|member| member.membership.node.leave()),
+    )
+    .await;
+}
+
+/// The end of a try that never settled: nobody is far, hub or cut yet, so everyone leaves as they are.
+async fn end_formation(alice: Member, joined: Vec<(&str, Member)>) {
+    let mut everyone: Vec<Member> = vec![alice];
+    everyone.extend(joined.into_iter().map(|(_, member)| member));
+    // Together: each leave has its own bound, and one after the other the bounds add up.
+    future::join_all(
+        everyone
+            .into_iter()
+            .map(|member| member.membership.node.leave()),
+    )
+    .await;
 }
 
 /// A void try: the text of the premise read and the views of all ten members, read before the
@@ -586,11 +629,32 @@ async fn end_void_try(
     format!("{views}. all members: {all_views}")
 }
 
-/// No dial for the far member took a unit at the ceiling of alice. A new gossip neighbor takes the
-/// unit of a cached peer: that is the design. An eviction that a connection or a session caused is
-/// a dial that took a unit at the cap. Only alice is bound by the rule: a joiner that sends to a
+/// The short ids of the members that are no neighbor of alice. A neighbor at either read, when her
+/// view settled (`settled`) or at the final snapshot (`current`), is an insider: a peer that took
+/// a unit as a neighbor and left her view before the snapshot is no outsider.
+async fn outsiders_of(
+    members: &[(&str, &Member)],
+    settled: &[String],
+    current: &[&str],
+) -> Vec<String> {
+    let mut outsiders: Vec<String> = Vec::new();
+    for (nick, member) in members {
+        let insider = current.contains(nick) || settled.iter().any(|name| name == nick);
+        if !insider {
+            outsiders.push(member.short_id().await);
+        }
+    }
+    outsiders
+}
+
+/// No dial for a member that is no neighbor of alice took a unit at her ceiling. A new gossip
+/// neighbor takes the unit of a cached peer: that is the design, and the ceiling takes it for
+/// whatever registers first, the gossip link or a `WebRTC` session or a connection to the same peer,
+/// so such an eviction can carry the cause of a session (`outsiders` is the short ids of the members
+/// that are no neighbor of alice). An eviction that a connection or a session of an outsider caused
+/// is a dial that took a unit at the cap. Only alice is bound by the rule: a joiner that sends to a
 /// peer with no route dials direct and evicts, as a send always did.
-async fn assert_no_dial_evicted(alice: &Member, logs: &str) {
+async fn assert_no_dial_evicted(alice: &Member, logs: &str, outsiders: &[String]) {
     let evictions = logs.lines().filter(|line| line.contains(EVICTION_LINE));
     // Each eviction line names the victim and the newcomers that took the units.
     let eviction_lines = logs.lines().filter(|line| line.contains(EVICTION_LINE));
@@ -601,8 +665,17 @@ async fn assert_no_dial_evicted(alice: &Member, logs: &str) {
         );
     }
     let alice_local = format!("local={}", alice.short_id().await);
+    let by_outsider = |line: &str| {
+        let after_key = line.split("newcomers=").nth(1).unwrap_or_default();
+        let newcomers = after_key.split_whitespace().next().unwrap_or_default();
+        newcomers
+            .split(',')
+            .any(|newcomer| outsiders.iter().any(|outsider| outsider == newcomer))
+    };
     let by_dial: Vec<&str> = evictions
-        .filter(|line| line.contains(&alice_local) && !line.contains(NEIGHBOR_CAUSE))
+        .filter(|line| {
+            line.contains(&alice_local) && !line.contains(NEIGHBOR_CAUSE) && by_outsider(line)
+        })
         .collect();
     assert!(
         by_dial.is_empty(),
@@ -654,7 +727,14 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         "the ten members never formed a mesh"
     );
     let nicks: Vec<&str> = joined.iter().map(|(nick, _)| *nick).collect();
-    let far_nick: String = far_member(&alice, &joined, &nicks).await;
+    let (far_nick, settled_neighbors): (String, Vec<String>) =
+        match far_member(&alice, &joined, &nicks).await {
+            Ok(found) => found,
+            Err(views) => {
+                end_formation(alice, joined).await;
+                return Err(views);
+            }
+        };
     let far_nick: &str = &far_nick;
     let position = joined
         .iter()
@@ -761,16 +841,40 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
     );
 
     let captured = habilis_network_test_tracing::captured_logs();
-    assert_no_dial_evicted(&alice, &captured[mark..]).await;
+    let mut members: Vec<(&str, &Member)> = vec![(hub_nick, &bob), (far_nick, &dave)];
+    members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
+    let outsiders = outsiders_of(&members, &settled_neighbors, &alice_names).await;
+    assert_no_dial_evicted(&alice, &captured[mark..], &outsiders).await;
 
     end_try(alice, bob, dave, joined).await;
     Ok(())
 }
 
+/// The closes that ended past the 8 s production bound, from the lifecycle INFO line of
+/// `OwnedEndpoints::close`: printed at the end of the test, so a close that has slowed from 8 s to
+/// 60 s shows in the output of a failing run or of a run with `--nocapture`, even though the longer
+/// bound of the test lets it pass.
+fn report_slow_closes() {
+    let logs = habilis_network_test_tracing::captured_logs();
+    let slow: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("past the production bound"))
+        .collect();
+    println!("closes past the production bound: {}", slow.len());
+    for line in slow {
+        println!("{line}");
+    }
+}
+
 #[test]
 fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobody() {
-    let guard = habilis_network_test_tracing::init_capturing("habilis_network::transport=info");
+    let guard = habilis_network_test_tracing::init_capturing(
+        "habilis_network::transport=info,habilis_network::lifecycle=info",
+    );
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        // The ten members of a try leave together, and on a loaded host the close of an endpoint
+        // outlasts the 8 s of a leave (6 of 48 runs, 12 at once): see `ROUTER_SHUTDOWN_LOADED`.
+        tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
         // The relay can report that another endpoint connected with the same endpoint id. Read
         // cause, in 1 of 19 runs: the members leave one by one, and 2 members read the rendezvous
         // free in the same window after its holder left, and claim it 11 ms apart (no
@@ -786,6 +890,7 @@ fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobod
             match run_try(&relay).await {
                 Ok(()) => {
                     println!("TRIES this run needed: {attempt}");
+                    report_slow_closes();
                     return;
                 }
                 Err(views) => {
@@ -794,6 +899,7 @@ fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobod
                 }
             }
         }
+        report_slow_closes();
         panic!("premise void in {TRIES} tries: {voids:?}");
     });
 }
