@@ -320,15 +320,20 @@ jobs:
       # tasks/src/gate/parallel_test.rs). The hosted runner has 4 vCPUs. Test failed in 2 of 3 warm
       # runs at 4 before the flaky-test fixes (#84), and passed 5 of 5 at 4 with them (wall 9.0-10.1 min,
       # Test 8.1-9.7 min; at 2 Test took about 15 min), so CI uses 4. Without those fixes, set 2. The runner is
-      # `.github/scripts/run-test-binaries.sh`, shared with `Test (blob)`; keep its `heavy` names and
-      # the START_FIRST names of the two in step.
+      # the composite action `.github/actions/run-test-binaries`, shared with `Test (blob)`; keep its
+      # `heavy` names and the START_FIRST names of the two in step. (It is an action and not a script
+      # file because `scripts/script-language` refuses shell files.)
       - name: Test (build)
         run: cargo test --workspace --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
 
+      # The action takes `test-jobs` and `rust-log` as inputs: a composite action does not rely on the env
+      # of the calling step.
       - name: Test
-        env:
-          TEST_JOBS: 4
-        run: .github/scripts/run-test-binaries.sh "$RUNNER_TEMP/build.json" --workspace
+        uses: ./.github/actions/run-test-binaries
+        with:
+          build-json: ${{ runner.temp }}/build.json
+          selection: --workspace
+          test-jobs: 4
 
   test-features:
     name: Test (features)
@@ -366,10 +371,12 @@ jobs:
         run: cargo test -p habilis-network --features blob --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build-blob.json"
 
       - name: Test (blob)
-        env:
-          RUST_LOG: habilis_network::beacon=debug,iroh::socket::transports::relay=debug,iroh_relay=debug
-          TEST_JOBS: 4
-        run: .github/scripts/run-test-binaries.sh "$RUNNER_TEMP/build-blob.json" -p habilis-network --features blob
+        uses: ./.github/actions/run-test-binaries
+        with:
+          build-json: ${{ runner.temp }}/build-blob.json
+          selection: -p habilis-network --features blob
+          test-jobs: 4
+          rust-log: habilis_network::beacon=debug,iroh::socket::transports::relay=debug,iroh_relay=debug
 
       # Not covered by the `test` job: these relay follower tests are ignored, because
       # each waits 20-60 s for real relay timers. a_peer_on_a_healthy_rung_without_qad_is_not_evicted
