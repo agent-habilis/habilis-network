@@ -10752,6 +10752,7 @@ mod dedup_counter_tests {
         use super::{HeldLines, alive_of, joined_of};
         use crate::daemon::handler_ctx::HandlerCtx;
         use crate::daemon::state::EventLoopState;
+        use crate::gossip;
         use crate::gossip::app::{AppClass, InboundApp, NodeApp};
         use crate::gossip::event::{NodeSink, SilentSink};
         use crate::protocol::identity::Identity;
@@ -10828,7 +10829,7 @@ mod dedup_counter_tests {
                 };
                 let mut app = Recording::default();
                 for bytes in arrivals {
-                    crate::gossip::ingest_from(bytes, &mut state, &mut app, &context).await;
+                    gossip::ingest_from(bytes, &mut state, &mut app, &context).await;
                 }
                 endpoint.close().await;
                 let delivered = app.delivered.into_inner().expect("lock");
@@ -10900,21 +10901,18 @@ mod dedup_counter_tests {
             ];
 
             let (reader, delivered) = run(fresh_state(), arrivals, &SilentSink, &[]);
-            println!(
-                "E2a delivered bodies: {:?}",
-                delivered.iter().map(|d| &d.1).collect::<Vec<_>>()
-            );
+            let bodies: Vec<&String> = delivered.iter().map(|entry| &entry.1).collect();
+            println!("E2a delivered bodies: {bodies:?}");
 
             assert!(
                 delivered.contains(&(first.author_key(), "before".to_owned())),
                 "premise: the first holder is heard before the claim"
             );
+            let first_is_peer = reader.peers.contains(&first.author_key());
+            let second_is_peer = reader.peers.contains(&second.author_key());
+            let later_is_delivered = delivered.contains(&(first.author_key(), "after".to_owned()));
             assert_eq!(
-                (
-                    reader.peers.contains(&first.author_key()),
-                    reader.peers.contains(&second.author_key()),
-                    delivered.contains(&(first.author_key(), "after".to_owned())),
-                ),
+                (first_is_peer, second_is_peer, later_is_delivered),
                 (true, false, true),
                 "(first is a peer, second is a peer, the later frame of first is delivered)"
             );
@@ -10931,7 +10929,10 @@ mod dedup_counter_tests {
 
             let (reader, _) = run(fresh_state(), arrivals, &SilentSink, &[]);
 
-            assert!(reader.peers.contains(&first.author_key()));
+            assert!(
+                reader.peers.contains(&first.author_key()),
+                "the unproven first holder is not a peer"
+            );
         }
 
         /// The state of a reader that holds the proof of `session` for "alice" by `member`.
@@ -10942,9 +10943,9 @@ mod dedup_counter_tests {
                 &SilentSink,
                 &[],
             );
+            let key = session.author_key();
             assert!(
-                state.peers.contains(&session.author_key())
-                    && state.proofs.proof_of(&session.author_key()).is_some(),
+                state.peers.contains(&key) && state.proofs.proof_of(&key).is_some(),
                 "premise: the first holder is a proven peer"
             );
             state
@@ -10958,12 +10959,11 @@ mod dedup_counter_tests {
             ];
             let (reader, delivered) = run(state, arrivals, &SilentSink, &[]);
             // a quiet peer is in the roster but not in `peers`
-            (
-                reader.peers.contains(&first.author_key())
-                    || reader.quiet.contains(&first.author_key()),
-                reader.peers.contains(&second.author_key()),
-                delivered.contains(&(first.author_key(), "after".to_owned())),
-            )
+            let key = first.author_key();
+            let first_in_roster = reader.peers.contains(&key) || reader.quiet.contains(&key);
+            let second_is_peer = reader.peers.contains(&second.author_key());
+            let first_is_heard = delivered.contains(&(key, "after".to_owned()));
+            (first_in_roster, second_is_peer, first_is_heard)
         }
 
         /// E2 control: the proven holder is quiet (silent for a short time), still in the roster.
@@ -11008,13 +11008,14 @@ mod dedup_counter_tests {
             arrivals.push(original);
             let (_, delivered) = run(fresh_state(), arrivals, &SilentSink, &[]);
             let key = alice.author_key();
-            delivered.iter().filter(|(from, _)| *from == key).count()
+            let from_alice = delivered.iter().filter(|(from, _)| *from == key);
+            from_alice.count()
         }
 
         /// E3 control: an immediate copy is dropped.
         #[test]
         fn e3_control_a_replay_inside_the_dedup_window_is_dropped() {
-            assert_eq!(replay_deliveries(10), 1);
+            assert_eq!(replay_deliveries(10), 1, "deliveries of one signed frame");
         }
 
         /// E3: the same frame again, after `SEEN_IDS_CAP` other frames.
