@@ -505,9 +505,9 @@ async fn far_member(
             let mut members: Vec<(&str, &Member)> = vec![("alice", alice)];
             members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
             let all_views = views_of_all(&members).await;
-            // Only a view that is short of the cap with no unit over it is the stuck formation. A
-            // view at the cap that keeps changing, a unit count that is not the neighbors', or a
-            // unit over the ceiling is the fault that this test guards, and it fails.
+            // Only a view that is short of the cap with no unit over the ceiling and no more than
+            // the cap in units is the stuck formation. A view at the cap that keeps changing, or a
+            // unit over the ceiling, is the fault that this test guards, and it fails.
             let stuck_short =
                 neighbors.len() < CAP && snapshot.over_ceiling == 0 && snapshot.direct_units <= CAP;
             assert!(
