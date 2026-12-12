@@ -566,6 +566,7 @@ mod tests {
 
     use crate::testing;
     use std::error::Error;
+    use std::os::unix::fs as unix_fs;
     use std::sync::Arc;
     use std::{env, fs, io, process};
     /// The variants of a public error hold a boxed source, so no third-party type is named in
@@ -1369,6 +1370,39 @@ mod tests {
             "a malformed snapshot reads as an error"
         );
         let _ = fs::remove_file(&path);
+    }
+
+    /// Security assessment E14: the temp sibling path is planted with a symlink to a victim file
+    /// before the write. The open call has no `O_NOFOLLOW`/`O_EXCL`, so it follows the symlink.
+    #[test]
+    fn e14_a_symlink_at_the_temp_path_is_not_followed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = unique_path("symlink-toctou");
+        let victim = unique_path("symlink-toctou-victim");
+        fs::write(&victim, b"untouched").expect("the victim file can be written");
+        let temp = super::tmp_sibling(&path);
+        unix_fs::symlink(&victim, &temp).expect("the symlink can be planted");
+
+        let state_file = StateFile::new(
+            path.clone(),
+            &MeshId::from("abcd"),
+            &Nickname::from("treat-empire"),
+            &name("cool-team"),
+            &author(),
+        );
+        state_file.write(1, true);
+
+        let victim_contents = fs::read_to_string(&victim).unwrap_or_default();
+        println!("E14 victim file contents after the write: {victim_contents:?}");
+        let _ = fs::remove_file(&temp);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&victim);
+
+        assert_eq!(
+            victim_contents, "untouched",
+            "a symlink planted at the state file's temp path was followed, and its target was \
+             overwritten by the write"
+        );
     }
 }
 

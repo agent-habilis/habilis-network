@@ -10739,4 +10739,508 @@ mod dedup_counter_tests {
             "the old session ended as replaced, which writes its left line (the eviction writes none)"
         );
     }
+
+    /// Security assessment probes: each test asserts the secure behaviour, so a red test is a finding.
+    mod security_assessment {
+        use std::sync::Mutex;
+
+        use bytes::Bytes;
+        use iroh::endpoint::presets;
+        use iroh_gossip::net::Gossip;
+        use iroh_gossip::proto;
+
+        use super::{HeldLines, alive_of, joined_of};
+        use crate::daemon::handler_ctx::HandlerCtx;
+        use crate::daemon::state::EventLoopState;
+        use crate::gossip;
+        use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+        use crate::gossip::event::{NodeSink, SilentSink};
+        use crate::protocol::identity::Identity;
+        use crate::protocol::messages::{AppFrameParams, Authored, MessageBody};
+        use crate::protocol::{AppTag, AuthorKey, MeshId, Message, MessageKind, seal_error};
+        use crate::testing::{address_json_with_seal, endpoint_id, fresh_state, nick};
+        use crate::transport::MeshSender;
+        use crate::util::tuning;
+
+        /// Records the sender key and the body of each app frame that reaches the app.
+        #[derive(Default)]
+        struct Recording {
+            delivered: Mutex<Vec<(AuthorKey, String)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl NodeApp for Recording {
+            fn classify(&self, _message: &Authored) -> AppClass {
+                AppClass::PUSH.union(AppClass::VALID)
+            }
+
+            fn seals(&self, tag: &AppTag) -> bool {
+                tag.as_str() == "sealed_tag"
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _context: &HandlerCtx<'_>,
+            ) -> bool {
+                let entry = (frame.message.key(), frame.message.body.as_str().to_owned());
+                self.delivered.lock().expect("lock").push(entry);
+                false
+            }
+        }
+
+        /// Node "reader", whose session key is the identity of `state`, takes `arrivals` in order.
+        fn run(
+            mut state: EventLoopState,
+            arrivals: Vec<Bytes>,
+            sink: &dyn NodeSink,
+            expected_warns: &[(&str, &str)],
+        ) -> (EventLoopState, Vec<(AuthorKey, String)>) {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                for (target, text) in expected_warns {
+                    ::habilis_network_test_tracing::expect_warn(target, text);
+                }
+                let mesh = MeshId::from("test");
+                let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                    .bind()
+                    .await
+                    .expect("bind a local endpoint");
+                let gossip = Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([6u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = MeshSender::new(gossip_sender);
+                let author = nick("reader");
+                let identity = (*state.identity).clone();
+                let context = HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey: identity.author_key(),
+                    max_connections: 16,
+                    rendezvous_id: endpoint_id(9),
+                    external_msg_tx: None,
+                    sink,
+                };
+                let mut app = Recording::default();
+                for bytes in arrivals {
+                    gossip::ingest_from(bytes, &mut state, &mut app, &context).await;
+                }
+                endpoint.close().await;
+                let delivered = app.delivered.into_inner().expect("lock");
+                (state, delivered)
+            })
+        }
+
+        fn app_frame(
+            session: &Identity,
+            nickname: &str,
+            tag: &str,
+            to: Option<AuthorKey>,
+            body: MessageBody,
+        ) -> Bytes {
+            let params = AppFrameParams::new(AppTag::try_new(tag).expect("tag"), to, None, body);
+            let frame =
+                Message::new_app(&MeshId::from("test"), &nick(nickname), params).sign(session);
+            frame.serialize().expect("serialize").into_bytes()
+        }
+
+        fn text(body: &str) -> MessageBody {
+            MessageBody::try_new(body).expect("body")
+        }
+
+        /// E1: a member copies the sealed body of a frame of A into its own frame to B.
+        #[test]
+        fn e1_a_sealed_body_copied_by_another_member_is_not_delivered_under_its_key() {
+            let state = fresh_state();
+            let bob = state.identity.author_key();
+            let (alice, mallory) = (Identity::generate(), Identity::generate());
+            let sealed = seal_error::seal_to_body(&state.identity.seal_public(), "the secret")
+                .expect("seal");
+            let original = app_frame(&alice, "alice", "sealed_tag", Some(bob), sealed.clone());
+            let rewrapped = app_frame(&mallory, "mallory", "sealed_tag", Some(bob), sealed);
+
+            let (_, delivered) = run(state, vec![original, rewrapped], &SilentSink, &[]);
+            println!("E1 delivered (key, body): {delivered:?}");
+            println!(
+                "E1 alice={:?} mallory={:?}",
+                alice.author_key(),
+                mallory.author_key()
+            );
+
+            assert!(
+                delivered.contains(&(alice.author_key(), "the secret".to_owned())),
+                "premise: the frame of alice is delivered"
+            );
+            assert!(
+                !delivered.contains(&(mallory.author_key(), "the secret".to_owned())),
+                "the plaintext of alice was delivered under the key of mallory"
+            );
+        }
+
+        /// E2a: the first holder of "alice" has no proof; another member proves the nickname.
+        #[test]
+        fn e2a_an_unproven_first_holder_keeps_the_nickname() {
+            let (first, second, member) = (
+                Identity::generate(),
+                Identity::generate(),
+                Identity::generate(),
+            );
+            let before = app_frame(&first, "alice", "plain_tag", None, text("before"));
+            let after = app_frame(&first, "alice", "plain_tag", None, text("after"));
+            let arrivals = vec![
+                alive_of(&first, "alice"),
+                before,
+                joined_of(&second, &member, "alice", 1),
+                after,
+            ];
+
+            let (reader, delivered) = run(fresh_state(), arrivals, &SilentSink, &[]);
+            let bodies: Vec<&String> = delivered.iter().map(|entry| &entry.1).collect();
+            println!("E2a delivered bodies: {bodies:?}");
+
+            assert!(
+                delivered.contains(&(first.author_key(), "before".to_owned())),
+                "premise: the first holder is heard before the claim"
+            );
+            let first_is_peer = reader.peers.contains(&first.author_key());
+            let second_is_peer = reader.peers.contains(&second.author_key());
+            let later_is_delivered = delivered.contains(&(first.author_key(), "after".to_owned()));
+            assert_eq!(
+                (first_is_peer, second_is_peer, later_is_delivered),
+                (true, false, true),
+                "(first is a peer, second is a peer, the later frame of first is delivered)"
+            );
+        }
+
+        /// E2a control: without the claim, the unproven first holder is a peer.
+        #[test]
+        fn e2a_control_an_unproven_holder_is_a_peer_without_a_claim() {
+            let first = Identity::generate();
+            let arrivals = vec![
+                alive_of(&first, "alice"),
+                app_frame(&first, "alice", "plain_tag", None, text("after")),
+            ];
+
+            let (reader, _) = run(fresh_state(), arrivals, &SilentSink, &[]);
+
+            assert!(
+                reader.peers.contains(&first.author_key()),
+                "the unproven first holder is not a peer"
+            );
+        }
+
+        /// The state of a reader that holds the proof of `session` for "alice" by `member`.
+        fn with_proven_alice(session: &Identity, member: &Identity) -> EventLoopState {
+            let (state, _) = run(
+                fresh_state(),
+                vec![joined_of(session, member, "alice", 1)],
+                &SilentSink,
+                &[],
+            );
+            let key = session.author_key();
+            assert!(
+                state.peers.contains(&key) && state.proofs.proof_of(&key).is_some(),
+                "premise: the first holder is a proven peer"
+            );
+            state
+        }
+
+        fn claim_after(state: EventLoopState, first: &Identity) -> (bool, bool, bool) {
+            let (second, intruder) = (Identity::generate(), Identity::generate());
+            let arrivals = vec![
+                joined_of(&second, &intruder, "alice", 1),
+                app_frame(first, "alice", "plain_tag", None, text("after")),
+            ];
+            let (reader, delivered) = run(state, arrivals, &SilentSink, &[]);
+            // a quiet peer is in the roster but not in `peers`
+            let key = first.author_key();
+            let first_in_roster = reader.peers.contains(&key) || reader.quiet.contains(&key);
+            let second_is_peer = reader.peers.contains(&second.author_key());
+            let first_is_heard = delivered.contains(&(key, "after".to_owned()));
+            (first_in_roster, second_is_peer, first_is_heard)
+        }
+
+        /// E2 control: the proven holder is quiet (silent for a short time), still in the roster.
+        #[test]
+        fn e2_control_a_quiet_proven_holder_keeps_the_nickname() {
+            let (first, member) = (Identity::generate(), Identity::generate());
+            let mut state = with_proven_alice(&first, &member);
+            state.peers.remove(&first.author_key());
+            state.quiet.insert(first.author_key());
+
+            let got = claim_after(state, &first);
+
+            assert_eq!(
+                got,
+                (true, false, true),
+                "(first peer, second peer, first heard)"
+            );
+        }
+
+        /// E2b: the proven holder lapsed quiet, the state that the sweep leaves after `QUIET_TTL`.
+        #[test]
+        fn e2b_a_lapsed_proven_holder_keeps_the_nickname() {
+            let (first, member) = (Identity::generate(), Identity::generate());
+            let mut state = with_proven_alice(&first, &member);
+            state.peers.remove(&first.author_key());
+            state.clock_evidence.lapsed_quiet.insert(first.author_key());
+
+            let got = claim_after(state, &first);
+
+            assert_eq!(
+                got,
+                (true, false, true),
+                "(first peer, second peer, first heard)"
+            );
+        }
+
+        fn replay_deliveries(others: usize) -> usize {
+            let (alice, filler) = (Identity::generate(), Identity::generate());
+            let original = app_frame(&alice, "alice", "plain_tag", None, text("pay once"));
+            let mut arrivals = vec![original.clone()];
+            arrivals.extend((0..others).map(|_| alive_of(&filler, "filler")));
+            arrivals.push(original);
+            let (_, delivered) = run(fresh_state(), arrivals, &SilentSink, &[]);
+            let key = alice.author_key();
+            let from_alice = delivered.iter().filter(|(from, _)| *from == key);
+            from_alice.count()
+        }
+
+        /// E3 control: an immediate copy is dropped.
+        #[test]
+        fn e3_control_a_replay_inside_the_dedup_window_is_dropped() {
+            assert_eq!(replay_deliveries(10), 1, "deliveries of one signed frame");
+        }
+
+        /// E3: the same frame again, after `SEEN_IDS_CAP` other frames.
+        #[test]
+        fn e3_a_replay_after_dedup_eviction_is_not_delivered_again() {
+            assert_eq!(
+                replay_deliveries(tuning::SEEN_IDS_CAP),
+                1,
+                "deliveries of one signed frame"
+            );
+        }
+
+        const HELD_WARN: (&str, &str) = (
+            "habilis_network::lifecycle",
+            "our nickname is held by another member",
+        );
+
+        /// A `joined` frame under the nickname of the reader, from a new session and a new member.
+        fn squat() -> Bytes {
+            joined_of(&Identity::generate(), &Identity::generate(), "reader", 1)
+        }
+
+        /// E4: how many error events strangers can make under our nickname.
+        #[test]
+        fn e4_strangers_under_our_nickname_cause_at_most_one_error_event() {
+            let same = squat();
+            let repeated = HeldLines::default();
+            run(
+                fresh_state(),
+                vec![same.clone(), same],
+                &repeated,
+                &[HELD_WARN],
+            );
+            let lines = HeldLines::default();
+            run(
+                fresh_state(),
+                (0..50).map(|_| squat()).collect(),
+                &lines,
+                &[HELD_WARN],
+            );
+            let repeated = *repeated.0.lock().expect("lock");
+            let distinct = *lines.0.lock().expect("lock");
+            println!("E4 one session twice: {repeated} events; 50 sessions: {distinct} events");
+
+            assert_eq!(distinct, 1, "error events for 50 squatting sessions");
+        }
+
+        /// E4: the node goes on after the error: it stays linked to its peers and delivers.
+        #[test]
+        fn e4_the_node_goes_on_after_the_nickname_held_error() {
+            let honest = Identity::generate();
+            let lines = HeldLines::default();
+            let arrivals = vec![
+                alive_of(&honest, "bob"),
+                squat(),
+                app_frame(&honest, "bob", "plain_tag", None, text("still here")),
+            ];
+
+            let (reader, delivered) = run(fresh_state(), arrivals, &lines, &[HELD_WARN]);
+
+            assert_eq!(
+                *lines.0.lock().expect("lock"),
+                1,
+                "premise: the error fired"
+            );
+            assert!(
+                reader.peers.contains(&honest.author_key()),
+                "the peer stays"
+            );
+            assert_eq!(
+                delivered,
+                vec![(honest.author_key(), "still here".to_owned())],
+                "the frame of the peer is delivered after the error"
+            );
+        }
+
+        /// E8: 500 fresh keys, each sending one app frame under its own distinct nickname, with
+        /// no `joined` and no proof of any kind.
+        #[test]
+        fn e8_500_fresh_keys_broadcast_a_bounded_number_of_peerinfos_and_stay_under_a_cap() {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                let mesh = MeshId::from("test");
+                let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                    .bind()
+                    .await
+                    .expect("bind a local endpoint");
+                let gossip = Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = MeshSender::new(gossip_sender);
+                let author = nick("reader");
+                let identity = Identity::generate();
+                let context = HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey: identity.author_key(),
+                    max_connections: 16,
+                    rendezvous_id: endpoint_id(9),
+                    external_msg_tx: None,
+                    sink: &SilentSink,
+                };
+                let mut state = fresh_state();
+                let mut app = Recording::default();
+                for index in 0..500 {
+                    let fresh = Identity::generate();
+                    let bytes = app_frame(
+                        &fresh,
+                        &format!("agent{index}"),
+                        "plain_tag",
+                        None,
+                        text("hi"),
+                    );
+                    gossip::ingest_from(bytes, &mut state, &mut app, &context).await;
+                }
+                let is_peer_info = |bytes: &Vec<u8>| {
+                    Message::parse(bytes)
+                        .is_ok_and(|message| matches!(message.kind, MessageKind::PeerInfo))
+                };
+                let broadcasts = sender.broadcast_frames();
+                let peer_infos = broadcasts
+                    .iter()
+                    .filter(|bytes| is_peer_info(bytes))
+                    .count();
+                println!(
+                    "E8 500 fresh keys: {} PeerInfo broadcasts, {} peers",
+                    peer_infos,
+                    state.peers.len()
+                );
+                endpoint.close().await;
+                assert!(
+                    peer_infos <= 10,
+                    "500 fresh keys with no proof made this node broadcast its own PeerInfo \
+                     {peer_infos} times"
+                );
+                assert!(
+                    state.peers.len() <= 100,
+                    "500 fresh keys with no proof filled the roster to {} peers, with no cap",
+                    state.peers.len()
+                );
+            });
+        }
+
+        /// E11: a `PeerInfo`, signed by a key with no relation to `b`, names `b`'s endpoint id
+        /// and a forged address.
+        #[test]
+        fn e11_a_peerinfo_of_an_unrelated_signer_overwrites_the_remembered_address_of_another_key()
+        {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                let mesh = MeshId::from("test");
+                let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                    .bind()
+                    .await
+                    .expect("bind a local endpoint");
+                let gossip = Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([8u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = MeshSender::new(gossip_sender);
+                let author = nick("reader");
+                let own_identity = Identity::generate();
+                let context = HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &own_identity,
+                    our_pubkey: own_identity.author_key(),
+                    max_connections: 16,
+                    rendezvous_id: endpoint_id(9),
+                    external_msg_tx: None,
+                    sink: &SilentSink,
+                };
+                let (b_signer, mallory) = (Identity::generate(), Identity::generate());
+                let b_id = endpoint_id(201);
+                let real_addr = iroh::EndpointAddr::new(b_id)
+                    .with_ip_addr("127.0.0.1:1".parse().expect("a socket addr"));
+                let forged_addr = iroh::EndpointAddr::new(b_id)
+                    .with_ip_addr("203.0.113.1:9".parse().expect("a socket addr"));
+                let peer_info_of = |address: &iroh::EndpointAddr,
+                                    nickname: &str,
+                                    signer: &Identity| {
+                    let body = MessageBody::try_new(&address_json_with_seal(address).to_string())
+                        .expect("an address body");
+                    Message::new_peer_info(&mesh, &nick(nickname), body).sign(signer)
+                };
+
+                let mut state = fresh_state();
+                super::super::handle_peer_info(
+                    &peer_info_of(&real_addr, "bob", &b_signer),
+                    &mut state,
+                    &context,
+                )
+                .await;
+                assert!(
+                    state.unicast_pool.remembers_address(&real_addr),
+                    "premise: b's real address is on file"
+                );
+
+                super::super::handle_peer_info(
+                    &peer_info_of(&forged_addr, "mallory", &mallory),
+                    &mut state,
+                    &context,
+                )
+                .await;
+
+                println!(
+                    "E11 remembers real: {}, remembers forged: {}",
+                    state.unicast_pool.remembers_address(&real_addr),
+                    state.unicast_pool.remembers_address(&forged_addr)
+                );
+                endpoint.close().await;
+                assert!(
+                    state.unicast_pool.remembers_address(&real_addr),
+                    "a PeerInfo signed by an unrelated key, naming another key's endpoint id, \
+                     replaced that key's remembered address"
+                );
+            });
+        }
+    }
 }
