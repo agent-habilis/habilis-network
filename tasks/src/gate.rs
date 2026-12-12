@@ -13,16 +13,26 @@
 //! description of what a crate needs.
 
 pub(crate) use kind::Kind;
+pub(crate) use parallel_test::ParallelTest;
 pub(crate) use scope::Scope;
 pub(crate) use step::Step;
 
 mod kind;
+mod parallel_test;
 mod scope;
 mod step;
 
 /// `.github/workflows/ci.yml`, transcribed. Keep the two in step: if they
 /// disagree, this file is the one that is wrong, because CI is what gates the
 /// branch.
+///
+/// Known drift in the test rows, kept as it is until the owner decides which side is right:
+/// - The `ci.yml` step `Test (relay rung follower)` (nine `--ignored` tests of
+///   `lookup::relay::tests`, about 60 s) has no row here, so `cargo task test` never runs them.
+/// - The row of `send_ladder_matrix` (two `--include-ignored` cells, about 75 s) has no step in
+///   `ci.yml`, so CI never runs them; only `cargo task test` and the nightly matrix do.
+/// - The `blob` step of `ci.yml` sets `RUST_LOG=habilis_network::beacon=debug,...`; the row here
+///   does not.
 pub(crate) const STEPS: &[Step] = &[
     Step {
         kind: Kind::Lint,
