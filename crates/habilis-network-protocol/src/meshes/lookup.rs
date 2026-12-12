@@ -162,7 +162,13 @@ impl LookupOpts {
     /// True when nothing reaches off-machine — the mesh is loopback-only.
     #[must_use]
     pub fn is_loopback(&self) -> bool {
-        !self.mdns && !self.dht && !self.tailscale && self.relay_lookup == RelayChoice::Disabled
+        !self.tailscale && !self.reaches_beyond_tailnet()
+    }
+
+    /// True when a lookup other than tailscale is on. A new lookup is added here, and
+    /// [`is_loopback`](Self::is_loopback) and the tailnet-only check follow.
+    fn reaches_beyond_tailnet(&self) -> bool {
+        self.mdns || self.dht || self.relay_lookup != RelayChoice::Disabled
     }
 
     /// Human/JSON label for the mesh's reach. Derived from the lookups —
@@ -903,10 +909,7 @@ pub fn validate_advertise(
     if advertise.is_set() && lookups.is_loopback() && !tuning::directory_private_for_test() {
         return Err(AdvertiseRequiresReachable::Loopback);
     }
-    let tailnet_only = lookups.tailscale
-        && !lookups.mdns
-        && !lookups.dht
-        && lookups.relay_lookup == RelayChoice::Disabled;
+    let tailnet_only = lookups.tailscale && !lookups.reaches_beyond_tailnet();
     let public = advertise
         .directory()
         .is_some_and(|directory| directory.as_str() == DEFAULT_DIRECTORY);

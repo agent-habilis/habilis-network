@@ -157,6 +157,32 @@ mod tests {
         );
     }
 
+    // A ticket with the tailscale lookup is refused before an endpoint binds: no lookup serves it yet.
+    #[test]
+    fn a_fetch_refuses_a_ticket_with_the_tailscale_lookup() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+            let ticket = BlobTicket::new(
+                iroh::EndpointAddr::new(id),
+                crypto::TicketSecret::from([9_u8; 32]),
+                super::BlobDigest::from([7_u8; 32]),
+                10,
+                LookupOpts::loopback().tailscale(true),
+                PayloadPath::RelayAllowed,
+            );
+            let mut out = Vec::new();
+            let refused = fetch(&ticket, &mut out, None)
+                .await
+                .expect_err("a tailscale ticket is refused");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("the tailscale lookup is not implemented yet"),
+                "got: {refused}"
+            );
+        });
+    }
+
     /// Start a loopback producer serving `payload`, fetch it back over a second
     /// loopback endpoint, and return the fetched bytes.
     async fn round_trip(payload: &[u8]) -> Vec<u8> {

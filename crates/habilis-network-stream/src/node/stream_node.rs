@@ -97,18 +97,23 @@ impl StreamNode {
     /// own lookups and transport list, narrowed to what this target has.
     ///
     /// # Errors
-    /// # Errors
     /// As [`bind`](Self::bind): [`StreamError::Bind`] when the node does not start.
     pub async fn bind_for(hash: &StreamHash) -> Result<Self, StreamError> {
         let transports = TransportOpts::default().within(&hash.transport);
         Self::bind_with(hash.lookups.clone(), hash.transport.clone(), transports).await
     }
 
-    async fn bind_with(
+    pub(super) async fn bind_with(
         lookups: LookupOpts,
         transport: TransportPolicy,
         transports: TransportOpts,
     ) -> Result<Self, StreamError> {
+        // No lookup serves the tailscale lookup yet, so the node would bind and never meet a peer.
+        if lookups.tailscale {
+            return Err(StreamError::Options(
+                "the tailscale lookup is not implemented yet",
+            ));
+        }
         #[cfg(target_arch = "wasm32")]
         runtime::refuse_in_browser(&lookups, &transport, transports)
             .map_err(StreamError::bind("start the stream node"))?;

@@ -88,8 +88,9 @@ impl CreateParams {
     /// nickname, and build the create [`SetupKind`].
     ///
     /// # Errors
-    /// Returns [`AdvertiseRequiresReachable`] if `advertise` is set on a
-    /// loopback-only mesh.
+    /// Returns [`AdvertiseRequiresReachable::Loopback`] if `advertise` is set on a
+    /// loopback-only mesh, and [`AdvertiseRequiresReachable::TailnetOnly`] if it
+    /// names the public directory on a mesh whose only lookup is tailscale.
     pub fn resolve(self) -> Result<Resolved, AdvertiseRequiresReachable> {
         validate_advertise(&self.advertise, &self.config.lookups)?;
         let advertise_directory = self.advertise.directory();

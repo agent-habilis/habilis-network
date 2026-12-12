@@ -3,7 +3,7 @@
 use habilis_network::runtime;
 
 use habilis_network::net::TransportOpts;
-use habilis_network::protocol::{Lookup, MeshConfig, Transport};
+use habilis_network::protocol::{Lookup, LookupOpts, MeshConfig, Transport, TransportPolicy};
 
 use super::{StreamNode, StreamOpts};
 // A stream is one direct lane: a list that names `multihop` is refused
@@ -21,6 +21,35 @@ fn a_stream_node_refuses_multihop() {
         assert!(
             refused.to_string().contains("no multihop"),
             "the error names the reason: {refused}"
+        );
+    });
+}
+
+// No lookup serves tailscale yet: `bind` and `bind_for` both end in `bind_with`, which refuses.
+#[test]
+fn a_stream_node_refuses_the_tailscale_lookup() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let options = StreamOpts::default().lookup([Lookup::Tailscale]);
+        let refused = StreamNode::bind(&options)
+            .await
+            .expect_err("tailscale is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("the tailscale lookup is not implemented yet"),
+            "the error names the reason: {refused}"
+        );
+        let lookups = LookupOpts::loopback().tailscale(true);
+        let transports = TransportOpts::default();
+        let refused_for_hash =
+            StreamNode::bind_with(lookups, TransportPolicy::default(), transports)
+                .await
+                .expect_err("tailscale is refused on the path of a hash too");
+        assert!(
+            refused_for_hash
+                .to_string()
+                .contains("the tailscale lookup is not implemented yet"),
+            "the error names the reason: {refused_for_hash}"
         );
     });
 }

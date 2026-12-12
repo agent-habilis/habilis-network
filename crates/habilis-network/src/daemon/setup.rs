@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::lookup;
 use crate::protocol::crypto::Password;
-use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport};
+use crate::protocol::meshes::{ConfigError, LookupOpts, Mesh, MeshConfig, MeshName, Transport};
 use crate::protocol::{MeshId, Nickname};
 use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 use lookup::{
@@ -675,6 +675,7 @@ pub async fn setup_mesh(
     params: SetupParams,
 ) -> Result<EventLoopConfig, SetupError> {
     check_max_connections(params.max_connections)?;
+    refuse_tailscale(&kind)?;
     // `Box::pin` keeps the assembly future off the frame of every caller that awaits it, so those
     // callers stay under clippy's `large_futures` threshold. The size depends on the target, so
     // boxing the one await is more robust than shaving fields.
@@ -683,21 +684,32 @@ pub async fn setup_mesh(
         .map_err(SetupError::internal)
 }
 
+fn mesh_config_of(kind: &SetupKind) -> &MeshConfig {
+    match kind {
+        SetupKind::Create { config, .. } => config,
+        SetupKind::Join { mesh, .. } | SetupKind::Topic { mesh, .. } => mesh.config(),
+    }
+}
+
+/// The id and the tickets already carry the tailscale lookup, but no lookup serves it yet: the
+/// mesh would get an empty port ladder and no rendezvous, and never meet. The refusal comes
+/// before the setup takes any file, so a refused start leaves nothing behind.
+fn refuse_tailscale(kind: &SetupKind) -> Result<(), SetupError> {
+    if mesh_config_of(kind).lookups.tailscale {
+        return Err(SetupError::Config(ConfigError::Invalid(
+            "the tailscale lookup is not implemented yet".to_owned(),
+        )));
+    }
+    Ok(())
+}
+
 /// The mesh config the setup runs with. Create mints it from the caller's choices; join decodes
 /// it from the id, so one source of truth either way.
 fn validated_mesh_config(kind: &SetupKind) -> Result<&MeshConfig> {
-    let mesh_config = match kind {
-        SetupKind::Create { config, .. } => config,
-        SetupKind::Join { mesh, .. } | SetupKind::Topic { mesh, .. } => mesh.config(),
-    };
+    let mesh_config = mesh_config_of(kind);
     // Decode already validated a joined id; a minted config has had no check
     // yet, and an invalid one would produce an id every joiner rejects.
     mesh_config.validate()?;
-    // The id and the tickets already carry the lookup, but no lookup serves it yet: the mesh would
-    // get an empty port ladder and no rendezvous, and never meet.
-    if mesh_config.lookups.tailscale {
-        anyhow::bail!("the tailscale lookup is not implemented yet");
-    }
     Ok(mesh_config)
 }
 
@@ -3836,6 +3848,13 @@ mod tests {
             )
             .await
             .expect_err("a tailscale mesh is refused");
+            assert!(
+                matches!(
+                    error,
+                    super::SetupError::Config(super::ConfigError::Invalid(_))
+                ),
+                "a frontend reports invalid params: {error:?}"
+            );
             assert!(
                 error
                     .to_string()

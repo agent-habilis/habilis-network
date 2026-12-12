@@ -282,6 +282,10 @@ async fn fetch_with_token<Writer>(
 where
     Writer: AsyncWrite + Unpin,
 {
+    // No lookup serves the tailscale ticket yet, so its endpoint would bind and never find the producer.
+    if ticket.lookups.tailscale {
+        bail!("the tailscale lookup is not implemented yet");
+    }
     let build = || async { Ok(build_peer_endpoint(&ticket.lookups).await?) };
     fetch_building(ticket, out, token, &DIAL_CAPS, Some(HEDGE_DELAY), build).await
 }
