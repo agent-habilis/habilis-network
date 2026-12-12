@@ -629,11 +629,25 @@ async fn end_void_try(
     format!("{views}. all members: {all_views}")
 }
 
-/// No dial for the far member took a unit at the ceiling of alice. A new gossip neighbor takes the
-/// unit of a cached peer: that is the design. An eviction that a connection or a session caused is
-/// a dial that took a unit at the cap. Only alice is bound by the rule: a joiner that sends to a
+/// The short ids of the members that are no neighbor of alice.
+async fn outsiders_of(members: &[(&str, &Member)], neighbors: &[&str]) -> Vec<String> {
+    let mut outsiders: Vec<String> = Vec::new();
+    for (nick, member) in members {
+        if !neighbors.contains(nick) {
+            outsiders.push(member.short_id().await);
+        }
+    }
+    outsiders
+}
+
+/// No dial for a member that is no neighbor of alice took a unit at her ceiling. A new gossip
+/// neighbor takes the unit of a cached peer: that is the design, and the ceiling takes it for
+/// whatever registers first, the gossip link or a `WebRTC` session or a connection to the same peer,
+/// so such an eviction can carry the cause of a session (`outsiders` is the short ids of the members
+/// that are no neighbor of alice). An eviction that a connection or a session of an outsider caused
+/// is a dial that took a unit at the cap. Only alice is bound by the rule: a joiner that sends to a
 /// peer with no route dials direct and evicts, as a send always did.
-async fn assert_no_dial_evicted(alice: &Member, logs: &str) {
+async fn assert_no_dial_evicted(alice: &Member, logs: &str, outsiders: &[String]) {
     let evictions = logs.lines().filter(|line| line.contains(EVICTION_LINE));
     // Each eviction line names the victim and the newcomers that took the units.
     let eviction_lines = logs.lines().filter(|line| line.contains(EVICTION_LINE));
@@ -644,8 +658,20 @@ async fn assert_no_dial_evicted(alice: &Member, logs: &str) {
         );
     }
     let alice_local = format!("local={}", alice.short_id().await);
+    let by_outsider = |line: &str| {
+        let newcomers = line
+            .split("newcomers=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default();
+        newcomers
+            .split(',')
+            .any(|newcomer| outsiders.iter().any(|outsider| outsider == newcomer))
+    };
     let by_dial: Vec<&str> = evictions
-        .filter(|line| line.contains(&alice_local) && !line.contains(NEIGHBOR_CAUSE))
+        .filter(|line| {
+            line.contains(&alice_local) && !line.contains(NEIGHBOR_CAUSE) && by_outsider(line)
+        })
         .collect();
     assert!(
         by_dial.is_empty(),
@@ -810,7 +836,10 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
     );
 
     let captured = habilis_network_test_tracing::captured_logs();
-    assert_no_dial_evicted(&alice, &captured[mark..]).await;
+    let mut members: Vec<(&str, &Member)> = vec![(hub_nick, &bob), (far_nick, &dave)];
+    members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
+    let outsiders = outsiders_of(&members, &alice_names).await;
+    assert_no_dial_evicted(&alice, &captured[mark..], &outsiders).await;
 
     end_try(alice, bob, dave, joined).await;
     Ok(())
