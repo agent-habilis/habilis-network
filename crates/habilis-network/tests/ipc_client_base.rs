@@ -267,13 +267,13 @@ fn running_as_root() -> bool {
 /// `send` under `base` is refused with the typed error; returns it, so a test can read the reason.
 async fn assert_send_refuses(base: &Path) -> UnsafeRuntimeBase {
     let answer = send_ping(base).await;
-    match answer {
-        Err(IpcError::UnsafeRuntimeBase(refused)) => refused,
-        other => panic!(
-            "send under {} is UnsafeRuntimeBase, got {other:?}",
+    let Err(IpcError::UnsafeRuntimeBase(refused)) = answer else {
+        panic!(
+            "send under {} is UnsafeRuntimeBase, got {answer:?}",
             base.display()
-        ),
-    }
+        );
+    };
+    refused
 }
 
 fn assert_lists_nothing(base: &Path) {
