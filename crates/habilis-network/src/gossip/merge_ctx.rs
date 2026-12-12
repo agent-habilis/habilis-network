@@ -180,8 +180,12 @@ pub fn app_frame<App: NodeApp + ?Sized>(
             let seal = state
                 .seal_key_of(&to)
                 .ok_or(AppFrameError::NoSealKey { to })?;
-            params.body = seal_error::seal_to_body(seal, params.body.as_str())
-                .map_err(|error| AppFrameError::Seal(Box::new(error)))?;
+            params.body = seal_error::seal_to_body(
+                seal,
+                &context.identity.author_key(),
+                params.body.as_str(),
+            )
+            .map_err(|error| AppFrameError::Seal(Box::new(error)))?;
         }
         None => params.body = seal_broadcast_body(state, &params.body)?,
         Some(_) => {}
@@ -1292,12 +1296,13 @@ mod tests {
     fn the_sealed_length_bound_covers_every_sealed_body() {
         let _guard = ::habilis_network_test_tracing::init();
         let recipient = Identity::generate();
+        let sender = Identity::generate().author_key();
         let key = SymmetricKey::from([3u8; 32]);
         for plain_len in [0usize, 1, 2, 31, 32, 33, 100, 500, 1000, 2000, 3000] {
             let text = "x".repeat(plain_len);
             let body = MessageBody::try_new(&text).expect("a body");
-            let to_peer =
-                seal_to_body(&recipient.seal_public(), &text).expect("a body sealed to a peer");
+            let to_peer = seal_to_body(&recipient.seal_public(), &sender, &text)
+                .expect("a body sealed to a peer");
             let with_key = wire::encrypt_body(&body, &key).expect("a sealed body");
             let bound = super::sealed_body_len_bound(plain_len);
             for sealed in [&to_peer, &with_key] {

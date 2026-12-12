@@ -200,6 +200,7 @@ A directed frame is sealed in the NaCl style.
 A fresh ephemeral X25519 key agrees with the static key of the recipient, and ChaCha20-Poly1305 encrypts the body.
 The ephemeral key gives forward secrecy.
 Sender authenticity comes from the Ed25519 signature of the frame, which covers the ciphertext.
+The seal's associated data also binds the sender's key, so a ciphertext copied into a frame signed by another key fails to open: the plaintext cannot be re-attributed to a different sender.
 A relay forwards the frame and can verify the signature, but it cannot open the body.
 The app decides by tag which directed bodies are sealed, through `NodeApp::seals`.
 The engine seals such a body in `app_frame`, before it signs, and the receiver opens it by the same rule.

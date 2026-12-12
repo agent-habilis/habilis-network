@@ -1747,11 +1747,9 @@ fn decrypt_broadcast<F: ops::Deref<Target = Message>>(
 /// Unseal a directed body sealed to us. Returns the plaintext body, or `None` when
 /// the frame fails to open (tampered / wrong key), so the caller drops it. The
 /// caller only calls this on the addressee's path.
-fn decrypt_directed<F: ops::Deref<Target = Message>>(
-    message: &F,
-    state: &EventLoopState,
-) -> Option<MessageBody> {
-    match seal_error::unseal_from_body(&state.identity.seal_secret(), &message.body) {
+fn decrypt_directed<F: Proof>(message: &F, state: &EventLoopState) -> Option<MessageBody> {
+    match seal_error::unseal_from_body(&state.identity.seal_secret(), &message.key(), &message.body)
+    {
         Ok(plaintext) => MessageBody::try_new(&plaintext).ok(),
         Err(error) => {
             tracing::warn!(target: "habilis_network::gossip", %error, author = %message.author, "dropping a directed frame sealed to us that failed to open");
@@ -10860,12 +10858,24 @@ mod dedup_counter_tests {
             let state = fresh_state();
             let bob = state.identity.author_key();
             let (alice, mallory) = (Identity::generate(), Identity::generate());
-            let sealed = seal_error::seal_to_body(&state.identity.seal_public(), "the secret")
-                .expect("seal");
+            let sealed = seal_error::seal_to_body(
+                &state.identity.seal_public(),
+                &alice.author_key(),
+                "the secret",
+            )
+            .expect("seal");
             let original = app_frame(&alice, "alice", "sealed_tag", Some(bob), sealed.clone());
             let rewrapped = app_frame(&mallory, "mallory", "sealed_tag", Some(bob), sealed);
 
-            let (_, delivered) = run(state, vec![original, rewrapped], &SilentSink, &[]);
+            let (_, delivered) = run(
+                state,
+                vec![original, rewrapped],
+                &SilentSink,
+                &[(
+                    "habilis_network::gossip",
+                    "dropping a directed frame sealed to us that failed to open",
+                )],
+            );
             println!("E1 delivered (key, body): {delivered:?}");
             println!(
                 "E1 alice={:?} mallory={:?}",
