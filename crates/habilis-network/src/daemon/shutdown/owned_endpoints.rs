@@ -1,12 +1,12 @@
 use crate::daemon::config::{EndpointOwner, TransportSet};
 
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::protocol;
 use n0_future::time;
 
-use crate::util::tuning::{self, RENDEZVOUS_CLOSE};
+use crate::util::tuning::{self, RENDEZVOUS_CLOSE, ROUTER_SHUTDOWN};
 
 /// The bounds of the close of the owned endpoints, 1 for each wait.
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +97,7 @@ impl OwnedEndpoints {
 /// once, and `is_closed` stays false). The call polls it on while the endpoint closes.
 async fn close_router_within(role: &'static str, router: &protocol::Router, bounds: CloseBounds) {
     let endpoint = router.endpoint().clone();
+    let started = Instant::now();
     let mut shutdown = pin!(router.shutdown());
     match time::timeout(bounds.router, shutdown.as_mut()).await {
         // It fails only when a protocol handler panicked, which the task has already reported;
@@ -104,7 +105,7 @@ async fn close_router_within(role: &'static str, router: &protocol::Router, boun
         Ok(Err(error)) => {
             tracing::debug!(%error, role, "the router failed while it shut down");
         }
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => report_close(role, started.elapsed()),
         Err(_) => {
             tracing::warn!(
                 target: "habilis_network::lifecycle",
@@ -129,6 +130,24 @@ async fn close_router_within(role: &'static str, router: &protocol::Router, boun
                 );
             }
         }
+    }
+}
+
+/// How long the router took to close. Every close is a DEBUG line. A close past the production
+/// bound ([`ROUTER_SHUTDOWN`]) is an INFO line that says so, because a test that sets a longer bound
+/// would otherwise hide a close that has slowed from 8 s to 60 s.
+fn report_close(role: &'static str, elapsed: Duration) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    if elapsed > ROUTER_SHUTDOWN {
+        tracing::info!(
+            target: "habilis_network::lifecycle",
+            role,
+            elapsed_ms,
+            production_bound_ms = u64::try_from(ROUTER_SHUTDOWN.as_millis()).unwrap_or(u64::MAX),
+            "router shutdown ended past the production bound"
+        );
+    } else {
+        tracing::debug!(target: "habilis_network::lifecycle", role, elapsed_ms, "router shutdown ended");
     }
 }
 
