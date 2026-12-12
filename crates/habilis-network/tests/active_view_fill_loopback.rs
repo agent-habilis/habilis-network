@@ -182,10 +182,26 @@ async fn until_every_view_holds(
 
 /// The close of an endpoint waits for the closing period of its connections, which a loaded host
 /// stretches past the 8 s of a leave: 2 to 6 of 20 copies of the ten-member test at once failed on
-/// the WARN of that bound. The mesh of the test leaves one member after the other, so it takes the
-/// bound of a loaded host. Production keeps 8 s.
+/// the WARN of that bound. The members of the test leave together, and each leave has the bound of
+/// a loaded host. Production keeps 8 s.
 fn leave_on_a_loaded_host() {
     tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
+}
+
+/// The closes that ended past the 8 s production bound, from the lifecycle INFO line of
+/// `OwnedEndpoints::close`: printed at the end of the test, so a close that has slowed from 8 s to
+/// 60 s shows in the output of a failing run or of a run with `--nocapture`, even though the longer
+/// bound of the test lets it pass.
+fn report_slow_closes() {
+    let logs = habilis_network_test_tracing::captured_logs();
+    let slow: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("past the production bound"))
+        .collect();
+    println!("closes past the production bound: {}", slow.len());
+    for line in slow {
+        println!("{line}");
+    }
 }
 
 /// All members leave at once. Each leave has its own bound, so one after the other the bounds
@@ -214,7 +230,7 @@ fn allow_double_claim_warn() {
 
 #[test]
 fn a_mesh_of_ten_links_every_member_to_every_other() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
         allow_double_claim_warn();
@@ -228,6 +244,7 @@ fn a_mesh_of_ten_links_every_member_to_every_other() {
         );
 
         leave_together(members).await;
+        report_slow_closes();
         keep.abort();
     });
 }
@@ -237,7 +254,7 @@ fn a_mesh_of_ten_links_every_member_to_every_other() {
 /// or the holder stays at G - 1 peers forever and, by parity, so does one member more.
 #[test]
 fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
         let (members, keep) = mesh(VIEW_CAP + 1, VIEW_CAP).await;
@@ -251,6 +268,7 @@ fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too(
         );
 
         leave_together(members).await;
+        report_slow_closes();
         keep.abort();
     });
 }
@@ -272,7 +290,7 @@ fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too(
 #[test]
 #[ignore = "eighteen minutes: the views are sampled"]
 fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
         allow_double_claim_warn();
@@ -336,6 +354,7 @@ fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
         );
 
         leave_together(members).await;
+        report_slow_closes();
         keep.abort();
     });
 }
@@ -348,7 +367,7 @@ fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
 #[test]
 #[ignore = "eighteen minutes: the views are sampled"]
 fn a_mesh_larger_than_g_plus_one_reaches_g_everywhere_and_the_churn_is_reported() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
         allow_double_claim_warn();
@@ -402,6 +421,7 @@ fn a_mesh_larger_than_g_plus_one_reaches_g_everywhere_and_the_churn_is_reported(
         );
 
         leave_together(members).await;
+        report_slow_closes();
         keep.abort();
     });
 }
