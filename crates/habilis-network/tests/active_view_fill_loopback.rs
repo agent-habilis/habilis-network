@@ -24,8 +24,9 @@ use habilis_network::util::tuning::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use futures_util::future;
 use habilis_network::net::test_relay;
-use std::future;
+use std::future as std_future;
 use tokio::{task, time};
 /// Long enough for a mesh of ten to form and for the alive ticks to fill what the
 /// first grafts missed.
@@ -139,7 +140,7 @@ async fn mesh(count: usize, max_connections: usize) -> (Vec<Member>, task::JoinH
     let (relay, server) = test_relay::spawn_plain().await.expect("local relay");
     let keep = tokio::spawn(async move {
         let _server = server;
-        let forever: future::Pending<()> = future::pending();
+        let forever: std_future::Pending<()> = std_future::pending();
         forever.await;
     });
     let first = Member::create("m0", &relay, max_connections).await;
@@ -187,6 +188,17 @@ fn leave_on_a_loaded_host() {
     tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
 }
 
+/// All members leave at once. Each leave has its own bound, so one after the other the bounds
+/// add up: ten leaves of a loaded host take minutes where together they take the longest one.
+async fn leave_together(members: Vec<Member>) {
+    future::join_all(
+        members
+            .into_iter()
+            .map(|member| member.membership.node.leave()),
+    )
+    .await;
+}
+
 /// The relay can report that another endpoint connected with the same endpoint id. Measured
 /// cause: 2 or more members re-claim the rendezvous within a few ms after its holder left, the
 /// rival check sheds all but the lowest id in 0.36 to 0.39 s (4 of 5 double claims, 16 members),
@@ -215,9 +227,7 @@ fn a_mesh_of_ten_links_every_member_to_every_other() {
             result.expect_err("the message prints only when is_ok failed")
         );
 
-        for member in members {
-            let _ = member.membership.node.leave().await;
-        }
+        leave_together(members).await;
         keep.abort();
     });
 }
@@ -240,9 +250,7 @@ fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too(
             result.expect_err("the message prints only when is_ok failed")
         );
 
-        for member in members {
-            let _ = member.membership.node.leave().await;
-        }
+        leave_together(members).await;
         keep.abort();
     });
 }
@@ -327,9 +335,7 @@ fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
          at most {MAX_LINK_UPS_PER_MEMBER_PER_MINUTE} allowed"
         );
 
-        for member in members {
-            let _ = member.membership.node.leave().await;
-        }
+        leave_together(members).await;
         keep.abort();
     });
 }
@@ -395,9 +401,7 @@ fn a_mesh_larger_than_g_plus_one_reaches_g_everywhere_and_the_churn_is_reported(
             "fewer than half of the samples had a view at G: {at_cap} of {samples}"
         );
 
-        for member in members {
-            let _ = member.membership.node.leave().await;
-        }
+        leave_together(members).await;
         keep.abort();
     });
 }

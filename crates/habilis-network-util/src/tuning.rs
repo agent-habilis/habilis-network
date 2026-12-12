@@ -1130,7 +1130,9 @@ pub const ROUTER_SHUTDOWN: Duration = Duration::from_secs(8);
 /// Measured with 20 copies of a ten-member test at once, 1200 closes: 1196 ended in 6 s or less,
 /// and 4 took 17 to 36 s and ended by themselves. With [`ROUTER_SHUTDOWN`] at 8 s, 2 to 6 of 20 runs
 /// failed on the WARN of the bound and the ERROR of the endpoint that was left open; with this
-/// value, 0 of 60. A real hang still ends the test in 90 s.
+/// value, 0 of 60. The bound is per leave: the tests leave their members together, so a real hang
+/// ends a teardown in [`node_leave`], about 104 s with this value, and not in 90 s. Leaving one
+/// after the other would add the bounds of the members.
 pub const ROUTER_SHUTDOWN_LOADED: Duration = Duration::from_secs(90);
 
 /// How long `Node::leave` waits for the event loop to end: the whole of `Loop::finish` and the

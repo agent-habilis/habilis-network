@@ -36,6 +36,8 @@ mod until_known;
 
 use std::time::{Duration, Instant};
 
+use futures_util::future;
+
 use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectHost, InspectTest, Membership, Messaging, Request,
@@ -588,18 +590,26 @@ const TRIES: u32 = 3;
 async fn end_try(alice: Member, hub: Member, far: Member, joined: Vec<(&str, Member)>) {
     let mut everyone: Vec<Member> = vec![alice, hub, far];
     everyone.extend(joined.into_iter().map(|(_, member)| member));
-    for member in everyone {
-        let _ = member.membership.node.leave().await;
-    }
+    // Together: each leave has its own bound, and one after the other the bounds add up.
+    future::join_all(
+        everyone
+            .into_iter()
+            .map(|member| member.membership.node.leave()),
+    )
+    .await;
 }
 
 /// The end of a try that never settled: nobody is far, hub or cut yet, so everyone leaves as they are.
 async fn end_formation(alice: Member, joined: Vec<(&str, Member)>) {
     let mut everyone: Vec<Member> = vec![alice];
     everyone.extend(joined.into_iter().map(|(_, member)| member));
-    for member in everyone {
-        let _ = member.membership.node.leave().await;
-    }
+    // Together: each leave has its own bound, and one after the other the bounds add up.
+    future::join_all(
+        everyone
+            .into_iter()
+            .map(|member| member.membership.node.leave()),
+    )
+    .await;
 }
 
 /// A void try: the text of the premise read and the views of all ten members, read before the
