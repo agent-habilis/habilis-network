@@ -69,6 +69,84 @@ struct Finished {
     output: String,
 }
 
+/// The packages of the workspace, from `cargo metadata --no-deps`: the members only, and only the
+/// fields that decide whether a row has doctests.
+#[derive(serde::Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+}
+
+#[derive(serde::Deserialize)]
+struct Package {
+    name: String,
+    targets: Vec<Target>,
+}
+
+#[derive(serde::Deserialize)]
+struct Target {
+    kind: Vec<String>,
+}
+
+impl Package {
+    /// Whether `cargo test --doc` has a library to run the doctests of.
+    fn has_library(&self) -> bool {
+        self.targets.iter().any(|target| {
+            target
+                .kind
+                .iter()
+                .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "proc-macro"))
+        })
+    }
+}
+
+/// Whether any package that the row selects has a library target. With no name
+/// the row selects every member (`--workspace`), `-p`/`--package` names some, and `--exclude`
+/// drops some. A name that matches no member is left to cargo to refuse, so it counts as a library
+/// here.
+fn selects_a_library(arguments: &[String], packages: &[Package]) -> bool {
+    let mut named: Vec<&str> = Vec::new();
+    let mut excluded: Vec<&str> = Vec::new();
+    let mut words = arguments.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        match word {
+            "-p" | "--package" => named.extend(words.next()),
+            "--exclude" => excluded.extend(words.next()),
+            _ => {
+                if let Some(name) = word.strip_prefix("--package=") {
+                    named.push(name);
+                } else if let Some(name) = word.strip_prefix("--exclude=") {
+                    excluded.push(name);
+                }
+            }
+        }
+    }
+    if named
+        .iter()
+        .any(|name| !packages.iter().any(|package| package.name == *name))
+    {
+        return true;
+    }
+    packages.iter().any(|package| {
+        let selected = named.is_empty() || named.contains(&package.name.as_str());
+        selected && !excluded.contains(&package.name.as_str()) && package.has_library()
+    })
+}
+
+/// The members of the workspace. `None` when cargo cannot say, in which case the doctests run and
+/// every failure of them counts.
+fn workspace_packages() -> Option<Vec<Package>> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .stderr(Stdio::inherit())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let metadata: Metadata = serde_json::from_slice(&output.stdout).ok()?;
+    Some(metadata.packages)
+}
+
 /// The two fields of a cargo build message that matter here.
 #[derive(serde::Deserialize)]
 struct Message {
@@ -123,7 +201,9 @@ impl ParallelTest {
                 together.len() + alone.len()
             ),
         );
-        let mut finished = self.run_together(together, jobs);
+        let doctests = workspace_packages()
+            .is_none_or(|packages| selects_a_library(&self.arguments, &packages));
+        let mut finished = self.run_together(together, jobs, doctests);
         for executable in alone {
             finished.push(report(run_binary(&executable)));
         }
@@ -176,11 +256,17 @@ impl ParallelTest {
         Ok(executables)
     }
 
-    /// Run the binaries and the doctests, `jobs` at a time, in the order given.
-    fn run_together(&self, executables: Vec<Executable>, jobs: usize) -> Vec<Finished> {
+    /// Run the binaries and, when `doctests` is set, the doctests, `jobs` at a time, in the order
+    /// given.
+    fn run_together(
+        &self,
+        executables: Vec<Executable>,
+        jobs: usize,
+        doctests: bool,
+    ) -> Vec<Finished> {
         let pending: VecDeque<Executable> = executables.into();
         let queue = Mutex::new(pending);
-        let doctests = Mutex::new(Some(self.arguments.clone()));
+        let doctests = Mutex::new(doctests.then(|| self.arguments.clone()));
         let results = Mutex::new(Vec::new());
 
         thread::scope(|scope| {
@@ -189,18 +275,16 @@ impl ParallelTest {
                     loop {
                         let next = queue.lock().expect("the queue lock").pop_front();
                         let finished = match next {
-                            Some(executable) => Some(run_binary(&executable)),
+                            Some(executable) => run_binary(&executable),
                             None => match doctests.lock().expect("the doctest lock").take() {
                                 Some(arguments) => run_doctests(&arguments),
                                 None => return,
                             },
                         };
-                        if let Some(finished) = finished {
-                            results
-                                .lock()
-                                .expect("the results lock")
-                                .push(report(finished));
-                        }
+                        results
+                            .lock()
+                            .expect("the results lock")
+                            .push(report(finished));
                     }
                 });
             }
@@ -228,20 +312,12 @@ fn run_binary(executable: &Executable) -> Finished {
     finish(executable.name(), started, result)
 }
 
-/// What cargo says of `cargo test --doc` on a package with no library, such as `tasks`: the row
-/// has no doctests, which is no failure.
-const NO_LIBRARY: &str = "no library targets found";
-
-/// `cargo test <row> --doc`: the doctests, which cargo compiles as it runs them. `None` when the
-/// row selects no library, so a row cannot fail on doctests that do not exist.
-fn run_doctests(arguments: &[String]) -> Option<Finished> {
+/// `cargo test <row> --doc`: the doctests, which cargo compiles as it runs them. Every failure
+/// counts, whatever its text: a row with no library is skipped before this runs.
+fn run_doctests(arguments: &[String]) -> Finished {
     let started = Instant::now();
     let result = Command::new("cargo").args(arguments).arg("--doc").output();
-    let finished = finish("doctests".to_owned(), started, result);
-    if !finished.passed && finished.output.contains(NO_LIBRARY) {
-        return None;
-    }
-    Some(finished)
+    finish("doctests".to_owned(), started, result)
 }
 
 fn finish(name: String, started: Instant, result: io::Result<Output>) -> Finished {
@@ -320,7 +396,19 @@ fn summary(finished: &[Finished], wall: Duration) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Executable, ParallelTest, count_tests};
+    use super::{Executable, Package, ParallelTest, Target, count_tests, selects_a_library};
+
+    fn package(name: &str, kinds: &[&str]) -> Package {
+        Package {
+            name: name.to_owned(),
+            targets: kinds
+                .iter()
+                .map(|kind| Target {
+                    kind: vec![(*kind).to_owned()],
+                })
+                .collect(),
+        }
+    }
 
     fn arguments(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
@@ -370,5 +458,57 @@ mod tests {
             "test", "-p", "x", "--no-run"
         ])));
         assert!(!ParallelTest::applies_to(&arguments(&["clippy"])));
+    }
+
+    #[test]
+    fn doctests_are_skipped_only_when_no_selected_package_has_a_library() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let packages = vec![
+            package("lib-crate", &["lib", "test"]),
+            package("proc", &["proc-macro"]),
+            package("bin-only", &["bin", "test"]),
+            package("cdylib-only", &["cdylib"]),
+        ];
+
+        assert!(selects_a_library(
+            &arguments(&["test", "--workspace"]),
+            &packages
+        ));
+        assert!(selects_a_library(
+            &arguments(&["test", "-p", "lib-crate"]),
+            &packages
+        ));
+        assert!(selects_a_library(
+            &arguments(&["test", "--package=proc"]),
+            &packages
+        ));
+        assert!(!selects_a_library(
+            &arguments(&["test", "-p", "bin-only"]),
+            &packages
+        ));
+        assert!(!selects_a_library(
+            &arguments(&["test", "-p", "bin-only", "-p", "cdylib-only"]),
+            &packages
+        ));
+        assert!(selects_a_library(
+            &arguments(&["test", "-p", "bin-only", "-p", "proc"]),
+            &packages
+        ));
+        assert!(!selects_a_library(
+            &arguments(&[
+                "test",
+                "--workspace",
+                "--exclude",
+                "lib-crate",
+                "--exclude",
+                "proc"
+            ]),
+            &packages
+        ));
+        // An unknown name is cargo's to refuse, so the doctests are not skipped over it.
+        assert!(selects_a_library(
+            &arguments(&["test", "-p", "nope"]),
+            &packages
+        ));
     }
 }
