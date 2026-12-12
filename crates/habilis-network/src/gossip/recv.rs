@@ -7026,6 +7026,115 @@ mod first_contact_tests {
         });
     }
 
+    /// The distinct shards 0 to `SEEN_IDS_CAP` of 1 group that stays partial, signed by `author`.
+    fn shards_past_the_seen_cap(node: &Node, author: &Identity) -> Vec<Bytes> {
+        let count = u32::try_from(tuning::SEEN_IDS_CAP).expect("the cap fits a u32") + 1;
+        let group =
+            ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000").expect("a valid group");
+        (0..count)
+            .map(|index| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from("x"),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), count + 1).index(index));
+                let signed = message.sign(author);
+                signed.serialize().expect("serialize").into_bytes()
+            })
+            .collect()
+    }
+
+    /// Shard keys do not take the places of the seen set: after more shards than the set holds, a
+    /// late copy of an ordinary frame is still a repeat and does not refresh its author.
+    #[test]
+    fn a_large_body_does_not_push_an_ordinary_frame_out_of_the_seen_set() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let talker = Identity::generate();
+            let ordinary = Message::new_app(
+                &node.mesh,
+                &nick("carol"),
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("hello"),
+                ),
+            )
+            .sign(&talker);
+            let wire = ordinary.serialize().expect("serialize").into_bytes();
+            let key = ordinary.key();
+            let mut app = Inert;
+            let mut state = fresh_state();
+            ingest(wire.clone(), &mut state, &mut app, &context).await;
+            let heard = clock::Instant::now();
+            state.last_seen.insert(key, heard);
+            let fresh = state.idle.fresh;
+
+            let sender = Identity::generate();
+            for shard in shards_past_the_seen_cap(&node, &sender) {
+                ingest(shard, &mut state, &mut app, &context).await;
+            }
+            let shards = u64::try_from(tuning::SEEN_IDS_CAP).expect("the cap fits a u64") + 1;
+            assert_eq!(
+                state.idle.fresh,
+                fresh + shards,
+                "each shard is a fresh frame"
+            );
+            tokio_time::sleep(Duration::from_millis(5)).await;
+
+            ingest(wire, &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.idle.fresh,
+                fresh + shards,
+                "a late copy of an ordinary frame passed as fresh after a large body"
+            );
+            assert_eq!(
+                state.last_seen.get(&key),
+                Some(&heard),
+                "a late copy of an ordinary frame refreshed the sighting of its author"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A partial group can have more shards than the seen set holds. A repeat of its first shard is
+    /// still a repeat, so it is not a sighting of its author.
+    #[test]
+    fn a_repeat_of_the_first_shard_of_a_large_partial_group_does_not_refresh_its_author() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let key = author.author_key();
+            let shards = shards_past_the_seen_cap(&node, &author);
+            let first = shards.first().expect("a first shard").clone();
+            let mut app = Inert;
+            let mut state = fresh_state();
+            for shard in shards {
+                ingest(shard, &mut state, &mut app, &context).await;
+            }
+            let heard = clock::Instant::now();
+            state.last_seen.insert(key, heard);
+            tokio_time::sleep(Duration::from_millis(5)).await;
+
+            ingest(first, &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.last_seen.get(&key),
+                Some(&heard),
+                "a repeat of shard 0 of a large partial group refreshed the sighting of its author"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// A group uuid is chosen by its author, so two authors can reuse one. A surfaced group of one
     /// author does not hide the group of the other author.
     #[test]

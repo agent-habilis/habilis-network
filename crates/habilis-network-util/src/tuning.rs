@@ -10,15 +10,26 @@
 use std::time::Duration;
 
 use std::sync;
+
+use crate::consts;
 /// How many completed shard groups are remembered, so that a group is surfaced once. A group
 /// that a repeat of its shards would re-complete is not surfaced again. It stays 1000 as the
 /// count of groups a member keeps.
 pub const REASSEMBLED_GROUPS_CAP: usize = 1000;
 
 /// How many recently-seen message ids are retained for duplicate suppression. Shard frames are
-/// not in this set: the reassembly store dedups their slots. It stays 2000, twice the 1000 that
-/// it was derived from, so the dedup window of a busy room is the same as before.
+/// not in this set: [`SEEN_SHARDS_CAP`] bounds the set of their ids, so a large body does not
+/// push the ids of other frames out.
 pub const SEEN_IDS_CAP: usize = 2000;
+
+/// How many recently-seen shard ids are retained for duplicate suppression. It is the largest
+/// count of shards that the reassembly store can hold at one time, because each held shard is
+/// charged at least [`consts::REASSEMBLY_SLOT_MIN_CHARGE_BYTES`] of
+/// [`consts::REASSEMBLY_TOTAL_BUDGET_BYTES`]. Thus the id of each shard of a partial group stays
+/// in the set while the store holds the group, and a full legal body fits several times. The
+/// count is 196,608, and one id is 16 bytes, so the full set is below 9 `MiB`.
+pub const SEEN_SHARDS_CAP: usize =
+    consts::REASSEMBLY_TOTAL_BUDGET_BYTES / consts::REASSEMBLY_SLOT_MIN_CHARGE_BYTES;
 
 /// How many outbound frames are buffered while the node has no gossip link
 /// yet (sent before the first `NeighborUp`). Flushed in order once connected;

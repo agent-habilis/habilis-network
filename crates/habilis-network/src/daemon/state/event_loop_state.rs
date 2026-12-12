@@ -47,7 +47,8 @@ use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
     KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,
-    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
+    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, SEEN_SHARDS_CAP, STARVED,
+    UNSUPPORTED_VERSION_CAP,
 };
 
 use crate::gossip::lan;
@@ -435,6 +436,10 @@ pub(crate) struct ReceiveMemory {
     /// a group uuid is chosen by its author, so another author may reuse it. A body is surfaced once
     /// even if its shard is served again.
     pub(crate) reassembled_groups: BoundedFifoSet<(AuthorKey, ShardGroup)>,
+    /// The dedup keys of the shard frames seen. Shards have their own set, so that the many shards
+    /// of one body do not push the keys of other frames out of
+    /// [`seen`](EventLoopState::seen).
+    pub(crate) seen_shards: BoundedFifoSet<DedupKey>,
     /// The protocol versions of frames that did not parse, each one named once in an error line.
     /// The set stops at [`UNSUPPORTED_VERSION_CAP`] and evicts nothing, so a sender that makes up
     /// versions cannot get a line for each frame.
@@ -468,6 +473,7 @@ impl Default for ReceiveMemory {
     fn default() -> Self {
         Self {
             reassembled_groups: BoundedFifoSet::new(REASSEMBLED_GROUPS_CAP),
+            seen_shards: BoundedFifoSet::new(SEEN_SHARDS_CAP),
             refused_versions: HashSet::new(),
             many_versions_told: false,
         }
@@ -2468,12 +2474,18 @@ impl EventLoopState {
     /// the author-bound `Message::dedup_key`, so a forgery reusing a
     /// victim's id hashes to a different key and cannot suppress the genuine
     /// message. Delegates to the bounded [`BoundedFifoSet`], inverting its
-    /// "was newly inserted" answer into "was a duplicate".
+    /// "was newly inserted" answer into "was a duplicate". A shard frame goes to the set of shard
+    /// keys and each other frame goes to [`seen`](Self::seen).
     ///
-    /// The seen set alone is the dedup: a frame that the bounded set has forgotten is delivered again.
+    /// The set alone is the dedup: a frame that the bounded set has forgotten is delivered again.
     pub(crate) fn mark_seen(&mut self, message: &Verified) -> bool {
         let key = message.dedup_key();
-        !self.seen.insert(key)
+        let set = if message.shard.is_some() {
+            &mut self.receive_memory.seen_shards
+        } else {
+            &mut self.seen
+        };
+        !set.insert(key)
     }
 
     /// Try to reassemble the sharded body the `trigger` shard belongs to:

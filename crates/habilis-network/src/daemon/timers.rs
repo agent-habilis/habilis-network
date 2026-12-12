@@ -286,6 +286,7 @@ pub(crate) fn tick_collection_census(state: &EventLoopState) {
     tracing::info!(
         target: "habilis_network::lifecycle",
         col_seen = sizes.seen,
+        col_seen_shards = sizes.seen_shards,
         col_known_endpoints = sizes.known_endpoints,
         col_quiet = sizes.quiet,
         col_left_keys = sizes.left_keys,
