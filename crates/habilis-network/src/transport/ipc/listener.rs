@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use interprocess::local_socket::tokio::{Listener, Stream};
+use interprocess::local_socket::traits::StreamCommon;
 use interprocess::local_socket::{ListenerOptions, Name};
+use rustix::process;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -106,6 +108,15 @@ pub(crate) async fn serve<Cmd>(
             Ok(stream) => {
                 backoff = IPC_ACCEPT_BACKOFF_MIN;
                 failing = false;
+                let peer_euid = stream.peer_creds().map(|creds| creds.euid());
+                let own_euid = process::geteuid().as_raw();
+                if !peer_euid_is_allowed(&peer_euid, own_euid) {
+                    tracing::warn!(
+                        ?peer_euid,
+                        "IPC: peer credential check failed; closing connection"
+                    );
+                    continue;
+                }
                 let tx = tx.clone();
                 tokio::spawn(handle_connection(stream, tx));
             }
@@ -131,6 +142,16 @@ pub(crate) async fn serve<Cmd>(
 /// Double the accept backoff up to its cap.
 pub(super) fn next_accept_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(IPC_ACCEPT_BACKOFF_MAX)
+}
+
+/// Whether an accepted connection's peer is allowed onto the IPC socket: the
+/// peer's effective uid, `peer_euid`, must equal this process's own, `own_euid`.
+/// Fails closed: a `peer_creds` error, or a peer that reports no uid at all
+/// (`Ok(None)`, on a platform the credential is unavailable on), is refused —
+/// the base's own permissions are a second, independent layer, not a
+/// substitute for this one.
+pub(super) fn peer_euid_is_allowed(peer_euid: &io::Result<Option<u32>>, own_euid: u32) -> bool {
+    matches!(peer_euid, Ok(Some(euid)) if *euid == own_euid)
 }
 
 async fn handle_connection<Cmd>(stream: Stream, tx: mpsc::Sender<IpcMessage<Cmd>>)
@@ -188,4 +209,41 @@ where
         write_half.write_all(format!("{response}\n").as_bytes()),
     )
     .await;
+}
+
+#[cfg(test)]
+mod peer_euid_tests {
+    use tokio::io;
+
+    #[test]
+    fn the_same_euid_is_allowed() {
+        assert!(
+            super::peer_euid_is_allowed(&Ok(Some(501)), 501),
+            "a peer with the daemon's own euid must be allowed"
+        );
+    }
+
+    #[test]
+    fn a_different_euid_is_refused() {
+        assert!(
+            !super::peer_euid_is_allowed(&Ok(Some(502)), 501),
+            "a peer with another euid must be refused"
+        );
+    }
+
+    #[test]
+    fn no_reported_euid_is_refused() {
+        assert!(
+            !super::peer_euid_is_allowed(&Ok(None), 501),
+            "a peer that reports no euid at all must be refused, not allowed by default"
+        );
+    }
+
+    #[test]
+    fn a_peer_creds_error_is_refused() {
+        assert!(
+            !super::peer_euid_is_allowed(&Err(io::Error::other("no peer credentials")), 501),
+            "a peer_creds error must be refused, not allowed by default"
+        );
+    }
 }
