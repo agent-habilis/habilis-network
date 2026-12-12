@@ -6,6 +6,7 @@ use std::time::Duration;
 use iroh::protocol;
 use n0_future::time;
 
+use crate::util::clock::Instant;
 use crate::util::tuning::{self, RENDEZVOUS_CLOSE, ROUTER_SHUTDOWN};
 
 /// The bounds of the close of the owned endpoints, 1 for each wait.
@@ -97,7 +98,7 @@ impl OwnedEndpoints {
 /// once, and `is_closed` stays false). The call polls it on while the endpoint closes.
 async fn close_router_within(role: &'static str, router: &protocol::Router, bounds: CloseBounds) {
     let endpoint = router.endpoint().clone();
-    let started = time::Instant::now();
+    let started = Instant::now();
     let mut shutdown = pin!(router.shutdown());
     match time::timeout(bounds.router, shutdown.as_mut()).await {
         // It fails only when a protocol handler panicked, which the task has already reported;
