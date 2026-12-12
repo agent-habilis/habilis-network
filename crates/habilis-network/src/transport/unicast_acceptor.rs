@@ -288,6 +288,7 @@ mod tests {
         UnicastAcceptor, UnicastFrame, mpsc,
     };
     use crate::transport::{SendVerdict, UnicastPool};
+    use crate::util::consts;
     use crate::{lookup, testing};
     use iroh::endpoint::presets;
     use std::sync::Arc;
@@ -1264,6 +1265,89 @@ mod tests {
                 ),
                 "a real member's own connection could not deliver its frame because an unrelated \
                  connection had already filled the one shared inbox: {outcome:?}"
+            );
+        });
+    }
+
+    /// Security assessment E7, the outsider variant: an endpoint with no `Mesh` value at all
+    /// opens several real connections on `UNICAST_ALPN` (which gates on the path alone) and holds
+    /// `MAX_HELD_FRAMES` uncommitted frames on each, filling the whole `UNICAST_INBOX_CAP`-sized
+    /// inbox. A real member's own connection must still get its directed frame through, or be
+    /// told plainly that it did not.
+    #[test]
+    fn e7_an_outsider_that_fills_the_whole_inbox_still_lets_a_members_frame_through() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler)
+                .spawn();
+
+            let connections_needed = consts::UNICAST_INBOX_CAP / MAX_HELD_FRAMES;
+            let mut outsiders = Vec::new();
+            let mut held = Vec::new();
+            for outsider_index in 0..connections_needed {
+                let outsider = bind().await;
+                lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
+                let connection = outsider
+                    .connect(server.id(), UNICAST_ALPN)
+                    .await
+                    .expect("the outsider connects with no mesh value at all");
+                for frame_index in 0..MAX_HELD_FRAMES {
+                    let body = format!("outsider {outsider_index} frame {frame_index}");
+                    let both = hold_by_hand(&connection, body.as_bytes())
+                        .await
+                        .expect("the receiver holds this frame before any commit");
+                    held.push(both);
+                }
+                outsiders.push((outsider, connection));
+            }
+            println!(
+                "E7 outsider: {connections_needed} connections x {MAX_HELD_FRAMES} held frames \
+                 = {} places of the {}-place inbox",
+                connections_needed * MAX_HELD_FRAMES,
+                consts::UNICAST_INBOX_CAP
+            );
+
+            let bob = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
+            let bob_pool = UnicastPool::new(bob.clone(), true);
+            bob_pool
+                .warm_or_dial(server.id())
+                .await
+                .expect("a warm connection");
+            let verdict = bob_pool
+                .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"bob's frame"))
+                .await;
+            let outcome = SendVerdict::of(verdict);
+            println!(
+                "E7 bob's send verdict with the whole inbox held by an outsider across several \
+                 connections: {outcome:?}"
+            );
+
+            router.shutdown().await.expect("shutdown");
+            bob.close().await;
+            let _ = frames.try_recv();
+            drop(held);
+            for (outsider, _connection) in outsiders {
+                outsider.close().await;
+            }
+
+            assert!(
+                matches!(
+                    outcome,
+                    SendVerdict::Unconfirmed(_) | SendVerdict::Delivered
+                ),
+                "a real member's own frame could not get through while an outsider with no mesh \
+                 value held the whole inbox across several connections: {outcome:?}"
             );
         });
     }
