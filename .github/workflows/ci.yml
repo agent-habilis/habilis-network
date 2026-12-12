@@ -312,19 +312,18 @@ jobs:
       # It also runs the binaries-only end to end
       # (habilis-network-stream-cli/tests/binary.rs); the browser one is e2e.yml.
       #
-      # The binaries run two at a time on the hosted runner, not one after another: the suites wait on real timers and
+      # The binaries run four at a time, not one after another: the suites wait on real timers and
       # relays, so a serial `cargo test --workspace` took 1553 s of which the compile was 209 s.
       # Measured on 106 binaries, five runs each: 4 at a time 380-406 s and no failure, 8 at a time
       # 227-313 s and two runs failed a test on a relay `Ping timeout` WARN (the test-tracing guard
-      # fails a test on any WARN), so 4 is the local default (`DEFAULT_JOBS` in
-      # tasks/src/gate/parallel_test.rs). The hosted runner has 4 vCPUs and failed Test in 2 of 3
-      # warm runs at 4, so CI sets 2. Keep the START_FIRST names of the two in step.
+      # fails a test on any WARN), so 4 it is. `cargo task test` does the same in Rust
+      # (tasks/src/gate/parallel_test.rs): keep the two in step, including the START_FIRST names.
       - name: Test (build)
         run: cargo test --workspace --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
 
       - name: Test
         env:
-          TEST_JOBS: 2
+          TEST_JOBS: 4
         run: |
           set -uo pipefail
           logs="$RUNNER_TEMP/test-logs"
