@@ -659,11 +659,8 @@ async fn assert_no_dial_evicted(alice: &Member, logs: &str, outsiders: &[String]
     }
     let alice_local = format!("local={}", alice.short_id().await);
     let by_outsider = |line: &str| {
-        let newcomers = line
-            .split("newcomers=")
-            .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
-            .unwrap_or_default();
+        let after_key = line.split("newcomers=").nth(1).unwrap_or_default();
+        let newcomers = after_key.split_whitespace().next().unwrap_or_default();
         newcomers
             .split(',')
             .any(|newcomer| outsiders.iter().any(|outsider| outsider == newcomer))
