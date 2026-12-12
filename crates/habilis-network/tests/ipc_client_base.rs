@@ -259,8 +259,7 @@ fn an_absent_base_is_no_daemon_and_lists_nothing() {
     });
 }
 
-/// A base of another user, with nothing planted: `/usr` is owned by root. As root it is an own folder
-/// that others cannot write to, so the check has nothing to refuse.
+/// Root is not stopped by an owner or a mode, so the tests that need a refusal skip as root.
 fn running_as_root() -> bool {
     process_ids::geteuid().is_root()
 }
@@ -285,6 +284,8 @@ fn assert_lists_nothing(base: &Path) {
     );
 }
 
+/// A base of another user, with nothing planted: `/usr` is owned by root. As root it is an own folder
+/// that others cannot write to, so the check has nothing to refuse.
 #[test]
 fn send_refuses_a_base_of_another_user() {
     let guard = ::habilis_network_test_tracing::init();
