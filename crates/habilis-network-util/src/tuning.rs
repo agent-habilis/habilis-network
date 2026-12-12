@@ -464,7 +464,8 @@ pub struct Tuning {
     pub relay_reprobe_backoff_max: Duration,
     /// How long a move in place waits for the new relay to become the home.
     pub relay_home_settle: Duration,
-    /// How long `Router::shutdown` may run before the leave closes the endpoint by itself.
+    /// How long `Router::shutdown` may run before the leave closes the endpoint by itself. For tests
+    /// on a loaded host; production keeps [`ROUTER_SHUTDOWN`] (8 s).
     pub router_shutdown: Duration,
 }
 
@@ -546,8 +547,8 @@ impl Tuning {
         self
     }
 
-    /// Set how long `Router::shutdown` may run before the leave closes the endpoint by itself. A
-    /// test that leaves many members of a loaded host sets [`ROUTER_SHUTDOWN_LOADED`].
+    /// Set how long `Router::shutdown` may run before the leave closes the endpoint by itself. For
+    /// tests on a loaded host (they set [`ROUTER_SHUTDOWN_LOADED`]); production keeps 8 s.
     #[must_use]
     pub fn router_shutdown(mut self, router_shutdown: Duration) -> Self {
         self.router_shutdown = router_shutdown;
@@ -1148,7 +1149,9 @@ pub const ROUTER_SHUTDOWN_LOADED: Duration = Duration::from_secs(90);
 /// together, so they cost one budget). A shorter limit let
 /// `leave` return `Ok` while a close was still in flight, and the runtime that dropped next
 /// aborted the close: iroh logs `Endpoint dropped without calling Endpoint::close`. The CLI
-/// confirm wait is derived from this value.
+/// confirm wait is derived from this value. This is the production value: the knob is the bound of
+/// the router (`Tuning::router_shutdown`, set by tests only), and [`node_leave`] is this value for
+/// the bound that the process tuning sets. `Node::leave` reads [`node_leave`].
 pub const NODE_LEAVE: Duration = LEFT_PROPAGATION
     .saturating_add(ROUTER_SHUTDOWN)
     .saturating_add(RENDEZVOUS_CLOSE.saturating_mul(3))
