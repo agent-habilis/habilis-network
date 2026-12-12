@@ -186,24 +186,12 @@ pub fn ensure_runtime_base(base: &path::Path) -> io::Result<()> {
     // into a world-readable dir is rejected rather than trusted.
     let meta = fs::symlink_metadata(base)?;
     if !meta.file_type().is_dir() {
-        return Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!(
-                "runtime dir {} is not a directory — remove it",
-                base.display()
-            ),
-        ));
+        return Err(not_a_directory(base));
     }
     if meta.uid() != current_uid() {
         // A local user squatted our predictable /tmp path. We refuse to write
         // secrets into a dir we do not own; the operator must clear it.
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "runtime dir {} is owned by another user (squatted) — remove it and retry",
-                base.display()
-            ),
-        ));
+        return Err(squatted(base));
     }
     if meta.permissions().mode() & 0o077 != 0 {
         fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
@@ -211,8 +199,8 @@ pub fn ensure_runtime_base(base: &path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The refusal of a base that is not a directory, a link included. The text is
-/// the one that [`ensure_runtime_base`] gives.
+/// The refusal of a base that is not a directory, a link included. One text for
+/// [`ensure_runtime_base`] and [`check_runtime_base`].
 #[cfg(all(unix, feature = "host"))]
 fn not_a_directory(base: &path::Path) -> io::Error {
     io::Error::new(
@@ -224,8 +212,8 @@ fn not_a_directory(base: &path::Path) -> io::Error {
     )
 }
 
-/// The refusal of a base that another user owns. The text is the one that
-/// [`ensure_runtime_base`] gives.
+/// The refusal of a base that another user owns. One text for
+/// [`ensure_runtime_base`] and [`check_runtime_base`].
 #[cfg(all(unix, feature = "host"))]
 fn squatted(base: &path::Path) -> io::Error {
     io::Error::new(
@@ -237,24 +225,27 @@ fn squatted(base: &path::Path) -> io::Error {
     )
 }
 
-/// Check the base of a client before it reads a file under it. The checks are
-/// the ones of [`ensure_runtime_base`], but this creates nothing and changes
-/// nothing: a client must not repair a base, and a base that group or other
-/// users can write to is refused, not tightened.
-///
-/// The mode rule differs from [`ensure_runtime_base`] on purpose. The daemon
-/// owns the base and makes it `0700`, so it tightens any group or other bit.
-/// A client only has to be sure that nobody else can plant a file in it, so it
-/// accepts a `0755` base that `create_dir_all` made, and refuses one with a
-/// group or other write bit.
+/// Check the base of a client before it reads or connects to anything under it.
 ///
 /// The base is `/tmp/<product>-<uid>`, a path that another user can create
-/// first. A client that does not check it can reach an endpoint that the
-/// other user put there. The IPC client of `habilis-network` does not call
-/// it yet.
+/// first. A client that does not check it can read a record, or reach an
+/// endpoint, that the other user put there. It accepts the base when this user
+/// owns a directory that no other user can write to, and refuses a link, a
+/// file, a directory of another user, and a directory that group or other
+/// users can write to.
+///
+/// The check only reads. A client must not repair a base: [`ensure_runtime_base`]
+/// is the daemon's call, and it tightens a base to `0700`. The mode rule differs
+/// for that reason. The daemon owns the base and tightens any group or other bit,
+/// while a client only has to know that nobody else can plant a file in it, so
+/// it accepts the `0755` that `create_dir_all` makes and refuses a write bit.
+///
+/// The result is a snapshot. It narrows the window between the check and the
+/// use of a path under the base; it does not close it.
 ///
 /// # Errors
-/// The base could not be read for a reason other than its absence.
+/// The base could not be read for a reason other than its absence. A base that
+/// is refused is not an error: it is [`RuntimeBaseCheck::Refused`].
 ///
 /// # Examples
 ///
@@ -299,7 +290,7 @@ fn check_runtime_base_owned_by(base: &path::Path, uid: u32) -> io::Result<Runtim
         return Ok(RuntimeBaseCheck::Refused(io::Error::new(
             ErrorKind::PermissionDenied,
             format!(
-                "runtime dir {} can be written by other users (mode {:o}) — remove it and retry",
+                "runtime dir {} can be written by other users (mode {:o}) — run `chmod go-w`, or remove it",
                 base.display(),
                 meta.permissions().mode() & 0o777
             ),

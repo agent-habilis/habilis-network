@@ -7,7 +7,8 @@
 //! lock; [`DaemonRecord::state`] says from the pid and the start whether the daemon runs. The lock has one
 //! mode, exclusive, and two holders: the daemon that runs, for its whole run, and a caller that waits for the
 //! end of a daemon with [`wait_daemon_lock`] and drops the [`FreeGuard`] at once. No function here creates or
-//! removes a file.
+//! removes a file. [`registry`] checks the runtime base first, so a folder that another user made or can write
+//! to is not read.
 
 mod daemon_record;
 mod daemon_state;
@@ -66,9 +67,13 @@ pub fn daemon_lock_path(base: &Path, mesh: &MeshId, nickname: &Nickname) -> Path
 /// The base is refused ([`io::ErrorKind::PermissionDenied`], or [`io::ErrorKind::AlreadyExists`] for a link or a
 /// file), or the locks folder cannot be opened.
 pub fn registry(base: &Path) -> io::Result<impl Iterator<Item = io::Result<PathBuf>>> {
-    match check_runtime_base(base)? {
-        RuntimeBaseCheck::Private => {}
-        RuntimeBaseCheck::Absent => return Ok(None.into_iter().flatten().filter_map(lock_file_of)),
+    let entries = match check_runtime_base(base)? {
+        RuntimeBaseCheck::Private => match fs::read_dir(base.join(LOCKS_FOLDER)) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        },
+        RuntimeBaseCheck::Absent => None,
         RuntimeBaseCheck::Refused(error) => {
             tracing::warn!(
                 target: "habilis_network::lifecycle",
@@ -78,17 +83,12 @@ pub fn registry(base: &Path) -> io::Result<impl Iterator<Item = io::Result<PathB
             );
             return Err(error);
         }
-        // `RuntimeBaseCheck` is `non_exhaustive`: a result this code does not know is refused, not trusted.
+        // The enum is `non_exhaustive`: a result this code does not know is refused, not trusted.
         _ => {
             return Err(io::Error::other(
                 "the runtime base check gave an unknown result",
             ));
         }
-    }
-    let entries = match fs::read_dir(base.join(LOCKS_FOLDER)) {
-        Ok(entries) => Some(entries),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
     };
     Ok(entries.into_iter().flatten().filter_map(lock_file_of))
 }
