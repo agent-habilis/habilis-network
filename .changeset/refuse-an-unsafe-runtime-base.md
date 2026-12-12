@@ -1,0 +1,7 @@
+---
+default: patch
+---
+
+# Refuse an unsafe runtime base in the IPC client and the daemon registry
+
+A client (`send`, `active_socket_paths`) and the daemon registry now refuse a runtime base that is a link, a file, a folder of another user, or a folder that group or others can write to (mode `& 0o022`), as the daemon already did. `send` returns `IpcError::UnsafeRuntimeBase`. A folder of the user that others can only read (`0755`) is still accepted. Two cases are refused now that were not before: a client run under another user (for example `sudo` with the runtime dir variable set), and a base that was made world-writable by hand. Closes #40.
