@@ -388,6 +388,9 @@ pub struct SessionIdentity {
 /// convenience on top of the gate, not part of what it blocks on. Called once,
 /// on success — never in the poll loop (see [`ReadySnapshot`]).
 ///
+/// The caller checks the runtime base first with `check_runtime_base` when `path` is under it; a `--state-file`
+/// override outside the base is the caller's own file.
+///
 /// # Examples
 ///
 /// It reads the mesh identity of a session, and a missing file names no mesh.
@@ -457,6 +460,9 @@ pub struct SessionEntry {
 /// the file is unreadable or not a JSON object — a *degenerate* object still
 /// yields an entry (all-`None` fields) so callers can decide per-field.
 ///
+/// The caller checks the runtime base first with `check_runtime_base` when `path` is under it; a `--state-file`
+/// override outside the base is the caller's own file.
+///
 /// # Examples
 ///
 /// It reads a session entry, and a missing file has none.
@@ -498,6 +504,9 @@ pub fn read_session_entry(path: &Path) -> Option<SessionEntry> {
 /// the file does not exist yet (the daemon has not written it — a caller
 /// polling for readiness should retry). `Ok(Some)` once it carries a valid
 /// `ready` + `last_updated`.
+///
+/// The caller checks the runtime base first with `check_runtime_base` when `path` is under it; a `--state-file`
+/// override outside the base is the caller's own file.
 ///
 /// # Errors
 /// The file exists but is not valid JSON, or is missing the `ready` /

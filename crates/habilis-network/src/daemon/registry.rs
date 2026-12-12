@@ -7,7 +7,8 @@
 //! lock; [`DaemonRecord::state`] says from the pid and the start whether the daemon runs. The lock has one
 //! mode, exclusive, and two holders: the daemon that runs, for its whole run, and a caller that waits for the
 //! end of a daemon with [`wait_daemon_lock`] and drops the [`FreeGuard`] at once. No function here creates or
-//! removes a file.
+//! removes a file. [`registry`] checks the runtime base first, so a folder that another user made or can write
+//! to is not read.
 
 mod daemon_record;
 mod daemon_state;
@@ -23,6 +24,7 @@ pub use free_guard::FreeGuard;
 
 use crate::protocol::{MeshId, Nickname};
 use crate::util;
+use habilis_network_util::{RuntimeBaseCheck, check_runtime_base};
 
 /// The folder of the lock files, under the runtime base.
 const LOCKS_FOLDER: &str = "locks";
@@ -57,15 +59,44 @@ pub fn daemon_lock_path(base: &Path, mesh: &MeshId, nickname: &Nickname) -> Path
 /// folder is not listed, and a base with no locks folder has no lock files. The listing reads the folder as the
 /// caller goes on, and an entry that cannot be read is an error item.
 ///
+/// The base is checked first with [`check_runtime_base`]: a base that is absent has no lock files, and a
+/// base that is a link, is not a folder, belongs to another user, or can be written to by group or others is
+/// refused, because another user could have planted the lock files in it. The `locks` folder itself is not checked:
+/// inside a private base only the user can make it.
+///
 /// # Errors
-/// The locks folder cannot be opened.
+/// The base is refused ([`io::ErrorKind::PermissionDenied`], or [`io::ErrorKind::AlreadyExists`] for a link or a
+/// file), or the locks folder cannot be opened.
 pub fn registry(base: &Path) -> io::Result<impl Iterator<Item = io::Result<PathBuf>>> {
-    let entries = match fs::read_dir(base.join(LOCKS_FOLDER)) {
-        Ok(entries) => Some(entries),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+    let entries = match check_runtime_base(base).map_err(|error| refuse(base, error))? {
+        RuntimeBaseCheck::Private => match fs::read_dir(base.join(LOCKS_FOLDER)) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        },
+        RuntimeBaseCheck::Absent => None,
+        RuntimeBaseCheck::Refused(error) => return Err(refuse(base, error)),
+        // The enum is `non_exhaustive`: a result this code does not know is refused, not trusted.
+        _ => {
+            return Err(refuse(
+                base,
+                io::Error::other("the runtime base check gave an unknown result"),
+            ));
+        }
     };
     Ok(entries.into_iter().flatten().filter_map(lock_file_of))
+}
+
+/// Log that the base is not trusted, so that a refused base never fails silently, and hand the error back. The
+/// refusal of the check and a failure of the check itself are told the same way.
+fn refuse(base: &Path, error: io::Error) -> io::Error {
+    tracing::warn!(
+        target: "habilis_network::lifecycle",
+        base = %base.display(),
+        %error,
+        "the runtime base is refused; its lock files are not listed"
+    );
+    error
 }
 
 /// The path of a regular file among the entries of the locks folder. The type of a directory entry does not follow
@@ -86,6 +117,8 @@ fn lock_file_of(entry: io::Result<fs::DirEntry>) -> Option<io::Result<PathBuf>> 
 /// daemon has taken the lock and has not written its record yet. The record of a daemon that is gone stays
 /// in the file, so check [`DaemonRecord::state`].
 ///
+/// The caller checks the base first: a path from [`registry`] is checked, and any other path is not.
+///
 /// # Errors
 /// The file cannot be read. A file that does not exist is [`io::ErrorKind::NotFound`]: no such member.
 pub fn read_record(lock_path: &Path) -> io::Result<Option<DaemonRecord>> {
@@ -100,6 +133,8 @@ pub fn read_record(lock_path: &Path) -> io::Result<Option<DaemonRecord>> {
 /// gone, which is when it has removed its files. The wait has no time limit inside it, so the caller sets one, and
 /// it blocks the thread that calls it. Drop the guard at once: a daemon that starts for the member while the guard
 /// lives is refused.
+///
+/// The caller checks the base first: a path from [`registry`] is checked, and any other path is not.
 ///
 /// # Errors
 /// The file cannot be opened or locked. A file that does not exist is [`io::ErrorKind::NotFound`].
@@ -117,7 +152,7 @@ fn open_existing(lock_path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use std::fs::{OpenOptions, TryLockError};
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -134,6 +169,8 @@ mod tests {
             let dir = env::temp_dir().join(format!("{name}-{}", process::id()));
             drop(fs::remove_dir_all(&dir));
             fs::create_dir_all(&dir).expect("a temp dir");
+            // Set, not left to the umask: a base that group or others can write to is refused.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("a private dir");
             Self(dir)
         }
 
@@ -180,6 +217,174 @@ mod tests {
             vec![locks.join("a-member.lock"), locks.join("b-member.lock")],
             "two regular files: no folder, no link"
         );
+    }
+
+    /// Plant a lock file with a record in `<base>/locks`.
+    fn plant_a_lock(base: &Path) -> PathBuf {
+        let locks = base.join("locks");
+        fs::create_dir_all(&locks).expect("a locks folder");
+        let lock = locks.join("planted-member.lock");
+        fs::write(&lock, "").expect("a lock file");
+        lock
+    }
+
+    /// The kind of the error with which the registry refuses `base`, with the WARN that it logs expected.
+    fn refusal_of(base: &Path) -> io::ErrorKind {
+        ::habilis_network_test_tracing::expect_warn(
+            "habilis_network::lifecycle",
+            "the runtime base is refused",
+        );
+        match registry(base) {
+            Err(error) => error.kind(),
+            Ok(entries) => panic!("expected a refusal, listed {} files", entries.count()),
+        }
+    }
+
+    /// A base that is a link is refused, so the lock files behind it are not listed: another user
+    /// could have made the link, and a record in its target says where a client connects.
+    #[test]
+    fn a_base_that_is_a_link_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-link-base");
+        let target = dir.path().join("target");
+        fs::create_dir(&target).expect("the target folder");
+        plant_a_lock(&target);
+        let base = dir.path().join("base");
+        symlink(&target, &base).expect("a link as the base");
+
+        assert_eq!(
+            refusal_of(&base),
+            io::ErrorKind::AlreadyExists,
+            "a link as the base is refused, so the lock file behind it is not listed"
+        );
+    }
+
+    /// The user id that owns what this process creates, read from a file it makes in `dir`.
+    fn own_uid(dir: &Path) -> u32 {
+        let probe = dir.join("uid-probe");
+        fs::write(&probe, "").expect("a probe file");
+        fs::metadata(&probe).expect("the probe is read").uid()
+    }
+
+    /// A base of another user is refused: `/usr` belongs to root. Skipped as root, which owns it too.
+    #[test]
+    fn a_base_of_another_user_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-foreign-base");
+        if own_uid(dir.path()) == 0 {
+            return;
+        }
+
+        assert_eq!(
+            refusal_of(Path::new("/usr")),
+            io::ErrorKind::PermissionDenied,
+            "a base that root owns is refused for a user"
+        );
+    }
+
+    /// A regular file at the base path is not a base: it is refused.
+    #[test]
+    fn a_file_as_the_base_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-file-base");
+        let base = dir.path().join("base");
+        fs::write(&base, "").expect("a file at the base path");
+
+        assert_eq!(
+            refusal_of(&base),
+            io::ErrorKind::AlreadyExists,
+            "a regular file as the base is refused"
+        );
+    }
+
+    /// Gives a folder its mode back when the test ends, also when an assert fails, so that the
+    /// `TempDir` that holds it can be removed.
+    struct RestoreMode(PathBuf);
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            drop(fs::set_permissions(
+                &self.0,
+                fs::Permissions::from_mode(0o700),
+            ));
+        }
+    }
+
+    /// A base that cannot be read at all (no search permission on its parent) is an error of the
+    /// check itself, not a refusal: the registry passes it on, with the same WARN as a refusal.
+    /// Skipped as root, who can search any folder.
+    #[test]
+    fn a_base_that_cannot_be_read_is_an_error() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-unreadable-base");
+        if own_uid(dir.path()) == 0 {
+            return;
+        }
+        let parent = dir.path().join("parent");
+        fs::create_dir(&parent).expect("the parent folder");
+        let base = parent.join("base");
+        fs::create_dir(&base).expect("the base folder");
+        // Declared after the `TempDir`, so that it drops first.
+        let _restore = RestoreMode(parent.clone());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).expect("close the parent");
+
+        assert_eq!(
+            refusal_of(&base),
+            io::ErrorKind::PermissionDenied,
+            "a base behind a folder that cannot be searched is an error"
+        );
+    }
+
+    /// A base that others can write to is refused: any user could plant a lock file in it.
+    #[test]
+    fn a_base_that_others_can_write_to_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-open-base");
+        let base = dir.path().join("base");
+        fs::create_dir(&base).expect("the base folder");
+        plant_a_lock(&base);
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).expect("an open base");
+
+        assert_eq!(
+            refusal_of(&base),
+            io::ErrorKind::PermissionDenied,
+            "a base with mode 0777 is refused, so the lock file in it is not listed"
+        );
+    }
+
+    /// The guard of the two tests above, and of an absent base: a private base of the user, with a lock file, is listed.
+    #[test]
+    fn a_private_base_of_the_user_lists_its_lock_file() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-private-base");
+        let base = dir.path().join("base");
+        fs::create_dir(&base).expect("the base folder");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("a private base");
+        let lock = plant_a_lock(&base);
+
+        let entries = registry(&base).expect("a private base is read");
+        let listed: Vec<PathBuf> = entries
+            .map(|entry| entry.expect("an entry is read"))
+            .collect();
+
+        assert_eq!(
+            listed,
+            vec![lock],
+            "the lock file of a private base is listed"
+        );
+    }
+
+    /// A base that does not exist has no daemons: the listing is empty, not an error, and makes nothing.
+    #[test]
+    fn an_absent_base_lists_nothing_and_makes_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-absent");
+        let base = dir.path().join("base");
+
+        let listed = registry(&base).expect("an absent base is read");
+
+        assert_eq!(listed.count(), 0, "no lock files");
+        assert!(!base.exists(), "reading the registry makes no base");
     }
 
     /// A runtime base with no locks folder has no daemons, and reading it makes nothing.

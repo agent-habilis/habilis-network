@@ -13,6 +13,9 @@ use std::path;
 
 #[cfg(feature = "host")]
 use rustix::process::geteuid;
+
+#[cfg(all(unix, feature = "host"))]
+use crate::runtime_base_check::RuntimeBaseCheck;
 /// The per-mesh folder name — the first 16 characters of the mesh
 /// identifier. The stem of every per-mesh file (socket / log / state), so it
 /// lives here rather than in any one module. See [`mesh_runtime_dir`].
@@ -74,10 +77,39 @@ pub(crate) fn runtime_base_with(product: &str, override_dir: Option<&OsStr>) -> 
     {
         let candidate = path::Path::new(raw);
         if candidate.is_absolute() {
-            return candidate.to_path_buf();
+            return lexical(candidate);
         }
     }
     path::PathBuf::from(format!("/tmp/{product}-{}", current_uid()))
+}
+
+/// `path` without a trailing separator or a `.` part, and without resolving any
+/// link. The OS follows a link that a path ends in `/` or `/.`, so `lstat` of
+/// `link/` describes the folder it points to and a check would take that for
+/// the base itself. Built from the components, the path names the link.
+#[cfg(feature = "host")]
+fn lexical(path: &path::Path) -> path::PathBuf {
+    path.components().collect()
+}
+
+/// The refusal of a base with a `..` part, which can cross a link and which is
+/// not normalised away.
+#[cfg(feature = "host")]
+fn climbs(base: &path::Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "runtime dir {} has a `..` part: write the path without it",
+            base.display()
+        ),
+    )
+}
+
+/// Whether `base` has a `..` part.
+#[cfg(feature = "host")]
+fn has_parent_part(base: &path::Path) -> bool {
+    base.components()
+        .any(|part| part == path::Component::ParentDir)
 }
 
 /// The per-user runtime base for `product` — every per-mesh folder lives under
@@ -164,6 +196,12 @@ fn current_uid() -> u32 {
 pub fn ensure_runtime_base(base: &path::Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
+    // Every check below looks at the link itself, so a trailing `/` or `/.` is dropped.
+    if has_parent_part(base) {
+        return Err(climbs(base));
+    }
+    let base = lexical(base);
+    let base = base.as_path();
     // Deliberately *not* cached: a long-running daemon writes on every heartbeat,
     // and the OS `/tmp` reaper (systemd-tmpfiles, macOS periodic) can delete the
     // base mid-run. Re-creating + re-validating every call — a handful of cheap
@@ -183,29 +221,124 @@ pub fn ensure_runtime_base(base: &path::Path) -> io::Result<()> {
     // into a world-readable dir is rejected rather than trusted.
     let meta = fs::symlink_metadata(base)?;
     if !meta.file_type().is_dir() {
-        return Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!(
-                "runtime dir {} is not a directory — remove it",
-                base.display()
-            ),
-        ));
+        return Err(not_a_directory(base));
     }
     if meta.uid() != current_uid() {
         // A local user squatted our predictable /tmp path. We refuse to write
         // secrets into a dir we do not own; the operator must clear it.
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "runtime dir {} is owned by another user (squatted) — remove it and retry",
-                base.display()
-            ),
-        ));
+        return Err(squatted(base));
     }
     if meta.permissions().mode() & 0o077 != 0 {
         fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// The refusal of a base that is not a directory, a link included. One text for
+/// [`ensure_runtime_base`] and [`check_runtime_base`].
+#[cfg(all(unix, feature = "host"))]
+fn not_a_directory(base: &path::Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "runtime dir {} is not a directory — remove it",
+            base.display()
+        ),
+    )
+}
+
+/// The refusal of a base that another user owns. One text for
+/// [`ensure_runtime_base`] and [`check_runtime_base`].
+#[cfg(all(unix, feature = "host"))]
+fn squatted(base: &path::Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::PermissionDenied,
+        format!(
+            "runtime dir {} is owned by another user (squatted): point the runtime dir elsewhere with the program's runtime-dir variable (<PRODUCT>_RUNTIME_DIR, for example AGENT_GOSSIP_RUNTIME_DIR)",
+            base.display()
+        ),
+    )
+}
+
+/// Check the base of a client before it reads or connects to anything under it.
+///
+/// The base is `/tmp/<product>-<uid>`, a path that another user can create
+/// first. A client that does not check it can read a record, or reach an
+/// endpoint, that the other user put there. It accepts the base when this user
+/// owns a directory that no other user can write to, and refuses a link, a
+/// file, a directory of another user, and a directory that group or other
+/// users can write to.
+///
+/// The check only reads. A client must not repair a base: [`ensure_runtime_base`]
+/// is the daemon's call, and it tightens a base to `0700`. The mode rule differs
+/// for that reason. The daemon owns the base and tightens any group or other bit,
+/// while a client only has to know that nobody else can plant a file in it, so
+/// it accepts the `0755` that `create_dir_all` makes and refuses a write bit.
+///
+/// The result is a snapshot. It narrows the window between the check and the
+/// use of a path under the base; it does not close it.
+///
+/// # Errors
+/// The base could not be read for a reason other than its absence. A base that
+/// is refused is not an error: it is [`RuntimeBaseCheck::Refused`].
+///
+/// # Examples
+///
+/// It reads the base on disk, so the doc test compiles it but does not run it.
+///
+/// ```no_run
+/// use std::path::Path;
+/// use habilis_network_util::{RuntimeBaseCheck, check_runtime_base};
+///
+/// # fn demo(base: &Path) -> std::io::Result<()> {
+/// let private = matches!(check_runtime_base(base)?, RuntimeBaseCheck::Private);
+/// # let _ = private;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(all(unix, feature = "host"))]
+pub fn check_runtime_base(base: &path::Path) -> io::Result<RuntimeBaseCheck> {
+    check_runtime_base_owned_by(base, current_uid())
+}
+
+/// [`check_runtime_base`] with the owner as a parameter, so that a test can
+/// prove the owner check without a second account.
+#[cfg(all(unix, feature = "host"))]
+fn check_runtime_base_owned_by(base: &path::Path, uid: u32) -> io::Result<RuntimeBaseCheck> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    // The OS follows a link written as `link/` or `link/.`, so the path is made
+    // lexical first, and a `..` part, which can cross a link, is refused.
+    if has_parent_part(base) {
+        return Ok(RuntimeBaseCheck::Refused(climbs(base)));
+    }
+    let base = lexical(base);
+    let base = base.as_path();
+    // `symlink_metadata` does not follow a link, as in `ensure_runtime_base`.
+    let meta = match fs::symlink_metadata(base) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(RuntimeBaseCheck::Absent);
+        }
+        Err(error) => return Err(error),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(RuntimeBaseCheck::Refused(not_a_directory(base)));
+    }
+    if meta.uid() != uid {
+        return Ok(RuntimeBaseCheck::Refused(squatted(base)));
+    }
+    if meta.permissions().mode() & 0o022 != 0 {
+        return Ok(RuntimeBaseCheck::Refused(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "runtime dir {} can be written by other users (mode {:o}) — run `chmod go-w`, or remove it",
+                base.display(),
+                meta.permissions().mode() & 0o777
+            ),
+        )));
+    }
+    Ok(RuntimeBaseCheck::Private)
 }
 
 /// Whether `path` is inside `base`. A `--state-file` / `--log-dir` override can
@@ -329,4 +462,270 @@ pub fn ensure_mesh_runtime_dir(base: &path::Path, mesh_id: &str) -> io::Result<p
         .recursive(true)
         .create(&dir)?;
     Ok(dir)
+}
+
+#[cfg(all(test, unix, feature = "host"))]
+mod tests {
+    use std::os::unix::fs as unix_fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::{env, fs, io, process};
+
+    use super::{
+        RuntimeBaseCheck, check_runtime_base, check_runtime_base_owned_by, current_uid,
+        ensure_runtime_base, runtime_base_with,
+    };
+
+    /// A test folder under the temp dir, removed also when an assertion fails.
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let root = env::temp_dir().join(format!("hn-base-check-{}-{tag}", process::id()));
+            // A pid can come back, so a folder that an earlier run left goes first.
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create the test folder");
+            Self(root)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A folder at `path` with exactly `mode`, set and not left to the umask.
+    fn folder_with_mode(path: &Path, mode: u32) {
+        fs::create_dir(path).expect("make the folder");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set the mode");
+    }
+
+    /// The mode of `path`, without the file type bits.
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path)
+            .expect("read the mode")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// The kind of the refusal, or a panic that names what was found.
+    fn refused(found: io::Result<RuntimeBaseCheck>) -> io::ErrorKind {
+        match found.expect("the check reads the base") {
+            RuntimeBaseCheck::Refused(error) => error.kind(),
+            found @ (RuntimeBaseCheck::Private | RuntimeBaseCheck::Absent) => {
+                panic!("expected a refusal, got {found:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_private_base_of_its_owner_is_private() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = TempRoot::new("private");
+        let base = root.0.join("base");
+        folder_with_mode(&base, 0o700);
+        assert!(
+            matches!(check_runtime_base(&base), Ok(RuntimeBaseCheck::Private)),
+            "a 0700 base of this user is private"
+        );
+    }
+
+    #[test]
+    fn a_base_that_only_others_can_read_is_private() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = TempRoot::new("readable");
+        let base = root.0.join("base");
+        folder_with_mode(&base, 0o755);
+        assert!(
+            matches!(check_runtime_base(&base), Ok(RuntimeBaseCheck::Private)),
+            "a 0755 base of this user is private: nobody else can write to it"
+        );
+        assert_eq!(mode_of(&base), 0o755, "the check changes no mode");
+    }
+
+    #[test]
+    fn an_absent_base_is_absent_and_stays_absent() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = TempRoot::new("absent");
+        let base = root.0.join("base");
+        assert!(
+            matches!(check_runtime_base(&base), Ok(RuntimeBaseCheck::Absent)),
+            "a base that does not exist is absent"
+        );
+        assert!(!base.exists(), "the check creates nothing");
+    }
+
+    #[test]
+    fn a_link_and_a_file_are_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = TempRoot::new("link");
+        let target = root.0.join("target");
+        folder_with_mode(&target, 0o700);
+        let link = root.0.join("link");
+        unix_fs::symlink(&target, &link).expect("make the link");
+        let file = root.0.join("file");
+        fs::write(&file, b"").expect("make the file");
+        assert_eq!(
+            refused(check_runtime_base(&link)),
+            io::ErrorKind::AlreadyExists,
+            "a link to a private folder is refused"
+        );
+        assert_eq!(
+            refused(check_runtime_base(&file)),
+            io::ErrorKind::AlreadyExists,
+            "a regular file is refused"
+        );
+    }
+
+    #[test]
+    fn a_base_that_group_or_others_can_write_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = TempRoot::new("writable");
+        for (name, mode) in [("group", 0o775), ("others", 0o757), ("all", 0o777)] {
+            let base = root.0.join(name);
+            folder_with_mode(&base, mode);
+            assert_eq!(
+                refused(check_runtime_base(&base)),
+                io::ErrorKind::PermissionDenied,
+                "a base with mode {mode:o} is refused"
+            );
+            assert_eq!(mode_of(&base), mode, "the check changes no mode");
+        }
+    }
+
+    #[test]
+    fn a_base_of_another_owner_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = TempRoot::new("owner");
+        let base = root.0.join("base");
+        folder_with_mode(&base, 0o700);
+        let uid = current_uid();
+        assert!(
+            matches!(
+                check_runtime_base_owned_by(&base, uid),
+                Ok(RuntimeBaseCheck::Private)
+            ),
+            "a private base of its owner is accepted"
+        );
+        assert_eq!(
+            refused(check_runtime_base_owned_by(&base, uid.wrapping_add(1))),
+            io::ErrorKind::PermissionDenied,
+            "a base of another owner is refused"
+        );
+    }
+
+    #[test]
+    fn a_system_folder_of_root_is_refused_for_a_user() {
+        let _guard = ::habilis_network_test_tracing::init();
+        if current_uid() == 0 {
+            return;
+        }
+        assert_eq!(
+            refused(check_runtime_base(Path::new("/usr"))),
+            io::ErrorKind::PermissionDenied,
+            "/usr belongs to root, so it is refused for a user"
+        );
+    }
+
+    /// `path` with a trailing separator, which the OS resolves through a link.
+    fn with_trailing_slash(path: &Path) -> PathBuf {
+        PathBuf::from(format!("{}/", path.display()))
+    }
+
+    /// A link and a real folder, both of this user at `0755`, in a new test folder.
+    fn link_and_real(tag: &str) -> (TempRoot, PathBuf, PathBuf) {
+        let root = TempRoot::new(tag);
+        let real = root.0.join("real");
+        folder_with_mode(&real, 0o755);
+        let link = root.0.join("link");
+        unix_fs::symlink(&real, &link).expect("make the link");
+        (root, link, real)
+    }
+
+    #[test]
+    fn a_link_is_refused_also_with_a_trailing_slash_or_dot() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_root, link, _real) = link_and_real("link-forms");
+        for (form, base) in [
+            ("link", link.clone()),
+            ("link/", with_trailing_slash(&link)),
+            ("link/.", link.join(".")),
+        ] {
+            assert_eq!(
+                refused(check_runtime_base(&base)),
+                io::ErrorKind::AlreadyExists,
+                "a link written as {form} is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_folder_is_private_also_with_a_trailing_slash_or_dot() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_root, _link, real) = link_and_real("real-forms");
+        for (form, base) in [
+            ("real", real.clone()),
+            ("real/", with_trailing_slash(&real)),
+            ("real/.", real.join(".")),
+        ] {
+            assert!(
+                matches!(check_runtime_base(&base), Ok(RuntimeBaseCheck::Private)),
+                "a folder written as {form} is private"
+            );
+        }
+    }
+
+    #[test]
+    fn the_daemon_refuses_a_link_with_a_trailing_slash_or_dot_and_leaves_its_target() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_root, link, real) = link_and_real("ensure-forms");
+        for (form, base) in [
+            ("link/", with_trailing_slash(&link)),
+            ("link/.", link.join(".")),
+        ] {
+            assert!(
+                ensure_runtime_base(&base).is_err(),
+                "a link written as {form} is refused"
+            );
+            assert_eq!(mode_of(&real), 0o755, "{form}: the target keeps its mode");
+        }
+    }
+
+    #[test]
+    fn a_base_with_a_parent_part_is_refused_by_both_checks() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (_root, link, real) = link_and_real("parent-part");
+        let climbing = link.join("..").join("real");
+        assert_eq!(
+            refused(check_runtime_base(&climbing)),
+            io::ErrorKind::InvalidInput,
+            "a base with .. is refused by the client check"
+        );
+        assert_eq!(
+            ensure_runtime_base(&climbing)
+                .expect_err("a base with .. is refused by the daemon")
+                .kind(),
+            io::ErrorKind::InvalidInput,
+            "the daemon names the same reason"
+        );
+        assert_eq!(mode_of(&real), 0o755, "the refusal changes no mode");
+    }
+
+    #[test]
+    fn an_override_loses_its_trailing_separator() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for (given, expected) in [
+            ("/run/hn/link/", "/run/hn/link"),
+            ("/run/hn/link/.", "/run/hn/link"),
+            ("/run/hn/link", "/run/hn/link"),
+        ] {
+            assert_eq!(
+                runtime_base_with("chat", Some(given.as_ref())).as_os_str(),
+                expected,
+                "{given} is kept as {expected}"
+            );
+        }
+    }
 }
