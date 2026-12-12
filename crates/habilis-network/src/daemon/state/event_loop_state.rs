@@ -47,7 +47,8 @@ use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
     KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,
-    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
+    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, SEEN_SHARDS_CAP, STARVED,
+    UNSUPPORTED_VERSION_CAP,
 };
 
 use crate::gossip::lan;
@@ -435,6 +436,10 @@ pub(crate) struct ReceiveMemory {
     /// a group uuid is chosen by its author, so another author may reuse it. A body is surfaced once
     /// even if its shard is served again.
     pub(crate) reassembled_groups: BoundedFifoSet<(AuthorKey, ShardGroup)>,
+    /// The dedup keys of the shard frames seen. Shards have their own set, so that the many shards
+    /// of one body do not push the keys of other frames out of
+    /// [`seen`](EventLoopState::seen).
+    pub(crate) seen_shards: BoundedFifoSet<DedupKey>,
     /// The protocol versions of frames that did not parse, each one named once in an error line.
     /// The set stops at [`UNSUPPORTED_VERSION_CAP`] and evicts nothing, so a sender that makes up
     /// versions cannot get a line for each frame.
@@ -468,6 +473,7 @@ impl Default for ReceiveMemory {
     fn default() -> Self {
         Self {
             reassembled_groups: BoundedFifoSet::new(REASSEMBLED_GROUPS_CAP),
+            seen_shards: BoundedFifoSet::new(SEEN_SHARDS_CAP),
             refused_versions: HashSet::new(),
             many_versions_told: false,
         }
@@ -698,8 +704,9 @@ pub struct EventLoopState {
     /// key leaves, and the sweep releases the endpoint of a signer that left the roster.
     pub(crate) refused_endpoints: HashMap<AuthorKey, EndpointAddr>,
     /// The x25519 key that each known key published in its signed `PeerInfo`. A directed body for
-    /// the key is sealed to it. The map holds a key that is a peer, quiet or named, so the roster
-    /// bounds it, and the key leaves with `forget_key`.
+    /// the key is sealed to it. The map holds only a key in the roster (a peer, quiet or lapsed), so
+    /// the roster bounds it. The key leaves with `forget_key`, or with the sweep when its key left
+    /// the roster by silence.
     pub(crate) seal_keys: HashMap<AuthorKey, x25519_dalek::PublicKey>,
     /// The seal key of a `PeerInfo` whose signer is not known yet, with the time that it came, oldest
     /// first. A `PeerInfo` can come before the `joined` frame of its key, and the next one is a
@@ -2467,12 +2474,18 @@ impl EventLoopState {
     /// the author-bound `Message::dedup_key`, so a forgery reusing a
     /// victim's id hashes to a different key and cannot suppress the genuine
     /// message. Delegates to the bounded [`BoundedFifoSet`], inverting its
-    /// "was newly inserted" answer into "was a duplicate".
+    /// "was newly inserted" answer into "was a duplicate". A shard frame goes to the set of shard
+    /// keys and each other frame goes to [`seen`](Self::seen).
     ///
-    /// The seen set alone is the dedup: a frame that the bounded set has forgotten is delivered again.
+    /// The set alone is the dedup: a frame that the bounded set has forgotten is delivered again.
     pub(crate) fn mark_seen(&mut self, message: &Verified) -> bool {
         let key = message.dedup_key();
-        !self.seen.insert(key)
+        let set = if message.shard.is_some() {
+            &mut self.receive_memory.seen_shards
+        } else {
+            &mut self.seen
+        };
+        !set.insert(key)
     }
 
     /// Try to reassemble the sharded body the `trigger` shard belongs to:
@@ -2683,7 +2696,7 @@ impl EventLoopState {
         self.mint_mesh.as_ref()
     }
 
-    /// Arm a ping round, replacing any already in flight.
+    /// Arm a ping round. No round is in flight: `start_ping_round` joins a round in flight.
     pub(crate) fn arm_ping_round(&mut self, round: PingRound) {
         self.ping_round = Some(Box::new(round));
     }
@@ -2825,9 +2838,10 @@ impl EventLoopState {
 
     /// Keep the seal key that the signed `PeerInfo` of `key` names. A key that said goodbye never
     /// speaks again, so its `PeerInfo` is a replay and binds nothing. A member mints keys for free,
-    /// so only a key that is a peer, quiet or named is kept: the roster bounds the map. The key of an
-    /// unknown signer waits in a small queue for the join of its signer
-    /// ([`Self::apply_pending_seal_key`]). A newer `PeerInfo` of a key replaces its key.
+    /// so only a key in the roster is kept: the roster bounds the map. A nickname is no membership,
+    /// because every signed frame gives its signer one. The key of a signer outside the roster
+    /// waits in a small queue for the join of its signer ([`Self::apply_pending_seal_key`]). A
+    /// newer `PeerInfo` of a key replaces its key.
     pub(crate) fn note_seal_key(
         &mut self,
         key: AuthorKey,
@@ -2839,9 +2853,7 @@ impl EventLoopState {
         }
         self.pending_seal_keys
             .retain(|(waiting, _, _)| *waiting != key);
-        let known =
-            self.peers.contains(&key) || self.quiet.contains(&key) || self.names.contains_key(&key);
-        if known {
+        if self.in_roster(&key) {
             self.seal_keys.insert(key, seal);
             return;
         }

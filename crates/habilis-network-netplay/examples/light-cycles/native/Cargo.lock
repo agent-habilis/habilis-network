@@ -1489,7 +1489,6 @@ dependencies = [
 name = "habilis-network-doc"
 version = "0.7.0"
 dependencies = [
- "bs58",
  "chacha20poly1305",
  "habilis-network-chunks",
  "habilis-network-protocol",
@@ -1581,6 +1580,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "base64",
  "bs58",
  "bytes",
  "chacha20poly1305",

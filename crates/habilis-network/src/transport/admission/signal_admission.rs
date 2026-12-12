@@ -653,10 +653,11 @@ impl SignalAdmission {
     /// A send or a stream is in flight on the connection of `peer`: the ledger does not
     /// evict it until the guard is dropped.
     pub(crate) fn busy(&self, peer: EndpointId) -> BusyGuard {
-        self.lock().ceiling.busy_begin(peer);
+        let generation = self.lock().ceiling.busy_begin(peer);
         BusyGuard {
             admission: self.clone(),
             peer,
+            generation,
         }
     }
 

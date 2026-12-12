@@ -641,11 +641,11 @@ pub(crate) async fn ingest_from(
     // signing its own message under a **victim's** id gets a different key and
     // cannot suppress the victim's genuine message. Re-broadcasts of
     // `joined`/`Alive` mint fresh ids so they are never falsely suppressed
-    // here. Only authenticated messages reach this gate. A shard stays out of the set: the
-    // reassembly store dedups its own slots, and a reaped group must complete when a shard is served again.
+    // here. Only authenticated messages reach this gate.
     // A slice that answers a pull skips this gate, because the store is idempotent and takes it once.
     let pulled = take_pulled_answer(&verified, state, Instant::now());
-    if verified.shard.is_none() && !pulled && state.mark_seen(&verified) {
+    let repeat = !pulled && state.mark_seen(&verified);
+    if repeat && verified.shard.is_none() {
         note_repeat(state, &shape);
         restore_lost_proof(&verified, state, app, context).await;
         return;
@@ -654,15 +654,13 @@ pub(crate) async fn ingest_from(
     if test_hook_drops(state, &verified) {
         return;
     }
-    // A shard of a group already surfaced is a repeat, and it is not a sighting of its author. A repeat
-    // of a partial shard still counts as a sighting and reaches the lifecycle. That is accepted, because
-    // a partial group lives at most one reassembly TTL.
-    if verified.shard.as_ref().is_some_and(|shard| {
-        state
-            .receive_memory
-            .reassembled_groups
-            .contains(&(verified.key(), shard.group.clone()))
-    }) {
+    // A shard of a group already surfaced is a repeat, and it is not a sighting of its author.
+    if of_surfaced_group(&verified, state) {
+        return;
+    }
+    if repeat {
+        note_repeat(state, &shape);
+        serve_shard_again(&verified, state, app, context).await;
         return;
     }
     state.idle.fresh += 1;
@@ -1404,6 +1402,41 @@ fn pong_for(
         .or_else(|| proofs.get(&signer))
         .filter(|eid| Some(*eid) != state.rendezvous_id);
     (answer, target)
+}
+
+/// Whether `message` is a shard of a group that was already joined and surfaced.
+fn of_surfaced_group(message: &Verified, state: &EventLoopState) -> bool {
+    message.shard.as_ref().is_some_and(|shard| {
+        state
+            .receive_memory
+            .reassembled_groups
+            .contains(&(message.key(), shard.group.clone()))
+    })
+}
+
+/// A repeat of a shard whose group is not surfaced. It is not a sighting of its author, so it does
+/// not reach the lifecycle: a copy that a relay held would keep a dead peer in the roster. It
+/// still reaches the reassembly store, which dedups its own slots, because a reaped group must
+/// complete when a shard is served again. A group that this copy completes surfaces as the roster
+/// gate decides for a first copy: for an admitted session, past the join horizon.
+async fn serve_shard_again(
+    message: &Verified,
+    state: &mut EventLoopState,
+    app: &mut dyn NodeApp,
+    context: &HandlerCtx<'_>,
+) {
+    let surfaceable =
+        state.admits_session(message, context.author) && state.is_surfaceable(message.timestamp);
+    handle_shard(
+        InboundFrame {
+            message,
+            surfaceable,
+        },
+        state,
+        app,
+        context,
+    )
+    .await;
 }
 
 struct InboundFrame<'message> {
@@ -2221,6 +2254,7 @@ mod first_contact_tests {
         ChannelEvent, Gated, SliceIngest, dispatch_channel, dispatch_infra, gate_and_decrypt,
         handle_gossip_event, ingest, maybe_push_inbound, pong_for, promote_pending,
     };
+    use crate::daemon::event_loop;
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{EventLoopState, PingRound};
     use crate::gossip::app::{AppClass, AppFrameError, InboundApp, NodeApp};
@@ -2240,6 +2274,7 @@ mod first_contact_tests {
         DIGEST_PULL_TTL, DIGEST_PULLS_OPEN, DIGEST_SERVES_PER_WINDOW, DIGEST_SETTLE,
         DIGEST_SETTLE_JITTER,
     };
+    use tokio::sync::oneshot;
 
     use crate::daemon::state::DirectState;
     /// Gives the state a channel for the messages of the directed sends, as the loop does.
@@ -3331,6 +3366,43 @@ mod first_contact_tests {
         });
     }
 
+    /// A ping that starts while a round is in flight joins that round: it sends no probe of its
+    /// own, and each caller gets the rows when the round is finalized.
+    #[test]
+    fn a_ping_that_starts_in_a_round_in_flight_joins_it_and_each_caller_gets_the_rows() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let (first, mut first_rows) = oneshot::channel();
+            let (second, mut second_rows) = oneshot::channel();
+
+            gossip::start_ping_round(&mut state, &context, Some(first)).await;
+            let deadline = state.ping_round.as_ref().map(|round| round.deadline);
+            gossip::start_ping_round(&mut state, &context, Some(second)).await;
+            let round = state.ping_round.as_ref().expect("a round in flight");
+            assert_eq!(round.probes.len(), 1, "the second ping sent its own probe");
+            assert_eq!(
+                Some(round.deadline),
+                deadline,
+                "the round got a new deadline"
+            );
+
+            event_loop::finalize_ping_round(&mut state, &node.sink);
+            assert_eq!(
+                first_rows.try_recv(),
+                Ok(Vec::new()),
+                "the caller that started the round got no answer"
+            );
+            assert_eq!(
+                second_rows.try_recv(),
+                Ok(Vec::new()),
+                "the caller that joined the round got no answer"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// The roster keys a peer by author key, so two live keys that share a nickname are two
     /// peers, and each one that answers the ping is a responder.
     #[test]
@@ -3547,7 +3619,7 @@ mod first_contact_tests {
             let text = frame.serialize().expect("serialize").into_bytes();
             let old = String::from_utf8(text.to_vec())
                 .expect("a frame is text")
-                .replacen(r#""v":"18.0""#, r#""v":"12.0""#, 1);
+                .replacen(r#""v":"19.0""#, r#""v":"12.0""#, 1);
             assert!(old.contains("12.0"), "the test frame names version 12.0");
 
             ingest(Bytes::from(old.clone()), &mut state, &mut app, &context).await;
@@ -3771,7 +3843,7 @@ mod first_contact_tests {
             let wire: Bytes = frame.serialize().expect("serialize").into_bytes();
             let text = String::from_utf8(wire.to_vec()).expect("a frame is text");
             let version = format!(r"\u0007\u001b[31m{}", "x".repeat(500));
-            let hostile = text.replacen(r#""v":"18.0""#, &format!(r#""v":"{version}""#), 1);
+            let hostile = text.replacen(r#""v":"19.0""#, &format!(r#""v":"{version}""#), 1);
 
             ingest(Bytes::from(hostile), &mut state, &mut app, &context).await;
 
@@ -3828,7 +3900,7 @@ mod first_contact_tests {
 
             // Two passes over `cap + 1` versions: an evicting set names every frame of both.
             for version in (0..=cap).chain(0..=cap) {
-                let other = text.replacen(r#""v":"18.0""#, &format!(r#""v":"v{version}""#), 1);
+                let other = text.replacen(r#""v":"19.0""#, &format!(r#""v":"v{version}""#), 1);
                 ingest(Bytes::from(other), &mut state, &mut app, &context).await;
             }
 
@@ -5794,7 +5866,7 @@ mod first_contact_tests {
         });
     }
 
-    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 18.0 is not released,
+    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 19.0 is not released,
     /// so the seal key is part of the body. The literal below is the body before the seal key: an
     /// address and a proof. The frame is signed and its address is good, and the receiver still
     /// refuses it: no endpoint, no proof, no key.
@@ -6937,6 +7009,171 @@ mod first_contact_tests {
         });
     }
 
+    /// A repeat of a shard whose group is not complete does not reach the lifecycle. A copy that a
+    /// relay held is not a sighting of its author: it would keep a dead peer in the roster.
+    #[test]
+    fn a_repeat_of_a_partial_shard_does_not_refresh_its_author() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let mut message = Message::new_app(
+                &node.mesh,
+                &nick("bob"),
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("hello "),
+                ),
+            );
+            message.shard = Some(Shard::new(group, 2).index(0));
+            let first = message.sign(&author);
+            let wire = first.serialize().expect("serialize").into_bytes();
+            let key = first.key();
+            let mut app = Inert;
+            let mut state = fresh_state();
+            ingest(wire.clone(), &mut state, &mut app, &context).await;
+            assert!(state.peers.contains(&key), "the first shard is a sighting");
+            let heard = clock::Instant::now();
+            state.last_seen.insert(key, heard);
+            tokio_time::sleep(Duration::from_millis(5)).await;
+
+            ingest(wire.clone(), &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.last_seen.get(&key),
+                Some(&heard),
+                "a repeat of a partial shard refreshed the sighting of its author"
+            );
+
+            // The same copy after the store reaped the partial group.
+            let reaped_at =
+                clock::Instant::now() + consts::REASSEMBLY_STALE + Duration::from_secs(1);
+            assert!(
+                state.reassembly.sweep_stale(reaped_at) > 0,
+                "the partial group was not reaped"
+            );
+            ingest(wire, &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.last_seen.get(&key),
+                Some(&heard),
+                "a repeat of a reaped shard refreshed the sighting of its author"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The distinct shards 0 to `SEEN_IDS_CAP` of 1 group that stays partial, signed by `author`.
+    fn shards_past_the_seen_cap(node: &Node, author: &Identity) -> Vec<Bytes> {
+        let count = u32::try_from(tuning::SEEN_IDS_CAP).expect("the cap fits a u32") + 1;
+        let group =
+            ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000").expect("a valid group");
+        (0..count)
+            .map(|index| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from("x"),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), count + 1).index(index));
+                let signed = message.sign(author);
+                signed.serialize().expect("serialize").into_bytes()
+            })
+            .collect()
+    }
+
+    /// Shard keys do not take the places of the seen set: after more shards than the set holds, a
+    /// late copy of an ordinary frame is still a repeat and does not refresh its author.
+    #[test]
+    fn a_large_body_does_not_push_an_ordinary_frame_out_of_the_seen_set() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let talker = Identity::generate();
+            let ordinary = Message::new_app(
+                &node.mesh,
+                &nick("carol"),
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("hello"),
+                ),
+            )
+            .sign(&talker);
+            let wire = ordinary.serialize().expect("serialize").into_bytes();
+            let key = ordinary.key();
+            let mut app = Inert;
+            let mut state = fresh_state();
+            ingest(wire.clone(), &mut state, &mut app, &context).await;
+            let heard = clock::Instant::now();
+            state.last_seen.insert(key, heard);
+            let fresh = state.idle.fresh;
+
+            let sender = Identity::generate();
+            for shard in shards_past_the_seen_cap(&node, &sender) {
+                ingest(shard, &mut state, &mut app, &context).await;
+            }
+            let shards = u64::try_from(tuning::SEEN_IDS_CAP).expect("the cap fits a u64") + 1;
+            assert_eq!(
+                state.idle.fresh,
+                fresh + shards,
+                "each shard is a fresh frame"
+            );
+            tokio_time::sleep(Duration::from_millis(5)).await;
+
+            ingest(wire, &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.idle.fresh,
+                fresh + shards,
+                "a late copy of an ordinary frame passed as fresh after a large body"
+            );
+            assert_eq!(
+                state.last_seen.get(&key),
+                Some(&heard),
+                "a late copy of an ordinary frame refreshed the sighting of its author"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A partial group can have more shards than the seen set holds. A repeat of its first shard is
+    /// still a repeat, so it is not a sighting of its author.
+    #[test]
+    fn a_repeat_of_the_first_shard_of_a_large_partial_group_does_not_refresh_its_author() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let key = author.author_key();
+            let shards = shards_past_the_seen_cap(&node, &author);
+            let first = shards.first().expect("a first shard").clone();
+            let mut app = Inert;
+            let mut state = fresh_state();
+            for shard in shards {
+                ingest(shard, &mut state, &mut app, &context).await;
+            }
+            let heard = clock::Instant::now();
+            state.last_seen.insert(key, heard);
+            tokio_time::sleep(Duration::from_millis(5)).await;
+
+            ingest(first, &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.last_seen.get(&key),
+                Some(&heard),
+                "a repeat of shard 0 of a large partial group refreshed the sighting of its author"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// A group uuid is chosen by its author, so two authors can reuse one. A surfaced group of one
     /// author does not hide the group of the other author.
     #[test]
@@ -7942,6 +8179,52 @@ mod first_contact_tests {
             node.endpoint.close().await;
         });
     }
+
+    /// **A `PeerInfo` of a key outside the roster keeps no seal key.** On the receive path
+    /// `observe` gives the signer of each frame a nickname before `handle_peer_info` runs, so a
+    /// nickname is no sign of membership: a holder of the mesh id that signs frames with new keys
+    /// would add one seal key for each. The key waits in the bounded queue.
+    #[test]
+    fn a_peer_info_of_a_key_outside_the_roster_keeps_no_seal_key() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let strangers = 20;
+            for seed in 0..strangers {
+                let stranger = Identity::generate();
+                let address = iroh::EndpointAddr::new(endpoint_id(100 + seed));
+                let json = address_json_with_seal(&address);
+                let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+                let mut info = Message::new_peer_info(&node.mesh, &nick("bob"), body);
+                // Two hours old: the frame proves no presence, so its signer joins nothing.
+                info.timestamp = UnixSecs::now() - Duration::from_hours(2);
+                let frame = info.sign(&stranger).serialize().expect("a frame");
+                ingest(frame.into_bytes(), &mut state, &mut app, &context).await;
+            }
+            assert!(
+                state.peers.is_empty() && state.quiet.is_empty(),
+                "the premise: no stranger is in the roster"
+            );
+            heartbeat::tick_sweep(&mut state, &SilentSink);
+            assert!(
+                state.names.is_empty(),
+                "the premise: the sweep dropped the name of each stranger"
+            );
+            assert_eq!(
+                state.seal_keys.len(),
+                0,
+                "a key that is not in the roster must keep no seal key"
+            );
+            assert_eq!(
+                state.pending_seal_key_count(),
+                usize::from(strangers),
+                "the seal key of each stranger waits for a join"
+            );
+            node.endpoint.close().await;
+        });
+    }
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -8391,6 +8674,53 @@ mod parked_link_state_tests {
             );
             ours.close().await;
             second.close().await;
+        });
+    }
+
+    // The old body of a link vector has no `usig`, the signature of the underlay key that says the
+    // underlay belongs to the origin. Without it an origin could name the underlay of another
+    // member, so the body is refused. The control is the same vector with the signature.
+    #[test]
+    fn a_link_vector_with_no_underlay_signature_is_refused() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::messages::MessageBody;
+
+            let bob = Identity::generate();
+            let origin = SecretKey::from_bytes(&[77; 32]);
+            let ours = handle_for(&SecretKey::from_bytes(&[78; 32])).await;
+            let theirs = handle_for(&origin).await;
+            let mut state = fresh_state();
+            state.multihop = Some(ours.clone());
+            state.peers.insert(bob.author_key());
+            state.note_proven_endpoint(bob.author_key(), origin.public(), UnixSecs::from(1));
+
+            let whole = vector_message("bob-uu", &theirs, Vec::new());
+            let mut old: serde_json::Value =
+                serde_json::from_str(whole.body.as_str()).expect("the body is JSON");
+            let fields = old.as_object_mut().expect("the body is an object");
+            assert!(
+                fields.remove("usig").is_some(),
+                "the premise: the body carries the underlay signature"
+            );
+            let body = MessageBody::try_new(&old.to_string()).expect("a body");
+            let old_form = Message::new_link_state(&MeshId::from("test"), &nick("bob-uu"), body);
+            assert!(
+                !super::handle_link_state(&old_form.sign(&bob), &mut state),
+                "a vector with no underlay signature changed the topology"
+            );
+            assert_eq!(
+                ours.underlay_addr_of(habilis_network_iroh_multihop_transport::AppId::new(
+                    origin.public()
+                )),
+                None,
+                "a vector with no underlay signature is held"
+            );
+            assert!(
+                super::handle_link_state(&whole.sign(&bob), &mut state),
+                "the control: the vector with its underlay signature is taken in"
+            );
+            ours.close().await;
+            theirs.close().await;
         });
     }
 

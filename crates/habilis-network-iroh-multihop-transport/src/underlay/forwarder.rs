@@ -20,8 +20,7 @@ use crate::topology::Topology;
 
 use super::delivered::Delivered;
 use super::{
-    Charged, LOG_TARGET, MAX_WRITERS, RelayRule, WRITER_QUEUE, WriterPool, path_list, paths_of,
-    writer_task,
+    Charged, LOG_TARGET, RelayRule, WRITER_QUEUE, WriterPool, path_list, paths_of, writer_task,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -370,7 +369,7 @@ impl Forwarder {
     }
 
     /// Insert and spawn a fresh writer task for `dst`, replacing any dead entry.
-    /// `None` once [`MAX_WRITERS`] are live.
+    /// `None` once `MAX_WRITERS` are live (see [`WriterPool::install`]).
     ///
     /// Refusing rather than evicting is deliberate: a flood of cells for invented destinations must not walk the
     /// real neighbours out of the map. Each spawned writer gives up after `DIAL_ATTEMPTS` and removes its own
@@ -378,16 +377,10 @@ impl Forwarder {
     fn spawn_writer(&self, dst: EndpointAddr, app_id: AppId) -> Option<mpsc::Sender<Charged>> {
         let key = UnderlayId::new(dst.id);
         let (tx, rx) = mpsc::channel(WRITER_QUEUE);
-        {
-            let mut writers = self.pool.writers.lock().expect("writers mutex poisoned");
-            if writers.len() >= MAX_WRITERS && !writers.contains_key(&key) {
-                drop(writers);
-                self.note_drop("next-hop writer ceiling reached");
-                return None;
-            }
-            writers.insert(key, tx.clone());
+        if !self.pool.install(key, tx.clone(), app_id) {
+            self.note_drop("next-hop writer ceiling reached");
+            return None;
         }
-        self.pool.track(key, app_id);
         let writer = writer_task(
             self.underlay.clone(),
             dst,

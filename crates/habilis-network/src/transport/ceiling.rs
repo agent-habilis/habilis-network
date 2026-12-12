@@ -117,6 +117,9 @@ struct Entry {
     /// The peer is the rendezvous of the mesh: whatever it holds takes no unit.
     rendezvous: bool,
     busy: u32,
+    /// Which entry of the peer this is. An entry leaves when the peer holds nothing, and its busy
+    /// marks leave with it: the end of a mark of another generation is not for this entry.
+    generation: u64,
 }
 
 impl Entry {
@@ -212,6 +215,8 @@ pub(crate) struct Ceiling {
     /// peer that closes does not take the pin, because the dial still needs it.
     awaiting: HashSet<EndpointId>,
     last_batch: Option<Instant>,
+    /// The generation of the newest entry.
+    newest_generation: u64,
 }
 
 impl Ceiling {
@@ -225,6 +230,7 @@ impl Ceiling {
             rendezvous: None,
             awaiting: HashSet::new(),
             last_batch: None,
+            newest_generation: 0,
         }
     }
 
@@ -320,10 +326,15 @@ impl Ceiling {
     fn entry(&mut self, peer: EndpointId, now: Instant) -> &mut Entry {
         let neighbor = self.neighbors.contains(&peer);
         let rendezvous = self.rendezvous == Some(peer);
-        let entry = self.entries.entry(peer).or_insert_with(|| Entry {
-            neighbor,
-            rendezvous,
-            ..Entry::default()
+        let newest_generation = &mut self.newest_generation;
+        let entry = self.entries.entry(peer).or_insert_with(|| {
+            *newest_generation += 1;
+            Entry {
+                neighbor,
+                rendezvous,
+                generation: *newest_generation,
+                ..Entry::default()
+            }
         });
         entry.opened_at.get_or_insert(now);
         entry.last_use.get_or_insert(now);
@@ -610,16 +621,20 @@ impl Ceiling {
         }
     }
 
-    /// A send or a stream is in flight on the connection of `peer`.
-    pub(crate) fn busy_begin(&mut self, peer: EndpointId) {
-        if let Some(entry) = self.entries.get_mut(&peer) {
-            entry.busy += 1;
-        }
+    /// A send or a stream is in flight on the connection of `peer`. Returns the generation of the
+    /// entry that holds the mark, for [`Self::busy_end`], or `None` when the peer has no entry.
+    pub(crate) fn busy_begin(&mut self, peer: EndpointId) -> Option<u64> {
+        let entry = self.entries.get_mut(&peer)?;
+        entry.busy += 1;
+        Some(entry.generation)
     }
 
-    /// The send or stream that [`Self::busy_begin`] marked ended, at `now`.
-    pub(crate) fn busy_end(&mut self, peer: EndpointId, now: Instant) {
-        if let Some(entry) = self.entries.get_mut(&peer) {
+    /// The send or stream that [`Self::busy_begin`] marked in the entry `generation` ended, at
+    /// `now`. An entry of another generation is a later connection of the peer, and it keeps its marks.
+    pub(crate) fn busy_end(&mut self, peer: EndpointId, generation: u64, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(&peer)
+            && entry.generation == generation
+        {
             entry.busy = entry.busy.saturating_sub(1);
             entry.last_use = Some(now);
         }
@@ -955,8 +970,11 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = full(2, start);
-        ceiling.busy_begin(testing::endpoint_id(0));
-        ceiling.busy_begin(testing::endpoint_id(1));
+        let marks = [0, 1].map(|index| {
+            ceiling
+                .busy_begin(testing::endpoint_id(index))
+                .expect("the peer has an entry")
+        });
         let newcomer = testing::endpoint_id(9);
         let admission = ceiling.register_quic(newcomer, at(start, 200));
         assert!(admission.evict.is_empty(), "nobody is idle");
@@ -967,8 +985,8 @@ mod tests {
             "the newcomer of a ceiling of busy peers is an extra"
         );
         // The sends end: the next admission evicts one idle peer, and the extra stays.
-        ceiling.busy_end(testing::endpoint_id(0), at(start, 201));
-        ceiling.busy_end(testing::endpoint_id(1), at(start, 201));
+        ceiling.busy_end(testing::endpoint_id(0), marks[0], at(start, 201));
+        ceiling.busy_end(testing::endpoint_id(1), marks[1], at(start, 201));
         let later = ceiling.register_quic(testing::endpoint_id(10), at(start, 400));
         assert_eq!(
             later.evict.len(),
@@ -2061,6 +2079,44 @@ mod tests {
         assert!(
             !ceiling.has_room(testing::endpoint_id(2)),
             "another peer finds the ceiling full"
+        );
+    }
+
+    /// The busy count lives in the entry of the peer, and the entry leaves with the connection. A
+    /// guard of an old connection that ends after the peer came back must not take the mark of a
+    /// stream that is in flight on the new connection.
+    #[test]
+    fn a_guard_of_a_closed_connection_does_not_end_the_busy_mark_of_the_next_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let (peer, newcomer) = (testing::endpoint_id(0), testing::endpoint_id(1));
+        let mut ceiling = Ceiling::new(1);
+        let _ = ceiling.register_quic(peer, start);
+        let first = ceiling
+            .busy_begin(peer)
+            .expect("stream 1, on the first connection");
+        ceiling.unregister_quic(peer); // the first connection closed
+        let _ = ceiling.register_quic(peer, at(start, 1)); // the peer came back
+        let second = ceiling
+            .busy_begin(peer)
+            .expect("stream 2, on the second connection");
+        ceiling.busy_end(peer, first, at(start, 2)); // the guard of stream 1 drops late
+        assert_eq!(
+            ceiling.unused_for(peer, at(start, 200)),
+            None,
+            "stream 2 is in flight: the peer is busy"
+        );
+        let admission = ceiling.register_quic(newcomer, at(start, 200));
+        assert!(
+            admission.evict.is_empty(),
+            "a busy peer is never evicted, got {:?}",
+            admission.evict
+        );
+        ceiling.busy_end(peer, second, at(start, 201));
+        assert_eq!(
+            ceiling.unused_for(peer, at(start, 300)),
+            Some(Duration::from_secs(99)),
+            "the guard of stream 2 ends the mark of its own entry"
         );
     }
 }

@@ -260,12 +260,12 @@ fn spawn_accept_loop(
                 continue;
             }
             let store = Arc::clone(&store);
-            inflight.fetch_add(1, Ordering::Relaxed);
+            let slot = ServeSlot::take(&inflight);
             tokio::spawn(handle_incoming(
                 incoming,
                 store,
                 limits,
-                Arc::clone(&inflight),
+                slot,
                 relay_transport,
             ));
         }
@@ -280,15 +280,39 @@ async fn handle_incoming(
     // each serve holds a clone of the shared store
     store: Arc<Mutex<BlobStore>>,
     limits: ServeLimits,
-    // each serve and the accept loop share the in-flight count
-    inflight: Arc<AtomicUsize>,
+    slot: ServeSlot,
     relay_transport: PayloadPath,
 ) {
     if let Err(error) = serve_connection(incoming, &store, limits, relay_transport).await {
         let cause = format!("{error:#}");
         tracing::debug!(target: "habilis_network::blob", %cause, "blob serve connection ended");
     }
-    inflight.fetch_sub(1, Ordering::Relaxed);
+    drop(slot);
+}
+
+/// The place of one serve in the in-flight count. The count goes down when the value is dropped, so no end
+/// of a serve task (a return, a panic, a cancel) keeps its place: a place that stayed would refuse one
+/// connection for the rest of the life of the server.
+#[derive(Debug)]
+struct ServeSlot {
+    // each serve and the accept loop share the in-flight count
+    inflight: Arc<AtomicUsize>,
+}
+
+impl ServeSlot {
+    // each serve and the accept loop share the in-flight count
+    fn take(inflight: &Arc<AtomicUsize>) -> Self {
+        inflight.fetch_add(1, Ordering::Relaxed);
+        Self {
+            inflight: Arc::clone(inflight),
+        }
+    }
+}
+
+impl Drop for ServeSlot {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Serve one fetch connection: accept its single bi-stream and answer it.
@@ -466,4 +490,56 @@ async fn hash_file(path: PathBuf) -> Result<(BlobDigest, u64)> {
     })
     .await
     .context("blob hash task panicked")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, AtomicUsize, Ordering, ServeSlot};
+    use std::future;
+
+    /// A serve task that is cancelled, or that panics, gives its place in the in-flight count back.
+    #[test]
+    fn a_serve_task_that_does_not_return_gives_its_place_back() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            // the test and each serve task share the in-flight count
+            let inflight = Arc::new(AtomicUsize::new(0));
+
+            let slot = ServeSlot::take(&inflight);
+            let cancelled = tokio::spawn(async move {
+                let _slot = slot;
+                let never: future::Pending<()> = future::pending();
+                never.await;
+            });
+            assert_eq!(
+                inflight.load(Ordering::Relaxed),
+                1,
+                "the serve holds a place"
+            );
+            cancelled.abort();
+            assert!(
+                cancelled.await.is_err_and(|end| end.is_cancelled()),
+                "the task was cancelled"
+            );
+            assert_eq!(
+                inflight.load(Ordering::Relaxed),
+                0,
+                "a cancelled serve kept its place"
+            );
+
+            let second = ServeSlot::take(&inflight);
+            let panicked = tokio::spawn(async move {
+                let _slot = second;
+                panic!("a serve that panics");
+            });
+            assert!(
+                panicked.await.is_err_and(|end| end.is_panic()),
+                "the task panicked"
+            );
+            assert_eq!(
+                inflight.load(Ordering::Relaxed),
+                0,
+                "a serve that panicked kept its place"
+            );
+        });
+    }
 }

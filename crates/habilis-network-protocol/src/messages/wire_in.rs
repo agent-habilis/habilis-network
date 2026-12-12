@@ -53,7 +53,14 @@ impl TryFrom<WireIn> for Message {
     /// lowercase hex of the right length (Ed25519 pubkey 32B, signature 64B).
     /// A key with no signature, and a signature with no key, are errors:
     /// no sender emits either, and a message cannot hold one.
+    ///
+    /// Only an app frame is cut into shards. The receive path joins a group and hands it to the
+    /// app, and a shard does not reach the handler of an engine kind, so a shard header on any
+    /// other kind is an error.
     fn try_from(wire: WireIn) -> Result<Self, Self::Error> {
+        if wire.shard.is_some() && !matches!(wire.kind, MessageKind::App { .. }) {
+            return Err("a shard header on a kind that is not an app frame");
+        }
         let key: Option<AuthorKey> = (!wire.pubkey.is_empty())
             .then(|| AuthorKey::decode_hex(&wire.pubkey).ok_or("malformed pubkey"))
             .transpose()?;

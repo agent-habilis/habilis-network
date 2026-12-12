@@ -1,6 +1,6 @@
 //! The sealed channel body: the encrypted form of a `state` or `meta` slice body.
 //!
-//! A sealed body is the tagged envelope `{"k":"enc","d":"<base58>"}`. Its `d` is the Base58 of
+//! A sealed body is the tagged envelope `{"k":"enc","d":"<base64>"}`. Its `d` is the Base64 of
 //! `seal_symmetric(channel_key, plaintext)`, so a relay or a captured frame sees only opaque bytes.
 //! A passwordless mesh passes a plain body through; a passworded mesh refuses one.
 
@@ -17,7 +17,7 @@ use habilis_network_protocol::seal_error;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case")]
 enum SealedBody {
-    /// An encrypted channel body (password-protected mesh only): `d` is Base58
+    /// An encrypted channel body (password-protected mesh only): `d` is Base64
     /// of `seal_symmetric(channel_key, plaintext)`.
     Enc {
         #[serde(rename = "d")]
@@ -25,10 +25,11 @@ enum SealedBody {
     },
 }
 
-/// Seal a plain body under `key`, and wrap the Base58 of the sealed bytes in the `enc` envelope.
+/// Seal a plain body under `key`, and wrap the Base64 of the sealed bytes in the `enc` envelope.
 ///
 /// # Errors
-/// The envelope does not encode, or the sealed body exceeds the size limit.
+/// The envelope does not encode, or the sealed text would pass `MAX_SEALED_BODY_BYTES`: no reader
+/// opens such a body. The length is checked before the encryption.
 ///
 /// # Examples
 ///
@@ -45,20 +46,24 @@ enum SealedBody {
 /// assert_eq!(decrypt_body(sealed.as_str(), Some(&key)).as_deref(), Some("hello"));
 /// ```
 pub fn encrypt_body(plain: &MessageBody, key: &SymmetricKey) -> Result<MessageBody, DocError> {
+    refuse_above_limit(plain.as_str().len())?;
     let blob = seal_error::seal_symmetric(key, plain.as_str().as_bytes());
     let json = serde_json::to_string(&SealedBody::Enc {
-        data: bs58::encode(blob).into_string(),
+        data: seal_error::sealed_text(&blob),
     })
     .map_err(DocError::encode)?;
     Ok(MessageBody::try_new(&json)?)
 }
 
+/// Refuse a plain body of `plain_len` bytes whose sealed text [`decrypt_body`] would not decode.
+fn refuse_above_limit(plain_len: usize) -> Result<(), DocError> {
+    let blob_len = plain_len.saturating_add(seal_error::SEAL_SYMMETRIC_OVERHEAD);
+    seal_error::sealed_text_fits(blob_len).map_err(DocError::Seal)
+}
+
 /// The escaped length of the sealed body that [`encrypt_body`] makes for a plain body of `plain_len`
-/// bytes, at the longest Base58 text that the blob can take.
-///
-/// A seal draws a fresh nonce, and the Base58 text of one blob can be a byte or two shorter or longer
-/// than the text of the next blob of the same length. A caller that checks a size needs one number,
-/// so it takes this bound.
+/// bytes. The Base64 text of a blob has one length for one count of bytes, so the bound is the
+/// length itself.
 ///
 /// # Examples
 ///
@@ -75,14 +80,12 @@ pub fn encrypt_body(plain: &MessageBody, key: &SymmetricKey) -> Result<MessageBo
 /// ```
 #[must_use]
 pub fn sealed_body_len_bound(plain_len: usize) -> usize {
-    // The blob is the 12-byte nonce, the ciphertext, and the 16-byte tag. Base58 takes at most
-    // 1.3657 characters per byte, and 138 percent is the bound used here. A Base58 text has no
+    // The blob is the 12-byte nonce, the ciphertext, and the 16-byte tag. A Base64 text has no
     // character to escape, so the escaped length is the one of the body with an empty text plus the
     // length of the text. The sums saturate: a count of bytes that passes the width of a 32-bit
     // target gives the largest bound, not a wrapped one.
-    const NONCE_AND_TAG: usize = 12 + 16;
-    let blob_len = plain_len.saturating_add(NONCE_AND_TAG);
-    let text_len = blob_len.saturating_mul(138) / 100 + 1;
+    let blob_len = plain_len.saturating_add(seal_error::SEAL_SYMMETRIC_OVERHEAD);
+    let text_len = seal_error::sealed_text_len(blob_len);
     let empty = serde_json::to_string(&SealedBody::Enc {
         data: String::new(),
     })
@@ -118,7 +121,7 @@ pub fn decrypt_body(body: &str, key: Option<&SymmetricKey>) -> Option<String> {
     match op {
         Ok(SealedBody::Enc { data }) => {
             let key = key?;
-            let blob = bs58::decode(&data).into_vec().ok()?;
+            let blob = seal_error::sealed_bytes(&data).ok()?;
             let plain = seal_error::open_symmetric(key, &blob).ok()?;
             String::from_utf8(plain).ok()
         }
@@ -133,8 +136,11 @@ pub fn decrypt_body(body: &str, key: Option<&SymmetricKey>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SealedBody, decrypt_body, encrypt_body, sealed_body_len_bound};
-    use habilis_network_protocol::{MessageBody, SymmetricKey};
+    use super::{
+        DocError, SealedBody, decrypt_body, encrypt_body, refuse_above_limit, sealed_body_len_bound,
+    };
+    use habilis_network_protocol::{MessageBody, SymmetricKey, seal_error};
+    use habilis_network_util::consts::MAX_SEALED_BODY_BYTES;
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
@@ -145,8 +151,7 @@ mod tests {
     #[test]
     fn the_mesh_key_length_bound_does_not_overflow_and_equals_the_built_text() {
         let built = |plain_len: usize| {
-            let blob_len = plain_len + 12 + 16;
-            let data = "1".repeat(blob_len * 138 / 100 + 1);
+            let data = seal_error::sealed_text(&vec![0u8; plain_len + 12 + 16]);
             let body = serde_json::to_string(&SealedBody::Enc { data }).expect("a body");
             serde_json::to_string(&body).expect("a string").len()
         };
@@ -189,6 +194,60 @@ mod tests {
             recovered,
             plain.as_str(),
             "an enc body round trips to the recovered plaintext"
+        );
+    }
+
+    /// The sealed bytes of a channel body are Base64 text, whose cost is in proportion to its
+    /// length. The text is pinned by its alphabet and its length, and a body of 128 `KiB` round
+    /// trips.
+    #[test]
+    fn a_body_of_128_kib_is_sealed_as_base64_and_round_trips() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let key = key(4);
+        let text = "a".repeat(128 * 1024);
+        let plain = MessageBody::try_new(&text).expect("a body");
+        let enc = encrypt_body(&plain, &key).expect("encrypt");
+        let SealedBody::Enc { data } = serde_json::from_str(enc.as_str()).expect("an envelope");
+        assert_eq!(
+            data.len(),
+            (text.len() + 12 + 16).div_ceil(3) * 4,
+            "the sealed text is not Base64 text with padding"
+        );
+        let in_alphabet = |byte: u8| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte);
+        assert!(
+            data.bytes().all(in_alphabet),
+            "the sealed text has a character outside the Base64 alphabet"
+        );
+        let escaped = serde_json::to_string(enc.as_str()).expect("a string");
+        assert_eq!(
+            escaped.len(),
+            sealed_body_len_bound(text.len()),
+            "the bound is not the escaped length of the sealed body"
+        );
+        assert_eq!(
+            decrypt_body(enc.as_str(), Some(&key)).as_deref(),
+            Some(text.as_str()),
+            "a sealed body of 128 KiB does not round trip"
+        );
+    }
+
+    /// The producer and the reader agree on the limit of a sealed text. The largest plain body
+    /// that the producer takes makes a text that the reader decodes, and 1 byte more is refused by
+    /// the producer, before the encryption: it would make a body that no reader opens. The rule is
+    /// read through the length, because a body at the limit takes 20 s to seal in a debug build.
+    #[test]
+    fn the_largest_plain_body_fits_the_reader_and_one_byte_more_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let largest = MAX_SEALED_BODY_BYTES / 4 * 3 - seal_error::SEAL_SYMMETRIC_OVERHEAD;
+        assert!(refuse_above_limit(largest).is_ok(), "the largest body");
+        assert_eq!(
+            seal_error::sealed_text_len(largest + seal_error::SEAL_SYMMETRIC_OVERHEAD),
+            MAX_SEALED_BODY_BYTES,
+            "the text of the largest body is not the longest that the reader decodes"
+        );
+        assert!(
+            matches!(refuse_above_limit(largest + 1), Err(DocError::Seal(_))),
+            "a body whose sealed text no reader opens was taken"
         );
     }
 
