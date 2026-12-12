@@ -477,12 +477,13 @@ const SETTLE_DEADLINE: Duration = Duration::from_mins(1);
 /// the test waits until the same neighbors stay for three reads, and the member of `nicks` that is
 /// not one of them is the far one. A view that stays short of the cap for [`SETTLE_DEADLINE`], with
 /// no unit over the ceiling and no more units than the cap, is the text of a void try; any other
-/// view that does not settle fails the test.
+/// view that does not settle fails the test. The far member comes with the settled neighbors of
+/// alice, who are insiders of the eviction assert at the end.
 async fn far_member(
     alice: &Member,
     joined: &[(&str, Member)],
     nicks: &[&str],
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let started = Instant::now();
     let mut previous: Vec<String> = Vec::new();
     let mut stable = 0_u32;
@@ -497,9 +498,8 @@ async fn far_member(
         stable = if settled { stable + 1 } else { 0 };
         if stable >= 3 {
             let far = nicks.iter().find(|nick| !names.contains(nick));
-            return Ok(far
-                .expect("nine joiners and eight neighbors leave one far")
-                .to_string());
+            let far = far.expect("nine joiners and eight neighbors leave one far");
+            return Ok(((*far).to_owned(), neighbors));
         }
         if started.elapsed() >= SETTLE_DEADLINE {
             let mut members: Vec<(&str, &Member)> = vec![("alice", alice)];
@@ -629,11 +629,18 @@ async fn end_void_try(
     format!("{views}. all members: {all_views}")
 }
 
-/// The short ids of the members that are no neighbor of alice.
-async fn outsiders_of(members: &[(&str, &Member)], neighbors: &[&str]) -> Vec<String> {
+/// The short ids of the members that are no neighbor of alice. A neighbor at either read, when her
+/// view settled (`settled`) or at the final snapshot (`current`), is an insider: a peer that took
+/// a unit as a neighbor and left her view before the snapshot is no outsider.
+async fn outsiders_of(
+    members: &[(&str, &Member)],
+    settled: &[String],
+    current: &[&str],
+) -> Vec<String> {
     let mut outsiders: Vec<String> = Vec::new();
     for (nick, member) in members {
-        if !neighbors.contains(nick) {
+        let insider = current.contains(nick) || settled.iter().any(|name| name == nick);
+        if !insider {
             outsiders.push(member.short_id().await);
         }
     }
@@ -720,13 +727,14 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         "the ten members never formed a mesh"
     );
     let nicks: Vec<&str> = joined.iter().map(|(nick, _)| *nick).collect();
-    let far_nick: String = match far_member(&alice, &joined, &nicks).await {
-        Ok(far) => far,
-        Err(views) => {
-            end_formation(alice, joined).await;
-            return Err(views);
-        }
-    };
+    let (far_nick, settled_neighbors): (String, Vec<String>) =
+        match far_member(&alice, &joined, &nicks).await {
+            Ok(found) => found,
+            Err(views) => {
+                end_formation(alice, joined).await;
+                return Err(views);
+            }
+        };
     let far_nick: &str = &far_nick;
     let position = joined
         .iter()
@@ -835,7 +843,7 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
     let captured = habilis_network_test_tracing::captured_logs();
     let mut members: Vec<(&str, &Member)> = vec![(hub_nick, &bob), (far_nick, &dave)];
     members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
-    let outsiders = outsiders_of(&members, &alice_names).await;
+    let outsiders = outsiders_of(&members, &settled_neighbors, &alice_names).await;
     assert_no_dial_evicted(&alice, &captured[mark..], &outsiders).await;
 
     end_try(alice, bob, dave, joined).await;
