@@ -19,10 +19,11 @@ use crate::util::output;
 
 /// Binaries that start first, because each holds a test of 100 seconds or more and a binary that
 /// starts last stretches the whole run. The names are the stem of the executable, without the hash
-/// cargo appends.
+/// cargo appends. `habilis_network` is the unit tests of the library (about 160 seconds in all).
 const START_FIRST: &[&str] = &[
     "webrtc_full_roster_loopback",
     "underlay_above_cap_loopback",
+    "habilis_network",
     "rendezvous_release_loopback",
     "mesh_transport_lists",
     "relay_lookup_only_refusal",
