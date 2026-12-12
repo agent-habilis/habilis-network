@@ -43,7 +43,7 @@ use habilis_network::net;
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::topology::{PathLabel, TopologySnapshot};
-use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
+use habilis_network::util::tuning::{self, MIN_MAX_CONNECTIONS, ROUTER_SHUTDOWN_LOADED, Tuning};
 use habilis_network_iroh_multihop_transport::MultihopCounters;
 use habilis_network_iroh_webrtc_transport::Rung;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -796,6 +796,9 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
 fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobody() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::transport=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        // Ten members leave one after the other, and on a loaded host the close of an endpoint
+        // outlasts the 8 s of a leave (6 of 48 runs, 12 at once): see `ROUTER_SHUTDOWN_LOADED`.
+        tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
         // The relay can report that another endpoint connected with the same endpoint id. Read
         // cause, in 1 of 19 runs: the members leave one by one, and 2 members read the rendezvous
         // free in the same window after its holder left, and claim it 11 ms apart (no

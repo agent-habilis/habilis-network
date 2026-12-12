@@ -19,7 +19,9 @@ use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{self, Inspect, Membership, Request};
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
-use habilis_network::util::tuning::{MIN_MAX_CONNECTIONS, STARVED};
+use habilis_network::util::tuning::{
+    self, MIN_MAX_CONNECTIONS, ROUTER_SHUTDOWN_LOADED, STARVED, Tuning,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use habilis_network::net::test_relay;
@@ -177,6 +179,14 @@ async fn until_every_view_holds(
     }
 }
 
+/// The close of an endpoint waits for the closing period of its connections, which a loaded host
+/// stretches past the 8 s of a leave: 2 to 6 of 20 copies of the ten-member test at once failed on
+/// the WARN of that bound. The mesh of the test leaves one member after the other, so it takes the
+/// bound of a loaded host. Production keeps 8 s.
+fn leave_on_a_loaded_host() {
+    tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
+}
+
 /// The relay can report that another endpoint connected with the same endpoint id. Measured
 /// cause: 2 or more members re-claim the rendezvous within a few ms after its holder left, the
 /// rival check sheds all but the lowest id in 0.36 to 0.39 s (4 of 5 double claims, 16 members),
@@ -194,6 +204,7 @@ fn allow_double_claim_warn() {
 fn a_mesh_of_ten_links_every_member_to_every_other() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        leave_on_a_loaded_host();
         allow_double_claim_warn();
         let (members, keep) = mesh(10, 32).await;
 
@@ -218,6 +229,7 @@ fn a_mesh_of_ten_links_every_member_to_every_other() {
 fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        leave_on_a_loaded_host();
         let (members, keep) = mesh(VIEW_CAP + 1, VIEW_CAP).await;
 
         let result = until_every_view_holds(&members, VIEW_CAP, FILL_DEADLINE).await;
@@ -254,6 +266,7 @@ fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too(
 fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        leave_on_a_loaded_host();
         allow_double_claim_warn();
         let (members, keep) = mesh(CHURN_MEMBERS, VIEW_CAP).await;
 
@@ -331,6 +344,7 @@ fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
 fn a_mesh_larger_than_g_plus_one_reaches_g_everywhere_and_the_churn_is_reported() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        leave_on_a_loaded_host();
         allow_double_claim_warn();
         let (members, keep) = mesh(STABLE_MEMBERS, VIEW_CAP).await;
 

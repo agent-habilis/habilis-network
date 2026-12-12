@@ -6,7 +6,7 @@ use std::time::Duration;
 use iroh::protocol;
 use n0_future::time;
 
-use crate::util::tuning::{RENDEZVOUS_CLOSE, ROUTER_SHUTDOWN};
+use crate::util::tuning::{self, RENDEZVOUS_CLOSE};
 
 /// The bounds of the close of the owned endpoints, 1 for each wait.
 #[derive(Debug, Clone, Copy)]
@@ -19,10 +19,13 @@ pub(in crate::daemon) struct CloseBounds {
 
 impl CloseBounds {
     /// The bounds of a leave: `NODE_LEAVE` is the sum of them and of the other steps of the leave.
-    pub(in crate::daemon) const LEAVE: Self = Self {
-        router: ROUTER_SHUTDOWN,
-        endpoint: RENDEZVOUS_CLOSE,
-    };
+    /// The bound of the router is the one of the process tuning, 8 s unless a test sets more.
+    pub(in crate::daemon) fn leave() -> Self {
+        Self {
+            router: tuning::router_shutdown(),
+            endpoint: RENDEZVOUS_CLOSE,
+        }
+    }
 }
 
 /// What the loop closes as it ends: the router with its endpoint, and the multi-hop
@@ -58,7 +61,7 @@ impl OwnedEndpoints {
     /// closes run together, as each can wait on peers that are already gone. The wait is
     /// bounded: see [`Self::close_within`].
     pub(in crate::daemon) async fn close(self) {
-        self.close_within(CloseBounds::LEAVE).await;
+        self.close_within(CloseBounds::leave()).await;
     }
 
     /// [`Self::close`] with the bounds of the waits.
