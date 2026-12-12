@@ -325,8 +325,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{InviteTicket, mint, signing_bytes};
-    use crate::crypto::{Password, Seed};
-    use crate::meshes::{Mesh, MeshConfig, MeshName};
+    use crate::crypto::{Password, Seed, SymmetricKey};
+    use crate::meshes::{LockedMesh, Mesh, MeshConfig, MeshName};
     use habilis_network_util::unix_secs::UnixSecs;
     use iroh_base::SecretKey;
 
@@ -438,6 +438,37 @@ mod tests {
             redeemed.topic_id(),
             mesh.topic_id(),
             "a redeemed invite derives the creator's topic id"
+        );
+    }
+
+    /// Security assessment E5: the bytes of an expired ticket with no password must not give the topic.
+    #[test]
+    fn e5_an_expired_ticket_does_not_give_the_creators_topic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let mut ticket = minted(&mesh, None, None);
+        ticket.expiry = UnixSecs::from(1_700_000_000);
+        let issuer = mesh.issuer_secret().expect("issuer");
+        let root = mesh.invite_key().expect("root");
+        ticket.signature = issuer
+            .sign(&signing_bytes(&ticket.mesh_hash, root, ticket.expiry))
+            .to_bytes();
+        let token = ticket.encode();
+
+        let holder = InviteTicket::decode(&token).expect("decode");
+        let refused = holder
+            .redeem(None)
+            .expect_err("premise: the ticket is expired");
+        assert!(refused.to_string().contains("expired"), "{refused}");
+
+        let locked: LockedMesh = holder.mesh_hash.parse().expect("mesh hash");
+        let bytes: [u8; 32] = holder.root_field.as_slice().try_into().expect("32 bytes");
+        let rebuilt = locked.redeem_with(SymmetricKey::from(bytes));
+
+        assert_ne!(
+            rebuilt.topic_id(),
+            mesh.topic_id(),
+            "the clear root of an expired ticket derives the creator's topic"
         );
     }
 
