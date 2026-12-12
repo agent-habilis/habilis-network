@@ -68,22 +68,14 @@ pub fn daemon_lock_path(base: &Path, mesh: &MeshId, nickname: &Nickname) -> Path
 /// The base is refused ([`io::ErrorKind::PermissionDenied`], or [`io::ErrorKind::AlreadyExists`] for a link or a
 /// file), or the locks folder cannot be opened.
 pub fn registry(base: &Path) -> io::Result<impl Iterator<Item = io::Result<PathBuf>>> {
-    let entries = match check_runtime_base(base)? {
+    let entries = match check_runtime_base(base).map_err(|error| refuse(base, error))? {
         RuntimeBaseCheck::Private => match fs::read_dir(base.join(LOCKS_FOLDER)) {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         },
         RuntimeBaseCheck::Absent => None,
-        RuntimeBaseCheck::Refused(error) => {
-            tracing::warn!(
-                target: "habilis_network::lifecycle",
-                base = %base.display(),
-                %error,
-                "the runtime base is refused; its lock files are not listed"
-            );
-            return Err(error);
-        }
+        RuntimeBaseCheck::Refused(error) => return Err(refuse(base, error)),
         // The enum is `non_exhaustive`: a result this code does not know is refused, not trusted.
         _ => {
             return Err(io::Error::other(
@@ -92,6 +84,18 @@ pub fn registry(base: &Path) -> io::Result<impl Iterator<Item = io::Result<PathB
         }
     };
     Ok(entries.into_iter().flatten().filter_map(lock_file_of))
+}
+
+/// Log that the base is not trusted, so that a refused base never fails silently, and hand the error back. The
+/// refusal of the check and a failure of the check itself are told the same way.
+fn refuse(base: &Path, error: io::Error) -> io::Error {
+    tracing::warn!(
+        target: "habilis_network::lifecycle",
+        base = %base.display(),
+        %error,
+        "the runtime base is refused; its lock files are not listed"
+    );
+    error
 }
 
 /// The path of a regular file among the entries of the locks folder. The type of a directory entry does not follow
@@ -306,8 +310,8 @@ mod tests {
     }
 
     /// A base that cannot be read at all (no search permission on its parent) is an error of the
-    /// check itself, not a refusal: the registry passes it on and logs no WARN. Skipped as root,
-    /// who can search any folder.
+    /// check itself, not a refusal: the registry passes it on, with the same WARN as a refusal.
+    /// Skipped as root, who can search any folder.
     #[test]
     fn a_base_that_cannot_be_read_is_an_error() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -323,13 +327,8 @@ mod tests {
         let _restore = RestoreMode(parent.clone());
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).expect("close the parent");
 
-        let kind = match registry(&base) {
-            Err(error) => error.kind(),
-            Ok(entries) => panic!("expected an error, listed {} files", entries.count()),
-        };
-
         assert_eq!(
-            kind,
+            refusal_of(&base),
             io::ErrorKind::PermissionDenied,
             "a base behind a folder that cannot be searched is an error"
         );
