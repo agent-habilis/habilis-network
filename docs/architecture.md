@@ -1029,6 +1029,7 @@ Capacity ceilings:
   It is also the size of the HyParView active view, raised from the iroh-gossip default of 5.
   A mesh of 17 members or fewer forms a full mesh with zero membership churn.
 - Each live link costs about 0.5 MB of resident memory, and broadcast amplification grows with the square of the mesh size.
+- The unicast acceptor's inbound inbox holds `max_connections` times 16 held frames (its own cap on one connection), plus a reserve of 16 (security assessment E7). A frame whose place does not free within a short bound is refused rather than dropped outright. Every connection the acceptor takes in is "unproven" until one of its frames passes the signature and the mesh proof; an endpoint with no mesh credential can never pass that check. The acceptor keeps at most 16 unproven connections at once, apart from `max_connections`: past that cap, accepting a newcomer closes the one it has held unproven longest. Once the acceptor has its mesh check (practically, always, since the daemon sets it right after the mesh id is known), one left unproven for 5 s without a passing frame is also closed on its own; before that check exists at all, a brand-new connection keeps only the plain idle timeout, since it has no way to prove itself yet. So a flood of connections with no credential is always bounded, whatever a member's own connection does.
 
 What the engine is not:
 

@@ -29,12 +29,19 @@ pub(crate) const NOT_A_NEIGHBOR: u32 = 9;
 /// connections and this one was the least recently used. The dialer backs off
 /// before it dials this peer on its own again: a send still dials at once.
 pub(crate) const EVICTED: u32 = 11;
+/// A unicast connection that the acceptor closed to make room in its unproven pool (security
+/// assessment E7): the pool was at [`crate::util::consts::UNPROVEN_CONNECTION_CAP`] and this
+/// connection, still unproven, was accepted least recently among them.
+pub(crate) const UNPROVEN_EVICTED: u32 = 12;
+/// An unproven unicast connection that delivered no frame passing the signature and the mesh
+/// proof within its grace period (security assessment E7).
+pub(crate) const UNPROVEN_TIMED_OUT: u32 = 13;
 
 #[cfg(test)]
 mod tests {
     use super::{
         CAP_REFUSED, EVICTED, GOSSIP_RELAY_REFUSED, IDLE, NOT_A_NEIGHBOR, SIGNAL_ABORTED,
-        SIGNAL_FAILED, UNICAST_RELAY_REFUSED,
+        SIGNAL_FAILED, UNICAST_RELAY_REFUSED, UNPROVEN_EVICTED, UNPROVEN_TIMED_OUT,
     };
     use std::collections::HashSet;
 
@@ -50,6 +57,8 @@ mod tests {
             IDLE,
             NOT_A_NEIGHBOR,
             EVICTED,
+            UNPROVEN_EVICTED,
+            UNPROVEN_TIMED_OUT,
         ];
         let distinct: HashSet<_> = all.into_iter().collect();
         assert_eq!(

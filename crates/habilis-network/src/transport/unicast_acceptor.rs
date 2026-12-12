@@ -11,6 +11,11 @@
 //! reset, or a connection that ends, before the commit gives no frame. The phase is the phase of
 //! the sender: an error before its commit is "not delivered", and after it "not confirmed".
 
+use std::collections::VecDeque;
+use std::fmt::{self, Debug, Formatter};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -19,14 +24,17 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::protocol::{MeshId, Message};
 use crate::transport::ceiling::EXTRA_IDLE;
-use crate::util::consts::MAX_MESSAGE_SIZE;
+use crate::util::consts::{MAX_HELD_FRAMES, MAX_MESSAGE_SIZE, UNPROVEN_CONNECTION_CAP};
 use crate::util::tuning::DIRECT_IDLE_BACKSTOP;
 
 use super::acknowledgement::Acknowledgement;
 use super::admission::SignalAdmission;
 use super::payload_path::{self, PROBE_DEADLINE, PathGate};
-use super::webrtc::close_code::{IDLE, UNICAST_RELAY_REFUSED};
+use super::webrtc::close_code::{
+    IDLE, UNICAST_RELAY_REFUSED, UNPROVEN_EVICTED, UNPROVEN_TIMED_OUT,
+};
 use super::{LOG_TARGET, PayloadPath};
 
 use n0_future::time as n0future_time;
@@ -34,6 +42,18 @@ use n0_future::time as n0future_time;
 /// same slack the size assertion reserves). Bounds allocation against a peer
 /// that opens a stream and never stops writing.
 const MAX_UNICAST_FRAME: usize = MAX_MESSAGE_SIZE + 256;
+
+/// How long a bounded wait for an inbox place may take before the frame is refused (security
+/// assessment E7): a frame that fills the inbox transiently (another connection's held frames,
+/// soon committed or idle-timed-out) still gets a place once one frees, rather than being refused
+/// at the first instant the inbox is full.
+const RESERVE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a newly accepted, unproven connection may deliver no frame that passes
+/// [`UnicastAcceptor::set_mesh_check`]'s check before the acceptor closes it (security assessment
+/// E7). An endpoint with no mesh credential can never pass the check, so it is closed well before
+/// the idle timeout rather than occupying the small unproven pool indefinitely.
+const UNPROVEN_GRACE: Duration = Duration::from_secs(5);
 
 /// The code that resets the acknowledgement side of a stream whose frame the receiver did not
 /// hold: the inbox is full, or the frame is too long. It is sent only before [`HELD`].
@@ -50,17 +70,6 @@ pub(crate) const DROPPED: u8 = 3;
 /// After it, the sender can commit.
 pub(crate) const HELD: u8 = 1;
 
-/// How many frames of one connection the receiver holds at once. The loop of the connection takes
-/// no new stream while it holds this many, which is back pressure by a rule and not by a timer. A
-/// held frame is up to [`MAX_UNICAST_FRAME`] bytes, so the memory of one connection is at most
-/// this number times that, and it takes this many places of the inbox. A sender that waits for
-/// each frame to be delivered holds one at a time. The idle timeout ends a connection whose held
-/// frames never commit: `SEND_ANSWER_TIMEOUT` (18 s) bounds the wait of a correct sender for the
-/// commit, and the idle timeout (15 min) is far above it. A peer that sends frames and never commits
-/// holds these places for the idle timeout at most, and no other frame of that connection takes
-/// them.
-const MAX_HELD_FRAMES: usize = 16;
-
 /// One frame that a peer sent on a unidirectional stream, and the endpoint of the connection that
 /// carried it. The connection is authenticated, so `from` is the peer that opened the stream.
 #[derive(Debug, Clone)]
@@ -69,7 +78,121 @@ pub(crate) struct UnicastFrame {
     pub(crate) bytes: Bytes,
 }
 
+/// The acceptor's check of a received frame's signature and mesh proof (security assessment E7),
+/// injected by the caller that holds the mesh credential. The acceptor itself never learns the
+/// roster: this tells it only whether one frame's bytes prove its sender holds the credential, not
+/// who the sender is. Shared: every stream of every connection the acceptor runs clones it.
+pub(crate) type MeshCheck = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// Builds the check [`UnicastAcceptor::set_mesh_check`] takes: whether `bytes` parse as a
+/// [`crate::protocol::Message`] with a valid signature and a valid mesh proof under `mesh`'s
+/// credential, the same two checks `gossip::recv::dispatch` makes before dedup (security
+/// assessment E7). Self-contained: this closure needs only `mesh`, which every member of the mesh
+/// already holds, never the roster.
+pub(crate) fn mesh_frame_check(mesh: MeshId) -> MeshCheck {
+    // Shared: see [`MeshCheck`].
+    Arc::new(move |bytes: &[u8]| {
+        let Ok(message) = Message::parse(bytes) else {
+            return false;
+        };
+        let Ok((verified, canonical)) = message.verify_canonical() else {
+            return false;
+        };
+        verified.mesh == mesh.wire_tag() && verified.mesh_proof.verify(&mesh, &canonical)
+    })
+}
+
+/// One connection the acceptor has not yet marked proven, in the order it was accepted.
+#[derive(Debug)]
+struct UnprovenEntry {
+    id: u64,
+    connection: Connection,
+}
+
+/// The acceptor's own small pool of unicast connections that have shown no frame with a valid
+/// signature and mesh proof yet (security assessment E7): an endpoint with no mesh credential can
+/// open connections forever but can never pass [`MeshCheck`], so this bounds how many of them the
+/// acceptor keeps at once, apart from [`SignalAdmission`]'s own ceiling of direct connections.
+/// [`ProtocolHandler::accept`] runs with `&self`, once per connection and concurrently, so the pool
+/// is shared and `Clone`.
 #[derive(Debug, Clone)]
+struct UnprovenPool {
+    // Shared across every clone of the pool, so one connection's `accept` task sees another's register/promote.
+    entries: Arc<Mutex<VecDeque<UnprovenEntry>>>,
+    // Shared with `entries`, so every clone hands out the next id from the same counter.
+    next_id: Arc<AtomicU64>,
+    cap: usize,
+}
+
+impl UnprovenPool {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(VecDeque::new())), // shared: see the field's comment above
+            next_id: Arc::new(AtomicU64::new(0)),           // shared: see the field's comment above
+            cap,
+        }
+    }
+
+    /// Registers `connection`, unproven. At the cap, closes the connection accepted least recently
+    /// among the still-unproven ones first, to make room: `connection` is never refused a place in
+    /// the pool for this alone, whatever a member's own connection does.
+    fn register(&self, connection: Connection) -> UnprovenHandle {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut entries = self.entries.lock().expect("unproven pool mutex");
+        if entries.len() >= self.cap
+            && let Some(victim) = entries.pop_front()
+        {
+            victim
+                .connection
+                .close(UNPROVEN_EVICTED.into(), b"unproven pool full");
+        }
+        entries.push_back(UnprovenEntry { id, connection });
+        drop(entries);
+        UnprovenHandle {
+            pool: self.clone(),
+            id,
+            active: true,
+        }
+    }
+
+    /// `id` is no longer in the pool: it proved itself, or its connection already ended.
+    fn remove(&self, id: u64) {
+        self.entries
+            .lock()
+            .expect("unproven pool mutex")
+            .retain(|entry| entry.id != id);
+    }
+}
+
+/// The pool's entry for one connection, held by its [`ProtocolHandler::accept`] task. Leaves the
+/// pool once ([`Self::promote`]) the connection proves itself, and on drop otherwise: the
+/// connection ended, or the task was cancelled, while still unproven. Either way the pool never
+/// counts a connection that is gone.
+struct UnprovenHandle {
+    pool: UnprovenPool,
+    id: u64,
+    active: bool,
+}
+
+impl UnprovenHandle {
+    /// The connection proved itself: it leaves the pool and is never evicted from it again.
+    fn promote(&mut self) {
+        if self.active {
+            self.pool.remove(self.id);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for UnprovenHandle {
+    fn drop(&mut self) {
+        if self.active {
+            self.pool.remove(self.id);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct UnicastAcceptor {
     tx: mpsc::Sender<UnicastFrame>,
     relay_transport: PayloadPath,
@@ -80,6 +203,26 @@ pub(crate) struct UnicastAcceptor {
     /// The table whose ceiling the accepted connections count against: a stream that is being
     /// read marks its connection busy.
     admission: SignalAdmission,
+    /// Every connection accepted now that has shown no valid frame yet (security assessment E7).
+    unproven: UnprovenPool,
+    /// [`MeshCheck`], once [`Self::set_mesh_check`] gives it. Unset, no connection is ever
+    /// promoted out of [`Self::unproven`]: it stays there until its grace runs out. Shared, so a
+    /// clone of the acceptor sees the same check once any clone sets it.
+    mesh_check: Arc<OnceLock<MeshCheck>>,
+}
+
+impl Debug for UnicastAcceptor {
+    // `mesh_check` holds a `dyn Fn`, which has no `Debug`; every other field is shown.
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("UnicastAcceptor");
+        debug.field("tx", &self.tx);
+        debug.field("relay_transport", &self.relay_transport);
+        debug.field("idle", &self.idle);
+        debug.field("admission", &self.admission);
+        debug.field("unproven", &self.unproven);
+        debug.field("mesh_check", &self.mesh_check.get().is_some());
+        debug.finish()
+    }
 }
 
 impl UnicastAcceptor {
@@ -132,7 +275,17 @@ impl UnicastAcceptor {
             relay_transport,
             idle,
             admission,
+            unproven: UnprovenPool::new(UNPROVEN_CONNECTION_CAP),
+            mesh_check: Arc::new(OnceLock::new()), // shared: see the field's comment above
         }
+    }
+
+    /// Sets the check [`accept`](ProtocolHandler::accept) uses to tell whether a connection's
+    /// first valid frame proves it holds the mesh credential (security assessment E7): once it
+    /// does, the connection leaves [`Self::unproven`] and is never evicted from it again.
+    /// Settable once; a second call is a bug in the caller, and is ignored.
+    pub(crate) fn set_mesh_check(&self, check: MeshCheck) {
+        let _ = self.mesh_check.set(check);
     }
 }
 
@@ -141,11 +294,14 @@ impl UnicastAcceptor {
 /// place after the commit, and nothing on any fault: a reset of the sender, a lost connection, or
 /// bytes after the frame. A frame that is too long, or a full inbox, is reset with [`NOT_TAKEN`]
 /// before `HELD`.
-async fn receive<Place>(
+async fn receive<Place, Fut>(
     acknowledgement: &mut Acknowledgement,
     recv: &mut RecvStream,
-    reserve: impl FnOnce() -> Option<Place>,
-) -> Option<(Vec<u8>, Place)> {
+    reserve: impl FnOnce() -> Fut,
+) -> Option<(Vec<u8>, Place)>
+where
+    Fut: Future<Output = Option<Place>>,
+{
     let mut prefix = [0u8; 4];
     recv.read_exact(&mut prefix).await.ok()?;
     let length = usize::try_from(u32::from_be_bytes(prefix)).unwrap_or(usize::MAX);
@@ -156,7 +312,7 @@ async fn receive<Place>(
     }
     let mut frame = vec![0u8; length];
     recv.read_exact(&mut frame).await.ok()?;
-    let Some(place) = reserve() else {
+    let Some(place) = reserve().await else {
         tracing::debug!(target: LOG_TARGET, "unicast inbox full or closed; frame refused");
         acknowledgement.refuse();
         return None;
@@ -178,7 +334,7 @@ pub(crate) async fn receive_for_test(
     mut recv: RecvStream,
 ) -> Option<Vec<u8>> {
     let mut acknowledgement = Acknowledgement::new(acknowledgement);
-    let (frame, ()) = receive(&mut acknowledgement, &mut recv, || Some(())).await?;
+    let (frame, ()) = receive(&mut acknowledgement, &mut recv, || async { Some(()) }).await?;
     acknowledgement.deliver();
     Some(frame)
 }
@@ -186,19 +342,30 @@ pub(crate) async fn receive_for_test(
 impl UnicastAcceptor {
     /// One accepted stream: take a place, hold the frame, wait for the commit, and hand the frame to
     /// the loop. The end of the stream is the acknowledgement, and only a frame that the loop took gets it.
+    /// Returns whether this frame passed `mesh_check` (security assessment E7): `false` once the
+    /// connection already proved itself, since `accept` passes `mesh_check` only while unproven.
     async fn take_frame(
         tx: mpsc::Sender<UnicastFrame>,
         from: iroh::EndpointId,
         acknowledgement: SendStream,
         mut recv: RecvStream,
-    ) {
+        mesh_check: Option<MeshCheck>,
+    ) -> bool {
         let mut acknowledgement = Acknowledgement::new(acknowledgement);
         // The place is reserved before `HELD`, so a full inbox is known before the commit and the
-        // hand-over after it cannot fail.
-        let reserve = || tx.try_reserve_owned().ok();
-        let Some((frame, place)) = receive(&mut acknowledgement, &mut recv, reserve).await else {
-            return;
+        // hand-over after it cannot fail. The wait is bounded (security assessment E7): a frame
+        // that finds the inbox transiently full still gets a place once one frees, within
+        // `RESERVE_WAIT`, rather than being refused at the first instant it is full.
+        let reserve = move || async move {
+            match n0future_time::timeout(RESERVE_WAIT, tx.reserve_owned()).await {
+                Ok(Ok(permit)) => Some(permit),
+                _ => None,
+            }
         };
+        let Some((frame, place)) = receive(&mut acknowledgement, &mut recv, reserve).await else {
+            return false;
+        };
+        let proves = mesh_check.is_some_and(|check| check(&frame));
         // At the shutdown of the node the loop can be gone, and the place then gives the frame to
         // nobody: the sender hears "delivered" for a frame that no loop takes. It is a race at the
         // end of the node, and the frame was not durable before it either.
@@ -208,6 +375,7 @@ impl UnicastAcceptor {
         });
         tracing::debug!(target: LOG_TARGET, "unicast frame accepted");
         acknowledgement.deliver();
+        proves
     }
 }
 
@@ -227,36 +395,75 @@ impl ProtocolHandler for UnicastAcceptor {
             payload_path::log_accept_refused("unicast", self.admission.local(), &connection);
             return Ok(());
         }
+        // Security assessment E7: every new connection is unproven, in the small pool of
+        // `Self::unproven`, until one of its frames passes `Self::mesh_check`. `mesh_check` is read
+        // once: a connection the acceptor set it up without is never promoted, and stays unproven
+        // until its grace runs out.
+        let mut unproven = Some(self.unproven.register(connection.clone()));
+        let unproven_deadline = n0future_time::Instant::now() + UNPROVEN_GRACE;
+        let mesh_check = self.mesh_check.get().cloned();
         // Each accepted bidirectional stream carries exactly one frame, and its two steps go back
         // and forth on the same stream. The loop works on [`MAX_HELD_FRAMES`] streams at once and
-        // takes no new one beyond that. It ends when the peer closes the connection (`accept_bi`
-        // errors), or when nothing arrives for the idle timeout: a held frame is no traffic, so a
-        // peer that opens streams and never commits is ended by the same rule. Two frames of one
-        // sender reach the loop in the order of their commits; a sender that waits for the end of
-        // a frame before the next keeps its order.
-        let mut streams: JoinSet<()> = JoinSet::new();
+        // takes no new one beyond that, proven or not: the pool above, not this count, is what
+        // bounds an unproven connection's cost. It ends when the peer closes the connection
+        // (`accept_bi` errors), or when nothing arrives for the idle timeout: a held frame is no
+        // traffic, so a peer that opens streams and never commits is ended by the same rule. Two
+        // frames of one sender reach the loop in the order of their commits; a sender that waits
+        // for the end of a frame before the next keeps its order.
+        let mut streams: JoinSet<bool> = JoinSet::new();
         loop {
-            while streams.try_join_next().is_some() {}
-            let idle = self.idle_for(connection.remote_id());
-            if streams.len() >= MAX_HELD_FRAMES {
-                if n0future_time::timeout(idle, streams.join_next())
-                    .await
-                    .is_err()
+            while let Some(result) = streams.try_join_next() {
+                if matches!(result, Ok(true))
+                    && let Some(mut handle) = unproven.take()
                 {
-                    tracing::debug!(target: LOG_TARGET, "closing an idle accepted unicast connection");
-                    connection.close(IDLE.into(), b"idle");
+                    handle.promote();
+                }
+            }
+            let idle = self.idle_for(connection.remote_id());
+            // The grace only bounds a connection that has a real chance to prove itself: with no
+            // `mesh_check` set at all (the brief gap before the daemon knows its mesh id, or a
+            // test that never installs one), the connection cannot pass the check it was never
+            // given, so it keeps the plain idle timeout instead.
+            let budget = if unproven.is_some() && mesh_check.is_some() {
+                let remaining =
+                    unproven_deadline.saturating_duration_since(n0future_time::Instant::now());
+                if remaining.is_zero() {
+                    tracing::debug!(target: LOG_TARGET, "closing an unproven unicast connection past its grace");
+                    connection.close(UNPROVEN_TIMED_OUT.into(), b"unproven");
                     break;
+                }
+                remaining.min(idle)
+            } else {
+                idle
+            };
+            if streams.len() >= MAX_HELD_FRAMES {
+                match n0future_time::timeout(budget, streams.join_next()).await {
+                    Ok(Some(result)) => {
+                        if matches!(result, Ok(true))
+                            && let Some(mut handle) = unproven.take()
+                        {
+                            handle.promote();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_timed_out) => {
+                        tracing::debug!(target: LOG_TARGET, "closing an idle accepted unicast connection");
+                        connection.close(IDLE.into(), b"idle");
+                        break;
+                    }
                 }
                 continue;
             }
-            match n0future_time::timeout(idle, connection.accept_bi()).await {
+            match n0future_time::timeout(budget, connection.accept_bi()).await {
                 Ok(Ok((acknowledgement, recv))) => {
                     let remote = connection.remote_id();
                     let busy = self.admission.busy(remote);
                     let tx = self.tx.clone();
+                    let still_unproven = unproven.is_some();
+                    let check = still_unproven.then(|| mesh_check.clone()).flatten();
                     streams.spawn(async move {
                         let _busy = busy;
-                        Self::take_frame(tx, remote, acknowledgement, recv).await;
+                        Self::take_frame(tx, remote, acknowledgement, recv, check).await
                     });
                 }
                 Ok(Err(_closed)) => break,
@@ -284,8 +491,8 @@ mod tests {
     use super::super::admission::SignalAdmission;
     use super::super::pool::SEND_ANSWER_TIMEOUT;
     use super::{
-        DIRECT_IDLE_BACKSTOP, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES, PayloadPath, UNCOMMITTED,
-        UnicastAcceptor, UnicastFrame, mpsc,
+        DIRECT_IDLE_BACKSTOP, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES, MeshCheck, PayloadPath,
+        UNCOMMITTED, UnicastAcceptor, UnicastFrame, mpsc,
     };
     use crate::transport::{SendVerdict, UnicastPool};
     use crate::util::consts;
@@ -716,6 +923,7 @@ mod tests {
                         connection.remote_id(),
                         acknowledgement,
                         recv,
+                        None,
                     );
                     let _ = time::timeout(Duration::from_millis(300), taking).await;
                     connection.closed().await;
@@ -1030,7 +1238,7 @@ mod tests {
             .map_err(AcceptError::from_err)?;
         let mut acknowledgement = super::Acknowledgement::new(acknowledgement);
         let tx = inner.tx.clone();
-        let taken = super::receive(&mut acknowledgement, &mut recv, || {
+        let taken = super::receive(&mut acknowledgement, &mut recv, || async {
             tx.try_reserve_owned().ok()
         })
         .await;
@@ -1214,58 +1422,110 @@ mod tests {
     }
 
     /// Security assessment E7: the inbox is one channel shared by every inbound connection, with
-    /// no per-sender share. One connection's frame fills it; a second, unrelated connection's
-    /// frame must still be delivered.
-    #[test]
-    fn e7_a_second_connections_frame_is_still_delivered_when_the_first_fills_the_inbox() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (tx, mut frames) = mpsc::channel(1);
-            tx.try_send(UnicastFrame {
-                from: testing::endpoint_id(1),
-                bytes: bytes::Bytes::from_static(b"an outsider's frame fills the inbox"),
-            })
-            .expect("fill the inbox");
-            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
-            let bind = || async {
-                iroh::Endpoint::builder(presets::Minimal)
-                    .relay_mode(iroh::RelayMode::Disabled)
-                    .bind()
-                    .await
-                    .expect("bind a loopback endpoint")
-            };
-            let server = bind().await;
-            let router = Router::builder(server.clone())
-                .accept(UNICAST_ALPN, handler)
-                .spawn();
-
-            let bob = bind().await;
-            lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
-            let bob_pool = UnicastPool::new(bob.clone(), true);
-            bob_pool
-                .warm_or_dial(server.id())
+    /// no per-sender share. A first, unrelated, real connection holds frames of its own
+    /// uncommitted (never a synthetic value with no connection behind it: past the E7 fix, the
+    /// inbox is sized from the sum of the per-connection hold caps, so no single real connection
+    /// can ever fill it alone). A second connection's frame must still be delivered. `proven`
+    /// chooses which real connection holds: `false` for one the acceptor never marks proven
+    /// (one held frame, its own small share of the reserve); `true` for a proven member, at its
+    /// own full hold of [`MAX_HELD_FRAMES`] uncommitted frames.
+    async fn a_second_connections_frame_is_still_delivered_when_the_first_fills_the_inbox(
+        proven: bool,
+    ) {
+        let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+        let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+        if proven {
+            // Shared: a trivial check that always proves a connection, so the first connection
+            // below can commit its way into the proven state without a real mesh credential.
+            let always_proves: MeshCheck = Arc::new(|_frame: &[u8]| true);
+            handler.set_mesh_check(always_proves);
+        }
+        let bind = || async {
+            iroh::Endpoint::builder(presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
                 .await
-                .expect("a warm connection");
+                .expect("bind a loopback endpoint")
+        };
+        let server = bind().await;
+        let router = Router::builder(server.clone())
+            .accept(UNICAST_ALPN, handler)
+            .spawn();
 
-            let verdict = bob_pool
-                .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"bob's frame"))
-                .await;
-            let outcome = SendVerdict::of(verdict);
-            println!(
-                "E7 bob's send verdict while an outsider's frame filled the inbox: {outcome:?}"
-            );
-
-            router.shutdown().await.expect("shutdown");
-            bob.close().await;
-            let _ = frames.try_recv();
-
+        let first = bind().await;
+        lookup::add_peer_addr(&lookup::address_book(&first), server.addr());
+        let first_connection = first
+            .connect(server.id(), UNICAST_ALPN)
+            .await
+            .expect("the first connection connects");
+        let hold_count = if proven {
             assert!(
-                matches!(
-                    outcome,
-                    SendVerdict::Unconfirmed(_) | SendVerdict::Delivered
-                ),
-                "a real member's own connection could not deliver its frame because an unrelated \
-                 connection had already filled the one shared inbox: {outcome:?}"
+                send_by_hand(&first_connection, b"the first connection's proving frame").await,
+                "the first connection's frame did not commit"
             );
+            MAX_HELD_FRAMES
+        } else {
+            1
+        };
+        let mut held = Vec::new();
+        for frame_index in 0..hold_count {
+            let body = format!("the first connection's held frame {frame_index}");
+            let both = hold_by_hand(&first_connection, body.as_bytes())
+                .await
+                .expect("the receiver holds this frame before any commit");
+            held.push(both);
+        }
+        println!(
+            "E7 the first connection (proven: {proven}) holds {hold_count} uncommitted frame(s)"
+        );
+
+        let bob = bind().await;
+        lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
+        let bob_pool = UnicastPool::new(bob.clone(), true);
+        bob_pool
+            .warm_or_dial(server.id())
+            .await
+            .expect("a warm connection");
+
+        let verdict = bob_pool
+            .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"bob's frame"))
+            .await;
+        let outcome = SendVerdict::of(verdict);
+        println!(
+            "E7 bob's send verdict while the first connection (proven: {proven}) held \
+             {hold_count} frame(s): {outcome:?}"
+        );
+
+        router.shutdown().await.expect("shutdown");
+        bob.close().await;
+        drop(held);
+        drop(first_connection);
+        first.close().await;
+        let _ = frames.try_recv();
+
+        assert!(
+            matches!(
+                outcome,
+                SendVerdict::Unconfirmed(_) | SendVerdict::Delivered
+            ),
+            "a real member's own connection could not deliver its frame while the first \
+             connection (proven: {proven}) held {hold_count} frame(s): {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn e7_a_second_connections_frame_is_still_delivered_when_the_first_is_unproven() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            a_second_connections_frame_is_still_delivered_when_the_first_fills_the_inbox(false)
+                .await;
+        });
+    }
+
+    #[test]
+    fn e7_a_second_connections_frame_is_still_delivered_when_the_first_is_a_proven_member() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            a_second_connections_frame_is_still_delivered_when_the_first_fills_the_inbox(true)
+                .await;
         });
     }
 
@@ -1348,6 +1608,76 @@ mod tests {
                 ),
                 "a real member's own frame could not get through while an outsider with no mesh \
                  value held the whole inbox across several connections: {outcome:?}"
+            );
+        });
+    }
+
+    /// Security assessment E7: [`consts::UNPROVEN_CONNECTION_CAP`] endpoints with no mesh value at
+    /// all, each holding the acceptor's small unproven pool at its cap, must not stop a real
+    /// member's own connection from being accepted and its frame delivered: the pool makes room
+    /// for the newcomer by closing the unproven connection it has held longest, never by refusing
+    /// the newcomer.
+    #[test]
+    fn e7_16_unproven_connections_do_not_stop_a_member() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler)
+                .spawn();
+
+            let mut outsiders = Vec::new();
+            for _ in 0..consts::UNPROVEN_CONNECTION_CAP {
+                let outsider = bind().await;
+                lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
+                let connection = outsider
+                    .connect(server.id(), UNICAST_ALPN)
+                    .await
+                    .expect("the outsider connects with no mesh value at all");
+                outsiders.push((outsider, connection));
+            }
+            println!(
+                "E7 unproven pool: {} connections with no mesh value, at the pool's own cap",
+                consts::UNPROVEN_CONNECTION_CAP
+            );
+
+            let bob = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
+            let bob_pool = UnicastPool::new(bob.clone(), true);
+            bob_pool
+                .warm_or_dial(server.id())
+                .await
+                .expect("a warm connection");
+            let verdict = bob_pool
+                .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"bob's frame"))
+                .await;
+            let outcome = SendVerdict::of(verdict);
+            println!(
+                "E7 bob's send verdict with the unproven pool at its cap of outsiders: {outcome:?}"
+            );
+
+            router.shutdown().await.expect("shutdown");
+            bob.close().await;
+            let _ = frames.try_recv();
+            for (outsider, _connection) in outsiders {
+                outsider.close().await;
+            }
+
+            assert!(
+                matches!(
+                    outcome,
+                    SendVerdict::Unconfirmed(_) | SendVerdict::Delivered
+                ),
+                "a real member's connection could not get in, or its frame through, while \
+                 the unproven pool was held at its cap by endpoints with no mesh value: {outcome:?}"
             );
         });
     }

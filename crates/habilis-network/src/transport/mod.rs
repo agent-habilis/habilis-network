@@ -78,7 +78,7 @@ pub use send::{
 pub(crate) use send::{
     ask_lane, can_unicast, directed_endpoint, lane_for, send_best_effort, send_dialing_back,
 };
-pub(crate) use unicast_acceptor::{UnicastAcceptor, UnicastFrame};
+pub(crate) use unicast_acceptor::{UnicastAcceptor, UnicastFrame, mesh_frame_check};
 pub(crate) use webrtc::{IceProfile, MESH_WEBRTC_SIGNAL_ALPN, UdpTransport, WebRtcSignalAcceptor};
 
 /// ALPN for the unicast channel, with its own protocol identity, distinct from `GOSSIP_ALPN` and
