@@ -1,7 +1,7 @@
 use crate::daemon::config::{EndpointOwner, TransportSet};
 
 use std::pin::pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use iroh::protocol;
 use n0_future::time;
@@ -97,7 +97,7 @@ impl OwnedEndpoints {
 /// once, and `is_closed` stays false). The call polls it on while the endpoint closes.
 async fn close_router_within(role: &'static str, router: &protocol::Router, bounds: CloseBounds) {
     let endpoint = router.endpoint().clone();
-    let started = Instant::now();
+    let started = time::Instant::now();
     let mut shutdown = pin!(router.shutdown());
     match time::timeout(bounds.router, shutdown.as_mut()).await {
         // It fails only when a protocol handler panicked, which the task has already reported;

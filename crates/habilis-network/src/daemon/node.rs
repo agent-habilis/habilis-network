@@ -281,7 +281,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
     }
 
     /// Ask the loop to broadcast `Left` and wind down, waiting up to
-    /// [`NODE_LEAVE`]. `Ok(())` means that the loop ended and the node is closed. When the loop
+    /// [`tuning::node_leave`]. `Ok(())` means that the loop ended and the node is closed. When the loop
     /// does not end in that time, the loop task is aborted and the result is an error that says
     /// the node was not closed. The abort drops the endpoints open, and iroh logs an ERROR for
     /// that: it is right for a state that must not occur, so do not remove the abort to hide it.
