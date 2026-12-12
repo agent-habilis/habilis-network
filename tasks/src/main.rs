@@ -27,6 +27,7 @@ mod ffi;
 mod gate;
 mod matrix;
 mod scope;
+mod selection;
 mod util;
 mod wasm;
 
@@ -135,7 +136,9 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
     match task {
         Task::Ci { scope } => scoped(sh, &scope, dev::ci),
         Task::Fmt { check, scope } => {
-            scope.validate(sh)?;
+            let Some(scope) = scope.resolve(sh)? else {
+                return Ok(());
+            };
             dev::fmt(sh, &scope, check)
         }
         Task::Lint { scope } => scoped(sh, &scope, dev::lint),
@@ -152,10 +155,13 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
     }
 }
 
-/// Reject an unknown `-p` name before the task builds anything.
+/// Reject an unknown `-p` name, or turn `--changed` into the crates it names, before the task
+/// builds anything. A diff that touches no crate runs nothing.
 fn scoped(sh: &Shell, scope: &Scope, task: fn(&Shell, &Scope) -> TaskOutcome) -> TaskOutcome {
-    scope.validate(sh)?;
-    task(sh, scope)
+    match scope.resolve(sh)? {
+        Some(resolved) => task(sh, &resolved),
+        None => Ok(()),
+    }
 }
 
 fn fail(message: &str) -> ExitCode {
