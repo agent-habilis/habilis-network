@@ -7,7 +7,10 @@
 use clap::Args;
 use xshell::Shell;
 
+use crate::selection::{Member, Selection};
 use crate::util::{metadata, output};
+
+use xshell::cmd;
 
 use std::error;
 #[derive(Args, Clone, Default)]
@@ -19,6 +22,14 @@ pub(crate) struct Scope {
     /// `-p habilis-network-util` runs neither that nor any wasm pass.
     #[arg(short = 'p', long = "package", value_name = "CRATE")]
     packages: Vec<String>,
+    /// Only the crates that the diff touches, and the crates that depend on them.
+    ///
+    /// The diff is the one against the merge base with `origin/main`, plus the staged, unstaged
+    /// and untracked files. A change at the workspace root (`Cargo.toml`, `Cargo.lock`,
+    /// `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`) or under `tasks/` selects
+    /// the whole workspace. A diff that touches no crate runs nothing.
+    #[arg(long, conflicts_with = "packages")]
+    changed: bool,
 }
 
 impl Scope {
@@ -40,6 +51,67 @@ impl Scope {
             .iter()
             .flat_map(|name| ["-p".to_owned(), name.clone()])
             .collect()
+    }
+
+    /// The scope that the task runs with: `-p` names validated, or `--changed` turned into the
+    /// crates it selects. `None` says that the diff touches no crate, so there is nothing to run.
+    pub(crate) fn resolve(&self, sh: &Shell) -> Result<Option<Self>, Box<dyn error::Error>> {
+        if !self.changed {
+            self.validate(sh)?;
+            return Ok(Some(self.clone()));
+        }
+        let data = metadata(sh)?;
+        let members: Vec<Member> = data
+            .packages
+            .iter()
+            .map(|package| {
+                let dir = package
+                    .manifest_path
+                    .parent()
+                    .and_then(|parent| parent.strip_prefix(&data.workspace_root).ok())
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Member {
+                    name: package.name.clone(),
+                    dir,
+                    dependencies: package
+                        .dependencies
+                        .iter()
+                        .map(|dependency| dependency.name.clone())
+                        .collect(),
+                }
+            })
+            .collect();
+        let files = changed_files(sh)?;
+        match Selection::of(&members, &files) {
+            Selection::Workspace => {
+                output::status(
+                    "Changed",
+                    &format!(
+                        "{} files; a root or tasks/ file: the whole workspace",
+                        files.len()
+                    ),
+                );
+                Ok(Some(Self::default()))
+            }
+            Selection::Crates(names) => {
+                output::status(
+                    "Changed",
+                    &format!("{} files select {}", files.len(), names.join(", ")),
+                );
+                Ok(Some(Self {
+                    packages: names,
+                    changed: false,
+                }))
+            }
+            Selection::Nothing => {
+                output::caution(
+                    "Skipping",
+                    &format!("{} changed files, none in a workspace crate", files.len()),
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Reject an unknown crate before any step runs.
@@ -76,4 +148,33 @@ fn members(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
         .collect();
     names.sort();
     Ok(names)
+}
+
+/// The paths that differ from the merge base with `origin/main`, relative to the repository root:
+/// the committed, staged and unstaged changes (a rename counts as the delete and the add), then
+/// the untracked files that git does not ignore.
+fn changed_files(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
+    let base = cmd!(sh, "git merge-base HEAD origin/main")
+        .quiet()
+        .ignore_stderr()
+        .read()
+        .map_err(|error| {
+            format!("cannot find the merge base with origin/main ({error}); fetch it first")
+        })?;
+    let base = base.trim();
+    let tracked = cmd!(sh, "git diff --name-only --no-renames -z {base}")
+        .quiet()
+        .read()?;
+    let untracked = cmd!(sh, "git ls-files --others --exclude-standard -z")
+        .quiet()
+        .read()?;
+    let mut files: Vec<String> = tracked
+        .split('\0')
+        .chain(untracked.split('\0'))
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
 }

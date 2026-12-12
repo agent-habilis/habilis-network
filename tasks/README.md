@@ -7,7 +7,9 @@ Three jobs:
 
 - The quality gate. Everything `.github/workflows/ci.yml` runs lives in
   `src/gate.rs` as data (`STEPS`), so you can run the gate locally with
-  `cargo task ci` and narrow it to one crate with `-p`.
+  `cargo task ci` and narrow it to one crate with `-p`, or to what your diff
+  touches with `--changed` (the crates that own a changed file, plus every crate
+  that depends on them; a root file or `tasks/` selects the whole workspace).
 - `cargo task e2e`. The browser tests of the WebRTC crate need a long
   preamble, and each step fails without naming its cause. The runner does
   the preamble and names the causes.
