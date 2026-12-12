@@ -22,7 +22,7 @@ use bytes::Bytes;
 /// ```
 /// use habilis_network_protocol::messages::{Message, Verified, WireFrame};
 ///
-/// const SIGNED: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"6f65d6bd27ae8cc52b7c8c4466b36ee8313d9cb1dca0408cb12e843391586457d96d4ec301a204e602af1c7c1caa3e5918522df3ad847150e2818da6d67dc105","ext":{}}"#;
+/// const SIGNED: &str = r#"{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"67f052538a110b8ef81fdf210ece35a6fe699bfbcd025fbb9d4dbc4e1c5ee517fbeacaf1b4f0bc20e5a7ba4eddb2236e38ce22c9b6a99d8fc93a2af6c7ec2c04","ext":{}}"#;
 ///
 /// let verified: Verified = Message::parse(SIGNED.as_bytes()).unwrap().verify().unwrap();
 /// let frame: WireFrame = verified.serialize().unwrap();

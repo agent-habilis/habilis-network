@@ -198,8 +198,7 @@ mod tests {
     }
 
     /// The sealed bytes of a channel body are Base64 text, whose cost is in proportion to its
-    /// length. The Base58 of a body costs the square of the length: 128 `KiB` took 17 s to seal on the
-    /// event loop. The text is pinned by its alphabet and its length, and a body of 128 `KiB` round
+    /// length. The text is pinned by its alphabet and its length, and a body of 128 `KiB` round
     /// trips.
     #[test]
     fn a_body_of_128_kib_is_sealed_as_base64_and_round_trips() {

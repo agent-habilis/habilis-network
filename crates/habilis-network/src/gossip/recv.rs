@@ -3580,7 +3580,7 @@ mod first_contact_tests {
             let text = frame.serialize().expect("serialize").into_bytes();
             let old = String::from_utf8(text.to_vec())
                 .expect("a frame is text")
-                .replacen(r#""v":"18.0""#, r#""v":"12.0""#, 1);
+                .replacen(r#""v":"19.0""#, r#""v":"12.0""#, 1);
             assert!(old.contains("12.0"), "the test frame names version 12.0");
 
             ingest(Bytes::from(old.clone()), &mut state, &mut app, &context).await;
@@ -3804,7 +3804,7 @@ mod first_contact_tests {
             let wire: Bytes = frame.serialize().expect("serialize").into_bytes();
             let text = String::from_utf8(wire.to_vec()).expect("a frame is text");
             let version = format!(r"\u0007\u001b[31m{}", "x".repeat(500));
-            let hostile = text.replacen(r#""v":"18.0""#, &format!(r#""v":"{version}""#), 1);
+            let hostile = text.replacen(r#""v":"19.0""#, &format!(r#""v":"{version}""#), 1);
 
             ingest(Bytes::from(hostile), &mut state, &mut app, &context).await;
 
@@ -3861,7 +3861,7 @@ mod first_contact_tests {
 
             // Two passes over `cap + 1` versions: an evicting set names every frame of both.
             for version in (0..=cap).chain(0..=cap) {
-                let other = text.replacen(r#""v":"18.0""#, &format!(r#""v":"v{version}""#), 1);
+                let other = text.replacen(r#""v":"19.0""#, &format!(r#""v":"v{version}""#), 1);
                 ingest(Bytes::from(other), &mut state, &mut app, &context).await;
             }
 
@@ -5827,7 +5827,7 @@ mod first_contact_tests {
         });
     }
 
-    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 18.0 is not released,
+    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 19.0 is not released,
     /// so the seal key is part of the body. The literal below is the body before the seal key: an
     /// address and a proof. The frame is signed and its address is good, and the receiver still
     /// refuses it: no endpoint, no proof, no key.

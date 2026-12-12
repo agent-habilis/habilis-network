@@ -524,8 +524,7 @@ mod tests {
     }
 
     /// The sealed bytes of a body are Base64 text, whose cost is in proportion to its length. The
-    /// Base58 of a body costs the square of the length: 128 `KiB` took 17 s to seal on the event loop.
-    /// The text is pinned by its alphabet and its length, and a body of 128 `KiB` round trips.
+    /// text is pinned by its alphabet and its length, and a body of 128 `KiB` round trips.
     #[test]
     fn a_directed_body_of_128_kib_is_sealed_as_base64_and_round_trips() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -688,7 +687,7 @@ mod tests {
         );
     }
 
-    /// Golden: an envelope captured at the base commit opens to its plaintext. The nonce and the
+    /// Golden: a fixed envelope opens to its plaintext. The nonce and the
     /// ephemeral key are random on seal, so this pins the open path and the envelope shape, and
     /// there is no golden for the seal path.
     #[test]
