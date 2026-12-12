@@ -142,8 +142,14 @@ fn check_base(base: &path::Path) -> Result<BaseState, UnsafeRuntimeBase> {
         Ok(RuntimeBaseCheck::Private) => return Ok(BaseState::Private),
         Ok(RuntimeBaseCheck::Absent) => return Ok(BaseState::Absent),
         Ok(RuntimeBaseCheck::Refused(error)) => error.to_string(),
-        Ok(_) => "the check found something this client does not know".to_owned(),
-        Err(error) => format!("the check failed: {error}"),
+        Ok(_) => format!(
+            "the check of runtime dir {} found something this client does not know",
+            base.display()
+        ),
+        Err(error) => format!(
+            "the check of runtime dir {} failed: {error}",
+            base.display()
+        ),
     };
     tracing::warn!(
         target: "habilis_network::lifecycle",

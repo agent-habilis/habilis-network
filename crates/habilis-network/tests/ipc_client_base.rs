@@ -379,10 +379,19 @@ fn send_refuses_a_base_that_cannot_be_read() {
     let base = closed.0.join("base");
     ::habilis_network_test_tracing::run(guard, async {
         let refused = assert_send_refuses(&base).await;
+        let text = refused.to_string();
+        let base_text = base.to_string_lossy();
+        let reason = &refused.reason;
         assert!(
-            refused.reason.starts_with("the check failed"),
-            "the error of the check itself is a refusal, got: {}",
-            refused.reason
+            reason.contains("the check of runtime dir")
+                && reason.contains("failed")
+                && reason.contains(&*base_text),
+            "the error of the check itself is a refusal that names the base, got: {reason}"
+        );
+        assert_eq!(
+            text.matches(&*base_text).count(),
+            1,
+            "the text names the base once: {text}"
         );
     });
 }
