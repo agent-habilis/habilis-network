@@ -4,20 +4,18 @@ use std::fmt;
 use std::str::FromStr;
 
 use std::error;
-/// An agent nickname — a "safe UTF-8" identifier.
+/// An agent nickname — an ASCII identifier.
 ///
-/// 1..=32 Unicode scalar values from any script (letters, marks,
-/// numbers, symbols, emoji); see `super::ident` for the exact
-/// exclusions (control, whitespace, path separators, bidi formatting,
-/// and `<` `>` `#` reserved for the `<nick>`/`#mesh` display forms).
-/// The wordlist generator (`Nickname::random`) emits `word-word` pairs.
+/// 1..=32 scalar values from `a-z A-Z 0-9 - _ .`, the first a letter or a
+/// digit, and not `.` or `..`. The wordlist generator (`Nickname::random`)
+/// emits `word-word` pairs.
 ///
 /// Deserialization is **validating** (not the derived transparent one): an
 /// inbound `author`/`reply` off the wire is run through `new`, so a message
-/// carrying control characters, bidi overrides, a reserved `<`/`>`/`#`, or an
-/// over-length nickname is rejected at `Message::parse` instead of reaching
-/// the surfaced display string (terminal-injection / `<nick>`/`#mesh`
-/// spoofing).
+/// carrying a character outside the allow-list, or an over-length nickname,
+/// is rejected at `Message::parse` instead of reaching the surfaced display
+/// string (terminal-injection / `<nick>`/`#mesh` spoofing / a look-alike
+/// of another member's name).
 ///
 /// # Examples
 ///
@@ -126,7 +124,7 @@ impl fmt::Display for NicknameError {
             NicknameError::Charset(value) => {
                 write!(
                     formatter,
-                    "nickname must not contain control characters, whitespace, bidirectional formatting characters, or any of / \\ < > #, got {value:?}"
+                    "nickname must be a-z, A-Z, 0-9, -, _ or ., start with a letter or digit, and not be . or .., got {value:?}"
                 )
             }
         }
@@ -140,15 +138,25 @@ impl Nickname {
     ///
     /// # Errors
     /// Returns [`NicknameError`] if `value` is empty, longer than 32
-    /// characters, or contains a forbidden scalar (see
-    /// `is_forbidden`).
+    /// characters, is `.` or `..`, starts with anything but a letter or a
+    /// digit, or contains a scalar outside the allow-list (see
+    /// `identifier::is_allowed_nickname_char`).
     pub fn try_new(value: &str) -> Result<Self, NicknameError> {
         let value: String = value.to_owned();
         let count = value.chars().count();
         if !(super::identifier::MIN_CHARS..=super::identifier::MAX_CHARS).contains(&count) {
             return Err(NicknameError::Length(count));
         }
-        if value.chars().any(super::identifier::is_forbidden) {
+        if value == "." || value == ".." {
+            return Err(NicknameError::Charset(value));
+        }
+        let first: Option<char> = value.chars().next();
+        let first_ok = first.is_some_and(|first| first.is_ascii_alphanumeric());
+        if !first_ok
+            || !value
+                .chars()
+                .all(super::identifier::is_allowed_nickname_char)
+        {
             return Err(NicknameError::Charset(value));
         }
         Ok(Self(value))
@@ -181,14 +189,9 @@ mod tests {
             "alice-bot-7",
             "snake_case",
             "abc123",
-            "Alice",    // uppercase
-            "1abc",     // leading digit
-            "café",     // accents
-            "日本語",   // CJK
-            "agent-💬", // emoji
-            "👨‍👩‍👧",       // ZWJ emoji sequence
-            "alice.bot", // punctuation symbol (dot; shell metacharacters are forbidden, see
-                        // `rejects_shell_metacharacters_and_extra_zero_width_chars`)
+            "Alice",     // uppercase
+            "1abc",      // leading digit
+            "alice.bot", // a dot, not the whole name
         ] {
             Nickname::try_new(ok).unwrap_or_else(|_| panic!("expected {ok} to validate"));
         }
@@ -209,16 +212,15 @@ mod tests {
     }
 
     #[test]
-    fn length_cap_counts_characters_not_bytes() {
+    fn length_cap_is_exactly_32_characters() {
         let _guard = ::habilis_network_test_tracing::init();
-        // 32 multibyte chars (96 bytes) is fine; 33 is not.
         assert!(
-            Nickname::try_new(&"あ".repeat(32)).is_ok(),
-            "a 32-character nickname of wide characters is accepted"
+            Nickname::try_new(&"a".repeat(32)).is_ok(),
+            "a 32-character nickname is accepted"
         );
         assert!(
-            Nickname::try_new(&"あ".repeat(33)).is_err(),
-            "a 33-character nickname of wide characters is refused"
+            Nickname::try_new(&"a".repeat(33)).is_err(),
+            "a 33-character nickname is refused"
         );
     }
 
@@ -282,7 +284,8 @@ mod tests {
         // `<nick>.tracing.log`) and surfaced in `--output json` and the
         // display conventions; a shell metacharacter in it must never be
         // mistaken for shell syntax by a script that builds a command line
-        // from one.
+        // from one. The allow-list refuses these outright: they are not in
+        // `a-z A-Z 0-9 - _ .`.
         for ch in [
             '$', '(', ')', ';', '|', '&', '"', '\'', '{', '}', '`', '*', '?', '!', '~', '=',
         ] {
@@ -292,19 +295,28 @@ mod tests {
                 "a nickname with the shell metacharacter {ch:?} must be refused"
             );
         }
-        // Zero-width scalars with no joining role (unlike ZWJ/ZWNJ, kept for
-        // emoji sequences) can hide a shell metacharacter inside what looks
-        // like a plain nickname.
-        for ch in ['\u{200B}', '\u{2060}', '\u{FEFF}'] {
+        // Zero-width scalars, bidi overrides, confusable look-alikes, and
+        // every non-ASCII script are refused the same way, by not being in
+        // the allow-list — not case by case.
+        for ch in ['\u{200B}', '\u{2060}', '\u{FEFF}', '\u{200D}', 'é', 'あ'] {
             let candidate = format!("a{ch}b");
             assert!(
                 Nickname::try_new(&candidate).is_err(),
-                "a nickname with the zero-width scalar {ch:?} must be refused"
+                "a nickname with the scalar {ch:?} outside the allow-list must be refused"
             );
         }
-        // Emoji ZWJ sequences still validate: the hardening targets only the
-        // shell metacharacters and the extra zero-width scalars above.
-        Nickname::try_new("👨\u{200D}👩\u{200D}👧").expect("a ZWJ emoji sequence stays valid");
+    }
+
+    #[test]
+    fn rejects_dot_and_dot_dot_and_a_leading_dot_dash_or_underscore() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for bad in [".", "..", ".alice", "-alice", "_alice"] {
+            assert!(
+                Nickname::try_new(bad).is_err(),
+                "{bad:?} must be refused: `.`/`..` are path-navigation sequences, and a \
+                 nickname must start with a letter or a digit"
+            );
+        }
     }
 
     #[test]

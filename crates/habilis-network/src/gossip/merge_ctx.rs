@@ -1255,7 +1255,7 @@ mod tests {
     }
 
     /// **A `PeerInfo` frame fits the frame limit at every longest field.** The longest real mesh id
-    /// (about 511 bytes), a nickname of 32 characters of 4 bytes, an address with 16 `IPv6` addresses
+    /// (about 511 bytes), a nickname of 32 ASCII characters, an address with 16 `IPv6` addresses
     /// and a relay `URL`, the proof, the beacon flag and the seal key go in one signed frame under
     /// `MAX_MESSAGE_SIZE`. The seal key adds 58 bytes, so the room that is left says how many
     /// addresses fit.
@@ -1268,7 +1268,7 @@ mod tests {
             "the mesh id of {} bytes is not a longest real id",
             mesh.as_str().len()
         );
-        let nickname = Nickname::from("\u{1F600}".repeat(32).as_str());
+        let nickname = Nickname::from("z".repeat(32).as_str());
         let relay: iroh::RelayUrl = "https://relay.example.com./".parse().expect("a relay url");
         let id = iroh::SecretKey::generate().public();
         let mut address = iroh::EndpointAddr::new(id).with_relay_url(relay);

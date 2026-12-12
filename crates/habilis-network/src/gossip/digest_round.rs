@@ -687,7 +687,7 @@ mod tests {
             "the mesh id is a real longest id, not {} bytes",
             mesh.as_str().len()
         );
-        let nickname = Nickname::from("😀".repeat(32).as_str());
+        let nickname = Nickname::from("z".repeat(32).as_str());
         let pull = MessageKind::SlicePull {
             to: AuthorKey::from([0xff; 32]),
             channel: Channel::State,

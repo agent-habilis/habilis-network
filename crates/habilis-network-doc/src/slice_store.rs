@@ -1449,8 +1449,9 @@ mod tests {
     use serde_json::{Map, Value, json};
     use std::time::{Duration, Instant};
 
-    /// The longest nickname, in bytes: 32 characters of up to 4 bytes each.
-    const MAX_NICKNAME_LEN: usize = 128;
+    /// The longest nickname, in characters: a `Nickname` is ASCII-only, so this is also its
+    /// longest byte length.
+    const MAX_NICKNAME_LEN: usize = 32;
 
     fn key(byte: u8) -> AuthorKey {
         AuthorKey::from([byte; 32])
@@ -2842,11 +2843,8 @@ mod tests {
         // worst-case overhead is only the nickname length (measured: 514 vs. 607 bytes) — far
         // narrower than before that fix. 2300 bytes is the measured window that still fits one
         // and not the other.
-        let typical = super::frame_overhead(
-            Channel::Meta,
-            &MeshId::from("test"),
-            &nickname_of_emoji_and_ascii(9, 0),
-        );
+        let typical =
+            super::frame_overhead(Channel::Meta, &MeshId::from("test"), &nickname_of_len(9));
         let card = object(json!({"card": "x".repeat(2300)}));
         assert!(
             sealed(typical).body_len(&key(1), card.clone()).is_ok(),
@@ -3425,9 +3423,9 @@ mod tests {
         best.expect("a long valid mesh id")
     }
 
-    /// The longest nickname: 32 emoji, 128 bytes.
+    /// The longest nickname: 32 ASCII characters.
     fn longest_nickname() -> Nickname {
-        Nickname::from(&*"\u{1F600}".repeat(MAX_NICKNAME_LEN / 4))
+        Nickname::from(&*"z".repeat(MAX_NICKNAME_LEN))
     }
 
     /// The control at the longest real mesh id: every page of both channels, at the longest nickname.
@@ -3468,13 +3466,11 @@ mod tests {
         }
     }
 
-    /// A nickname of `emoji` four-byte characters and `ascii` one-byte characters. A quote or a
-    /// backslash would cost more per character (JSON escapes each to two bytes), but a nickname
-    /// can no longer hold either (H2 forbids every shell metacharacter), so the worst per-character
-    /// cost left is a four-byte emoji with no escaping.
-    fn nickname_of_emoji_and_ascii(emoji: usize, ascii: usize) -> Nickname {
-        let text = format!("{}{}", "\u{1F600}".repeat(emoji), "a".repeat(ascii));
-        Nickname::try_new(&text).expect("a nickname of 1 to 32 characters")
+    /// A nickname of `len` ASCII characters: a `Nickname` is ASCII-only (X3), so every valid
+    /// nickname of the same length has the same wire cost — there is no "worst shape" to pick,
+    /// unlike the emoji-vs-ASCII mix this helper swept before that fix.
+    fn nickname_of_len(len: usize) -> Nickname {
+        Nickname::try_new(&"z".repeat(len)).expect("a nickname of 1 to 32 characters")
     }
 
     /// One row of a page with its comma: `["<64 hex>",18446744073709551615,"<64 hex>"],`, 157 bytes.
@@ -3486,7 +3482,7 @@ mod tests {
     #[test]
     fn a_worst_shape_page_frame_is_the_probe_plus_its_rows_exactly() {
         let mesh = MeshId::from("test");
-        let nickname = nickname_of_emoji_and_ascii(9, 0);
+        let nickname = nickname_of_len(9);
         let overhead = super::page_frame_overhead(&mesh, &nickname);
         let sorted: Vec<DigestEntry> = (0..999u64 * 16 + 2)
             .map(|index| {
@@ -3526,13 +3522,13 @@ mod tests {
 
     /// The largest local draft that the cap takes, on each channel, with a nickname of 32 emoji
     /// (the worst per-character byte cost a nickname can hold, see
-    /// [`nickname_of_emoji_and_ascii`]), is a signed channel event that serializes. The cap is the
+    /// [`nickname_of_len`]), is a signed channel event that serializes. The cap is the
     /// limit of the body, so a frame that does not serialize at the cap is a draft that the store
     /// took and the wire refuses.
     #[test]
     fn a_draft_at_the_cap_serializes_on_both_channels_with_the_worst_nickname() {
         let mesh = MeshId::from("test");
-        let nickname = nickname_of_emoji_and_ascii(32, 0);
+        let nickname = nickname_of_len(32);
         for channel in [Channel::Meta, Channel::State] {
             let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(1), 256, 5);
             let draft_of = |len: usize| {
@@ -3568,61 +3564,6 @@ mod tests {
         }
     }
 
-    /// Every page of both channels fits one frame at every mix of emoji and ascii characters in a
-    /// nickname: the sweep exercises every ratio of the two byte widths a nickname can hold, at
-    /// both mesh ids, so the overhead probe is shown to generalize beyond the pure-emoji worst case.
-    #[test]
-    fn every_page_on_both_channels_fits_for_every_nickname_byte_shape() {
-        let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(1), 256, 5);
-        let meshes = [MeshId::from("test"), longest_mesh_id()];
-        for mesh in &meshes {
-            for ascii in 0..=32 {
-                let nickname = nickname_of_emoji_and_ascii(32 - ascii, ascii);
-                let page_overhead = super::page_frame_overhead(mesh, &nickname);
-                for channel in [Channel::Meta, Channel::State] {
-                    let mut store = SliceStore::new(
-                        channel,
-                        limits,
-                        super::frame_overhead(channel, mesh, &nickname),
-                    )
-                    .with_page_overhead(page_overhead);
-                    for index in 0..256 {
-                        let body = json!({"version": u64::MAX, "value": {"n": index}});
-                        apply(
-                            &mut store,
-                            &frame_on(many_key(index), &body.to_string(), channel),
-                        );
-                    }
-                    for page in store.pages() {
-                        let size = slice_page_frame(page, channel, mesh, &nickname);
-                        assert!(
-                            size.as_ref().is_ok_and(|size| *size <= MAX_MESSAGE_SIZE),
-                            "a page on {channel:?} with {ascii} ascii chars in the nickname is refused: {size:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// A nickname of exactly `bytes` bytes, from 1- to 4-byte characters, within the 32-character limit.
-    fn nickname_of_bytes(bytes: usize) -> Nickname {
-        let mut text = String::new();
-        let mut left = bytes;
-        while left > 0 {
-            let size = left.min(4);
-            let ch = match size {
-                4 => '\u{1F600}',
-                3 => '\u{4E2D}',
-                2 => '\u{00E9}',
-                _ => 'n',
-            };
-            text.push(ch);
-            left -= ch.len_utf8();
-        }
-        Nickname::try_new(&text).expect("a nickname of 1 to 32 characters")
-    }
-
     /// The bytes of the signed `SlicePage` frame of `page` on `channel`, at `mesh` and `nickname`.
     fn slice_page_frame(
         page: DigestPage,
@@ -3643,13 +3584,11 @@ mod tests {
             .map(|frame| frame.into_bytes().len())
     }
 
-    /// Every page of both channels fits one frame at every nickname length from 1 to 128 bytes, at the
-    /// 62-byte fixture mesh id and at the 511-byte longest mesh id. The store holds 256 authors, so its
-    /// pages reach two index digits.
-    /// A store that no probe sized still leaves room for a page of the worst nickname, at both mesh ids.
+    /// A store that no probe sized still leaves room for a page of the worst (longest) nickname,
+    /// at both the fixture and the longest real mesh id.
     #[test]
     fn the_default_page_overhead_covers_the_probe_at_the_worst_nickname() {
-        let nickname = nickname_of_emoji_and_ascii(32, 0);
+        let nickname = nickname_of_len(32);
         for mesh in [MeshId::from("test"), longest_mesh_id()] {
             let probe = super::page_frame_overhead(&mesh, &nickname);
             let default =
@@ -3661,13 +3600,16 @@ mod tests {
         }
     }
 
+    /// Every page of both channels fits one frame at every nickname length from 1 to 32
+    /// characters, at the 62-byte fixture mesh id and at the 511-byte longest mesh id. The store
+    /// holds 256 authors, so its pages reach two index digits.
     #[test]
     fn every_page_on_both_channels_fits_at_every_nickname_length() {
         let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(1), 256, 5);
         let meshes = [MeshId::from("test"), longest_mesh_id()];
         for mesh in &meshes {
-            for bytes in 1..=MAX_NICKNAME_LEN {
-                let nickname = nickname_of_bytes(bytes);
+            for len in 1..=MAX_NICKNAME_LEN {
+                let nickname = nickname_of_len(len);
                 let page_overhead = super::page_frame_overhead(mesh, &nickname);
                 for channel in [Channel::Meta, Channel::State] {
                     let mut store = SliceStore::new(
@@ -3685,7 +3627,7 @@ mod tests {
                         let size = slice_page_frame(page, channel, mesh, &nickname);
                         assert!(
                             size.as_ref().is_ok_and(|size| *size <= MAX_MESSAGE_SIZE),
-                            "a page on {channel:?} at a {bytes} B nickname is refused: {size:?}"
+                            "a page on {channel:?} at a {len}-character nickname is refused: {size:?}"
                         );
                     }
                 }
@@ -3991,7 +3933,7 @@ mod tests {
     fn the_worst_case_overhead_covers_the_longest_mesh_id_and_nickname() {
         let short = MeshId::from("test");
         let long = longest_mesh_id();
-        let nickname = Nickname::from(&*"\u{1F600}".repeat(32));
+        let nickname = nickname_of_len(32);
         let probe_short = probe_overhead(&short, &nickname);
         let probe_long = probe_overhead(&long, &nickname);
         assert_eq!(

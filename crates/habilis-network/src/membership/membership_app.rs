@@ -1831,7 +1831,7 @@ mod tests {
     use std::iter;
     #[cfg(feature = "host")]
     use tokio::sync::oneshot;
-    /// The longest nickname there is: 32 four-byte scalars.
+    /// The longest nickname there is: 32 ASCII characters.
     fn widest_nick(seed: char) -> Nickname {
         let text: String = iter::repeat_n(seed, 32).collect();
         Nickname::try_new(&text).expect("32 scalars")
@@ -1857,7 +1857,7 @@ mod tests {
     fn signed_len(text: &str) -> usize {
         Message::new_app(
             &long_mesh(),
-            &widest_nick('\u{1F980}'),
+            &widest_nick('z'),
             AppFrameParams::new(
                 AppTag::try_new(MSG_TAG).expect("a valid app tag"),
                 Some(AuthorKey::from_bytes([0xab; 32])),
