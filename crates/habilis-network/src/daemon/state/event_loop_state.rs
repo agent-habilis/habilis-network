@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, EndpointId};
+use n0_future::time::Instant as TokioInstant;
 
 use super::proof_exchange::ProofExchange;
 use crate::chunk_fetch::{ChunkServeBudget, Fetches};
@@ -45,9 +46,9 @@ use habilis_network_protocol::ContentHash;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
-    KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,
-    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNPROVEN_ROSTER_CAP,
-    UNSUPPORTED_VERSION_CAP,
+    KNOWN_ENDPOINTS_CAP, LANE_WANTED, NEWCOMER_FLOOD_INTERVAL, PENDING_OUTBOUND_CAP, QUIET_CAP,
+    REASSEMBLED_GROUPS_CAP, RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED,
+    UNPROVEN_ROSTER_CAP, UNSUPPORTED_VERSION_CAP,
 };
 
 use crate::gossip::lan;
@@ -641,6 +642,18 @@ pub struct EventLoopState {
     /// `broadcast_peer_info`; read by the `joined` and `NeighborUp` re-flood gates and by the
     /// periodic refresh.
     pub(crate) peerinfo_flood: Option<PeerInfoFlood>,
+    /// The last flood of our `PeerInfo` a newcomer's first sighting caused, kept separate from
+    /// `peerinfo_flood` (any cause): at most one such flood per `RELINK_COOLDOWN` window, since
+    /// one flood is a broadcast that already serves every newcomer of the same window. Stamped
+    /// by [`Self::note_newcomer_flood`]; read by `joined_refloods_peerinfo`'s newcomer branch
+    /// (review round 2, R7).
+    pub(crate) last_newcomer_flood: Option<Instant>,
+    /// When a held-back newcomer flood (see [`Latch::NewcomerPeerInfoDeferred`]) is due:
+    /// `last_newcomer_flood + NEWCOMER_FLOOD_INTERVAL` at the moment it was deferred. The event
+    /// loop's own `select!` sleeps on this directly (`sleep_until_opt`), rather than on a
+    /// periodic tick, so a held-back newcomer never waits longer than the interval itself for
+    /// its trailing flood. `None` while nothing is deferred (review round 2, R7).
+    pub(crate) newcomer_flood_deadline: Option<TokioInstant>,
     /// The latches that this member has set and not yet cleared, see [`Latch`].
     pub(crate) latches: BTreeSet<Latch>,
     /// The address our last `PeerInfo` carried. `None` until the first flood.
@@ -1133,6 +1146,8 @@ impl EventLoopState {
             peer_info_proof: None,
             relink: Cooldown::new(RELINK_COOLDOWN),
             peerinfo_flood: None,
+            last_newcomer_flood: None,
+            newcomer_flood_deadline: None,
             latches: BTreeSet::new(),
             last_flooded_addr: None,
             below_target_since: None,
@@ -1732,17 +1747,76 @@ impl EventLoopState {
         now.duration_since(flood.at) >= period
     }
 
-    /// Whether a `joined` received at `now` re-floods our `PeerInfo`. A first
-    /// sighting (`joined_new`) always does: the newcomer linked to the
-    /// rendezvous, so no `NeighborUp` on this loop will send it our address.
-    /// A re-announce does only once per window since any flood: one newcomer
-    /// makes every member re-announce, and a per-trigger key would let each
-    /// member flood once per re-announce it hears (N²).
+    /// Whether a `joined` received at `now` re-floods our `PeerInfo` at once. A first sighting
+    /// (`joined_new`) and a re-announce are throttled by two separate windows, since the two
+    /// have different causes:
+    ///
+    /// - A first sighting means the newcomer linked to the rendezvous, so no `NeighborUp` on
+    ///   this loop will send it our address, and no other newcomer's flood of the same burst
+    ///   helps it either. But one flood is a broadcast: it already serves every newcomer of the
+    ///   same window, so a first sighting floods at once only when no newcomer-caused flood has
+    ///   gone out this window; otherwise it defers one, paid once the window ends (review round
+    ///   2, R7 — see [`Self::defer_newcomer_peerinfo`]), so no newcomer is missed.
+    /// - A re-announce floods only once per window since any flood, whatever caused it: one
+    ///   newcomer makes every member re-announce, and a per-trigger key would let each member
+    ///   flood once per re-announce it hears (N²).
     pub(crate) fn joined_refloods_peerinfo(&self, joined_new: bool, now: Instant) -> bool {
-        joined_new
-            || self
-                .peerinfo_flood
+        if joined_new {
+            self.last_newcomer_flood
+                .is_none_or(|at| now.duration_since(at) >= NEWCOMER_FLOOD_INTERVAL)
+        } else {
+            self.peerinfo_flood
                 .is_none_or(|flood| now.duration_since(flood.at) >= RELINK_COOLDOWN)
+        }
+    }
+
+    /// Record a `PeerInfo` flood that a newcomer's first sighting caused, at `now`.
+    pub(crate) fn note_newcomer_flood(&mut self, now: Instant) {
+        self.last_newcomer_flood = Some(now);
+    }
+
+    /// Remember that a newcomer's first sighting wanted to flood our `PeerInfo` but was held
+    /// back by the newcomer-flood window, at `now`: paid once the window ends (see
+    /// [`Self::take_deferred_newcomer_peerinfo`]), so the newcomer is not missed. Sets
+    /// [`Self::newcomer_flood_deadline`] to the moment the window ends, for the event loop's own
+    /// `select!` to sleep on directly, rather than wait for a periodic tick.
+    pub(crate) fn defer_newcomer_peerinfo(&mut self, now: Instant) {
+        self.latches.insert(Latch::NewcomerPeerInfoDeferred);
+        let elapsed = self
+            .last_newcomer_flood
+            .map_or(Duration::ZERO, |at| now.duration_since(at));
+        let remaining = NEWCOMER_FLOOD_INTERVAL.saturating_sub(elapsed);
+        self.newcomer_flood_deadline = Some(TokioInstant::now() + remaining);
+    }
+
+    /// Whether a held-back newcomer flood is due at `now`: the newcomer-flood window has ended.
+    /// Taking it clears the mark and [`Self::newcomer_flood_deadline`]. Tests only: production
+    /// takes the flood through [`Self::take_newcomer_flood_fired`] instead, which the event
+    /// loop's `select!` branch itself gates on firing, not a second elapsed check.
+    #[cfg(test)]
+    pub(crate) fn take_deferred_newcomer_peerinfo(&mut self, now: Instant) -> bool {
+        let due = self.latches.contains(&Latch::NewcomerPeerInfoDeferred)
+            && self
+                .last_newcomer_flood
+                .is_none_or(|at| now.duration_since(at) >= NEWCOMER_FLOOD_INTERVAL);
+        if due {
+            self.latches.remove(&Latch::NewcomerPeerInfoDeferred);
+            self.newcomer_flood_deadline = None;
+        }
+        due
+    }
+
+    /// Whether the event loop's own `select!` branch just woke on [`Self::newcomer_flood_deadline`]:
+    /// unconditional, with no re-check against `last_newcomer_flood` on the other clock. The two
+    /// clocks ([`Instant`], real off wasm, and the `select!` branch's `TokioInstant`, pausable
+    /// off wasm) can disagree by a small scheduling margin at the exact moment the deadline
+    /// fires; re-checking elapsed time there could read "not yet due" and lose the flood rather
+    /// than merely delay it. The `TokioInstant` deadline that woke the branch is itself the sole
+    /// authority for "when" (review round 2, R7).
+    pub(crate) fn take_newcomer_flood_fired(&mut self) -> bool {
+        let fired = self.latches.remove(&Latch::NewcomerPeerInfoDeferred);
+        self.newcomer_flood_deadline = None;
+        fired
     }
 
     /// Drop `nick`'s dial hint and, with it, the path verdict keyed on that

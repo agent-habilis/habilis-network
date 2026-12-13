@@ -290,6 +290,14 @@ pub(crate) async fn handle_presence(
         if state.joined_refloods_peerinfo(update.joined_new, now) {
             gossip::broadcast_peer_info(state, context).await;
             state.last_sent_at = now;
+            if update.joined_new {
+                state.note_newcomer_flood(now);
+            }
+        } else if update.joined_new {
+            // One flood already serves every newcomer of this window; this one is owed a
+            // trailing flood once the window ends, paid by the event loop's own `select!`
+            // branch that sleeps on `EventLoopState::newcomer_flood_deadline` (R7).
+            state.defer_newcomer_peerinfo(now);
         }
         // Suppress "has joined" when we already printed "came back" from the quiet check, or
         // when this `joined` predates our own join (relayed backlog). Gated on `surfaced`: a

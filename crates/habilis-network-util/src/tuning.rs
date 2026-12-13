@@ -894,6 +894,12 @@ pub const UNSUPPORTED_VERSION_CAP: usize = 16;
 /// still maintains links independently — this only throttles *our* piling-on.
 pub const RELINK_COOLDOWN: Duration = Duration::from_secs(10);
 
+/// Minimum gap between two `PeerInfo` floods that a newcomer's first sighting causes, kept
+/// separate from and far shorter than [`RELINK_COOLDOWN`]: one flood already serves every
+/// newcomer of the window, but an honest burst (several peers joining at once) must not make
+/// the later ones wait `RELINK_COOLDOWN`'s 10 s for their dial hint (review round 2, R7).
+pub const NEWCOMER_FLOOD_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How long after a proven pair loses its gossip link it is grafted again, before the
 /// jitter of 30 %. The heal tick would take 10 to 15 s. The relink cooldown above paces a pair
 /// that flaps. Both ends of a pair plan it, so the two grafts can cross: the tie-break of the

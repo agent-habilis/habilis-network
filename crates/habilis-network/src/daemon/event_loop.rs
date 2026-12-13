@@ -719,6 +719,19 @@ async fn alive_arm(
     }
 }
 
+/// Pay a newcomer flood (R7) that [`EventLoopState::defer_newcomer_peerinfo`] held back: the
+/// `select!` arm that sleeps on `newcomer_flood_deadline` calls this the moment the deadline is
+/// reached, rather than waiting for a periodic tick, so a held-back newcomer never waits longer
+/// than the newcomer-flood interval itself.
+async fn newcomer_flood_arm(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    if state.take_newcomer_flood_fired() {
+        gossip::broadcast_peer_info(state, context).await;
+        let now = Instant::now();
+        state.last_sent_at = now;
+        state.note_newcomer_flood(now);
+    }
+}
+
 /// The backfill tick: note the gap, then send the backfill that a newcomer is still owed. Loss
 /// repair is not back yet, so the tick does not repair a lost frame.
 async fn backfill_arm(
@@ -1917,6 +1930,12 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            // A newcomer's first sighting deferred its trailing flood (R7): pay it the moment
+            // the newcomer-flood interval ends, not at the next periodic tick (30 s away).
+            () = sleep_until_opt(lp.state.newcomer_flood_deadline) => {
+                let context = lp.parts.handler_ctx(&lp.sender);
+                newcomer_flood_arm(&mut lp.state, &context).await;
+            }
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
                 Some(message) => { lp.ipc(message).await; },
@@ -3104,6 +3123,19 @@ mod rung_arm_tests {
     use crate::protocol::meshes::Lookup;
     use crate::{embed, membership};
 
+    use super::{Endpoint, HandlerCtx, MeshSender, newcomer_flood_arm, sleep_until_opt};
+    use crate::daemon::state::EventLoopState;
+    use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+    use crate::lifecycle::{PresenceEvent, handle_presence, observe};
+    use crate::lookup::{add_peer_addr, address_book};
+    use crate::protocol::identity::Identity;
+    use crate::protocol::messages::Authored;
+    use crate::protocol::{MeshId, Message, Nickname, PresenceSubtype};
+    use crate::testing::{endpoint_id, fresh_state, nick};
+    use iroh_gossip::net::Gossip;
+    use iroh_gossip::proto;
+    use n0_future::StreamExt;
+
     fn rung_of(host: &str) -> RelayUrl {
         format!("https://{host}.example/")
             .parse()
@@ -3186,6 +3218,200 @@ mod rung_arm_tests {
                 rungs.contains(&first),
                 "the loop skipped the first of 2 decisions that were in the channel (or a `Moved` decision no longer merges into the book): {rungs:?}"
             );
+        });
+    }
+
+    struct InertApp;
+
+    #[async_trait::async_trait]
+    impl NodeApp for InertApp {
+        fn classify(&self, _message: &Authored) -> AppClass {
+            AppClass::BEAT.union(AppClass::VALID)
+        }
+
+        async fn on_app_frame(
+            &mut self,
+            _frame: InboundApp<'_>,
+            _state: &mut EventLoopState,
+            _ctx: &HandlerCtx<'_>,
+        ) -> bool {
+            false
+        }
+    }
+
+    /// A bare gossip endpoint with no discovery of its own, same shape as
+    /// `tests/security_assessment.rs`'s `bare_gossip_node`.
+    async fn bare_gossip_node() -> (Gossip, Endpoint) {
+        use iroh::endpoint::presets;
+        use iroh::protocol::Router;
+        use iroh_gossip::net::GOSSIP_ALPN;
+        use std::mem::forget;
+
+        let secret = iroh::SecretKey::generate();
+        let builder = Endpoint::builder(presets::Minimal).secret_key(secret);
+        let endpoint = builder.bind().await.expect("bind a loopback endpoint");
+        let _book = address_book(&endpoint);
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let router_builder = Router::builder(endpoint.clone());
+        let router = router_builder.accept(GOSSIP_ALPN, gossip.clone()).spawn();
+        forget(router);
+        (gossip, endpoint)
+    }
+
+    /// The node under test (its endpoint, sender and `HandlerCtx` pieces), with a real gossip
+    /// neighbor joined on the same topic, so the topic stays live for the whole test: a bare
+    /// topic with no neighbor tears its own gossip task down well inside the newcomer-flood
+    /// interval, which review round 2, R7's real-select!-branch test needs to outlast.
+    async fn watched_node_harness() -> (Endpoint, MeshSender, MeshId, Nickname, Identity) {
+        let (gossip, endpoint) = bare_gossip_node().await;
+        let (neighbor_gossip, neighbor_endpoint) = bare_gossip_node().await;
+        add_peer_addr(&address_book(&endpoint), neighbor_endpoint.addr());
+
+        let topic_id = proto::TopicId::from_bytes([8u8; 32]);
+        let topic = gossip
+            .subscribe(topic_id, vec![neighbor_endpoint.id()])
+            .await
+            .expect("subscribe with the neighbor's id");
+        let neighbor_topic = neighbor_gossip
+            .subscribe(topic_id, vec![])
+            .await
+            .expect("the neighbor opens its own topic");
+        let (gossip_sender, mut gossip_receiver) = topic.split();
+        let (_neighbor_send, mut neighbor_recv) = neighbor_topic.split();
+        gossip_receiver
+            .joined()
+            .await
+            .expect("the node under test joins its neighbor");
+        neighbor_recv
+            .joined()
+            .await
+            .expect("the neighbor joins the node under test");
+        // Keeps the neighbor's own receiver draining for the life of the test, so its inbound
+        // queue never backs up and its half of the link stays live.
+        tokio::spawn(async move { while neighbor_recv.next().await.is_some() {} });
+        tokio::spawn(async move { while gossip_receiver.next().await.is_some() {} });
+
+        let sender = MeshSender::new(gossip_sender);
+        (
+            endpoint,
+            sender,
+            MeshId::from("test"),
+            nick("us"),
+            Identity::generate(),
+        )
+    }
+
+    /// Review round 2, R7: the `select!` branch that sleeps on `newcomer_flood_deadline`, driven
+    /// for real (a real ~1 s wait, not a paused clock — the gate's own elapsed check and the
+    /// deadline sleep read 2 independent clocks off wasm, so a paused one would not move the
+    /// other). 2 first sights inside 1 newcomer-flood interval: the first floods at once, the
+    /// second is deferred, and exactly 1 trailing flood pays it at the deadline, no more.
+    #[test]
+    fn two_newcomers_inside_one_interval_flood_peerinfo_at_once_then_once_more_at_the_deadline() {
+        use crate::gossip::event::SilentSink;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (endpoint, sender, mesh, us, identity) = watched_node_harness().await;
+            let sink = SilentSink;
+            let context = HandlerCtx {
+                sender: &sender,
+                endpoint: &endpoint,
+                mesh: &mesh,
+                author: &us,
+                identity: &identity,
+                our_pubkey: identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: endpoint_id(9),
+                external_msg_tx: None,
+                sink: &sink,
+            };
+            let mut state = fresh_state();
+            let mut app = InertApp;
+
+            let joined_once = |name: &'static str| {
+                Message::new_joined(&mesh, &nick(name)).sign(&Identity::generate())
+            };
+            let joined_a = joined_once("swift-cedar");
+            let observed_a = observe(&joined_a, &mut state, &context);
+            handle_presence(
+                PresenceEvent {
+                    message: &joined_a,
+                    subtype: PresenceSubtype::Joined,
+                    update: &observed_a.update,
+                    surfaceable: observed_a.surfaceable,
+                },
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+            assert_eq!(
+                sender.broadcast_frames().len(),
+                1,
+                "the first newcomer of the burst floods PeerInfo at once"
+            );
+
+            let joined_b = joined_once("lost-heron");
+            let observed_b = observe(&joined_b, &mut state, &context);
+            handle_presence(
+                PresenceEvent {
+                    message: &joined_b,
+                    subtype: PresenceSubtype::Joined,
+                    update: &observed_b.update,
+                    surfaceable: observed_b.surfaceable,
+                },
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+            assert_eq!(
+                sender.broadcast_frames().len(),
+                1,
+                "a second newcomer inside the interval does not flood again at once"
+            );
+            assert!(
+                state.newcomer_flood_deadline.is_some(),
+                "the second newcomer's flood is still owed, pending the deadline"
+            );
+
+            // The real `select!` branch's own wait: the deadline is ~1 s away, on the
+            // pausable `TokioInstant` clock; `last_newcomer_flood`'s elapsed check (the other
+            // clock) is what could, by a small margin, disagree about "due" at the exact moment
+            // this fires. A timeout longer than the interval, not a paused clock, proves the
+            // real wiring.
+            let fired = tokio::select! {
+                () = sleep_until_opt(state.newcomer_flood_deadline) => true,
+                () = time::sleep(Duration::from_secs(3)) => false,
+            };
+            assert!(
+                fired,
+                "the trailing flood never reached its deadline inside 3 s"
+            );
+
+            // The arm that fires pays the flood unconditionally (no second time check): the
+            // `TokioInstant` deadline that woke it is the sole authority for "when", so the
+            // 1 flood this held back is taken here, not lost to the other clock's elapsed
+            // check (review round 2, R7).
+            newcomer_flood_arm(&mut state, &context).await;
+            assert_eq!(
+                sender.broadcast_frames().len(),
+                2,
+                "exactly 1 trailing flood pays the deferred newcomer, not more"
+            );
+            assert!(
+                state.newcomer_flood_deadline.is_none(),
+                "taking the trailing flood clears the deadline"
+            );
+
+            time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                sender.broadcast_frames().len(),
+                2,
+                "no further flood follows the trailing one"
+            );
+
+            endpoint.close().await;
         });
     }
 }

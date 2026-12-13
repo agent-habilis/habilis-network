@@ -807,7 +807,9 @@ mod tests {
         );
     }
     use crate::util::clock::Instant;
-    use crate::util::tuning::{KNOWN_ENDPOINTS_CAP, QUIET_CAP, RELINK_COOLDOWN};
+    use crate::util::tuning::{
+        KNOWN_ENDPOINTS_CAP, NEWCOMER_FLOOD_INTERVAL, QUIET_CAP, RELINK_COOLDOWN,
+    };
     use n0_future::time::Instant as TokioInstant;
 
     use crate::protocol::messages;
@@ -3504,6 +3506,54 @@ mod tests {
         assert!(
             state.joined_refloods_peerinfo(false, later),
             "a joined that is not new still re-floods once the window is open"
+        );
+    }
+
+    /// Review round 2, R7: a newcomer's first sighting has its own, separate once-per-window
+    /// limit, so a burst of 500 distinct newcomers floods our `PeerInfo` at most twice — once at
+    /// once for the first, once as the trailing flood the rest were deferred to — never once
+    /// per newcomer.
+    #[test]
+    fn five_hundred_newcomers_in_one_burst_flood_peerinfo_at_most_twice() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut state = fresh_state();
+
+        let mut floods = 0;
+        for index in 0..500u64 {
+            let now = start + Duration::from_micros(index);
+            if state.joined_refloods_peerinfo(true, now) {
+                state.peerinfo_flood = Some(PeerInfoFlood::at(now));
+                state.note_newcomer_flood(now);
+                floods += 1;
+            } else {
+                state.defer_newcomer_peerinfo(now);
+            }
+        }
+        assert_eq!(floods, 1, "the first newcomer of the burst floods at once");
+
+        // The trailing flood is not due before the newcomer-flood interval ends.
+        let before_interval = (start + NEWCOMER_FLOOD_INTERVAL)
+            .checked_sub(Duration::from_millis(1))
+            .expect("1ms before the interval does not underflow");
+        assert!(
+            !state.take_deferred_newcomer_peerinfo(before_interval),
+            "the trailing flood is not due before the newcomer-flood interval ends"
+        );
+
+        // The trailing flood is paid once the newcomer-flood interval ends, as the next alive
+        // tick would pay it.
+        let after_interval = start + NEWCOMER_FLOOD_INTERVAL + Duration::from_millis(1);
+        assert!(
+            state.take_deferred_newcomer_peerinfo(after_interval),
+            "the trailing flood is sent once the newcomer-flood interval ends"
+        );
+        state.peerinfo_flood = Some(PeerInfoFlood::at(after_interval));
+        state.note_newcomer_flood(after_interval);
+        floods += 1;
+        assert_eq!(
+            floods, 2,
+            "at most 2 floods for 500 newcomers in one burst: 1 at once, 1 trailing"
         );
     }
 
