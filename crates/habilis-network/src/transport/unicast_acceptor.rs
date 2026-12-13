@@ -24,7 +24,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::protocol::{MeshId, Message};
+use crate::protocol::{MeshId, Message, SymmetricKey};
 use crate::transport::ceiling::EXTRA_IDLE;
 use crate::util::consts::{MAX_HELD_FRAMES, MAX_MESSAGE_SIZE, UNPROVEN_CONNECTION_CAP};
 use crate::util::tuning::DIRECT_IDLE_BACKSTOP;
@@ -86,10 +86,12 @@ pub(crate) type MeshCheck = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 /// Builds the check [`UnicastAcceptor::set_mesh_check`] takes: whether `bytes` parse as a
 /// [`crate::protocol::Message`] with a valid signature and a valid mesh proof under `mesh`'s
-/// credential, the same two checks `gossip::recv::dispatch` makes before dedup (security
-/// assessment E7). Self-contained: this closure needs only `mesh`, which every member of the mesh
+/// credential (and `secret`, the mesh's password-derived key, on a password mesh — review round
+/// 2, R4: the id's text alone, which a directory listing publishes, must not be enough), the
+/// same checks `gossip::recv::dispatch` makes before dedup (security assessment E7).
+/// Self-contained: this closure needs only `mesh` and `secret`, which every member of the mesh
 /// already holds, never the roster.
-pub(crate) fn mesh_frame_check(mesh: MeshId) -> MeshCheck {
+pub(crate) fn mesh_frame_check(mesh: MeshId, secret: Option<SymmetricKey>) -> MeshCheck {
     // Shared: see [`MeshCheck`].
     Arc::new(move |bytes: &[u8]| {
         let Ok(message) = Message::parse(bytes) else {
@@ -98,7 +100,10 @@ pub(crate) fn mesh_frame_check(mesh: MeshId) -> MeshCheck {
         let Ok((verified, canonical)) = message.verify_canonical() else {
             return false;
         };
-        verified.mesh == mesh.wire_tag() && verified.mesh_proof.verify(&mesh, &canonical)
+        verified.mesh == mesh.wire_tag()
+            && verified
+                .mesh_proof
+                .verify(&mesh, secret.as_ref(), &canonical)
     })
 }
 
@@ -525,7 +530,10 @@ mod tests {
     use super::super::pool::SEND_ANSWER_TIMEOUT;
     use super::{
         DIRECT_IDLE_BACKSTOP, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES, MeshCheck, PayloadPath,
-        UNCOMMITTED, UnicastAcceptor, UnicastFrame, mpsc,
+        UNCOMMITTED, UnicastAcceptor, UnicastFrame, mesh_frame_check, mpsc,
+    };
+    use crate::protocol::{
+        AppFrameParams, AppTag, Identity, MeshId, Message, MessageBody, Nickname, SymmetricKey,
     };
     use crate::transport::{SendVerdict, UnicastPool};
     use crate::util::{consts, tuning};
@@ -1920,5 +1928,34 @@ mod tests {
                 "a newcomer evicted an entry before it had its own 1 s floor to prove itself"
             );
         });
+    }
+
+    /// Review round 2, R4: `mesh_frame_check` promotes a unicast connection (and lets its frame
+    /// through) on a proof derived from the mesh id's text alone, which a directory listing
+    /// publishes (`directory/listing.rs`). An outsider with no knowledge of a password mesh's
+    /// password at all, only the public id, must not pass the same check a real member does.
+    #[test]
+    fn r4_a_proof_built_from_the_public_id_alone_does_not_pass_the_check_on_a_password_mesh() {
+        let mesh = MeshId::from("a-password-mesh");
+        let secret = SymmetricKey::from([9u8; 32]);
+        let check = mesh_frame_check(mesh.clone(), Some(secret));
+        let outsider = Identity::generate();
+        let params = AppFrameParams::new(
+            AppTag::try_new("plain_tag").expect("tag"),
+            None,
+            None,
+            MessageBody::from("the id alone, no password"),
+        );
+        let frame = Message::new_app(&mesh, &Nickname::from("outsider"), params).sign(&outsider);
+        let bytes = frame.serialize().expect("serialize").into_bytes();
+
+        let passes = check(&bytes);
+        println!("R4: a proof built from the public id alone passes the check: {passes}");
+
+        assert!(
+            !passes,
+            "a frame proved only from the public mesh id, with no knowledge of the password \
+             the mesh's own credential adds, passed the unicast acceptor's promotion check"
+        );
     }
 }

@@ -190,7 +190,9 @@ pub fn app_frame<App: NodeApp + ?Sized>(
         None => params.body = seal_broadcast_body(state, &params.body)?,
         Some(_) => {}
     }
-    Ok(Message::new_app(context.mesh, context.author, params).sign(context.identity))
+    Ok(Message::new_app(context.mesh, context.author, params)
+        .mesh_secret(state.frame_mac_key())
+        .sign(context.identity))
 }
 
 /// Seal a whole broadcast body with the mesh key, as [`app_frame`] does for one frame. On a mesh

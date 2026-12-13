@@ -8,7 +8,7 @@ use habilis_network_util::unix_secs::UnixSecs;
 use crate::identity::{self, Identity};
 use crate::meshes::{MeshId, MeshProof, MeshTag};
 use crate::nickname_error::Nickname;
-use crate::{AuthorKey, ContentHash, DedupKey};
+use crate::{AuthorKey, ContentHash, DedupKey, SymmetricKey};
 
 use super::{
     AppFrameParams, Channel, MAX_MESSAGE_SIZE, MessageBody, MessageError, MessageId, MessageKind,
@@ -68,6 +68,12 @@ pub struct Message {
     /// method (`shard`, `id`, …) has run. Never serialized, and `None` once consumed or on a
     /// message read from the wire (nothing there needs to compute a proof of its own).
     pub(crate) proof_mesh: Option<MeshId>,
+    /// The mesh's password-derived secret, for [`Self::mesh_proof`] on a password mesh (review
+    /// round 2, R4): the id's text alone, which a directory listing publishes, must not be
+    /// enough to build a proof the receive gate accepts. Set by [`Self::mesh_secret`]; `None`
+    /// (the default) keeps [`MeshProof::compute`]'s id-only derivation, correct for a mesh with
+    /// no password. Never serialized, consumed by [`Self::sign`] alongside [`Self::proof_mesh`].
+    pub(crate) proof_secret: Option<SymmetricKey>,
     /// Extension escape hatch. Add experimental fields here; stable fields get promoted to top-level.
     pub ext: serde_json::Value,
 }
@@ -86,6 +92,7 @@ impl Message {
             shard: None,
             mesh_proof: MeshProof::ZERO,
             proof_mesh: Some(mesh.clone()),
+            proof_secret: None,
             ext: default_ext(),
         }
     }
@@ -377,6 +384,15 @@ impl Message {
         self
     }
 
+    /// Give [`Self::sign`] the mesh's password-derived secret, so [`Self::mesh_proof`] binds
+    /// the password a holder of the public id alone does not have (review round 2, R4). Omit
+    /// (or pass `None`) on a mesh with no password, where the id-only proof stays correct.
+    #[must_use]
+    pub fn mesh_secret(mut self, secret: Option<&SymmetricKey>) -> Self {
+        self.proof_secret = secret.cloned();
+        self
+    }
+
     /// The serialized wire size **without** the `MAX_MESSAGE_SIZE` gate, for
     /// deciding how to split a body. `serialize` is the gated counterpart.
     #[must_use]
@@ -397,7 +413,8 @@ impl Message {
         let key = identity.author_key();
         let canonical = self.canonical_with_key(Some(&key));
         if let Some(mesh) = self.proof_mesh.take() {
-            self.mesh_proof = MeshProof::compute(&mesh, &canonical);
+            let secret = self.proof_secret.take();
+            self.mesh_proof = MeshProof::compute(&mesh, secret.as_ref(), &canonical);
         }
         let signature = identity.sign(&canonical);
         self.signer = Some(Signer::new(key, signature));
@@ -514,6 +531,7 @@ impl Message {
             shard: None,
             mesh_proof: MeshProof::ZERO,
             proof_mesh: Some(mesh_id),
+            proof_secret: None,
             ext: serde_json::json!({}),
         }
     }

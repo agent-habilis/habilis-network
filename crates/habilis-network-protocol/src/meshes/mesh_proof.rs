@@ -15,6 +15,7 @@ use std::{fmt, str};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::SymmetricKey;
 use crate::identity::{decode_lower_hex_32, encode_lower_hex_32};
 
 use super::MeshId;
@@ -37,23 +38,35 @@ impl MeshProof {
     /// an unsigned or hand-built message without a credential always fails the receive gate.
     pub(crate) const ZERO: Self = Self([0u8; 32]);
 
-    /// The key this mesh's proofs are computed under: `BLAKE3::derive_key(FRAME_MAC_DOMAIN,
-    /// mesh.as_str())`. One-way and domain-separated from [`MeshId::wire_tag`]'s derivation, even
-    /// though both start from the same bytes.
-    fn key(mesh: &MeshId) -> [u8; 32] {
-        blake3::derive_key(FRAME_MAC_DOMAIN, mesh.as_str().as_bytes())
+    /// The key this mesh's proofs are computed under. With no `secret` (a mesh with no
+    /// password): `BLAKE3::derive_key(FRAME_MAC_DOMAIN, mesh.as_str())`, one-way and
+    /// domain-separated from [`MeshId::wire_tag`]'s derivation, even though both start from the
+    /// same bytes. With a `secret` (a password mesh's own per-channel frame-MAC key, review
+    /// round 2, R4): `BLAKE3::keyed_hash(secret, mesh.as_str())` — a holder of the mesh id's
+    /// text alone (a directory listing publishes it, see `directory::listing`) cannot derive
+    /// this key without the password that gives `secret`, unlike the id-only derivation above.
+    fn key(mesh: &MeshId, secret: Option<&SymmetricKey>) -> [u8; 32] {
+        match secret {
+            Some(secret) => {
+                *blake3::keyed_hash(secret.as_bytes(), mesh.as_str().as_bytes()).as_bytes()
+            }
+            None => blake3::derive_key(FRAME_MAC_DOMAIN, mesh.as_str().as_bytes()),
+        }
     }
 
-    /// The proof for `canonical` (a message's canonical bytes) under `mesh`'s credential.
+    /// The proof for `canonical` (a message's canonical bytes) under `mesh`'s credential, and
+    /// `secret` when `mesh` is a password mesh (its own per-channel frame-MAC key, review round
+    /// 2, R4).
     #[must_use]
-    pub(crate) fn compute(mesh: &MeshId, canonical: &[u8]) -> Self {
-        Self(*blake3::keyed_hash(&Self::key(mesh), canonical).as_bytes())
+    pub(crate) fn compute(mesh: &MeshId, secret: Option<&SymmetricKey>, canonical: &[u8]) -> Self {
+        Self(*blake3::keyed_hash(&Self::key(mesh, secret), canonical).as_bytes())
     }
 
-    /// Whether `canonical` was proved under `mesh`'s credential: recomputes the MAC and compares.
+    /// Whether `canonical` was proved under `mesh`'s credential (and `secret`, for a password
+    /// mesh): recomputes the MAC and compares.
     #[must_use]
-    pub fn verify(&self, mesh: &MeshId, canonical: &[u8]) -> bool {
-        *self == Self::compute(mesh, canonical)
+    pub fn verify(&self, mesh: &MeshId, secret: Option<&SymmetricKey>, canonical: &[u8]) -> bool {
+        *self == Self::compute(mesh, secret, canonical)
     }
 }
 
@@ -86,13 +99,14 @@ impl<'de> Deserialize<'de> for MeshProof {
 #[cfg(test)]
 mod tests {
     use super::{MeshId, MeshProof};
+    use crate::SymmetricKey;
 
     #[test]
     fn the_same_inputs_always_derive_the_same_proof() {
         let mesh = MeshId::from("a-mesh-id");
         assert_eq!(
-            MeshProof::compute(&mesh, b"canonical"),
-            MeshProof::compute(&mesh, b"canonical"),
+            MeshProof::compute(&mesh, None, b"canonical"),
+            MeshProof::compute(&mesh, None, b"canonical"),
             "the derivation is deterministic"
         );
     }
@@ -102,8 +116,8 @@ mod tests {
         let one = MeshId::from("mesh-one");
         let other = MeshId::from("mesh-two");
         assert_ne!(
-            MeshProof::compute(&one, b"canonical"),
-            MeshProof::compute(&other, b"canonical"),
+            MeshProof::compute(&one, None, b"canonical"),
+            MeshProof::compute(&other, None, b"canonical"),
             "different mesh credentials give different proofs for the same bytes"
         );
     }
@@ -112,8 +126,8 @@ mod tests {
     fn two_different_canonical_bytes_derive_two_different_proofs() {
         let mesh = MeshId::from("a-mesh-id");
         assert_ne!(
-            MeshProof::compute(&mesh, b"first"),
-            MeshProof::compute(&mesh, b"second"),
+            MeshProof::compute(&mesh, None, b"first"),
+            MeshProof::compute(&mesh, None, b"second"),
             "different canonical bytes give different proofs under the same mesh"
         );
     }
@@ -122,17 +136,17 @@ mod tests {
     fn a_proof_verifies_only_under_its_own_mesh_and_bytes() {
         let mesh = MeshId::from("a-mesh-id");
         let other = MeshId::from("another-mesh-id");
-        let proof = MeshProof::compute(&mesh, b"canonical");
+        let proof = MeshProof::compute(&mesh, None, b"canonical");
         assert!(
-            proof.verify(&mesh, b"canonical"),
+            proof.verify(&mesh, None, b"canonical"),
             "verifies under its own inputs"
         );
         assert!(
-            !proof.verify(&other, b"canonical"),
+            !proof.verify(&other, None, b"canonical"),
             "does not verify under a different mesh"
         );
         assert!(
-            !proof.verify(&mesh, b"tampered"),
+            !proof.verify(&mesh, None, b"tampered"),
             "does not verify under different bytes"
         );
     }
@@ -141,7 +155,7 @@ mod tests {
     fn the_frame_mac_domain_differs_from_the_wire_tag_domain() {
         let mesh = MeshId::from("a-mesh-id");
         assert_ne!(
-            &MeshProof::key(&mesh),
+            &MeshProof::key(&mesh, None),
             mesh.wire_tag().as_bytes(),
             "the frame-mac key must never coincide with the wire tag"
         );
@@ -151,8 +165,37 @@ mod tests {
     fn the_zero_proof_never_verifies() {
         let mesh = MeshId::from("a-mesh-id");
         assert!(
-            !MeshProof::ZERO.verify(&mesh, b"anything"),
+            !MeshProof::ZERO.verify(&mesh, None, b"anything"),
             "the placeholder is never mistaken for a real proof"
+        );
+    }
+
+    /// Review round 2, R4: a proof computed with no secret (the id's text alone, what a
+    /// directory listing publishes) must not verify under a secret — the whole point of giving
+    /// a password mesh its own secret-keyed proof.
+    #[test]
+    fn a_proof_with_no_secret_does_not_verify_under_a_secret() {
+        let mesh = MeshId::from("a-password-mesh");
+        let secret = SymmetricKey::from([9u8; 32]);
+        let proof = MeshProof::compute(&mesh, None, b"canonical");
+        assert!(
+            !proof.verify(&mesh, Some(&secret), b"canonical"),
+            "a proof built from the mesh id alone verified under a secret the id alone does \
+             not give"
+        );
+    }
+
+    /// Review round 2, R4: 2 different secrets under the same mesh id give 2 different proofs,
+    /// so knowing the id is not enough to forge a password mesh's own proof.
+    #[test]
+    fn two_different_secrets_derive_two_different_proofs_under_the_same_mesh() {
+        let mesh = MeshId::from("a-password-mesh");
+        let one = SymmetricKey::from([1u8; 32]);
+        let other = SymmetricKey::from([2u8; 32]);
+        assert_ne!(
+            MeshProof::compute(&mesh, Some(&one), b"canonical"),
+            MeshProof::compute(&mesh, Some(&other), b"canonical"),
+            "different secrets under the same mesh id give different proofs"
         );
     }
 }

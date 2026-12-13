@@ -582,6 +582,10 @@ fn note_repeat(state: &mut EventLoopState, shape: &FrameShape<'_>) {
     state.idle.wire_in.note_dup(shape, arrival);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the mesh proof gate's extra secret parameter (review round 2, R4) put it 3 lines over"
+)]
 pub(crate) async fn ingest_from(
     frame: Bytes,
     state: &mut EventLoopState,
@@ -635,7 +639,10 @@ pub(crate) async fn ingest_from(
     // copy it, verbatim, into a frame of their own, signed with their own key. `mesh_proof` is a
     // keyed MAC over these same canonical bytes, under a key only a holder of the real `MeshId`
     // can derive: a copied tag alone can never reproduce it for *this* frame's content.
-    if !verified.mesh_proof.verify(context.mesh, &canonical) {
+    if !verified
+        .mesh_proof
+        .verify(context.mesh, state.frame_mac_key(), &canonical)
+    {
         tracing::warn!(target: "habilis_network::gossip", author = %verified.author, "dropping message with no valid proof of the mesh credential");
         return;
     }
@@ -874,7 +881,11 @@ fn page_request_answer(
     let Ok(body) = MessageBody::try_new("{}") else {
         return None;
     };
-    Some(Message::new_frame(mesh, own, kind, body).sign(&state.identity))
+    Some(
+        Message::new_frame(mesh, own, kind, body)
+            .mesh_secret(state.frame_mac_key())
+            .sign(&state.identity),
+    )
 }
 
 /// Sends the slice frames that answer a pull, on the connection that the pull came on.

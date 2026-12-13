@@ -84,6 +84,7 @@ impl TryFrom<WireIn> for Message {
             shard: wire.shard,
             mesh_proof: wire.mesh_proof,
             proof_mesh: None,
+            proof_secret: None,
             ext: wire.ext,
         })
     }

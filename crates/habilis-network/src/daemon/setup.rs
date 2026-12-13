@@ -1729,7 +1729,10 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     // Security assessment E7: the acceptor is built before the mesh id is known, so its mesh
     // check is set here instead. A connection accepted in the gap before this call stays
     // unproven until its grace runs out; a real member's retry finds the check in place.
-    unicast_acceptor.set_mesh_check(transport::mesh_frame_check(mesh_id.clone()));
+    unicast_acceptor.set_mesh_check(transport::mesh_frame_check(
+        mesh_id.clone(),
+        mesh_key.clone(),
+    ));
     // Read out of `build` before anything below moves what it borrows
     // (`author`, `sink`, `rung_tx`).
 

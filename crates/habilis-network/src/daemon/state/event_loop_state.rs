@@ -1016,6 +1016,12 @@ pub struct EventLoopState {
     /// mesh, `derive_secret(mesh_key, "broadcast")` — domain-separated from
     /// the state/meta doc keys. `None` ⇒ chat stays plaintext. Wiped on drop.
     pub(crate) broadcast_key: Option<SymmetricKey>,
+    /// Symmetric key for a frame's [`crate::protocol::meshes::MeshProof`] on a passworded mesh,
+    /// `derive_secret(mesh_key, "frame-mac")` — domain-separated from the other per-channel keys
+    /// above (review round 2, R4: the id's text alone, which a directory listing publishes,
+    /// must not be enough to build a proof the receive gate accepts). `None` ⇒ the proof stays
+    /// keyed on the id alone, correct for a mesh with no password. Wiped on drop.
+    pub(crate) frame_mac_key: Option<SymmetricKey>,
     /// Where the event loop's wakeups went since the last census.
     pub(crate) idle: IdleCounters,
 }
@@ -1106,7 +1112,8 @@ impl EventLoopState {
         } = init.secrets;
         // Per-channel keys, domain-separated from each other and from every other seed-derived
         // secret. `None` (passwordless): the docs and the broadcast chat stay plaintext.
-        let [state_key, meta_key, broadcast_key, chunk_key] = Self::channel_keys(mesh_key.as_ref());
+        let [state_key, meta_key, broadcast_key, chunk_key, frame_mac_key] =
+            Self::channel_keys(mesh_key.as_ref());
         Self {
             linked_endpoints: HashSet::new(),
             orphaned_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
@@ -1252,17 +1259,20 @@ impl EventLoopState {
             ping_round: None,
             mesh_password,
             broadcast_key,
+            frame_mac_key,
             idle: IdleCounters::default(),
         }
     }
 
-    /// The keys of the `state` channel, the `meta` channel, the broadcast chat and the chunks of a large value.
-    fn channel_keys(mesh_key: Option<&SymmetricKey>) -> [Option<SymmetricKey>; 4] {
+    /// The keys of the `state` channel, the `meta` channel, the broadcast chat, the chunks of a
+    /// large value, and a frame's mesh proof.
+    fn channel_keys(mesh_key: Option<&SymmetricKey>) -> [Option<SymmetricKey>; 5] {
         [
             b"state-doc".as_slice(),
             b"meta-doc",
             b"broadcast",
             b"chunks",
+            b"frame-mac",
         ]
         .map(|label| mesh_key.map(|key| key.derive(label)))
     }
@@ -2736,6 +2746,13 @@ impl EventLoopState {
     #[must_use]
     pub fn broadcast_key(&self) -> Option<&SymmetricKey> {
         self.broadcast_key.as_ref()
+    }
+
+    /// The Argon2id-derived key a frame's mesh proof is bound to, for a password-protected mesh
+    /// (review round 2, R4).
+    #[must_use]
+    pub fn frame_mac_key(&self) -> Option<&SymmetricKey> {
+        self.frame_mac_key.as_ref()
     }
 
     /// The raw mesh password, retained for blob-ticket keying.
