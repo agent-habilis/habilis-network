@@ -133,8 +133,8 @@ iroh-relay = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh"
 # of that: a failed DHT put is tried again in 5 s, not after one hour. n0 will
 # not point their crates at ours, so delete the fork the moment the iroh pins
 # become unnecessary and upstream has the retry.
-iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "1d28914e90fd5450d0fc5baae5d20f8ab9eec5a6" }
-iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "1d28914e90fd5450d0fc5baae5d20f8ab9eec5a6" }
+iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "c74d04f9011062d58ec3273ec8c2604f566f013a" }
+iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "c74d04f9011062d58ec3273ec8c2604f566f013a" }
 # `default-features = false` for the same reason as `iroh`: the browser leg
 # cannot carry the host-only defaults.
 #
