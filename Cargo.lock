@@ -1606,7 +1606,7 @@ dependencies = [
  "iroh-relay",
  "memchr",
  "n0-future",
- "n0-mainline",
+ "n0-mainline 0.7.2",
  "netdev",
  "parking_lot",
  "proptest",
@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "iroh-mainline-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=7297564c32018eaab2b29562370096df41c3d45e#7297564c32018eaab2b29562370096df41c3d45e"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=d0ad87b2234307971a4b8279e1ae90a347de603d#d0ad87b2234307971a4b8279e1ae90a347de603d"
 dependencies = [
  "derive_more",
  "iroh",
@@ -2413,7 +2413,7 @@ dependencies = [
  "iroh-dns",
  "n0-error",
  "n0-future",
- "n0-mainline",
+ "n0-mainline 0.8.1",
  "tokio",
  "tracing",
  "url",
@@ -2422,7 +2422,7 @@ dependencies = [
 [[package]]
 name = "iroh-mdns-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=7297564c32018eaab2b29562370096df41c3d45e#7297564c32018eaab2b29562370096df41c3d45e"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=d0ad87b2234307971a4b8279e1ae90a347de603d#d0ad87b2234307971a4b8279e1ae90a347de603d"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -2931,6 +2931,26 @@ dependencies = [
  "serde",
  "serde_bencode",
  "serde_bytes",
+ "sha1_smol",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "n0-mainline"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07057caa12abfa1c0cd0b8eb4fe80611c6f353d42b015dde1bc48994aef56d2b"
+dependencies = [
+ "crc",
+ "dyn-clone",
+ "ed25519-dalek",
+ "futures-core",
+ "hex",
+ "lru 0.19.2",
+ "n0-error",
+ "noq-udp",
+ "rand 0.10.5",
  "sha1_smol",
  "tokio",
  "tracing",
