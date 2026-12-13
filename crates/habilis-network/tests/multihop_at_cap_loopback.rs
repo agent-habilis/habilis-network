@@ -11,11 +11,9 @@
 //! through any neighbor of alice that holds the far member, so the dial must take that route and pin
 //! the peer. The test reads the first hop from the snapshot of alice and does not name it before.
 //!
-//! The first version cut the far member from the 7 other neighbors too, so that the only way was
-//! alice > hub > far and the assert could name the hub (`06ca631f`). That cut left the far member
-//! with one neighbor, and a node with a near-empty view asks for neighbors over the routes that the
-//! hub gives it: it entered the view of alice and made the try void in 1 try of 3
-//! (24 voids in 72 tries at a load of 130 to 206).
+//! The far member keeps its other links on purpose: a node with a near-empty view asks for
+//! neighbors over the routes it still has, and could enter the view of alice that way, which would
+//! void the try.
 //!
 //! The setup has up to 3 tries. A try is void in two cases. At the formation, when the view of alice
 //! stays short of the cap for a minute (`SETTLE_DEADLINE`) with no unit over the ceiling: a view

@@ -133,8 +133,8 @@ async fn arrives(member: &mut Member, text: &str) -> bool {
     false
 }
 
-/// How many rows of the roster of `member` use `nickname`.
-async fn rows_named(member: &Member, nickname: &str) -> usize {
+/// The keys of the rows of the roster of `member` that use `nickname`.
+async fn keys_named(member: &Member, nickname: &str) -> Vec<String> {
     let json: String = member
         .membership
         .request(|reply| Request::Inspect(Inspect::Peers { reply }))
@@ -142,19 +142,23 @@ async fn rows_named(member: &Member, nickname: &str) -> usize {
         .unwrap_or_default();
     let roster: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
     let rows: Vec<serde_json::Value> = roster["peers"].as_array().cloned().unwrap_or_default();
-    rows.iter()
-        .filter(|row| row["nickname"].as_str() == Some(nickname))
-        .count()
+    let named = rows
+        .iter()
+        .filter(|row| row["nickname"].as_str() == Some(nickname));
+    named.map(|row| row["key"].to_string()).collect()
 }
 
 /// Whether the binding of the nickname has settled at the observer: a holder raised the held event,
-/// and the roster of the observer holds exactly one `dup` row, unchanged for `SETTLE_STABLE`. Before
+/// and the roster of the observer holds exactly one `dup` row, with the same key for `SETTLE_STABLE`. Before
 /// that the product allows the first key in, until the proof of the other key binds the name and ends that
 /// session (`ProofExchange::admits`, `proof_exchange.rs:240-243`), so a message heard then proves nothing
 /// about the end state.
 async fn binding_settled(alpha: &mut Member, beta: &mut Member, observer: &Member) -> bool {
     let started = Instant::now();
-    let mut stable_since: Option<Instant> = None;
+    // The key of the one `dup` row, and since when it is the only one. A proof can end the session
+    // that held the row and leave the other key in its place, with the count still at one: a new
+    // key starts the wait again.
+    let mut stable: Option<(String, Instant)> = None;
     while started.elapsed() < SETTLE_DEADLINE {
         alpha.saw("");
         beta.saw("");
@@ -163,13 +167,22 @@ async fn binding_settled(alpha: &mut Member, beta: &mut Member, observer: &Membe
             .iter()
             .chain(&beta.event_lines)
             .any(|line| line.contains("is held by another member"));
-        if held && rows_named(observer, "dup").await == 1 {
-            let since = *stable_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= SETTLE_STABLE {
-                return true;
+        let keys: Vec<String> = keys_named(observer, "dup").await;
+        match (held, keys.as_slice()) {
+            (true, [key]) => {
+                let since: Instant = match &stable {
+                    Some((kept, since)) if kept == key => *since,
+                    _ => {
+                        let now = Instant::now();
+                        stable = Some((key.clone(), now));
+                        now
+                    }
+                };
+                if since.elapsed() >= SETTLE_STABLE {
+                    return true;
+                }
             }
-        } else {
-            stable_since = None;
+            _ => stable = None,
         }
         time::sleep(Duration::from_millis(250)).await;
     }

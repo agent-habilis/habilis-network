@@ -69,7 +69,8 @@ impl Scope {
                     .manifest_path
                     .parent()
                     .and_then(|parent| parent.strip_prefix(&data.workspace_root).ok())
-                    .map(|rel| rel.to_string_lossy().into_owned())
+                    // Git names paths with `/`; a Windows manifest path uses `\`.
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
                 Member {
                     name: package.name.clone(),
