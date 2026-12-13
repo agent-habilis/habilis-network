@@ -99,9 +99,9 @@ uuid = { version = "1", features = ["v4"] }
 # else's* dependency edge, a plain dependency only redirects your own — and a
 # patch is honoured solely in a workspace root and never inherited. So a fork
 # lives on an edge exactly when no crate we do not control names it from
-# crates.io. None does: iroh's own `iroh-relay`/`iroh-dns` take
-# theirs by path, and the two crates that did (`iroh-gossip`, both address
-# lookups) are forked below purely to repoint their edges.
+# crates.io. None does: iroh's own `iroh-relay`/`iroh-dns` take theirs by path,
+# iroh takes the noq fork by git rev, and the two crates that did (`iroh-gossip`,
+# both address lookups) are forked below purely to repoint their edges.
 #
 # `version` is kept alongside `git` so the requirement is still stated and still
 # checked, and so each pin degrades to the published crate when its fix lands.
@@ -111,37 +111,30 @@ uuid = { version = "1", features = ["v4"] }
 # build for wasm32. A member cannot turn off defaults the workspace turns on, so
 # the off position lives here and the engine re-adds what it wants by name.
 #
-# Branch fix/netwatch-fork-pin: the mapped_addrs eviction (iroh#4294), the
-# relay-teardown `join_next` drain, and netwatch/portmapper pinned to the
-# net-tools fork so the RTM_MISS fix arrives transitively too. Fork main also
-# carries the Initial fan-out (fofoca-network/iroh#2): a WebRTC path learned
-# after a relay selection can carry a connection, which a browser needs.
-iroh = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
+# The fork is upstream v1.7.0 plus our patches. Its own history names each one.
+iroh = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "f73b889418fb125a7b9d3cf1d9fcee62faa4a7de", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 # The dependency-light half of iroh: keys, endpoint addresses, relay URLs — no
 # QUIC, TLS or DNS. `habilis-network-protocol` depends on this rather than `iroh` so the
 # wire vocabulary carries no network stack. Same repo and rev as `iroh` above,
 # necessarily: the forked `iroh` uses its workspace-local copy, and mixing
 # that with the published one is the two-`iroh_base` failure.
 # `relay` is a default `habilis-network-protocol` adds back; the transports do not need it.
-iroh-base = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7", default-features = false, features = ["key"] }
+iroh-base = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "f73b889418fb125a7b9d3cf1d9fcee62faa4a7de", default-features = false, features = ["key"] }
 # Only `iroh-mainline-address-lookup` names it, and only under `dht`. Pinned to
 # the same rev for the same reason as `iroh-base`.
-iroh-dns = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7" }
+iroh-dns = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "f73b889418fb125a7b9d3cf1d9fcee62faa4a7de" }
 # The relay server and client that the tests of two members put on a local relay. Same repo and rev as `iroh`,
 # so the graph holds one copy. A member adds `server` and its own `optional` or target scope.
-iroh-relay = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh", rev = "5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7", default-features = false }
+iroh-relay = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "f73b889418fb125a7b9d3cf1d9fcee62faa4a7de", default-features = false }
 # The mDNS + mainline-DHT address-lookup providers, extracted from iroh core in
-# the 1.0 line. Forked for one reason only: they sat between this crate and iroh
+# the 1.0 line. Forked for one reason: they sat between this crate and iroh
 # and named iroh/iroh-base/iroh-dns from crates.io, which is what forced every
 # consumer to carry a patch table. The fork holds one functional change on top
-# of that: it pins `swarm-discovery` to an unreleased upstream rev, kept in
-# the agent-habilis/swarm-discovery fork, because 0.6.3 spins a 10 ms retry
-# loop once its mDNS updater is gone
-# (rkuhn/swarm-discovery#28). Neither change has an upstream path — n0 will
-# not point their crates at ours — so delete the fork the moment the iroh pins
-# become unnecessary and swarm-discovery 0.6.4+ ships.
-iroh-mdns-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "2f6c0d2c6d292dd4790f097b4af416b6c2025907" }
-iroh-mainline-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "2f6c0d2c6d292dd4790f097b4af416b6c2025907" }
+# of that: a failed DHT put is tried again in 5 s, not after one hour. n0 will
+# not point their crates at ours, so delete the fork the moment the iroh pins
+# become unnecessary and upstream has the retry.
+iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "1d28914e90fd5450d0fc5baae5d20f8ab9eec5a6" }
+iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "1d28914e90fd5450d0fc5baae5d20f8ab9eec5a6" }
 # `default-features = false` for the same reason as `iroh`: the browser leg
 # cannot carry the host-only defaults.
 #
@@ -163,11 +156,11 @@ iroh-mainline-address-lookup = { version = "=0.4.0", git = "https://github.com/a
 # active peer that learns a passive peer asks it with high priority, so that a lone node does not
 # wait for the next event, and a refused Low request is not kept as an answered one, so a High
 # request that follows gets its answer.
-iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "e7a7120de7de78174d41f3870bffa7c2f0e6c95b", default-features = false, features = ["net"] }
+iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "34e0f90744b2a63c378234b291db9263461e14db", default-features = false, features = ["net"] }
 # Named directly by both custom transports: `RecvMeta` appears in the
 # `CustomEndpoint::poll_recv` signature. This is the quinn fork iroh runs on,
 # and it resolves to the same crates.io release iroh itself depends on.
-noq-udp = "=1.1.0"
+noq-udp = "=1.7.0"
 # The portable clock. Off wasm32 this is `pub use std::time::*` and pulls in
 # nothing, so on a host these *are* the std types; only a browser gets the
 # `Performance.now()` / `Date.now()` implementation. Without it every
