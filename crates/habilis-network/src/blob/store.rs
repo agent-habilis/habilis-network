@@ -156,6 +156,73 @@ mod tests {
         Ok(())
     }
 
+    /// Review round 6, K4: the sweep's own doc comment claims it removes a stale own-shape temp
+    /// file (a crash between `create_private_temp`'s open and its own `rename`), and separately
+    /// that it never follows a symlink planted at a name that happens to match. Each half had
+    /// its own test, but never both against the blob spool's own `is_blob_digest_hex` shape in 1
+    /// place: this proves the sweep removes a stale `<64 hex>.tmp.<16 hex>` file, and leaves a
+    /// symlink of that exact shape, and its target, untouched.
+    #[test]
+    fn try_new_sweeps_a_stale_own_shape_file_but_not_a_same_shape_symlink() -> anyhow::Result<()> {
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+        use std::os::unix::fs as unix_fs;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = temp_dir("sweep-file-vs-symlink");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let old_timespec = Timespec {
+            tv_sec: old.duration_since(UNIX_EPOCH)?.as_secs().try_into()?,
+            tv_nsec: 0,
+        };
+
+        let digest_hex = "a".repeat(HASH_LEN * 2);
+        let stale_file = dir.join(format!("{digest_hex}.tmp.0123456789abcdef"));
+        fs::write(&stale_file, b"a crash leftover of our own")?;
+        fs::File::open(&stale_file)?.set_modified(old)?;
+
+        let other_digest_hex = "b".repeat(HASH_LEN * 2);
+        let symlink_name = dir.join(format!("{other_digest_hex}.tmp.0123456789abcdef"));
+        let target = dir.join("symlink-target.bin");
+        fs::write(&target, b"the symlink's real target")?;
+        unix_fs::symlink(&target, &symlink_name)?;
+        // The symlink's own mtime (not its target's) is backdated too, past the sweep's own
+        // staleness floor: this proves the sweep skips it for being a symlink, not merely for
+        // looking fresh.
+        utimensat(
+            CWD,
+            &symlink_name,
+            &Timestamps {
+                last_access: old_timespec,
+                last_modification: old_timespec,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+
+        let _store = BlobStore::try_new(dir.clone())?;
+
+        let stale_file_gone = !stale_file.exists();
+        let symlink_is_still_a_symlink = fs::symlink_metadata(&symlink_name)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let target_contents = fs::read(&target).unwrap_or_default();
+        fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            stale_file_gone,
+            "a stale file of the spool's own <64 hex>.tmp.<16 hex> shape must not survive the \
+             sweep"
+        );
+        assert!(
+            symlink_is_still_a_symlink,
+            "a symlink of the spool's own temp-file shape must never be followed or replaced \
+             by the sweep, however old it looks"
+        );
+        assert_eq!(
+            target_contents, b"the symlink's real target",
+            "the symlink's target must be untouched"
+        );
+        Ok(())
+    }
+
     /// A passwordless capability: the ticket secret is also the compare secret.
     fn plain_secret(secret: [u8; SECRET_LEN]) -> super::NewSecret {
         super::NewSecret {
