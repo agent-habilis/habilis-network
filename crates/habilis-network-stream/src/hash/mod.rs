@@ -6,8 +6,8 @@
 //!
 //! Wire: `Base58Check`(`VERSION ‖ KIND ‖ flags ‖ id(16) ‖ secret(32) ‖ lookups ‖
 //! address-json`). `lookups` is self-delimiting, so the address takes the
-//! remainder. The `KIND` byte keeps a blob ticket, an invite or a mesh id from
-//! decoding as a stream hash.
+//! remainder. The `KIND` byte keeps a blob ticket or a mesh id from decoding
+//! as a stream hash.
 
 mod stream_hash;
 mod stream_id;
@@ -20,7 +20,7 @@ pub use stream_secret::StreamSecret;
 /// Framing version. An unknown version is rejected on decode.
 const VERSION: u8 = 1;
 
-/// Ticket kind: 1 is a blob ticket, 2 a bridge ticket, 3 an invite.
+/// Ticket kind: 1 is a blob ticket, 2 a bridge ticket.
 const KIND: u8 = 4;
 
 /// The producer lets the relay carry the stream. Absent, both ends refuse a
