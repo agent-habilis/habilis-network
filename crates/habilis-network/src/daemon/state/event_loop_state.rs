@@ -791,7 +791,7 @@ pub struct EventLoopState {
     /// Last time we broadcast anything. Lets idle daemons suppress
     /// their `Alive` keepalive when they're already chatty.
     pub(crate) last_sent_at: Instant,
-    /// Last time [`greet_new_peer`](crate::gossip::recv) broadcast our `PeerInfo` for a newcomer's
+    /// Last time `greet_new_peer` (`crate::gossip::recv`) broadcast our `PeerInfo` for a newcomer's
     /// first frame. A burst of newcomers in one `ALIVE_INTERVAL` window shares one broadcast
     /// (security assessment E8): each one already learns our address from the single flood, so
     /// repeating it once per newcomer answers nobody new.
@@ -1777,7 +1777,7 @@ impl EventLoopState {
 
     /// Remember that a newcomer's first sighting wanted to flood our `PeerInfo` but was held
     /// back by the newcomer-flood window, at `now`: paid once the window ends (see
-    /// [`Self::take_deferred_newcomer_peerinfo`]), so the newcomer is not missed. Sets
+    /// [`Self::take_newcomer_flood_fired`]), so the newcomer is not missed. Sets
     /// [`Self::newcomer_flood_deadline`] to the moment the window ends, for the event loop's own
     /// `select!` to sleep on directly, rather than wait for a periodic tick.
     pub(crate) fn defer_newcomer_peerinfo(&mut self, now: Instant) {
@@ -2296,7 +2296,7 @@ impl EventLoopState {
                 .is_some_and(|heard| now.duration_since(*heard) < tuning::alive_timeout())
     }
 
-    /// Makes room in the roster for `key`, new under `nickname`, before [`lifecycle::observe`]
+    /// Makes room in the roster for `key`, new under `nickname`, before `lifecycle::observe`
     /// admits it. Security assessment E8: a flood of fresh, unproven keys must not grow the
     /// roster past [`UNPROVEN_ROSTER_CAP`] unproven entries, nor the whole roster (`peers` +
     /// `quiet`) past [`QUIET_CAP`] (the slice store's own author cap, architecture doc section 8).

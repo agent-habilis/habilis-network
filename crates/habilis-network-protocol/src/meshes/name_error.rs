@@ -159,8 +159,8 @@ impl MeshName {
     ///
     /// # Errors
     /// Returns [`NameError`] if `value` is empty, longer than 32 scalar
-    /// values, has a scalar outside [`identifier::is_allowed_mesh_name_char`], or opens with a
-    /// scalar outside [`identifier::is_allowed_mesh_name_first_char`] (review round 2, R6).
+    /// values, has a scalar outside `identifier::is_allowed_mesh_name_char`, or opens with a
+    /// scalar outside `identifier::is_allowed_mesh_name_first_char` (review round 2, R6).
     pub fn try_new(value: &str) -> Result<Self, NameError> {
         let value: String = value.to_owned();
         let count = value.chars().count();

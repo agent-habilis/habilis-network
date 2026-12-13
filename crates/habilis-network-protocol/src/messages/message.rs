@@ -59,7 +59,7 @@ pub struct Message {
     /// message, so its wire form is unchanged. Signed like every other field.
     pub shard: Option<Shard>,
     /// Keyed MAC proving the author knows the mesh credential ([`MeshProof`]), not merely an
-    /// overheard [`MeshTag`]. Filled in by [`Message::sign`] from [`Self::proof_mesh`]; a message
+    /// overheard [`MeshTag`]. Filled in by [`Message::sign`] from `Self::proof_mesh`; a message
     /// built straight from the wire keeps the sender's value, unchanged, for the receiver to
     /// check against its own mesh.
     pub mesh_proof: MeshProof,
@@ -405,7 +405,7 @@ impl Message {
     /// computed with the key and before the signature exists; consuming-builder style so it composes
     /// in the construction expression (`Message::new_app(..).sign(&id)`).
     ///
-    /// Also computes [`Self::mesh_proof`] from [`Self::proof_mesh`], over these same canonical
+    /// Also computes [`Self::mesh_proof`] from `Self::proof_mesh`, over these same canonical
     /// bytes — the last step before signing, after every other builder method has run, so the
     /// proof covers the message's *final* content.
     #[must_use]

@@ -198,7 +198,7 @@ fn unseal(
 }
 
 /// Seal `plaintext` (a serialized application payload) to `recipient_pub`, bound to the frame's
-/// `sender` key (see [`seal_aad`]), returning the envelope as a [`MessageBody`] ready to drop
+/// `sender` key (see `seal_aad`), returning the envelope as a [`MessageBody`] ready to drop
 /// into a directed frame signed by that same key.
 ///
 /// # Errors
@@ -287,7 +287,7 @@ pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
 /// Open a sealed directed `body` with our static X25519 secret, recovering the
 /// plaintext application payload string. `sender` is the signing key of the frame the body
 /// arrived in: it must match the key the body was sealed to, or the seal does not open (see
-/// [`seal_aad`]).
+/// `seal_aad`).
 ///
 /// # Errors
 /// # Errors

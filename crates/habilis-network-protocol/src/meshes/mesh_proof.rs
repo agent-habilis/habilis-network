@@ -21,7 +21,7 @@ use crate::identity::{decode_lower_hex_32, encode_lower_hex_32};
 use super::MeshId;
 
 /// Domain string for the `MeshId` → frame-MAC key derivation, via BLAKE3's `derive_key`.
-/// Distinct from [`super::mesh_tag::WIRE_TAG_DOMAIN`] (a different field, a different purpose) and
+/// Distinct from `mesh_tag::WIRE_TAG_DOMAIN` (a different field, a different purpose) and
 /// from every other `blake3::derive_key` context in the workspace, so this key can never coincide
 /// with the wire tag or with another crate's derived key. Versioned: bumping it makes every
 /// existing mesh id key differently, which is a wire-incompatible change.
@@ -83,7 +83,7 @@ impl MeshProof {
 
     /// The proof a unicast connection's dialer sends before any frame, to promote the connection
     /// itself rather than one frame on it (review round 2, R2): a keyed MAC, under the same key a
-    /// frame's own proof uses, over [`CONNECTION_PROOF_DOMAIN`], `dialer`'s endpoint id, and
+    /// frame's own proof uses, over `CONNECTION_PROOF_DOMAIN`, `dialer`'s endpoint id, and
     /// `acceptor`'s endpoint id — each a fixed 32 bytes, so the concatenation has one reading.
     /// QUIC's own handshake ties an accepted connection to the peer id it authenticates on both
     /// sides, so the acceptor always recomputes this against the dialer and acceptor ids *of that
