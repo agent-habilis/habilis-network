@@ -291,7 +291,10 @@ mod tests {
         fs::create_dir_all(&dir).expect("test dir");
         let stray = dir.join("state.json.tmp.a1b2c3d4e5f60708");
         let stray_file = fs::File::create(&stray).expect("the stray can be planted");
-        age_by(&stray_file, STALE_TEMP_FILE_MIN_AGE + Duration::from_secs(1));
+        age_by(
+            &stray_file,
+            STALE_TEMP_FILE_MIN_AGE + Duration::from_secs(1),
+        );
         let unrelated = dir.join("state.json");
         fs::write(&unrelated, b"the real file").expect("the unrelated file can be written");
 
@@ -346,7 +349,8 @@ mod tests {
         let dir = unique_path("sweep-dir-fresh");
         fs::create_dir_all(&dir).expect("test dir");
         let fresh = dir.join("state.json.tmp.a1b2c3d4e5f60708");
-        fs::write(&fresh, b"another writer's in-flight write").expect("the fresh file can be written");
+        fs::write(&fresh, b"another writer's in-flight write")
+            .expect("the fresh file can be written");
 
         super::remove_stale_temp_files_in(&dir, Some(OsStr::new("state.json")));
 

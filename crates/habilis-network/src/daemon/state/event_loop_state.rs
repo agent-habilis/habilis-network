@@ -1282,9 +1282,13 @@ impl EventLoopState {
     /// The keys of the `state` channel, the `meta` channel, the broadcast chat, the chunks of a
     /// large value, and a frame's mesh proof.
     fn channel_keys(mesh_key: Option<&SymmetricKey>) -> [Option<SymmetricKey>; 5] {
-        let [state_key, meta_key, broadcast_key, chunk_key] =
-            [b"state-doc".as_slice(), b"meta-doc", b"broadcast", b"chunks"]
-                .map(|label| mesh_key.map(|key| key.derive(label)));
+        let [state_key, meta_key, broadcast_key, chunk_key] = [
+            b"state-doc".as_slice(),
+            b"meta-doc",
+            b"broadcast",
+            b"chunks",
+        ]
+        .map(|label| mesh_key.map(|key| key.derive(label)));
         [
             state_key,
             meta_key,
