@@ -219,6 +219,13 @@ pub(crate) struct UnicastAcceptor {
     /// connection is ever promoted out of [`Self::unproven`]: it stays there until its grace runs
     /// out. Shared, so a clone of the acceptor sees the same check once any clone sets it.
     connection_check: Arc<OnceLock<ConnectionProofCheck>>,
+    /// Whether this acceptor's own owner always sets [`Self::connection_check`] soon after
+    /// construction, even though it is not set yet at the first connection accepted (review
+    /// round 3, F5: [`crate::daemon::setup`] builds the acceptor and starts the router before it
+    /// knows the mesh id or key, and sets the check right after). `true` for [`Self::new`]'s real
+    /// daemon path; `false` for a test ([`Self::for_test`], [`Self::with_idle_for_test`]) that
+    /// may genuinely never set one, and means exactly that for its whole run.
+    expects_connection_check: bool,
 }
 
 impl Debug for UnicastAcceptor {
@@ -231,6 +238,7 @@ impl Debug for UnicastAcceptor {
         debug.field("admission", &self.admission);
         debug.field("unproven", &self.unproven);
         debug.field("connection_check", &self.connection_check.get().is_some());
+        debug.field("expects_connection_check", &self.expects_connection_check);
         debug.finish()
     }
 }
@@ -243,23 +251,25 @@ impl UnicastAcceptor {
         relay_transport: PayloadPath,
         admission: SignalAdmission,
     ) -> Self {
-        Self::with_idle(tx, relay_transport, DIRECT_IDLE_BACKSTOP, admission)
+        Self::with_idle(tx, relay_transport, DIRECT_IDLE_BACKSTOP, admission, true)
     }
 
-    /// [`Self::new`] with a table of its own, for a test.
+    /// [`Self::new`] with a table of its own, for a test that never sets a connection check at
+    /// all: unlike the real daemon ([`Self::new`]), that stays true for its whole run.
     #[cfg(test)]
     pub(crate) fn for_test(tx: mpsc::Sender<UnicastFrame>, relay_transport: PayloadPath) -> Self {
-        Self::new(tx, relay_transport, SignalAdmission::new(8))
+        Self::with_idle_for_test(tx, relay_transport, DIRECT_IDLE_BACKSTOP)
     }
 
-    /// [`Self::with_idle`] with a table of its own, for a test.
+    /// [`Self::with_idle`] with a table of its own, for a test that never sets a connection
+    /// check at all (see [`Self::for_test`]).
     #[cfg(test)]
     pub(crate) fn with_idle_for_test(
         tx: mpsc::Sender<UnicastFrame>,
         relay_transport: PayloadPath,
         idle: Duration,
     ) -> Self {
-        Self::with_idle(tx, relay_transport, idle, SignalAdmission::new(8))
+        Self::with_idle(tx, relay_transport, idle, SignalAdmission::new(8), false)
     }
 
     /// How long `peer` may send nothing before its connection closes. A peer whose connection took
@@ -272,13 +282,15 @@ impl UnicastAcceptor {
         }
     }
 
-    /// [`Self::new`] with the idle timeout spelled out, for tests that must not
-    /// wait the real one.
+    /// [`Self::new`] with the idle timeout spelled out, for tests that must not wait the real
+    /// one. `expects_connection_check` is [`Self::expects_connection_check`]'s own value: for
+    /// the real daemon's own direct test of this constructor, pass what [`Self::new`] would.
     pub(crate) fn with_idle(
         tx: mpsc::Sender<UnicastFrame>,
         relay_transport: PayloadPath,
         idle: Duration,
         admission: SignalAdmission,
+        expects_connection_check: bool,
     ) -> Self {
         Self {
             tx,
@@ -287,6 +299,7 @@ impl UnicastAcceptor {
             admission,
             unproven: UnprovenPool::new(UNPROVEN_CONNECTION_CAP),
             connection_check: Arc::new(OnceLock::new()), // shared: see the field's comment above
+            expects_connection_check,
         }
     }
 
@@ -418,24 +431,31 @@ impl ProtocolHandler for UnicastAcceptor {
         }
         // Security assessment E7: every new connection is unproven, in the small pool of
         // `Self::unproven`, until its own proof at connect passes `Self::connection_check`
-        // (review round 2, R2). `connection_check` is read once: a connection the acceptor set
-        // it up without is never promoted, and stays unproven until its grace runs out.
+        // (review round 2, R2).
+        //
+        // Review round 3, F5: `connection_check` used to be read once, here, before the loop.
+        // `daemon::setup` builds this acceptor and starts the router before it knows the mesh id
+        // or key, and sets the check only after (the same gap `Self::expects_connection_check`'s
+        // own doc names): a connection accepted in that gap captured `None` for its whole life,
+        // even once the real check was set moments later, so it kept the full share with no
+        // grace forever and never promoted - the opposite of this comment's old claim. The check
+        // is now read fresh each pass below, so a connection already in this loop picks up the
+        // real one as soon as it is set; `Self::expects_connection_check` (true for the real
+        // daemon's own [`Self::new`], false for a test that may genuinely never set one) is what
+        // tells this gap apart from that genuine "never" case, below.
         let mut unproven = Some(self.unproven.register(connection.clone()));
         let unproven_deadline = n0future_time::Instant::now() + UNPROVEN_GRACE;
-        let connection_check = self.connection_check.get().cloned();
         // Each accepted bidirectional stream carries exactly one frame, and its two steps go back
         // and forth on the same stream. The loop works on [`MAX_HELD_FRAMES`] streams at once
         // once promoted, but on just 1 while still unproven with a real chance to prove itself
         // (security assessment R1): an unproven connection's cost is its own small share of the
-        // reserve, not a full member's share. A connection the acceptor was set up without a
-        // `connection_check` at all can never promote, so it keeps the full share too (the same
-        // gap the grace deadline above already special-cases). A frame never promotes its own
-        // connection (review round 2, R2): only a proof read off a unidirectional stream, raced
-        // alongside the frame streams below, does. It ends when the peer closes the connection
-        // (`accept_bi` errors), or when nothing arrives for the idle timeout: a held frame is no
-        // traffic, so a peer that opens streams and never commits is ended by the same rule. Two
-        // frames of one sender reach the loop in the order of their commits; a sender that waits
-        // for the end of a frame before the next keeps its order.
+        // reserve, not a full member's share. A frame never promotes its own connection (review
+        // round 2, R2): only a proof read off a unidirectional stream, raced alongside the frame
+        // streams below, does. It ends when the peer closes the connection (`accept_bi` errors),
+        // or when nothing arrives for the idle timeout: a held frame is no traffic, so a peer
+        // that opens streams and never commits is ended by the same rule. Two frames of one
+        // sender reach the loop in the order of their commits; a sender that waits for the end
+        // of a frame before the next keeps its order.
         let mut streams: JoinSet<()> = JoinSet::new();
         let mut proofs: JoinSet<bool> = JoinSet::new();
         loop {
@@ -447,12 +467,15 @@ impl ProtocolHandler for UnicastAcceptor {
                     handle.promote();
                 }
             }
+            let connection_check = self.connection_check.get().cloned();
             let idle = self.idle_for(connection.remote_id());
-            // The grace only bounds a connection that has a real chance to prove itself: with no
-            // `connection_check` set at all (the brief gap before the daemon knows its mesh id,
-            // or a test that never installs one), the connection cannot pass the check it was
-            // never given, so it keeps the plain idle timeout instead.
-            let budget = if unproven.is_some() && connection_check.is_some() {
+            // The grace and the 1-frame cap below bound every connection that has, or will soon
+            // have, a real chance to prove itself: this acceptor's own check, set or not yet
+            // (`Self::expects_connection_check`), or already set. Only a test's acceptor that
+            // never sets one at all (`expects_connection_check: false`) and genuinely never does
+            // is exempt, kept at the plain idle timeout and the full share, as before.
+            let has_or_awaits_a_check = connection_check.is_some() || self.expects_connection_check;
+            let budget = if unproven.is_some() && has_or_awaits_a_check {
                 let remaining =
                     unproven_deadline.saturating_duration_since(n0future_time::Instant::now());
                 if remaining.is_zero() {
@@ -464,7 +487,7 @@ impl ProtocolHandler for UnicastAcceptor {
             } else {
                 idle
             };
-            let held_cap = if unproven.is_some() && connection_check.is_some() {
+            let held_cap = if unproven.is_some() && has_or_awaits_a_check {
                 1
             } else {
                 MAX_HELD_FRAMES
@@ -747,7 +770,7 @@ mod tests {
         let (tx, _frames) = mpsc::channel(8);
         let timeout = Duration::from_mins(10);
         let acceptor =
-            UnicastAcceptor::with_idle(tx, PayloadPath::RelayAllowed, timeout, admission);
+            UnicastAcceptor::with_idle(tx, PayloadPath::RelayAllowed, timeout, admission, false);
         assert_eq!(
             acceptor.idle_for(extra),
             EXTRA_IDLE,
@@ -2191,6 +2214,126 @@ mod tests {
                 drop(outsider_held);
                 outsider.close().await;
             }
+            let _ = frames.try_recv();
+        });
+    }
+
+    /// Review round 3, F5 (low): `daemon::setup` builds this acceptor and starts the router
+    /// before it knows the mesh id or key, and calls [`UnicastAcceptor::set_connection_check`]
+    /// only after - a connection accepted in that gap used to get the full [`MAX_HELD_FRAMES`]
+    /// share with no grace at all, and no path to ever prove itself, since `connection_check`
+    /// was read once, before the loop. [`UnicastAcceptor::new`] (`expects_connection_check:
+    /// true`) must keep such a connection capped at 1 frame while the check is still unset, the
+    /// same as any other unproven connection, and must promote it once a real proof arrives
+    /// after the check is finally set.
+    #[test]
+    fn f5_a_connection_accepted_before_the_check_is_set_is_capped_and_later_promotes() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+            let admission = SignalAdmission::new(8);
+            let handler = UnicastAcceptor::new(tx, PayloadPath::RelayAllowed, admission);
+            let mesh = MeshId::from("a-mesh-id");
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            // No `set_connection_check` call yet: this stands in for the real gap between the
+            // router starting to accept and `daemon::setup`'s own call right after `assemble()`.
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler.clone())
+                .spawn();
+
+            // A disposable connection, dialed and discarded before the check is set: proves the
+            // 1-frame cap applies in the gap, with no half-open stream left on the connection
+            // this test goes on to reuse below.
+            let prober = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&prober), server.addr());
+            let prober_connection = prober
+                .connect(server.id(), UNICAST_ALPN)
+                .await
+                .expect("the prober connects before the check is set");
+            let prober_first = hold_by_hand(&prober_connection, b"probe 0")
+                .await
+                .expect("the first frame of a new connection always has a place");
+            let prober_second = time::timeout(
+                Duration::from_millis(200),
+                hold_by_hand(&prober_connection, b"probe 1"),
+            )
+            .await
+            .unwrap_or(None);
+            assert!(
+                prober_second.is_none(),
+                "a connection accepted before the check is set held a 2nd frame: the 1-frame \
+                 unproven cap was not in force during the gap"
+            );
+            drop(prober_first);
+            prober.close().await;
+
+            let member = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&member), server.addr());
+            let connection = member
+                .connect(server.id(), UNICAST_ALPN)
+                .await
+                .expect("the member connects before the check is set");
+            // Held, then committed at once: a frame left open here would sit at the loop's own
+            // `streams.join_next()` branch forever, which would starve every other branch below
+            // (including the one that re-reads `connection_check`) of a reason to run again.
+            let (mut first_stream, mut first_end) = hold_by_hand(&connection, b"frame 0")
+                .await
+                .expect("the first frame of a new connection always has a place");
+            first_stream.finish().expect("commit frame 0");
+            first_end.read_to_end(0).await.expect("the end of frame 0");
+
+            handler.set_connection_check(connection_proof_check(mesh.clone(), None, server.id()));
+            let dialer_id = member.id();
+            let acceptor_id = server.id();
+            let proof = MeshProof::connection_proof(
+                &mesh,
+                None,
+                dialer_id.as_bytes(),
+                acceptor_id.as_bytes(),
+            );
+            let mut proof_stream = connection
+                .open_uni()
+                .await
+                .expect("open a uni stream for the connection proof");
+            proof_stream
+                .write_all(&proof)
+                .await
+                .expect("write the proof");
+            proof_stream.finish().expect("finish the proof stream");
+
+            // The proof alone would sit unread: `still_unproven`'s guard, and so whether
+            // `accept_uni` is even polled, is only re-evaluated at the top of the loop, which
+            // nothing wakes on its own here. A 1st frame, still within the gap's own 1-frame
+            // cap, is what wakes it: the loop cycles, re-reads `connection_check` (now set),
+            // and from its next cycle on reads the already-buffered proof and promotes.
+            let wake = hold_by_hand(&connection, b"wake")
+                .await
+                .expect("the gap's own 1-frame cap still allows exactly 1 frame here");
+            time::sleep(Duration::from_millis(200)).await;
+
+            let mut held = vec![wake];
+            for frame_index in 1..MAX_HELD_FRAMES {
+                let body = format!("frame {frame_index}");
+                let both = hold_by_hand(&connection, body.as_bytes())
+                    .await
+                    .expect("once the check is set and the proof passes, the full share is held");
+                held.push(both);
+            }
+            println!(
+                "F5: a connection accepted before the check was set stayed capped at 1 frame \
+                 until the check arrived, then promoted and held its full {MAX_HELD_FRAMES}-frame \
+                 share"
+            );
+
+            router.shutdown().await.expect("shutdown");
+            drop(held);
+            member.close().await;
             let _ = frames.try_recv();
         });
     }
