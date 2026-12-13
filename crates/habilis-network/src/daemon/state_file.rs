@@ -146,8 +146,11 @@ impl StateFile {
         // A crash between a past write's `create_private_temp` open and its own `rename` leaves
         // a stray sibling with a random name behind forever; the only time it can be swept is
         // the next time this same path is attached (security assessment R9).
-        if let Some(parent) = path.parent() {
-            util::private_temp::remove_stale_temp_files_in(parent, path.file_name());
+        if let (Some(parent), Some(final_name)) = (path.parent(), path.file_name()) {
+            util::private_temp::remove_stale_temp_files_in(
+                parent,
+                util::private_temp::exact_name(final_name),
+            );
         }
         Self {
             path,

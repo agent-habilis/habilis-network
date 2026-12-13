@@ -8,7 +8,19 @@ use anyhow::{Context, Result};
 use crate::util::consts::{MAX_BLOB_OWNERS, MAX_BLOB_STORE_BYTES, MAX_BLOB_STORE_ENTRIES};
 use crate::util::private_temp;
 
-use crate::blob::{BlobDigest, ContentId};
+use crate::blob::{BlobDigest, ContentId, HASH_LEN};
+
+/// Whether `base` is exactly how `BlobDigest::to_string` names an entry: [`HASH_LEN`] bytes as
+/// lowercase hex, 2 digits per byte, and nothing else. The one shape every entry's own name
+/// takes in this store, so [`BlobStore::try_new`]'s sweep checks a stray temp sibling's base
+/// against it directly, instead of accepting anything there at all (review round 5, J4).
+fn is_blob_digest_hex(base: &[u8]) -> bool {
+    if base.len() != HASH_LEN * 2 {
+        return false;
+    }
+    base.iter()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
 
 /// One store per peer (per daemon). Holds the blobs this peer offloaded — its
 /// outbound inputs and produced outputs — content-addressed, never replicated.
@@ -34,8 +46,11 @@ impl BlobStore {
         })?;
         // A crash between a past `create_private_temp` open and its own `rename` leaves a
         // stray sibling with a random name behind forever; the store's own start is the only
-        // time it can be swept (security assessment R9).
-        private_temp::remove_stale_temp_files_in(&spool_dir, None);
+        // time it can be swept (security assessment R9). An entry here has no 1 fixed final
+        // name (1 per content hash), so the sweep is given this store's own naming shape to
+        // check against directly, rather than accepting any name at all for its base (review
+        // round 5, J4).
+        private_temp::remove_stale_temp_files_in(&spool_dir, is_blob_digest_hex);
         Ok(Self {
             spool_dir,
             map: HashMap::new(),

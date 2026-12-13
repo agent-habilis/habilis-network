@@ -75,8 +75,8 @@ fn open_truncated(path: &Path) -> io::Result<fs::File> {
 /// `create_private_temp` open and its own `rename` leaves a stray sibling with a random name
 /// behind forever; attaching is the only time it can be swept (security assessment R9).
 fn sweep_stale_siblings_then_open(path: &Path) -> io::Result<fs::File> {
-    if let Some(parent) = path.parent() {
-        private_temp::remove_stale_temp_files_in(parent, path.file_name());
+    if let (Some(parent), Some(final_name)) = (path.parent(), path.file_name()) {
+        private_temp::remove_stale_temp_files_in(parent, private_temp::exact_name(final_name));
     }
     open_truncated(path)
 }

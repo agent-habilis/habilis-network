@@ -98,27 +98,24 @@ fn is_temp_suffix(candidate: &[u8]) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
 }
 
-/// Whether `entry_name` is one of our own stray temp siblings: with `final_name`, exactly
-/// `<final_name>` then [`is_temp_suffix`]'s suffix and nothing more; with no `final_name` (a
-/// sweep with no 1 final name to check against, review round 3, F3's blob-spool case: an entry
-/// per content hash, not 1 fixed name), `entry_name` ending in that same suffix, whatever
-/// precedes it.
-///
-/// Matched by raw byte, never by char: an entry name is not required to be valid UTF-8, and even
-/// one that is can still have [`random_temp_sibling`]'s own all-ASCII suffix straddled by a
-/// multi-byte character ahead of it; a `str` cut at a byte index that is not a char boundary
-/// panics; `OsStr::as_encoded_bytes` never does (review round 4, G1).
-fn is_our_temp_name(entry_name: &OsStr, final_name: Option<&OsStr>) -> bool {
+/// Whether `entry_name` is one of our own stray temp siblings: [`is_temp_suffix`]'s suffix, with
+/// `is_final_name` accepting what precedes it. The base is handed over by raw byte, never by
+/// char: an entry name is not required to be valid UTF-8, and even one that is can still have
+/// [`random_temp_sibling`]'s own all-ASCII suffix straddled by a multi-byte character ahead of
+/// it; a `str` cut at a byte index that is not a char boundary panics; `OsStr::as_encoded_bytes`
+/// never does (review round 4, G1).
+fn is_our_temp_name(entry_name: &OsStr, is_final_name: &impl Fn(&[u8]) -> bool) -> bool {
     let entry_bytes = entry_name.as_encoded_bytes();
-    match final_name {
-        Some(final_name) => entry_bytes
-            .strip_prefix(final_name.as_encoded_bytes())
-            .is_some_and(is_temp_suffix),
-        None => {
-            entry_bytes.len() >= TEMP_SUFFIX_LEN
-                && is_temp_suffix(&entry_bytes[entry_bytes.len() - TEMP_SUFFIX_LEN..])
-        }
-    }
+    entry_bytes.len() >= TEMP_SUFFIX_LEN
+        && is_temp_suffix(&entry_bytes[entry_bytes.len() - TEMP_SUFFIX_LEN..])
+        && is_final_name(&entry_bytes[..entry_bytes.len() - TEMP_SUFFIX_LEN])
+}
+
+/// [`remove_stale_temp_files_in`]'s `is_final_name` for the common case: exactly 1 fixed path,
+/// 1 name, with its own temp siblings to sweep (unlike the blob spool, 1 entry per content
+/// hash, which builds its own predicate directly against its naming scheme instead).
+pub fn exact_name(name: &OsStr) -> impl Fn(&[u8]) -> bool + '_ {
+    move |base| base == name.as_encoded_bytes()
 }
 
 /// Whether `metadata` is old enough that a live writer could not still be between its
@@ -135,26 +132,28 @@ fn is_stale(metadata: &fs::Metadata) -> bool {
     age >= STALE_TEMP_FILE_MIN_AGE
 }
 
-/// Remove every stray temp sibling of `final_name` in `dir` that [`create_private_temp`] could
-/// have drawn — a crash between its open and the caller's `rename` leaves one behind with a
-/// random name, which nothing later can target by path since nothing recorded it; a
-/// directory-wide sweep is the only way to reclaim it. `final_name` narrows the sweep to exactly
-/// that path's own temp siblings; pass `None` only when no 1 final name exists to check against
-/// (the blob spool, one entry per content hash). An entry is removed only past a minimum age (60
-/// seconds) and only once confirmed a regular file by `symlink_metadata` (not
-/// `metadata`, so a symlink planted at a name that happens to match is never followed): review
-/// round 3, F3 found the earlier sweep removing any entry whose name merely *contained* `.tmp.`
-/// anywhere, with no age check, which also matched an unrelated file of the user's own (for
-/// example `notes.tmp.txt`) and, with a `--state-file`/`--log-dir` override pointed at a shared
-/// directory, a second daemon's still-live writer. Best-effort: a directory that cannot be read,
-/// or an entry that cannot be removed, is left for the next sweep rather than treated as an
-/// error here (review round 2, R9).
-pub fn remove_stale_temp_files_in(dir: &Path, final_name: Option<&OsStr>) {
+/// Remove every stray temp sibling in `dir` that [`create_private_temp`] could have drawn for a
+/// name `is_final_name` accepts — a crash between its open and the caller's `rename` leaves one
+/// behind with a random name, which nothing later can target by path since nothing recorded it;
+/// a directory-wide sweep is the only way to reclaim it. [`exact_name`] covers the common case
+/// of 1 fixed path; the blob spool (an entry per content hash, no 1 fixed name) builds its own
+/// predicate directly against its naming scheme instead — the old "no 1 final name to check
+/// against" case accepted anything there at all (review round 5, J4), including a file no
+/// program of ours ever created. An entry is removed only past a minimum age (60 seconds) and
+/// only once confirmed a regular file by `symlink_metadata` (not `metadata`, so a symlink
+/// planted at a name that happens to match is never followed): review round 3, F3 found the
+/// earlier sweep removing any entry whose name merely *contained* `.tmp.` anywhere, with no age
+/// check, which also matched an unrelated file of the user's own (for example `notes.tmp.txt`)
+/// and, with a `--state-file`/`--log-dir` override pointed at a shared directory, a second
+/// daemon's still-live writer. Best-effort: a directory that cannot be read, or an entry that
+/// cannot be removed, is left for the next sweep rather than treated as an error here (review
+/// round 2, R9).
+pub fn remove_stale_temp_files_in(dir: &Path, is_final_name: impl Fn(&[u8]) -> bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if !is_our_temp_name(&entry.file_name(), final_name) {
+        if !is_our_temp_name(&entry.file_name(), &is_final_name) {
             continue;
         }
         let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
@@ -309,7 +308,7 @@ mod tests {
         let unrelated = dir.join("state.json");
         fs::write(&unrelated, b"the real file").expect("the unrelated file can be written");
 
-        super::remove_stale_temp_files_in(&dir, Some(OsStr::new("state.json")));
+        super::remove_stale_temp_files_in(&dir, super::exact_name(OsStr::new("state.json")));
 
         let stray_gone = !stray.exists();
         let unrelated_contents = fs::read(&unrelated).unwrap_or_default();
@@ -339,7 +338,7 @@ mod tests {
         let notes = dir.join("notes.tmp.txt");
         fs::write(&notes, b"the user's own notes").expect("the user's file can be written");
 
-        super::remove_stale_temp_files_in(&dir, None);
+        super::remove_stale_temp_files_in(&dir, |_| true);
 
         let notes_contents = fs::read(&notes).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
@@ -363,7 +362,7 @@ mod tests {
         fs::write(&fresh, b"another writer's in-flight write")
             .expect("the fresh file can be written");
 
-        super::remove_stale_temp_files_in(&dir, Some(OsStr::new("state.json")));
+        super::remove_stale_temp_files_in(&dir, super::exact_name(OsStr::new("state.json")));
 
         let fresh_contents = fs::read(&fresh).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
@@ -385,7 +384,7 @@ mod tests {
         let odd = dir.join("é12345678901234567890");
         fs::write(&odd, b"not a temp file").expect("the odd-named file can be written");
 
-        super::remove_stale_temp_files_in(&dir, None);
+        super::remove_stale_temp_files_in(&dir, |_| true);
 
         let odd_contents = fs::read(&odd).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
@@ -412,7 +411,7 @@ mod tests {
         let odd = OsStr::from_bytes(&raw);
 
         assert!(
-            !super::is_our_temp_name(odd, None),
+            !super::is_our_temp_name(odd, &|_| true),
             "a non-UTF-8 name with no temp suffix is not one of our own temp names"
         );
     }

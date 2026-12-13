@@ -129,6 +129,33 @@ mod tests {
         Ok(())
     }
 
+    /// Review round 5, J4: `BlobStore::try_new`'s sweep used to accept any base at all ahead of
+    /// a `.tmp.<16 hex>` suffix (the blob spool has no 1 fixed final name to check against, 1
+    /// entry per content hash) — including a file no program of ours ever created, if another
+    /// program's own temp-file scheme happens to share the same `.tmp.<16 hex>` shape.
+    #[test]
+    fn try_new_leaves_a_stray_file_of_another_program_alone() -> anyhow::Result<()> {
+        use std::time::{Duration, SystemTime};
+
+        let dir = temp_dir("stray-other-program");
+        let stray = dir.join("other.tmp.0123456789abcdef");
+        fs::write(&stray, b"another program's own temp file")?;
+        let stray_file = fs::File::open(&stray)?;
+        stray_file.set_modified(SystemTime::now() - Duration::from_secs(120))?;
+
+        let _store = BlobStore::try_new(dir.clone())?;
+
+        let stray_contents = fs::read(&stray).unwrap_or_default();
+        fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(
+            stray_contents, b"another program's own temp file",
+            "a file whose base is not a blob digest's own hex shape must survive the spool's \
+             own stale-temp-file sweep"
+        );
+        Ok(())
+    }
+
     /// A passwordless capability: the ticket secret is also the compare secret.
     fn plain_secret(secret: [u8; SECRET_LEN]) -> super::NewSecret {
         super::NewSecret {
