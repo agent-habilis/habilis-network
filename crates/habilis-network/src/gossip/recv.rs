@@ -362,7 +362,9 @@ pub(crate) async fn drain_dead_receiver(
             }
             // Skip stale membership events / errors; stop on a terminal
             // `None` (the stream's actual end) or an empty buffer.
-            Some(Some(_)) => {}
+            Some(Some(
+                Ok(Event::NeighborUp(_) | Event::NeighborDown(_) | Event::Lagged | _) | Err(_),
+            )) => {}
             Some(None) | None => break,
         }
     }

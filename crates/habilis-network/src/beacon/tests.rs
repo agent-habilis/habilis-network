@@ -3464,7 +3464,10 @@ fn a_rendezvous_does_not_dial_its_own_peer() {
             loop {
                 match receiver.next().await {
                     Some(Ok(Event::NeighborUp(id))) => return id,
-                    Some(_) => {}
+                    Some(
+                        Ok(Event::NeighborDown(_) | Event::Received(_) | Event::Lagged | _)
+                        | Err(_),
+                    ) => {}
                     None => {
                         let forever: future::Pending<()> = future::pending();
                         forever.await;
@@ -3531,7 +3534,16 @@ fn a_holder_reaches_its_own_public_rendezvous_without_lookups() {
             loop {
                 match receiver.next().await {
                     Some(Ok(Event::NeighborUp(id))) if id == params.id => return,
-                    Some(_) => {}
+                    Some(
+                        Ok(
+                            Event::NeighborUp(_)
+                            | Event::NeighborDown(_)
+                            | Event::Received(_)
+                            | Event::Lagged
+                            | _,
+                        )
+                        | Err(_),
+                    ) => {}
                     None => {
                         let forever: future::Pending<()> = future::pending();
                         forever.await;
@@ -3596,7 +3608,16 @@ fn a_member_that_links_to_the_beacon_is_reported_to_its_holder() {
             loop {
                 match receiver.next().await {
                     Some(Ok(Event::NeighborUp(id))) if id == params.id => return,
-                    Some(_) => {}
+                    Some(
+                        Ok(
+                            Event::NeighborUp(_)
+                            | Event::NeighborDown(_)
+                            | Event::Received(_)
+                            | Event::Lagged
+                            | _,
+                        )
+                        | Err(_),
+                    ) => {}
                     None => {
                         let forever: future::Pending<()> = future::pending();
                         forever.await;

@@ -55,7 +55,9 @@ pub(crate) async fn subscribe_mesh(
 pub(crate) fn route(item: &TopicItem) -> Route {
     match item {
         Ok(Event::Received(_)) => Route::Data,
-        _ => Route::Control,
+        Ok(Event::NeighborUp(_) | Event::NeighborDown(_) | Event::Lagged | _) | Err(_) => {
+            Route::Control
+        }
     }
 }
 
