@@ -88,12 +88,14 @@ fn create_private_temp_at(
 
 /// Whether `candidate` is exactly [`random_temp_sibling`]'s own suffix: `.tmp.` then 16
 /// lowercase hex digits, and nothing else.
-fn is_temp_suffix(candidate: &str) -> bool {
-    if candidate.len() != TEMP_SUFFIX_LEN || !candidate.starts_with(".tmp.") {
+fn is_temp_suffix(candidate: &[u8]) -> bool {
+    if candidate.len() != TEMP_SUFFIX_LEN || !candidate.starts_with(b".tmp.") {
         return false;
     }
     let hex_digits = &candidate[5..];
-    hex_digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    hex_digits
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
 }
 
 /// Whether `entry_name` is one of our own stray temp siblings: with `final_name`, exactly
@@ -101,15 +103,20 @@ fn is_temp_suffix(candidate: &str) -> bool {
 /// sweep with no 1 final name to check against, review round 3, F3's blob-spool case: an entry
 /// per content hash, not 1 fixed name), `entry_name` ending in that same suffix, whatever
 /// precedes it.
+///
+/// Matched by raw byte, never by char: an entry name is not required to be valid UTF-8, and even
+/// one that is can still have [`random_temp_sibling`]'s own all-ASCII suffix straddled by a
+/// multi-byte character ahead of it; a `str` cut at a byte index that is not a char boundary
+/// panics; `OsStr::as_encoded_bytes` never does (review round 4, G1).
 fn is_our_temp_name(entry_name: &OsStr, final_name: Option<&OsStr>) -> bool {
-    let entry_name = entry_name.to_string_lossy();
+    let entry_bytes = entry_name.as_encoded_bytes();
     match final_name {
-        Some(final_name) => entry_name
-            .strip_prefix(final_name.to_string_lossy().as_ref())
+        Some(final_name) => entry_bytes
+            .strip_prefix(final_name.as_encoded_bytes())
             .is_some_and(is_temp_suffix),
         None => {
-            entry_name.len() >= TEMP_SUFFIX_LEN
-                && is_temp_suffix(&entry_name[entry_name.len() - TEMP_SUFFIX_LEN..])
+            entry_bytes.len() >= TEMP_SUFFIX_LEN
+                && is_temp_suffix(&entry_bytes[entry_bytes.len() - TEMP_SUFFIX_LEN..])
         }
     }
 }
@@ -364,6 +371,49 @@ mod tests {
         assert_eq!(
             fresh_contents, b"another writer's in-flight write",
             "a fresh temp file, just drawn by a live writer, must not be swept"
+        );
+    }
+
+    /// Review round 4, G1: the `final_name: None` match slices `to_string_lossy()`'s *chars* by
+    /// a *byte* index 21 short of the end; a multi-byte character straddling that cut panics
+    /// instead of simply failing the match. "é" is 1 char but 2 bytes, so a 22-byte name made of
+    /// it plus 20 ASCII digits cuts inside that character's second byte.
+    #[test]
+    fn remove_stale_temp_files_in_leaves_a_non_ascii_name_alone() {
+        let dir = unique_path("sweep-dir-non-ascii");
+        fs::create_dir_all(&dir).expect("test dir");
+        let odd = dir.join("é12345678901234567890");
+        fs::write(&odd, b"not a temp file").expect("the odd-named file can be written");
+
+        super::remove_stale_temp_files_in(&dir, None);
+
+        let odd_contents = fs::read(&odd).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            odd_contents, b"not a temp file",
+            "a non-ASCII name with no temp suffix must be left alone, not panic the sweep"
+        );
+    }
+
+    /// Review round 4, G1: a name that is not valid UTF-8 at all goes through
+    /// `to_string_lossy()` first, which replaces the invalid byte with `U+FFFD` (3 bytes for 1),
+    /// shifting the cut index into the middle of that replacement character. Checked against
+    /// `is_our_temp_name` directly, not through the filesystem: macOS filesystems refuse to
+    /// create a file whose name is not valid UTF-8 at all, so a real file of this name cannot
+    /// exist on every platform this crate runs on, only the in-memory `OsStr` can.
+    #[cfg(unix)]
+    #[test]
+    fn is_our_temp_name_rejects_a_non_utf8_name_with_no_panic() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let mut raw = vec![0xffu8];
+        raw.extend_from_slice(b"12345678901234567890");
+        let odd = OsStr::from_bytes(&raw);
+
+        assert!(
+            !super::is_our_temp_name(odd, None),
+            "a non-UTF-8 name with no temp suffix is not one of our own temp names"
         );
     }
 }
