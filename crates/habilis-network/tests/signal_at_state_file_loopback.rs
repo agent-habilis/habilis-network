@@ -101,6 +101,11 @@ fn run_child(dir: &Path) {
                 .await
                 .expect("the setup of the mesh");
             let ended = Box::pin(run(config, SignalAtStateFile, None, None)).await;
+            // A `dhat-heap` build does not exit the process on a quit, so that dhat can write its
+            // profile: there the graceful shutdown returns `Ok`.
+            if cfg!(feature = "dhat-heap") && ended.is_ok() {
+                return;
+            }
             // A CLI quit exits the process, so a return is a start that failed or ended some other way.
             panic!("run returned instead of exiting on its quit: {ended:?}");
         },
