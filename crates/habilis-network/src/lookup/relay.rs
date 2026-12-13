@@ -401,8 +401,29 @@ async fn follow_rung(
                     settling_until = None;
                 }
                 let settling = settling_until.is_some_and(|until| Instant::now() < until);
-                let alive = (connected && probes_answer(endpoint)) || settling;
-                follower.read(alive, Instant::now());
+                // iroh can report no preferred relay for a healthy one without QUIC address
+                // discovery, so a probe of our own decides that read, and needs no second one.
+                if settling || (connected && probes_answer(endpoint)) {
+                    follower.read(true, Instant::now());
+                } else if !connected {
+                    follower.read(false, Instant::now());
+                } else {
+                    let probed = follower.rung().clone();
+                    let answered = walk_until_ended(endpoint, stop, |probe_stopped| async move {
+                        relay_rung_reachable(&probed, times.probe, Some(probe_stopped))
+                            .await
+                            .then_some(probed)
+                    })
+                    .await;
+                    if is_ended(endpoint, stop) {
+                        return;
+                    }
+                    if answered.is_some() {
+                        follower.read(true, Instant::now());
+                    } else {
+                        follower.probe_failed(Instant::now());
+                    }
+                }
             }
             Wake::Round(answered, ended_at) => {
                 if let Some(lower) = follower.round_ended(&answered, ended_at, Instant::now()) {
@@ -1981,10 +2002,6 @@ mod tests {
     /// periodic report, every 20 to 26 s, has no preferred relay for one period. A liveness read
     /// that takes that as a dead rung evicts a healthy rung and walks the ladder.
     ///
-    /// A walk probes rung 0 first, at once, with an endpoint of its own, and that endpoint is a new
-    /// client key of the relay. The endpoint under test is the only other client of rung 0, so a
-    /// count of 1 says that no walk started. The count of rung 1 cannot say it: a healthy rung 0
-    /// answers inside the stagger, the walk stops there, and rung 1 sees nothing.
     #[test]
     #[ignore = "60 s: waits for 2 periods of the net report of iroh"]
     fn a_peer_on_a_healthy_rung_without_qad_is_not_evicted() {
@@ -2002,14 +2019,16 @@ mod tests {
                 homing.follow_with(endpoint.clone(), return_times(std_Duration::from_hours(1)));
             assert_eq!(home_of(&endpoint).await, vec![first], "the home relay");
 
+            let walks_before = walks_ended();
             time::sleep(std_Duration::from_secs(60)).await;
-            let clients = relay_clients(&first_server);
+            let walks = walks_ended() - walks_before;
+            drop(first_server);
             endpoint.close().await;
             drop(follower.await);
 
             assert_eq!(
-                clients, 1,
-                "the endpoint judged its healthy rung dead and walked the ladder: a probe endpoint of the walk joined rung 0"
+                walks, 0,
+                "the endpoint judged its healthy rung dead and walked the ladder"
             );
         });
     }
@@ -2645,12 +2664,6 @@ mod tests {
             }
             time::sleep(std_Duration::from_millis(500)).await;
         }
-    }
-
-    /// How many distinct endpoints connected to a relay as clients. A probe endpoint of a walk is
-    /// a new one each time.
-    fn relay_clients(server: &Server) -> u64 {
-        server.metrics().server.unique_client_keys.get()
     }
 
     /// How many HTTP connections a relay accepted. An endpoint that holds a relay in its map
