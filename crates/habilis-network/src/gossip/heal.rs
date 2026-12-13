@@ -12,38 +12,6 @@ use crate::gossip::event::NodeEvent;
 use crate::lookup;
 use crate::transport::probe;
 use n0_future::task;
-/// Let go of the rendezvous if this node is due to
-/// ([`EventLoopState::should_release_rendezvous`]).
-///
-/// Gossip is told to leave it: the beacon then keeps no claim on this node and
-/// does not dial it back, and gossip closes the link once the beacon has the
-/// notice. The link is never closed from here: an early close would reach the
-/// beacon as a lost connection, not as a leave. The `WebRTC` session, which
-/// gossip does not own, is not touched here either: once the link is down and
-/// the rendezvous is not wanted, the heal tick detaches it
-/// (`negotiate_rendezvous_session`). A timer here could detach the session of a
-/// later visit.
-pub(crate) async fn release_rendezvous_if_due(
-    state: &mut EventLoopState,
-    context: &HandlerCtx<'_>,
-) {
-    if !state.should_release_rendezvous(Instant::now()) {
-        return;
-    }
-    if let Err(error) = context
-        .sender
-        .leave_peers(vec![context.rendezvous_id])
-        .await
-    {
-        tracing::warn!(
-            target: "habilis_network::gossip",
-            %error,
-            "could not tell gossip to leave the rendezvous"
-        );
-        return;
-    }
-    state.mark_rendezvous_released(context.endpoint.id());
-}
 
 /// Re-graft the rendezvous. `join_peers` is a cheap enqueue.
 ///

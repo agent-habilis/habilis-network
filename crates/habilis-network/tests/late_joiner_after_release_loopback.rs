@@ -1,17 +1,12 @@
-//! A joiner that arrives after every old member released the rendezvous.
+//! A joiner that arrives after the mesh formed. It must learn the members, and the members must
+//! learn the joiner, before the 90 s plumtree dedup window ends. A delivery that waits for that
+//! window is a failure.
 //!
-//! A rendezvous that all members released has no gossip neighbor, so a join
-//! to it starts no walk. The joiner must still learn the members, and the
-//! members must still learn the joiner, before the 90 s plumtree dedup window
-//! ends. A delivery that waits for that window is a failure.
-//!
-//! Six members on a local relay, the default transport list. The test waits
-//! until each of the five joiners logged the release of the rendezvous with
-//! three links or more. Then a seventh member joins.
+//! Six members on a local relay, the default transport list. Then a seventh member joins.
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use habilis_network::membership::{self, Inspect, Membership, Request};
@@ -21,8 +16,6 @@ use habilis_network::protocol::Lookup;
 use habilis_network::net::test_relay;
 use tokio::time;
 const OLD_MEMBERS: usize = 6;
-const RELEASE_LINKS: usize = 3;
-const PRECONDITION_DEADLINE: Duration = Duration::from_mins(1);
 const FORMATION_DEADLINE: Duration = Duration::from_mins(2);
 /// Less than the 90 s dedup window: a delivery that waited for it is a failure.
 const LATE_JOINER_DEADLINE: Duration = Duration::from_mins(1);
@@ -59,28 +52,6 @@ async fn roster(member: &Membership) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// How many different members logged a release with `RELEASE_LINKS` links or
-/// more. A member that releases twice counts once.
-fn members_released_with_enough_links() -> usize {
-    let logs = logs();
-    let local_member = |line: &str| -> Option<String> {
-        let field = line.split("local=").nth(1)?;
-        field.split_whitespace().next().map(str::to_owned)
-    };
-    let members: BTreeSet<String> = logs
-        .lines()
-        .filter(|line| line.contains("released the rendezvous"))
-        .filter(|line| {
-            let field = line.split("links=").nth(1);
-            let word = field.and_then(|rest| rest.split_whitespace().next());
-            word.and_then(|count| -> Option<usize> { count.parse().ok() })
-                .is_some_and(|count| count >= RELEASE_LINKS)
-        })
-        .filter_map(local_member)
-        .collect();
-    members.len()
-}
-
 fn release_lines() -> String {
     let text = logs();
     let lines: Vec<_> = text
@@ -91,7 +62,7 @@ fn release_lines() -> String {
 }
 
 #[test]
-fn a_joiner_after_every_member_released_the_rendezvous_meets_all_members() {
+fn a_joiner_after_the_mesh_formed_meets_all_members() {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::transport=debug",
     );
@@ -148,17 +119,6 @@ fn a_joiner_after_every_member_released_the_rendezvous_meets_all_members() {
             assert!(
                 formation.elapsed() < FORMATION_DEADLINE,
                 "the old mesh never formed\n{}",
-                release_lines()
-            );
-            time::sleep(Duration::from_millis(250)).await;
-        }
-
-        let precondition = Instant::now();
-        while members_released_with_enough_links() < OLD_MEMBERS - 1 {
-            assert!(
-                precondition.elapsed() < PRECONDITION_DEADLINE,
-                "not every joiner released the rendezvous with {RELEASE_LINKS} links or more \
-             inside {PRECONDITION_DEADLINE:?}\n{}",
                 release_lines()
             );
             time::sleep(Duration::from_millis(250)).await;

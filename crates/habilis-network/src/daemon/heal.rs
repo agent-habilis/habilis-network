@@ -81,9 +81,6 @@ pub(super) async fn run_heal(
     // A browser-shaped peer's rendezvous link can only ever be admitted on
     // a data channel; keep offering one while the link is down.
     webrtc::rendezvous::negotiate_rendezvous_session(state, context);
-    // A node that came back to a mesh whose links are all up gets no link
-    // event to release on, so the heal tick checks too.
-    gossip::heal::release_rendezvous_if_due(state, context).await;
     let threshold = heal_stall_threshold();
     let hard_edge = is_resume(gap.mono, threshold) || is_wall_resume(gap.wall, gap.mono, threshold);
     if hard_edge {

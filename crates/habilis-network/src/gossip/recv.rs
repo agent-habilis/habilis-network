@@ -179,7 +179,6 @@ pub(crate) async fn handle_gossip_event(
                 // links that stayed on the relay.
                 #[cfg(feature = "multihop")]
                 event_loop::linkstate_now(state, context).await;
-                super::heal::release_rendezvous_if_due(state, context).await;
             }
         }
         Some(Ok(Event::NeighborDown(node_id))) => {
@@ -191,7 +190,9 @@ pub(crate) async fn handle_gossip_event(
                 peer_neighbor_down(state, context, node_id).await;
             }
             if arms_reclaim(
-                is_rendezvous && !state.rendezvous_flags.contains(&RendezvousFlag::Released),
+                is_rendezvous
+                    && !state.rendezvous_flags.contains(&RendezvousFlag::Released)
+                    && state.rendezvous_wanted(),
                 state.linked_endpoints.len(),
                 !state.rendezvous_flags.contains(&RendezvousFlag::Linked)
                     && state.rendezvous_wanted(),
@@ -262,7 +263,8 @@ fn rendezvous_neighbor_down(
     // The holder is gone, so the identity is up for arbitration
     // again and any earlier reading of it is spent.
     state.forget_rendezvous_verdict();
-    if state.rendezvous_flags.contains(&RendezvousFlag::Released) {
+    // TODO(pure): with links enough, the beacon's view dropping this link is normal.
+    if state.rendezvous_flags.contains(&RendezvousFlag::Released) || !state.rendezvous_wanted() {
         return;
     }
     // The holder is gone, so a round that is still dialling it is moot, and its slot would refuse
