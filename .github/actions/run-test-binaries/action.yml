@@ -1,0 +1,132 @@
+name: Run test binaries
+description: >-
+  Run the test binaries of one `cargo test` row concurrently, `test-jobs` at a time, then the
+  doctests of the row. The two `ci.yml` rows that run tests (`Test` and `Test (blob)`) use this
+  action, and `cargo task test` does the same in Rust (`tasks/src/gate/parallel_test.rs`): keep the
+  `heavy` names of the two in step. It is an action and not a `.sh` file because the repo refuses
+  shell script files (`scripts/script-language`); inline shell is allowed.
+inputs:
+  build-json:
+    description: >-
+      The output of `cargo test <selection> --no-run --message-format=json-render-diagnostics`,
+      built by the step before.
+    required: true
+  selection:
+    description: >-
+      The selection of the row, such as `--workspace` or `-p habilis-network --features blob`; the
+      doctests run with the same. It is split on spaces into cargo arguments.
+    required: true
+  test-jobs:
+    description: How many test binaries run at a time.
+    required: false
+    default: "4"
+  shard:
+    description: >-
+      Which part of the row this step runs, from 1 to `shards`. The ordered list (start-first
+      binaries in the order of `heavy`, then the others by path, then the doctests) is dealt out
+      round robin, so each shard gets every `shards`-th entry and the slowest binaries are spread.
+    required: false
+    default: "1"
+  shards:
+    description: How many parts the row is split into. 1 runs the whole row.
+    required: false
+    default: "1"
+  rust-log:
+    description: >-
+      The `RUST_LOG` filter of the test binaries. Passed as an input because a composite action does
+      not rely on the env of the calling step. Empty leaves `RUST_LOG` as the job has it.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Run test binaries
+      shell: bash
+      env:
+        BUILD_JSON: ${{ inputs.build-json }}
+        SELECTION: ${{ inputs.selection }}
+        TEST_JOBS: ${{ inputs.test-jobs }}
+        SHARD: ${{ inputs.shard }}
+        SHARDS: ${{ inputs.shards }}
+        RUST_LOG_INPUT: ${{ inputs.rust-log }}
+      run: |
+        if [ -n "$RUST_LOG_INPUT" ]; then export RUST_LOG="$RUST_LOG_INPUT"; fi
+        # A composite step runs with `-e`; the runner never did, because it needs the status of each part.
+        set +e
+        set -uo pipefail
+
+        build_json=$BUILD_JSON
+        logs="${RUNNER_TEMP:?}/test-logs"
+        rm -rf "$logs"
+        mkdir -p "$logs"
+        export logs
+        # The selection of the row, for the doctests (word-split on purpose: it is cargo arguments).
+        doc_args=$SELECTION
+        export doc_args
+
+        # Every test executable and the manifest of its package, from the build: a new test file is run
+        # without a list to edit. `cargo test` runs a binary in its package dir with CARGO_MANIFEST_DIR
+        # set, so each one here does the same.
+        jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
+               | [.executable, .manifest_path] | @tsv' "$build_json" | sort -u > "$logs/list.tsv"
+        if [ ! -s "$logs/list.tsv" ]; then
+          echo "::error::cargo built no test binaries"
+          exit 1
+        fi
+        # The binaries that hold a test of 100 s or more start first, in the order of `heavy`; a binary
+        # that starts last stretches the whole run. The doctests (cargo compiles them as it runs them)
+        # go last. Then the shard keeps every `SHARDS`-th entry: with the slowest first, round robin
+        # spreads them over the shards.
+        heavy='webrtc_full_roster_loopback|underlay_above_cap_loopback|habilis_network|rendezvous_release_loopback|mesh_transport_lists|relay_lookup_only_refusal'
+        {
+          awk -F'\t' -v heavy="$heavy" 'BEGIN { n = split(heavy, h, "|") }
+            { rank = n + 1; for (i = 1; i <= n; i++) if ($1 ~ ("/" h[i] "-[0-9a-f]+$")) { rank = i; break }
+              printf "%03d\t%s\n", rank, $0 }' "$logs/list.tsv" \
+            | sort -s -k1,1 | cut -f2-
+          printf 'doctests\t-\n'
+        } | awk -v shard="$SHARD" -v shards="$SHARDS" '(NR - 1) % shards == shard - 1' > "$logs/order.tsv"
+        echo "Shard $SHARD of $SHARDS: running $(wc -l < "$logs/order.tsv") entries (test binaries, and the doctests in one shard), $TEST_JOBS at a time"
+        run_one() {
+          exe=$1
+          manifest=$2
+          start=$SECONDS
+          if [ "$exe" = doctests ]; then
+            name=doctests
+            # shellcheck disable=SC2086
+            cargo test $doc_args --doc > "$logs/$name.log" 2>&1
+          else
+            name=$(basename "$exe")
+            dir=$(dirname "$manifest")
+            (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" > "$logs/$name.log" 2>&1)
+          fi
+          echo "$? $((SECONDS - start)) $name" > "$logs/$name.result"
+        }
+        export -f run_one
+        # The step runs with `-e`, and xargs exits non-zero when a child is killed (an OOM kill, a signal)
+        # before it wrote its result: keep going, so the summary and the logs below are printed, and fail
+        # at the end.
+        status=0
+        xargs -P "$TEST_JOBS" -L1 bash -c 'run_one "$0" "$1"' < "$logs/order.tsv" || status=1
+        # One line per binary, slowest first, then the log of each one that failed.
+        cat "$logs"/*.result 2>/dev/null | sort -k2,2nr | awk '{ printf "%-7s %5ss  %s\n", ($1 == 0 ? "passed" : "FAILED"), $2, $3 }' || true
+        while read -r code seconds name; do
+          if [ "$code" -ne 0 ]; then
+            status=1
+            echo "::group::FAILED $name"
+            cat "$logs/$name.log"
+            echo "::endgroup::"
+          fi
+        done < <(cat "$logs"/*.result 2>/dev/null)
+        # A binary with no result file never finished (killed before the echo of `run_one`): that is a
+        # failure too, and its log is what it printed before it died.
+        while IFS=$'\t' read -r exe manifest; do
+          if [ "$exe" = doctests ]; then name=doctests; else name=$(basename "$exe"); fi
+          if [ ! -f "$logs/$name.result" ]; then
+            status=1
+            echo "::error::$name left no result: it was killed before it finished"
+            echo "::group::NO RESULT $name"
+            cat "$logs/$name.log" 2>/dev/null || true
+            echo "::endgroup::"
+          fi
+        done < "$logs/order.tsv"
+        exit $status

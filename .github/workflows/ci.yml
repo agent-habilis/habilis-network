@@ -16,8 +16,9 @@ jobs:
   # The split of the old `Check` job (35 steps in one serial job) into four that run side by
   # side. `lint` is everything that reads the host build without running a test: format,
   # advisories, clippy, the style scripts, doc links and the check matrix. `wasm` is the wasm32
-  # half, `test` runs the workspace tests, and `test-features` runs the test rows that need a
-  # feature set the workspace run does not have. Each has its own cache key.
+  # half, `test-shard` runs the workspace tests in two shards, `test-blob` the `blob` row, and
+  # `test-features` the other test rows that need a feature set the workspace run does not have.
+  # `test` gates the shards and the blob row under one required name. Each has its own cache key.
   #
   # A branch protection rule that names the old `Check` job as required must name these four.
   lint:
@@ -287,9 +288,31 @@ jobs:
             exit 1
           fi
 
+  # `Test` is the required check: it passes when the two shards of the workspace row and the blob
+  # row pass. The rows are split over runners because the step is bound by test time, not CPU: the
+  # 112 entries sum to about 1650 s at 4 at a time on a 4-vCPU runner (Test 8.4-9.3 min in one job).
+  # The ruleset requires `Test` and `Test (features)`, so the split needs no ruleset change.
   test:
     name: Test
+    if: always()
+    needs: [test-shard, test-blob]
     runs-on: ubuntu-latest
+    steps:
+      - name: All test rows passed
+        env:
+          SHARDS: ${{ needs.test-shard.result }}
+          BLOB: ${{ needs.test-blob.result }}
+        run: |
+          echo "Test (shard n/2): $SHARDS, Test (blob): $BLOB"
+          [ "$SHARDS" = success ] && [ "$BLOB" = success ]
+
+  test-shard:
+    name: Test (shard ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
 
     steps:
       - uses: actions/checkout@v6
@@ -300,10 +323,12 @@ jobs:
           cache: false
 
       # One cache per job (`shared-key`): the jobs build different things, and sharing one key
-      # would make each of them overwrite the cache of the others.
+      # would make each of them overwrite the cache of the others. The two shards build the same
+      # thing, so they share one key and only shard 1 saves it.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
+          save-if: ${{ matrix.shard == 1 }}
 
       # Runs habilis-network-stream's integration tests too, relay and WebRTC-only ones
       # included, on purpose: they are the only CI proof of the stream's
@@ -319,80 +344,68 @@ jobs:
       # fails a test on any WARN), so 4 is the local default (`DEFAULT_JOBS` in
       # tasks/src/gate/parallel_test.rs). The hosted runner has 4 vCPUs. Test failed in 2 of 3 warm
       # runs at 4 before the flaky-test fixes (#84), and passed 5 of 5 at 4 with them (wall 9.0-10.1 min,
-      # Test 8.1-9.7 min; at 2 Test took about 15 min), so CI uses 4. Without those fixes, set 2. Keep the START_FIRST names of the two in step.
+      # Test 8.1-9.7 min; at 2 Test took about 15 min), so CI uses 4. Without those fixes, set 2. The runner is
+      # the composite action `.github/actions/run-test-binaries`, shared with `Test (blob)`; keep its
+      # `heavy` names and the START_FIRST names of the two in step. (It is an action and not a script
+      # file because `scripts/script-language` refuses shell files.)
+      #
+      # Each shard builds the whole row (about 80 s warm) and runs every second entry of the ordered
+      # list. The floor of a shard is its slowest binary, `webrtc_full_roster_loopback` (230-263 s).
       - name: Test (build)
         run: cargo test --workspace --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
 
+      # The action takes `test-jobs` and `rust-log` as inputs: a composite action does not rely on the env
+      # of the calling step.
       - name: Test
-        env:
-          TEST_JOBS: 4
-        run: |
-          set -uo pipefail
-          logs="$RUNNER_TEMP/test-logs"
-          rm -rf "$logs"
-          mkdir -p "$logs"
-          export logs
-          # Every test executable and the manifest of its package, from the build above: a new test
-          # file is run without a list to edit. `cargo test` runs a binary in its package dir with
-          # CARGO_MANIFEST_DIR set, so each one here does the same.
-          jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
-                 | [.executable, .manifest_path] | @tsv' "$RUNNER_TEMP/build.json" | sort -u > "$logs/list.tsv"
-          if [ ! -s "$logs/list.tsv" ]; then
-            echo "::error::cargo built no test binaries"
-            exit 1
-          fi
-          # The binaries that hold a test of 100 s or more start first; a binary that starts last
-          # stretches the whole run. The doctests (cargo compiles them as it runs them) go last.
-          heavy='webrtc_full_roster_loopback|underlay_above_cap_loopback|rendezvous_release_loopback|mesh_transport_lists|relay_lookup_only_refusal'
-          {
-            awk -F'\t' -v re="/($heavy)-[0-9a-f]+\$" '{ print (($1 ~ re) ? 0 : 1) "\t" $0 }' "$logs/list.tsv" \
-              | sort -s -k1,1 | cut -f2-
-            printf 'doctests\t-\n'
-          } > "$logs/order.tsv"
-          echo "Running $(($(wc -l < "$logs/order.tsv") - 1)) test binaries and the doctests, $TEST_JOBS at a time"
-          run_one() {
-            exe=$1
-            manifest=$2
-            start=$SECONDS
-            if [ "$exe" = doctests ]; then
-              name=doctests
-              cargo test --workspace --doc > "$logs/$name.log" 2>&1
-            else
-              name=$(basename "$exe")
-              dir=$(dirname "$manifest")
-              (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe" > "$logs/$name.log" 2>&1)
-            fi
-            echo "$? $((SECONDS - start)) $name" > "$logs/$name.result"
-          }
-          export -f run_one
-          # The step runs with `-e`, and xargs exits non-zero when a child is killed (an OOM kill, a
-          # signal) before it wrote its result: keep going, so the summary and the logs below are
-          # printed, and fail at the end.
-          status=0
-          xargs -P "$TEST_JOBS" -L1 bash -c 'run_one "$0" "$1"' < "$logs/order.tsv" || status=1
-          # One line per binary, slowest first, then the log of each one that failed.
-          cat "$logs"/*.result 2>/dev/null | sort -k2,2nr | awk '{ printf "%-7s %5ss  %s\n", ($1 == 0 ? "passed" : "FAILED"), $2, $3 }' || true
-          while read -r code seconds name; do
-            if [ "$code" -ne 0 ]; then
-              status=1
-              echo "::group::FAILED $name"
-              cat "$logs/$name.log"
-              echo "::endgroup::"
-            fi
-          done < <(cat "$logs"/*.result 2>/dev/null)
-          # A binary with no result file never finished (killed before the echo of `run_one`): that
-          # is a failure too, and its log is what it printed before it died.
-          while IFS=$'\t' read -r exe manifest; do
-            if [ "$exe" = doctests ]; then name=doctests; else name=$(basename "$exe"); fi
-            if [ ! -f "$logs/$name.result" ]; then
-              status=1
-              echo "::error::$name left no result: it was killed before it finished"
-              echo "::group::NO RESULT $name"
-              cat "$logs/$name.log" 2>/dev/null || true
-              echo "::endgroup::"
-            fi
-          done < "$logs/order.tsv"
-          exit $status
+        uses: ./.github/actions/run-test-binaries
+        with:
+          build-json: ${{ runner.temp }}/build.json
+          selection: --workspace
+          test-jobs: 4
+          shard: ${{ matrix.shard }}
+          shards: 2
+
+  # Not covered by the `--workspace` run of the `test-shard` job: `blob` is off by default, so its
+  # ticket round-trips and the loopback offload→fetch test never run there. Its own job, gated by
+  # `Test`: in `Test (features)` it made that job the slowest after the shard split.
+  test-blob:
+    name: Test (blob)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Reads rust-toolchain.toml — do not duplicate the version here.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-blob
+
+      # `RUST_LOG` is one filter for the whole test binary, and a test that fails prints the lines it
+      # captured. The beacon and relay lines are the trace of the `Another endpoint connected with
+      # the same endpoint id` WARN, which failed a test of this row once and did not come back in 130
+      # local runs. A passing test prints nothing, and the suite takes the same time (measured, 2 runs
+      # each: 77.2 to 78.1 s without, 77.6 and 77.7 s with).
+      # The binaries run `TEST_JOBS` (4) at a time with the runner of the `test-shard` job, as the `blob`
+      # row of `tasks/src/gate.rs` does through `cargo task test`; one at a time the step took
+      # 289 s.
+      # Drift with `tasks/src/gate.rs`, left as it is until the owner decides (it changes which
+      # tests a gate runs): the `RUST_LOG` here is set here and not in the `blob` row of
+      # `STEPS`; the relay rung follower step of `Test (features)` has no row there; and the
+      # `send_ladder_matrix` row there (two `--include-ignored` cells) has no step in this file.
+      - name: Test (blob build)
+        run: cargo test -p habilis-network --features blob --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build-blob.json"
+
+      - name: Test (blob)
+        uses: ./.github/actions/run-test-binaries
+        with:
+          build-json: ${{ runner.temp }}/build-blob.json
+          selection: -p habilis-network --features blob
+          test-jobs: 4
+          rust-log: habilis_network::beacon=debug,iroh::socket::transports::relay=debug,iroh_relay=debug
 
   test-features:
     name: Test (features)
@@ -412,33 +425,6 @@ jobs:
         with:
           shared-key: test-features
 
-      # Not covered by the `--workspace` run of the `test` job: `blob` is off by default, so its
-      # ticket round-trips and the loopback offload→fetch test never run there.
-      # `RUST_LOG` is one filter for the whole test binary, and a test that fails prints the lines it
-      # captured. The beacon and relay lines are the trace of the `Another endpoint connected with
-      # the same endpoint id` WARN, which failed a test of this row once and did not come back in 130
-      # local runs. A passing test prints nothing, and the suite takes the same time (measured, 2 runs
-      # each: 77.2 to 78.1 s without, 77.6 and 77.7 s with).
-      # Drift with `tasks/src/gate.rs`, left as it is until the owner decides (it changes which
-      # tests a gate runs): the `RUST_LOG` above is set here and not in the `blob` row of
-      # `STEPS`; the relay rung follower step below has no row there; and the `send_ladder_matrix`
-      # row there (two `--include-ignored` cells) has no step in this file.
-      - name: Test (blob)
-        env:
-          RUST_LOG: habilis_network::beacon=debug,iroh::socket::transports::relay=debug,iroh_relay=debug
-        run: cargo test -p habilis-network --features blob
-
-      # Not covered by the `test` job: these relay follower tests are ignored, because
-      # each waits 20-60 s for real relay timers. a_peer_on_a_healthy_rung_without_qad_is_not_evicted
-      # is the CI proof of the fix in the iroh fork (agent-habilis/iroh#7): an
-      # incremental net report must measure a relay with no QUIC address discovery,
-      # or a peer on a healthy tunnel rung walks the ladder in every second period.
-      # It failed on iroh e970dd25 in 10 of 10 runs. The others prove that a beacon
-      # leaves a rung that dies silently, that a return round does not hold back the
-      # liveness read, that a full outage keeps the follower of a peer and of the
-      # beacon alive, and that a peer leaves a rung that dies, that refuses the relay
-      # connection, or that is down at start. The libtest harness runs them in
-      # parallel, so the step takes about 60 s.
       - name: Test (relay rung follower)
         run: >-
           cargo test -p habilis-network --lib -- --ignored --exact
@@ -452,20 +438,20 @@ jobs:
           lookup::relay::tests::a_peer_endpoint_moves_to_the_next_rung_when_its_rung_dies
           lookup::relay::tests::the_old_relay_connection_of_a_beacon_that_moved_in_place_closes_when_idle
 
-      # Not covered by the `--workspace` run of the `test` job: the loopback suite is behind
+      # Not covered by the `--workspace` run of the `test-shard` job: the loopback suite is behind
       # `required-features = ["native"]`, so a default-feature test run skips
       # it. It stands up two real endpoints and completes a QUIC handshake over
       # a str0m data channel, offline via `IceConfig::host_only()`.
       - name: Test (webrtc, native backend)
         run: cargo test -p habilis-network-iroh-webrtc-transport --features native
 
-      # Not covered by the `--workspace` run of the `test` job: the runner's page helpers, and
+      # Not covered by the `--workspace` run of the `test-shard` job: the runner's page helpers, and
       # their tests, are behind the `mesh` and `bench` features, and `bench`
       # is the lighter of the two.
       - name: Test (tasks, bench)
         run: cargo test -p tasks --features bench
 
-      # The `test` job already runs the relay-policy proofs
+      # The `test-shard` job already runs the relay-policy proofs
       # (`tests/relay_lookup_only_*.rs`, `tests/mesh_transport_lists.rs`):
       # habilis-network-stream's dev-dependency on habilis-network
       # (`crates/habilis-network-stream/Cargo.toml`) turns on `iroh-test-utils`, and cargo
