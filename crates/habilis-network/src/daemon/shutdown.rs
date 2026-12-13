@@ -543,47 +543,54 @@ mod tests {
     /// The test binary runs the signal test again, in a process of its own, with this variable set.
     const SIGNAL_CHILD: &str = "HABILIS_TEST_EARLY_SIGNAL_CHILD";
 
-    /// A signal that comes right after the handlers are spawned reaches the quit channel. The run
-    /// writes its state file once this returns, so a handler that a task registers only when it
-    /// first runs leaves a window in which the signal takes the default action: the process ends
-    /// and the state file stays. The runtime has one thread and the test does not yield before
-    /// the signal, so no spawned task has run yet. The check runs in a child process, because the
+    /// Each termination signal that comes right after the handlers are spawned reaches the quit
+    /// channel.
+    ///
+    /// The run writes its state file once this returns, so a handler that a task registers only
+    /// when it first runs leaves a window in which the signal takes the default action: the process
+    /// ends and the state file stays. The runtime has one thread and the test does not yield before
+    /// a signal, so no spawned task has run yet. The check runs in a child process, because the
     /// default action ends the process.
     #[test]
-    fn a_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel() {
+    fn each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use super::spawn_quit_signal_tasks;
 
             if env::var_os(SIGNAL_CHILD).is_some() {
                 let mut quit_rx =
                     spawn_quit_signal_tasks(false, None).expect("the handlers can be registered");
-                let sent = Command::new("kill")
-                    .args(["-HUP", &process::id().to_string()])
-                    .status()
-                    .expect("kill can be run");
-                assert!(sent.success(), "kill could not signal this process");
-                // Block without yielding, so that the signal lands while no spawned task has run.
-                thread::sleep(Duration::from_millis(200));
-                let quit = time::timeout(Duration::from_secs(5), quit_rx.recv()).await;
-                println!("QUIT_RECEIVED {}", matches!(quit, Ok(Some(()))));
+                // TERM is what `leave` sends, HUP what a closing parent sends, INT is Ctrl-C.
+                for signal in ["-INT", "-TERM", "-HUP", "-QUIT"] {
+                    let sent = Command::new("kill")
+                        .args([signal, &process::id().to_string()])
+                        .status()
+                        .expect("kill can be run");
+                    assert!(sent.success(), "kill could not signal this process");
+                    // Block without yielding, so that the signal lands while no spawned task has run.
+                    thread::sleep(Duration::from_millis(200));
+                    let quit = time::timeout(Duration::from_secs(5), quit_rx.recv()).await;
+                    println!("QUIT_RECEIVED {signal} {}", matches!(quit, Ok(Some(()))));
+                }
                 return;
             }
             let mut command = Command::new(env::current_exe().expect("the test binary"));
             command
                 .args([
                     "--exact",
-                    "daemon::shutdown::tests::a_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
+                    "daemon::shutdown::tests::each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
                     "--nocapture",
                     "--test-threads=1",
                 ])
                 .env(SIGNAL_CHILD, "1");
             let output = command.output().expect("run the test binary");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                stdout.contains("QUIT_RECEIVED true"),
-                "the signal did not reach the quit channel (child {}): {stdout}",
-                output.status
-            );
+            for signal in ["-INT", "-TERM", "-HUP", "-QUIT"] {
+                assert!(
+                    stdout.contains(&format!("QUIT_RECEIVED {signal} true")),
+                    "{signal} did not reach the quit channel (child {}): {stdout}",
+                    output.status
+                );
+            }
         });
     }
 }
