@@ -4,8 +4,10 @@
 //! once, on the way out, and it was the largest block of the file that never
 //! touched a tick.
 
-use std::mem;
 #[cfg(feature = "host")]
+use std::io;
+use std::mem;
+#[cfg(all(feature = "host", not(unix)))]
 use tokio::signal;
 
 mod owned_endpoints;
@@ -127,26 +129,37 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
 /// daemon for a `/gossip-*` session) tends to send; without catching it
 /// the default action terminated the daemon without cleanup, stranding a
 /// ghost pill on the statusline. Only SIGKILL stays uncatchable.
+///
+/// On unix every handler is registered before this returns, not when its task first runs: a
+/// signal that comes before the registration takes the default action, which ends the process
+/// and leaves the state file.
+///
+/// # Errors
+/// A unix handler cannot be registered.
 #[cfg(feature = "host")]
 pub(super) fn spawn_quit_signal_tasks(
     exit_on_quit: bool,
     owner: Option<Owner>,
-) -> mpsc::Receiver<()> {
+) -> io::Result<mpsc::Receiver<()>> {
     let (quit_tx, quit_rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel(1);
-    let ctrl_c_tx = quit_tx.clone();
-    tokio::spawn(async move {
-        let _ = signal::ctrl_c().await;
-        let _ = ctrl_c_tx.send(()).await;
-    });
+    #[cfg(not(unix))]
+    {
+        let ctrl_c_tx = quit_tx.clone();
+        tokio::spawn(async move {
+            let _ = signal::ctrl_c().await;
+            let _ = ctrl_c_tx.send(()).await;
+        });
+    }
     #[cfg(unix)]
     for kind in [
+        unix::SignalKind::interrupt(),
         unix::SignalKind::terminate(),
         unix::SignalKind::hangup(),
         unix::SignalKind::quit(),
     ] {
+        let mut signal = unix::signal(kind)?;
         let signal_tx = quit_tx.clone();
         tokio::spawn(async move {
-            let mut signal = unix::signal(kind).expect("failed to register termination handler");
             signal.recv().await;
             let _ = signal_tx.send(()).await;
         });
@@ -158,7 +171,7 @@ pub(super) fn spawn_quit_signal_tasks(
     if exit_on_quit {
         spawn_orphan_watch(quit_tx, owner);
     }
-    quit_rx
+    Ok(quit_rx)
 }
 /// Whether `pid` can own a daemon, with the checks and messages of
 /// `EventLoopConfig::owner_pid`. For a launcher that must refuse a bad
@@ -542,7 +555,8 @@ mod tests {
             use super::spawn_quit_signal_tasks;
 
             if env::var_os(SIGNAL_CHILD).is_some() {
-                let mut quit_rx = spawn_quit_signal_tasks(false, None);
+                let mut quit_rx =
+                    spawn_quit_signal_tasks(false, None).expect("the handlers can be registered");
                 let sent = Command::new("kill")
                     .args(["-HUP", &process::id().to_string()])
                     .status()
