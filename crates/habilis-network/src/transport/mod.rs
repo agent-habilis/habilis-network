@@ -68,7 +68,7 @@ pub(crate) use outbox::Resend;
 pub(crate) use payload_path::{PROBE_DEADLINE, refuse_relayed};
 pub(crate) use payload_path::{PathGate, PayloadPath, RELAY_REFUSED, payload_allowed_on};
 pub use pool::LONGEST_SEND_CALL;
-pub(crate) use pool::UnicastPool;
+pub(crate) use pool::{ConnectionProofSender, UnicastPool, connection_proof_sender};
 #[cfg(any(test, all(feature = "iroh-test-utils", not(target_arch = "wasm32"))))]
 pub(crate) use send::resolve;
 pub use send::{
@@ -78,7 +78,7 @@ pub use send::{
 pub(crate) use send::{
     ask_lane, can_unicast, directed_endpoint, lane_for, send_best_effort, send_dialing_back,
 };
-pub(crate) use unicast_acceptor::{UnicastAcceptor, UnicastFrame, mesh_frame_check};
+pub(crate) use unicast_acceptor::{UnicastAcceptor, UnicastFrame, connection_proof_check};
 pub(crate) use webrtc::{IceProfile, MESH_WEBRTC_SIGNAL_ALPN, UdpTransport, WebRtcSignalAcceptor};
 
 /// ALPN for the unicast channel, with its own protocol identity, distinct from `GOSSIP_ALPN` and

@@ -123,6 +123,10 @@ pub async fn run<Driver: NodeDriver>(
         .map_err(EventLoopError::internal)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "review round 2's R2 connection-proof wiring put it a few lines over"
+)]
 async fn run_checked<Driver: NodeDriver>(
     config: EventLoopConfig,
     app: Driver,
@@ -178,6 +182,15 @@ async fn run_checked<Driver: NodeDriver>(
         runtime.live_count.take(),
         &rendezvous.rendezvous_params,
     );
+    // Review round 2, R2: each dial of the real pool sends its own connection proof. The acceptor
+    // installs the matching check at `setup_mesh_inner` (`unicast_acceptor.set_connection_check`);
+    // this is the dial side's counterpart, both keyed by `state.frame_mac_key()` (R4).
+    let connection_proof: transport::ConnectionProofSender = transport::connection_proof_sender(
+        mesh.mesh.clone(),
+        state.frame_mac_key().cloned(),
+        endpoints.endpoint.id(),
+    );
+    state.unicast_pool.set_connection_proof(connection_proof);
     let relay_refused_rx = wire_relay_refused(&state);
 
     let (rendezvous_state, rival_probe, rung_reports) = start_rendezvous(

@@ -27,6 +27,12 @@ use super::MeshId;
 /// existing mesh id key differently, which is a wire-incompatible change.
 const FRAME_MAC_DOMAIN: &str = "habilis-network-protocol message mesh frame mac v1";
 
+/// Domain string for a unicast connection's own proof at connect (review round 2, R2): under the
+/// same key [`MeshProof::key`] derives, but over different bytes (the two endpoints' ids, not a
+/// frame's canonical bytes), so a connection proof and a frame proof under the same key can never
+/// read as each other.
+const CONNECTION_PROOF_DOMAIN: &[u8] = b"habilis-network-protocol unicast connection mac v1";
+
 /// A 32-byte keyed MAC over a message's canonical bytes, proving the author knows the mesh
 /// credential (the [`MeshId`]) — not just an overheard [`super::MeshTag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +73,46 @@ impl MeshProof {
     #[must_use]
     pub fn verify(&self, mesh: &MeshId, secret: Option<&SymmetricKey>, canonical: &[u8]) -> bool {
         *self == Self::compute(mesh, secret, canonical)
+    }
+
+    /// The proof a unicast connection's dialer sends before any frame, to promote the connection
+    /// itself rather than one frame on it (review round 2, R2): a keyed MAC, under the same key a
+    /// frame's own proof uses, over [`CONNECTION_PROOF_DOMAIN`], `dialer`'s endpoint id, and
+    /// `acceptor`'s endpoint id — each a fixed 32 bytes, so the concatenation has one reading.
+    /// QUIC's own handshake ties an accepted connection to the peer id it authenticates on both
+    /// sides, so the acceptor always recomputes this against the dialer and acceptor ids *of that
+    /// connection*: a value captured from a connection dialed by one endpoint does not verify
+    /// replayed on a connection dialed by another, and a value an endpoint sends itself gives it
+    /// nothing new to replay.
+    #[must_use]
+    pub fn connection_proof(
+        mesh: &MeshId,
+        secret: Option<&SymmetricKey>,
+        dialer: &[u8; 32],
+        acceptor: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut message = Vec::with_capacity(CONNECTION_PROOF_DOMAIN.len() + 64);
+        message.extend_from_slice(CONNECTION_PROOF_DOMAIN);
+        message.extend_from_slice(dialer);
+        message.extend_from_slice(acceptor);
+        *blake3::keyed_hash(&Self::key(mesh, secret), &message).as_bytes()
+    }
+
+    /// Whether `candidate` is `dialer`'s [`Self::connection_proof`] to `acceptor` under `mesh`'s
+    /// credential. Constant-time: a side channel on this compare would let an attacker learn a
+    /// valid proof one byte at a time.
+    #[must_use]
+    pub fn verify_connection_proof(
+        mesh: &MeshId,
+        secret: Option<&SymmetricKey>,
+        dialer: &[u8; 32],
+        acceptor: &[u8; 32],
+        candidate: &[u8; 32],
+    ) -> bool {
+        crate::ct_eq(
+            &Self::connection_proof(mesh, secret, dialer, acceptor),
+            candidate,
+        )
     }
 }
 
@@ -196,6 +242,47 @@ mod tests {
             MeshProof::compute(&mesh, Some(&one), b"canonical"),
             MeshProof::compute(&mesh, Some(&other), b"canonical"),
             "different secrets under the same mesh id give different proofs"
+        );
+    }
+
+    /// Review round 2, R2: a connection proof verifies only for the exact dialer and acceptor
+    /// pair it was built for, so a value captured on one connection does not verify replayed on
+    /// another, whichever end changes.
+    #[test]
+    fn a_connection_proof_verifies_only_for_its_own_dialer_and_acceptor() {
+        let mesh = MeshId::from("a-mesh-id");
+        let dialer = [1u8; 32];
+        let acceptor = [2u8; 32];
+        let other = [3u8; 32];
+        let proof = MeshProof::connection_proof(&mesh, None, &dialer, &acceptor);
+        assert!(
+            MeshProof::verify_connection_proof(&mesh, None, &dialer, &acceptor, &proof),
+            "verifies for the dialer and acceptor it was built for"
+        );
+        assert!(
+            !MeshProof::verify_connection_proof(&mesh, None, &other, &acceptor, &proof),
+            "does not verify replayed from a different dialer"
+        );
+        assert!(
+            !MeshProof::verify_connection_proof(&mesh, None, &dialer, &other, &proof),
+            "does not verify replayed to a different acceptor"
+        );
+    }
+
+    /// Review round 2, R2: a connection proof and a frame proof, even under the same key and the
+    /// same bytes length, never coincide — the two domains must never collide.
+    #[test]
+    fn a_connection_proof_differs_from_a_frame_proof_of_the_same_bytes() {
+        let mesh = MeshId::from("a-mesh-id");
+        let dialer = [1u8; 32];
+        let acceptor = [2u8; 32];
+        let mut canonical = Vec::new();
+        canonical.extend_from_slice(&dialer);
+        canonical.extend_from_slice(&acceptor);
+        assert_ne!(
+            MeshProof::connection_proof(&mesh, None, &dialer, &acceptor),
+            MeshProof::compute(&mesh, None, &canonical).0,
+            "a connection proof must never read as a frame proof of the same bytes"
         );
     }
 }

@@ -1726,12 +1726,14 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         prober_closes,
     } = assemble(kind, &build, injected).await?;
     tracing::info!(target: "habilis_network::lifecycle", phase = "assemble", "startup phase completed");
-    // Security assessment E7: the acceptor is built before the mesh id is known, so its mesh
-    // check is set here instead. A connection accepted in the gap before this call stays
-    // unproven until its grace runs out; a real member's retry finds the check in place.
-    unicast_acceptor.set_mesh_check(transport::mesh_frame_check(
+    // Security assessment E7: the acceptor is built before the mesh id is known, so its
+    // connection check (review round 2, R2) is set here instead. A connection accepted in the
+    // gap before this call stays unproven until its grace runs out; a real member's retry opens
+    // a fresh connection and finds the check in place.
+    unicast_acceptor.set_connection_check(transport::connection_proof_check(
         mesh_id.clone(),
         mesh_key.clone(),
+        endpoint.id(),
     ));
     // Read out of `build` before anything below moves what it borrows
     // (`author`, `sink`, `rung_tx`).
