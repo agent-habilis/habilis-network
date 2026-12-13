@@ -232,6 +232,11 @@ pub(crate) struct UnicastAcceptor {
     /// daemon path; `false` for a test (`Self::for_test`, `Self::with_idle_for_test`) that
     /// may genuinely never set one, and means exactly that for its whole run.
     expects_connection_check: bool,
+    /// The grace an unproven connection gets before [`accept`](ProtocolHandler::accept) closes
+    /// it. Always [`UNPROVEN_GRACE`], except for a test that overrides it with
+    /// [`Self::with_unproven_grace_for_test`] (review round 7, L1): no production path ever
+    /// calls that, so this stays the real 5 s value for every caller but those tests.
+    unproven_grace: Duration,
 }
 
 impl Debug for UnicastAcceptor {
@@ -246,6 +251,7 @@ impl Debug for UnicastAcceptor {
         debug.field("connection_check", &self.connection_check.get().is_some());
         debug.field("connection_check_set", &"Notify");
         debug.field("expects_connection_check", &self.expects_connection_check);
+        debug.field("unproven_grace", &self.unproven_grace);
         debug.finish()
     }
 }
@@ -308,7 +314,18 @@ impl UnicastAcceptor {
             connection_check: Arc::new(OnceLock::new()), // shared: see the field's comment above
             connection_check_set: Arc::new(Notify::new()), // shared: see the field's comment above
             expects_connection_check,
+            unproven_grace: UNPROVEN_GRACE,
         }
+    }
+
+    /// Overrides [`Self::unproven_grace`] for a test whose own setup would otherwise race the
+    /// real 5 s [`UNPROVEN_GRACE`] under machine load (review round 7, L1). No production
+    /// behaviour change: this exists only under `#[cfg(test)]`, and every caller that does not
+    /// use it keeps the real grace.
+    #[cfg(test)]
+    pub(crate) fn with_unproven_grace_for_test(mut self, grace: Duration) -> Self {
+        self.unproven_grace = grace;
+        self
     }
 
     /// Sets the check [`accept`](ProtocolHandler::accept) uses to tell whether a connection's own
@@ -459,7 +476,7 @@ impl ProtocolHandler for UnicastAcceptor {
         // daemon's own [`Self::new`], false for a test that may genuinely never set one) is what
         // tells this gap apart from that genuine "never" case, below.
         let mut unproven = Some(self.unproven.register(connection.clone()));
-        let unproven_deadline = n0future_time::Instant::now() + UNPROVEN_GRACE;
+        let unproven_deadline = n0future_time::Instant::now() + self.unproven_grace;
         // Each accepted bidirectional stream carries exactly one frame, and its two steps go back
         // and forth on the same stream. The loop works on [`MAX_HELD_FRAMES`] streams at once
         // once promoted, but on just 1 while still unproven with a real chance to prove itself
@@ -600,8 +617,8 @@ mod tests {
     use super::super::pool::SEND_ANSWER_TIMEOUT;
     use super::{
         ConnectionProofCheck, DIRECT_IDLE_BACKSTOP, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES,
-        PayloadPath, UNCOMMITTED, UNPROVEN_GRACE, UNPROVEN_TIMED_OUT, UnicastAcceptor,
-        UnicastFrame, connection_proof_check, mpsc,
+        PayloadPath, UNCOMMITTED, UNPROVEN_TIMED_OUT, UnicastAcceptor, UnicastFrame,
+        connection_proof_check, mpsc,
     };
     use crate::daemon::app::NodeDriver;
     use crate::daemon::handler_ctx::HandlerCtx;
@@ -629,6 +646,12 @@ mod tests {
 
     /// A reply of 16 shards is the largest burst of frames to one peer.
     const BURST: usize = 16;
+
+    /// Review round 7, L1: the grace the 2 e7 delivery tests below give their own unproven
+    /// outsiders, far past the real `UNPROVEN_GRACE`, so a slow setup under machine load loses
+    /// margin instead of racing the real 5 s value. The real grace keeps its own dedicated test,
+    /// [`g3_the_grace_close_uses_the_unproven_timed_out_code_not_idle`].
+    const TEST_UNPROVEN_GRACE: Duration = Duration::from_secs(30);
     /// A server accepting unicast with the given idle timeout, and a client
     /// connected to it.
     async fn connected(
@@ -1804,16 +1827,86 @@ mod tests {
             .flatten()
     }
 
+    /// Review round 7, L1: [`consts::UNPROVEN_CONNECTION_CAP`] outsiders with no mesh value at
+    /// all, connected concurrently (not one after another: a past sequential version, paced by
+    /// its own 100 ms per-outsider wait, cost close to 1.6-2 s of pure dead time before any real
+    /// work and, measured flaky at 1 failure in 7 runs, left too little margin against the grace
+    /// under machine load), each trying its own full [`MAX_HELD_FRAMES`] share. Returns every
+    /// outsider's connection alongside its held streams, and the held count, which must total
+    /// exactly `UNPROVEN_CONNECTION_CAP` (1 each) or the real 1-frame unproven cap was not in
+    /// force.
+    async fn connect_unproven_outsiders(
+        server_id: iroh::EndpointId,
+        server_addr: iroh::EndpointAddr,
+    ) -> (
+        Vec<(iroh::Endpoint, Connection)>,
+        Vec<(SendStream, RecvStream)>,
+        usize,
+    ) {
+        let setups = join_all((0..consts::UNPROVEN_CONNECTION_CAP).map(|outsider_index| {
+            let server_addr = server_addr.clone();
+            async move {
+                let outsider = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint");
+                lookup::add_peer_addr(&lookup::address_book(&outsider), server_addr);
+                let connection = outsider
+                    .connect(server_id, UNICAST_ALPN)
+                    .await
+                    .expect("the outsider connects with no mesh value at all");
+                let mut held_on_this_connection = Vec::new();
+                for frame_index in 0..MAX_HELD_FRAMES {
+                    let body = format!("outsider {outsider_index} frame {frame_index}");
+                    // Past the first frame, the acceptor leaves an unproven connection's extra
+                    // stream pending rather than refusing it at once (it is closed only once its
+                    // grace runs out): a short local timeout stands in for that close, so the
+                    // test does not wait out the real grace.
+                    let attempt = hold_by_hand(&connection, body.as_bytes());
+                    let held_frame = if held_on_this_connection.is_empty() {
+                        attempt.await
+                    } else {
+                        time::timeout(Duration::from_millis(100), attempt)
+                            .await
+                            .unwrap_or(None)
+                    };
+                    match held_frame {
+                        Some(both) => held_on_this_connection.push(both),
+                        None => break,
+                    }
+                }
+                (outsider, connection, held_on_this_connection)
+            }
+        }))
+        .await;
+        let mut outsiders = Vec::new();
+        let mut held = Vec::new();
+        let mut total_held = 0usize;
+        for (outsider, connection, held_frames) in setups {
+            total_held += held_frames.len();
+            held.extend(held_frames);
+            outsiders.push((outsider, connection));
+        }
+        (outsiders, held, total_held)
+    }
+
     /// Review round 6, K1: bob's probe and commit, in both e7 tests below, must land inside the
-    /// outsiders' own `UNPROVEN_GRACE`, with every outsider connection still open — else the
-    /// result is the grace giving places back on its own, a different, genuine property neither
-    /// test claims.
-    fn assert_outsiders_still_in_grace(t0: Instant, outsiders: &[(iroh::Endpoint, Connection)]) {
+    /// outsiders' own grace (review round 7, L1: a `#[cfg(test)]` override of
+    /// [`UNPROVEN_GRACE`], not the real 5 s value — see [`UnicastAcceptor::with_unproven_grace_for_test`]),
+    /// with every outsider connection still open — else the result is the grace giving places
+    /// back on its own, a different, genuine property neither test claims.
+    fn assert_outsiders_still_in_grace(
+        t0: Instant,
+        outsiders: &[(iroh::Endpoint, Connection)],
+        grace: Duration,
+    ) {
         let elapsed = t0.elapsed();
+        eprintln!("E7 L1: step 6 elapsed {elapsed:?} (test grace {grace:?})");
         assert!(
-            elapsed < UNPROVEN_GRACE,
+            elapsed < grace,
             "setup too slow: outsiders expired, not a result ({elapsed:?} elapsed, grace is \
-             {UNPROVEN_GRACE:?})"
+             {grace:?})"
         );
         for (_outsider, connection) in outsiders {
             assert!(
@@ -1890,7 +1983,8 @@ mod tests {
     fn e7_outsiders_at_their_cap_and_15_full_members_still_let_the_16th_member_through() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
-            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed)
+                .with_unproven_grace_for_test(TEST_UNPROVEN_GRACE);
             let mesh = MeshId::from("a-mesh-id");
             let bind = || async {
                 iroh::Endpoint::builder(presets::Minimal)
@@ -1916,41 +2010,24 @@ mod tests {
             lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
             let (bob_pool, bob_connection) = connect_and_prove_bob(&bob, server.id(), &mesh).await;
 
-            // Step 2: LAST, UNPROVEN_CONNECTION_CAP outsiders connect, each trying its own full
-            // MAX_HELD_FRAMES share; T0 is the instant the first one starts (review round 6,
-            // K1) — everything through bob's commit below must finish before T0 + UNPROVEN_GRACE.
+            // Step 2: LAST, UNPROVEN_CONNECTION_CAP outsiders connect concurrently, each trying
+            // its own full MAX_HELD_FRAMES share; T0 is the instant they start (review round 6,
+            // K1) — everything through bob's commit below must finish before T0 + the test's own
+            // grace (review round 7, L1).
             let t0 = Instant::now();
-            let mut outsiders = Vec::new();
-            for outsider_index in 0..consts::UNPROVEN_CONNECTION_CAP {
-                let outsider = bind().await;
-                lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
-                let connection = outsider
-                    .connect(server.id(), UNICAST_ALPN)
-                    .await
-                    .expect("the outsider connects with no mesh value at all");
-                let body = format!("outsider {outsider_index}'s own frame");
-                let both = hold_by_hand(&connection, body.as_bytes())
-                    .await
-                    .expect("the receiver holds this unproven connection's own 1 frame");
-                held.push(both);
-                // Step 3: a 2nd frame at the same time is not held (review round 5, J2's
-                // technique). The bound is short (review round 6, K1: all 16 outsiders must
-                // clear this loop well inside the shared UNPROVEN_GRACE below), which a
-                // loopback round trip clears with room to spare.
-                let second = format!("outsider {outsider_index}'s 2nd frame");
-                let second_held = time::timeout(
-                    Duration::from_millis(100),
-                    hold_by_hand(&connection, second.as_bytes()),
-                )
-                .await
-                .unwrap_or(None);
-                assert!(
-                    second_held.is_none(),
-                    "an unproven connection held a 2nd frame at the same time as its 1st: the \
-                     real 1-frame unproven cap was not in force"
-                );
-                outsiders.push((outsider, connection));
-            }
+            let (outsiders, outsider_held, total_held) =
+                connect_unproven_outsiders(server.id(), server.addr()).await;
+            held.extend(outsider_held);
+            // Step 3: every outsider holds exactly its own 1 frame, no more (review round 7,
+            // L1: `==`, not `<=` — if a real reason ever makes `==` unreachable, that reason
+            // belongs in this test's own doc comment, not a silently loosened assert).
+            assert_eq!(
+                total_held,
+                consts::UNPROVEN_CONNECTION_CAP,
+                "{} connections with no mesh value, each capped at 1 unproven frame, held \
+                 {total_held} frames in total: the real 1-frame unproven cap was not in force",
+                consts::UNPROVEN_CONNECTION_CAP
+            );
 
             // Step 4: the whole setup holds exactly MAX_HELD_FRAMES places short of the
             // inbox's full cap, with nothing freed by hand or by accident (review round 6, K1).
@@ -1982,7 +2059,7 @@ mod tests {
             // Step 6: all of step 5 happened before the outsiders' own grace, with every
             // outsider connection still open — or this proves the grace gives places back on
             // its own, not this scenario (review round 6, K1).
-            assert_outsiders_still_in_grace(t0, &outsiders);
+            assert_outsiders_still_in_grace(t0, &outsiders, TEST_UNPROVEN_GRACE);
 
             router.shutdown().await.expect("shutdown");
             bob.close().await;
@@ -2024,7 +2101,8 @@ mod tests {
     fn e7_16_unproven_connections_do_not_stop_a_member() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
-            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed)
+                .with_unproven_grace_for_test(TEST_UNPROVEN_GRACE);
             let mesh = MeshId::from("a-mesh-id");
             let bind = || async {
                 iroh::Endpoint::builder(presets::Minimal)
@@ -2048,61 +2126,19 @@ mod tests {
             let (bob_pool, bob_connection) = connect_and_prove_bob(&bob, server.id(), &mesh).await;
 
             let t0 = Instant::now();
-            // Review round 6, K1: the 16 outsiders set up concurrently, not one after another,
-            // so their combined wall time (16 connects, each with its own short bounded probe
-            // below) stays well inside the shared UNPROVEN_GRACE that bob's probe must also
-            // land in.
-            let server_id = server.id();
-            let server_addr = server.addr();
-            let setups = join_all((0..consts::UNPROVEN_CONNECTION_CAP).map(|outsider_index| {
-                let server_addr = server_addr.clone();
-                async move {
-                    let outsider = bind().await;
-                    lookup::add_peer_addr(&lookup::address_book(&outsider), server_addr);
-                    let connection = outsider
-                        .connect(server_id, UNICAST_ALPN)
-                        .await
-                        .expect("the outsider connects with no mesh value at all");
-                    let mut held_on_this_connection = Vec::new();
-                    for frame_index in 0..MAX_HELD_FRAMES {
-                        let body = format!("outsider {outsider_index} frame {frame_index}");
-                        // Past the first frame, the acceptor leaves an unproven connection's
-                        // extra stream pending rather than refusing it at once (it is closed
-                        // only once its grace runs out): a short local timeout stands in for
-                        // that close, so the test does not wait out the real grace.
-                        let attempt = hold_by_hand(&connection, body.as_bytes());
-                        let held_frame = if held_on_this_connection.is_empty() {
-                            attempt.await
-                        } else {
-                            time::timeout(Duration::from_millis(100), attempt)
-                                .await
-                                .unwrap_or(None)
-                        };
-                        match held_frame {
-                            Some(both) => held_on_this_connection.push(both),
-                            None => break,
-                        }
-                    }
-                    (outsider, connection, held_on_this_connection)
-                }
-            }))
-            .await;
-            let mut outsiders = Vec::new();
-            let mut held = Vec::new();
-            let mut total_held = 0usize;
-            for (outsider, connection, held_frames) in setups {
-                total_held += held_frames.len();
-                held.extend(held_frames);
-                outsiders.push((outsider, connection));
-            }
+            let (outsiders, held, total_held) =
+                connect_unproven_outsiders(server.id(), server.addr()).await;
             println!(
                 "E7 unproven pool: {} connections with no mesh value held {total_held} frame(s) \
                  in total, with no commit, setup took {:?}",
                 consts::UNPROVEN_CONNECTION_CAP,
                 t0.elapsed()
             );
-            assert!(
-                total_held <= consts::UNPROVEN_CONNECTION_CAP,
+            // Review round 7, L1: `==`, not `<=` — every outsider holds exactly its own 1
+            // frame, no more and no less.
+            assert_eq!(
+                total_held,
+                consts::UNPROVEN_CONNECTION_CAP,
                 "{} connections with no mesh value, each capped at 1 unproven frame, held \
                  {total_held} frames in total: the real 1-frame unproven cap was not in force",
                 consts::UNPROVEN_CONNECTION_CAP
@@ -2123,7 +2159,7 @@ mod tests {
             // Review round 6, K1: the same timing check as the whole-inbox variant above — bob's
             // probe and commit must land inside the outsiders' own grace, with every outsider
             // connection still open.
-            assert_outsiders_still_in_grace(t0, &outsiders);
+            assert_outsiders_still_in_grace(t0, &outsiders, TEST_UNPROVEN_GRACE);
 
             router.shutdown().await.expect("shutdown");
             bob.close().await;
