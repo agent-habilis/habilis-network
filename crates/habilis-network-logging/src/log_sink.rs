@@ -71,6 +71,16 @@ fn open_truncated(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Sweep a crash leftover of a past attach of `path`, then open it: a crash between a past
+/// `create_private_temp` open and its own `rename` leaves a stray sibling with a random name
+/// behind forever; attaching is the only time it can be swept (security assessment R9).
+fn sweep_stale_siblings_then_open(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        private_temp::remove_stale_temp_files_in(parent, path.file_name());
+    }
+    open_truncated(path)
+}
+
 /// Rotate the attached file once `written` reaches `max` (`max == 0`
 /// disables rotation). Best-effort: on rotate failure keep the current file
 /// (temporarily over cap) and retry a little later — never drop the sink.
@@ -142,16 +152,8 @@ impl LogSink {
         // `open_truncated` (review round 2, R9) guards the file itself the same way: a planted
         // symlink or stranger's file at the log path is replaced, never opened through.
         let base = log_config::configured_base();
-        let opened =
-            habilis_network_util::ensure_parent_private(base.as_deref(), &path).and_then(|()| {
-                // A crash between a past `create_private_temp` open and its own `rename` leaves
-                // a stray sibling with a random name behind forever; attaching is the only time
-                // it can be swept (security assessment R9).
-                if let Some(parent) = path.parent() {
-                    private_temp::remove_stale_temp_files_in(parent, path.file_name());
-                }
-                open_truncated(&path)
-            });
+        let opened = habilis_network_util::ensure_parent_private(base.as_deref(), &path)
+            .and_then(|()| sweep_stale_siblings_then_open(&path));
         match opened {
             Ok(mut file) => {
                 let mut written = 0u64;

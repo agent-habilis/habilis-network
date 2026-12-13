@@ -2243,8 +2243,9 @@ mod tests {
             let server = bind().await;
             // No `set_connection_check` call yet: this stands in for the real gap between the
             // router starting to accept and `daemon::setup`'s own call right after `assemble()`.
+            let handler_for_router = handler.clone();
             let router = Router::builder(server.clone())
-                .accept(UNICAST_ALPN, handler.clone())
+                .accept(UNICAST_ALPN, handler_for_router)
                 .spawn();
 
             // A disposable connection, dialed and discarded before the check is set: proves the

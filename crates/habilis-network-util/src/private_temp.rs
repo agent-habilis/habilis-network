@@ -89,9 +89,11 @@ fn create_private_temp_at(
 /// Whether `candidate` is exactly [`random_temp_sibling`]'s own suffix: `.tmp.` then 16
 /// lowercase hex digits, and nothing else.
 fn is_temp_suffix(candidate: &str) -> bool {
-    candidate.len() == TEMP_SUFFIX_LEN
-        && candidate.starts_with(".tmp.")
-        && candidate[5..].bytes().all(|byte| byte.is_ascii_hexdigit())
+    if candidate.len() != TEMP_SUFFIX_LEN || !candidate.starts_with(".tmp.") {
+        return false;
+    }
+    let hex_digits = &candidate[5..];
+    hex_digits.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Whether `entry_name` is one of our own stray temp siblings: with `final_name`, exactly
@@ -117,11 +119,13 @@ fn is_our_temp_name(entry_name: &OsStr, final_name: Option<&OsStr>) -> bool {
 /// failure, or a clock that reads as running backward, reads as "too young" rather than panicking
 /// or being swept by mistake.
 fn is_stale(metadata: &fs::Metadata) -> bool {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age >= STALE_TEMP_FILE_MIN_AGE)
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    let Ok(age) = modified.elapsed() else {
+        return false;
+    };
+    age >= STALE_TEMP_FILE_MIN_AGE
 }
 
 /// Remove every stray temp sibling of `final_name` in `dir` that [`create_private_temp`] could
