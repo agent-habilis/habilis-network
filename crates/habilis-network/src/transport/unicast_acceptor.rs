@@ -403,9 +403,13 @@ impl ProtocolHandler for UnicastAcceptor {
         let unproven_deadline = n0future_time::Instant::now() + UNPROVEN_GRACE;
         let mesh_check = self.mesh_check.get().cloned();
         // Each accepted bidirectional stream carries exactly one frame, and its two steps go back
-        // and forth on the same stream. The loop works on [`MAX_HELD_FRAMES`] streams at once and
-        // takes no new one beyond that, proven or not: the pool above, not this count, is what
-        // bounds an unproven connection's cost. It ends when the peer closes the connection
+        // and forth on the same stream. The loop works on [`MAX_HELD_FRAMES`] streams at once
+        // once promoted, but on just 1 while still unproven with a real chance to prove itself
+        // (security assessment R1): an unproven connection's cost is its own small share of the
+        // reserve, not a full member's share. A connection the acceptor was set up without a
+        // `mesh_check` at all can never promote, so it keeps the full share too (the same gap
+        // the grace deadline above already special-cases). It ends when the peer closes the
+        // connection
         // (`accept_bi` errors), or when nothing arrives for the idle timeout: a held frame is no
         // traffic, so a peer that opens streams and never commits is ended by the same rule. Two
         // frames of one sender reach the loop in the order of their commits; a sender that waits
@@ -436,7 +440,12 @@ impl ProtocolHandler for UnicastAcceptor {
             } else {
                 idle
             };
-            if streams.len() >= MAX_HELD_FRAMES {
+            let held_cap = if unproven.is_some() && mesh_check.is_some() {
+                1
+            } else {
+                MAX_HELD_FRAMES
+            };
+            if streams.len() >= held_cap {
                 match n0future_time::timeout(budget, streams.join_next()).await {
                     Ok(Some(result)) => {
                         if matches!(result, Ok(true))
@@ -495,7 +504,7 @@ mod tests {
         UNCOMMITTED, UnicastAcceptor, UnicastFrame, mpsc,
     };
     use crate::transport::{SendVerdict, UnicastPool};
-    use crate::util::consts;
+    use crate::util::{consts, tuning};
     use crate::{lookup, testing};
     use iroh::endpoint::presets;
     use std::sync::Arc;
@@ -1529,16 +1538,23 @@ mod tests {
         });
     }
 
-    /// Security assessment E7, the outsider variant: an endpoint with no `Mesh` value at all
-    /// opens several real connections on `UNICAST_ALPN` (which gates on the path alone) and holds
-    /// `MAX_HELD_FRAMES` uncommitted frames on each, filling the whole `UNICAST_INBOX_CAP`-sized
-    /// inbox. A real member's own connection must still get its directed frame through, or be
-    /// told plainly that it did not.
+    /// Security assessment E7, the whole-inbox variant, updated for R1 (review round 2): past
+    /// R1's fix, an unproven connection holds at most 1 frame, so no outsider with no mesh
+    /// value can fill the inbox alone (see `e7_16_unproven_connections_do_not_stop_a_member`
+    /// for that case, now capped at [`consts::UNPROVEN_CONNECTION_CAP`]). Filling the whole
+    /// [`consts::UNICAST_INBOX_CAP`]-sized inbox now takes [`tuning::MAX_CONNECTIONS`] proven
+    /// members at their own full [`MAX_HELD_FRAMES`] share, plus the unproven pool at its own
+    /// cap — exactly `UNICAST_INBOX_CAP`'s own formula. A real member's own connection must
+    /// still get its directed frame through, or be told plainly that it did not.
     #[test]
-    fn e7_an_outsider_that_fills_the_whole_inbox_still_lets_a_members_frame_through() {
+    fn e7_the_whole_inbox_held_still_lets_a_members_frame_through() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
             let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            // Shared: a trivial check that always proves a connection, so each member below
+            // can commit its way into the proven state without a real mesh credential.
+            let always_proves: MeshCheck = Arc::new(|_frame: &[u8]| true);
+            handler.set_mesh_check(always_proves);
             let bind = || async {
                 iroh::Endpoint::builder(presets::Minimal)
                     .relay_mode(iroh::RelayMode::Disabled)
@@ -1551,29 +1567,56 @@ mod tests {
                 .accept(UNICAST_ALPN, handler)
                 .spawn();
 
-            let connections_needed = consts::UNICAST_INBOX_CAP / MAX_HELD_FRAMES;
-            let mut outsiders = Vec::new();
+            let mut members = Vec::new();
             let mut held = Vec::new();
-            for outsider_index in 0..connections_needed {
+            for member_index in 0..tuning::MAX_CONNECTIONS {
+                let member = bind().await;
+                lookup::add_peer_addr(&lookup::address_book(&member), server.addr());
+                let connection = member
+                    .connect(server.id(), UNICAST_ALPN)
+                    .await
+                    .expect("a member connects");
+                assert!(
+                    send_by_hand(&connection, b"a member's proving frame").await,
+                    "a member's proving frame did not commit"
+                );
+                // The proving frame's own reservation in `tx` must be drained before the
+                // inbox is filled by held frames below, or it leaves no room for the
+                // unproven connections' own 1-frame share further down.
+                frames
+                    .recv()
+                    .await
+                    .expect("the proving frame reaches the channel");
+                for frame_index in 0..MAX_HELD_FRAMES {
+                    let body = format!("member {member_index} frame {frame_index}");
+                    let both = hold_by_hand(&connection, body.as_bytes())
+                        .await
+                        .expect("the receiver holds this frame before any commit");
+                    held.push(both);
+                }
+                members.push((member, connection));
+            }
+
+            let mut outsiders = Vec::new();
+            for outsider_index in 0..consts::UNPROVEN_CONNECTION_CAP {
                 let outsider = bind().await;
                 lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
                 let connection = outsider
                     .connect(server.id(), UNICAST_ALPN)
                     .await
                     .expect("the outsider connects with no mesh value at all");
-                for frame_index in 0..MAX_HELD_FRAMES {
-                    let body = format!("outsider {outsider_index} frame {frame_index}");
-                    let both = hold_by_hand(&connection, body.as_bytes())
-                        .await
-                        .expect("the receiver holds this frame before any commit");
-                    held.push(both);
-                }
+                let body = format!("outsider {outsider_index}'s own frame");
+                let both = hold_by_hand(&connection, body.as_bytes())
+                    .await
+                    .expect("the receiver holds this unproven connection's own 1 frame");
+                held.push(both);
                 outsiders.push((outsider, connection));
             }
             println!(
-                "E7 outsider: {connections_needed} connections x {MAX_HELD_FRAMES} held frames \
-                 = {} places of the {}-place inbox",
-                connections_needed * MAX_HELD_FRAMES,
+                "E7 whole inbox: {} proven member(s) x {MAX_HELD_FRAMES} held frames + {} \
+                 unproven connection(s) x 1 held frame = {}-place inbox, fully held",
+                tuning::MAX_CONNECTIONS,
+                consts::UNPROVEN_CONNECTION_CAP,
                 consts::UNICAST_INBOX_CAP
             );
 
@@ -1588,15 +1631,15 @@ mod tests {
                 .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"bob's frame"))
                 .await;
             let outcome = SendVerdict::of(verdict);
-            println!(
-                "E7 bob's send verdict with the whole inbox held by an outsider across several \
-                 connections: {outcome:?}"
-            );
+            println!("E7 bob's send verdict with the whole inbox held: {outcome:?}");
 
             router.shutdown().await.expect("shutdown");
             bob.close().await;
             let _ = frames.try_recv();
             drop(held);
+            for (member, _connection) in members {
+                member.close().await;
+            }
             for (outsider, _connection) in outsiders {
                 outsider.close().await;
             }
@@ -1606,8 +1649,8 @@ mod tests {
                     outcome,
                     SendVerdict::Unconfirmed(_) | SendVerdict::Delivered
                 ),
-                "a real member's own frame could not get through while an outsider with no mesh \
-                 value held the whole inbox across several connections: {outcome:?}"
+                "a real member's own frame could not get through while the whole inbox was \
+                 held: {outcome:?}"
             );
         });
     }
@@ -1678,6 +1721,95 @@ mod tests {
                 ),
                 "a real member's connection could not get in, or its frame through, while \
                  the unproven pool was held at its cap by endpoints with no mesh value: {outcome:?}"
+            );
+        });
+    }
+
+    /// Security assessment R1 (review round 2 of E7): an unproven connection must hold at most
+    /// 1 uncommitted frame, its own small share of the reserve, not a full
+    /// [`MAX_HELD_FRAMES`] share like a proven member. [`consts::UNPROVEN_CONNECTION_CAP`]
+    /// connections with no mesh value each hold as many frames as the code permits; the sum
+    /// across all of them must not pass [`consts::UNPROVEN_CONNECTION_CAP`] (1 frame each, at
+    /// most), or 16 unproven connections alone would fill up to 256 of the inbox's 272 places.
+    #[test]
+    fn r1_an_unproven_connection_holds_at_most_one_frame() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            // A real daemon installs its mesh_check before accepting any connection: with no
+            // mesh_check at all, every connection is unconditionally unproven forever, a
+            // different (and non-attacker-reachable) case the acceptor already special-cases
+            // elsewhere. This holds the cap to its real-world condition: a connection that has
+            // a mesh_check to fail, and does.
+            let never_proves: MeshCheck = Arc::new(|_frame: &[u8]| false);
+            handler.set_mesh_check(never_proves);
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler)
+                .spawn();
+
+            let mut outsiders = Vec::new();
+            let mut held = Vec::new();
+            let mut total_held = 0usize;
+            for outsider_index in 0..consts::UNPROVEN_CONNECTION_CAP {
+                let outsider = bind().await;
+                lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
+                let connection = outsider
+                    .connect(server.id(), UNICAST_ALPN)
+                    .await
+                    .expect("the outsider connects with no mesh value at all");
+                let mut held_on_this_connection = 0usize;
+                for frame_index in 0..MAX_HELD_FRAMES {
+                    let body = format!("outsider {outsider_index} frame {frame_index}");
+                    // Past the first frame, the acceptor leaves an unproven connection's extra
+                    // stream pending rather than refusing it at once (it is closed only once
+                    // its grace runs out): a short local timeout stands in for that close, so
+                    // the test does not wait out the real grace on every one of 16 connections.
+                    let attempt = hold_by_hand(&connection, body.as_bytes());
+                    let held_frame = if held_on_this_connection == 0 {
+                        attempt.await
+                    } else {
+                        time::timeout(Duration::from_millis(200), attempt)
+                            .await
+                            .unwrap_or(None)
+                    };
+                    match held_frame {
+                        Some(both) => {
+                            held.push(both);
+                            held_on_this_connection += 1;
+                        }
+                        None => break,
+                    }
+                }
+                total_held += held_on_this_connection;
+                outsiders.push((outsider, connection));
+            }
+            println!(
+                "R1 unproven: {} connections with no mesh value held {total_held} frame(s) in \
+                 total (the cap should be {} x 1)",
+                consts::UNPROVEN_CONNECTION_CAP,
+                consts::UNPROVEN_CONNECTION_CAP
+            );
+
+            router.shutdown().await.expect("shutdown");
+            let _ = frames.try_recv();
+            drop(held);
+            for (outsider, _connection) in outsiders {
+                outsider.close().await;
+            }
+
+            assert!(
+                total_held <= consts::UNPROVEN_CONNECTION_CAP,
+                "an unproven connection must hold at most 1 frame each; {} connections held \
+                 {total_held} frame(s) in total",
+                consts::UNPROVEN_CONNECTION_CAP
             );
         });
     }
