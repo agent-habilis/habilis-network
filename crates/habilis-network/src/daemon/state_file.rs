@@ -143,6 +143,12 @@ impl StateFile {
         let mesh = mesh.as_str().to_string();
         let name = name.as_str().to_string();
         let nickname = nickname.as_str().to_string();
+        // A crash between a past write's `create_private_temp` open and its own `rename` leaves
+        // a stray sibling with a random name behind forever; the only time it can be swept is
+        // the next time this same path is attached (security assessment R9).
+        if let Some(parent) = path.parent() {
+            util::private_temp::remove_stale_temp_files_in(parent);
+        }
         Self {
             path,
             base: None,
@@ -678,6 +684,39 @@ mod tests {
             logged.matches("state file write failed").count(),
             1,
             "two failed writes must warn once, got: {logged}"
+        );
+    }
+
+    /// Security assessment R9: a crash between a past write's `create_private_temp` open and
+    /// its own `rename` leaves a `.tmp.<hex>` sibling behind with no name anything recorded.
+    /// Attaching the same path again is the only chance to reclaim it.
+    #[test]
+    fn a_stale_temp_sibling_of_an_earlier_crash_is_swept_when_the_state_file_is_attached() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = unique_path("stale-crash");
+        fs::create_dir_all(path.parent().expect("the test path has a parent"))
+            .expect("the test dir can be created");
+        let file_name = path.file_name().expect("the test path has a name");
+        let stray = path.with_file_name(format!(
+            "{}.tmp.a1b2c3d4e5f60708",
+            file_name.to_string_lossy()
+        ));
+        fs::write(&stray, b"half-written by an earlier crash").expect("the stray can be planted");
+
+        let _state_file = StateFile::new(
+            path.clone(),
+            &MeshId::from("abcd"),
+            &Nickname::from("treat-empire"),
+            &name("cool-team"),
+            &author(),
+        );
+
+        let stray_gone = !stray.exists();
+        let _ = fs::remove_file(&stray);
+        let _ = fs::remove_file(&path);
+        assert!(
+            stray_gone,
+            "attaching the same path again must sweep a stale temp sibling of an earlier crash"
         );
     }
 

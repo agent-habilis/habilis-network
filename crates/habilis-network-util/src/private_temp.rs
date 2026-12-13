@@ -75,6 +75,23 @@ fn create_private_temp_at(
     Err(last_error.unwrap_or_else(|| io::Error::other("no attempt ran")))
 }
 
+/// Remove every stray `<name>.tmp.<hex>` in `dir` — a crash between `create_private_temp`'s
+/// open and its caller's `rename` leaves one behind with a random name, which nothing later can
+/// target by path since nothing recorded it; a directory-wide sweep for the `.tmp.` marker
+/// `create_private_temp`'s own naming puts in every temp name it draws is the only way to
+/// reclaim it. Best-effort: a directory that cannot be read, or an entry that cannot be removed,
+/// is left for the next sweep rather than treated as an error here (review round 2, R9).
+pub fn remove_stale_temp_files_in(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().contains(".tmp.") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -196,5 +213,30 @@ mod tests {
         );
         let _ = fs::remove_file(&planted_one);
         let _ = fs::remove_file(&planted_two);
+    }
+
+    /// Review round 2, R9: a crash between `create_private_temp`'s open and the caller's
+    /// `rename` leaves a `.tmp.<hex>` sibling behind with no name anything recorded; the sweep
+    /// must find and remove it by the marker alone, and must leave an unrelated file untouched.
+    #[test]
+    fn remove_stale_temp_files_in_sweeps_a_crash_leftover_and_nothing_else() {
+        let dir = unique_path("sweep-dir");
+        fs::create_dir_all(&dir).expect("test dir");
+        let stray = dir.join("state.json.tmp.a1b2c3d4e5f60708");
+        fs::write(&stray, b"half-written").expect("the stray can be planted");
+        let unrelated = dir.join("state.json");
+        fs::write(&unrelated, b"the real file").expect("the unrelated file can be written");
+
+        super::remove_stale_temp_files_in(&dir);
+
+        let stray_gone = !stray.exists();
+        let unrelated_contents = fs::read(&unrelated).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(stray_gone, "a crash-leftover temp file must be swept");
+        assert_eq!(
+            unrelated_contents, b"the real file",
+            "a file with no `.tmp.` marker in its name must be left alone"
+        );
     }
 }

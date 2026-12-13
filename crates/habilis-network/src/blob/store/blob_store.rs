@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::util::consts::{MAX_BLOB_OWNERS, MAX_BLOB_STORE_BYTES, MAX_BLOB_STORE_ENTRIES};
+use crate::util::private_temp;
 
 use crate::blob::{BlobDigest, ContentId};
 
@@ -31,6 +32,10 @@ impl BlobStore {
         fs::create_dir_all(&spool_dir).with_context(|| {
             format!("creating the blob spool dir {} failed", spool_dir.display())
         })?;
+        // A crash between a past `create_private_temp` open and its own `rename` leaves a
+        // stray sibling with a random name behind forever; the store's own start is the only
+        // time it can be swept (security assessment R9).
+        private_temp::remove_stale_temp_files_in(&spool_dir);
         Ok(Self {
             spool_dir,
             map: HashMap::new(),
