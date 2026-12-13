@@ -1,7 +1,7 @@
 # habilis-network — Architecture
 
-This document describes the architecture of the habilis-network workspace at version 0.6.0.
-The wire protocol described here is message version `14.0`.
+This document describes the architecture of the habilis-network workspace at version 0.7.1.
+The wire protocol described here is message version `19.0`.
 The style follows ASD-STE100 Simplified Technical English.
 
 ## Abstract
@@ -182,7 +182,7 @@ A frame also carries `mproof`, a keyed BLAKE3 MAC over the frame's canonical byt
 Only a holder of the mesh id can compute a valid proof for a frame's own content, so a copied tag with no matching proof fails the mesh gate on receive.
 Message wire version 19.0 added the field; an older peer gets a loud `UnsupportedVersion` error instead of a silently-accepted forged frame.
 
-The mesh's display name carried in the id is an ASCII allow-list, not a deny-list (security assessment E1/H1): ASCII letters and digits, the path separators `/ \`, and RFC 3986 URL punctuation other than `< > #`. A non-ASCII script, including a confusable look-alike of another mesh's name, is refused. **Breaking change**: an id encoded by an older build with a non-ASCII name no longer decodes; the seed and the cryptographic identity of the mesh are unaffected (the name is a label, never an input of the seed), so a creator can re-mint the same mesh under an ASCII name.
+The mesh's display name carried in the id is an ASCII allow-list, not a deny-list (security assessment E1/H1): ASCII letters and digits, `- _ .`, the path separator `/`, and `:` (so a name can still be a URL), opening with a letter or a digit (review round 2, R6: the owner's narrower decided set; an earlier reading had widened this to the full RFC 3986 URL punctuation). A non-ASCII script, including a confusable look-alike of another mesh's name, is refused. **Breaking change**: an id encoded by an older build with a non-ASCII name, or with a character this narrower set now excludes, no longer decodes; the seed and the cryptographic identity of the mesh are unaffected (the name is a label, never an input of the seed), so a creator can re-mint the same mesh under an allowed name.
 
 ### 4.4 Topic meshes
 
@@ -949,6 +949,20 @@ Either end closes the connection with one of five codes. The reader sends `DONE`
 
 The same stream is reachable from Rust, from C (`habilis_network_stream_*`), from the browser (`bindStreams` in `packages/habilis-network-wasm`), from the `habilis-network-stream` binary, and from the stream web page.
 
+### 9.5 Unicast connection admission
+
+A unicast connection arrives with no proof that its dialer holds the mesh credential: QUIC authenticates the endpoint id, not mesh membership.
+The acceptor treats every connection as **unproven** until one of two things happens: a frame on it passes the mesh gate (section 4.3), or the dialer sends a dedicated connection proof.
+
+The connection proof (review round 2, R2; `MeshProof::connection_proof`) is a keyed MAC over the dialer's and acceptor's own endpoint ids, under the same key a frame's own proof uses.
+It promotes the connection itself, with no frame needed first: a dialer that has just connected and has nothing to send yet still proves itself within the unproven grace window (5 s), not only when it happens to send a frame.
+Because the ids it covers are the ones QUIC's own handshake already ties to that specific connection, a value captured off one connection does not verify replayed on another, dialed by a different endpoint.
+On a password mesh the proof's key also folds in the mesh's own secret (review round 2, R4, carried into this round as F1): the acceptor and the dialer must derive that key the same way, since the acceptor's half of the derivation lives beside the frame-MAC key it already holds per connection (`EventLoopState::derive_frame_mac_key`), the one shared place both the frame gate and the connection proof read from.
+
+An unproven connection is capped at 1 held frame rather than the full per-connection share, and closed if it goes `UNPROVEN_GRACE` (5 s) with no passing proof and no passing frame; the acceptor also keeps at most 16 unproven connections at once (section 11), evicting the one held longest unproven before taking in one more. A connection proof promotes a connection on its own arrival, through a dedicated branch of the accept loop's event select, rather than waiting for some other event (a frame, the sweep tick) to happen to drain it (review round 3, F2) — a dialer that sends only the proof and nothing else still promotes within the 5 s grace, not only when a coincidental frame wakes the loop.
+
+The mesh check (the mesh id, and the password secret on a password mesh) that an unproven connection is judged against is set once the daemon knows the mesh, which is slightly after the acceptor itself starts taking connections. A connection accepted in that short gap is still held to the unproven cap and grace, the same as one accepted after the check is set: the acceptor re-reads the check at the top of every pass through its accept loop, so a connection already waiting there picks up the check as soon as it exists, rather than being judged by whether a check happened to exist at the moment it was first accepted (review round 3, F5).
+
 ## 10. Embedding the engine
 
 ### 10.1 The facade
@@ -993,7 +1007,8 @@ The example `crates/habilis-network/examples/mesh_peer.rs` is the smallest embed
 
 With the `host` feature, a CLI-driven node binds a Unix socket, with newline-delimited JSON in both directions.
 The socket is a full control plane with no in-band authentication.
-The protection is filesystem permissions: a uid-scoped `0700` runtime directory and a `0600` socket.
+The first protection is filesystem permissions: a uid-scoped `0700` runtime directory and a `0600` socket.
+A listener also checks each accepted peer's own effective uid against its own, through the kernel's peer-credentials call, and refuses the connection otherwise (security assessment H6): fails closed on a credentials error or on a peer that reports no uid at all, so a reachable socket is never enough on its own. This is a second gate behind the filesystem permissions above, not a replacement for them: a socket with loose permissions still lets a stranger connect, and this check is what then refuses them.
 The bind happens before the node reports ready, so a client that observes readiness always connects.
 The socket module compiles out on wasm32, and a browser binds nothing.
 
@@ -1035,7 +1050,7 @@ Capacity ceilings:
   It is also the size of the HyParView active view, raised from the iroh-gossip default of 5.
   A mesh of 17 members or fewer forms a full mesh with zero membership churn.
 - Each live link costs about 0.5 MB of resident memory, and broadcast amplification grows with the square of the mesh size.
-- The unicast acceptor's inbound inbox holds `max_connections` times 16 held frames (its own cap on one connection), plus a reserve of 16 (security assessment E7). A frame whose place does not free within a short bound is refused rather than dropped outright. Every connection the acceptor takes in is "unproven" until one of its frames passes the signature and the mesh proof; an endpoint with no mesh credential can never pass that check. The acceptor keeps at most 16 unproven connections at once, apart from `max_connections`: past that cap, accepting a newcomer closes the one it has held unproven longest. Once the acceptor has its mesh check (practically, always, since the daemon sets it right after the mesh id is known), one left unproven for 5 s without a passing frame is also closed on its own; before that check exists at all, a brand-new connection keeps only the plain idle timeout, since it has no way to prove itself yet. So a flood of connections with no credential is always bounded, whatever a member's own connection does.
+- The unicast acceptor's inbound inbox holds `max_connections` times 16 held frames (its own cap on one connection), plus a reserve of 16 (security assessment E7). A frame whose place does not free within a short bound is refused rather than dropped outright. Every connection the acceptor takes in is "unproven" until it passes the connection proof or a frame on it passes the signature and the mesh proof (section 9.5); an endpoint with no mesh credential can never pass either check. An unproven connection holds 1 frame at most, not the full per-connection share, whether or not the mesh check is set yet at the moment it is accepted. The acceptor keeps at most 16 unproven connections at once, apart from `max_connections`: past that cap, accepting a newcomer closes the one it has held unproven longest. One left unproven for 5 s (`UNPROVEN_GRACE`) with no passing proof and no passing frame is also closed on its own. So a flood of connections with no credential is always bounded, whatever a member's own connection does, including in the short gap before the daemon has set the mesh check (section 9.5).
 
 What the engine is not:
 
