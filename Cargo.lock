@@ -1606,7 +1606,7 @@ dependencies = [
  "iroh-relay",
  "memchr",
  "n0-future",
- "n0-mainline 0.8.1",
+ "n0-mainline",
  "netdev",
  "parking_lot",
  "proptest",
@@ -2413,7 +2413,7 @@ dependencies = [
  "iroh-dns",
  "n0-error",
  "n0-future",
- "n0-mainline 0.7.2",
+ "n0-mainline",
  "tokio",
  "tracing",
  "url",
@@ -2931,26 +2931,6 @@ dependencies = [
  "serde",
  "serde_bencode",
  "serde_bytes",
- "sha1_smol",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "n0-mainline"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07057caa12abfa1c0cd0b8eb4fe80611c6f353d42b015dde1bc48994aef56d2b"
-dependencies = [
- "crc",
- "dyn-clone",
- "ed25519-dalek",
- "futures-core",
- "hex",
- "lru 0.19.2",
- "n0-error",
- "noq-udp",
- "rand 0.10.5",
  "sha1_smol",
  "tokio",
  "tracing",

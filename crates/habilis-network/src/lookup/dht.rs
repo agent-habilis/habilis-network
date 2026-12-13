@@ -99,7 +99,7 @@ mod tests {
     use iroh::protocol::Router;
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
     use n0_future::time;
-    use n0_mainline::{Dht, DhtBuilder, Mode, Testnet};
+    use n0_mainline::{Dht, DhtBuilder, Testnet};
 
     use super::{DhtAddressLookup, Publish, builder, read_record};
     use crate::beacon::{
@@ -428,7 +428,7 @@ mod tests {
             time::sleep(Duration::from_secs(8)).await;
 
             let _node = Dht::builder()
-                .mode(Mode::Server)
+                .server_mode()
                 .no_bootstrap()
                 .port(port)
                 .build()
