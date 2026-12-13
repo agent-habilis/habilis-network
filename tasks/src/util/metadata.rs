@@ -12,11 +12,20 @@ use std::error;
 #[derive(serde::Deserialize)]
 pub(crate) struct Metadata {
     pub(crate) packages: Vec<Package>,
+    pub(crate) workspace_root: PathBuf,
     pub(crate) target_directory: PathBuf,
 }
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Package {
+    pub(crate) name: String,
+    pub(crate) manifest_path: PathBuf,
+    /// Every dependency the manifest names, of any kind (normal, dev, build).
+    pub(crate) dependencies: Vec<Dependency>,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Dependency {
     pub(crate) name: String,
 }
 
