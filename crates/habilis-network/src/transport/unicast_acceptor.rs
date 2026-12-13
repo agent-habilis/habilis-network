@@ -600,8 +600,8 @@ mod tests {
     use super::super::pool::SEND_ANSWER_TIMEOUT;
     use super::{
         ConnectionProofCheck, DIRECT_IDLE_BACKSTOP, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES,
-        PayloadPath, UNCOMMITTED, UNPROVEN_TIMED_OUT, UnicastAcceptor, UnicastFrame,
-        connection_proof_check, mpsc,
+        PayloadPath, UNCOMMITTED, UNPROVEN_GRACE, UNPROVEN_TIMED_OUT, UnicastAcceptor,
+        UnicastFrame, connection_proof_check, mpsc,
     };
     use crate::daemon::app::NodeDriver;
     use crate::daemon::handler_ctx::HandlerCtx;
@@ -619,6 +619,7 @@ mod tests {
     use crate::transport::{SendVerdict, UnicastPool, connection_proof_sender};
     use crate::util::{consts, tuning};
     use crate::{lookup, testing};
+    use futures_util::future::join_all;
     use iroh::endpoint::presets;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1664,18 +1665,68 @@ mod tests {
         });
     }
 
+    /// Step 1 of the whole-inbox E7 scenario (review round 6, K1): binds, connects and proves
+    /// `tuning::MAX_CONNECTIONS - 1` members against `mesh`, each holding its own full
+    /// `MAX_HELD_FRAMES` share before returning, so none of this setup counts against any
+    /// outsider grace a caller times afterward.
+    async fn set_up_15_full_members(
+        server_id: iroh::EndpointId,
+        server_addr: iroh::EndpointAddr,
+        mesh: &MeshId,
+    ) -> (
+        Vec<(iroh::Endpoint, Connection)>,
+        Vec<(SendStream, RecvStream)>,
+    ) {
+        let mut members = Vec::new();
+        let mut held = Vec::new();
+        for member_index in 0..tuning::MAX_CONNECTIONS - 1 {
+            let member = iroh::Endpoint::builder(presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .expect("bind a loopback endpoint");
+            lookup::add_peer_addr(&lookup::address_book(&member), server_addr.clone());
+            let connection = member
+                .connect(server_id, UNICAST_ALPN)
+                .await
+                .expect("a member connects");
+            let proof = MeshProof::connection_proof(
+                mesh,
+                None,
+                member.id().as_bytes(),
+                server_id.as_bytes(),
+            );
+            let mut proof_stream = connection
+                .open_uni()
+                .await
+                .expect("open a uni stream for the connection proof");
+            proof_stream
+                .write_all(&proof)
+                .await
+                .expect("write the proof");
+            proof_stream.finish().expect("finish the proof stream");
+            time::sleep(Duration::from_millis(100)).await;
+            for frame_index in 0..MAX_HELD_FRAMES {
+                let body = format!("member {member_index} frame {frame_index}");
+                let both = hold_by_hand(&connection, body.as_bytes())
+                    .await
+                    .expect("the receiver holds this frame before any commit");
+                held.push(both);
+            }
+            members.push((member, connection));
+        }
+        (members, held)
+    }
+
     /// Bob, already bound and known to `server`'s address book, proves himself with his own
-    /// connection proof against `mesh` (review round 4, G5), then holds 2 frames open on that
-    /// connection at the same time, with no commit — the e7 technique this file already uses
-    /// above, now turned on bob's own connection (review round 5, J2): 1 frame alone does not
-    /// decide this (an unproven connection delivers its own 1 frame too), but a 2nd held at the
-    /// same time does — only a promoted connection's `held_cap` of [`MAX_HELD_FRAMES`] takes it
-    /// while the first is still held. `true` only if it did.
-    async fn bob_holds_two_frames_at_once(
+    /// connection proof against `mesh` (review round 4, G5): opens and warms the connection,
+    /// giving the acceptor's loop a moment to read the proof and promote (review round 6, K1)
+    /// before any outsider connects, so bob is never counted among the unproven pool.
+    async fn connect_and_prove_bob(
         bob: &iroh::Endpoint,
         server: iroh::EndpointId,
         mesh: &MeshId,
-    ) -> bool {
+    ) -> (UnicastPool, Connection) {
         let bob_pool = UnicastPool::new(bob.clone(), true);
         bob_pool.set_connection_proof(connection_proof_sender(mesh.clone(), None, bob.id()));
         bob_pool
@@ -1685,37 +1736,150 @@ mod tests {
         let bob_connection = bob_pool
             .connection(server)
             .expect("bob's pool holds the connection it just warmed");
-        let first = hold_by_hand(&bob_connection, b"bob's frame 0")
+        time::sleep(Duration::from_millis(100)).await;
+        (bob_pool, bob_connection)
+    }
+
+    /// Bob holds 2 frames open on his already-proven connection at the same time, with no
+    /// commit — the e7 technique this file already uses above, turned on bob's own connection
+    /// (review round 5, J2): 1 frame alone does not decide this (an unproven connection
+    /// delivers its own 1 frame too), but a 2nd held at the same time does — only a promoted
+    /// connection's `held_cap` of [`MAX_HELD_FRAMES`] takes it while the first is still held.
+    /// He then commits a real, 3rd frame through the pool's own send path (review round 6,
+    /// K1): the `held_cap` probe and an actual delivery are 2 different claims, and this proves
+    /// both. Returns whether the 2nd held frame got through, and how the 3rd, committed one
+    /// ended.
+    async fn bob_holds_two_frames_then_delivers(
+        bob_pool: &UnicastPool,
+        bob_connection: &Connection,
+        server: iroh::EndpointId,
+    ) -> (bool, SendVerdict) {
+        let (mut first_stream, _first_held) = hold_by_hand(bob_connection, b"bob's frame 0")
             .await
             .expect("bob's first frame always gets through, promoted or not");
         let second = time::timeout(
             Duration::from_millis(500),
-            hold_by_hand(&bob_connection, b"bob's frame 1"),
+            hold_by_hand(bob_connection, b"bob's frame 1"),
         )
         .await
         .ok()
         .flatten();
         let promoted = second.is_some();
-        drop(first);
-        drop(second);
-        promoted
+        // A plain `drop` finishes a `SendStream` cleanly rather than aborting it, which would
+        // itself commit this held, uncommitted probe frame (review round 6, K1: caught by the
+        // delivery assertion below, which otherwise read this frame's own bytes back instead of
+        // the real 3rd one). `reset` with `UNCOMMITTED`, the same code the rest of this file
+        // uses for exactly this, ends it with no commit instead.
+        first_stream
+            .reset(UNCOMMITTED.into())
+            .expect("reset bob's 1st probe frame");
+        if let Some((mut second_stream, _second_held)) = second {
+            second_stream
+                .reset(UNCOMMITTED.into())
+                .expect("reset bob's 2nd probe frame");
+        }
+        let verdict = SendVerdict::of(
+            bob_pool
+                .dial_or_warm_send(server, bytes::Bytes::from_static(b"bob's committed frame"))
+                .await,
+        );
+        (promoted, verdict)
+    }
+
+    /// The one frame delivered to `frames` within a short bound, if any (review round 6, K1):
+    /// the loop's own proof, alongside [`SendVerdict::Delivered`], that a commit genuinely
+    /// reached the receiver, not only that the sender heard "delivered".
+    async fn delivered_frame(frames: &mut mpsc::Receiver<UnicastFrame>) -> Option<UnicastFrame> {
+        time::timeout(Duration::from_millis(500), frames.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Review round 6, K1: bob's probe and commit, in both e7 tests below, must land inside the
+    /// outsiders' own `UNPROVEN_GRACE`, with every outsider connection still open — else the
+    /// result is the grace giving places back on its own, a different, genuine property neither
+    /// test claims.
+    fn assert_outsiders_still_in_grace(t0: Instant, outsiders: &[(iroh::Endpoint, Connection)]) {
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < UNPROVEN_GRACE,
+            "setup too slow: outsiders expired, not a result ({elapsed:?} elapsed, grace is \
+             {UNPROVEN_GRACE:?})"
+        );
+        for (_outsider, connection) in outsiders {
+            assert!(
+                connection.close_reason().is_none(),
+                "an outsider connection closed before bob's probe ended: setup too slow, not \
+                 a result"
+            );
+        }
+    }
+
+    /// Review round 6, K1: the shared final claim of both e7 tests below — bob's `held_cap`
+    /// probe held 2 frames at once, and his real, committed 3rd frame was actually delivered,
+    /// with the right content. `context` names the scenario in each assertion's message.
+    fn assert_bob_delivered(
+        bob_promoted: bool,
+        verdict: &SendVerdict,
+        delivered: Option<UnicastFrame>,
+        bob_id: iroh::EndpointId,
+        context: &str,
+    ) {
+        assert!(
+            bob_promoted,
+            "a real, proven member held only the first of 2 frames sent at once {context}: \
+             held_cap stayed at 1 (unproven) rather than MAX_HELD_FRAMES (promoted)"
+        );
+        assert_eq!(
+            *verdict,
+            SendVerdict::Delivered,
+            "bob's committed 3rd frame was not delivered {context}"
+        );
+        match delivered {
+            Some(frame) => {
+                assert_eq!(
+                    frame.from, bob_id,
+                    "a frame reached the receiver, but not bob's"
+                );
+                assert_eq!(
+                    frame.bytes.as_ref(),
+                    b"bob's committed frame",
+                    "the delivered frame's bytes are not bob's own"
+                );
+            }
+            None => panic!(
+                "the receiver never read bob's committed frame, though the sender heard \
+                 {verdict:?}"
+            ),
+        }
     }
 
     /// Security assessment E7, the whole-inbox variant, updated for R1 (review round 2): past
     /// R1's fix, an unproven connection holds at most 1 frame, so no outsider with no mesh
     /// value can fill the inbox alone (see `e7_16_unproven_connections_do_not_stop_a_member`
-    /// for that case, now capped at [`consts::UNPROVEN_CONNECTION_CAP`]). Filling the whole
-    /// [`consts::UNICAST_INBOX_CAP`]-sized inbox now takes [`tuning::MAX_CONNECTIONS`] proven
-    /// members at their own full [`MAX_HELD_FRAMES`] share, plus the unproven pool at its own
-    /// cap — exactly `UNICAST_INBOX_CAP`'s own formula. A real member's own connection must
-    /// still get its directed frame through, or be told plainly that it did not.
+    /// for that case, now capped at [`consts::UNPROVEN_CONNECTION_CAP`]).
     ///
     /// Review round 3, F4: this used to promote every member with a check that is always
     /// true, so the 1-frame unproven cap and the connection proof itself were both out of the
     /// loop; it now installs the real `connection_proof_check` and each member sends a real
     /// `MeshProof::connection_proof`, so both are genuinely exercised.
+    ///
+    /// Review round 6, K1 decision: review round 5's version held the whole inbox (272 places)
+    /// and then freed 2 by hand for bob — but with 0 places free, a refusal of bob is honest
+    /// backpressure, not a finding, so the scenario was the fault, not the hand-freeing alone.
+    /// The real E7 property is that outsiders at their own cap cannot take a member's place at
+    /// the highest honest load that still leaves one free: 15 proven members hold their own
+    /// full [`MAX_HELD_FRAMES`] share each (240 places); bob, the 16th member, connects and
+    /// proves himself before any outsider does. Only then do [`consts::UNPROVEN_CONNECTION_CAP`]
+    /// outsiders connect, each capped at its own 1 frame (16 places): held is 240 + 16 = 256 of
+    /// the inbox's 272, exactly `MAX_HELD_FRAMES` places short of full, with nothing freed by
+    /// hand or by accident. Bob's `held_cap` probe and his real, committed 3rd frame must both
+    /// happen before the outsiders' own `UNPROVEN_GRACE` runs out, with every outsider
+    /// connection still open — or the result is the grace giving places back on its own, a
+    /// different, genuine property this test does not claim.
     #[test]
-    fn e7_the_whole_inbox_held_still_lets_a_members_frame_through() {
+    fn e7_outsiders_at_their_cap_and_15_full_members_still_let_the_16th_member_through() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
             let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
@@ -1733,43 +1897,21 @@ mod tests {
                 .accept(UNICAST_ALPN, handler)
                 .spawn();
 
-            let mut members = Vec::new();
-            let mut held = Vec::new();
-            for member_index in 0..tuning::MAX_CONNECTIONS {
-                let member = bind().await;
-                lookup::add_peer_addr(&lookup::address_book(&member), server.addr());
-                let connection = member
-                    .connect(server.id(), UNICAST_ALPN)
-                    .await
-                    .expect("a member connects");
-                let dialer_id = member.id();
-                let acceptor_id = server.id();
-                let proof = MeshProof::connection_proof(
-                    &mesh,
-                    None,
-                    dialer_id.as_bytes(),
-                    acceptor_id.as_bytes(),
-                );
-                let mut proof_stream = connection
-                    .open_uni()
-                    .await
-                    .expect("open a uni stream for the connection proof");
-                proof_stream
-                    .write_all(&proof)
-                    .await
-                    .expect("write the proof");
-                proof_stream.finish().expect("finish the proof stream");
-                time::sleep(Duration::from_millis(100)).await;
-                for frame_index in 0..MAX_HELD_FRAMES {
-                    let body = format!("member {member_index} frame {frame_index}");
-                    let both = hold_by_hand(&connection, body.as_bytes())
-                        .await
-                        .expect("the receiver holds this frame before any commit");
-                    held.push(both);
-                }
-                members.push((member, connection));
-            }
+            // Step 1: 15 proven members hold their own full share each; none of this counts
+            // against the outsiders' grace below (review round 6, K1).
+            let (members, mut held) =
+                set_up_15_full_members(server.id(), server.addr(), &mesh).await;
 
+            // Bob is the 16th member: his connection and proof are ready before any outsider
+            // connects (review round 6, K1).
+            let bob = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
+            let (bob_pool, bob_connection) = connect_and_prove_bob(&bob, server.id(), &mesh).await;
+
+            // Step 2: LAST, UNPROVEN_CONNECTION_CAP outsiders connect, each trying its own full
+            // MAX_HELD_FRAMES share; T0 is the instant the first one starts (review round 6,
+            // K1) — everything through bob's commit below must finish before T0 + UNPROVEN_GRACE.
+            let t0 = Instant::now();
             let mut outsiders = Vec::new();
             for outsider_index in 0..consts::UNPROVEN_CONNECTION_CAP {
                 let outsider = bind().await;
@@ -1783,12 +1925,13 @@ mod tests {
                     .await
                     .expect("the receiver holds this unproven connection's own 1 frame");
                 held.push(both);
-                // Review round 5, J2: an unproven connection's 1-frame cap is checked here
-                // too, not only by the outsider pool test below — a 2nd held at the same
-                // time must not get through.
+                // Step 3: a 2nd frame at the same time is not held (review round 5, J2's
+                // technique). The bound is short (review round 6, K1: all 16 outsiders must
+                // clear this loop well inside the shared UNPROVEN_GRACE below), which a
+                // loopback round trip clears with room to spare.
                 let second = format!("outsider {outsider_index}'s 2nd frame");
                 let second_held = time::timeout(
-                    Duration::from_millis(200),
+                    Duration::from_millis(100),
                     hold_by_hand(&connection, second.as_bytes()),
                 )
                 .await
@@ -1800,46 +1943,41 @@ mod tests {
                 );
                 outsiders.push((outsider, connection));
             }
+
+            // Step 4: the whole setup holds exactly MAX_HELD_FRAMES places short of the
+            // inbox's full cap, with nothing freed by hand or by accident (review round 6, K1).
             println!(
-                "E7 whole inbox: {} proven member(s) x {MAX_HELD_FRAMES} held frames + {} \
-                 unproven connection(s) x 1 held frame = {}-place inbox, fully held",
-                tuning::MAX_CONNECTIONS,
+                "E7 K1: {} proven member(s) x {MAX_HELD_FRAMES} held frames + {} unproven \
+                 connection(s) x 1 held frame = {} of {}, {MAX_HELD_FRAMES} place(s) free with \
+                 nothing freed by hand",
+                tuning::MAX_CONNECTIONS - 1,
                 consts::UNPROVEN_CONNECTION_CAP,
+                held.len(),
                 consts::UNICAST_INBOX_CAP
             );
             assert_eq!(
                 held.len(),
-                consts::UNICAST_INBOX_CAP,
-                "the inbox must be fully held (every place taken) before bob's own send is \
-                 judged, or its outcome proves nothing about a full inbox"
+                consts::UNICAST_INBOX_CAP - MAX_HELD_FRAMES,
+                "the setup must leave exactly bob's own share free, no more and no less, or \
+                 its outcome proves nothing about this exact scenario"
             );
 
-            // Review round 5, J2: free exactly 2 of the inbox's places before bob's own probe,
-            // so the inbox's own capacity (a confound: a place this test never drains can free
-            // up on its own, as an outsider's 5 s grace runs out while the test is still
-            // setting up, with no bearing on bob) is not what decides what follows — only
-            // bob's own `held_cap` is. `stream.reset` (used the same way just below, in
-            // `a_frame_that_the_sender_resets_after_held_never_reaches_the_loop_and_frees_its_place`)
-            // ends that frame with no commit, so its reserved place frees at once.
-            for (mut stream, _held) in held.split_off(held.len() - 2) {
-                stream.reset(UNCOMMITTED.into()).expect("reset");
-            }
-            time::sleep(Duration::from_millis(100)).await;
-
-            // The 2 places freed just above are exactly enough for bob's own 2 frames, so his
-            // own `held_cap`, not a 3rd confound of inbox room, decides the 2nd (review round
-            // 5, J2).
-            let bob = bind().await;
-            lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
-            let bob_promoted = bob_holds_two_frames_at_once(&bob, server.id(), &mesh).await;
+            // Step 5: bob's held_cap probe, then a real, committed 3rd frame.
+            let (bob_promoted, verdict) =
+                bob_holds_two_frames_then_delivers(&bob_pool, &bob_connection, server.id()).await;
+            let delivered = delivered_frame(&mut frames).await;
             println!(
-                "E7 bob held {}/2 frames at once with the whole inbox otherwise held",
+                "E7 K1: bob held {}/2 frames at once, then committed with verdict {verdict:?}",
                 1 + usize::from(bob_promoted)
             );
 
+            // Step 6: all of step 5 happened before the outsiders' own grace, with every
+            // outsider connection still open — or this proves the grace gives places back on
+            // its own, not this scenario (review round 6, K1).
+            assert_outsiders_still_in_grace(t0, &outsiders);
+
             router.shutdown().await.expect("shutdown");
             bob.close().await;
-            let _ = frames.try_recv();
             drop(held);
             for (member, _connection) in members {
                 member.close().await;
@@ -1848,11 +1986,12 @@ mod tests {
                 outsider.close().await;
             }
 
-            assert!(
+            assert_bob_delivered(
                 bob_promoted,
-                "a real, proven member held only the first of 2 frames sent at once with the \
-                 whole inbox otherwise held: held_cap stayed at 1 (unproven) rather than \
-                 MAX_HELD_FRAMES (promoted)"
+                &verdict,
+                delivered,
+                bob.id(),
+                "with outsiders at their own cap and 15 other members at their full share",
             );
         });
     }
@@ -1868,6 +2007,11 @@ mod tests {
     /// full [`MAX_HELD_FRAMES`] rather than the real 1-frame unproven cap this test's own claim
     /// depends on; it now installs the real `connection_proof_check` (the outsiders still send
     /// no proof at all, so they stay genuinely unproven) and asserts the cap it exercises.
+    ///
+    /// Review round 6, K1: bob's `held_cap` probe is now followed by a real, committed 3rd frame
+    /// (asserted delivered), and by the same timing check as the whole-inbox variant above — all
+    /// of it inside the outsiders' own `UNPROVEN_GRACE`, with every outsider connection still
+    /// open.
     #[test]
     fn e7_16_unproven_connections_do_not_stop_a_member() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -1887,46 +2031,67 @@ mod tests {
                 .accept(UNICAST_ALPN, handler)
                 .spawn();
 
+            // Bob connects and proves himself first, the same as the whole-inbox variant above
+            // (review round 6, K1): his own dial is real pool dial logic, not the raw connect
+            // the outsiders below use, and can itself take seconds — none of which should count
+            // against the outsiders' own grace, which only bounds what follows.
+            let bob = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
+            let (bob_pool, bob_connection) = connect_and_prove_bob(&bob, server.id(), &mesh).await;
+
+            let t0 = Instant::now();
+            // Review round 6, K1: the 16 outsiders set up concurrently, not one after another,
+            // so their combined wall time (16 connects, each with its own short bounded probe
+            // below) stays well inside the shared UNPROVEN_GRACE that bob's probe must also
+            // land in.
+            let server_id = server.id();
+            let server_addr = server.addr();
+            let setups = join_all((0..consts::UNPROVEN_CONNECTION_CAP).map(|outsider_index| {
+                let server_addr = server_addr.clone();
+                async move {
+                    let outsider = bind().await;
+                    lookup::add_peer_addr(&lookup::address_book(&outsider), server_addr);
+                    let connection = outsider
+                        .connect(server_id, UNICAST_ALPN)
+                        .await
+                        .expect("the outsider connects with no mesh value at all");
+                    let mut held_on_this_connection = Vec::new();
+                    for frame_index in 0..MAX_HELD_FRAMES {
+                        let body = format!("outsider {outsider_index} frame {frame_index}");
+                        // Past the first frame, the acceptor leaves an unproven connection's
+                        // extra stream pending rather than refusing it at once (it is closed
+                        // only once its grace runs out): a short local timeout stands in for
+                        // that close, so the test does not wait out the real grace.
+                        let attempt = hold_by_hand(&connection, body.as_bytes());
+                        let held_frame = if held_on_this_connection.is_empty() {
+                            attempt.await
+                        } else {
+                            time::timeout(Duration::from_millis(100), attempt)
+                                .await
+                                .unwrap_or(None)
+                        };
+                        match held_frame {
+                            Some(both) => held_on_this_connection.push(both),
+                            None => break,
+                        }
+                    }
+                    (outsider, connection, held_on_this_connection)
+                }
+            }))
+            .await;
             let mut outsiders = Vec::new();
             let mut held = Vec::new();
             let mut total_held = 0usize;
-            for outsider_index in 0..consts::UNPROVEN_CONNECTION_CAP {
-                let outsider = bind().await;
-                lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
-                let connection = outsider
-                    .connect(server.id(), UNICAST_ALPN)
-                    .await
-                    .expect("the outsider connects with no mesh value at all");
-                let mut held_on_this_connection = 0usize;
-                for frame_index in 0..MAX_HELD_FRAMES {
-                    let body = format!("outsider {outsider_index} frame {frame_index}");
-                    // Past the first frame, the acceptor leaves an unproven connection's extra
-                    // stream pending rather than refusing it at once (it is closed only once
-                    // its grace runs out): a short local timeout stands in for that close, so
-                    // the test does not wait out the real grace on every one of 16 connections.
-                    let attempt = hold_by_hand(&connection, body.as_bytes());
-                    let held_frame = if held_on_this_connection == 0 {
-                        attempt.await
-                    } else {
-                        time::timeout(Duration::from_millis(200), attempt)
-                            .await
-                            .unwrap_or(None)
-                    };
-                    match held_frame {
-                        Some(both) => {
-                            held.push(both);
-                            held_on_this_connection += 1;
-                        }
-                        None => break,
-                    }
-                }
-                total_held += held_on_this_connection;
+            for (outsider, connection, held_frames) in setups {
+                total_held += held_frames.len();
+                held.extend(held_frames);
                 outsiders.push((outsider, connection));
             }
             println!(
                 "E7 unproven pool: {} connections with no mesh value held {total_held} frame(s) \
-                 in total, with no commit",
-                consts::UNPROVEN_CONNECTION_CAP
+                 in total, with no commit, setup took {:?}",
+                consts::UNPROVEN_CONNECTION_CAP,
+                t0.elapsed()
             );
             assert!(
                 total_held <= consts::UNPROVEN_CONNECTION_CAP,
@@ -1938,27 +2103,33 @@ mod tests {
             // The inbox has plenty of room left here (`total_held` is well under its
             // `UNICAST_INBOX_CAP`), so, unlike the whole-inbox test above, nothing needs
             // freeing first (review round 5, J2).
-            let bob = bind().await;
-            lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
-            let bob_promoted = bob_holds_two_frames_at_once(&bob, server.id(), &mesh).await;
+            let (bob_promoted, verdict) =
+                bob_holds_two_frames_then_delivers(&bob_pool, &bob_connection, server.id()).await;
+            let delivered = delivered_frame(&mut frames).await;
             println!(
-                "E7 bob held {}/2 frames at once with the unproven pool at its cap of outsiders",
+                "E7 unproven pool: bob held {}/2 frames at once, then committed with verdict \
+                 {verdict:?}",
                 1 + usize::from(bob_promoted)
             );
 
+            // Review round 6, K1: the same timing check as the whole-inbox variant above — bob's
+            // probe and commit must land inside the outsiders' own grace, with every outsider
+            // connection still open.
+            assert_outsiders_still_in_grace(t0, &outsiders);
+
             router.shutdown().await.expect("shutdown");
             bob.close().await;
-            let _ = frames.try_recv();
             drop(held);
             for (outsider, _connection) in outsiders {
                 outsider.close().await;
             }
 
-            assert!(
+            assert_bob_delivered(
                 bob_promoted,
-                "a real, proven member held only the first of 2 frames sent at once with the \
-                 unproven pool at its cap of outsiders: held_cap stayed at 1 (unproven) rather \
-                 than MAX_HELD_FRAMES (promoted)"
+                &verdict,
+                delivered,
+                bob.id(),
+                "with the unproven pool at its cap of outsiders",
             );
         });
     }
