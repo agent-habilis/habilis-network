@@ -1729,8 +1729,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     tracing::info!(target: "habilis_network::lifecycle", phase = "assemble", "startup phase completed");
     // Security assessment E7: the acceptor is built before the mesh id is known, so its
     // connection check (review round 2, R2) is set here instead. A connection accepted in the
-    // gap before this call stays unproven until its grace runs out; a real member's retry opens
-    // a fresh connection and finds the check in place.
+    // gap before this call is woken and picks up the check as soon as it is set here (review
+    // round 4, G4), not stuck unproven for its whole grace.
     //
     // Review round 3, F1: `mesh_key` is the mesh's raw key, not the key a frame is signed and a
     // connection is proved with; every dialer derives that key through
