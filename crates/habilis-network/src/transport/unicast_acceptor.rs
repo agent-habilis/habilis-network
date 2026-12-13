@@ -223,7 +223,7 @@ pub(crate) struct UnicastAcceptor {
     /// construction, even though it is not set yet at the first connection accepted (review
     /// round 3, F5: [`crate::daemon::setup`] builds the acceptor and starts the router before it
     /// knows the mesh id or key, and sets the check right after). `true` for [`Self::new`]'s real
-    /// daemon path; `false` for a test ([`Self::for_test`], [`Self::with_idle_for_test`]) that
+    /// daemon path; `false` for a test (`Self::for_test`, `Self::with_idle_for_test`) that
     /// may genuinely never set one, and means exactly that for its whole run.
     expects_connection_check: bool,
 }

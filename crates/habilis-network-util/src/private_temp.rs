@@ -133,8 +133,8 @@ fn is_stale(metadata: &fs::Metadata) -> bool {
 /// random name, which nothing later can target by path since nothing recorded it; a
 /// directory-wide sweep is the only way to reclaim it. `final_name` narrows the sweep to exactly
 /// that path's own temp siblings; pass `None` only when no 1 final name exists to check against
-/// (the blob spool, one entry per content hash). An entry is removed only past
-/// [`STALE_TEMP_FILE_MIN_AGE`] and only once confirmed a regular file by `symlink_metadata` (not
+/// (the blob spool, one entry per content hash). An entry is removed only past a minimum age (60
+/// seconds) and only once confirmed a regular file by `symlink_metadata` (not
 /// `metadata`, so a symlink planted at a name that happens to match is never followed): review
 /// round 3, F3 found the earlier sweep removing any entry whose name merely *contained* `.tmp.`
 /// anywhere, with no age check, which also matched an unrelated file of the user's own (for
