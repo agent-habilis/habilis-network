@@ -10,12 +10,12 @@
 //! A [`MeshName`](crate::meshes::MeshName) is also an allow-list
 //! ([`is_allowed_mesh_name_char`]), for the same reason as a nickname: any
 //! non-ASCII script lets a mesh name carry a confusable look-alike of
-//! another mesh's name (security assessment E1/H1). Unlike a nickname, a
-//! mesh name is never in a path and may be a URL
-//! (`MeshName::sanitize_topic`), so the allow-list is wider: ASCII
-//! letters, digits, the path separators `/ \`, and the RFC 3986 URL
-//! punctuation, minus `< > #` (reserved for the `<nick>`/`#mesh` display
-//! convention).
+//! another mesh's name (security assessment E1/H1). Review round 2, R6: the
+//! set is ASCII letters, digits, `- _ . / :`, with the first scalar a
+//! letter or a digit. Narrower than a first reading of RFC 3986 URL
+//! punctuation might suggest — that wider set (`~ ? [ ] @ ! $ & ' ( ) * +
+//! , ; = %`, on top of the above) was the owner's decision before this
+//! review, not the one that applies now.
 
 /// Minimum identifier length in Unicode scalar values.
 pub(super) const MIN_CHARS: usize = 1;
@@ -24,41 +24,24 @@ pub(super) const MIN_CHARS: usize = 1;
 pub(super) const MAX_CHARS: usize = 32;
 
 /// Allowed in a [`MeshName`](crate::meshes::MeshName): ASCII letters and
-/// digits, the path separators `/ \` (a mesh name may be a URL, and is
-/// never embedded in a filesystem path), and the RFC 3986 sub/gen-delims
-/// and unreserved punctuation minus `#` (reserved for the `#mesh` display
-/// convention; `<` and `>` stay out too, reserved for `<nick>`). An
-/// allow-list, not a deny-list (security assessment E1/H1): every scalar
-/// not named here — control, whitespace, bidi-control, a confusable
-/// look-alike, any non-ASCII script — is refused rather than reasoned
-/// about case by case.
+/// digits, `-`, `_`, `.`, the path separator `/`, and `:` (review round 2,
+/// R6, the owner's decided set — a mesh name may be a URL, and is never
+/// embedded in a filesystem path, but is otherwise narrow on the same
+/// reasoning as [`is_allowed_nickname_char`]). An allow-list, not a
+/// deny-list (security assessment E1/H1): every scalar not named here —
+/// control, whitespace, bidi-control, a confusable look-alike, any
+/// non-ASCII script, and every RFC 3986 punctuation mark this set does not
+/// name (`~ ? [ ] @ ! $ & ' ( ) * + , ; = % \ # < >`) — is refused rather
+/// than reasoned about case by case.
 pub(super) fn is_allowed_mesh_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':')
+}
+
+/// Whether `ch` is allowed as a [`MeshName`](crate::meshes::MeshName)'s first scalar: a letter or
+/// a digit (review round 2, R6) — none of `- _ . / :` may open a name, even though each is
+/// allowed elsewhere in it.
+pub(super) fn is_allowed_mesh_name_first_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric()
-        || matches!(
-            ch,
-            '-' | '_'
-                | '.'
-                | '/'
-                | '\\'
-                | '~'
-                | ':'
-                | '?'
-                | '['
-                | ']'
-                | '@'
-                | '!'
-                | '$'
-                | '&'
-                | '\''
-                | '('
-                | ')'
-                | '*'
-                | '+'
-                | ','
-                | ';'
-                | '='
-                | '%'
-        )
 }
 
 /// Allowed in a [`Nickname`](crate::Nickname): ASCII letters, digits, `-`,

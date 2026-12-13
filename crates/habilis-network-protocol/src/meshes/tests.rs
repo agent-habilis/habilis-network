@@ -648,11 +648,11 @@ fn unknown_version_rejected() {
 fn mesh_id_round_trips_full_charset_name() {
     let _guard = ::habilis_network_test_tracing::init();
     // Security assessment E1/H1: a mesh name is an ASCII allow-list, so this
-    // exercises the charset's own breadth (letters, digits, path separators,
-    // RFC 3986 URL punctuation) rather than a non-ASCII script, which
-    // `a_non_ascii_script_is_forbidden_in_a_mesh_name` now covers instead.
-    let name = MeshName::try_new("a-_.~:/?[]@!$&'()*+,;=%\\b")
-        .expect("the literal name is a valid mesh name");
+    // exercises the charset's own breadth (letters, digits, `- _ . / :`,
+    // the owner's decided set, review round 2 R6) rather than a non-ASCII
+    // script, which `a_non_ascii_script_is_forbidden_in_a_mesh_name` now
+    // covers instead.
+    let name = MeshName::try_new("a-_./:b").expect("the literal name is a valid mesh name");
     let mesh = Mesh::try_new(dummy_seed(), name.clone(), MeshConfig::loopback())
         .expect("the fixture seed, name and loopback config form a valid mesh");
     let decoded: LockedMesh = mesh.to_string().parse().expect("decode failed");
