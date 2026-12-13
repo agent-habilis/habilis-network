@@ -526,9 +526,10 @@ mod tests {
         ConnectionProofCheck, DIRECT_IDLE_BACKSTOP, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES,
         PayloadPath, UNCOMMITTED, UnicastAcceptor, UnicastFrame, connection_proof_check, mpsc,
     };
+    use crate::daemon::state::EventLoopState;
     use crate::protocol::meshes::MeshProof;
     use crate::protocol::{
-        AppFrameParams, AppTag, Identity, MeshId, Message, MessageBody, Nickname,
+        AppFrameParams, AppTag, Identity, MeshId, Message, MessageBody, Nickname, SymmetricKey,
     };
     use crate::transport::{SendVerdict, UnicastPool};
     use crate::util::{consts, tuning};
@@ -2017,6 +2018,87 @@ mod tests {
             println!(
                 "R2: the member, after sending only its own connection proof and no frame, \
                  held its full {MAX_HELD_FRAMES}-frame share"
+            );
+
+            router.shutdown().await.expect("shutdown");
+            drop(held);
+            member.close().await;
+            let _ = frames.try_recv();
+        });
+    }
+
+    /// Review round 3, F1 (high, regression): on a password mesh, `daemon::setup` built the
+    /// acceptor's own check with the raw mesh key, while every dialer (`daemon::event_loop`)
+    /// signed and proved with `state.frame_mac_key()`, the mesh key derived through
+    /// `EventLoopState::derive_frame_mac_key`: the 2 keys never matched, so no connection of a
+    /// password mesh ever promoted (it is red on 115c1acb, adapted to that revision's own
+    /// `connection_proof_check(mesh, mesh_key.clone(), ...)` call, with the mesh proof read off
+    /// the gate's own "connection proof did not verify" trace instead of the held-cap assertion
+    /// below never being reached). This acceptor's own check now goes through the same
+    /// `EventLoopState::derive_frame_mac_key` the state's own `frame_mac_key()` does, so the 2
+    /// real production sources are exercised here, not a hand re-derivation of either.
+    #[test]
+    fn f1_a_members_connection_proof_on_a_password_mesh_promotes_it() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let mesh = MeshId::from("a-password-mesh-id");
+            let mesh_key = SymmetricKey::from([7u8; 32]);
+            let member_state = testing::fresh_state_with_mesh_key(mesh_key.clone());
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            handler.set_connection_check(connection_proof_check(
+                mesh.clone(),
+                EventLoopState::derive_frame_mac_key(Some(&mesh_key)),
+                server.id(),
+            ));
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler)
+                .spawn();
+
+            let member = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&member), server.addr());
+            let connection = member
+                .connect(server.id(), UNICAST_ALPN)
+                .await
+                .expect("the member connects");
+
+            let dialer_id = member.id();
+            let acceptor_id = server.id();
+            let proof = MeshProof::connection_proof(
+                &mesh,
+                member_state.frame_mac_key(),
+                dialer_id.as_bytes(),
+                acceptor_id.as_bytes(),
+            );
+            let mut proof_stream = connection
+                .open_uni()
+                .await
+                .expect("open a uni stream for the connection proof");
+            proof_stream
+                .write_all(&proof)
+                .await
+                .expect("write the proof");
+            proof_stream.finish().expect("finish the proof stream");
+            time::sleep(Duration::from_millis(100)).await;
+
+            let mut held = Vec::new();
+            for frame_index in 0..MAX_HELD_FRAMES {
+                let body = format!("member frame {frame_index}");
+                let both = hold_by_hand(&connection, body.as_bytes())
+                    .await
+                    .expect("a promoted member on a password mesh holds its full share");
+                held.push(both);
+            }
+            println!(
+                "F1: a member of a password mesh, after sending only its own connection \
+                 proof, held its full {MAX_HELD_FRAMES}-frame share"
             );
 
             router.shutdown().await.expect("shutdown");

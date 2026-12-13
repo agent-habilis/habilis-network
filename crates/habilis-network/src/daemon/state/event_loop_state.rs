@@ -1282,14 +1282,16 @@ impl EventLoopState {
     /// The keys of the `state` channel, the `meta` channel, the broadcast chat, the chunks of a
     /// large value, and a frame's mesh proof.
     fn channel_keys(mesh_key: Option<&SymmetricKey>) -> [Option<SymmetricKey>; 5] {
+        let [state_key, meta_key, broadcast_key, chunk_key] =
+            [b"state-doc".as_slice(), b"meta-doc", b"broadcast", b"chunks"]
+                .map(|label| mesh_key.map(|key| key.derive(label)));
         [
-            b"state-doc".as_slice(),
-            b"meta-doc",
-            b"broadcast",
-            b"chunks",
-            b"frame-mac",
+            state_key,
+            meta_key,
+            broadcast_key,
+            chunk_key,
+            Self::derive_frame_mac_key(mesh_key),
         ]
-        .map(|label| mesh_key.map(|key| key.derive(label)))
     }
 
     /// The number of members of the mesh as this node counts them: the peers whose arrival was
@@ -2872,6 +2874,18 @@ impl EventLoopState {
     #[must_use]
     pub fn frame_mac_key(&self) -> Option<&SymmetricKey> {
         self.frame_mac_key.as_ref()
+    }
+
+    /// Derive this mesh's frame-MAC key from `mesh_key`: the one key a daemon signs a frame
+    /// with ([`Self::sign`]) and proves a unicast connection with
+    /// (`transport::connection_proof_check`, `transport::connection_proof_sender`). The one
+    /// source for both sides: review round 3, F1 found the acceptor's own connection check
+    /// built with the raw `mesh_key` (`daemon::setup` has no `EventLoopState` yet when it builds
+    /// the acceptor, so it held the raw key, not this derived one) while every dialer signed and
+    /// proved with this derived key (`Self::channel_keys`'s own `frame_mac_key` slot, below), so
+    /// the 2 sides never matched and no connection of a password mesh ever promoted.
+    pub(crate) fn derive_frame_mac_key(mesh_key: Option<&SymmetricKey>) -> Option<SymmetricKey> {
+        mesh_key.map(|key| key.derive(b"frame-mac"))
     }
 
     /// The raw mesh password, retained for blob-ticket keying.

@@ -1,3 +1,4 @@
+use crate::daemon::state::EventLoopState;
 use crate::{beacon, transport};
 use iroh_gossip::{api, net, proto};
 #[cfg(not(all(unix, feature = "host")))]
@@ -1730,9 +1731,15 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     // connection check (review round 2, R2) is set here instead. A connection accepted in the
     // gap before this call stays unproven until its grace runs out; a real member's retry opens
     // a fresh connection and finds the check in place.
+    //
+    // Review round 3, F1: `mesh_key` is the mesh's raw key, not the key a frame is signed and a
+    // connection is proved with; every dialer derives that key through
+    // `EventLoopState::derive_frame_mac_key` (`state.frame_mac_key()`, review round 2, R4), and
+    // this acceptor, built before any `EventLoopState` exists, must derive the exact same key
+    // through the exact same function, or the 2 sides never match.
     unicast_acceptor.set_connection_check(transport::connection_proof_check(
         mesh_id.clone(),
-        mesh_key.clone(),
+        EventLoopState::derive_frame_mac_key(mesh_key.as_ref()),
         endpoint.id(),
     ));
     // Read out of `build` before anything below moves what it borrows
