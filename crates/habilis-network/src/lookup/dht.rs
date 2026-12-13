@@ -16,11 +16,17 @@ use n0_future::{StreamExt as _, time};
 mod publish;
 pub(in crate::lookup) use publish::Publish;
 
+/// How long the publisher waits before it puts its record again, after a put that failed and after
+/// one that succeeded: the lookup has 1 delay for both and tells no caller how a put ended. Its
+/// default of 1 hour leaves a rendezvous with no record for that long after 1 lost put, so this is
+/// short, at the price of 60 puts per hour from each endpoint that publishes.
+const REPUBLISH_AFTER: Duration = Duration::from_secs(60);
+
 /// The builder of the DHT lookup of `endpoint`. The builder publishes only with a secret key, and
 /// `Builder::into_address_lookup` is the only place that sets one: a builder that is built by hand
 /// needs the key of the endpoint, or it never publishes (the DHT-only mesh formed nobody).
 fn builder(endpoint: &Endpoint, publish: Publish) -> Builder {
-    let builder = DhtAddressLookup::builder();
+    let builder = DhtAddressLookup::builder().republish_delay(REPUBLISH_AFTER);
     let secret = endpoint.secret_key().clone();
     match publish {
         Publish::Nothing => builder.no_publish(),
@@ -86,14 +92,14 @@ pub(super) fn wire(endpoint: &Endpoint, publish: Publish) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::net::SocketAddr;
+    use std::net::{SocketAddr, UdpSocket};
     use std::time::Duration;
 
     use iroh::address_lookup::{AddressLookup, AddressLookupServices, EndpointData};
     use iroh::protocol::Router;
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
     use n0_future::time;
-    use n0_mainline::{DhtBuilder, Testnet};
+    use n0_mainline::{Dht, DhtBuilder, Mode, Testnet};
 
     use super::{DhtAddressLookup, Publish, builder, read_record};
     use crate::beacon::{
@@ -102,15 +108,10 @@ mod tests {
     use crate::lookup;
     use crate::protocol::meshes::LookupOpts;
 
-    /// How long the publisher of the DHT lookup waits after a bootstrap probe that was not ready or a
-    /// put that failed. It is private in `iroh-mainline-address-lookup`, so the tests name it here.
-    const PUBLISH_RETRY: Duration = Duration::from_secs(5);
-
-    /// How long a test waits for a record that was published: 2 retries of the publisher and a margin.
-    /// A joiner that reads sooner finds nothing yet, which is not a missing record.
-    const RECORD_WAIT: Duration = PUBLISH_RETRY
-        .saturating_mul(2)
-        .saturating_add(Duration::from_secs(5));
+    /// How long a test waits for a record that was published. A put that fails is made again after
+    /// the republish delay, so the wait covers 1 such put and a margin. A joiner that reads sooner
+    /// finds nothing yet, which is not a missing record.
+    const RECORD_WAIT: Duration = Duration::from_secs(70);
 
     /// How long the test of a peer that publishes nothing watches for a record: a put lands about 1 ms
     /// after the first read on a quiet host, so a record would show well before the end. A put that is
@@ -390,6 +391,67 @@ mod tests {
         }
         drop(lookup);
         found
+    }
+
+    /// **A first put that no node took is made again soon.** The lookup waits its republish delay
+    /// after a failed put, and by default that is 1 hour: a rendezvous that was published while the
+    /// DHT did not answer had no record for that long. The node here comes 8 s after the publish.
+    #[test]
+    fn a_record_that_the_first_put_lost_is_published_again_within_the_delay() {
+        let guard = ::habilis_network_test_tracing::init();
+        // What the publisher and the DHT client say while no node answers.
+        guard.allow_error("n0_mainline::core", "Could not bootstrap the routing table");
+        guard.allow_warn(
+            "iroh_mainline_address_lookup",
+            "dht bootstrap probe returned not ready",
+        );
+        guard.allow_warn("iroh_mainline_address_lookup", "pkarr publish error");
+        ::habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let socket = UdpSocket::bind("127.0.0.1:0").expect("a free port");
+            let port = socket.local_addr().expect("a bound socket").port();
+            drop(socket);
+            let bootstrap = vec![format!("127.0.0.1:{port}")];
+            let dht = || {
+                let mut dht = DhtBuilder::default();
+                dht.bootstrap(&bootstrap);
+                dht
+            };
+            let secret = SecretKey::generate();
+            let id = secret.public();
+            let endpoint = endpoint_with_key(secret).await;
+            let lookup = builder(&endpoint, Publish::WithAddresses)
+                .dht_builder(dht())
+                .build()
+                .expect("the lookup of the endpoint");
+            let (data, relay, _) = endpoint_data();
+            lookup.publish(&data);
+            time::sleep(Duration::from_secs(8)).await;
+
+            let _node = Dht::builder()
+                .mode(Mode::Server)
+                .no_bootstrap()
+                .port(port)
+                .build()
+                .expect("the node of the DHT");
+
+            let services = AddressLookupServices::default();
+            let reading = DhtAddressLookup::builder().dht_builder(dht()).no_publish();
+            services.add(reading.build().expect("a reader"));
+            let started = time::Instant::now();
+            let mut found = Vec::new();
+            while found.is_empty() && started.elapsed() < RECORD_WAIT {
+                found = read_record(&services, id, Duration::from_secs(3))
+                    .await
+                    .unwrap_or_default();
+                time::sleep(Duration::from_millis(250)).await;
+            }
+            assert!(
+                found.contains(&TransportAddr::Relay(relay)),
+                "no record after {:?}: {found:?}",
+                started.elapsed()
+            );
+            println!("record found after {:?}", started.elapsed());
+        });
     }
 
     /// The first lookup of a mesh with only `dht` had nothing to read: it was built with no key, so
