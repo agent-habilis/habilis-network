@@ -34,8 +34,12 @@ const FRAME_MAC_DOMAIN: &str = "habilis-network-protocol message mesh frame mac 
 const CONNECTION_PROOF_DOMAIN: &[u8] = b"habilis-network-protocol unicast connection mac v1";
 
 /// A 32-byte keyed MAC over a message's canonical bytes, proving the author knows the mesh
-/// credential (the [`MeshId`]) — not just an overheard [`super::MeshTag`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// credential (the [`MeshId`]) — not just an overheard [`super::MeshTag`]. No production
+/// comparison uses `PartialEq` (review round 2, R8): [`Self::verify`] and
+/// [`Self::verify_connection_proof`] both go through [`crate::ct_eq`] instead, so a derived
+/// `==` is kept for tests only, where it is never a side channel.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct MeshProof([u8; 32]);
 
 impl MeshProof {
@@ -69,10 +73,12 @@ impl MeshProof {
     }
 
     /// Whether `canonical` was proved under `mesh`'s credential (and `secret`, for a password
-    /// mesh): recomputes the MAC and compares.
+    /// mesh): recomputes the MAC and compares in constant time (review round 2, R8) — a
+    /// side-channel on this compare would let an attacker learn a valid proof one byte at a
+    /// time, the same reasoning as [`Self::verify_connection_proof`].
     #[must_use]
     pub fn verify(&self, mesh: &MeshId, secret: Option<&SymmetricKey>, canonical: &[u8]) -> bool {
-        *self == Self::compute(mesh, secret, canonical)
+        crate::ct_eq(&self.0, &Self::compute(mesh, secret, canonical).0)
     }
 
     /// The proof a unicast connection's dialer sends before any frame, to promote the connection
