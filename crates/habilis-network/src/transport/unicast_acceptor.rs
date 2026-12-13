@@ -482,6 +482,13 @@ impl ProtocolHandler for UnicastAcceptor {
                     handle.promote();
                 }
             }
+            // Review round 5, J3: enabled before `connection_check` is read, not after — a
+            // `set_connection_check` landing in between would otherwise call `notify_waiters`
+            // on a waiter not yet registered, and be lost until an unrelated wake (tokio's
+            // `Notify` only wakes a waiter already polled or, as here, already `enable`d).
+            let notified = self.connection_check_set.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let connection_check = self.connection_check.get().cloned();
             let idle = self.idle_for(connection.remote_id());
             // The grace and the 1-frame cap below bound every connection that has, or will soon
@@ -514,7 +521,7 @@ impl ProtocolHandler for UnicastAcceptor {
                 // iterations, the top of the loop above already re-reads it) wakes it onto a
                 // fresh iteration, which re-reads `connection_check` and can finally poll
                 // `accept_uni` for a proof already sitting on the wire.
-                () = self.connection_check_set.notified(), if connection_check.is_none() => {}
+                () = &mut notified, if connection_check.is_none() => {}
                 _result = streams.join_next(), if streams.len() >= held_cap => {}
                 accepted = connection.accept_bi(), if streams.len() < held_cap => {
                     match accepted {
