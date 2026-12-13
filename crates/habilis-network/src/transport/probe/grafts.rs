@@ -147,6 +147,12 @@ pub(crate) async fn request_graft(
         paced,
         "graft request"
     );
+    // TODO(pure): upstream can only join, and a join to a full view evicts a neighbor, whose
+    // regraft evicts the next one. So only a node with no link asks. Gossip refills a view that
+    // is below half by itself.
+    if peer != context.rendezvous_id && !state.linked_endpoints.is_empty() {
+        return Ok(());
+    }
     match request {
         GraftRequest::Join => context.sender.join_peers(vec![peer]).await,
         GraftRequest::Neighbor => context.sender.neighbor_peers(vec![peer]).await,
@@ -205,7 +211,7 @@ pub(crate) async fn retry_direct(
     state.note_link_count(context.max_connections, now);
     state.settle_graft_backoff(now);
     if state.relay_transport.relay_allowed() {
-        regraft::fill_active_view(state, context).await;
+        // TODO(pure): no fill tick. A full peer evicts a neighbor for each join.
         return;
     }
     // The lane offers are paced: a browser pays an ICE gathering budget per round. The members

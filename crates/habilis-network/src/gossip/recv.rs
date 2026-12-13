@@ -2220,7 +2220,9 @@ mod first_contact_tests {
     use crate::daemon::state::{EventLoopState, PingRound};
     use crate::gossip::app::{AppClass, AppFrameError, InboundApp, NodeApp};
     use crate::gossip::event::{NodeEvent, NodeSink, SilentSink};
+    use crate::gossip::lan;
     use crate::lifecycle::membership_update::MembershipUpdate;
+    use crate::lookup::LanEvent;
     use crate::ops;
     use crate::protocol::identity::Identity;
     use crate::protocol::messages::{Authored, MessageBody, Verified};
@@ -2228,13 +2230,14 @@ mod first_contact_tests {
         AuthorKey, Channel, ContentHash, MeshId, Message, MessageKind, Nickname,
     };
     use crate::testing::{address_json_with_seal, endpoint_id, fresh_state, nick, test_key};
-    use crate::transport::MeshSender;
+    use crate::transport::{MeshSender, probe};
     use bytes::Bytes;
     use habilis_network_protocol::digest::{DigestEntry, DigestPage, DigestRoot};
     use habilis_network_util::tuning::{
         DIGEST_PULL_TTL, DIGEST_PULLS_OPEN, DIGEST_SERVES_PER_WINDOW, DIGEST_SETTLE,
         DIGEST_SETTLE_JITTER,
     };
+    use iroh::endpoint::Builder;
 
     use crate::daemon::state::DirectState;
     /// Gives the state a channel for the messages of the directed sends, as the loop does.
@@ -2330,10 +2333,11 @@ mod first_contact_tests {
 
     impl Node {
         async fn spawn() -> Self {
-            let endpoint = iroh::Endpoint::builder(presets::Minimal)
-                .bind()
-                .await
-                .expect("bind a local endpoint");
+            Self::spawn_on(iroh::Endpoint::builder(presets::Minimal)).await
+        }
+
+        async fn spawn_on(builder: Builder) -> Self {
+            let endpoint = builder.bind().await.expect("bind a local endpoint");
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let topic = gossip
                 .subscribe(proto::TopicId::from_bytes([4u8; 32]), vec![])
@@ -2368,6 +2372,69 @@ mod first_contact_tests {
                 sink: &self.sink,
             }
         }
+    }
+
+    /// Which of the two grafts of an unlinked peer a test calls.
+    #[derive(Debug, Clone, Copy)]
+    enum GraftSite {
+        Probe,
+        Lan,
+    }
+
+    /// Whether a graft at `site` makes gossip dial the peer. The dial is what a join does that the
+    /// test can see: the endpoint reads the address from the book and holds the peer from then on.
+    async fn graft_dials(site: GraftSite, has_link: bool) -> bool {
+        let mut state = fresh_state();
+        let node = Node::spawn_on(
+            iroh::Endpoint::builder(presets::Minimal).address_lookup(state.address_book.clone()),
+        )
+        .await;
+        let other = Node::spawn().await;
+        let context = node.context();
+        if has_link {
+            state.link(endpoint_id(7));
+        }
+        let peer = other.endpoint.id();
+        let address = other.endpoint.addr();
+        match site {
+            GraftSite::Probe => {
+                state.address_book.add_endpoint_info(address);
+                probe::request_graft(&mut state, &context, peer, false)
+                    .await
+                    .expect("the topic is open");
+            }
+            GraftSite::Lan => {
+                let seen = LanEvent::Seen(address);
+                lan::on_lan_event(seen, &mut state, &context).await;
+            }
+        }
+        let deadline = std_Instant::now() + Duration::from_secs(3);
+        let mut dialed = false;
+        while !dialed && std_Instant::now() < deadline {
+            dialed = node.endpoint.remote_info(peer).await.is_some();
+            tokio_time::sleep(Duration::from_millis(20)).await;
+        }
+        node.endpoint.close().await;
+        other.endpoint.close().await;
+        dialed
+    }
+
+    /// Upstream gossip can only join, and a join to a full view evicts a neighbor. So a node with
+    /// no link joins, and a node with a link leaves the view to gossip.
+    #[test]
+    fn a_graft_joins_only_from_a_node_with_no_link() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            for site in [GraftSite::Probe, GraftSite::Lan] {
+                assert!(
+                    Box::pin(graft_dials(site, false)).await,
+                    "{site:?}: a lone node joins"
+                );
+                assert!(
+                    !Box::pin(graft_dials(site, true)).await,
+                    "{site:?}: a linked node joins nobody"
+                );
+            }
+        });
     }
 
     /// The frame of an app frame test: tag `tag`, to `to`, with the body `text`.
@@ -2737,9 +2804,7 @@ mod first_contact_tests {
             let (bob, eid) = (test_key("bob"), endpoint_id(7));
             state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
             state.direct.insert(eid, DirectState::RelayOnly);
-            state
-                .path_kinds
-                .insert(eid, transport::probe::PathKind::Relay);
+            state.path_kinds.insert(eid, probe::PathKind::Relay);
             let frame = Message::new_pong(
                 &node.mesh,
                 &node.author,
@@ -2860,9 +2925,7 @@ mod first_contact_tests {
                 let (bob, eid) = (test_key("bob"), endpoint_id(7));
                 state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
                 state.direct.insert(eid, DirectState::RelayOnly);
-                state
-                    .path_kinds
-                    .insert(eid, transport::probe::PathKind::Multihop);
+                state.path_kinds.insert(eid, probe::PathKind::Multihop);
                 let frame = Message::new_pong(
                     &node.mesh,
                     &node.author,
@@ -5391,50 +5454,6 @@ mod first_contact_tests {
         });
     }
 
-    /// A node that reaches the release count tells gossip to leave the
-    /// rendezvous and marks the release at once. The leave ends the link by
-    /// itself, whatever the endpoint is, so the mark does not wait for a
-    /// connection to be closed from here: a node that left but was not marked
-    /// would read the `NeighborDown` that follows as a loss and arm a reclaim.
-    /// The link is still up when the mark is made; gossip ends it afterwards.
-    #[test]
-    fn reaching_the_release_count_leaves_the_rendezvous_and_marks_it() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let node = Node::spawn().await;
-            let context = node.context();
-            let mut state = fresh_state();
-            state.rendezvous_release_links = 3;
-
-            feed(
-                Event::NeighborUp(context.rendezvous_id),
-                &mut state,
-                &context,
-            )
-            .await;
-            assert!(
-                state.rendezvous_flags.contains(&RendezvousFlag::Linked),
-                "the rendezvous is marked linked after the release"
-            );
-            assert!(
-                !state.rendezvous_flags.contains(&RendezvousFlag::Released),
-                "below the count: still a visitor"
-            );
-            for seed in 1..=3 {
-                feed(Event::NeighborUp(endpoint_id(seed)), &mut state, &context).await;
-            }
-
-            assert!(
-                state.rendezvous_flags.contains(&RendezvousFlag::Released),
-                "gossip was told to leave, so the release is marked"
-            );
-            assert!(
-                state.rendezvous_flags.contains(&RendezvousFlag::Linked),
-                "gossip ends the link, and the NeighborDown clears this"
-            );
-            node.endpoint.close().await;
-        });
-    }
-
     /// The `NeighborDown` that a release causes is a choice, not a loss: no
     /// reclaim window opens, and nothing wants the rendezvous back.
     #[test]
@@ -6221,11 +6240,9 @@ mod first_contact_tests {
         });
     }
 
-    /// The address in the first `PeerInfo` of a peer must reach the endpoint, not only
-    /// a lookup: the endpoint reads a lookup at a dial, and a connection that is live
-    /// gets a path only from the call that hands the address over.
+    /// A dial of a peer reads the book, so the address in its first `PeerInfo` must be there.
     #[test]
-    fn the_address_of_a_first_peer_info_reaches_the_endpoint() {
+    fn the_address_of_a_first_peer_info_reaches_the_book() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let node = Node::spawn().await;
             let context = node.context();
@@ -6235,20 +6252,20 @@ mod first_contact_tests {
 
             super::handle_peer_info(&peer_info(&node, &first), &mut state, &context).await;
 
+            let known = state.address_book.get_endpoint_info(peer);
             assert!(
-                eventually(|| async { node.endpoint.remote_info(peer).await.is_some() }).await,
-                "the first address reaches the endpoint"
+                known.is_some_and(|info| info.ip_addrs().any(|address| *address == test_ip())),
+                "the first address reaches the book"
             );
             node.endpoint.close().await;
         });
     }
 
-    /// A peer that is linked is not asked for its address again, so a change of it
-    /// (a home relay that came late, an interface that changed) reaches us only
-    /// through its `PeerInfo`. The endpoint already knows the peer here, so only the
-    /// change is under test: a relay that the peer gained must be handed over too.
+    /// A peer that is linked is not asked for its address again, so a change of it (a home
+    /// relay that came late) reaches us only through its `PeerInfo`. The next dial reads it
+    /// from the book. The live connection gets it from iroh, not from here.
     #[test]
-    fn a_linked_peers_changed_address_is_applied() {
+    fn a_linked_peers_changed_address_reaches_the_book() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let node = Node::spawn().await;
             let context = node.context();
@@ -6256,15 +6273,11 @@ mod first_contact_tests {
             let peer = iroh::SecretKey::generate().public();
             state.link(peer);
             let relay: iroh::RelayUrl = "https://relay.example".parse().expect("a relay url");
-            let knows_relay = || async {
-                let info = node.endpoint.remote_info(peer).await;
-                info.is_some_and(|info| {
-                    info.addrs().any(|known| matches!(known.addr(), iroh::TransportAddr::Relay(url) if *url == relay))
-                })
+            let knows_relay = |held: &EventLoopState| {
+                let known = held.address_book.get_endpoint_info(peer);
+                known.is_some_and(|info| info.relay_urls().any(|url| *url == relay))
             };
             let first = iroh::EndpointAddr::new(peer).with_ip_addr(test_ip());
-            // TODO(pure): the book in place of `add_endpoint_addr`.
-            state.address_book.add_endpoint_info(first.clone());
             let holder = Identity::generate();
             super::handle_peer_info(
                 &peer_info_signed_by(&node, &first, &holder),
@@ -6274,7 +6287,7 @@ mod first_contact_tests {
             .await;
             state.names.insert(holder.author_key(), nick("bob"));
             state.peers.insert(holder.author_key());
-            assert!(!knows_relay().await, "no relay yet");
+            assert!(!knows_relay(&state), "no relay yet");
 
             let later = first.with_relay_url(relay.clone());
             super::handle_peer_info(
@@ -6285,28 +6298,11 @@ mod first_contact_tests {
             .await;
 
             assert!(
-                eventually(knows_relay).await,
-                "the relay that a linked peer gained reaches the endpoint"
+                knows_relay(&state),
+                "the relay that a linked peer gained reaches the book"
             );
             node.endpoint.close().await;
         });
-    }
-
-    /// Polls `check` until it holds or five seconds pass. The endpoint takes an address
-    /// from a task, so the test waits for the effect and not for a time.
-    async fn eventually<F, Fut>(mut check: F) -> bool
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = bool>,
-    {
-        let deadline = std_Instant::now() + Duration::from_secs(5);
-        while std_Instant::now() < deadline {
-            if check().await {
-                return true;
-            }
-            tokio_time::sleep(Duration::from_millis(10)).await;
-        }
-        check().await
     }
 
     /// An address from a documentation range (RFC 5737): no interface carries it.

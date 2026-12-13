@@ -68,25 +68,6 @@ pub(crate) fn next_fill(
         .map(|address| (*address).clone())
 }
 
-/// Graft one member toward G: the gossip active view is a target, not only a
-/// cap. The attempt starts the member's relink cooldown, so a member that did
-/// not link waits out the window before it is tried again, and the next tick
-/// takes the next member.
-pub(crate) async fn fill_active_view(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
-    let now = Instant::now();
-    let pick = rand::Rng::random_range(&mut rand::rng(), 0..usize::MAX);
-    let Some(address) = next_fill(
-        state,
-        context.max_connections,
-        context.rendezvous_id,
-        now,
-        pick,
-    ) else {
-        return;
-    };
-    graft_one(state, context, address, now).await;
-}
-
 /// The member that a reclaim tick asks for a link when this node lost every one: the member
 /// that the fill tick would pick, and none while the node holds a link or the window is closed.
 /// The window does not close the starved `Join` of such a node: it is due 20 s after the first

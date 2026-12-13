@@ -47,7 +47,12 @@ pub(crate) async fn ask_unlinked_again(state: &mut EventLoopState, context: &Han
 async fn ask(address: EndpointAddr, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     let peer = address.id;
     lookup::add_peer_addr(&state.address_book, address);
-    if let Err(error) = context.sender.neighbor_peers(vec![peer]).await {
+    // TODO(pure): upstream has no low priority ask, so a join can evict a neighbor. Only a
+    // node with no link asks: with no rendezvous in reach, that is its only way in.
+    if !state.linked_endpoints.is_empty() {
+        return;
+    }
+    if let Err(error) = context.sender.join_peers(vec![peer]).await {
         tracing::warn!(
             target: "habilis_network::lookup",
             %error,
