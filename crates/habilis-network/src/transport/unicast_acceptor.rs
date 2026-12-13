@@ -496,6 +496,19 @@ impl ProtocolHandler for UnicastAcceptor {
                         });
                     }
                 }
+                // Review round 3, F2: with no branch for it, a valid proof's own result only
+                // ever got read at the top of the next loop iteration (the drain above), and
+                // nothing here woke the loop for that on its own: a connection that sent a
+                // valid proof and no frame sat unpromoted until some *other* event (a frame, or
+                // the idle sleep) woke the loop regardless. This promotes the instant the
+                // spawned check itself resolves, the same promotion the drain above runs.
+                result = proofs.join_next(), if !proofs.is_empty() => {
+                    if matches!(result, Some(Ok(true)))
+                        && let Some(mut handle) = unproven.take()
+                    {
+                        handle.promote();
+                    }
+                }
                 () = n0future_time::sleep(budget) => {
                     tracing::debug!(target: LOG_TARGET, "closing an idle accepted unicast connection");
                     connection.close(IDLE.into(), b"idle");
@@ -2023,6 +2036,128 @@ mod tests {
             router.shutdown().await.expect("shutdown");
             drop(held);
             member.close().await;
+            let _ = frames.try_recv();
+        });
+    }
+
+    /// Review round 3, F2 (medium): the accept loop's `select!` had no branch for
+    /// `proofs.join_next()` — a valid proof's own result was only ever read at the top of the
+    /// *next* loop iteration, which nothing woke on its own, so a connection that sent only its
+    /// proof and no frame sat unpromoted (with the plain idle sleep as the only branch that
+    /// could still fire) until either some unrelated event woke the loop or the [`UNPROVEN_GRACE`]
+    /// (5 s) ran out and closed it. A member's own connection proof alone must promote it well
+    /// inside that grace, with no frame and no other event required, and 16 fresh outsider
+    /// connections afterward must not undo that: a promoted connection is never the unproven
+    /// pool's to evict.
+    #[test]
+    fn f2_a_connection_proof_alone_promotes_with_no_frame_sent_for_6s() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let mesh = MeshId::from("a-mesh-id");
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            handler.set_connection_check(connection_proof_check(mesh.clone(), None, server.id()));
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler)
+                .spawn();
+
+            let member = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&member), server.addr());
+            let connection = member
+                .connect(server.id(), UNICAST_ALPN)
+                .await
+                .expect("the member connects");
+
+            let dialer_id = member.id();
+            let acceptor_id = server.id();
+            let proof = MeshProof::connection_proof(
+                &mesh,
+                None,
+                dialer_id.as_bytes(),
+                acceptor_id.as_bytes(),
+            );
+            let mut proof_stream = connection
+                .open_uni()
+                .await
+                .expect("open a uni stream for the connection proof");
+            proof_stream
+                .write_all(&proof)
+                .await
+                .expect("write the proof");
+            proof_stream.finish().expect("finish the proof stream");
+
+            // No frame is sent on this connection at any point before this test's own last
+            // step, below: only the top-of-loop drain this adds a branch for can read the
+            // proof's own result and promote it, with nothing else to wake the loop.
+            time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                connection.close_reason().is_none(),
+                "closed within 1 s of sending only the connection proof: {:?}",
+                connection.close_reason()
+            );
+
+            // 16 fresh outsider connections, each with no mesh value at all, each holding 1
+            // frame: enough to fill the unproven pool's own cap and evict its oldest entry. The
+            // member's connection must already be out of that pool (promoted on its proof
+            // alone), or one of these would evict it.
+            let mut outsiders = Vec::new();
+            for outsider_index in 0..consts::UNPROVEN_CONNECTION_CAP {
+                let outsider = bind().await;
+                lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
+                let outsider_connection = outsider
+                    .connect(server.id(), UNICAST_ALPN)
+                    .await
+                    .expect("the outsider connects");
+                let body = format!("outsider {outsider_index}'s own frame");
+                let outsider_held = hold_by_hand(&outsider_connection, body.as_bytes()).await;
+                outsiders.push((outsider, outsider_connection, outsider_held));
+            }
+            assert!(
+                connection.close_reason().is_none(),
+                "a member's connection, promoted on its proof alone, was closed by {} fresh \
+                 outsider connections: {:?}",
+                consts::UNPROVEN_CONNECTION_CAP,
+                connection.close_reason()
+            );
+
+            // Past `UNPROVEN_GRACE` (5 s) since the proof was sent, with no frame sent at any
+            // point: on the parent, with no branch to read the proof's own result, nothing but
+            // this sleep itself ever fires, and it closes the connection right here.
+            time::sleep(Duration::from_secs(5)).await;
+            assert!(
+                connection.close_reason().is_none(),
+                "closed as unproven, 6 s after sending only its own connection proof and no \
+                 frame at all: {:?}",
+                connection.close_reason()
+            );
+
+            let mut held = Vec::new();
+            for frame_index in 0..MAX_HELD_FRAMES {
+                let body = format!("member frame {frame_index}");
+                let both = hold_by_hand(&connection, body.as_bytes())
+                    .await
+                    .expect("a promoted member holds its full share");
+                held.push(both);
+            }
+            println!(
+                "F2: a connection proof alone, with no frame sent for 6 s, was never closed as \
+                 unproven and still held its full {MAX_HELD_FRAMES}-frame share"
+            );
+
+            router.shutdown().await.expect("shutdown");
+            drop(held);
+            member.close().await;
+            for (outsider, _connection, outsider_held) in outsiders {
+                drop(outsider_held);
+                outsider.close().await;
+            }
             let _ = frames.try_recv();
         });
     }
