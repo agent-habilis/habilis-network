@@ -131,8 +131,8 @@ iroh-relay = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh"
 # the 1.0 line. Forked for one reason: they sat between this crate and iroh
 # and named iroh/iroh-base/iroh-dns from crates.io, which is what forced every
 # consumer to carry a patch table. The fork holds the upstream tags with our iroh
-# pins and no other change. n0 will not point their crates at ours, so delete the
-# fork when the iroh pins become unnecessary.
+# pins and n0-mainline 0.8, which upstream takes after the tag. n0 will not point
+# their crates at ours, so delete the fork when the iroh pins become unnecessary.
 iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "d0ad87b2234307971a4b8279e1ae90a347de603d" }
 iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "d0ad87b2234307971a4b8279e1ae90a347de603d" }
 # `default-features = false` for the same reason as `iroh`: the browser leg
