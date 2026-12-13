@@ -775,7 +775,7 @@ impl SliceStore {
     /// let mut store = SliceStore::new(Channel::Meta, SliceLimits::default(), worst_frame_overhead());
     /// let identity = Identity::generate();
     /// let body = MessageBody::try_new(r#"{"version":1,"value":{}}"#).expect("a slice body");
-    /// let frame = Message::new_channel_event(&MeshId::from("demo"), &Nickname::from("peer"), body, Channel::Meta).sign(&identity);
+    /// let frame = Message::new_channel_event(&MeshId::from("demo"), &Nickname::from("peer"), body, Channel::Meta).sign(&identity, None);
     /// store.hold(&frame, Instant::now()).expect("a well-formed frame is held");
     /// assert!(store.view().is_empty());
     /// ```
