@@ -21,7 +21,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
 use crate::protocol::MeshId;
@@ -219,6 +219,12 @@ pub(crate) struct UnicastAcceptor {
     /// connection is ever promoted out of [`Self::unproven`]: it stays there until its grace runs
     /// out. Shared, so a clone of the acceptor sees the same check once any clone sets it.
     connection_check: Arc<OnceLock<ConnectionProofCheck>>,
+    /// Woken once, by [`Self::set_connection_check`], the instant [`Self::connection_check`] is
+    /// set (review round 4, G4): every accept loop blocked in its own `select!` with the check
+    /// still unset re-reads it fresh on the very next iteration instead of waiting out its
+    /// `sleep(budget)` branch, which could otherwise run past the unproven grace with a valid
+    /// proof already sitting unread on the wire. Shared, like [`Self::connection_check`] itself.
+    connection_check_set: Arc<Notify>,
     /// Whether this acceptor's own owner always sets [`Self::connection_check`] soon after
     /// construction, even though it is not set yet at the first connection accepted (review
     /// round 3, F5: [`crate::daemon::setup`] builds the acceptor and starts the router before it
@@ -238,6 +244,7 @@ impl Debug for UnicastAcceptor {
         debug.field("admission", &self.admission);
         debug.field("unproven", &self.unproven);
         debug.field("connection_check", &self.connection_check.get().is_some());
+        debug.field("connection_check_set", &"Notify");
         debug.field("expects_connection_check", &self.expects_connection_check);
         debug.finish()
     }
@@ -299,6 +306,7 @@ impl UnicastAcceptor {
             admission,
             unproven: UnprovenPool::new(UNPROVEN_CONNECTION_CAP),
             connection_check: Arc::new(OnceLock::new()), // shared: see the field's comment above
+            connection_check_set: Arc::new(Notify::new()), // shared: see the field's comment above
             expects_connection_check,
         }
     }
@@ -308,7 +316,14 @@ impl UnicastAcceptor {
     /// the connection leaves [`Self::unproven`] and is never evicted from it again. Settable
     /// once; a second call is a bug in the caller, and is ignored.
     pub(crate) fn set_connection_check(&self, check: ConnectionProofCheck) {
-        let _ = self.connection_check.set(check);
+        if self.connection_check.set(check).is_ok() {
+            // Review round 4, G4: wakes every accept loop blocked in its own `select!` right
+            // now, so each re-reads the check fresh on its next iteration instead of waiting
+            // out a `sleep(budget)` that could otherwise run past the unproven grace with a
+            // valid proof already sitting unread on the wire. `notify_waiters` (not
+            // `notify_one`): every connection's own loop, not just one, needs to wake.
+            self.connection_check_set.notify_waiters();
+        }
     }
 }
 
@@ -494,6 +509,12 @@ impl ProtocolHandler for UnicastAcceptor {
             };
             let still_unproven = unproven.is_some() && connection_check.is_some();
             tokio::select! {
+                // Review round 4, G4: re-registered fresh every iteration, so a check set while
+                // this exact `select!` is blocked (the only case that matters: between
+                // iterations, the top of the loop above already re-reads it) wakes it onto a
+                // fresh iteration, which re-reads `connection_check` and can finally poll
+                // `accept_uni` for a proof already sitting on the wire.
+                () = self.connection_check_set.notified(), if connection_check.is_none() => {}
                 _result = streams.join_next(), if streams.len() >= held_cap => {}
                 accepted = connection.accept_bi(), if streams.len() < held_cap => {
                     match accepted {
@@ -2330,6 +2351,97 @@ mod tests {
                 "F5: a connection accepted before the check was set stayed capped at 1 frame \
                  until the check arrived, then promoted and held its full {MAX_HELD_FRAMES}-frame \
                  share"
+            );
+
+            router.shutdown().await.expect("shutdown");
+            drop(held);
+            member.close().await;
+            let _ = frames.try_recv();
+        });
+    }
+
+    /// Review round 4, G4: [`UnicastAcceptor::set_connection_check`] itself never woke an
+    /// accept loop already blocked in its own `select!` (the F5 test above's own comment names
+    /// this exactly: "nothing wakes it on its own here", and relies on a 1-frame "wake" to force
+    /// a fresh top-of-loop read). A member that dials in the gap, sends its proof and 1 frame
+    /// (the gap's own cap), and then sends nothing more has no such wake: the loop's
+    /// `still_unproven` guard was read stale at the top of an iteration started before the check
+    /// was set, so it never re-polls `accept_uni` for the proof already sitting on the wire, and
+    /// the connection sits until the grace deadline closes it — with a valid proof never read.
+    #[test]
+    fn g4_a_connection_with_no_wake_frame_after_the_check_is_set_still_promotes() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+            let admission = SignalAdmission::new(8);
+            let handler = UnicastAcceptor::new(tx, PayloadPath::RelayAllowed, admission);
+            let mesh = MeshId::from("a-mesh-id");
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            // No `set_connection_check` call yet: the same gap F5's own test stands in for.
+            let handler_for_router = handler.clone();
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler_for_router)
+                .spawn();
+
+            let member = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&member), server.addr());
+            let connection = member
+                .connect(server.id(), UNICAST_ALPN)
+                .await
+                .expect("the member connects before the check is set");
+            let (mut first_stream, mut first_end) = hold_by_hand(&connection, b"frame 0")
+                .await
+                .expect("the first frame of a new connection always has a place");
+            first_stream.finish().expect("commit frame 0");
+            first_end.read_to_end(0).await.expect("the end of frame 0");
+
+            handler.set_connection_check(connection_proof_check(mesh.clone(), None, server.id()));
+            let dialer_id = member.id();
+            let acceptor_id = server.id();
+            let proof = MeshProof::connection_proof(
+                &mesh,
+                None,
+                dialer_id.as_bytes(),
+                acceptor_id.as_bytes(),
+            );
+            let mut proof_stream = connection
+                .open_uni()
+                .await
+                .expect("open a uni stream for the connection proof");
+            proof_stream
+                .write_all(&proof)
+                .await
+                .expect("write the proof");
+            proof_stream.finish().expect("finish the proof stream");
+
+            // No wake frame at all, unlike F5's test: the member goes quiet right after its
+            // proof. Past the 5 s unproven grace with a margin: without G4's fix the connection
+            // is closed here, with a valid proof never read.
+            time::sleep(Duration::from_secs(6)).await;
+
+            let mut held = Vec::new();
+            for frame_index in 0..MAX_HELD_FRAMES {
+                let body = format!("frame {frame_index}");
+                let within_bound = time::timeout(
+                    Duration::from_secs(2),
+                    hold_by_hand(&connection, body.as_bytes()),
+                )
+                .await
+                .expect(
+                    "set_connection_check must wake the accept loop so the proof, already on \
+                     the wire, is read and the connection promoted before the grace closes it",
+                );
+                held.push(within_bound.expect("HELD"));
+            }
+            println!(
+                "G4: a connection with no wake frame after the check was set still promoted \
+                 and held its full {MAX_HELD_FRAMES}-frame share"
             );
 
             router.shutdown().await.expect("shutdown");
