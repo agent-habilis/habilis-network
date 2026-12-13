@@ -10,8 +10,8 @@ use super::timeouts::{
     PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
 };
 use super::warm_send::WarmSend;
-use crate::protocol::meshes::MeshProof;
-use crate::protocol::{MeshId, SymmetricKey};
+use crate::protocol::MeshId;
+use crate::protocol::meshes::{FrameMacKey, MeshProof};
 use crate::transport::admission::{BusyGuard, SignalAdmission};
 use crate::transport::ceiling::DialPlan;
 use crate::transport::payload_path;
@@ -64,7 +64,7 @@ pub(crate) type ConnectionProofSender = Arc<dyn Fn(EndpointId) -> [u8; 32] + Sen
 /// this closure needs only `mesh`, `secret` and `dialer`, which this node already holds.
 pub(crate) fn connection_proof_sender(
     mesh: MeshId,
-    secret: Option<SymmetricKey>,
+    secret: Option<FrameMacKey>,
     dialer: EndpointId,
 ) -> ConnectionProofSender {
     let dialer = *dialer.as_bytes();

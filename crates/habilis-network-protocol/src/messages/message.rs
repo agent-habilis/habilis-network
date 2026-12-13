@@ -6,9 +6,9 @@ use iroh_base::Signature;
 use habilis_network_util::unix_secs::UnixSecs;
 
 use crate::identity::{self, Identity};
-use crate::meshes::{MeshId, MeshProof, MeshTag};
+use crate::meshes::{FrameMacKey, MeshId, MeshProof, MeshTag};
 use crate::nickname_error::Nickname;
-use crate::{AuthorKey, ContentHash, DedupKey, SymmetricKey};
+use crate::{AuthorKey, ContentHash, DedupKey};
 
 use super::{
     AppFrameParams, Channel, MAX_MESSAGE_SIZE, MessageBody, MessageError, MessageId, MessageKind,
@@ -400,7 +400,7 @@ impl Message {
     /// bytes — the last step before signing, after every other builder method has run, so the
     /// proof covers the message's *final* content.
     #[must_use]
-    pub fn sign(mut self, identity: &Identity, mesh_secret: Option<&SymmetricKey>) -> Verified {
+    pub fn sign(mut self, identity: &Identity, mesh_secret: Option<&FrameMacKey>) -> Verified {
         let key = identity.author_key();
         let canonical = self.canonical_with_key(Some(&key));
         if let Some(mesh) = self.proof_mesh.take() {

@@ -34,6 +34,7 @@ use crate::gossip::digest_round::DigestRound;
 use crate::gossip::outstanding_pulls::OutstandingPulls;
 use crate::gossip::serve_budget::ServeBudget;
 use crate::protocol::identity::{Identity, IdentityProof, verify_proof};
+use crate::protocol::meshes::FrameMacKey;
 use crate::protocol::messages::{Authored, Message, Verified, WireFrame};
 use crate::protocol::{AuthorKey, DedupKey, MeshId, Nickname, ShardGroup, SymmetricKey, UnixSecs};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
@@ -1034,7 +1035,7 @@ pub struct EventLoopState {
     /// above (review round 2, R4: the id's text alone, which a directory listing publishes,
     /// must not be enough to build a proof the receive gate accepts). `None` ⇒ the proof stays
     /// keyed on the id alone, correct for a mesh with no password. Wiped on drop.
-    pub(crate) frame_mac_key: Option<SymmetricKey>,
+    pub(crate) frame_mac_key: Option<FrameMacKey>,
     /// Where the event loop's wakeups went since the last census.
     pub(crate) idle: IdleCounters,
 }
@@ -1125,7 +1126,7 @@ impl EventLoopState {
         } = init.secrets;
         // Per-channel keys, domain-separated from each other and from every other seed-derived
         // secret. `None` (passwordless): the docs and the broadcast chat stay plaintext.
-        let [state_key, meta_key, broadcast_key, chunk_key, frame_mac_key] =
+        let ([state_key, meta_key, broadcast_key, chunk_key], frame_mac_key) =
             Self::channel_keys(mesh_key.as_ref());
         Self {
             linked_endpoints: HashSet::new(),
@@ -1279,23 +1280,16 @@ impl EventLoopState {
         }
     }
 
-    /// The keys of the `state` channel, the `meta` channel, the broadcast chat, the chunks of a
-    /// large value, and a frame's mesh proof.
-    fn channel_keys(mesh_key: Option<&SymmetricKey>) -> [Option<SymmetricKey>; 5] {
-        let [state_key, meta_key, broadcast_key, chunk_key] = [
-            b"state-doc".as_slice(),
-            b"meta-doc",
-            b"broadcast",
-            b"chunks",
-        ]
-        .map(|label| mesh_key.map(|key| key.derive(label)));
-        [
-            state_key,
-            meta_key,
-            broadcast_key,
-            chunk_key,
-            Self::derive_frame_mac_key(mesh_key),
-        ]
+    /// The keys of the `state` channel, the `meta` channel, the broadcast chat, and the chunks
+    /// of a large value, together with a frame's mesh proof's own key: the latter is a
+    /// [`FrameMacKey`], a distinct type from the other four (review round 4, G2), so the two
+    /// cannot share one homogeneous array.
+    fn channel_keys(
+        mesh_key: Option<&SymmetricKey>,
+    ) -> ([Option<SymmetricKey>; 4], Option<FrameMacKey>) {
+        let labels: [&[u8]; 4] = [b"state-doc", b"meta-doc", b"broadcast", b"chunks"];
+        let per_channel = labels.map(|label| mesh_key.map(|key| key.derive(label)));
+        (per_channel, Self::derive_frame_mac_key(mesh_key))
     }
 
     /// The number of members of the mesh as this node counts them: the peers whose arrival was
@@ -2876,7 +2870,7 @@ impl EventLoopState {
     /// The Argon2id-derived key a frame's mesh proof is bound to, for a password-protected mesh
     /// (review round 2, R4).
     #[must_use]
-    pub fn frame_mac_key(&self) -> Option<&SymmetricKey> {
+    pub fn frame_mac_key(&self) -> Option<&FrameMacKey> {
         self.frame_mac_key.as_ref()
     }
 
@@ -2888,8 +2882,8 @@ impl EventLoopState {
     /// the acceptor, so it held the raw key, not this derived one) while every dialer signed and
     /// proved with this derived key (`Self::channel_keys`'s own `frame_mac_key` slot, below), so
     /// the 2 sides never matched and no connection of a password mesh ever promoted.
-    pub(crate) fn derive_frame_mac_key(mesh_key: Option<&SymmetricKey>) -> Option<SymmetricKey> {
-        mesh_key.map(|key| key.derive(b"frame-mac"))
+    pub(crate) fn derive_frame_mac_key(mesh_key: Option<&SymmetricKey>) -> Option<FrameMacKey> {
+        mesh_key.map(FrameMacKey::derive)
     }
 
     /// The raw mesh password, retained for blob-ticket keying.

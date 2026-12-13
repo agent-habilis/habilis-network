@@ -33,6 +33,43 @@ const FRAME_MAC_DOMAIN: &str = "habilis-network-protocol message mesh frame mac 
 /// read as each other.
 const CONNECTION_PROOF_DOMAIN: &[u8] = b"habilis-network-protocol unicast connection mac v1";
 
+/// Label [`FrameMacKey::derive`] derives under, via [`SymmetricKey::derive`]. Domain-separated
+/// from the other per-channel keys a mesh's raw credential also derives (the state/meta doc
+/// keys, the broadcast chat key): review round 2, R4 found the id's text alone, which a
+/// directory listing publishes, must not be enough to build a proof the receive gate accepts.
+const FRAME_MAC_KEY_LABEL: &[u8] = b"frame-mac";
+
+/// The one key a frame is signed with ([`crate::Message::sign`]) and a unicast connection is
+/// proved with (`connection_proof_check`, `connection_proof_sender` in `habilis-network`),
+/// derived once from a password mesh's raw credential by [`Self::derive`] — the only way to make
+/// one. A distinct type from [`SymmetricKey`], not a type alias: review round 3, F1 found the
+/// acceptor's own connection check built with the *raw* mesh key while every dialer signed and
+/// proved with the *derived* one, so the two sides never matched and no connection of a password
+/// mesh ever promoted; with this type, passing a raw `SymmetricKey` where a frame-MAC key
+/// belongs is a compile error, not a silent key mismatch discovered only once two endpoints
+/// actually try to talk (review round 4, G2). `None` (no `FrameMacKey` at all) is still how a
+/// mesh with no password is represented everywhere this type is used.
+#[derive(Clone)]
+pub struct FrameMacKey(SymmetricKey);
+
+impl FrameMacKey {
+    /// Derive this mesh's frame-MAC key from its raw credential. The one, and only, production
+    /// path to a `FrameMacKey`: every caller that needs one (the daemon's own
+    /// `EventLoopState::derive_frame_mac_key`, and any test that wants to prove a password
+    /// mesh's connection or frame actually promotes) goes through this, so the key the acceptor
+    /// checks against and the key every dialer signs and proves with can never drift apart.
+    #[must_use]
+    pub fn derive(mesh_key: &SymmetricKey) -> Self {
+        Self(mesh_key.derive(FRAME_MAC_KEY_LABEL))
+    }
+}
+
+impl fmt::Debug for FrameMacKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FrameMacKey(***)")
+    }
+}
+
 /// A 32-byte keyed MAC over a message's canonical bytes, proving the author knows the mesh
 /// credential (the [`MeshId`]) — not just an overheard [`super::MeshTag`]. No production
 /// comparison uses `PartialEq` (review round 2, R8): [`Self::verify`] and
@@ -55,10 +92,10 @@ impl MeshProof {
     /// round 2, R4): `BLAKE3::keyed_hash(secret, mesh.as_str())` — a holder of the mesh id's
     /// text alone (a directory listing publishes it, see `directory::listing`) cannot derive
     /// this key without the password that gives `secret`, unlike the id-only derivation above.
-    fn key(mesh: &MeshId, secret: Option<&SymmetricKey>) -> [u8; 32] {
+    fn key(mesh: &MeshId, secret: Option<&FrameMacKey>) -> [u8; 32] {
         match secret {
             Some(secret) => {
-                *blake3::keyed_hash(secret.as_bytes(), mesh.as_str().as_bytes()).as_bytes()
+                *blake3::keyed_hash(secret.0.as_bytes(), mesh.as_str().as_bytes()).as_bytes()
             }
             None => blake3::derive_key(FRAME_MAC_DOMAIN, mesh.as_str().as_bytes()),
         }
@@ -68,7 +105,7 @@ impl MeshProof {
     /// `secret` when `mesh` is a password mesh (its own per-channel frame-MAC key, review round
     /// 2, R4).
     #[must_use]
-    pub(crate) fn compute(mesh: &MeshId, secret: Option<&SymmetricKey>, canonical: &[u8]) -> Self {
+    pub(crate) fn compute(mesh: &MeshId, secret: Option<&FrameMacKey>, canonical: &[u8]) -> Self {
         Self(*blake3::keyed_hash(&Self::key(mesh, secret), canonical).as_bytes())
     }
 
@@ -77,7 +114,7 @@ impl MeshProof {
     /// side-channel on this compare would let an attacker learn a valid proof one byte at a
     /// time, the same reasoning as [`Self::verify_connection_proof`].
     #[must_use]
-    pub fn verify(&self, mesh: &MeshId, secret: Option<&SymmetricKey>, canonical: &[u8]) -> bool {
+    pub fn verify(&self, mesh: &MeshId, secret: Option<&FrameMacKey>, canonical: &[u8]) -> bool {
         crate::ct_eq(&self.0, &Self::compute(mesh, secret, canonical).0)
     }
 
@@ -93,7 +130,7 @@ impl MeshProof {
     #[must_use]
     pub fn connection_proof(
         mesh: &MeshId,
-        secret: Option<&SymmetricKey>,
+        secret: Option<&FrameMacKey>,
         dialer: &[u8; 32],
         acceptor: &[u8; 32],
     ) -> [u8; 32] {
@@ -110,7 +147,7 @@ impl MeshProof {
     #[must_use]
     pub fn verify_connection_proof(
         mesh: &MeshId,
-        secret: Option<&SymmetricKey>,
+        secret: Option<&FrameMacKey>,
         dialer: &[u8; 32],
         acceptor: &[u8; 32],
         candidate: &[u8; 32],
@@ -150,7 +187,7 @@ impl<'de> Deserialize<'de> for MeshProof {
 
 #[cfg(test)]
 mod tests {
-    use super::{MeshId, MeshProof};
+    use super::{FrameMacKey, MeshId, MeshProof};
     use crate::SymmetricKey;
 
     #[test]
@@ -228,7 +265,7 @@ mod tests {
     #[test]
     fn a_proof_with_no_secret_does_not_verify_under_a_secret() {
         let mesh = MeshId::from("a-password-mesh");
-        let secret = SymmetricKey::from([9u8; 32]);
+        let secret = FrameMacKey::derive(&SymmetricKey::from([9u8; 32]));
         let proof = MeshProof::compute(&mesh, None, b"canonical");
         assert!(
             !proof.verify(&mesh, Some(&secret), b"canonical"),
@@ -242,8 +279,8 @@ mod tests {
     #[test]
     fn two_different_secrets_derive_two_different_proofs_under_the_same_mesh() {
         let mesh = MeshId::from("a-password-mesh");
-        let one = SymmetricKey::from([1u8; 32]);
-        let other = SymmetricKey::from([2u8; 32]);
+        let one = FrameMacKey::derive(&SymmetricKey::from([1u8; 32]));
+        let other = FrameMacKey::derive(&SymmetricKey::from([2u8; 32]));
         assert_ne!(
             MeshProof::compute(&mesh, Some(&one), b"canonical"),
             MeshProof::compute(&mesh, Some(&other), b"canonical"),

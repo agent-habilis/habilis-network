@@ -24,8 +24,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::protocol::meshes::MeshProof;
-use crate::protocol::{MeshId, SymmetricKey};
+use crate::protocol::MeshId;
+use crate::protocol::meshes::{FrameMacKey, MeshProof};
 use crate::transport::ceiling::EXTRA_IDLE;
 use crate::util::consts::{MAX_HELD_FRAMES, MAX_MESSAGE_SIZE, UNPROVEN_CONNECTION_CAP};
 use crate::util::tuning::DIRECT_IDLE_BACKSTOP;
@@ -93,7 +93,7 @@ pub(crate) type ConnectionProofCheck = Arc<dyn Fn(iroh::EndpointId, &[u8]) -> bo
 /// every member already holds, never the roster.
 pub(crate) fn connection_proof_check(
     mesh: MeshId,
-    secret: Option<SymmetricKey>,
+    secret: Option<FrameMacKey>,
     acceptor: iroh::EndpointId,
 ) -> ConnectionProofCheck {
     let acceptor = *acceptor.as_bytes();

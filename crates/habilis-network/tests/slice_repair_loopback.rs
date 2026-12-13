@@ -585,3 +585,60 @@ fn a_sealed_meta_write_is_read_by_a_peer_of_a_passworded_mesh() {
         bob.leave().await.expect("bob leaves");
     });
 }
+
+/// Review round 4, G2: F1's own regression test (`unicast_acceptor.rs`,
+/// `f1_a_members_connection_proof_on_a_password_mesh_promotes_it`) hand-builds its mesh's
+/// `FrameMacKey` and its connection proof directly, so a reviewer could not tell it apart from a
+/// test that would also pass with the bug still in place: a mismatched key on *both* ends of a
+/// hand-built proof still verifies against itself. This test takes the real path end to end
+/// through `setup_mesh` instead: alice and bob are 2 full nodes of a passworded mesh, and their
+/// own `daemon::setup` (the acceptor's check) and `daemon::event_loop` (every dialer's own
+/// proof) are the only things that ever touch a `FrameMacKey` here. Promotion is shown the way
+/// review round 4's brief itself suggests: their connection outlives the 5 s unproven grace
+/// (security assessment E7) by a margin, and fresh traffic still crosses it afterward — an
+/// unpromoted connection is closed well before this wait ends, so anything received after it
+/// proves the real `connection_proof_check`/`connection_proof_sender` pair this test never
+/// touches by hand actually matched.
+#[test]
+fn g2_a_members_connection_on_a_password_mesh_survives_past_the_unproven_grace_and_still_carries_traffic()
+ {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
+        let mut mesh = Mesh::try_new(
+            Seed::new(rand::random()),
+            MeshName::try_new("promotes-past-grace").expect("a name"),
+            config,
+        )
+        .expect("a mesh");
+        mesh.set_password(Password::new("correct horse battery".to_owned()));
+        let password = || Password::new("correct horse battery".to_owned());
+
+        let (alice, _) = spawn_in(&mesh, "alice", Some(password())).await;
+        let (bob, bob_saw) = spawn_in(&mesh, "bob", Some(password())).await;
+        assert!(
+            bob_saw
+                .wait_for(&nick("alice"), Duration::from_secs(45))
+                .await,
+            "bob never saw alice join"
+        );
+        write_meta(&alice, 1).await;
+        let held = meta_within(&bob, 1, Duration::from_secs(10)).await;
+        assert_eq!(held, 1, "bob reads alice's first sealed meta key");
+
+        // The unproven grace is 5 s (security assessment E7); wait well past it with the
+        // connection otherwise idle, then prove it is still open and usable.
+        time::sleep(Duration::from_secs(7)).await;
+
+        write_meta(&alice, 2).await;
+        let held_after_grace = meta_within(&bob, 2, Duration::from_secs(10)).await;
+        assert_eq!(
+            held_after_grace, 2,
+            "bob reads alice's 2nd sealed meta key over a connection that outlived the 5 s \
+             unproven grace: it was never closed as unproven, so it was promoted"
+        );
+
+        alice.leave().await.expect("alice leaves");
+        bob.leave().await.expect("bob leaves");
+    });
+}

@@ -52,7 +52,7 @@ mod mesh_tag;
 pub use choice_error::ChoiceError;
 pub use locked_mesh::{LockedMesh, UnlockError};
 pub use mesh::Mesh;
-pub use mesh_proof::MeshProof;
+pub use mesh_proof::{FrameMacKey, MeshProof};
 pub use mesh_tag::MeshTag;
 
 #[cfg(test)]

@@ -3,9 +3,10 @@ use crate::daemon::state::EventLoopState;
 use crate::gossip::backfill;
 use crate::gossip::event::NodeEvent;
 use crate::protocol::identity::Identity;
+use crate::protocol::meshes::FrameMacKey;
 use crate::protocol::messages::Verified;
 use crate::protocol::{
-    AuthorKey, MeshId, Message, MessageId, MessageKind, PresenceSubtype, SymmetricKey, UnixSecs,
+    AuthorKey, MeshId, Message, MessageId, MessageKind, PresenceSubtype, UnixSecs,
 };
 use uuid::Uuid;
 
@@ -241,7 +242,7 @@ pub(crate) fn observe(
 pub(crate) fn synthetic_arrival(
     mesh: &MeshId,
     identity: &Identity,
-    mesh_secret: Option<&SymmetricKey>,
+    mesh_secret: Option<&FrameMacKey>,
     triggering: &Verified,
 ) -> NodeEvent {
     let mut arrival = Message::new_joined(mesh, &triggering.author);
