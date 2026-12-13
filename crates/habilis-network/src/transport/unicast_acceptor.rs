@@ -2314,8 +2314,16 @@ mod tests {
                     .expect("the connection lookup reaches alice's loop");
                 let connection = connection_rx
                     .await
-                    .expect("alice's loop answers the connection lookup")
-                    .expect("alice still holds a connection to bob 7 s past the grace");
+                    .expect("alice's loop answers the connection lookup");
+                // Review round 6, K2: named so a mutation that breaks promotion (for example,
+                // the acceptor's connection check deriving a different key than the dialer's
+                // proof) reads as its own cause here, not as a bare `None`.
+                assert!(
+                    connection.is_some(),
+                    "alice no longer holds a connection to bob 7 s past the grace: the \
+                     connection was not promoted, so the grace closed it"
+                );
+                let connection = connection.expect("checked above");
 
                 let first = hold_by_hand(&connection, b"j1 probe frame 0")
                     .await
