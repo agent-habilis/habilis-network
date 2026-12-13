@@ -188,8 +188,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                     &handle.expect("mDNS is wired on a LAN endpoint"),
                     super::lan::lan_member_tag(&topic),
                     endpoint.id(),
-                )
-                .await;
+                );
                 Member {
                     book: address_book(&endpoint),
                     endpoint,

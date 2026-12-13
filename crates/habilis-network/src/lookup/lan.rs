@@ -23,9 +23,11 @@ pub(crate) async fn lan_contacts(
     if let Some(handle) = mdns {
         // The tag first, so that the record we announce already says that we are a member.
         tag_as_member(endpoint, topic)?;
-        return Ok(Some(
-            super::mdns::spawn_lan_contacts(&handle, lan_member_tag(topic), endpoint.id()).await,
-        ));
+        return Ok(Some(super::mdns::spawn_lan_contacts(
+            &handle,
+            lan_member_tag(topic),
+            endpoint.id(),
+        )));
     }
     #[cfg(not(all(feature = "host", feature = "mdns")))]
     let _ = (endpoint, mdns, topic);
@@ -231,7 +233,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     let wires_lookups = options.udp && role != super::EndpointRole::Dialer;
     #[cfg(all(feature = "host", feature = "mdns"))]
     let mdns_handle = if lookups.mdns && wires_lookups {
-        Some(super::mdns::wire(&endpoint)?)
+        Some(super::mdns::wire(&endpoint).await?)
     } else {
         None
     };

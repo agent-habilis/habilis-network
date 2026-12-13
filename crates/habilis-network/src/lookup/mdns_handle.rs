@@ -18,7 +18,7 @@ use std::convert::Infallible;
 /// # }
 /// ```
 #[cfg(all(feature = "host", feature = "mdns"))]
-pub type MdnsHandle = iroh_mdns_address_lookup::MdnsAddressLookup;
+pub use super::mdns::MdnsHandle;
 /// The mDNS handle, when mDNS is not compiled in: no value can exist.
 ///
 /// # Examples

@@ -18,6 +18,8 @@ mod probe_answer;
 
 mod lan;
 mod lan_event;
+#[cfg(all(test, feature = "host", feature = "mdns"))]
+mod lan_feed_tests;
 mod mdns_handle;
 mod nic;
 mod subnet_binds;
