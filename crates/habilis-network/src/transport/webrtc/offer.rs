@@ -101,6 +101,11 @@ pub(crate) fn spawn_offer_round(
         admission.note_success(peer);
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
+        } else {
+            // iroh opens the session's path on a connection only from its client side, when a
+            // dial names the address. Spawned: the graft must not wait for this dial.
+            let nudging = endpoint.clone();
+            task::spawn(async move { nudge_acceptor::nudge_session(&nudging, peer).await });
         }
         if offer == Offer::RendezvousLinked {
             tracing::info!(target: LOG_TARGET, %peer, "webrtc session attached to the linked rendezvous");

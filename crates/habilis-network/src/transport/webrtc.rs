@@ -2294,6 +2294,103 @@ mod tests {
     /// pair needs the lane and nothing is sent, no frame is held. The graft of a member is the
     /// reason for its session: without it the pair stays `Pending` for ever and no member links
     /// to another member.
+    /// The side that offers dials the peer when the session attaches: iroh opens the path of
+    /// the session on a connection only from its client side, when a dial names the address.
+    #[test]
+    fn the_side_that_offers_dials_the_peer_at_the_attach() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                Box::pin(dials_at_the_attach(super::offer::Offer::Rendezvous)).await;
+                Box::pin(dials_at_the_attach(super::offer::Offer::Lane)).await;
+            },
+        );
+    }
+
+    async fn dials_at_the_attach(offer: super::offer::Offer) {
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+        use iroh::endpoint::Connection;
+        use iroh::protocol::{AcceptError, ProtocolHandler};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Clone)]
+        struct CountNudges(Arc<AtomicUsize>);
+        impl ProtocolHandler for CountNudges {
+            async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                connection.closed().await;
+                Ok(())
+            }
+        }
+
+        let (server, server_hub) = endpoint_with_lookup().await;
+        let nudges = Arc::new(AtomicUsize::new(0));
+        let signal = WebRtcSignalAcceptor::new(
+            server_hub.clone(),
+            server.clone(),
+            lookup::address_book(&server),
+            server.id(),
+            SignalAdmission::new(MAX_CONNECTIONS),
+            IceProfile { host_only: true },
+        );
+        let router = Router::builder(server.clone())
+            .accept(NUDGE_ALPN, CountNudges(Arc::clone(&nudges)))
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
+            .spawn();
+
+        let (endpoint, handle) = endpoint_with_lookup().await;
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey: identity.author_key(),
+            max_connections: 16,
+            rendezvous_id: server.id(),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle.clone());
+        state.webrtc_ice = IceProfile { host_only: true };
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        let guard = state
+            .webrtc_admission
+            .try_admit(server.id(), &handle)
+            .expect("room");
+        super::offer::spawn_offer_round(
+            &mut state,
+            &context,
+            server.id(),
+            server.addr(),
+            handle.clone(),
+            guard,
+            offer,
+        );
+
+        assert!(
+            until(|| nudges.load(Ordering::SeqCst) > 0).await,
+            "{offer:?}: the side that offered dials the peer"
+        );
+        router.shutdown().await.expect("shutdown");
+        endpoint.close().await;
+    }
+
     #[test]
     fn a_graft_of_a_cold_lane_peer_opens_its_session() {
         ::habilis_network_test_tracing::run_multi_thread(
