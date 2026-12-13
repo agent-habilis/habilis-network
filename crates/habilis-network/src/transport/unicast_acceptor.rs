@@ -596,19 +596,27 @@ mod tests {
         PayloadPath, UNCOMMITTED, UNPROVEN_TIMED_OUT, UnicastAcceptor, UnicastFrame,
         connection_proof_check, mpsc,
     };
+    use crate::daemon::app::NodeDriver;
+    use crate::daemon::handler_ctx::HandlerCtx;
+    use crate::daemon::node::{Node, SignalHandling};
+    use crate::daemon::setup::{SetupKind, SetupParams, setup_mesh};
     use crate::daemon::state::EventLoopState;
+    use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+    use crate::gossip::event::{NodeEvent, NodeSink};
     use crate::protocol::meshes::MeshProof;
+    use crate::protocol::messages::Authored;
     use crate::protocol::{
-        AppFrameParams, AppTag, Identity, MeshId, Message, MessageBody, Nickname, SymmetricKey,
+        AppFrameParams, AppTag, Identity, Mesh, MeshConfig, MeshId, MeshName, Message, MessageBody,
+        MessageKind, Nickname, Password, PresenceSubtype, Seed, SymmetricKey,
     };
     use crate::transport::{SendVerdict, UnicastPool, connection_proof_sender};
     use crate::util::{consts, tuning};
     use crate::{lookup, testing};
     use iroh::endpoint::presets;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, oneshot};
     use tokio::{task, time, time as tokio_time};
 
     /// A reply of 16 shards is the largest burst of frames to one peer.
@@ -1898,6 +1906,217 @@ mod tests {
                  held at its cap by endpoints with no mesh value: {outcome:?}"
             );
         });
+    }
+
+    enum J1Request {
+        /// The connection this member's pool holds to the peer of this nickname, if any.
+        Connection(Nickname, oneshot::Sender<Option<Connection>>),
+    }
+
+    struct J1Store;
+
+    #[async_trait::async_trait]
+    impl NodeApp for J1Store {
+        fn classify(&self, _message: &Authored) -> AppClass {
+            AppClass::BEAT.union(AppClass::VALID)
+        }
+
+        async fn on_app_frame(
+            &mut self,
+            _frame: InboundApp<'_>,
+            _state: &mut EventLoopState,
+            _ctx: &HandlerCtx<'_>,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl NodeDriver for J1Store {
+        type Session = J1Request;
+        type Http = ();
+        type Ipc = serde_json::Value;
+
+        async fn handle_session(
+            &mut self,
+            request: Self::Session,
+            state: &mut EventLoopState,
+            _context: &HandlerCtx<'_>,
+        ) -> bool {
+            match request {
+                J1Request::Connection(nickname, response) => {
+                    let connection = state
+                        .peer_endpoint(&nickname)
+                        .and_then(|eid| state.unicast_pool.connection(eid));
+                    let _ = response.send(connection);
+                    false
+                }
+            }
+        }
+    }
+
+    /// Records every `joined` presence the engine surfaces: a pared-down copy of
+    /// `tests/slice_repair_loopback.rs`'s own `Joined`, kept local here so this in-crate test
+    /// needs no new public surface on the engine (review round 5, J1).
+    #[derive(Default)]
+    struct J1Joined {
+        peers: Mutex<Vec<Nickname>>,
+        changed: Notify,
+    }
+
+    impl NodeSink for J1Joined {
+        fn emit(&self, event: NodeEvent) {
+            if let NodeEvent::Presence { message, .. } = event
+                && let MessageKind::Presence {
+                    subtype: PresenceSubtype::Joined,
+                } = message.kind
+            {
+                self.peers
+                    .lock()
+                    .expect("no poison")
+                    .push(message.author.clone());
+                self.changed.notify_waiters();
+            }
+        }
+    }
+
+    impl J1Joined {
+        async fn wait_for(&self, nick: &Nickname, deadline: Duration) -> bool {
+            let seen = || self.peers.lock().expect("no poison").contains(nick);
+            let wait = async {
+                loop {
+                    let changed = self.changed.notified();
+                    if seen() {
+                        return;
+                    }
+                    changed.await;
+                }
+            };
+            tokio_time::timeout(deadline, wait).await.is_ok() || seen()
+        }
+    }
+
+    fn j1_nick(name: &str) -> Nickname {
+        Nickname::try_new(name).expect("a valid nickname")
+    }
+
+    /// A member of `mesh`, joined through the real [`setup_mesh`] (review round 5, J1's own
+    /// condition: no hand-built key, check or sender). The sink is shared: the node holds it,
+    /// and the test reads what the node emitted into it.
+    async fn j1_spawn_in(
+        mesh: &Mesh,
+        name: &str,
+        password: Option<Password>,
+        // shared: the node holds the sink, and the test reads it
+    ) -> (Node<J1Store>, Arc<J1Joined>) {
+        // shared with the node that emits into it, and read by the test
+        let sink = Arc::new(J1Joined::default());
+        let config = setup_mesh(
+            SetupKind::Join {
+                mesh: mesh.clone(),
+                password,
+            },
+            // shared: the node holds the sink, and the test reads it
+            SetupParams::new(j1_nick(name), Arc::clone(&sink)).max_connections(16),
+        )
+        .await
+        .expect("setup_mesh on a loopback mesh must not touch the network");
+        (
+            Node::spawn(config, J1Store, None, SignalHandling::Leave),
+            sink,
+        )
+    }
+
+    /// Security assessment review round 5, J1: the g2_ integration test
+    /// (`tests/slice_repair_loopback.rs`) proves only that traffic keeps crossing alice and
+    /// bob's pair 7 s in — `broadcast_state_merge`'s writes never name which connection carried
+    /// them, so a silent redial, or the gossip plane, could make it pass with no promotion ever
+    /// happening. This test is the promotion proof itself, through the real path the brief asks
+    /// for: 2 full nodes, `setup_mesh` end to end, on a password mesh, with every key, check and
+    /// sender the engine's own code derives — nothing here is hand-built.
+    ///
+    /// Past the grace, it reaches alice's own already-authenticated connection to bob
+    /// (`UnicastPool::connection`, the live `iroh` connection her dialer proved) and opens 2
+    /// bi-streams on it by hand, held open with no commit — the e7 technique
+    /// (`e7_16_unproven_connections_do_not_stop_a_member`, above). An unproven connection's
+    /// `held_cap` of 1 (`Self::accept`) lets only the first stream's `HELD` ack through; a
+    /// promoted connection's `held_cap` of [`MAX_HELD_FRAMES`] takes a second at the same
+    /// time, while the first is still held. This is a hard cap, not a race: [`receive`] only
+    /// turns a `HELD` frame into `Delivered` once the stream's sender finishes it, so a stream
+    /// this test never finishes stays held on the acceptor's side for as long as the test keeps
+    /// its handle alive.
+    #[test]
+    fn j1_a_members_connection_on_a_password_mesh_is_genuinely_promoted_past_the_unproven_grace() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                // The 2 probe frames below are raw bytes, not a serialized `Message`: bob's
+                // real event loop tries to parse every unicast frame it is handed, this one
+                // included, and warns when it cannot.
+                ::habilis_network_test_tracing::allow_warn(
+                    "habilis_network::gossip",
+                    "failed to parse inbound gossip message",
+                );
+                let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
+                let mut mesh = Mesh::try_new(
+                    Seed::new(rand::random()),
+                    MeshName::try_new("j1-promotes-past-grace").expect("a name"),
+                    config,
+                )
+                .expect("a mesh");
+                mesh.set_password(Password::new("correct horse battery".to_owned()));
+                let password = || Password::new("correct horse battery".to_owned());
+
+                let (alice, _) = j1_spawn_in(&mesh, "alice", Some(password())).await;
+                let (bob, bob_saw) = j1_spawn_in(&mesh, "bob", Some(password())).await;
+                assert!(
+                    bob_saw
+                        .wait_for(&j1_nick("alice"), Duration::from_secs(45))
+                        .await,
+                    "bob never saw alice join"
+                );
+
+                // The unproven grace is 5 s (security assessment E7); wait well past it with
+                // the connection otherwise idle, then probe it by hand.
+                time::sleep(Duration::from_secs(7)).await;
+
+                let (connection_tx, connection_rx) = oneshot::channel();
+                alice
+                    .send(J1Request::Connection(j1_nick("bob"), connection_tx))
+                    .await
+                    .expect("the connection lookup reaches alice's loop");
+                let connection = connection_rx
+                    .await
+                    .expect("alice's loop answers the connection lookup")
+                    .expect("alice still holds a connection to bob 7 s past the grace");
+
+                let first = hold_by_hand(&connection, b"j1 probe frame 0")
+                    .await
+                    .expect("the first held frame always gets through, promoted or not");
+                let second = tokio_time::timeout(
+                    Duration::from_millis(500),
+                    hold_by_hand(&connection, b"j1 probe frame 1"),
+                )
+                .await
+                .ok()
+                .flatten();
+                let promoted = second.is_some();
+                drop(first);
+                drop(second);
+
+                alice.leave().await.expect("alice leaves");
+                bob.leave().await.expect("bob leaves");
+
+                assert!(
+                    promoted,
+                    "alice's connection to bob held only the first of 2 frames sent at once, \
+                     with no commit, 7 s past the unproven grace: held_cap stayed at 1 \
+                     (unproven) rather than MAX_HELD_FRAMES (promoted), so this connection was \
+                     never genuinely promoted"
+                );
+            },
+        );
     }
 
     /// Security assessment R1 (review round 2 of E7): an unproven connection must hold at most

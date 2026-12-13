@@ -593,12 +593,17 @@ fn a_sealed_meta_write_is_read_by_a_peer_of_a_passworded_mesh() {
 /// hand-built proof still verifies against itself. This test takes the real path end to end
 /// through `setup_mesh` instead: alice and bob are 2 full nodes of a passworded mesh, and their
 /// own `daemon::setup` (the acceptor's check) and `daemon::event_loop` (every dialer's own
-/// proof) are the only things that ever touch a `FrameMacKey` here. Promotion is shown the way
-/// review round 4's brief itself suggests: their connection outlives the 5 s unproven grace
-/// (security assessment E7) by a margin, and fresh traffic still crosses it afterward — an
-/// unpromoted connection is closed well before this wait ends, so anything received after it
-/// proves the real `connection_proof_check`/`connection_proof_sender` pair this test never
-/// touches by hand actually matched.
+/// proof) are the only things that ever touch a `FrameMacKey` here.
+///
+/// Review round 5, J1: this test proves only that traffic keeps crossing alice and bob's pair 7
+/// s in, past the 5 s unproven grace (security assessment E7) — `write_meta`'s
+/// `broadcast_state_merge` never names which connection carried a write, so a silent redial, or
+/// the gossip plane, could make this pass with no promotion ever happening. The proof that the
+/// connection itself was genuinely promoted, not merely that some path kept working, is
+/// `unicast_acceptor.rs`'s
+/// `j1_a_members_connection_on_a_password_mesh_is_genuinely_promoted_past_the_unproven_grace`,
+/// which reaches alice's own connection by hand and shows its `held_cap` reached
+/// `MAX_HELD_FRAMES`, not the unproven pool's 1.
 #[test]
 fn g2_a_members_connection_on_a_password_mesh_survives_past_the_unproven_grace_and_still_carries_traffic()
  {
