@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use habilis_network_util::log_config;
+use habilis_network_util::{log_config, private_temp};
 use tracing_subscriber::fmt::MakeWriter;
 
 use habilis_network_protocol::{MeshId, Nickname};
@@ -56,14 +56,19 @@ fn rotate(path: &Path, reopen: impl FnOnce(&Path) -> io::Result<fs::File>) -> io
     })
 }
 
+/// Owner-only, at a fresh real inode: the log records the mesh's nicknames, peers and (with
+/// `--log-raw`) message bodies, so it must not be world-readable, and `path` must never be
+/// opened through whatever a local attacker planted there (review round 2, R9) — a predictable
+/// name (`<mesh-prefix>/<nick>.tracing.log`) a stranger could pre-plant a symlink at. The
+/// create-an-unpredictable-sibling-then-rename-onto-`path` pattern
+/// (`habilis_network_util::private_temp::create_private_temp`) sidesteps that: `rename` replaces
+/// whatever directory entry sits at `path`, symlink or not, rather than opening through it.
 fn open_truncated(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    // Owner-only: the log records the mesh's nicknames, peers and (with
-    // `--log-raw`) message bodies, so it must not be world-readable.
-    options.mode(0o600).open(path)
+    let (temp, file) = private_temp::create_private_temp(path, 8)?;
+    fs::rename(&temp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })?;
+    Ok(file)
 }
 
 /// Rotate the attached file once `written` reaches `max` (`max == 0`
@@ -133,17 +138,12 @@ impl LogSink {
         // Validate the private base and create the log dir, failing closed: if a
         // squatted/symlinked base is detected, `ensure_parent_private` errors and
         // we fall through to the stderr path below rather than following the
-        // symlink. A `--log-dir` override outside the base is not gated. (The log
-        // is 0600, but a hijacked dir could still swap the file for an
-        // attacker-owned one under create-truncate.)
+        // symlink. A `--log-dir` override outside the base is not gated.
+        // `open_truncated` (review round 2, R9) guards the file itself the same way: a planted
+        // symlink or stranger's file at the log path is replaced, never opened through.
         let base = log_config::configured_base();
-        let opened =
-            habilis_network_util::ensure_parent_private(base.as_deref(), &path).and_then(|()| {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let mut options = fs::OpenOptions::new();
-                options.create(true).write(true).truncate(true);
-                options.mode(0o600).open(&path)
-            });
+        let opened = habilis_network_util::ensure_parent_private(base.as_deref(), &path)
+            .and_then(|()| open_truncated(&path));
         match opened {
             Ok(mut file) => {
                 let mut written = 0u64;
@@ -262,6 +262,42 @@ mod tests {
         let mut backup = path.as_os_str().to_owned();
         backup.push(".1");
         PathBuf::from(backup)
+    }
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        env::temp_dir().join(format!("habilis-network-logging-{tag}-{}", process::id()))
+    }
+
+    /// Review round 2, R9: `open_truncated` used a plain create+truncate open with no
+    /// `O_NOFOLLOW`, so a symlink planted at the log path (predictable: `<mesh-prefix>/<nick>
+    /// .tracing.log`) was followed and its target truncated — an attacker with write access to
+    /// the log directory could point the log at, say, another member's own files and have them
+    /// clobbered the instant that member's daemon attached its sink.
+    #[test]
+    fn a_symlink_at_the_log_path_is_never_followed_or_truncated_through() {
+        use std::os::unix::fs as unix_fs;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = unique_dir("symlink");
+        fs::create_dir_all(&dir).expect("test dir");
+        let path = dir.join("member.tracing.log");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"untouched").expect("victim file written");
+        unix_fs::symlink(&victim, &path).expect("symlink planted at the log path");
+
+        let result = super::open_truncated(&path);
+
+        let victim_contents = fs::read(&victim).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            result.is_ok(),
+            "the open must still succeed, onto a fresh real file, not fail outright"
+        );
+        assert_eq!(
+            victim_contents, b"untouched",
+            "a symlink at the log path must never be followed or truncated through"
+        );
     }
 
     #[test]
