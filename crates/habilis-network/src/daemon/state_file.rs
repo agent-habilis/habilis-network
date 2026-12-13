@@ -604,6 +604,7 @@ mod tests {
     use std::error::Error;
     use std::os::unix::fs as unix_fs;
     use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
     use std::{env, fs, io, process};
     /// The variants of a public error hold a boxed source, so no third-party type is named in
     /// the public API. This builds them that way.
@@ -702,6 +703,13 @@ mod tests {
             file_name.to_string_lossy()
         ));
         fs::write(&stray, b"half-written by an earlier crash").expect("the stray can be planted");
+        // Review round 3, F3: the sweep now only removes a temp sibling past a minimum age, so a
+        // stray that stands in for an earlier crash (not one a writer in progress just made)
+        // must be backdated past it.
+        fs::File::open(&stray)
+            .expect("reopen the stray to backdate it")
+            .set_modified(SystemTime::now() - Duration::from_secs(61))
+            .expect("set the stray's modified time back");
 
         let _state_file = StateFile::new(
             path.clone(),
