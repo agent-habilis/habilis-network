@@ -77,6 +77,7 @@ pub(crate) async fn handle_gossip_event(
             ingest(received.content, state, app, context).await;
         }
         Some(Ok(Event::NeighborUp(node_id))) => {
+            context.sender.resend_recent().await;
             let (connection, relay) = net::conn_path(context.endpoint, node_id).await;
             let local = context.endpoint.id().fmt_short();
             let relay_label = relay.as_ref().map_or("-", |url| url.as_str());

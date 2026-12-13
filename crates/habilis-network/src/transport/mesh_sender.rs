@@ -1,13 +1,18 @@
-use std::future::ready;
-#[cfg(test)]
-use std::sync::Mutex;
-use std::sync::{Arc, RwLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
+use bytes::Bytes;
 use iroh::EndpointId;
 use iroh_gossip::{Error as ApiError, GossipSender};
 
 use crate::daemon::state::WireOutTally;
 use crate::protocol::messages::WireFrame;
+use crate::util::clock::Instant;
+
+/// How many broadcasts, and for how long, a new neighbor is still sent.
+const RECENT_MAX: usize = 32;
+const RECENT_AGE: Duration = Duration::from_secs(10);
 
 /// The mesh's outbound broadcast plane: a thin wrapper over the gossip sender
 /// that survives a topic resubscribe (`gossip::heal`) via `MeshSender::replace_gossip`,
@@ -35,6 +40,9 @@ pub struct MeshSender {
     /// Where the sent frames are counted: the tally of the loop that owns this sender. A sender
     /// that no loop owns counts into a tally that nobody reads.
     tally: WireOutTally,
+    /// Gossip sends a broadcast only to the neighbors of that moment, so the last ones are kept
+    /// for a neighbor that comes up later.
+    recent: Arc<Mutex<VecDeque<(Instant, Bytes)>>>,
     /// The bytes of every broadcast frame, in order, so a test can count what a node puts on the
     /// wire.
     #[cfg(test)]
@@ -47,6 +55,7 @@ impl MeshSender {
             // the sender is shared by the mesh handles, which swap the gossip under it
             gossip: Arc::new(RwLock::new(gossip)),
             tally: WireOutTally::default(),
+            recent: Arc::default(),
             #[cfg(test)]
             tap: Arc::default(),
         }
@@ -81,12 +90,38 @@ impl MeshSender {
         let recorded = bytes.to_vec();
         self.current().broadcast(bytes.clone()).await?;
         self.tally.note(&bytes);
+        if let Ok(mut recent) = self.recent.lock() {
+            recent.push_back((Instant::now(), bytes));
+            if recent.len() > RECENT_MAX {
+                recent.pop_front();
+            }
+        }
         // The tap holds only the frames that were sent, or a test counts bytes that never left.
         #[cfg(test)]
         if let Ok(mut tap) = self.tap.lock() {
             tap.push(recorded);
         }
         Ok(())
+    }
+
+    /// Send the recent broadcasts again, for a neighbor that just came up. A node that holds one
+    /// already drops it by its message id.
+    pub(crate) async fn resend_recent(&self) {
+        let frames: Vec<Bytes> = self.recent.lock().map_or_else(
+            |_| Vec::new(),
+            |recent| {
+                let fresh = recent.iter().filter(|(at, _)| at.elapsed() < RECENT_AGE);
+                fresh.map(|(_, bytes)| bytes.clone()).collect()
+            },
+        );
+        for bytes in frames {
+            match self.current().broadcast(bytes.clone()).await {
+                Ok(()) => self.tally.note(&bytes),
+                Err(error) => {
+                    tracing::debug!(%error, "a recent broadcast could not be sent again");
+                }
+            }
+        }
     }
 
     pub(crate) async fn join_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
@@ -98,14 +133,6 @@ impl MeshSender {
     pub(crate) async fn neighbor_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
         // TODO(pure): upstream has no low priority ask. A join can evict a neighbor.
         self.current().join_peers(peers).await
-    }
-
-    /// Leave `peers` on purpose: gossip tells each that we are not coming back,
-    /// so it does not dial us to refill its view, and closes the link itself.
-    pub(crate) async fn leave_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
-        // TODO(pure): upstream cannot end 1 link. The link stays.
-        let _ = peers;
-        ready(Ok(())).await
     }
 
     /// Swap the inner gossip sender after a topic resubscribe (`gossip::heal`).
