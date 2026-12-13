@@ -72,6 +72,7 @@ pub(crate) fn spawn_offer_round(
                 admission.note_refused(peer);
             }
             admission.note_round_failed(peer);
+            admission.wake_when_due(peer);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }

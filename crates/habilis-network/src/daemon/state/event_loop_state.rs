@@ -1855,6 +1855,7 @@ impl EventLoopState {
     /// watch and kind, and its address in the pool. It queues no teardown of the pool.
     fn drop_endpoint_state(&mut self, endpoint: EndpointId) {
         self.address_book.remove_endpoint_info(endpoint);
+        self.webrtc_admission.forget_pace(endpoint);
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);

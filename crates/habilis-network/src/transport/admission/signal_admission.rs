@@ -9,6 +9,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, WeakConnectionHandle};
 use n0_future::task::AbortHandle;
+use n0_future::time;
 
 use crate::util::clock::Instant;
 use crate::util::tuning;
@@ -48,6 +49,8 @@ pub struct SignalAdmission {
     /// Woken when a round ends, offered or answered, so that the event loop can offer the
     /// sessions that the budget kept back (see [`Self::slot_freed`]).
     pub(crate) freed: Arc<tokio_Notify>,
+    /// Woken when the wait after a failed round ends (see [`Self::wake_when_due`]).
+    pub(crate) due: Arc<tokio_Notify>,
 }
 
 impl SignalAdmission {
@@ -79,6 +82,7 @@ impl SignalAdmission {
             inner: Arc::new(Mutex::new(Inner {
                 slots: HashMap::new(),
                 refused: RefusalBackoff::default(),
+                pace: super::OfferPace::default(),
                 failed_rounds: HashSet::new(),
                 hub: None,
                 sampler_running: false,
@@ -97,6 +101,7 @@ impl SignalAdmission {
             watch_dialed_gossip: Arc::new(AtomicBool::new(false)),
             // the slot-freed signal is shared with the pool that waits on it
             freed: Arc::new(tokio_Notify::new()),
+            due: Arc::new(tokio_Notify::new()),
         }
     }
 
@@ -207,7 +212,7 @@ impl SignalAdmission {
     where
         Handle: Sessions + Clone,
     {
-        self.admit(peer, handle, now, false)
+        self.admit(peer, handle, now, false, false)
     }
 
     pub(crate) fn admit<Handle>(
@@ -216,6 +221,7 @@ impl SignalAdmission {
         handle: &Handle,
         now: Instant,
         outgoing: bool,
+        offering: bool,
     ) -> Result<AdmissionGuard, Refusal>
     where
         Handle: Sessions + Clone,
@@ -242,6 +248,14 @@ impl SignalAdmission {
         if inner.refused.on_cooldown(&peer, now) {
             return Err(Refusal::Cooling);
         }
+        // Never for an offer of the peer: two sides that wait for each other never meet.
+        // A loss that the sample has not seen yet.
+        if offering && !handle.has_session(&peer) {
+            inner.pace.lose(&peer, now);
+        }
+        if offering && inner.pace.waits(&peer, now) {
+            return Err(Refusal::Cooling);
+        }
         // Only the offer of the peer: our own offer, from a frame that is held for it, is a send.
         if !outgoing && inner.we_evicted.holds(&peer, now) {
             return Err(Refusal::Evicted);
@@ -260,6 +274,9 @@ impl SignalAdmission {
         if inner.hub.is_none() {
             // the table keeps the hub as a shared trait object
             inner.hub = Some(Arc::new(handle.clone()));
+        }
+        if offering {
+            inner.pace.note(peer, now);
         }
         let slot = inner.slot(peer);
         slot.round = Some(Round::Admitted);
@@ -296,7 +313,42 @@ impl SignalAdmission {
     where
         Handle: Sessions + Clone,
     {
-        self.admit(peer, handle, now, true)
+        self.admit(peer, handle, now, true, true)
+    }
+
+    /// [`Self::try_admit`] for an offer of this node that no offer of the peer may give up: the
+    /// rendezvous and the underlay. It waits like [`Self::try_admit_offer`].
+    pub(crate) fn try_admit_paced<Handle>(
+        &self,
+        peer: EndpointId,
+        handle: &Handle,
+    ) -> Result<AdmissionGuard, Refusal>
+    where
+        Handle: Sessions + Clone,
+    {
+        self.admit(peer, handle, Instant::now(), false, true)
+    }
+
+    /// A round with `peer` failed: wake the offerers when the wait for the next one ends, so that
+    /// the retry does not wait for the alive tick.
+    pub(crate) fn wake_when_due(&self, peer: EndpointId) {
+        let Some(due) = self.lock().pace.due(&peer) else {
+            return;
+        };
+        let wake = Arc::clone(&self.due);
+        task::spawn(async move {
+            time::sleep(due.saturating_duration_since(Instant::now())).await;
+            wake.notify_one();
+        });
+    }
+
+    pub(crate) fn retry_due(&self) -> Arc<Notify> {
+        Arc::clone(&self.due)
+    }
+
+    /// `peer` left or is a new endpoint: it starts over.
+    pub(crate) fn forget_pace(&self, peer: EndpointId) {
+        self.lock().pace.forget(&peer);
     }
 
     /// The peer offers a session while this node's own offer to it runs: give ours up, so that the
@@ -331,6 +383,7 @@ impl SignalAdmission {
     pub(crate) fn cancel_round(&self, peer: EndpointId) -> bool {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
+        inner.pace.forget(&peer);
         let Some(slot) = inner
             .slots
             .get_mut(&peer)
@@ -370,6 +423,12 @@ impl SignalAdmission {
         }
     }
 
+    /// `peer` offers us a session, so it has room: a wait that its refusal of our offers earned is
+    /// over. Without this we turn its offer away with no cap code, and it offers again at once.
+    pub(crate) fn note_offer_of(&self, peer: EndpointId) {
+        self.lock().refused.forget(&peer);
+    }
+
     /// Note that `peer` refused us at its cap; stop offering for a while, longer
     /// each time in a row.
     pub(crate) fn note_refused(&self, peer: EndpointId) {
@@ -397,6 +456,7 @@ impl SignalAdmission {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
         inner.failed_rounds.remove(&peer);
+        inner.pace.attach(peer, Instant::now());
         let evictions = inner.ceiling.register_session(peer, Instant::now());
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);

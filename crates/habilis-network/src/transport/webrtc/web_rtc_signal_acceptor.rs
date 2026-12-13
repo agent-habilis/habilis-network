@@ -234,6 +234,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         if remote < self.local && self.admission.preempt_offer(remote) {
             tracing::debug!(target: LOG_TARGET, %remote, "gave up our offer for the offer of the lower id");
         }
+        self.admission.note_offer_of(remote);
         let guard = match self.admission.try_admit(remote, &self.handle) {
             Ok(guard) => guard,
             Err(reason) => {

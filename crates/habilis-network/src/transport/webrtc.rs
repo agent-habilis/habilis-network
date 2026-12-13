@@ -493,6 +493,114 @@ mod tests {
         );
     }
 
+    /// A refusal is about our offers only. A peer that refused us at its cap and offers now has
+    /// room, and its offer is answered: a refusal with no cap close code is offered again at once.
+    #[test]
+    fn the_offer_of_a_peer_that_refused_us_is_answered() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (server, server_hub) = endpoint().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let router = serve(&server, &server_hub, &admission);
+                let (client, client_hub) = endpoint().await;
+                admission.note_refused(client.id());
+
+                let book = lookup::address_book(&client);
+                dial_signal(
+                    &client,
+                    &book,
+                    server.addr(),
+                    &client_hub,
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("the offer is answered");
+
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// The longest wait is as long as the alive tick, so a tick can come just before the end. A
+    /// timer at the end of the wait asks again, and no whole tick is lost.
+    #[test]
+    fn the_end_of_the_wait_wakes_the_offerers() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (client, client_hub) = endpoint().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let peer = SecretKey::generate().public();
+                let woken = admission.retry_due();
+                drop(admission.try_admit_offer(peer, &client_hub).expect("first"));
+                admission.wake_when_due(peer);
+
+                time::timeout(Duration::from_secs(30), woken.notified())
+                    .await
+                    .expect("a wake at the end of the wait");
+                admission
+                    .try_admit_offer(peer, &client_hub)
+                    .map(drop)
+                    .expect("the wait is over at the wake");
+                client.close().await;
+            },
+        );
+    }
+
+    /// An answerer of the release before closes an offer that it will not take as a failed round,
+    /// with no word of a wait. This side must space its offers on its own.
+    #[test]
+    fn offers_to_an_answerer_that_names_no_wait_are_spaced() {
+        #[derive(Debug)]
+        struct NoWaitNamed;
+        impl ProtocolHandler for NoWaitNamed {
+            fn accept(
+                &self,
+                connection: Connection,
+            ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+                use crate::transport::webrtc::close_code::SIGNAL_FAILED;
+                connection.close(SIGNAL_FAILED.into(), b"already negotiating");
+                future::ready(Ok(()))
+            }
+        }
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::util::clock::Instant;
+                let (server, _server_hub) = endpoint().await;
+                let router = Router::builder(server.clone())
+                    .accept(MESH_WEBRTC_SIGNAL_ALPN, NoWaitNamed)
+                    .spawn();
+                let (client, client_hub) = endpoint().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let book = lookup::address_book(&client);
+
+                let started = Instant::now();
+                let mut offers = 0;
+                while started.elapsed() < Duration::from_millis(2500) {
+                    if let Ok(guard) = admission.try_admit_offer(server.id(), &client_hub) {
+                        offers += 1;
+                        let ice = IceProfile { host_only: true };
+                        let _ = dial_signal(&client, &book, server.addr(), &client_hub, ice)
+                            .await
+                            .expect_err("the answerer takes no offer");
+                        drop(guard);
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(offers <= 2, "{offers} offers in 2.5 s");
+
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
     /// One peer, many connections, one task.
     ///
     /// Admission is keyed by the TLS-proven remote id and happens *before* the
@@ -3044,6 +3152,72 @@ mod tests {
                     LANE_OFFERS_IN_FLIGHT,
                     "the budget is spent again"
                 );
+
+                state.webrtc_admission.close();
+                endpoint.close().await;
+            },
+        );
+    }
+
+    /// A round that failed frees its slot, and the top-up must not spend it on the same peer: an
+    /// offer that fails at once is then made again at once, without end. The alive tick retries.
+    #[test]
+    fn the_top_up_does_not_offer_again_to_the_peer_whose_round_failed() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::daemon::state::DirectState;
+                use crate::protocol::MeshId;
+                use crate::protocol::identity::Identity;
+
+                let (endpoint, handle) = endpoint().await;
+                let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = transport::MeshSender::new(gossip_sender);
+                let mesh = MeshId::from("test");
+                let identity = Identity::generate();
+                let our_pubkey = identity.author_key();
+                let author = testing::nick("alice");
+                let sink = event::SilentSink;
+                let context = handler_ctx::HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey,
+                    max_connections: 16,
+                    rendezvous_id: testing::endpoint_id(99),
+                    external_msg_tx: None,
+                    sink: &sink,
+                };
+                let mut state = testing::fresh_state();
+                state.webrtc = Some(handle);
+                state.local_udp_transport = UdpTransport::Present;
+                state.relay_transport = PayloadPath::DirectOnly;
+                state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+                let bob = testing::endpoint_id(1);
+                let address = EndpointAddr::new(bob)
+                    .with_relay_url("https://relay.invalid".parse().expect("relay url"));
+                state.peer_endpoints.insert(testing::nick("bob"), address);
+                state.direct.insert(bob, DirectState::RelayOnly);
+
+                probe::retry_direct(&mut state, &context, false).await;
+                assert_eq!(state.webrtc_admission.in_flight(), 1, "the first offer");
+
+                state.webrtc_admission.note_round_failed(bob);
+                assert!(state.webrtc_admission.preempt_offer(bob), "a round to end");
+                probe::top_up_lane_offers(&mut state, &context).await;
+                assert_eq!(state.webrtc_admission.in_flight(), 0, "no offer at once");
+
+                time::sleep(Duration::from_millis(1100)).await;
+                probe::retry_direct(&mut state, &context, false).await;
+                assert_eq!(state.webrtc_admission.in_flight(), 1, "the wait ends");
 
                 state.webrtc_admission.close();
                 endpoint.close().await;

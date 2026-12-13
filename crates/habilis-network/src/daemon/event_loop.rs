@@ -1192,6 +1192,15 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         probe::top_up_lane_offers(&mut self.state, &context).await;
     }
 
+    /// The wait after a failed round ended.
+    fn retry_offers(&mut self) {
+        self.state.idle.ext.other += 1;
+        let context = self.parts.handler_ctx(&self.sender);
+        webrtc::retry::retry_sessions(&mut self.state, &context);
+        #[cfg(feature = "multihop")]
+        underlay_webrtc::tick_now(&self.state);
+    }
+
     /// A round of the multihop underlay ended, offered or answered: an offer that its
     /// answerer turned away, because our link vector had not reached it yet, is made again
     /// now, and not at the alive tick. A session that the round attached is an edge of this
@@ -1790,6 +1799,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     state.webrtc_admission.set_rendezvous(rendezvous_params.id);
     let slot_freed = state.webrtc_admission.slot_freed();
     let underlay_slot_freed = underlay_slot_freed_of(&state);
+    let offers_due = offers_due_of(&state);
     let route_wake = route_wake_of(&state);
 
     // The surfaced-events ring (`poll`/`fetch` history) lives app-side, fed by
@@ -1879,6 +1889,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         &mut address_changes,
         &slot_freed,
         &underlay_slot_freed,
+        &offers_due,
         &route_wake,
     )
     .await;
@@ -1892,6 +1903,7 @@ async fn run_loop<Driver: NodeDriver>(
     address_changes: &mut (impl n0_future::Stream<Item = EndpointAddr> + Unpin),
     slot_freed: &Notify,
     underlay_slot_freed: &Notify,
+    offers_due: &[Arc<Notify>; 2],
     route_wake: &Notify,
 ) -> Result<bool> {
     use n0_future::StreamExt as _;
@@ -1923,6 +1935,8 @@ async fn run_loop<Driver: NodeDriver>(
                 #[cfg(feature = "multihop")]
                 lp.underlay_round_ended().await;
             }
+            () = offers_due[0].notified() => { lp.retry_offers(); },
+            () = offers_due[1].notified() => { lp.retry_offers(); },
             () = route_wake.notified() => { lp.route_wake(); },
             lan_event = recv_opt(&mut lp.lan_contacts) => match lan_event {
                 None => { lp.lan_contacts = None; },
@@ -2072,6 +2086,21 @@ fn route_wake_of(state: &EventLoopState) -> Arc<Notify> {
 fn route_wake_of(_state: &EventLoopState) -> Arc<Notify> {
     // without the feature, a fresh wake that nothing rings
     Arc::new(Notify::new())
+}
+
+/// The wake of each admission table when a wait ends.
+#[cfg(feature = "multihop")]
+fn offers_due_of(state: &EventLoopState) -> [Arc<Notify>; 2] {
+    let lane = state.webrtc_admission.retry_due();
+    let underlay = state.underlay_webrtc.as_ref();
+    let underlay = underlay.map_or_else(Arc::default, |underlay| underlay.admission.retry_due());
+    [lane, underlay]
+}
+
+/// Without the `multihop` feature there is no underlay: its wake never rings.
+#[cfg(not(feature = "multihop"))]
+fn offers_due_of(state: &EventLoopState) -> [Arc<Notify>; 2] {
+    [state.webrtc_admission.retry_due(), Arc::default()]
 }
 
 /// The wake of the admission table of the multihop underlay, which rings when a round of the

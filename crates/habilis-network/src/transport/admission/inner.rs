@@ -22,6 +22,7 @@ pub(crate) struct Inner {
     pub(crate) slots: HashMap<EndpointId, Slot>,
     /// Peers that refused us at their cap, each with its wait.
     pub(crate) refused: RefusalBackoff,
+    pub(crate) pace: super::OfferPace,
     /// Peers whose `WebRTC` negotiation round failed (ICE, signaling, or timeout); cleared on
     /// session success or refusal reset.
     pub(crate) failed_rounds: HashSet<EndpointId>,
@@ -184,6 +185,7 @@ impl Inner {
             self.ceiling.unregister_quic(*peer);
             self.sync_pin(*peer, "eviction");
             self.ceiling.unregister_session(*peer);
+            self.pace.lose(peer, Instant::now());
             let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
             self.we_evicted.note(*peer, Instant::now(), spread);
             if let Some(hub) = self.hub.as_ref().filter(|hub| hub.has_session(peer)) {
@@ -241,6 +243,7 @@ impl Inner {
             for peer in self.ceiling.session_peers() {
                 if !live.contains(&peer) {
                     self.ceiling.unregister_session(peer);
+                    self.pace.lose(&peer, Instant::now());
                 }
             }
         }

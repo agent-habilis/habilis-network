@@ -61,7 +61,9 @@ mod busy_guard;
 mod connection_hook;
 mod inner;
 mod ledger_view;
+mod offer_pace;
 mod refusal;
+use offer_pace::OfferPace;
 mod refusal_backoff;
 mod round;
 mod sampler;
@@ -665,6 +667,83 @@ mod tests {
                 .is_ok(),
             "its offer after the minute"
         );
+    }
+
+    /// An admission table whose row of offers to `peer(1)` is at its longest wait, from 31 s to
+    /// 61 s after the returned time, with a session of that last offer attached.
+    fn a_long_row_with_a_session() -> (SignalAdmission, FakeHub, Instant) {
+        let admission = SignalAdmission::new(4);
+        let hub = FakeHub::default();
+        let started = Instant::now();
+        for seconds in [0, 1, 3, 7, 15, 31] {
+            let at = started + Duration::from_secs(seconds);
+            drop(
+                admission
+                    .try_admit_offer_at(peer(1), &hub, at)
+                    .expect("the row"),
+            );
+        }
+        hub.attach(peer(1));
+        admission.note_success(peer(1));
+        (admission, hub, started)
+    }
+
+    fn offers_at(
+        admission: &SignalAdmission,
+        hub: &FakeHub,
+        started: Instant,
+        seconds: u64,
+    ) -> bool {
+        let at = started + Duration::from_secs(seconds);
+        admission.try_admit_offer_at(peer(1), hub, at).is_ok()
+    }
+
+    #[test]
+    fn a_session_lost_after_1_s_keeps_the_row_of_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub, started) = a_long_row_with_a_session();
+        hub.detach(&peer(1));
+
+        assert!(!offers_at(&admission, &hub, started, 1), "the loss");
+        assert!(!offers_at(&admission, &hub, started, 21), "the wait holds");
+        assert!(offers_at(&admission, &hub, started, 61), "the wait is over");
+        assert!(!offers_at(&admission, &hub, started, 63), "no new row");
+    }
+
+    #[test]
+    fn a_session_lost_after_19_s_keeps_the_row_of_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub, started) = a_long_row_with_a_session();
+        hub.detach(&peer(1));
+
+        assert!(!offers_at(&admission, &hub, started, 19), "the loss");
+        assert!(!offers_at(&admission, &hub, started, 21), "the wait holds");
+    }
+
+    #[test]
+    fn a_session_lost_after_20_s_ends_the_row_of_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub, started) = a_long_row_with_a_session();
+        hub.detach(&peer(1));
+
+        assert!(
+            offers_at(&admission, &hub, started, 21),
+            "the offer goes out"
+        );
+        assert!(
+            offers_at(&admission, &hub, started, 22),
+            "the row starts at 1 s"
+        );
+    }
+
+    #[test]
+    fn a_loss_that_the_sample_sees_ends_the_life_of_the_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub, started) = a_long_row_with_a_session();
+        hub.detach(&peer(1));
+        admission.lock().sample();
+
+        assert!(!offers_at(&admission, &hub, started, 21), "the wait holds");
     }
 
     #[test]
