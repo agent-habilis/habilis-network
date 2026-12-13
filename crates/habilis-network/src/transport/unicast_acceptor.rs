@@ -1600,15 +1600,17 @@ mod tests {
     /// members at their own full [`MAX_HELD_FRAMES`] share, plus the unproven pool at its own
     /// cap — exactly `UNICAST_INBOX_CAP`'s own formula. A real member's own connection must
     /// still get its directed frame through, or be told plainly that it did not.
+    ///
+    /// Review round 3, F4: this used to promote every member with a check that is always
+    /// true, so the 1-frame unproven cap and the connection proof itself were both out of the
+    /// loop; it now installs the real `connection_proof_check` and each member sends a real
+    /// `MeshProof::connection_proof`, so both are genuinely exercised.
     #[test]
     fn e7_the_whole_inbox_held_still_lets_a_members_frame_through() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
             let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
-            // Shared: a trivial check that always proves a connection, so each member below
-            // can promote with no real mesh credential (review round 2, R2).
-            let always_proves: ConnectionProofCheck = Arc::new(|_dialer, _bytes| true);
-            handler.set_connection_check(always_proves);
+            let mesh = MeshId::from("a-mesh-id");
             let bind = || async {
                 iroh::Endpoint::builder(presets::Minimal)
                     .relay_mode(iroh::RelayMode::Disabled)
@@ -1617,6 +1619,7 @@ mod tests {
                     .expect("bind a loopback endpoint")
             };
             let server = bind().await;
+            handler.set_connection_check(connection_proof_check(mesh.clone(), None, server.id()));
             let router = Router::builder(server.clone())
                 .accept(UNICAST_ALPN, handler)
                 .spawn();
@@ -1630,7 +1633,24 @@ mod tests {
                     .connect(server.id(), UNICAST_ALPN)
                     .await
                     .expect("a member connects");
-                prove_connection_by_hand(&connection).await;
+                let dialer_id = member.id();
+                let acceptor_id = server.id();
+                let proof = MeshProof::connection_proof(
+                    &mesh,
+                    None,
+                    dialer_id.as_bytes(),
+                    acceptor_id.as_bytes(),
+                );
+                let mut proof_stream = connection
+                    .open_uni()
+                    .await
+                    .expect("open a uni stream for the connection proof");
+                proof_stream
+                    .write_all(&proof)
+                    .await
+                    .expect("write the proof");
+                proof_stream.finish().expect("finish the proof stream");
+                time::sleep(Duration::from_millis(100)).await;
                 for frame_index in 0..MAX_HELD_FRAMES {
                     let body = format!("member {member_index} frame {frame_index}");
                     let both = hold_by_hand(&connection, body.as_bytes())
@@ -1705,11 +1725,17 @@ mod tests {
     /// makes room for the newcomer by closing the unproven connection it has held longest, never
     /// by refusing the newcomer. On the pre-R1 parent this is red: with no per-connection cap, 16
     /// unproven connections x up to [`MAX_HELD_FRAMES`] each can fill the whole inbox alone.
+    ///
+    /// Review round 3, F4: this set no connection check at all, so `held_cap` fell back to the
+    /// full [`MAX_HELD_FRAMES`] rather than the real 1-frame unproven cap this test's own claim
+    /// depends on; it now installs the real `connection_proof_check` (the outsiders still send
+    /// no proof at all, so they stay genuinely unproven) and asserts the cap it exercises.
     #[test]
     fn e7_16_unproven_connections_do_not_stop_a_member() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
             let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let mesh = MeshId::from("a-mesh-id");
             let bind = || async {
                 iroh::Endpoint::builder(presets::Minimal)
                     .relay_mode(iroh::RelayMode::Disabled)
@@ -1718,6 +1744,7 @@ mod tests {
                     .expect("bind a loopback endpoint")
             };
             let server = bind().await;
+            handler.set_connection_check(connection_proof_check(mesh.clone(), None, server.id()));
             let router = Router::builder(server.clone())
                 .accept(UNICAST_ALPN, handler)
                 .spawn();
@@ -1761,6 +1788,12 @@ mod tests {
             println!(
                 "E7 unproven pool: {} connections with no mesh value held {total_held} frame(s) \
                  in total, with no commit",
+                consts::UNPROVEN_CONNECTION_CAP
+            );
+            assert!(
+                total_held <= consts::UNPROVEN_CONNECTION_CAP,
+                "{} connections with no mesh value, each capped at 1 unproven frame, held \
+                 {total_held} frames in total: the real 1-frame unproven cap was not in force",
                 consts::UNPROVEN_CONNECTION_CAP
             );
 
