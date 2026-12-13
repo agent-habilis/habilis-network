@@ -147,7 +147,7 @@ impl StateFile {
         // a stray sibling with a random name behind forever; the only time it can be swept is
         // the next time this same path is attached (security assessment R9).
         if let Some(parent) = path.parent() {
-            util::private_temp::remove_stale_temp_files_in(parent);
+            util::private_temp::remove_stale_temp_files_in(parent, path.file_name());
         }
         Self {
             path,

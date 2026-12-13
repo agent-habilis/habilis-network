@@ -35,7 +35,7 @@ impl BlobStore {
         // A crash between a past `create_private_temp` open and its own `rename` leaves a
         // stray sibling with a random name behind forever; the store's own start is the only
         // time it can be swept (security assessment R9).
-        private_temp::remove_stale_temp_files_in(&spool_dir);
+        private_temp::remove_stale_temp_files_in(&spool_dir, None);
         Ok(Self {
             spool_dir,
             map: HashMap::new(),

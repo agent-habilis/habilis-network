@@ -10,7 +10,18 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{fs, io};
+
+/// The exact length of the `.tmp.<16 lowercase hex digits>` suffix [`random_temp_sibling`]
+/// appends: 5 bytes of `.tmp.` plus 16 hex digits.
+const TEMP_SUFFIX_LEN: usize = 21;
+
+/// How long a stale temp file must sit before [`remove_stale_temp_files_in`] takes it: long
+/// enough that a live writer's own fresh temp file (drawn moments ago, between its
+/// `create_private_temp` open and its own `rename`) is never mistaken for one a past crash left
+/// behind (review round 3, F3).
+const STALE_TEMP_FILE_MIN_AGE: Duration = Duration::from_secs(60);
 
 /// Build an unpredictable sibling of `path`: its directory and name, with
 /// `.tmp.<16 random hex digits>` appended.
@@ -75,18 +86,70 @@ fn create_private_temp_at(
     Err(last_error.unwrap_or_else(|| io::Error::other("no attempt ran")))
 }
 
-/// Remove every stray `<name>.tmp.<hex>` in `dir` — a crash between `create_private_temp`'s
-/// open and its caller's `rename` leaves one behind with a random name, which nothing later can
-/// target by path since nothing recorded it; a directory-wide sweep for the `.tmp.` marker
-/// `create_private_temp`'s own naming puts in every temp name it draws is the only way to
-/// reclaim it. Best-effort: a directory that cannot be read, or an entry that cannot be removed,
-/// is left for the next sweep rather than treated as an error here (review round 2, R9).
-pub fn remove_stale_temp_files_in(dir: &Path) {
+/// Whether `candidate` is exactly [`random_temp_sibling`]'s own suffix: `.tmp.` then 16
+/// lowercase hex digits, and nothing else.
+fn is_temp_suffix(candidate: &str) -> bool {
+    candidate.len() == TEMP_SUFFIX_LEN
+        && candidate.starts_with(".tmp.")
+        && candidate[5..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether `entry_name` is one of our own stray temp siblings: with `final_name`, exactly
+/// `<final_name>` then [`is_temp_suffix`]'s suffix and nothing more; with no `final_name` (a
+/// sweep with no 1 final name to check against, review round 3, F3's blob-spool case: an entry
+/// per content hash, not 1 fixed name), `entry_name` ending in that same suffix, whatever
+/// precedes it.
+fn is_our_temp_name(entry_name: &OsStr, final_name: Option<&OsStr>) -> bool {
+    let entry_name = entry_name.to_string_lossy();
+    match final_name {
+        Some(final_name) => entry_name
+            .strip_prefix(final_name.to_string_lossy().as_ref())
+            .is_some_and(is_temp_suffix),
+        None => {
+            entry_name.len() >= TEMP_SUFFIX_LEN
+                && is_temp_suffix(&entry_name[entry_name.len() - TEMP_SUFFIX_LEN..])
+        }
+    }
+}
+
+/// Whether `metadata` is old enough that a live writer could not still be between its
+/// `create_private_temp` open and its own `rename` of it (review round 3, F3): `modified`'s own
+/// failure, or a clock that reads as running backward, reads as "too young" rather than panicking
+/// or being swept by mistake.
+fn is_stale(metadata: &fs::Metadata) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= STALE_TEMP_FILE_MIN_AGE)
+}
+
+/// Remove every stray temp sibling of `final_name` in `dir` that [`create_private_temp`] could
+/// have drawn — a crash between its open and the caller's `rename` leaves one behind with a
+/// random name, which nothing later can target by path since nothing recorded it; a
+/// directory-wide sweep is the only way to reclaim it. `final_name` narrows the sweep to exactly
+/// that path's own temp siblings; pass `None` only when no 1 final name exists to check against
+/// (the blob spool, one entry per content hash). An entry is removed only past
+/// [`STALE_TEMP_FILE_MIN_AGE`] and only once confirmed a regular file by `symlink_metadata` (not
+/// `metadata`, so a symlink planted at a name that happens to match is never followed): review
+/// round 3, F3 found the earlier sweep removing any entry whose name merely *contained* `.tmp.`
+/// anywhere, with no age check, which also matched an unrelated file of the user's own (for
+/// example `notes.tmp.txt`) and, with a `--state-file`/`--log-dir` override pointed at a shared
+/// directory, a second daemon's still-live writer. Best-effort: a directory that cannot be read,
+/// or an entry that cannot be removed, is left for the next sweep rather than treated as an
+/// error here (review round 2, R9).
+pub fn remove_stale_temp_files_in(dir: &Path, final_name: Option<&OsStr>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().contains(".tmp.") {
+        if !is_our_temp_name(&entry.file_name(), final_name) {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.file_type().is_file() && is_stale(&metadata) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -94,9 +157,13 @@ pub fn remove_stale_temp_files_in(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
     use std::{env, fs, process};
+
+    use super::STALE_TEMP_FILE_MIN_AGE;
 
     fn unique_path(tag: &str) -> PathBuf {
         let suffix: u64 = rand::random();
@@ -223,20 +290,72 @@ mod tests {
         let dir = unique_path("sweep-dir");
         fs::create_dir_all(&dir).expect("test dir");
         let stray = dir.join("state.json.tmp.a1b2c3d4e5f60708");
-        fs::write(&stray, b"half-written").expect("the stray can be planted");
+        let stray_file = fs::File::create(&stray).expect("the stray can be planted");
+        age_by(&stray_file, STALE_TEMP_FILE_MIN_AGE + Duration::from_secs(1));
         let unrelated = dir.join("state.json");
         fs::write(&unrelated, b"the real file").expect("the unrelated file can be written");
 
-        super::remove_stale_temp_files_in(&dir);
+        super::remove_stale_temp_files_in(&dir, Some(OsStr::new("state.json")));
 
         let stray_gone = !stray.exists();
         let unrelated_contents = fs::read(&unrelated).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
 
-        assert!(stray_gone, "a crash-leftover temp file must be swept");
+        assert!(stray_gone, "a stale crash-leftover temp file must be swept");
         assert_eq!(
             unrelated_contents, b"the real file",
             "a file with no `.tmp.` marker in its name must be left alone"
+        );
+    }
+
+    /// Set `file`'s modified time `age` in the past, so [`super::is_stale`]'s check reads it as
+    /// older than [`STALE_TEMP_FILE_MIN_AGE`] without a real sleep in the test.
+    fn age_by(file: &fs::File, age: Duration) {
+        file.set_modified(SystemTime::now() - age)
+            .expect("set the file's modified time back");
+    }
+
+    /// Review round 3, F3: the sweep used to remove any entry whose name merely *contained*
+    /// `.tmp.` anywhere, which also matched an unrelated file of the user's own that happens to
+    /// have that substring in it, with no `.tmp.<16 hex>` suffix at all.
+    #[test]
+    fn remove_stale_temp_files_in_leaves_an_unrelated_file_with_tmp_in_its_name() {
+        let dir = unique_path("sweep-dir-notes");
+        fs::create_dir_all(&dir).expect("test dir");
+        let notes = dir.join("notes.tmp.txt");
+        fs::write(&notes, b"the user's own notes").expect("the user's file can be written");
+
+        super::remove_stale_temp_files_in(&dir, None);
+
+        let notes_contents = fs::read(&notes).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            notes_contents, b"the user's own notes",
+            "a file whose name contains `.tmp.` but has no `.tmp.<16 hex digits>` suffix must \
+             be left alone"
+        );
+    }
+
+    /// Review round 3, F3: the sweep used to remove any entry whose name merely contained
+    /// `.tmp.`, with no age check at all; a second writer's own fresh temp file, mid-write at
+    /// the very moment this writer's own attach sweeps the directory, matches the exact same
+    /// name pattern and must survive on age alone.
+    #[test]
+    fn remove_stale_temp_files_in_leaves_a_fresh_temp_file_of_another_writer() {
+        let dir = unique_path("sweep-dir-fresh");
+        fs::create_dir_all(&dir).expect("test dir");
+        let fresh = dir.join("state.json.tmp.a1b2c3d4e5f60708");
+        fs::write(&fresh, b"another writer's in-flight write").expect("the fresh file can be written");
+
+        super::remove_stale_temp_files_in(&dir, Some(OsStr::new("state.json")));
+
+        let fresh_contents = fs::read(&fresh).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            fresh_contents, b"another writer's in-flight write",
+            "a fresh temp file, just drawn by a live writer, must not be swept"
         );
     }
 }

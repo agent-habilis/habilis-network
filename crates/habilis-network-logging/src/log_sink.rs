@@ -148,7 +148,7 @@ impl LogSink {
                 // a stray sibling with a random name behind forever; attaching is the only time
                 // it can be swept (security assessment R9).
                 if let Some(parent) = path.parent() {
-                    private_temp::remove_stale_temp_files_in(parent);
+                    private_temp::remove_stale_temp_files_in(parent, path.file_name());
                 }
                 open_truncated(&path)
             });
