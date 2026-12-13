@@ -1657,6 +1657,43 @@ mod tests {
         });
     }
 
+    /// Bob, already bound and known to `server`'s address book, proves himself with his own
+    /// connection proof against `mesh` (review round 4, G5), then holds 2 frames open on that
+    /// connection at the same time, with no commit — the e7 technique this file already uses
+    /// above, now turned on bob's own connection (review round 5, J2): 1 frame alone does not
+    /// decide this (an unproven connection delivers its own 1 frame too), but a 2nd held at the
+    /// same time does — only a promoted connection's `held_cap` of [`MAX_HELD_FRAMES`] takes it
+    /// while the first is still held. `true` only if it did.
+    async fn bob_holds_two_frames_at_once(
+        bob: &iroh::Endpoint,
+        server: iroh::EndpointId,
+        mesh: &MeshId,
+    ) -> bool {
+        let bob_pool = UnicastPool::new(bob.clone(), true);
+        bob_pool.set_connection_proof(connection_proof_sender(mesh.clone(), None, bob.id()));
+        bob_pool
+            .warm_or_dial(server)
+            .await
+            .expect("a warm connection");
+        let bob_connection = bob_pool
+            .connection(server)
+            .expect("bob's pool holds the connection it just warmed");
+        let first = hold_by_hand(&bob_connection, b"bob's frame 0")
+            .await
+            .expect("bob's first frame always gets through, promoted or not");
+        let second = time::timeout(
+            Duration::from_millis(500),
+            hold_by_hand(&bob_connection, b"bob's frame 1"),
+        )
+        .await
+        .ok()
+        .flatten();
+        let promoted = second.is_some();
+        drop(first);
+        drop(second);
+        promoted
+    }
+
     /// Security assessment E7, the whole-inbox variant, updated for R1 (review round 2): past
     /// R1's fix, an unproven connection holds at most 1 frame, so no outsider with no mesh
     /// value can fill the inbox alone (see `e7_16_unproven_connections_do_not_stop_a_member`
@@ -1739,6 +1776,21 @@ mod tests {
                     .await
                     .expect("the receiver holds this unproven connection's own 1 frame");
                 held.push(both);
+                // Review round 5, J2: an unproven connection's 1-frame cap is checked here
+                // too, not only by the outsider pool test below — a 2nd held at the same
+                // time must not get through.
+                let second = format!("outsider {outsider_index}'s 2nd frame");
+                let second_held = time::timeout(
+                    Duration::from_millis(200),
+                    hold_by_hand(&connection, second.as_bytes()),
+                )
+                .await
+                .unwrap_or(None);
+                assert!(
+                    second_held.is_none(),
+                    "an unproven connection held a 2nd frame at the same time as its 1st: the \
+                     real 1-frame unproven cap was not in force"
+                );
                 outsiders.push((outsider, connection));
             }
             println!(
@@ -1755,24 +1807,28 @@ mod tests {
                  judged, or its outcome proves nothing about a full inbox"
             );
 
-            // Review round 4, G5: a real member proves itself the same way every member above
-            // did, with its own connection proof (`connection_proof_sender`) — not left with
-            // none at all, which made bob himself an unproven connection and let an
-            // `Unconfirmed` outcome, indistinguishable from an unproven connection's own
-            // 1-frame cap, pass this test's old assertion.
+            // Review round 5, J2: free exactly 2 of the inbox's places before bob's own probe,
+            // so the inbox's own capacity (a confound: a place this test never drains can free
+            // up on its own, as an outsider's 5 s grace runs out while the test is still
+            // setting up, with no bearing on bob) is not what decides what follows — only
+            // bob's own `held_cap` is. `stream.reset` (used the same way just below, in
+            // `a_frame_that_the_sender_resets_after_held_never_reaches_the_loop_and_frees_its_place`)
+            // ends that frame with no commit, so its reserved place frees at once.
+            for (mut stream, _held) in held.split_off(held.len() - 2) {
+                stream.reset(UNCOMMITTED.into()).expect("reset");
+            }
+            time::sleep(Duration::from_millis(100)).await;
+
+            // The 2 places freed just above are exactly enough for bob's own 2 frames, so his
+            // own `held_cap`, not a 3rd confound of inbox room, decides the 2nd (review round
+            // 5, J2).
             let bob = bind().await;
             lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
-            let bob_pool = UnicastPool::new(bob.clone(), true);
-            bob_pool.set_connection_proof(connection_proof_sender(mesh.clone(), None, bob.id()));
-            bob_pool
-                .warm_or_dial(server.id())
-                .await
-                .expect("a warm connection");
-            let verdict = bob_pool
-                .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"bob's frame"))
-                .await;
-            let outcome = SendVerdict::of(verdict);
-            println!("E7 bob's send verdict with the whole inbox held: {outcome:?}");
+            let bob_promoted = bob_holds_two_frames_at_once(&bob, server.id(), &mesh).await;
+            println!(
+                "E7 bob held {}/2 frames at once with the whole inbox otherwise held",
+                1 + usize::from(bob_promoted)
+            );
 
             router.shutdown().await.expect("shutdown");
             bob.close().await;
@@ -1786,9 +1842,10 @@ mod tests {
             }
 
             assert!(
-                matches!(outcome, SendVerdict::Delivered),
-                "a real, proven member's own frame was not delivered while the whole inbox was \
-                 held: {outcome:?}"
+                bob_promoted,
+                "a real, proven member held only the first of 2 frames sent at once with the \
+                 whole inbox otherwise held: held_cap stayed at 1 (unproven) rather than \
+                 MAX_HELD_FRAMES (promoted)"
             );
         });
     }
@@ -1871,25 +1928,15 @@ mod tests {
                 consts::UNPROVEN_CONNECTION_CAP
             );
 
-            // Review round 4, G5: a real member proves itself with its own connection proof
-            // (`connection_proof_sender`), the same as every proven member elsewhere in this
-            // file — not left with none at all, which made bob himself an unproven connection
-            // and let an `Unconfirmed` outcome, indistinguishable from an unproven connection's
-            // own 1-frame cap, pass this test's old assertion.
+            // The inbox has plenty of room left here (`total_held` is well under its
+            // `UNICAST_INBOX_CAP`), so, unlike the whole-inbox test above, nothing needs
+            // freeing first (review round 5, J2).
             let bob = bind().await;
             lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
-            let bob_pool = UnicastPool::new(bob.clone(), true);
-            bob_pool.set_connection_proof(connection_proof_sender(mesh.clone(), None, bob.id()));
-            bob_pool
-                .warm_or_dial(server.id())
-                .await
-                .expect("a warm connection");
-            let verdict = bob_pool
-                .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"bob's frame"))
-                .await;
-            let outcome = SendVerdict::of(verdict);
+            let bob_promoted = bob_holds_two_frames_at_once(&bob, server.id(), &mesh).await;
             println!(
-                "E7 bob's send verdict with the unproven pool at its cap of outsiders: {outcome:?}"
+                "E7 bob held {}/2 frames at once with the unproven pool at its cap of outsiders",
+                1 + usize::from(bob_promoted)
             );
 
             router.shutdown().await.expect("shutdown");
@@ -1901,9 +1948,10 @@ mod tests {
             }
 
             assert!(
-                matches!(outcome, SendVerdict::Delivered),
-                "a real, proven member's frame was not delivered while the unproven pool was \
-                 held at its cap by endpoints with no mesh value: {outcome:?}"
+                bob_promoted,
+                "a real, proven member held only the first of 2 frames sent at once with the \
+                 unproven pool at its cap of outsiders: held_cap stayed at 1 (unproven) rather \
+                 than MAX_HELD_FRAMES (promoted)"
             );
         });
     }
