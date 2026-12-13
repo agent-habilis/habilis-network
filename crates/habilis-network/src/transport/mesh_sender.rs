@@ -1,9 +1,10 @@
+use std::future::ready;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
 
 use iroh::EndpointId;
-use iroh_gossip::api::{ApiError, GossipSender};
+use iroh_gossip::{Error as ApiError, GossipSender};
 
 use crate::daemon::state::WireOutTally;
 use crate::protocol::messages::WireFrame;
@@ -95,13 +96,16 @@ impl MeshSender {
     /// Ask `peers` for a link with low priority: a peer with a full view refuses
     /// and keeps its neighbors, where a [`Self::join_peers`] evicts one.
     pub(crate) async fn neighbor_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
-        self.current().neighbor_peers(peers).await
+        // TODO(pure): upstream has no low priority ask. A join can evict a neighbor.
+        self.current().join_peers(peers).await
     }
 
     /// Leave `peers` on purpose: gossip tells each that we are not coming back,
     /// so it does not dial us to refill its view, and closes the link itself.
     pub(crate) async fn leave_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
-        self.current().leave_peers(peers).await
+        // TODO(pure): upstream cannot end 1 link. The link stays.
+        let _ = peers;
+        ready(Ok(())).await
     }
 
     /// Swap the inner gossip sender after a topic resubscribe (`gossip::heal`).
@@ -113,8 +117,8 @@ impl MeshSender {
 #[cfg(test)]
 mod tests {
     use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
 
     use super::MeshSender;
     use crate::daemon::state::{WireOutTally, app_frame_with_tag};

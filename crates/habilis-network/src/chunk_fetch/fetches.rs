@@ -334,8 +334,8 @@ mod tests {
     };
     use iroh::endpoint::presets;
     use iroh::{EndpointAddr, EndpointId};
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
     use tokio::sync::mpsc;
 
     use super::{FetchDone, Fetches};

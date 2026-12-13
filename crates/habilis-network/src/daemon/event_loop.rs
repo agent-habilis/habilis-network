@@ -16,7 +16,7 @@ use crate::daemon::state::{BeaconNote, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
 use crate::{chunk_fetch, lookup, transport};
-use iroh_gossip::net;
+use iroh_gossip as net;
 use n0_future::time;
 #[cfg(feature = "host")]
 use serde::de;
@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
-use iroh_gossip::api::{ApiError, Event, GossipReceiver, GossipTopic};
+use iroh_gossip::{Error as ApiError, Event, GossipReceiver, GossipTopic};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[cfg(feature = "host")]

@@ -8,7 +8,7 @@ use iroh::{Endpoint, RelayMode, SecretKey};
 use super::transport_opts;
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
-use iroh_gossip::proto;
+use iroh_gossip as proto;
 /// The LAN members of our mesh, as the event loop reads them. `None` where the endpoint has no
 /// mDNS handle: that is the off switch of the LAN arm.
 ///

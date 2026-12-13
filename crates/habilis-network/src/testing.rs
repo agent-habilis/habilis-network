@@ -16,6 +16,7 @@ mod wire_counter;
 use std::sync::Arc;
 
 use iroh::{EndpointId, SecretKey};
+use iroh_gossip::{DeliveryScope, Message};
 use sha2::{Digest as _, Sha256};
 
 use crate::daemon::state::{
@@ -240,6 +241,16 @@ mod log_capture_tests {
             .count();
         assert_eq!(seen, 3, "the capture saw {seen} of 3 events: {text}");
     }
+}
+
+/// TODO(pure): upstream `Message` is non-exhaustive with no constructor, so a test decodes one.
+pub(crate) fn gossip_message(
+    content: bytes::Bytes,
+    scope: DeliveryScope,
+    delivered_from: EndpointId,
+) -> Message {
+    let value = serde_json::to_value((content, scope, delivered_from)).expect("encode");
+    serde_json::from_value(value).expect("decode")
 }
 
 /// Two valid nicknames must not share a key, or two fixture peers merge in the peer set and the

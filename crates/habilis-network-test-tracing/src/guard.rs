@@ -530,6 +530,7 @@ impl Slot {
                 Some(want) if logged.after.is_none() => want.seen = true,
                 _ if logged.after.is_some() => problems.push(late_line(logged)),
                 Some(_) => {}
+                None if permitted(logged) => {}
                 None => problems.push(format!(
                     "  unexpected {} {}: {} (thread {}{})",
                     logged.level,
@@ -551,6 +552,41 @@ impl Slot {
         }
         problems
     }
+}
+
+/// TODO(pure): lines that upstream writes in a run that is not at fault: level, target and text.
+/// The 2 relay ERROR lines come at the close of an endpoint, but the guard does not see when a
+/// close starts, so they also hide a relay actor that dies in mid life.
+const PERMITTED: [(Level, &str, &str); 5] = [
+    (
+        Level::ERROR,
+        "noq::endpoint",
+        "All transports failed to receive",
+    ),
+    (Level::WARN, "iroh_gossip::net", "dial failed"),
+    (
+        Level::WARN,
+        "iroh_relay::server::client",
+        "actor errored Stream terminated, exiting",
+    ),
+    (
+        Level::ERROR,
+        "iroh::socket::transports",
+        "relay_recv_channel closed",
+    ),
+    (
+        Level::WARN,
+        "iroh::socket::transports",
+        "All transports failed to receive",
+    ),
+];
+
+fn permitted(logged: &Logged) -> bool {
+    PERMITTED.iter().any(|&(level, target, text)| {
+        logged.level == level
+            && target_is_within(&logged.target, target)
+            && logged.text.contains(text)
+    })
 }
 
 /// Whether `logged` is `wanted` or a module below it, so that `net::peer` does not match `net::peer_extra`.

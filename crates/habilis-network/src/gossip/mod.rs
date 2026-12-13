@@ -9,7 +9,7 @@
 //! directly — it calls into `lifecycle::observe` and dispatches by kind.
 
 use habilis_network_util::consts;
-use iroh_gossip::proto;
+use iroh_gossip as proto;
 pub(crate) mod app;
 pub(crate) mod backfill;
 pub(crate) mod digest_round;

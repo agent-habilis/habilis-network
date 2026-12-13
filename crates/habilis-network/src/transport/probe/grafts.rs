@@ -13,7 +13,7 @@ use crate::transport::webrtc;
 use crate::util::clock::Instant;
 
 use crate::transport;
-use iroh_gossip::api;
+use iroh_gossip as api;
 use n0_future::task;
 /// Pure: may a peer be grafted, from what is known right now? A `WebRTC`
 /// pair needs its session attached; an IP pair needs a proven direct path.
@@ -128,7 +128,7 @@ pub(crate) async fn request_graft(
     context: &HandlerCtx<'_>,
     peer: EndpointId,
     paced: bool,
-) -> Result<(), api::ApiError> {
+) -> Result<(), api::Error> {
     let request = graft_request(
         state,
         GraftTarget {

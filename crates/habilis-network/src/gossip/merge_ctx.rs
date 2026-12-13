@@ -987,7 +987,8 @@ mod tests {
 
                 use iroh::endpoint::presets;
                 use iroh::protocol::Router;
-                use iroh_gossip::{net, proto};
+                use iroh_gossip as net;
+                use iroh_gossip as proto;
                 use tokio::sync::mpsc;
                 use tokio::time;
 
@@ -1117,7 +1118,8 @@ mod tests {
 
                 use iroh::endpoint::presets;
                 use iroh::protocol::Router;
-                use iroh_gossip::{net, proto};
+                use iroh_gossip as net;
+                use iroh_gossip as proto;
                 use tokio::sync::mpsc;
                 use tokio::time;
 

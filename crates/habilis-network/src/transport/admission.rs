@@ -113,7 +113,7 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use iroh::protocol;
     #[cfg(feature = "iroh-test-utils")]
-    use iroh_gossip::net;
+    use iroh_gossip as net;
     use n0_future::task as n0future_task;
     #[cfg(feature = "iroh-test-utils")]
     use std::any;
@@ -1095,7 +1095,7 @@ mod tests {
                 let hub = FakeHub::default();
                 let server = bind(None).await;
                 let router = Router::builder(server.clone())
-                    .accept(net::GOSSIP_ALPN, Hold)
+                    .accept(net::ALPN, Hold)
                     .spawn();
                 let client = bind(Some(admission.connection_hook())).await;
                 let neighbor = server.id();
@@ -1104,7 +1104,7 @@ mod tests {
                 admission.note_success(neighbor);
                 let relayed = iroh::EndpointAddr::new(neighbor).with_relay_url(relay_url.clone());
                 let connection = client
-                    .connect(relayed, net::GOSSIP_ALPN)
+                    .connect(relayed, net::ALPN)
                     .await
                     .expect("dial over the relay");
                 let window = tuning::DIRECT_IDLE_BACKSTOP;
@@ -1175,13 +1175,13 @@ mod tests {
                 admission.watch_dialed_gossip(true);
                 let server = bind(None).await;
                 let router = Router::builder(server.clone())
-                    .accept(net::GOSSIP_ALPN, Hold)
+                    .accept(net::ALPN, Hold)
                     .spawn();
                 let client = bind(Some(admission.connection_hook())).await;
                 let relayed =
                     iroh::EndpointAddr::new(server.id()).with_relay_url(relay_url.clone());
                 let connection = client
-                    .connect(relayed, net::GOSSIP_ALPN)
+                    .connect(relayed, net::ALPN)
                     .await
                     .expect("dial over the relay");
 

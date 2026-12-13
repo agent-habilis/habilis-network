@@ -378,7 +378,7 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::transport::PayloadPath;
     #[cfg(feature = "host")]
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
     #[cfg(feature = "host")]
     use std::env;
     #[cfg(feature = "host")]

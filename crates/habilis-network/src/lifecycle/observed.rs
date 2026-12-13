@@ -274,8 +274,8 @@ mod churn_red {
     use std::time::Duration;
 
     use crate::lifecycle::membership_update::STEP_BACK_FRAMES;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
 
     use super::{heartbeat, observe, synthetic_arrival};
     use crate::daemon::handler_ctx::HandlerCtx;

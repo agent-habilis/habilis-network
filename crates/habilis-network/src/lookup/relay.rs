@@ -1093,7 +1093,7 @@ mod tests {
     use crate::util::tuning;
     use crate::{daemon, testing};
     use iroh::endpoint::{Builder, presets};
-    use iroh_gossip::proto::TopicId;
+    use iroh_gossip::TopicId;
     use std::time::Duration as std_Duration;
     use std::{cell, future};
     use tokio::time;

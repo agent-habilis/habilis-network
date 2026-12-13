@@ -10,9 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::{Stream, StreamExt as _};
 use iroh::EndpointId;
-use iroh_gossip::api::{ApiError, Event, GossipTopic, JoinOptions};
-use iroh_gossip::net::Gossip;
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::{Error as ApiError, Event, Gossip, GossipTopic, JoinOptions, TopicId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::util::tuning::MESH_TOPIC_EVENTS_CAP;
@@ -42,13 +40,12 @@ pub(crate) async fn subscribe_mesh(
     let topic = gossip
         .subscribe_with_opts(
             topic_id,
-            JoinOptions {
-                bootstrap: bootstrap.into_iter().collect(),
-                subscription_capacity: MESH_TOPIC_EVENTS_CAP,
-            },
+            JoinOptions::with_bootstrap(bootstrap)
+                .with_subscription_capacity(MESH_TOPIC_EVENTS_CAP),
         )
         .await?;
-    topic.uncounted_peers(vec![rendezvous]).await?;
+    // TODO(pure): upstream has no uncounted peers, the rendezvous takes a slot of the view.
+    let _ = rendezvous;
     Ok(topic)
 }
 
@@ -126,8 +123,7 @@ mod tests {
     use bytes::Bytes;
     use futures_util::StreamExt as _;
     use futures_util::stream::{self, BoxStream};
-    use iroh_gossip::api::{Event, Message};
-    use iroh_gossip::proto::DeliveryScope;
+    use iroh_gossip::{DeliveryScope, Event};
 
     use super::{MeshReceiver, TopicItem, spawn_split};
     use crate::testing;
@@ -150,11 +146,11 @@ mod tests {
     }
 
     fn message(content: Bytes) -> Event {
-        Event::Received(Message {
+        Event::Received(testing::gossip_message(
             content,
-            scope: DeliveryScope::Neighbors,
-            delivered_from: testing::endpoint_id(9),
-        })
+            DeliveryScope::Neighbors,
+            testing::endpoint_id(9),
+        ))
     }
 
     fn numbered(index: usize) -> Bytes {

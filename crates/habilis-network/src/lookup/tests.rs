@@ -17,9 +17,9 @@ use iroh::endpoint::presets;
 #[cfg(all(feature = "host", feature = "mdns"))]
 use iroh::endpoint_info;
 #[cfg(all(feature = "host", feature = "mdns"))]
-use iroh_gossip::api;
+use iroh_gossip as api;
 #[cfg(all(feature = "host", feature = "mdns"))]
-use iroh_gossip::proto;
+use iroh_gossip as proto;
 use n0_future::{task, time};
 #[cfg(all(feature = "host", feature = "mdns"))]
 use std::io;
@@ -145,12 +145,12 @@ fn two_members_on_the_lan_link_with_no_beacon() {
             use std::time::{Duration, Instant};
 
             use futures_util::StreamExt as _;
-            use iroh_gossip::api::Event;
+            use iroh_gossip::Event;
 
             use iroh::Endpoint;
             use iroh::address_lookup::memory::MemoryLookup;
             use iroh::protocol::Router;
-            use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+            use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip};
 
             use super::{LanEvent, TransportHandles, address_book};
 
@@ -222,7 +222,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                             let _ = writeln!(stderr, "lan: first saw {} at {:?}", address.id.fmt_short(), started.elapsed());
                             seen_first.insert(address.id);
                             first.book.add_endpoint_info(address.clone());
-                            first.sender.neighbor_peers(vec![address.id]).await.expect("graft request");
+                            first.sender.join_peers(vec![address.id]).await.expect("graft request");
                         }
                     }
                     Some(event) = second.events.recv() => {
@@ -230,7 +230,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                             let _ = writeln!(stderr, "lan: second saw {} at {:?}", address.id.fmt_short(), started.elapsed());
                             seen_second.insert(address.id);
                             second.book.add_endpoint_info(address.clone());
-                            second.sender.neighbor_peers(vec![address.id]).await.expect("graft request");
+                            second.sender.join_peers(vec![address.id]).await.expect("graft request");
                         }
                     }
                     Some(Ok(Event::NeighborUp(id))) = first.receiver.next() => {
@@ -887,7 +887,7 @@ fn a_refusal_from_a_listener_of_our_identity_is_not_a_foreign_mesh() {
         use std::net::SocketAddr;
 
         use iroh::{EndpointAddr, SecretKey};
-        use iroh_gossip::net::GOSSIP_ALPN;
+        use iroh_gossip::ALPN as GOSSIP_ALPN;
 
         use super::{ProbeAnswer, TransportHandles, build_endpoint, probe_answer};
 
@@ -947,7 +947,7 @@ fn a_router_that_carries_no_unicast_completes_a_nudge() {
         use std::net::SocketAddr;
 
         use iroh::{EndpointAddr, SecretKey};
-        use iroh_gossip::net::GOSSIP_ALPN;
+        use iroh_gossip::ALPN as GOSSIP_ALPN;
 
         use super::{TransportHandles, build_endpoint, build_mesh};
 

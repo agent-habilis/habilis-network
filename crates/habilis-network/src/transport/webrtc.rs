@@ -107,9 +107,8 @@ mod tests {
     use crate::transport::{PayloadPath, probe};
     use crate::util::{clock, tuning};
     use crate::{lookup, testing, transport};
-    use iroh_gossip::api::Event;
-    use iroh_gossip::net::Gossip as irohgossip_Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::{Event, Gossip as irohgossip_Gossip};
     use n0_future::time::Instant as n0future_Instant;
     use std::future;
     #[cfg(feature = "iroh-test-utils")]
@@ -800,7 +799,7 @@ mod tests {
             2,
             async {
                 use futures_util::StreamExt as _;
-                use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+                use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip};
 
                 let (server, server_hub) = endpoint_with_lookup().await;
                 let admission = SignalAdmission::new(MAX_CONNECTIONS);
@@ -902,7 +901,7 @@ mod tests {
             2,
             async {
                 use futures_util::StreamExt as _;
-                use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+                use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip};
 
                 let _ = tracing_subscriber::fmt()
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1287,7 +1286,7 @@ mod tests {
             2,
             async {
                 use futures_util::StreamExt as _;
-                use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+                use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip};
 
                 let _ = tracing_subscriber::fmt()
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -3061,6 +3060,12 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             4,
             async {
+                // TODO(pure): the loser of the crossed pair closes during the handshake.
+                ::habilis_network_test_tracing::allow_warn(
+                    "iroh::protocol",
+                    "Accepting incoming connection ended with error: aborted by peer: the application or \
+             application protocol caused the connection to be closed during the handshake",
+                );
                 let (first, first_hub) = endpoint().await;
                 let (second, second_hub) = endpoint().await;
                 let ((lower, lower_hub), (higher, higher_hub)) = if first.id() < second.id() {

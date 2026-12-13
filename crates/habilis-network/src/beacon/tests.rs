@@ -18,7 +18,7 @@ use super::{
 };
 use crate::util::clock::Instant;
 use iroh::SecretKey;
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::TopicId;
 use tokio::sync::oneshot;
 
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -89,6 +89,8 @@ fn one_walk_that_meets_a_silent_rung_binds_nothing_and_costs_one_attempt() {
 #[test]
 fn a_walk_that_meets_another_meshs_beacon_binds_the_next_rung_at_once() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        // TODO(pure): the dial meets another identity on purpose here.
+        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let (squat, ports) = ladder_of_two();
         let first = ports[0];
         drop(squat);
@@ -154,7 +156,6 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
         use crate::lookup::{ProbeAnswer, probe_answer};
         use iroh::{EndpointAddr, EndpointId};
         use std::net::{Ipv4Addr, SocketAddr};
-
         // One prober per probe: iroh dials an identity and keeps every path it learned for it, so
         // a second dial of the same id from one endpoint can complete on the path of the first.
         async fn asked(address: EndpointAddr, timeout: std_Duration) -> ProbeAnswer {
@@ -164,6 +165,8 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
             answer
         }
 
+        // TODO(pure): the dial meets another identity on purpose here.
+        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let bound =
             net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
         let port = bound.expect("a free loopback port").port();
@@ -1645,9 +1648,8 @@ fn a_claim_leaves_the_endpoint_knowing_only_the_rung_it_bound() {
         let peer = loopback_endpoint().await;
         let book = lookup::address_book(&peer);
         setup::register_rendezvous(&book, &params, &[]);
-        peer.add_endpoint_addr(rendezvous_addr(&params).expect("the ladder"))
-            .await
-            .expect("the endpoint takes the ladder");
+        // TODO(pure): the book in place of `add_endpoint_addr`.
+        book.add_endpoint_info(rendezvous_addr(&params).expect("the ladder"));
         let mut beacon = None;
 
         let claimed = claim::claim(&params, &peer, &book, &mut beacon).await;
@@ -1864,6 +1866,8 @@ fn a_joiner_finds_a_beacon_that_binds_after_its_setup_within_one_probe() {
 #[test]
 fn a_dial_of_the_rendezvous_does_not_meet_another_mesh_that_holds_a_rung_free_at_setup() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        // TODO(pure): the dial meets another identity on purpose here.
+        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let met = dial_of_the_rendezvous_after_the_bind(true, false).await;
         assert_eq!(
             met.result,
@@ -1893,6 +1897,8 @@ fn a_dial_of_the_rendezvous_does_not_meet_another_mesh_that_holds_a_rung_free_at
 #[test]
 fn a_dial_that_starts_before_the_beacon_binds_has_no_address_and_not_another_identity() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        // TODO(pure): the dial meets another identity on purpose here.
+        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let met = dial_of_the_rendezvous_after_the_bind(true, true).await;
         let early = met
             .early
@@ -1991,6 +1997,8 @@ async fn rival_verdict_past_another_meshs_rung(foreign_lower: bool) -> Option<bo
 #[test]
 fn the_rival_probe_of_a_ladder_finds_the_beacon_past_the_rung_of_another_mesh() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        // TODO(pure): the dial meets another identity on purpose here.
+        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let mut verdicts = Vec::new();
         for round in 0..8 {
             verdicts.push(rival_verdict_past_another_meshs_rung(round % 2 == 0).await);
@@ -3390,7 +3398,7 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
 fn a_rendezvous_does_not_dial_its_own_peer() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use futures_util::StreamExt as _;
-        use iroh_gossip::api::Event;
+        use iroh_gossip::Event;
 
         let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
             .and_then(|socket| socket.local_addr());
@@ -3459,7 +3467,7 @@ fn a_rendezvous_does_not_dial_its_own_peer() {
 fn a_holder_reaches_its_own_public_rendezvous_without_lookups() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use futures_util::StreamExt as _;
-        use iroh_gossip::api::Event;
+        use iroh_gossip::Event;
 
         let params = public_params();
         let peer = loopback_endpoint().await;
@@ -3524,7 +3532,7 @@ fn a_holder_reaches_its_own_public_rendezvous_without_lookups() {
 fn a_member_that_links_to_the_beacon_is_reported_to_its_holder() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use futures_util::StreamExt as _;
-        use iroh_gossip::api::Event;
+        use iroh_gossip::Event;
 
         let params = public_params();
         let peer = loopback_endpoint().await;

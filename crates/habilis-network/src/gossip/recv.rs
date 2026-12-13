@@ -10,7 +10,7 @@ use crate::daemon::state::{Arrival, FrameShape, RendezvousFlag, Standing};
 use std::ops::ControlFlow;
 
 use bytes::Bytes;
-use iroh_gossip::api::{ApiError, Event};
+use iroh_gossip::{Error as ApiError, Event};
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag};
@@ -44,8 +44,7 @@ use crate::transport::{probe, proven_endpoints, webrtc};
 
 use crate::transport;
 use crate::transport::Delivered;
-use iroh_gossip::api;
-use n0_future::task as n0future_task;
+use iroh_gossip as api;
 use std::ops;
 /// The first link to a real peer: user content can be delivered now, so flush what was
 /// buffered while unmeshed, in order, and ask again for state and chat.
@@ -243,6 +242,7 @@ pub(crate) async fn handle_gossip_event(
             ));
             tracing::warn!(target: "habilis_network::gossip", "gossip stream ended; heal arm will resubscribe");
         }
+        Some(Ok(_)) => {}
     }
 }
 
@@ -2022,15 +2022,7 @@ async fn handle_peer_info(
     if first_sighting || changed {
         lookup::add_peer_addr(&state.address_book, peer_addr.clone());
         state.unicast_pool.note_addr(&peer_addr);
-        if !peer_addr.addrs.is_empty() {
-            let endpoint = context.endpoint.clone();
-            let address = peer_addr.clone();
-            n0future_task::spawn(async move {
-                if let Err(error) = endpoint.add_endpoint_addr(address).await {
-                    tracing::debug!(target: "habilis_network::gossip", peer = %peer_id.fmt_short(), %error, "the endpoint did not take the peer address");
-                }
-            });
-        }
+        // TODO(pure): no `add_endpoint_addr`, only the address book above has the address.
     }
     // The address of a session that is in the roster with no proof is the warm path that its proof
     // request was waiting for: ask now, and not at its next alive frame, 30 s or more away. The ask comes
@@ -2211,11 +2203,11 @@ mod first_contact_tests {
     use crate::gossip::merge_ctx;
     use crate::lifecycle;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
+    use crate::testing::gossip_message;
     use crate::transport::UdpTransport;
     use iroh::EndpointId;
     use iroh::endpoint::presets;
-    use iroh_gossip::api::Event;
-    use iroh_gossip::net::Gossip;
+    use iroh_gossip::{Event, Gossip};
 
     use super::{
         ChannelEvent, Gated, SliceIngest, dispatch_channel, dispatch_infra, gate_and_decrypt,
@@ -2270,7 +2262,7 @@ mod first_contact_tests {
     use crate::transport::{PayloadPath, webrtc};
     use crate::util::{clock, consts, tuning};
     use crate::{lookup, protocol, transport};
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
     use n0_future::task;
     use n0_future::time::Instant as TokioInstant;
     use std::collections::HashSet;
@@ -5355,8 +5347,8 @@ mod first_contact_tests {
     fn the_messages_the_old_subscription_queued_reach_the_app_at_the_swap() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use futures_util::stream::{self, StreamExt as _};
-            use iroh_gossip::api::Message as GossipMessage;
-            use iroh_gossip::proto::DeliveryScope;
+
+            use iroh_gossip::DeliveryScope;
 
             let node = Node::spawn().await;
             let context = node.context();
@@ -5374,11 +5366,7 @@ mod first_contact_tests {
             let mut receiver = split::spawn_split(events);
             for message in &frames {
                 let wire = message.serialize().expect("serialize").into_bytes();
-                let delivered = GossipMessage {
-                    content: wire,
-                    scope: DeliveryScope::Neighbors,
-                    delivered_from: endpoint_id(9),
-                };
+                let delivered = gossip_message(wire, DeliveryScope::Neighbors, endpoint_id(9));
                 feed_topic
                     .send(Ok(Event::Received(delivered)))
                     .expect("the splitter reads the topic");
@@ -6272,10 +6260,8 @@ mod first_contact_tests {
                 })
             };
             let first = iroh::EndpointAddr::new(peer).with_ip_addr(test_ip());
-            node.endpoint
-                .add_endpoint_addr(first.clone())
-                .await
-                .expect("the endpoint takes the first address");
+            // TODO(pure): the book in place of `add_endpoint_addr`.
+            state.address_book.add_endpoint_info(first.clone());
             let holder = Identity::generate();
             super::handle_peer_info(
                 &peer_info_signed_by(&node, &first, &holder),
@@ -8030,7 +8016,7 @@ mod link_state_tests {
 mod left_tests {
     use crate::daemon::state::Standing;
     use iroh::EndpointAddr;
-    use iroh_gossip::net::Gossip;
+    use iroh_gossip::Gossip;
 
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::EventLoopState;
@@ -8048,7 +8034,7 @@ mod left_tests {
 
     use crate::transport::PayloadPath;
     use iroh::endpoint::presets;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
     use tokio::time;
     /// A `Left` never reaches the app's frame hook, so it only has to exist.
     struct Inert;
@@ -8707,8 +8693,8 @@ mod repeat_tests {
     use std::sync::{Arc, Mutex};
 
     use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
 
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::EventLoopState;
@@ -8862,8 +8848,8 @@ mod repeat_tests {
 #[cfg(test)]
 mod dedup_counter_tests {
     use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
 
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::EventLoopState;

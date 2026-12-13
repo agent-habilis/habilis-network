@@ -14,7 +14,7 @@ use super::{RefusalBackoff, Sessions, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
-use iroh_gossip::net;
+use iroh_gossip as net;
 use std::fmt;
 
 #[derive(Clone)]
@@ -136,7 +136,7 @@ impl Inner {
         for peer in self.ceiling.session_peers() {
             let held: bool = self.slots.get(&peer).is_some_and(|slot| {
                 let mut gossip = slot.conns.iter().filter_map(WeakConnectionHandle::upgrade);
-                let on_gossip = gossip.any(|connection| connection.alpn() == net::GOSSIP_ALPN);
+                let on_gossip = gossip.any(|connection| connection.alpn() == net::ALPN);
                 slot.round.is_some() || on_gossip
             });
             if held || !hub.has_session(&peer) {

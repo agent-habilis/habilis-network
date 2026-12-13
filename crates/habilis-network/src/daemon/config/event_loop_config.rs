@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use iroh::Endpoint;
 use iroh::protocol::Router;
-use iroh_gossip::api::GossipTopic;
+use iroh_gossip::GossipTopic;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::gossip::event::NodeSink;
@@ -28,7 +28,7 @@ use crate::transport::underlay_webrtc;
 use iroh::address_lookup::memory;
 
 use crate::{lookup, protocol, transport};
-use iroh_gossip::net;
+use iroh_gossip as net;
 use std::{fmt, sync};
 /// Configuration for the event loop, shared by `create` and `join`.
 /// The driver-specific channels live in [`DriverMode`].

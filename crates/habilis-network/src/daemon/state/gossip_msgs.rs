@@ -4,7 +4,7 @@
 //! is the 4 bytes of the length prefix and the encoding of the message. The counters are totals
 //! since the actor started, so the census keeps the last reading and reports the difference.
 
-use iroh_gossip::metrics::Metrics;
+use iroh_gossip::Metrics;
 
 /// The variants, in the order of the arrays below.
 const VARIANTS: [&str; 10] = [
@@ -46,46 +46,7 @@ impl GossipMsgs {
             ..Self::default()
         };
         msgs.data_in = metrics.msgs_data_recv_size.get();
-        msgs.sent[0] = metrics.msgs_join_sent.get();
-        msgs.sent[1] = metrics.msgs_forward_join_sent.get();
-        msgs.sent[2] = metrics.msgs_shuffle_sent.get();
-        msgs.sent[3] = metrics.msgs_shuffle_reply_sent.get();
-        msgs.sent[4] = metrics.msgs_neighbor_sent.get();
-        msgs.sent[5] = metrics.msgs_disconnect_sent.get();
-        msgs.sent[6] = metrics.msgs_gossip_sent.get();
-        msgs.sent[7] = metrics.msgs_ihave_sent.get();
-        msgs.sent[8] = metrics.msgs_graft_sent.get();
-        msgs.sent[9] = metrics.msgs_prune_sent.get();
-        msgs.sent_bytes[0] = metrics.msgs_join_sent_size.get();
-        msgs.sent_bytes[1] = metrics.msgs_forward_join_sent_size.get();
-        msgs.sent_bytes[2] = metrics.msgs_shuffle_sent_size.get();
-        msgs.sent_bytes[3] = metrics.msgs_shuffle_reply_sent_size.get();
-        msgs.sent_bytes[4] = metrics.msgs_neighbor_sent_size.get();
-        msgs.sent_bytes[5] = metrics.msgs_disconnect_sent_size.get();
-        msgs.sent_bytes[6] = metrics.msgs_gossip_sent_size.get();
-        msgs.sent_bytes[7] = metrics.msgs_ihave_sent_size.get();
-        msgs.sent_bytes[8] = metrics.msgs_graft_sent_size.get();
-        msgs.sent_bytes[9] = metrics.msgs_prune_sent_size.get();
-        msgs.recv[0] = metrics.msgs_join_recv.get();
-        msgs.recv[1] = metrics.msgs_forward_join_recv.get();
-        msgs.recv[2] = metrics.msgs_shuffle_recv.get();
-        msgs.recv[3] = metrics.msgs_shuffle_reply_recv.get();
-        msgs.recv[4] = metrics.msgs_neighbor_recv.get();
-        msgs.recv[5] = metrics.msgs_disconnect_recv.get();
-        msgs.recv[6] = metrics.msgs_gossip_recv.get();
-        msgs.recv[7] = metrics.msgs_ihave_recv.get();
-        msgs.recv[8] = metrics.msgs_graft_recv.get();
-        msgs.recv[9] = metrics.msgs_prune_recv.get();
-        msgs.recv_bytes[0] = metrics.msgs_join_recv_size.get();
-        msgs.recv_bytes[1] = metrics.msgs_forward_join_recv_size.get();
-        msgs.recv_bytes[2] = metrics.msgs_shuffle_recv_size.get();
-        msgs.recv_bytes[3] = metrics.msgs_shuffle_reply_recv_size.get();
-        msgs.recv_bytes[4] = metrics.msgs_neighbor_recv_size.get();
-        msgs.recv_bytes[5] = metrics.msgs_disconnect_recv_size.get();
-        msgs.recv_bytes[6] = metrics.msgs_gossip_recv_size.get();
-        msgs.recv_bytes[7] = metrics.msgs_ihave_recv_size.get();
-        msgs.recv_bytes[8] = metrics.msgs_graft_recv_size.get();
-        msgs.recv_bytes[9] = metrics.msgs_prune_recv_size.get();
+        // TODO(pure): upstream counts no message variants, so `sent` and `recv` stay 0.
         msgs
     }
 
@@ -142,9 +103,8 @@ mod tests {
 
     use iroh::endpoint::presets;
     use iroh::protocol::Router;
-    use iroh_gossip::api::Event;
-    use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::{ALPN as GOSSIP_ALPN, Event, Gossip};
     use n0_future::StreamExt as _;
     use tokio::time;
 

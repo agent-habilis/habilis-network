@@ -876,7 +876,7 @@ mod tests {
     use crate::transport::{MeshSender, PayloadPath};
     use crate::util::{clock, tuning};
     use crate::{beacon, lookup, protocol, testing};
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
     use n0_future::task;
     use std::{future, net};
     use tokio::sync::{mpsc, oneshot};
@@ -1073,7 +1073,7 @@ mod tests {
 
     impl Member {
         async fn new(params: &beacon::RendezvousParams) -> Self {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             let endpoint = loopback_endpoint().await;
             let gossip = Gossip::builder().spawn(endpoint.clone());
@@ -1539,7 +1539,7 @@ mod tests {
     #[test]
     fn a_heal_tick_claim_opens_the_reclaim_window() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use super::{CohostArm, maybe_cohost};
             use crate::daemon::handler_ctx::HandlerCtx;
@@ -1637,7 +1637,7 @@ mod tests {
     async fn heal_tick_beside_a_foreign_holder(
         configure: impl FnOnce(&mut state::EventLoopState),
     ) -> (state::EventLoopState, bool) {
-        use iroh_gossip::net::Gossip;
+        use iroh_gossip::Gossip;
 
         use super::{CohostArm, maybe_cohost};
         use crate::daemon::handler_ctx::HandlerCtx;
@@ -1821,7 +1821,7 @@ mod tests {
     #[test]
     fn a_ladder_that_is_taken_whole_is_said_once_per_repeat_interval() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use super::{CohostArm, maybe_cohost};
             use crate::daemon::handler_ctx::HandlerCtx;
@@ -2064,7 +2064,7 @@ mod tests {
 
         /// One heal tick of this holder.
         async fn heal_tick(&mut self) {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use super::{CohostArm, maybe_cohost};
             use crate::daemon::handler_ctx::HandlerCtx;
@@ -2478,7 +2478,7 @@ mod tests {
     #[test]
     fn a_claim_ends_the_offer_that_ran_against_the_missing_holder() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use super::{CohostArm, maybe_cohost};
             use crate::daemon::handler_ctx::HandlerCtx;
@@ -2587,7 +2587,7 @@ mod tests {
     #[test]
     fn a_held_verdict_ends_the_round_that_ran_against_the_missing_holder() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use crate::daemon::handler_ctx::HandlerCtx;
             use crate::gossip::event::SilentSink;

@@ -7,7 +7,7 @@ use crate::daemon::state::{CollectionSizes, Latch, Standing};
 use std::time::Duration;
 
 use iroh::Endpoint;
-use iroh_gossip::net::Gossip;
+use iroh_gossip::Gossip;
 
 use super::state::{
     EventLoopState, GossipMsgs, IdleCounters, SocketBytes, WireOut, by_arrival, by_class,
@@ -429,7 +429,7 @@ mod tests {
             use crate::util::clock::Instant;
             use crate::util::tuning;
             use iroh::endpoint::presets;
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
             // The logs of this thread only: the partition warns, which the guard of the binary would fail.
             let (captured, _scoped) = testing::LogCapture::start(tracing::Level::INFO);
             let endpoint = iroh::Endpoint::builder(presets::Minimal)

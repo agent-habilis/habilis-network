@@ -298,8 +298,7 @@ mod tests {
 
     use iroh::EndpointId;
     use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto::TopicId;
+    use iroh_gossip::{Gossip, TopicId};
 
     use super::{graft_one, isolated_tick, next_fill, retry_candidates_at};
     use crate::daemon::handler_ctx::HandlerCtx;

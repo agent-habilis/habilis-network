@@ -1,5 +1,7 @@
 use crate::{beacon, transport};
-use iroh_gossip::{api, net, proto};
+use iroh_gossip as api;
+use iroh_gossip as net;
+use iroh_gossip as proto;
 #[cfg(not(all(unix, feature = "host")))]
 use std::fs::File;
 #[cfg(all(unix, feature = "host"))]
