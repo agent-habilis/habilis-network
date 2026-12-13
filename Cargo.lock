@@ -1606,7 +1606,7 @@ dependencies = [
  "iroh-relay",
  "memchr",
  "n0-future",
- "n0-mainline 0.7.2",
+ "n0-mainline",
  "netdev",
  "parking_lot",
  "proptest",
@@ -2413,7 +2413,7 @@ dependencies = [
  "iroh-dns",
  "n0-error",
  "n0-future",
- "n0-mainline 0.8.1",
+ "n0-mainline",
  "tokio",
  "tracing",
  "url",
@@ -2912,28 +2912,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
-]
-
-[[package]]
-name = "n0-mainline"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b46bd27a3729d0e94ca0ce610f72d0d71e5955d66e4f3d37241c56693fe41587"
-dependencies = [
- "crc",
- "dyn-clone",
- "ed25519-dalek",
- "futures-core",
- "lru 0.19.2",
- "n0-error",
- "noq-udp",
- "rand 0.10.5",
- "serde",
- "serde_bencode",
- "serde_bytes",
- "sha1_smol",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4166,16 +4144,6 @@ checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
-]
-
-[[package]]
-name = "serde_bencode"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a70dfc7b7438b99896e7f8992363ab8e2c4ba26aa5ec675d32d1c3c2c33d413e"
-dependencies = [
- "serde",
- "serde_bytes",
 ]
 
 [[package]]
