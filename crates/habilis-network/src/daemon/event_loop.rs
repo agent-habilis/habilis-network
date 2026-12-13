@@ -144,7 +144,7 @@ async fn run_checked<Driver: NodeDriver>(
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
     let (named_path, owned, _daemon_lock) = claim_host(&mut runtime, &mesh, owned).await?;
-    let quit_rx = quit_channel(&runtime, exit_on_quit)?;
+    let (quit_rx, owned) = take_quit_channel(&runtime, exit_on_quit, owned).await?;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
     #[cfg(not(feature = "host"))]
@@ -369,6 +369,22 @@ fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Rec
 fn quit_channel(runtime: &RuntimeConfig, _exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
     let _ = signal_handling(&runtime.driver);
     Ok(never_quit())
+}
+
+/// The quit channel of the run and the endpoints that it owns. A failed registration closes those
+/// endpoints before it returns, as a refused claim does, so that nothing is dropped without a close.
+async fn take_quit_channel(
+    runtime: &RuntimeConfig,
+    exit_on_quit: bool,
+    owned: OwnedEndpoints,
+) -> Result<(mpsc::Receiver<()>, OwnedEndpoints)> {
+    match quit_channel(runtime, exit_on_quit) {
+        Ok(quit_rx) => Ok((quit_rx, owned)),
+        Err(error) => {
+            owned.close().await;
+            Err(error)
+        }
+    }
 }
 
 /// Whether the member key and the run counter stay at a clean end. A state file that the caller named, or an

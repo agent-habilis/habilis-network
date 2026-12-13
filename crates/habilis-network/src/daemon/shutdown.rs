@@ -540,7 +540,8 @@ mod tests {
         });
     }
 
-    /// The test binary runs the signal test again, in a process of its own, with this variable set.
+    /// The test binary runs the signal test again, in a process of its own, with the signal to send
+    /// in this variable.
     const SIGNAL_CHILD: &str = "HABILIS_TEST_EARLY_SIGNAL_CHILD";
 
     /// Each termination signal that comes right after the handlers are spawned reaches the quit
@@ -548,41 +549,41 @@ mod tests {
     ///
     /// The run writes its state file once this returns, so a handler that a task registers only
     /// when it first runs leaves a window in which the signal takes the default action: the process
-    /// ends and the state file stays. The runtime has one thread and the test does not yield before
-    /// a signal, so no spawned task has run yet. The check runs in a child process, because the
-    /// default action ends the process.
+    /// ends and the state file stays. Each signal runs in a child process of its own, on a runtime
+    /// with one thread that does not yield before the signal, so no spawned task has run when it
+    /// lands. A child, because the default action ends the process.
     #[test]
     fn each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            if env::var_os(SIGNAL_CHILD).is_some() {
+            if let Some(signal) = env::var_os(SIGNAL_CHILD) {
+                let signal = signal.to_string_lossy().into_owned();
                 let mut quit_rx = super::spawn_quit_signal_tasks(false, None)
                     .expect("the handlers can be registered");
-                // TERM is what `leave` sends, HUP what a closing parent sends, INT is Ctrl-C.
-                for signal in ["-INT", "-TERM", "-HUP", "-QUIT"] {
-                    let sent: ExitStatus = Command::new("kill")
-                        .args([signal, &process::id().to_string()])
-                        .status()
-                        .expect("kill can be run");
-                    assert!(sent.success(), "kill could not signal this process");
-                    // Block without yielding, so that the signal lands while no spawned task has run.
-                    thread::sleep(Duration::from_millis(200));
-                    let quit = time::timeout(Duration::from_secs(5), quit_rx.recv()).await;
-                    println!("QUIT_RECEIVED {signal} {}", matches!(quit, Ok(Some(()))));
-                }
+                let pid = process::id().to_string();
+                let sent: ExitStatus = Command::new("kill")
+                    .args([&signal, &pid])
+                    .status()
+                    .expect("kill can be run");
+                assert!(sent.success(), "kill could not signal this process");
+                // Block without yielding, so that the signal lands while no spawned task has run.
+                thread::sleep(Duration::from_millis(200));
+                let quit = time::timeout(Duration::from_secs(5), quit_rx.recv()).await;
+                println!("QUIT_RECEIVED {signal} {}", matches!(quit, Ok(Some(()))));
                 return;
             }
-            let mut command = Command::new(env::current_exe().expect("the test binary"));
-            command
-                .args([
-                    "--exact",
-                    "daemon::shutdown::tests::each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(SIGNAL_CHILD, "1");
-            let output = command.output().expect("run the test binary");
-            let stdout = String::from_utf8_lossy(&output.stdout);
+            // TERM is what `leave` sends, HUP what a closing parent sends, INT is Ctrl-C.
             for signal in ["-INT", "-TERM", "-HUP", "-QUIT"] {
+                let mut command = Command::new(env::current_exe().expect("the test binary"));
+                command
+                    .args([
+                        "--exact",
+                        "daemon::shutdown::tests::each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(SIGNAL_CHILD, signal);
+                let output = command.output().expect("run the test binary");
+                let stdout = String::from_utf8_lossy(&output.stdout);
                 assert!(
                     stdout.contains(&format!("QUIT_RECEIVED {signal} true")),
                     "{signal} did not reach the quit channel (child {}): {stdout}",

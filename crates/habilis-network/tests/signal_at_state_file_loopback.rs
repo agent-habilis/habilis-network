@@ -6,7 +6,7 @@
 #![cfg(all(unix, feature = "host"))]
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
@@ -66,6 +66,7 @@ impl NodeDriver for SignalAtStateFile {
         assert!(sent.success(), "kill could not signal this process");
         // Block, so that the signal lands before the start goes on.
         thread::sleep(Duration::from_millis(200));
+        println!("SIGNAL_SENT");
     }
 }
 
@@ -100,13 +101,16 @@ fn run_child(dir: &Path) {
                 .await
                 .expect("the setup of the mesh");
             let ended = Box::pin(run(config, SignalAtStateFile, None, None)).await;
-            println!("RUN_RETURNED {ended:?}");
+            // A CLI quit exits the process, so a return is a start that failed or ended some other way.
+            panic!("run returned instead of exiting on its quit: {ended:?}");
         },
     );
 }
 
 #[test]
 fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
+    // For `read_to_string` on the pipe of the child.
+    use std::io::Read as _;
     if let Some(dir) = env::var_os(CHILD) {
         run_child(&PathBuf::from(dir));
         return;
@@ -117,7 +121,10 @@ fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
     command
         .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
         .env(CHILD, &dir);
-    let mut child: Child = command.spawn().expect("run the test binary");
+    let mut child: Child = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the test binary");
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(status) = child.try_wait().expect("the child can be polled") {
@@ -130,12 +137,21 @@ fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
         }
         thread::sleep(Duration::from_millis(50));
     };
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut stdout)
+            .expect("the output of the child can be read");
+    }
     let left = dir.join("member.json").exists();
     fs::remove_dir_all(&dir).ok();
     assert_eq!(
         status.code(),
         Some(0),
         "the signal did not take the graceful shutdown (child {status})"
+    );
+    assert!(
+        stdout.contains("SIGNAL_SENT"),
+        "the daemon reached no state file, so no signal was sent: {stdout}"
     );
     assert!(!left, "the graceful shutdown removes the state file");
 }
