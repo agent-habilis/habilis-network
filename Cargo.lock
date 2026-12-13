@@ -1606,7 +1606,7 @@ dependencies = [
  "iroh-relay",
  "memchr",
  "n0-future",
- "n0-mainline",
+ "n0-mainline 0.8.1",
  "netdev",
  "parking_lot",
  "proptest",
@@ -2288,7 +2288,7 @@ checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=bdcdaf5151135e40ff0f1a5160a0aad7da909fe9#bdcdaf5151135e40ff0f1a5160a0aad7da909fe9"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "axum",
  "backon",
@@ -2339,7 +2339,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=bdcdaf5151135e40ff0f1a5160a0aad7da909fe9#bdcdaf5151135e40ff0f1a5160a0aad7da909fe9"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2358,7 +2358,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=bdcdaf5151135e40ff0f1a5160a0aad7da909fe9#bdcdaf5151135e40ff0f1a5160a0aad7da909fe9"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -2380,7 +2380,7 @@ dependencies = [
 [[package]]
 name = "iroh-gossip"
 version = "0.103.0"
-source = "git+https://github.com/agent-habilis/iroh-gossip?rev=99ced774805a5fda6f62d6ffba1e6ffe77aff540#99ced774805a5fda6f62d6ffba1e6ffe77aff540"
+source = "git+https://github.com/agent-habilis/iroh-gossip?rev=02ff6b093128101f67f7f3a2227883b955f90921#02ff6b093128101f67f7f3a2227883b955f90921"
 dependencies = [
  "blake3",
  "bytes",
@@ -2405,18 +2405,15 @@ dependencies = [
 [[package]]
 name = "iroh-mainline-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=8e4c314e75bb5d5e2f8a7c41e25186f1780dd1b7#8e4c314e75bb5d5e2f8a7c41e25186f1780dd1b7"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=83a105ea410162d685263a0410f1a612a9d13da2#83a105ea410162d685263a0410f1a612a9d13da2"
 dependencies = [
- "chrono",
  "derive_more",
  "iroh",
  "iroh-base",
  "iroh-dns",
  "n0-error",
  "n0-future",
- "n0-mainline",
- "num-traits",
- "postcard",
+ "n0-mainline 0.7.2",
  "tokio",
  "tracing",
  "url",
@@ -2425,9 +2422,8 @@ dependencies = [
 [[package]]
 name = "iroh-mdns-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=8e4c314e75bb5d5e2f8a7c41e25186f1780dd1b7#8e4c314e75bb5d5e2f8a7c41e25186f1780dd1b7"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=83a105ea410162d685263a0410f1a612a9d13da2#83a105ea410162d685263a0410f1a612a9d13da2"
 dependencies = [
- "chrono",
  "data-encoding",
  "derive_more",
  "futures-util",
@@ -2436,8 +2432,6 @@ dependencies = [
  "n0-error",
  "n0-future",
  "n0-watcher",
- "num-traits",
- "postcard",
  "swarm-discovery",
  "tokio",
  "tokio-stream",
@@ -2482,7 +2476,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=bdcdaf5151135e40ff0f1a5160a0aad7da909fe9#bdcdaf5151135e40ff0f1a5160a0aad7da909fe9"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "blake3",
  "bytes",
@@ -2922,6 +2916,28 @@ dependencies = [
 
 [[package]]
 name = "n0-mainline"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b46bd27a3729d0e94ca0ce610f72d0d71e5955d66e4f3d37241c56693fe41587"
+dependencies = [
+ "crc",
+ "dyn-clone",
+ "ed25519-dalek",
+ "futures-core",
+ "lru 0.19.2",
+ "n0-error",
+ "noq-udp",
+ "rand 0.10.5",
+ "serde",
+ "serde_bencode",
+ "serde_bytes",
+ "sha1_smol",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "n0-mainline"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07057caa12abfa1c0cd0b8eb4fe80611c6f353d42b015dde1bc48994aef56d2b"
@@ -3088,8 +3104,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753"
+source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3110,8 +3125,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
+source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -4152,6 +4166,16 @@ checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde_bencode"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a70dfc7b7438b99896e7f8992363ab8e2c4ba26aa5ec675d32d1c3c2c33d413e"
+dependencies = [
+ "serde",
+ "serde_bytes",
 ]
 
 [[package]]

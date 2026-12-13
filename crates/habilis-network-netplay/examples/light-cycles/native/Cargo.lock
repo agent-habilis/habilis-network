@@ -1134,7 +1134,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1154,12 +1154,6 @@ name = "find-msvc-tools"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b73573e6edcd2af0cdf47bd6cb58f0b3839491263c314eaad1ccf24430e1de"
-
-[[package]]
-name = "fixedbitset"
-version = "0.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flagset"
@@ -1230,19 +1224,6 @@ checksum = "262590f4fe6afeb0bc83be1daa64e52657fe185690a958af7f3ad0e92085c5ae"
 dependencies = [
  "futures-core",
  "futures-sink",
-]
-
-[[package]]
-name = "futures-concurrency"
-version = "7.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175cd8cca9e1d45b87f18ffa75088f2099e3c4fe5e2f83e42de112560bea8ea6"
-dependencies = [
- "fixedbitset",
- "futures-core",
- "futures-lite",
- "pin-project",
- "smallvec",
 ]
 
 [[package]]
@@ -1652,7 +1633,7 @@ dependencies = [
  "ipnet",
  "jni 0.22.4",
  "once_cell",
- "rand 0.10.2",
+ "rand 0.10.5",
  "thiserror 2.0.20",
  "tinyvec",
  "tracing",
@@ -1935,7 +1916,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "log",
- "rand 0.10.2",
+ "rand 0.10.5",
  "thiserror 2.0.20",
  "tokio",
  "url",
@@ -2008,7 +1989,7 @@ checksum = "6a756c3fac73139e83f14c2d742155dd2b78d3ee56597b419a0579b7bdd6dd78"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=f73b889418fb125a7b9d3cf1d9fcee62faa4a7de#f73b889418fb125a7b9d3cf1d9fcee62faa4a7de"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "backon",
  "blake3",
@@ -2037,7 +2018,7 @@ dependencies = [
  "pin-project",
  "portable-atomic",
  "portmapper",
- "rand 0.10.2",
+ "rand 0.10.5",
  "reqwest",
  "rustc-hash",
  "rustls",
@@ -2057,7 +2038,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=f73b889418fb125a7b9d3cf1d9fcee62faa4a7de#f73b889418fb125a7b9d3cf1d9fcee62faa4a7de"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2066,7 +2047,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "n0-error",
- "rand 0.10.2",
+ "rand 0.10.5",
  "serde",
  "tracing",
  "url",
@@ -2076,7 +2057,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=f73b889418fb125a7b9d3cf1d9fcee62faa4a7de#f73b889418fb125a7b9d3cf1d9fcee62faa4a7de"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -2086,7 +2067,7 @@ dependencies = [
  "n0-error",
  "n0-future",
  "portable-atomic",
- "rand 0.10.2",
+ "rand 0.10.5",
  "rustls",
  "simple-dns",
  "strum",
@@ -2098,23 +2079,22 @@ dependencies = [
 [[package]]
 name = "iroh-gossip"
 version = "0.103.0"
-source = "git+https://github.com/agent-habilis/iroh-gossip?rev=34e0f90744b2a63c378234b291db9263461e14db#34e0f90744b2a63c378234b291db9263461e14db"
+source = "git+https://github.com/agent-habilis/iroh-gossip?rev=02ff6b093128101f67f7f3a2227883b955f90921#02ff6b093128101f67f7f3a2227883b955f90921"
 dependencies = [
  "blake3",
  "bytes",
  "data-encoding",
  "derive_more",
- "futures-concurrency",
  "hex",
  "indexmap",
  "iroh",
  "iroh-base",
  "iroh-metrics",
- "irpc",
  "n0-error",
  "n0-future",
  "postcard",
- "rand 0.10.2",
+ "rand 0.10.5",
+ "rustc-hash",
  "serde",
  "tokio",
  "tokio-util",
@@ -2124,7 +2104,7 @@ dependencies = [
 [[package]]
 name = "iroh-mainline-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=c74d04f9011062d58ec3273ec8c2604f566f013a#c74d04f9011062d58ec3273ec8c2604f566f013a"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=83a105ea410162d685263a0410f1a612a9d13da2#83a105ea410162d685263a0410f1a612a9d13da2"
 dependencies = [
  "derive_more",
  "iroh",
@@ -2141,7 +2121,7 @@ dependencies = [
 [[package]]
 name = "iroh-mdns-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=c74d04f9011062d58ec3273ec8c2604f566f013a#c74d04f9011062d58ec3273ec8c2604f566f013a"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=83a105ea410162d685263a0410f1a612a9d13da2#83a105ea410162d685263a0410f1a612a9d13da2"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -2187,7 +2167,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=f73b889418fb125a7b9d3cf1d9fcee62faa4a7de#f73b889418fb125a7b9d3cf1d9fcee62faa4a7de"
+source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
 dependencies = [
  "blake3",
  "bytes",
@@ -2211,7 +2191,7 @@ dependencies = [
  "percent-encoding",
  "pin-project",
  "postcard",
- "rand 0.10.2",
+ "rand 0.10.5",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -2226,33 +2206,6 @@ dependencies = [
  "url",
  "webpki-roots",
  "ws_stream_wasm",
-]
-
-[[package]]
-name = "irpc"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3623d6ff582b415904b29bbe6ebcb4a4f9a262ccdee05a45fdd003ef0950c386"
-dependencies = [
- "futures-util",
- "irpc-derive",
- "n0-error",
- "n0-future",
- "serde",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "irpc-derive"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35c254013736de16472140d26904e6ac98e8f3887284dcf4af40f88c77411b56"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -2528,7 +2481,7 @@ dependencies = [
  "n0-error",
  "n0-future",
  "ndk-context",
- "rand 0.10.2",
+ "rand 0.10.5",
  "reqwest",
  "rustc-hash",
  "rustls",
@@ -2585,19 +2538,21 @@ dependencies = [
 
 [[package]]
 name = "n0-mainline"
-version = "0.8.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07057caa12abfa1c0cd0b8eb4fe80611c6f353d42b015dde1bc48994aef56d2b"
+checksum = "b46bd27a3729d0e94ca0ce610f72d0d71e5955d66e4f3d37241c56693fe41587"
 dependencies = [
  "crc",
  "dyn-clone",
  "ed25519-dalek",
  "futures-core",
- "hex",
  "lru 0.19.2",
  "n0-error",
  "noq-udp",
- "rand 0.10.2",
+ "rand 0.10.5",
+ "serde",
+ "serde_bencode",
+ "serde_bytes",
  "sha1_smol",
  "tokio",
  "tracing",
@@ -2751,7 +2706,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/noq?rev=f69ee8db0409df5c64c695de288f69356733bb8c#f69ee8db0409df5c64c695de288f69356733bb8c"
+source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2772,7 +2727,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/noq?rev=f69ee8db0409df5c64c695de288f69356733bb8c#f69ee8db0409df5c64c695de288f69356733bb8c"
+source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -2781,7 +2736,7 @@ dependencies = [
  "getrandom 0.4.3",
  "identity-hash",
  "lru-slab",
- "rand 0.10.2",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -3175,7 +3130,7 @@ dependencies = [
  "n0-future",
  "netwatch",
  "num_enum",
- "rand 0.10.2",
+ "rand 0.10.5",
  "serde",
  "smallvec",
  "socket2",
@@ -3318,9 +3273,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.2"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f5fa3a058cd35567ef9bfa5e75732bee0f9e4c55fa90477bef2dfcdbc4be80"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20 0.10.2",
  "getrandom 0.4.3",
@@ -3510,7 +3465,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3523,7 +3478,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3581,7 +3536,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3712,7 +3667,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3735,6 +3690,16 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde_bencode"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a70dfc7b7438b99896e7f8992363ab8e2c4ba26aa5ec675d32d1c3c2c33d413e"
+dependencies = [
+ "serde",
+ "serde_bytes",
 ]
 
 [[package]]
@@ -4058,7 +4023,7 @@ checksum = "c349937bc28998d12eed97a4fabcf71e78e15342b10af81eb99e6e0c248ba5fd"
 dependencies = [
  "acto",
  "hickory-proto",
- "rand 0.10.2",
+ "rand 0.10.5",
  "socket2",
  "thiserror 2.0.20",
  "tokio",
@@ -4135,10 +4100,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4299,9 +4264,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-util"
-version = "0.7.19"
+version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "494815d09bf52b5548659851081238f0ca39ff638363907596da739561c62c52"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
@@ -4325,7 +4290,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http",
  "httparse",
- "rand 0.10.2",
+ "rand 0.10.5",
  "ring",
  "rustls-pki-types",
  "sha1_smol",
@@ -4817,7 +4782,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
