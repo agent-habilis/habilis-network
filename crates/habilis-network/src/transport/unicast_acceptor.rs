@@ -33,7 +33,7 @@ use super::acknowledgement::Acknowledgement;
 use super::admission::SignalAdmission;
 use super::payload_path::{self, PROBE_DEADLINE, PathGate};
 use super::webrtc::close_code::{
-    IDLE, UNICAST_RELAY_REFUSED, UNPROVEN_EVICTED, UNPROVEN_POOL_REFUSED, UNPROVEN_TIMED_OUT,
+    IDLE, UNICAST_RELAY_REFUSED, UNPROVEN_EVICTED, UNPROVEN_TIMED_OUT,
 };
 use super::{LOG_TARGET, PayloadPath};
 
@@ -107,17 +107,11 @@ pub(crate) fn mesh_frame_check(mesh: MeshId, secret: Option<SymmetricKey>) -> Me
     })
 }
 
-/// How long an unproven entry must have sat in the pool before it may be evicted to make room
-/// for a newcomer (review round 2, R3): every connection gets this much time to prove itself
-/// before another one can cut it short.
-const UNPROVEN_POOL_EVICTION_FLOOR: Duration = Duration::from_secs(1);
-
 /// One connection the acceptor has not yet marked proven, in the order it was accepted.
 #[derive(Debug)]
 struct UnprovenEntry {
     id: u64,
     connection: Connection,
-    registered_at: n0future_time::Instant,
 }
 
 /// The acceptor's own small pool of unicast connections that have shown no frame with a valid
@@ -144,38 +138,26 @@ impl UnprovenPool {
         }
     }
 
-    /// Registers `connection`, unproven. At the cap, evicts the connection accepted least
-    /// recently among the still-unproven ones first, to make room — but only once it has had
-    /// its own [`UNPROVEN_POOL_EVICTION_FLOOR`] to prove itself (review round 2, R3): evicting
-    /// it any sooner would cut that time short for no gain, since the newcomer gets the exact
-    /// same floor in its own turn. `None` refuses `connection` outright when the oldest entry
-    /// is still within its floor; the caller closes it at once.
-    fn register(&self, connection: Connection) -> Option<UnprovenHandle> {
+    /// Registers `connection`, unproven. At the cap, closes the connection accepted least recently
+    /// among the still-unproven ones first, to make room: `connection` is never refused a place in
+    /// the pool for this alone, whatever a member's own connection does.
+    fn register(&self, connection: Connection) -> UnprovenHandle {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut entries = self.entries.lock().expect("unproven pool mutex");
         if entries.len() >= self.cap
-            && let Some(oldest) = entries.front()
+            && let Some(victim) = entries.pop_front()
         {
-            if oldest.registered_at.elapsed() < UNPROVEN_POOL_EVICTION_FLOOR {
-                return None;
-            }
-            if let Some(victim) = entries.pop_front() {
-                victim
-                    .connection
-                    .close(UNPROVEN_EVICTED.into(), b"unproven pool full");
-            }
+            victim
+                .connection
+                .close(UNPROVEN_EVICTED.into(), b"unproven pool full");
         }
-        entries.push_back(UnprovenEntry {
-            id,
-            connection,
-            registered_at: n0future_time::Instant::now(),
-        });
+        entries.push_back(UnprovenEntry { id, connection });
         drop(entries);
-        Some(UnprovenHandle {
+        UnprovenHandle {
             pool: self.clone(),
             id,
             active: true,
-        })
+        }
     }
 
     /// `id` is no longer in the pool: it proved itself, or its connection already ended.
@@ -421,14 +403,8 @@ impl ProtocolHandler for UnicastAcceptor {
         // Security assessment E7: every new connection is unproven, in the small pool of
         // `Self::unproven`, until one of its frames passes `Self::mesh_check`. `mesh_check` is read
         // once: a connection the acceptor set it up without is never promoted, and stays unproven
-        // until its grace runs out. Review round 2, R3: the pool itself may refuse a newcomer
-        // instead of registering it, when the pool is full and its oldest entry has not yet had
-        // its own floor to prove itself.
-        let Some(unproven_handle) = self.unproven.register(connection.clone()) else {
-            connection.close(UNPROVEN_POOL_REFUSED.into(), b"unproven pool full");
-            return Ok(());
-        };
-        let mut unproven = Some(unproven_handle);
+        // until its grace runs out.
+        let mut unproven = Some(self.unproven.register(connection.clone()));
         let unproven_deadline = n0future_time::Instant::now() + UNPROVEN_GRACE;
         let mesh_check = self.mesh_check.get().cloned();
         // Each accepted bidirectional stream carries exactly one frame, and its two steps go back
@@ -1652,10 +1628,6 @@ mod tests {
                 consts::UNICAST_INBOX_CAP
             );
 
-            // Review round 2, R3: the unproven pool refuses a newcomer outright while its
-            // oldest entry is within its own eviction floor, rather than evicting it early.
-            // Past the floor, bob's own connection is let in exactly as before.
-            time::sleep(super::UNPROVEN_POOL_EVICTION_FLOOR + Duration::from_millis(100)).await;
             let bob = bind().await;
             lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
             let bob_pool = UnicastPool::new(bob.clone(), true);
@@ -1728,10 +1700,6 @@ mod tests {
                 consts::UNPROVEN_CONNECTION_CAP
             );
 
-            // Review round 2, R3: the unproven pool refuses a newcomer outright while its
-            // oldest entry is within its own eviction floor, rather than evicting it early.
-            // Past the floor, bob's own connection is let in exactly as before.
-            time::sleep(super::UNPROVEN_POOL_EVICTION_FLOOR + Duration::from_millis(100)).await;
             let bob = bind().await;
             lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
             let bob_pool = UnicastPool::new(bob.clone(), true);
@@ -1850,82 +1818,6 @@ mod tests {
                 "an unproven connection must hold at most 1 frame each; {} connections held \
                  {total_held} frame(s) in total",
                 consts::UNPROVEN_CONNECTION_CAP
-            );
-        });
-    }
-
-    /// Security assessment R3 (review round 2): the pool refuses a newcomer outright when it
-    /// is already at its cap and its oldest entry has not yet had its own
-    /// [`UNPROVEN_POOL_EVICTION_FLOOR`] to prove itself, rather than evicting that entry early.
-    #[test]
-    fn r3_the_pool_refuses_a_newcomer_before_the_oldest_entrys_floor() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (tx, mut frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
-            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
-            let bind = || async {
-                iroh::Endpoint::builder(presets::Minimal)
-                    .relay_mode(iroh::RelayMode::Disabled)
-                    .bind()
-                    .await
-                    .expect("bind a loopback endpoint")
-            };
-            let server = bind().await;
-            let router = Router::builder(server.clone())
-                .accept(UNICAST_ALPN, handler)
-                .spawn();
-
-            let mut outsiders = Vec::new();
-            for _ in 0..consts::UNPROVEN_CONNECTION_CAP {
-                let outsider = bind().await;
-                lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
-                let connection = outsider
-                    .connect(server.id(), UNICAST_ALPN)
-                    .await
-                    .expect("the outsider connects with no mesh value at all");
-                outsiders.push((outsider, connection));
-            }
-
-            // The pool is now at its cap, every entry brand new. A newcomer right away must be
-            // refused outright, not evict the oldest before its own floor.
-            let newcomer = bind().await;
-            lookup::add_peer_addr(&lookup::address_book(&newcomer), server.addr());
-            let newcomer_connection = newcomer
-                .connect(server.id(), UNICAST_ALPN)
-                .await
-                .expect("the newcomer connects");
-
-            assert!(
-                closed_soon(&newcomer_connection).await,
-                "the newcomer, arriving while the pool was full and its oldest entry was \
-                 brand new, was not refused"
-            );
-            println!(
-                "R3 floor: newcomer close_reason {:?}",
-                newcomer_connection.close_reason()
-            );
-
-            let mut still_open = 0usize;
-            for (_endpoint, connection) in &outsiders {
-                if connection.close_reason().is_none() {
-                    still_open += 1;
-                }
-            }
-            println!(
-                "R3 floor: {still_open} of {} original connections still open",
-                consts::UNPROVEN_CONNECTION_CAP
-            );
-
-            router.shutdown().await.expect("shutdown");
-            newcomer.close().await;
-            let _ = frames.try_recv();
-            for (outsider, _connection) in outsiders {
-                outsider.close().await;
-            }
-
-            assert_eq!(
-                still_open,
-                consts::UNPROVEN_CONNECTION_CAP,
-                "a newcomer evicted an entry before it had its own 1 s floor to prove itself"
             );
         });
     }

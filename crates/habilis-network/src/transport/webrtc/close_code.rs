@@ -36,17 +36,12 @@ pub(crate) const UNPROVEN_EVICTED: u32 = 12;
 /// An unproven unicast connection that delivered no frame passing the signature and the mesh
 /// proof within its grace period (security assessment E7).
 pub(crate) const UNPROVEN_TIMED_OUT: u32 = 13;
-/// A newcomer the acceptor refused instead of registering in its unproven pool (review round 2,
-/// R3): the pool was at its cap and the oldest entry had not yet had its own 1 s to prove
-/// itself, so evicting it to make room would cut that time short.
-pub(crate) const UNPROVEN_POOL_REFUSED: u32 = 14;
 
 #[cfg(test)]
 mod tests {
     use super::{
         CAP_REFUSED, EVICTED, GOSSIP_RELAY_REFUSED, IDLE, NOT_A_NEIGHBOR, SIGNAL_ABORTED,
-        SIGNAL_FAILED, UNICAST_RELAY_REFUSED, UNPROVEN_EVICTED, UNPROVEN_POOL_REFUSED,
-        UNPROVEN_TIMED_OUT,
+        SIGNAL_FAILED, UNICAST_RELAY_REFUSED, UNPROVEN_EVICTED, UNPROVEN_TIMED_OUT,
     };
     use std::collections::HashSet;
 
@@ -64,7 +59,6 @@ mod tests {
             EVICTED,
             UNPROVEN_EVICTED,
             UNPROVEN_TIMED_OUT,
-            UNPROVEN_POOL_REFUSED,
         ];
         let distinct: HashSet<_> = all.into_iter().collect();
         assert_eq!(
