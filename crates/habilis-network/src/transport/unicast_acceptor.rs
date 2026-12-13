@@ -554,8 +554,20 @@ impl ProtocolHandler for UnicastAcceptor {
                     }
                 }
                 () = n0future_time::sleep(budget) => {
-                    tracing::debug!(target: LOG_TARGET, "closing an idle accepted unicast connection");
-                    connection.close(IDLE.into(), b"idle");
+                    // Review round 4, G3: `budget` above is `remaining.min(idle)` while still
+                    // unproven, and `remaining` (bounded by `UNPROVEN_GRACE`, 5 s) is almost
+                    // always the smaller of the two, so this branch is what actually closes an
+                    // unproven connection that never proves itself — the explicit
+                    // `remaining.is_zero()` check above fires only if some other event happens
+                    // to land the loop on exactly that boundary. Label it the same way that
+                    // check does, not as a generic idle close.
+                    if unproven.is_some() && has_or_awaits_a_check {
+                        tracing::debug!(target: LOG_TARGET, "closing an unproven unicast connection past its grace");
+                        connection.close(UNPROVEN_TIMED_OUT.into(), b"unproven");
+                    } else {
+                        tracing::debug!(target: LOG_TARGET, "closing an idle accepted unicast connection");
+                        connection.close(IDLE.into(), b"idle");
+                    }
                     break;
                 }
             }
@@ -581,7 +593,8 @@ mod tests {
     use super::super::pool::SEND_ANSWER_TIMEOUT;
     use super::{
         ConnectionProofCheck, DIRECT_IDLE_BACKSTOP, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES,
-        PayloadPath, UNCOMMITTED, UnicastAcceptor, UnicastFrame, connection_proof_check, mpsc,
+        PayloadPath, UNCOMMITTED, UNPROVEN_TIMED_OUT, UnicastAcceptor, UnicastFrame,
+        connection_proof_check, mpsc,
     };
     use crate::daemon::state::EventLoopState;
     use crate::protocol::meshes::MeshProof;
@@ -2248,6 +2261,55 @@ mod tests {
                 outsider.close().await;
             }
             let _ = frames.try_recv();
+        });
+    }
+
+    /// Review round 4, G3 (documentation note, from the brief's 4th one-liner): the grace close
+    /// at the bottom of `accept`'s own `select!` closed with the generic `IDLE` code even when
+    /// the real reason was the unproven grace running out, not plain idleness; only a loop
+    /// iteration that lands exactly on `remaining.is_zero()` (effectively never, since nothing
+    /// else wakes the loop between accepting a silent connection and this very sleep) used the
+    /// correct `UNPROVEN_TIMED_OUT` code. An unproven connection that is left to its own 5 s
+    /// grace, with no proof and no frame at all, must close with that code, not `IDLE`.
+    #[test]
+    fn g3_the_grace_close_uses_the_unproven_timed_out_code_not_idle() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, _frames) = mpsc::channel(consts::UNICAST_INBOX_CAP);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let mesh = MeshId::from("a-mesh-id");
+            let bind = || async {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("bind a loopback endpoint")
+            };
+            let server = bind().await;
+            handler.set_connection_check(connection_proof_check(mesh.clone(), None, server.id()));
+            let router = Router::builder(server.clone())
+                .accept(UNICAST_ALPN, handler)
+                .spawn();
+
+            let outsider = bind().await;
+            lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
+            let connection = outsider
+                .connect(server.id(), UNICAST_ALPN)
+                .await
+                .expect("the outsider connects with no proof and no frame at all");
+
+            let reason = time::timeout(Duration::from_secs(8), connection.closed())
+                .await
+                .expect("the unproven grace closes the connection");
+            assert!(
+                matches!(&reason, ConnectionError::ApplicationClosed(close)
+                    if close.reason.as_ref() == b"unproven"
+                        && close.error_code.into_inner() == u64::from(UNPROVEN_TIMED_OUT)),
+                "a connection with no proof and no frame, closed past its 5 s unproven grace, \
+                 must carry the UNPROVEN_TIMED_OUT code, not a generic idle close: {reason:?}"
+            );
+
+            router.shutdown().await.expect("shutdown");
+            outsider.close().await;
         });
     }
 
