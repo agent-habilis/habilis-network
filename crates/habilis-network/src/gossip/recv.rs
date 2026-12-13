@@ -1118,8 +1118,12 @@ async fn roster_gate(
     let admitted = state.admits_session(verified, context.author);
     if admitted {
         // E8: a nickname-admitted session that is new to the roster can still need room made for
-        // it, below the roster's own caps — never refused, unlike the nickname gate above.
-        state.make_room_for_newcomer(verified.key(), &verified.author);
+        // it, below the roster's own caps. Review round 2, R5: room is refused, not forced, when
+        // every entry that could make way is live — a burst of fresh keys must not be able to
+        // starve a live peer out of the roster just by arriving newer than it.
+        if !state.make_room_for_newcomer(verified.key(), &verified.author) {
+            return Some(lifecycle::Observed::refused());
+        }
         // A pending proof (valid, inactive: its sender was not live when it came) is activated when the sender
         // is admitted and live: it binds the nickname, replaces the older runs of its member, and ends the
         // sessions of other members, before the arrival of the sender is shown. Before the report of a newer run
@@ -11212,6 +11216,87 @@ mod dedup_counter_tests {
                     state.peers.len() <= 100,
                     "500 fresh keys with no proof filled the roster to {} peers, with no cap",
                     state.peers.len()
+                );
+            });
+        }
+
+        /// Review round 2, R5: `make_room_for_newcomer` evicts the least recently heard unproven
+        /// entry with no floor on how recently it was heard. `HONEST` live, unproven peers join
+        /// first, each heard once; a burst of `UNPROVEN_ROSTER_CAP` + `HONEST` fresh unproven
+        /// keys then arrives. Every honest peer was heard before any flood member, so each flood
+        /// arrival evicts the oldest-heard honest peer first — the flood never has to wait for an
+        /// honest peer to go quiet.
+        #[test]
+        fn r5_a_burst_of_fresh_keys_does_not_evict_a_live_honest_peer() {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                const HONEST: usize = 5;
+                let mesh = MeshId::from("test");
+                let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                    .bind()
+                    .await
+                    .expect("bind a local endpoint");
+                let gossip = Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([8u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = MeshSender::new(gossip_sender);
+                let author = nick("reader");
+                let identity = Identity::generate();
+                let context = HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey: identity.author_key(),
+                    max_connections: 16,
+                    rendezvous_id: endpoint_id(9),
+                    external_msg_tx: None,
+                    sink: &SilentSink,
+                };
+                let mut state = fresh_state();
+                let mut app = Recording::default();
+                let mut honest_keys = Vec::new();
+                for index in 0..HONEST {
+                    let honest = Identity::generate();
+                    honest_keys.push(honest.author_key());
+                    let bytes = app_frame(
+                        &honest,
+                        &format!("honest{index}"),
+                        "plain_tag",
+                        None,
+                        text("hi"),
+                    );
+                    gossip::ingest_from(bytes, &mut state, &mut app, &context).await;
+                }
+                for index in 0..(tuning::UNPROVEN_ROSTER_CAP + HONEST) {
+                    let fresh = Identity::generate();
+                    let bytes = app_frame(
+                        &fresh,
+                        &format!("flood{index}"),
+                        "plain_tag",
+                        None,
+                        text("hi"),
+                    );
+                    gossip::ingest_from(bytes, &mut state, &mut app, &context).await;
+                }
+                let mut honest_still_peers = 0usize;
+                for key in &honest_keys {
+                    if state.peers.contains(key) {
+                        honest_still_peers += 1;
+                    }
+                }
+                println!(
+                    "R5: {honest_still_peers} of {HONEST} honest, live, unproven peers still in \
+                     the roster after a burst of {} fresh keys",
+                    tuning::UNPROVEN_ROSTER_CAP + HONEST
+                );
+                endpoint.close().await;
+                assert_eq!(
+                    honest_still_peers, HONEST,
+                    "a burst of fresh unproven keys evicted a live honest peer"
                 );
             });
         }

@@ -2210,16 +2210,35 @@ impl EventLoopState {
         self.release_strangers();
     }
 
+    /// Whether `held` counts as live right now: heard inside the liveness window
+    /// ([`crate::util::tuning::alive_timeout`]) *and* in the roster as a peer, not merely
+    /// quiet — a key that lapsed quiet is, by definition, a key the sweep saw no traffic from
+    /// (review round 2, R5).
+    fn is_live(&self, held: &AuthorKey, now: Instant) -> bool {
+        self.peers.contains(held)
+            && self
+                .last_seen
+                .get(held)
+                .is_some_and(|heard| now.duration_since(*heard) < tuning::alive_timeout())
+    }
+
     /// Makes room in the roster for `key`, new under `nickname`, before [`lifecycle::observe`]
     /// admits it. Security assessment E8: a flood of fresh, unproven keys must not grow the
     /// roster past [`UNPROVEN_ROSTER_CAP`] unproven entries, nor the whole roster (`peers` +
     /// `quiet`) past [`QUIET_CAP`] (the slice store's own author cap, architecture doc section 8).
-    /// `key` is never refused: the least recently heard entry makes room for it, an unproven one
-    /// first, and the own key is never a victim.
-    pub(crate) fn make_room_for_newcomer(&mut self, key: AuthorKey, nickname: &Nickname) {
+    /// The least recently heard entry that is not live makes room for it, an unproven one first,
+    /// and the own key is never a victim. Review round 2, R5: a live entry (heard inside the
+    /// liveness window) is never a victim either, whatever its proof or how long ago it was heard
+    /// relative to the others — a burst of fresh keys, each newer than every live entry, must not
+    /// be able to evict a live entry just for being the *least* recently heard live one. Returns
+    /// whether `key` was given room: `false` only when every held entry is live, in which case
+    /// nothing is evicted (and so no slice — [`Self::release_strangers`] only drops the slice of
+    /// an entry this evicts) and the caller refuses `key` instead of admitting it over the cap.
+    #[must_use]
+    pub(crate) fn make_room_for_newcomer(&mut self, key: AuthorKey, nickname: &Nickname) -> bool {
         let own = self.identity.author_key();
         if key == own || self.peers.contains(&key) || self.quiet.contains(&key) {
-            return;
+            return true;
         }
         let incoming_proven = self.proofs.proof_for_admission(&key, nickname).is_some();
         let others = self.peers.iter().chain(self.quiet.iter());
@@ -2231,19 +2250,30 @@ impl EventLoopState {
         let needs_room = entries.len() >= QUIET_CAP
             || (!incoming_proven && unproven_count >= UNPROVEN_ROSTER_CAP);
         if !needs_room {
-            return;
+            return true;
         }
         let now = Instant::now();
         let last_heard = |held: &AuthorKey| self.last_seen.get(held).copied().unwrap_or(now);
-        let unproven_entries = entries.iter().filter(|(_, proven)| !proven);
-        let oldest_overall = || entries.iter().min_by_key(|(held, _)| last_heard(held));
+        let not_live = |(held, _): &&(AuthorKey, bool)| !self.is_live(held, now);
+        let unproven_entries = entries
+            .iter()
+            .filter(|(_, proven)| !proven)
+            .filter(not_live);
+        let oldest_not_live = || {
+            entries
+                .iter()
+                .filter(not_live)
+                .min_by_key(|(held, _)| last_heard(held))
+        };
         let victim: Option<AuthorKey> = unproven_entries
             .min_by_key(|(held, _)| last_heard(held))
-            .or_else(oldest_overall)
+            .or_else(oldest_not_live)
             .map(|(held, _)| *held);
-        if let Some(victim) = victim {
-            self.evict_for_roster_cap(victim);
-        }
+        let Some(victim) = victim else {
+            return false;
+        };
+        self.evict_for_roster_cap(victim);
+        true
     }
 
     /// A `NeighborDown` for `peer`: the gossip link is gone, the path verdict
