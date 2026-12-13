@@ -6,7 +6,7 @@
 #![cfg(all(unix, feature = "host"))]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
@@ -59,7 +59,7 @@ impl NodeDriver for SignalAtStateFile {
     }
 
     fn init_state_file(&self, _state_file: Option<&StateFile>) {
-        let sent = Command::new("kill")
+        let sent: ExitStatus = Command::new("kill")
             .args(["-HUP", &process::id().to_string()])
             .status()
             .expect("kill can be run");
@@ -92,12 +92,10 @@ fn run_child(dir: &Path) {
                 password: None,
                 invite_only: false,
             };
-            let params = SetupParams::new(
-                Nickname::try_new("member").expect("a nickname"),
-                SilentSink::default(),
-            )
-            .runtime_base(base)
-            .state_file(dir.join("member.json"));
+            let nickname = Nickname::try_new("member").expect("a nickname");
+            let params: SetupParams = SetupParams::new(nickname, SilentSink::default())
+                .runtime_base(base)
+                .state_file(dir.join("member.json"));
             let config = setup_mesh(kind, params)
                 .await
                 .expect("the setup of the mesh");
@@ -115,11 +113,11 @@ fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
     }
     let dir = env::temp_dir().join(format!("habilis-signal-at-state-file-{}", process::id()));
     private_dir(&dir);
-    let mut child = Command::new(env::current_exe().expect("the test binary"))
+    let mut command = Command::new(env::current_exe().expect("the test binary"));
+    command
         .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
-        .env(CHILD, &dir)
-        .spawn()
-        .expect("run the test binary");
+        .env(CHILD, &dir);
+    let mut child: Child = command.spawn().expect("run the test binary");
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(status) = child.try_wait().expect("the child can be polled") {

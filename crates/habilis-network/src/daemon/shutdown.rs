@@ -291,7 +291,7 @@ pub(super) fn never_quit() -> mpsc::Receiver<()> {
 #[cfg(all(unix, feature = "host"))]
 #[cfg(test)]
 mod tests {
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, ExitStatus};
     use std::time::Duration;
 
     use tokio::sync::mpsc;
@@ -554,14 +554,12 @@ mod tests {
     #[test]
     fn each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use super::spawn_quit_signal_tasks;
-
             if env::var_os(SIGNAL_CHILD).is_some() {
-                let mut quit_rx =
-                    spawn_quit_signal_tasks(false, None).expect("the handlers can be registered");
+                let mut quit_rx = super::spawn_quit_signal_tasks(false, None)
+                    .expect("the handlers can be registered");
                 // TERM is what `leave` sends, HUP what a closing parent sends, INT is Ctrl-C.
                 for signal in ["-INT", "-TERM", "-HUP", "-QUIT"] {
-                    let sent = Command::new("kill")
+                    let sent: ExitStatus = Command::new("kill")
                         .args([signal, &process::id().to_string()])
                         .status()
                         .expect("kill can be run");

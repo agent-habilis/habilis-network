@@ -33,7 +33,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use iroh_gossip::api::{ApiError, Event, GossipReceiver, GossipTopic};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -64,9 +64,9 @@ use super::cohost_arm::{
     offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
     start_holder_probe_if_due, verdict_after_known_holders,
 };
-#[cfg(feature = "host")]
-use super::config::RuntimeConfig;
-use super::config::{CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, TransportSet};
+use super::config::{
+    CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RuntimeConfig, TransportSet,
+};
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
 use super::node::SignalHandling;
@@ -352,6 +352,7 @@ fn control_socket<Ipc>(
 /// handlers would end the process with the default action and leave the file.
 #[cfg(feature = "host")]
 fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+    use anyhow::Context as _;
     if signal_handling(&runtime.driver) == SignalHandling::Handle {
         shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner)
             .context("the termination signal handlers could not be registered")
@@ -361,6 +362,10 @@ fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Rec
 }
 
 #[cfg(not(feature = "host"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the version for a target with signals, so the caller is one call"
+)]
 fn quit_channel(runtime: &RuntimeConfig, _exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
     let _ = signal_handling(&runtime.driver);
     Ok(never_quit())
