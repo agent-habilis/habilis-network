@@ -588,7 +588,7 @@ mod tests {
     use crate::protocol::{
         AppFrameParams, AppTag, Identity, MeshId, Message, MessageBody, Nickname, SymmetricKey,
     };
-    use crate::transport::{SendVerdict, UnicastPool};
+    use crate::transport::{SendVerdict, UnicastPool, connection_proof_sender};
     use crate::util::{consts, tuning};
     use crate::{lookup, testing};
     use iroh::endpoint::presets;
@@ -1727,10 +1727,22 @@ mod tests {
                 consts::UNPROVEN_CONNECTION_CAP,
                 consts::UNICAST_INBOX_CAP
             );
+            assert_eq!(
+                held.len(),
+                consts::UNICAST_INBOX_CAP,
+                "the inbox must be fully held (every place taken) before bob's own send is \
+                 judged, or its outcome proves nothing about a full inbox"
+            );
 
+            // Review round 4, G5: a real member proves itself the same way every member above
+            // did, with its own connection proof (`connection_proof_sender`) — not left with
+            // none at all, which made bob himself an unproven connection and let an
+            // `Unconfirmed` outcome, indistinguishable from an unproven connection's own
+            // 1-frame cap, pass this test's old assertion.
             let bob = bind().await;
             lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
             let bob_pool = UnicastPool::new(bob.clone(), true);
+            bob_pool.set_connection_proof(connection_proof_sender(mesh.clone(), None, bob.id()));
             bob_pool
                 .warm_or_dial(server.id())
                 .await
@@ -1753,11 +1765,8 @@ mod tests {
             }
 
             assert!(
-                matches!(
-                    outcome,
-                    SendVerdict::Unconfirmed(_) | SendVerdict::Delivered
-                ),
-                "a real member's own frame could not get through while the whole inbox was \
+                matches!(outcome, SendVerdict::Delivered),
+                "a real, proven member's own frame was not delivered while the whole inbox was \
                  held: {outcome:?}"
             );
         });
@@ -1841,9 +1850,15 @@ mod tests {
                 consts::UNPROVEN_CONNECTION_CAP
             );
 
+            // Review round 4, G5: a real member proves itself with its own connection proof
+            // (`connection_proof_sender`), the same as every proven member elsewhere in this
+            // file — not left with none at all, which made bob himself an unproven connection
+            // and let an `Unconfirmed` outcome, indistinguishable from an unproven connection's
+            // own 1-frame cap, pass this test's old assertion.
             let bob = bind().await;
             lookup::add_peer_addr(&lookup::address_book(&bob), server.addr());
             let bob_pool = UnicastPool::new(bob.clone(), true);
+            bob_pool.set_connection_proof(connection_proof_sender(mesh.clone(), None, bob.id()));
             bob_pool
                 .warm_or_dial(server.id())
                 .await
@@ -1865,12 +1880,9 @@ mod tests {
             }
 
             assert!(
-                matches!(
-                    outcome,
-                    SendVerdict::Unconfirmed(_) | SendVerdict::Delivered
-                ),
-                "a real member's connection could not get in, or its frame through, while \
-                 the unproven pool was held at its cap by endpoints with no mesh value: {outcome:?}"
+                matches!(outcome, SendVerdict::Delivered),
+                "a real, proven member's frame was not delivered while the unproven pool was \
+                 held at its cap by endpoints with no mesh value: {outcome:?}"
             );
         });
     }
