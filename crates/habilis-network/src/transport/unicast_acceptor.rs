@@ -741,6 +741,11 @@ mod tests {
 
     /// A frame by hand, up to `HELD`: the length and the frame, and the byte of the receiver. The
     /// stream is not committed. `None` if the receiver did not say `HELD`.
+    ///
+    /// Review round 6, K3: the wait for `HELD` has its own 10 s timeout. With no bound, a
+    /// mutation that drops the acceptor's `HELD` reply (for example, removing its own read of
+    /// the reserved place) hangs this call, and every test built on it, for the full default
+    /// test harness timeout (900 s) instead of panicking with a cause.
     async fn hold_by_hand(
         connection: &Connection,
         bytes: &[u8],
@@ -750,7 +755,10 @@ mod tests {
         stream.write_all(&length.to_be_bytes()).await.ok()?;
         stream.write_all(bytes).await.ok()?;
         let mut byte = [0u8; 1];
-        held.read_exact(&mut byte).await.ok()?;
+        time::timeout(Duration::from_secs(10), held.read_exact(&mut byte))
+            .await
+            .unwrap_or_else(|_| panic!("the receiver never answered HELD within 10 s"))
+            .ok()?;
         (byte[0] == HELD).then_some((stream, held))
     }
 
