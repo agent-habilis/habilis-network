@@ -101,7 +101,7 @@ fn run_child(dir: &Path) {
             let config = setup_mesh(kind, params)
                 .await
                 .expect("the setup of the mesh");
-            let ended = run(config, SignalAtStateFile, None, None).await;
+            let ended = Box::pin(run(config, SignalAtStateFile, None, None)).await;
             println!("RUN_RETURNED {ended:?}");
         },
     );
