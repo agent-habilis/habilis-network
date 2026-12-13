@@ -11,7 +11,7 @@ use iroh_gossip::Gossip;
 
 use super::state::{
     EventLoopState, GossipMsgs, IdleCounters, SocketBytes, WireOut, by_arrival, by_class,
-    by_variant, gossip_msgs_delta, socket_delta,
+    gossip_msgs_delta, socket_delta,
 };
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::util::clock::{Instant, millis_saturating};
@@ -363,13 +363,7 @@ fn log_wire_census(
         idle_net_relay_removed = socket.relay_paths_removed,
         idle_net_custom_added = socket.custom_paths_added,
         idle_net_custom_removed = socket.custom_paths_removed,
-        // The messages of the iroh-gossip protocol, by variant: the number and the bytes of what the
-        // actor wrote and read, with the 4 bytes of length prefix of each. `gossip` carries our
-        // frames; the others are the membership and the control of the broadcast layer.
-        idle_gm_nout = %by_variant(&msgs.sent),
-        idle_gm_bout = %by_variant(&msgs.sent_bytes),
-        idle_gm_nin = %by_variant(&msgs.recv),
-        idle_gm_bin = %by_variant(&msgs.recv_bytes),
+        // The bytes of the iroh-gossip messages. Data carries our frames.
         idle_gm_ctrl_out = msgs.ctrl_out,
         idle_gm_data_out = msgs.data_out,
         idle_gm_ctrl_in = msgs.ctrl_in,

@@ -1,32 +1,12 @@
-//! The messages of the iroh-gossip protocol, by variant and in bytes, from the metrics of the
-//! gossip actor: the membership layer (`join` to `disconnect`) and the broadcast layer, where
-//! `gossip` carries the payload (our frames) and `ihave`, `graft` and `prune` are control. One size
-//! is the 4 bytes of the length prefix and the encoding of the message. The counters are totals
-//! since the actor started, so the census keeps the last reading and reports the difference.
+//! The bytes of the iroh-gossip messages, control and data, from the metrics of the gossip actor.
+//! The counters are totals since the actor started, so the census keeps the last reading and
+//! reports the difference.
 
 use iroh_gossip::Metrics;
-
-/// The variants, in the order of the arrays below.
-const VARIANTS: [&str; 10] = [
-    "join",
-    "forward_join",
-    "shuffle",
-    "shuffle_reply",
-    "neighbor",
-    "disconnect",
-    "gossip",
-    "ihave",
-    "graft",
-    "prune",
-];
 
 /// The gossip messages at one moment, or the difference of two readings.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct GossipMsgs {
-    pub(crate) sent: [u64; 10],
-    pub(crate) sent_bytes: [u64; 10],
-    pub(crate) recv: [u64; 10],
-    pub(crate) recv_bytes: [u64; 10],
     /// The bytes of the control and of the data messages, in and out.
     pub(crate) ctrl_out: u64,
     pub(crate) data_out: u64,
@@ -37,53 +17,22 @@ pub(crate) struct GossipMsgs {
 impl GossipMsgs {
     /// The counters of `metrics` now.
     pub(crate) fn read(metrics: &Metrics) -> Self {
-        // One assignment per counter, in the order of `VARIANTS`: an array literal of `get` calls
-        // reads as one long chain.
-        let mut msgs = Self {
+        Self {
             ctrl_out: metrics.msgs_ctrl_sent_size.get(),
             data_out: metrics.msgs_data_sent_size.get(),
             ctrl_in: metrics.msgs_ctrl_recv_size.get(),
-            ..Self::default()
-        };
-        msgs.data_in = metrics.msgs_data_recv_size.get();
-        // TODO(pure): upstream counts no message variants, so `sent` and `recv` stay 0.
-        msgs
+            data_in: metrics.msgs_data_recv_size.get(),
+        }
     }
 
     /// The counts since `earlier`, field by field. Zero, not a wrap, if a field went back.
     pub(crate) fn since(self, earlier: Self) -> Self {
-        let minus = |current: [u64; 10], previous: [u64; 10]| {
-            let mut out = [0u64; 10];
-            let pairs = current.into_iter().zip(previous);
-            for (slot, (new_count, old_count)) in out.iter_mut().zip(pairs) {
-                *slot = new_count.saturating_sub(old_count);
-            }
-            out
-        };
         Self {
-            sent: minus(self.sent, earlier.sent),
-            sent_bytes: minus(self.sent_bytes, earlier.sent_bytes),
-            recv: minus(self.recv, earlier.recv),
-            recv_bytes: minus(self.recv_bytes, earlier.recv_bytes),
             ctrl_out: self.ctrl_out.saturating_sub(earlier.ctrl_out),
             data_out: self.data_out.saturating_sub(earlier.data_out),
             ctrl_in: self.ctrl_in.saturating_sub(earlier.ctrl_in),
             data_in: self.data_in.saturating_sub(earlier.data_in),
         }
-    }
-}
-
-/// `variant:value` for each variant with a value, joined by `,`, or `-`.
-pub(crate) fn by_variant(values: &[u64; 10]) -> String {
-    let pairs = VARIANTS.iter().zip(values);
-    let named: Vec<String> = pairs
-        .filter(|(_, value)| **value > 0)
-        .map(|(name, value)| format!("{name}:{value}"))
-        .collect();
-    if named.is_empty() {
-        "-".to_owned()
-    } else {
-        named.join(",")
     }
 }
 
@@ -108,43 +57,30 @@ mod tests {
     use n0_future::StreamExt as _;
     use tokio::time;
 
-    use super::{GossipMsgs, by_variant};
+    use super::GossipMsgs;
     use crate::lookup;
 
     #[test]
-    fn the_variants_are_named_and_the_empty_reads_a_dash() {
-        assert_eq!(
-            by_variant(&[0; 10]),
-            "-",
-            "no variant has a count, so the line is a dash"
-        );
-        let mut counts = [0u64; 10];
-        counts[0] = 3;
-        counts[6] = 90;
-        assert_eq!(
-            by_variant(&counts),
-            "join:3,gossip:90",
-            "each variant with a count is named, in the order of VARIANTS"
-        );
-        let mut later = counts;
-        later[6] = 120;
-        let delta = GossipMsgs {
-            sent: later,
+    fn the_difference_of_two_readings_saturates() {
+        let earlier = GossipMsgs {
+            data_out: 90,
+            ctrl_in: 7,
             ..GossipMsgs::default()
-        }
-        .since(GossipMsgs {
-            sent: counts,
+        };
+        let later = GossipMsgs {
+            data_out: 120,
             ..GossipMsgs::default()
-        });
+        };
+        let delta = later.since(earlier);
         assert_eq!(
-            by_variant(&delta.sent),
-            "gossip:30",
-            "the difference, saturating"
+            (delta.data_out, delta.ctrl_in),
+            (30, 0),
+            "no wrap below zero"
         );
     }
 
     /// A broadcast between two real gossip nodes shows in the metrics of both: data messages out
-    /// of the sender and into the receiver, and the join as control messages, by variant.
+    /// of the sender and into the receiver, and the join as control messages.
     #[test]
     fn a_broadcast_between_two_nodes_shows_in_the_message_counters() {
         ::habilis_network_test_tracing::run_multi_thread(
@@ -198,15 +134,10 @@ mod tests {
                 let sent = GossipMsgs::read(go_first.metrics());
                 let got = GossipMsgs::read(go_second.metrics());
                 assert!(
-                    sent.sent[6] >= 1,
-                    "the sender sent a gossip message: {sent:?}"
-                );
-                assert!(
                     sent.data_out >= 304,
                     "its bytes hold the payload: {}",
                     sent.data_out
                 );
-                assert!(got.recv[6] >= 1, "the receiver read it: {got:?}");
                 assert!(
                     got.data_in >= 304,
                     "the data bytes in cover the payload: {}",
