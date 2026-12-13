@@ -1686,10 +1686,11 @@ mod tests {
     }
 
     /// Security assessment E7: [`consts::UNPROVEN_CONNECTION_CAP`] endpoints with no mesh value at
-    /// all, each holding the acceptor's small unproven pool at its cap, must not stop a real
-    /// member's own connection from being accepted and its frame delivered: the pool makes room
-    /// for the newcomer by closing the unproven connection it has held longest, never by refusing
-    /// the newcomer.
+    /// all, each holding as many frames as the acceptor lets it (with no commit), must not stop
+    /// a real member's own connection from being accepted and its frame delivered: the pool
+    /// makes room for the newcomer by closing the unproven connection it has held longest, never
+    /// by refusing the newcomer. On the pre-R1 parent this is red: with no per-connection cap, 16
+    /// unproven connections x up to [`MAX_HELD_FRAMES`] each can fill the whole inbox alone.
     #[test]
     fn e7_16_unproven_connections_do_not_stop_a_member() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -1708,17 +1709,44 @@ mod tests {
                 .spawn();
 
             let mut outsiders = Vec::new();
-            for _ in 0..consts::UNPROVEN_CONNECTION_CAP {
+            let mut held = Vec::new();
+            let mut total_held = 0usize;
+            for outsider_index in 0..consts::UNPROVEN_CONNECTION_CAP {
                 let outsider = bind().await;
                 lookup::add_peer_addr(&lookup::address_book(&outsider), server.addr());
                 let connection = outsider
                     .connect(server.id(), UNICAST_ALPN)
                     .await
                     .expect("the outsider connects with no mesh value at all");
+                let mut held_on_this_connection = 0usize;
+                for frame_index in 0..MAX_HELD_FRAMES {
+                    let body = format!("outsider {outsider_index} frame {frame_index}");
+                    // Past the first frame, the acceptor leaves an unproven connection's extra
+                    // stream pending rather than refusing it at once (it is closed only once
+                    // its grace runs out): a short local timeout stands in for that close, so
+                    // the test does not wait out the real grace on every one of 16 connections.
+                    let attempt = hold_by_hand(&connection, body.as_bytes());
+                    let held_frame = if held_on_this_connection == 0 {
+                        attempt.await
+                    } else {
+                        time::timeout(Duration::from_millis(200), attempt)
+                            .await
+                            .unwrap_or(None)
+                    };
+                    match held_frame {
+                        Some(both) => {
+                            held.push(both);
+                            held_on_this_connection += 1;
+                        }
+                        None => break,
+                    }
+                }
+                total_held += held_on_this_connection;
                 outsiders.push((outsider, connection));
             }
             println!(
-                "E7 unproven pool: {} connections with no mesh value, at the pool's own cap",
+                "E7 unproven pool: {} connections with no mesh value held {total_held} frame(s) \
+                 in total, with no commit",
                 consts::UNPROVEN_CONNECTION_CAP
             );
 
@@ -1740,6 +1768,7 @@ mod tests {
             router.shutdown().await.expect("shutdown");
             bob.close().await;
             let _ = frames.try_recv();
+            drop(held);
             for (outsider, _connection) in outsiders {
                 outsider.close().await;
             }
