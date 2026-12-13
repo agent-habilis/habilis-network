@@ -16,8 +16,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
+use n0_future::future::poll_once;
+use n0_future::task::JoinSet;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 
 use crate::transport::ceiling::EXTRA_IDLE;
 use crate::util::consts::MAX_MESSAGE_SIZE;
@@ -236,7 +237,7 @@ impl ProtocolHandler for UnicastAcceptor {
         // a frame before the next keeps its order.
         let mut streams: JoinSet<()> = JoinSet::new();
         loop {
-            while streams.try_join_next().is_some() {}
+            while poll_once(streams.join_next()).await.flatten().is_some() {}
             let idle = self.idle_for(connection.remote_id());
             if streams.len() >= MAX_HELD_FRAMES {
                 if n0future_time::timeout(idle, streams.join_next())
