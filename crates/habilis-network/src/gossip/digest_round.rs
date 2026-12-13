@@ -247,9 +247,7 @@ async fn send_kind(
     let Ok(body) = MessageBody::try_new("{}") else {
         return;
     };
-    let frame = Message::new_frame(context.mesh, context.author, kind, body)
-        .mesh_secret(state.frame_mac_key())
-        .sign(&state.identity);
+    let frame = state.sign(Message::new_frame(context.mesh, context.author, kind, body));
     let Ok(bytes) = frame.serialize() else {
         tracing::debug!(target: "habilis_network::gossip", "a digest frame did not serialize, so it is not sent");
         return;
@@ -696,7 +694,7 @@ mod tests {
             keys,
         };
         let signed = Message::new_frame(&mesh, &nickname, pull, MessageBody::from("{}"))
-            .sign(&Identity::generate());
+            .sign(&Identity::generate(), None);
         let frame = signed.serialize();
         assert!(
             frame.is_ok(),

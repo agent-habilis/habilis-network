@@ -26,8 +26,14 @@ pub(crate) struct PresenceEvent<'message> {
 }
 
 /// The `joined` that shows again a session that was shown already, signed by this node as for a departure.
-fn rearrival(key: AuthorKey, nickname: &Nickname, context: &HandlerCtx<'_>) -> NodeEvent {
-    let joined = Message::new_joined(context.mesh, nickname).sign(context.identity);
+fn rearrival(
+    key: AuthorKey,
+    nickname: &Nickname,
+    state: &EventLoopState,
+    context: &HandlerCtx<'_>,
+) -> NodeEvent {
+    let joined =
+        Message::new_joined(context.mesh, nickname).sign(context.identity, state.frame_mac_key());
     NodeEvent::Presence {
         message: Box::new(joined.authored()),
         peer: key,
@@ -42,6 +48,7 @@ fn departure(
     goodbye: &Goodbye<'_>,
     key: AuthorKey,
     departed: &Nickname,
+    state: &EventLoopState,
     context: &HandlerCtx<'_>,
 ) -> NodeEvent {
     if let Goodbye::Signed(message) = goodbye
@@ -53,7 +60,8 @@ fn departure(
             synthetic: false,
         };
     }
-    let left = Message::new_left(context.mesh, departed).sign(context.identity);
+    let left =
+        Message::new_left(context.mesh, departed).sign(context.identity, state.frame_mac_key());
     NodeEvent::Presence {
         message: Box::new(left.authored()),
         peer: key,
@@ -231,7 +239,7 @@ pub(crate) async fn end_session(
     if was_surfaced {
         context
             .sink
-            .emit(departure(&goodbye, key, &departed, context));
+            .emit(departure(&goodbye, key, &departed, state, context));
         tracing::info!(target: "habilis_network::lifecycle", nickname = %departed, "peer left");
     }
     state.write_peer_count();
@@ -256,7 +264,7 @@ pub(crate) fn show_again(
     context: &HandlerCtx<'_>,
 ) {
     if state.surfaced.contains(&key) {
-        context.sink.emit(rearrival(key, nickname, context));
+        context.sink.emit(rearrival(key, nickname, state, context));
     }
 }
 
@@ -490,7 +498,7 @@ mod ask_tests {
 
     /// A `joined` frame that carries no proof, as a session of a free nickname sends it.
     fn joined_of(session: &Identity, nickname: &str) -> Verified {
-        Message::new_joined(&MeshId::from("test"), &nick(nickname)).sign(session)
+        Message::new_joined(&MeshId::from("test"), &nick(nickname)).sign(session, None)
     }
 
     /// A frame from endpoint X is a reason to try the deferred asks at X, and only those: the asks at another

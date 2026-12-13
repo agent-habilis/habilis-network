@@ -252,7 +252,12 @@ mod tests {
                 .own_proof(&nick("alice"), &mesh, 1)
                 .expect("a member key"),
         );
-        receiver.note_joined_proof(&own.sign(&sender.identity), &mesh, &nick("reader"), true);
+        receiver.note_joined_proof(
+            &own.sign(&sender.identity, None),
+            &mesh,
+            &nick("reader"),
+            true,
+        );
         assert!(
             receiver.proofs.proof_of(&key).is_some(),
             "the proof is held"
@@ -266,7 +271,12 @@ mod tests {
                 .own_proof(&nick("alice"), &mesh, 1)
                 .expect("a member key"),
         );
-        other.note_joined_proof(&forged.sign(&sender.identity), &mesh, &nick("reader"), true);
+        other.note_joined_proof(
+            &forged.sign(&sender.identity, None),
+            &mesh,
+            &nick("reader"),
+            true,
+        );
         assert!(
             other.proofs.proof_of(&key).is_none(),
             "a proof of another nickname is not held"
@@ -279,7 +289,7 @@ mod tests {
                 .own_proof(&nick("alice"), &mesh, 1)
                 .expect("a member key"),
         )
-        .sign(&thief.identity);
+        .sign(&thief.identity, None);
         other.note_joined_proof(&stolen, &mesh, &nick("reader"), true);
         assert!(
             other
@@ -288,7 +298,7 @@ mod tests {
                 .is_none(),
             "a proof body of another session, replayed under a new key, is not held"
         );
-        let empty = Message::new_joined(&mesh, &nick("alice")).sign(&sender.identity);
+        let empty = Message::new_joined(&mesh, &nick("alice")).sign(&sender.identity, None);
         other.note_joined_proof(&empty, &mesh, &nick("reader"), true);
         assert!(
             other.proofs.proof_of(&key).is_none(),
@@ -373,7 +383,7 @@ mod tests {
         let mesh = MeshId::from("💬test");
         let me = nick("alice");
         let alive: messages::Verified =
-            Message::new_alive(&mesh, &nick("bob")).sign(&peer.identity);
+            Message::new_alive(&mesh, &nick("bob")).sign(&peer.identity, None);
         assert!(
             state.proof_request_for(&alive, &me, &mesh).is_none(),
             "a stranger gets no request"
@@ -409,7 +419,7 @@ mod tests {
             let name = nick(&format!("peer-{index}"));
             let proof: protocol::identity::IdentityProof =
                 member.prove(&session.author_key(), name.as_ref(), mesh.as_ref(), 1);
-            let joined = Message::new_joined_with_proof(&mesh, &name, &proof).sign(&session);
+            let joined = Message::new_joined_with_proof(&mesh, &name, &proof).sign(&session, None);
             receiver.note_joined_proof(&joined, &mesh, &nick("reader"), true);
             newest = Some(session.author_key());
         }
@@ -474,7 +484,7 @@ mod tests {
             "the nickname alice is bound to the member of the first session"
         );
         let alive_of = |sender: &EventLoopState, name: &str| -> messages::Verified {
-            Message::new_alive(&mesh, &nick(name)).sign(&sender.identity)
+            Message::new_alive(&mesh, &nick(name)).sign(&sender.identity, None)
         };
 
         assert!(
@@ -507,7 +517,7 @@ mod tests {
             receiver.peers.insert(sender.identity.author_key());
             let proof = member.prove(&sender.identity.author_key(), "alice", mesh.as_ref(), run);
             let joined =
-                Message::new_joined_with_proof(&mesh, &shared, &proof).sign(&sender.identity);
+                Message::new_joined_with_proof(&mesh, &shared, &proof).sign(&sender.identity, None);
             receiver.note_joined_proof(&joined, &mesh, &nick("reader"), true);
         }
 
@@ -610,7 +620,8 @@ mod tests {
                 .is_some(),
             "the proof for bob is held"
         );
-        let as_alice: messages::Verified = Message::new_alive(&mesh, &mine).sign(&session.identity);
+        let as_alice: messages::Verified =
+            Message::new_alive(&mesh, &mine).sign(&session.identity, None);
 
         assert!(
             !ours.admits_session(&as_alice, &mine),
@@ -632,12 +643,12 @@ mod tests {
         let (mine, other_name) = (nick("alice"), nick("bob"));
         let proof = member.prove(&session.author_key(), "bob", mesh.as_ref(), 6);
         let for_bob: messages::Verified =
-            Message::new_joined_with_proof(&mesh, &other_name, &proof).sign(&session);
+            Message::new_joined_with_proof(&mesh, &other_name, &proof).sign(&session, None);
         assert!(
             !ours.note_joined_proof(&for_bob, &mesh, &mine, true),
             "a proof of our own member for another nickname is no error"
         );
-        let as_alice: messages::Verified = Message::new_alive(&mesh, &mine).sign(&session);
+        let as_alice: messages::Verified = Message::new_alive(&mesh, &mine).sign(&session, None);
 
         assert_eq!(
             ours.newer_run_of_our_member(&as_alice, &mine),
@@ -656,7 +667,8 @@ mod tests {
         let (shared, joiner_name) = (nick("alice"), nick("bob"));
         joiner.peers.insert(first.identity.author_key());
         joiner.peers.insert(second.identity.author_key());
-        let alive: messages::Verified = Message::new_alive(&mesh, &shared).sign(&first.identity);
+        let alive: messages::Verified =
+            Message::new_alive(&mesh, &shared).sign(&first.identity, None);
 
         let request = joiner
             .proof_request_for(&alive, &joiner_name, &mesh)
@@ -686,7 +698,7 @@ mod tests {
         let (member_name, joiner_name) = (nick("alice"), nick("bob"));
         joiner.peers.insert(member.identity.author_key());
         let alive: messages::Verified =
-            Message::new_alive(&mesh, &member_name).sign(&member.identity);
+            Message::new_alive(&mesh, &member_name).sign(&member.identity, None);
 
         let request = joiner
             .proof_request_for(&alive, &joiner_name, &mesh)
@@ -2486,7 +2498,7 @@ mod tests {
     /// An unsigned chat message carrying `id` — enough to exercise
     /// `mark_seen`, which keys on `dedup_key()` (`SHA-256(pubkey ‖ id)`).
     fn msg_with_id(id: &MessageId) -> messages::Verified {
-        plain_with_id(id).sign(&protocol::Identity::generate())
+        plain_with_id(id).sign(&protocol::Identity::generate(), None)
     }
 
     fn plain_with_id(id: &MessageId) -> Message {
@@ -4469,7 +4481,8 @@ mod tests {
         let session = protocol::identity::Identity::generate();
         let key = session.author_key();
         let proof = member.prove(&key, proved, mesh.as_ref(), 1);
-        let joined = Message::new_joined_with_proof(&mesh, &nick(proved), &proof).sign(&session);
+        let joined =
+            Message::new_joined_with_proof(&mesh, &nick(proved), &proof).sign(&session, None);
         receiver.note_joined_proof(&joined, &mesh, &nick("reader"), claimant_enters);
         receiver.peers.insert(key);
         receiver.names.insert(key, nick(shown));

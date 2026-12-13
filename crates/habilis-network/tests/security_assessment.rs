@@ -132,7 +132,7 @@ async fn outsider_reads_the_mesh_field(mesh: &Mesh) -> (String, String, Vec<u8>)
         None,
         MessageBody::try_new("not for outsiders").expect("body"),
     );
-    let frame = Message::new_app(&mesh_id, &nick("alice"), params).sign(&identity);
+    let frame = Message::new_app(&mesh_id, &nick("alice"), params).sign(&identity, None);
     let bytes = frame.serialize().expect("serialize").into_bytes();
 
     let received = loop {

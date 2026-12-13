@@ -119,7 +119,10 @@ mod tests {
 
     /// The wire bytes of a signed frame.
     fn wire(message: Message, by: &Identity) -> Vec<u8> {
-        let frame = message.sign(by).serialize().expect("a frame serializes");
+        let frame = message
+            .sign(by, None)
+            .serialize()
+            .expect("a frame serializes");
         frame.into_bytes().to_vec()
     }
 

@@ -37,12 +37,12 @@ mod tests {
         let mesh = MeshId::from("test");
         let node = Identity::generate();
         let peer = Identity::generate();
-        let joined = Message::new_joined(&mesh, &testing::nick("bob")).sign(&peer);
+        let joined = Message::new_joined(&mesh, &testing::nick("bob")).sign(&peer, None);
         let NodeEvent::Presence {
             message,
             peer: key,
             synthetic,
-        } = observed::synthetic_arrival(&mesh, &node, &joined)
+        } = observed::synthetic_arrival(&mesh, &node, None, &joined)
         else {
             panic!("a synthetic arrival is a presence");
         };
@@ -144,7 +144,7 @@ mod departed_tests {
                 sink: &sink,
             };
             let stranger = Identity::generate();
-            let left = Message::new_left(&mesh, &nick("stranger")).sign(&stranger);
+            let left = Message::new_left(&mesh, &nick("stranger")).sign(&stranger, None);
             let mut state = fresh_state();
             let mut app = Inert;
             state.retain_refused_endpoint(
@@ -197,7 +197,7 @@ mod departed_tests {
             };
             let who = nick("swift-cedar");
             let first_run = Identity::generate();
-            let left = Message::new_left(&mesh, &who).sign(&first_run);
+            let left = Message::new_left(&mesh, &who).sign(&first_run, None);
             let mut state = fresh_state();
             let mut app = Inert;
 
@@ -279,7 +279,7 @@ mod departed_tests {
             state.names.insert(leaver.author_key(), who.clone());
             state.peers.insert(leaver.author_key());
             state.surfaced.insert(leaver.author_key());
-            let left = Message::new_left(&mesh, &who).sign(&leaver);
+            let left = Message::new_left(&mesh, &who).sign(&leaver, None);
             let update = membership_update::compute_for(&left, &state);
             handle_presence(
                 PresenceEvent {
@@ -339,7 +339,7 @@ mod departed_tests {
                     stranger = Identity::generate();
                     (&stranger, nick("passer-by"))
                 };
-                let left = Message::new_left(&mesh, &name).sign(key);
+                let left = Message::new_left(&mesh, &name).sign(key, None);
                 let update = membership_update::compute_for(&left, &state);
                 handle_presence(
                     PresenceEvent {
@@ -426,7 +426,7 @@ mod departed_tests {
             state.peers.insert(run.author_key());
 
             // The frame names another nickname than the one the roster holds for the key.
-            let left = Message::new_left(&mesh, &nick("lost-heron")).sign(&run);
+            let left = Message::new_left(&mesh, &nick("lost-heron")).sign(&run, None);
             let update = membership_update::compute_for(&left, &state);
             let mut app = Recorder(Vec::new());
             handle_presence(
@@ -516,7 +516,7 @@ mod departed_tests {
             state.names.insert(run.author_key(), hidden.clone());
             state.peers.insert(run.author_key());
 
-            let left = Message::new_left(&mesh, &hidden).sign(&run);
+            let left = Message::new_left(&mesh, &hidden).sign(&run, None);
             let observed = observe(&left, &mut state, &context);
             let mut app = Recorder(Vec::new());
             handle_presence(
@@ -576,7 +576,7 @@ mod departed_tests {
             state.peers.insert(run.author_key());
             state.surfaced.insert(run.author_key());
 
-            let left = Message::new_left(&mesh, &nick("lost-heron")).sign(&run);
+            let left = Message::new_left(&mesh, &nick("lost-heron")).sign(&run, None);
             let observed = observe(&left, &mut state, &context);
             let mut app = Recorder(Vec::new());
             handle_presence(
@@ -644,7 +644,7 @@ mod departed_tests {
                 state.peers.insert(key);
             }
 
-            let left = Message::new_left(&mesh, &nick("lost-heron")).sign(&first_run);
+            let left = Message::new_left(&mesh, &nick("lost-heron")).sign(&first_run, None);
             let update = membership_update::compute_for(&left, &state);
             let mut app = Recorder(Vec::new());
             handle_presence(
@@ -706,7 +706,7 @@ mod departed_tests {
             state.unicast_pool.note_addr(&address);
             state.bind_peer_endpoint(lapsed.author_key(), recorded.clone(), address);
 
-            let left = Message::new_left(&mesh, &recorded).sign(&lapsed);
+            let left = Message::new_left(&mesh, &recorded).sign(&lapsed, None);
             let observed = observe(&left, &mut state, &context);
             handle_presence(
                 PresenceEvent {
@@ -784,7 +784,7 @@ mod departed_tests {
                 "the key is outside the roster"
             );
 
-            let left = Message::new_left(&mesh, &nick("swift-cedar")).sign(&stranger);
+            let left = Message::new_left(&mesh, &nick("swift-cedar")).sign(&stranger, None);
             let observed = observe(&left, &mut state, &context);
             handle_presence(
                 PresenceEvent {
@@ -847,7 +847,7 @@ mod departed_tests {
                 "no nickname binds the endpoint, so the key owns no hint"
             );
 
-            let left = Message::new_left(&mesh, &nick("swift-cedar")).sign(&rival);
+            let left = Message::new_left(&mesh, &nick("swift-cedar")).sign(&rival, None);
             let observed = observe(&left, &mut state, &context);
             handle_presence(
                 PresenceEvent {
@@ -916,7 +916,7 @@ mod departed_tests {
                 state.unicast_pool.note_dial_failure(used).await;
             }
 
-            let left = Message::new_left(&mesh, &nick("calm-otter")).sign(&renamed);
+            let left = Message::new_left(&mesh, &nick("calm-otter")).sign(&renamed, None);
             let observed = observe(&left, &mut state, &context);
             handle_presence(
                 PresenceEvent {
@@ -976,7 +976,7 @@ mod departed_tests {
             state.names.insert(second_key, who.clone());
             state.quiet.insert(second_key);
 
-            let replay = Message::new_left(&mesh, &who).sign(&first_run);
+            let replay = Message::new_left(&mesh, &who).sign(&first_run, None);
             let observed = observe(&replay, &mut state, &context);
             assert!(observed.update.stale, "a copy of a goodbye is not stale");
             assert!(
@@ -1022,7 +1022,7 @@ mod departed_tests {
             let mut state = fresh_state();
             state.note_left(departed.author_key());
 
-            let replay = Message::new_joined(&mesh, &who).sign(&departed);
+            let replay = Message::new_joined(&mesh, &who).sign(&departed, None);
             let observed = observe(&replay, &mut state, &context);
             assert!(
                 observed.update.stale,

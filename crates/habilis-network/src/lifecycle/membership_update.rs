@@ -828,7 +828,7 @@ mod tests {
     fn live_frame(who: &Nickname, by: &Identity, at: UnixSecs) -> Verified {
         let mut message = Message::new_alive(&MeshId::from("test"), who);
         message.timestamp = at;
-        message.sign(by)
+        message.sign(by, None)
     }
 
     /// The clock of a peer stepped back (a laptop woke, a clock was set right): the newest stamp on
@@ -972,7 +972,7 @@ mod tests {
             let mut card =
                 Message::new_peer_info(&MeshId::from("test"), who, MessageBody::from("{}"));
             card.timestamp = UnixSecs::now() + Duration::from_secs(index * 20);
-            card.sign(&by)
+            card.sign(&by, None)
         });
         assert!(!returned, "a run of durable frames returned a quiet peer");
     }
@@ -1066,7 +1066,7 @@ mod tests {
             for stamp in [UnixSecs::from(990), at, UnixSecs::from(1_001)] {
                 let mut message = Message::new_frame(&mesh, &who, kind.clone(), "".into());
                 message.timestamp = stamp;
-                frames.push((kind.clone(), stamp, message.sign(&leaver)));
+                frames.push((kind.clone(), stamp, message.sign(&leaver, None)));
             }
         }
         for (kind, stamp, frame) in frames {
@@ -1091,7 +1091,7 @@ mod tests {
 
         let mut joined = Message::new_joined(&mesh, &who);
         joined.timestamp = at;
-        let update = compute_for(&joined.sign(&Identity::generate()), &state);
+        let update = compute_for(&joined.sign(&Identity::generate(), None), &state);
         assert!(
             !update.stale && update.joined_new,
             "a new key in the second of an old goodbye is an arrival: {update:?}"
@@ -1107,7 +1107,7 @@ mod tests {
         let who = nick("swift-cedar");
         let leaver = Identity::generate();
         let mut state = fresh_state();
-        let left = Message::new_left(&mesh, &who).sign(&leaver);
+        let left = Message::new_left(&mesh, &who).sign(&leaver, None);
         assert!(
             !compute_for(&left, &state).stale,
             "the first goodbye of a key is not stale"
@@ -1130,11 +1130,11 @@ mod tests {
         let mut state = fresh_state();
         state.note_left(leaver.author_key());
 
-        let replay = Message::new_joined(&mesh, &who).sign(&leaver);
+        let replay = Message::new_joined(&mesh, &who).sign(&leaver, None);
         let update = compute_for(&replay, &state);
         assert!(update.stale && !update.joined_new, "a replay of the leaver");
 
-        let newcomer = Message::new_joined(&mesh, &who).sign(&Identity::generate());
+        let newcomer = Message::new_joined(&mesh, &who).sign(&Identity::generate(), None);
         let arrival = compute_for(&newcomer, &state);
         assert!(
             !arrival.stale && arrival.joined_new,

@@ -1865,7 +1865,7 @@ mod tests {
                 MessageBody::try_new(text).expect("body"),
             ),
         )
-        .sign(&Identity::generate())
+        .sign(&Identity::generate(), None)
         .wire_len()
     }
 
@@ -2200,7 +2200,7 @@ mod tests {
                     MessageBody::from(text),
                 );
                 Message::new_app(&MeshId::from("test"), &Nickname::from("alice"), params)
-                    .sign(&sender)
+                    .sign(&sender, None)
             };
             let other = test_key("twin#other");
 
@@ -2249,7 +2249,7 @@ mod tests {
                 MessageBody::from("from a refused session"),
             );
             let frame = Message::new_app(&MeshId::from("test"), &Nickname::from("alice"), params)
-                .sign(&Identity::generate());
+                .sign(&Identity::generate(), None);
 
             let retain = app
                 .on_app_frame(
@@ -2293,7 +2293,7 @@ mod tests {
                     None,
                     MessageBody::from("hello"),
                 );
-                let frame = Message::new_app(&mesh, &nickname, params).sign(twin);
+                let frame = Message::new_app(&mesh, &nickname, params).sign(twin, None);
                 app.on_app_frame(
                     InboundApp {
                         message: &frame.authored(),

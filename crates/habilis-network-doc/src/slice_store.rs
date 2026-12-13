@@ -107,7 +107,7 @@ fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
     let Ok(body) = MessageBody::try_new("{}") else {
         return usize::MAX;
     };
-    let signed = Message::new_frame(mesh, nickname, kind, body).sign(&Identity::generate());
+    let signed = Message::new_frame(mesh, nickname, kind, body).sign(&Identity::generate(), None);
     signed
         .serialize()
         .map_or(usize::MAX, |frame| frame.into_bytes().len())
@@ -160,7 +160,7 @@ pub fn frame_overhead(channel: Channel, mesh: &MeshId, nickname: &Nickname) -> u
         return usize::MAX;
     };
     let Ok(frame) = Message::new_channel_event(mesh, nickname, body, channel)
-        .sign(&Identity::generate())
+        .sign(&Identity::generate(), None)
         .serialize()
     else {
         tracing::error!(target: "habilis_network::gossip", "the frame overhead probe did not serialize its frame");
@@ -3531,7 +3531,7 @@ mod tests {
             };
             let body = MessageBody::try_new("{}").expect("a body");
             let signed =
-                Message::new_frame(&mesh, &nickname, kind, body).sign(&Identity::generate());
+                Message::new_frame(&mesh, &nickname, kind, body).sign(&Identity::generate(), None);
             let wire = signed.serialize().expect("a worst-shape page serializes");
             let frame_len = wire.as_bytes().len();
             assert!(
@@ -3580,7 +3580,7 @@ mod tests {
             let draft = draft_of(low).expect("a draft fits at some length");
             let signed =
                 Message::new_channel_event(&mesh, &nickname, draft.body().clone(), channel)
-                    .sign(&Identity::generate());
+                    .sign(&Identity::generate(), None);
             let frame = signed.serialize();
             assert!(
                 frame.is_ok(),

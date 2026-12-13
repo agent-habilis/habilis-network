@@ -2801,6 +2801,21 @@ impl EventLoopState {
         &self.identity
     }
 
+    /// Sign `message` with this session's own identity, binding its mesh proof to this mesh's
+    /// password (`Self::frame_mac_key`, `None` with no password) so the two can never come apart.
+    /// The convenience for a call site that signs as this state's own identity; a call site that
+    /// signs as `context.identity` instead (most of the daemon, since `HandlerCtx` carries the
+    /// session's identity separately from `EventLoopState`) calls `Message::sign` directly with
+    /// `state.frame_mac_key()`. Review round 2, R4 found 12 of 15 production call sites that
+    /// built a frame with `Message::sign` and never threaded the secret through at all: an
+    /// optional builder step a call site can skip compiles clean and fails silently on every
+    /// receiver's gate. `Message::sign` now takes the secret as a required parameter instead, so
+    /// every call site, this one included, must decide it.
+    #[must_use]
+    pub(crate) fn sign(&self, message: Message) -> Verified {
+        message.sign(&self.identity, self.frame_mac_key())
+    }
+
     /// The address book of the member endpoint: one per endpoint, made by
     /// `lookup::address_book`. Write to it with `add_peer_addr`.
     #[must_use]
@@ -3311,7 +3326,7 @@ impl EventLoopState {
             Some(proof) => Message::new_joined_with_proof(mesh, nickname, &proof),
             None => Message::new_joined(mesh, nickname),
         };
-        joined.sign(&self.identity)
+        self.sign(joined)
     }
 
     /// The request to send for an `alive` frame whose session this node holds no proof for. It asks
@@ -3339,7 +3354,7 @@ impl EventLoopState {
     ) -> Verified {
         #[cfg(test)]
         self.proof_requests_signed.fetch_add(1, Ordering::Relaxed);
-        Message::new_proof_request(mesh, own, *session).sign(&self.identity)
+        self.sign(Message::new_proof_request(mesh, own, *session))
     }
 
     /// Whether a frame of a session that this node holds no proof for asks for one now: the session is in
@@ -3440,7 +3455,7 @@ impl EventLoopState {
             return Some(held.clone());
         }
         let proof = self.own_proof(own, mesh, self.run)?;
-        let frame = Message::new_joined_with_proof(mesh, own, &proof).sign(&self.identity);
+        let frame = self.sign(Message::new_joined_with_proof(mesh, own, &proof));
         self.own_answer = Some(frame.clone());
         Some(frame)
     }
@@ -3668,7 +3683,7 @@ mod slice_surface_tests {
             .prepare_local(Channel::Meta, &own, value, now)
             .expect("a draft that fits");
         let frame = Message::new_channel_event(&mesh, &alice, draft.body().clone(), Channel::Meta)
-            .sign(&identity);
+            .sign(&identity, None);
         docs.commit_local(Channel::Meta, draft, &frame, now)
             .expect("the sealed slice is committed");
 

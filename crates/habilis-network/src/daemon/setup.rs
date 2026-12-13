@@ -3683,7 +3683,8 @@ mod tests {
                 let body =
                     MessageBody::try_new(&format!(r#"{{"version":{version},"value":{{}}}}"#))
                         .expect("a slice body");
-                Message::new_channel_event(&mesh, &author, body, Channel::State).sign(&keys.session)
+                Message::new_channel_event(&mesh, &author, body, Channel::State)
+                    .sign(&keys.session, None)
             };
             let before = write(
                 &super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"),

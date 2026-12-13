@@ -848,8 +848,11 @@ async fn advertise_links(
     };
     state.idle.broadcasts += 1;
     // The next tick's vector replaces this one, so nothing is kept of it.
-    let vector_msg =
-        protocol::Message::new_link_state(context.mesh, context.author, body).sign(&state.identity);
+    let vector_msg = state.sign(protocol::Message::new_link_state(
+        context.mesh,
+        context.author,
+        body,
+    ));
     gossip::broadcast_msg(context.sender, &vector_msg).await;
     // The vector that this node just sent is what a peer that turned our offer away lacked: the
     // wait that its turn-aways earned ends, and the underlay offers again at once. One offer per
@@ -3329,7 +3332,7 @@ mod rung_arm_tests {
             let mut app = InertApp;
 
             let joined_once = |name: &'static str| {
-                Message::new_joined(&mesh, &nick(name)).sign(&Identity::generate())
+                Message::new_joined(&mesh, &nick(name)).sign(&Identity::generate(), None)
             };
             let joined_a = joined_once("swift-cedar");
             let observed_a = observe(&joined_a, &mut state, &context);

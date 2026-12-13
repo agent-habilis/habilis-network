@@ -68,12 +68,6 @@ pub struct Message {
     /// method (`shard`, `id`, …) has run. Never serialized, and `None` once consumed or on a
     /// message read from the wire (nothing there needs to compute a proof of its own).
     pub(crate) proof_mesh: Option<MeshId>,
-    /// The mesh's password-derived secret, for [`Self::mesh_proof`] on a password mesh (review
-    /// round 2, R4): the id's text alone, which a directory listing publishes, must not be
-    /// enough to build a proof the receive gate accepts. Set by [`Self::mesh_secret`]; `None`
-    /// (the default) keeps [`MeshProof::compute`]'s id-only derivation, correct for a mesh with
-    /// no password. Never serialized, consumed by [`Self::sign`] alongside [`Self::proof_mesh`].
-    pub(crate) proof_secret: Option<SymmetricKey>,
     /// Extension escape hatch. Add experimental fields here; stable fields get promoted to top-level.
     pub ext: serde_json::Value,
 }
@@ -92,7 +86,6 @@ impl Message {
             shard: None,
             mesh_proof: MeshProof::ZERO,
             proof_mesh: Some(mesh.clone()),
-            proof_secret: None,
             ext: default_ext(),
         }
     }
@@ -384,15 +377,6 @@ impl Message {
         self
     }
 
-    /// Give [`Self::sign`] the mesh's password-derived secret, so [`Self::mesh_proof`] binds
-    /// the password a holder of the public id alone does not have (review round 2, R4). Omit
-    /// (or pass `None`) on a mesh with no password, where the id-only proof stays correct.
-    #[must_use]
-    pub fn mesh_secret(mut self, secret: Option<&SymmetricKey>) -> Self {
-        self.proof_secret = secret.cloned();
-        self
-    }
-
     /// The serialized wire size **without** the `MAX_MESSAGE_SIZE` gate, for
     /// deciding how to split a body. `serialize` is the gated counterpart.
     #[must_use]
@@ -403,18 +387,24 @@ impl Message {
     /// Sign this message with `identity` and return it as a [`Verified`], the proof that its
     /// signature covers these exact bytes. The key is part of the signed bytes, so they are
     /// computed with the key and before the signature exists; consuming-builder style so it composes
-    /// in the construction expression (`Message::new_app(..).sign(&id)`).
+    /// in the construction expression (`Message::new_app(..).sign(&id, mesh_secret)`).
+    ///
+    /// `mesh_secret` is the mesh's password-derived secret (review round 2, R4), a required
+    /// parameter rather than an optional builder step: an optional step that a production frame
+    /// path forgot to call compiled and shipped silently (12 of 15 sites, caught only once a
+    /// password-mesh loopback test was run end to end). Pass `None` on a mesh with no password,
+    /// where `MeshProof::compute`'s id-only derivation is correct; a mesh with a password must
+    /// pass `Some`, or every peer's receive gate rejects the frame.
     ///
     /// Also computes [`Self::mesh_proof`] from `Self::proof_mesh`, over these same canonical
     /// bytes — the last step before signing, after every other builder method has run, so the
     /// proof covers the message's *final* content.
     #[must_use]
-    pub fn sign(mut self, identity: &Identity) -> Verified {
+    pub fn sign(mut self, identity: &Identity, mesh_secret: Option<&SymmetricKey>) -> Verified {
         let key = identity.author_key();
         let canonical = self.canonical_with_key(Some(&key));
         if let Some(mesh) = self.proof_mesh.take() {
-            let secret = self.proof_secret.take();
-            self.mesh_proof = MeshProof::compute(&mesh, secret.as_ref(), &canonical);
+            self.mesh_proof = MeshProof::compute(&mesh, mesh_secret, &canonical);
         }
         let signature = identity.sign(&canonical);
         self.signer = Some(Signer::new(key, signature));
@@ -531,7 +521,6 @@ impl Message {
             shard: None,
             mesh_proof: MeshProof::ZERO,
             proof_mesh: Some(mesh_id),
-            proof_secret: None,
             ext: serde_json::json!({}),
         }
     }

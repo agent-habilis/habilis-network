@@ -1905,8 +1905,8 @@ mod tests {
                 None,
                 MessageBody::from("a member's own frame"),
             );
-            let frame =
-                Message::new_app(&mesh, &Nickname::from("member"), params).sign(&member_identity);
+            let frame = Message::new_app(&mesh, &Nickname::from("member"), params)
+                .sign(&member_identity, None);
             let bytes = frame.serialize().expect("serialize").into_bytes();
 
             let outsider = bind().await;

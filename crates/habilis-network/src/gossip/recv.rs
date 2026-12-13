@@ -881,11 +881,7 @@ fn page_request_answer(
     let Ok(body) = MessageBody::try_new("{}") else {
         return None;
     };
-    Some(
-        Message::new_frame(mesh, own, kind, body)
-            .mesh_secret(state.frame_mac_key())
-            .sign(&state.identity),
-    )
+    Some(state.sign(Message::new_frame(mesh, own, kind, body)))
 }
 
 /// Sends the slice frames that answer a pull, on the connection that the pull came on.
@@ -1424,8 +1420,8 @@ fn pong_for(
     context: &HandlerCtx<'_>,
 ) -> (Verified, Option<iroh::EndpointId>) {
     let signer = request.key();
-    let answer =
-        Message::new_pong(context.mesh, context.author, signer, &request.id).sign(context.identity);
+    let answer = Message::new_pong(context.mesh, context.author, signer, &request.id)
+        .sign(context.identity, state.frame_mac_key());
     let proofs = &state.proven_endpoints;
     let target: Option<iroh::EndpointId> = proofs
         .trusted(&signer)
@@ -2521,7 +2517,7 @@ mod first_contact_tests {
                     MessageBody::from(body.as_str()),
                     Channel::Meta,
                 )
-                .sign(&session)
+                .sign(&session, None)
             };
             let mut state = fresh_state();
             state.peers.insert(key);
@@ -2538,7 +2534,7 @@ mod first_contact_tests {
                 .docs
                 .hold(Channel::Meta, &slice(1), now)
                 .expect("the pending set takes version 1");
-            let signed = Message::new_alive(&node.mesh, &nick("writer")).sign(&session);
+            let signed = Message::new_alive(&node.mesh, &nick("writer")).sign(&session, None);
             let alive = signed.serialize().expect("serialize").into_bytes();
             let shape = FrameShape::of(&alive);
             state.idle.wire_in.note_received(&shape);
@@ -2689,7 +2685,7 @@ mod first_contact_tests {
                     ),
                 );
                 message.shard = Some(Shard::new(group.clone(), 2).index(index));
-                message.sign(&author)
+                message.sign(&author, None)
             };
             let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
             let cut = |text: &str| {
@@ -2793,7 +2789,7 @@ mod first_contact_tests {
                 bob,
                 &protocol::MessageId::random(),
             )
-            .sign(&Identity::generate());
+            .sign(&Identity::generate(), None);
 
             let mut told = tell_the_loop_of(&mut state);
             let sent = ops::send_app(&mut state, &context, frame).await;
@@ -2843,7 +2839,7 @@ mod first_contact_tests {
                     bob,
                     &protocol::MessageId::random(),
                 )
-                .sign(&Identity::generate())
+                .sign(&Identity::generate(), None)
             };
 
             let mut told = tell_the_loop_of(&mut state);
@@ -2875,7 +2871,7 @@ mod first_contact_tests {
                     MessageBody::from("hi"),
                 ),
             )
-            .sign(&Identity::generate());
+            .sign(&Identity::generate(), None);
             let buffered = ops::send_app(&mut state, &context, broadcast).await;
             assert!(
                 matches!(buffered, Ok(transport::Delivered::Done)),
@@ -2916,7 +2912,7 @@ mod first_contact_tests {
                     bob,
                     &protocol::MessageId::random(),
                 )
-                .sign(&Identity::generate());
+                .sign(&Identity::generate(), None);
 
                 let mut told = tell_the_loop_of(&mut state);
                 let sent = ops::send_app(&mut state, &context, frame).await;
@@ -2989,7 +2985,7 @@ mod first_contact_tests {
                     test_key("bob"),
                     &protocol::MessageId::random(),
                 )
-                .sign(&Identity::generate());
+                .sign(&Identity::generate(), None);
                 let bytes = frame.serialize().expect("serialize");
 
                 let sent = ops::send_app(&mut state, &context, frame).await;
@@ -3021,7 +3017,8 @@ mod first_contact_tests {
             let context = node.context();
             let mut state = fresh_state();
             state.standing.remove(&Standing::Meshed);
-            let frame = Message::new_joined(&node.mesh, &node.author).sign(&Identity::generate());
+            let frame =
+                Message::new_joined(&node.mesh, &node.author).sign(&Identity::generate(), None);
 
             let sent = ops::send_app(&mut state, &context, frame).await;
             assert!(
@@ -3062,7 +3059,7 @@ mod first_contact_tests {
                 second,
                 &protocol::MessageId::random(),
             )
-            .sign(&Identity::generate());
+            .sign(&Identity::generate(), None);
             let bytes = frame.serialize().expect("serialize");
             let refused = ops::send_app(&mut state, &context, frame.clone()).await;
             assert!(
@@ -3108,7 +3105,7 @@ mod first_contact_tests {
             for to in [second, first] {
                 let frame =
                     Message::new_pong(&node.mesh, &node.author, to, &protocol::MessageId::random())
-                        .sign(&Identity::generate());
+                        .sign(&Identity::generate(), None);
                 let refused = ops::send_app(&mut state, &context, frame).await;
                 assert!(
                     matches!(
@@ -3146,7 +3143,7 @@ mod first_contact_tests {
             state.retain_refused_endpoint(hinted, iroh::EndpointAddr::new(endpoint_id(8)));
             let frame_to = |to: AuthorKey| {
                 Message::new_pong(&node.mesh, &node.author, to, &protocol::MessageId::random())
-                    .sign(&Identity::generate())
+                    .sign(&Identity::generate(), None)
             };
 
             let refused = ops::send_app(&mut state, &context, frame_to(stranger)).await;
@@ -3228,7 +3225,8 @@ mod first_contact_tests {
                 state.standing.contains(&Standing::Meshed),
                 "the gap does not clear meshed"
             );
-            let frame = Message::new_joined(&node.mesh, &node.author).sign(&Identity::generate());
+            let frame =
+                Message::new_joined(&node.mesh, &node.author).sign(&Identity::generate(), None);
             let bytes = frame.serialize().expect("serialize");
             assert!(
                 state.pending_outbound.push((frame, bytes)),
@@ -3295,7 +3293,8 @@ mod first_contact_tests {
             let key = session.author_key();
             state.peers.insert(key);
             state.names.insert(key, nick("alice"));
-            let alive: Verified = Message::new_alive(&node.mesh, &nick("alice")).sign(&session);
+            let alive: Verified =
+                Message::new_alive(&node.mesh, &nick("alice")).sign(&session, None);
 
             lifecycle::ask_for_proof(&alive, &mut state, &context).await;
 
@@ -3398,8 +3397,8 @@ mod first_contact_tests {
             };
 
             for run in &runs {
-                let pong =
-                    Message::new_pong(&node.mesh, &twin, node.our_pubkey, &probe.id).sign(run);
+                let pong = Message::new_pong(&node.mesh, &twin, node.our_pubkey, &probe.id)
+                    .sign(run, None);
                 let flow =
                     dispatch_infra(&pong, true, &update, &mut state, &mut Inert, &context, true)
                         .await;
@@ -3445,7 +3444,7 @@ mod first_contact_tests {
                 |_| true,
             );
 
-            let request = Message::new_ping(&node.mesh, &twin).sign(&second);
+            let request = Message::new_ping(&node.mesh, &twin).sign(&second, None);
 
             let (answer, target) = pong_for(&request, &state, &node.context());
 
@@ -3486,7 +3485,7 @@ mod first_contact_tests {
                 "precondition: strangers pushed the proof of the roster key out of the FIFO"
             );
 
-            let request = Message::new_ping(&node.mesh, &nick("pinger")).sign(&pinger);
+            let request = Message::new_ping(&node.mesh, &nick("pinger")).sign(&pinger, None);
             let (_answer, target) = pong_for(&request, &state, &node.context());
 
             assert_eq!(
@@ -3509,7 +3508,7 @@ mod first_contact_tests {
             state
                 .peer_endpoints
                 .insert(pinger.clone(), iroh::EndpointAddr::new(endpoint_id(21)));
-            let request = Message::new_ping(&node.mesh, &pinger).sign(&Identity::generate());
+            let request = Message::new_ping(&node.mesh, &pinger).sign(&Identity::generate(), None);
 
             let (_answer, target) = pong_for(&request, &state, &node.context());
 
@@ -3585,7 +3584,7 @@ mod first_contact_tests {
                     MessageBody::from("old"),
                 ),
             )
-            .sign(&Identity::generate());
+            .sign(&Identity::generate(), None);
             let text = frame.serialize().expect("serialize").into_bytes();
             let old = String::from_utf8(text.to_vec())
                 .expect("a frame is text")
@@ -3637,8 +3636,8 @@ mod first_contact_tests {
                 let session = Identity::generate();
                 let key = session.author_key();
                 let proof = member.prove(&key, node.author.as_ref(), node.mesh.as_ref(), run);
-                let joined =
-                    Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&session);
+                let joined = Message::new_joined_with_proof(&node.mesh, &node.author, &proof)
+                    .sign(&session, None);
                 let bytes = joined.serialize().expect("serialize").into_bytes();
                 ingest(bytes, &mut state, &mut app, &context).await;
             }
@@ -3688,7 +3687,8 @@ mod first_contact_tests {
             state.linked_endpoints.insert(endpoint);
 
             // the start `joined` of the claimant never came: its `alive` frames do
-            let alive: Verified = Message::new_alive(&node.mesh, &node.author).sign(&claimant);
+            let alive: Verified =
+                Message::new_alive(&node.mesh, &node.author).sign(&claimant, None);
             ingest(
                 alive.serialize().expect("serialize").into_bytes(),
                 &mut state,
@@ -3704,8 +3704,8 @@ mod first_contact_tests {
             );
             let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
             let proof = other_member.prove(&key, name, mesh_text, 1);
-            let answer: Verified =
-                Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&claimant);
+            let answer: Verified = Message::new_joined_with_proof(&node.mesh, &node.author, &proof)
+                .sign(&claimant, None);
             ingest(
                 answer.serialize().expect("serialize").into_bytes(),
                 &mut state,
@@ -3748,7 +3748,7 @@ mod first_contact_tests {
                 use crate::protocol::messages::MessageBody;
                 let body = MessageBody::try_new(&address_json_with_seal(&address).to_string())
                     .expect("an address body");
-                Message::new_peer_info(&node.mesh, &node.author, body).sign(&claimant)
+                Message::new_peer_info(&node.mesh, &node.author, body).sign(&claimant, None)
             };
             let chatter: Verified = Message::new_app(
                 &node.mesh,
@@ -3760,7 +3760,7 @@ mod first_contact_tests {
                     MessageBody::from("hello"),
                 ),
             )
-            .sign(&claimant);
+            .sign(&claimant, None);
 
             for frame in [info, chatter] {
                 ingest(
@@ -3809,7 +3809,7 @@ mod first_contact_tests {
                     MessageBody::from("hostile"),
                 ),
             )
-            .sign(&Identity::generate());
+            .sign(&Identity::generate(), None);
             let wire: Bytes = frame.serialize().expect("serialize").into_bytes();
             let text = String::from_utf8(wire.to_vec()).expect("a frame is text");
             let version = format!(r"\u0007\u001b[31m{}", "x".repeat(500));
@@ -3863,7 +3863,7 @@ mod first_contact_tests {
                     MessageBody::from("cycle"),
                 ),
             )
-            .sign(&Identity::generate());
+            .sign(&Identity::generate(), None);
             let wire: Bytes = frame.serialize().expect("serialize").into_bytes();
             let text = String::from_utf8(wire.to_vec()).expect("a frame is text");
             let cap = tuning::UNSUPPORTED_VERSION_CAP;
@@ -3957,7 +3957,7 @@ mod first_contact_tests {
                     MessageBody::from(r#"{"version":1,"value":{}}"#),
                     Channel::Meta,
                 )
-                .sign(identity);
+                .sign(identity, None);
                 dispatch_channel(
                     ChannelEvent {
                         channel: Channel::Meta,
@@ -4004,7 +4004,7 @@ mod first_contact_tests {
                     MessageBody::from(body.as_str()),
                     Channel::Meta,
                 )
-                .sign(identity);
+                .sign(identity, None);
                 dispatch_channel(
                     ChannelEvent {
                         channel: Channel::Meta,
@@ -4057,7 +4057,7 @@ mod first_contact_tests {
                         .expect("a slice body"),
                     Channel::Meta,
                 )
-                .sign(&identity);
+                .sign(&identity, None);
                 dispatch_channel(
                     ChannelEvent {
                         channel: Channel::Meta,
@@ -4090,7 +4090,7 @@ mod first_contact_tests {
                 .expect("a slice body"),
             Channel::Meta,
         )
-        .sign(identity)
+        .sign(identity, None)
     }
 
     /// A sink that counts the state changes it is told of.
@@ -4259,7 +4259,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&asker)
+            .sign(&asker, None)
             .serialize()
             .expect("a signed pull serializes")
             .into_bytes();
@@ -4302,7 +4302,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&asker)
+            .sign(&asker, None)
             .serialize()
             .expect("a signed page request serializes")
             .into_bytes();
@@ -4344,7 +4344,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&asker)
+            .sign(&asker, None)
             .serialize()
             .expect("a signed pull serializes")
             .into_bytes();
@@ -4386,7 +4386,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&asker)
+            .sign(&asker, None)
             .serialize()
             .expect("a signed page request serializes")
             .into_bytes();
@@ -4429,7 +4429,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&asker)
+            .sign(&asker, None)
             .serialize()
             .expect("a signed page request serializes")
             .into_bytes();
@@ -4472,7 +4472,7 @@ mod first_contact_tests {
                     },
                     MessageBody::from("{}"),
                 )
-                .sign(&signer)
+                .sign(&signer, None)
                 .serialize()
                 .expect("a signed pull serializes")
                 .into_bytes();
@@ -4654,7 +4654,7 @@ mod first_contact_tests {
                 let shown = format!("{kind}");
                 let frame =
                     Message::new_frame(&node.mesh, &nick("alice"), kind, MessageBody::from(""))
-                        .sign(&signer);
+                        .sign(&signer, None);
                 maybe_push_inbound(&context, &frame.authored(), true, None);
                 assert!(
                     pushed.try_recv().is_err(),
@@ -4662,7 +4662,7 @@ mod first_contact_tests {
                 );
             }
 
-            let joined = Message::new_joined(&node.mesh, &nick("alice")).sign(&signer);
+            let joined = Message::new_joined(&node.mesh, &nick("alice")).sign(&signer, None);
             maybe_push_inbound(&context, &joined.authored(), true, None);
             assert!(
                 pushed.try_recv().is_ok(),
@@ -4729,7 +4729,7 @@ mod first_contact_tests {
         ))
         .expect("a slice body");
         Message::new_channel_event(&node.mesh, &nick("twin"), body, channel)
-            .sign(identity)
+            .sign(identity, None)
             .serialize()
             .expect("serialize")
             .into_bytes()
@@ -5165,7 +5165,7 @@ mod first_contact_tests {
             let key = member.author_key();
             state.peers.insert(key);
             let nickname = nick("member");
-            let goodbye = Message::new_left(&node.mesh, &nickname).sign(&member);
+            let goodbye = Message::new_left(&node.mesh, &nickname).sign(&member, None);
             lifecycle::end_session(
                 key,
                 lifecycle::Goodbye::Signed(&goodbye),
@@ -5200,7 +5200,7 @@ mod first_contact_tests {
             let stranger = Identity::generate();
             let key = stranger.author_key();
             let nickname = nick("stranger");
-            let goodbye = Message::new_left(&node.mesh, &nickname).sign(&stranger);
+            let goodbye = Message::new_left(&node.mesh, &nickname).sign(&stranger, None);
             lifecycle::end_session(
                 key,
                 lifecycle::Goodbye::Signed(&goodbye),
@@ -5239,7 +5239,8 @@ mod first_contact_tests {
             &serde_json::json!({"version": version, "value": pointer.to_value()}).to_string(),
         )
         .expect("a slice body");
-        Message::new_channel_event(&node.mesh, &nick("twin"), body, Channel::State).sign(identity)
+        Message::new_channel_event(&node.mesh, &nick("twin"), body, Channel::State)
+            .sign(identity, None)
     }
 
     #[test]
@@ -5408,7 +5409,7 @@ mod first_contact_tests {
             let author = Identity::generate();
             let frames: Vec<Verified> = ["ann", "bob", "cat"]
                 .into_iter()
-                .map(|name| Message::new_joined(&node.mesh, &nick(name)).sign(&author))
+                .map(|name| Message::new_joined(&node.mesh, &nick(name)).sign(&author, None))
                 .collect();
             let (feed_topic, topic_rx) = mpsc::unbounded_channel();
             let events = stream::unfold(topic_rx, |mut rx| async move {
@@ -5735,7 +5736,7 @@ mod first_contact_tests {
                     }
                 }
                 let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-                Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(signed_by)
+                Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(signed_by, None)
             };
 
             let mut state = fresh_state();
@@ -5803,7 +5804,7 @@ mod first_contact_tests {
             json["seal"] =
                 serde_json::Value::String(bs58::encode(bob.seal_public().as_bytes()).into_string());
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-            let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
+            let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob, None);
 
             let mut state = fresh_state();
             super::handle_peer_info(&info, &mut state, &context).await;
@@ -5861,7 +5862,7 @@ mod first_contact_tests {
                 "the premise: the body has no seal"
             );
             let body = MessageBody::try_new(&old.to_string()).expect("an address body");
-            let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
+            let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob, None);
 
             let mut state = fresh_state();
             state.peers.insert(bob_key);
@@ -5910,7 +5911,7 @@ mod first_contact_tests {
                     json["proof"] = serde_json::Value::String(proof.to_owned());
                 }
                 let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-                Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(signed_by)
+                Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(signed_by, None)
             };
             let bobs_proof = proven_endpoints::sign(&bob_endpoint_key, &node.mesh, &bob_signer);
 
@@ -5955,7 +5956,8 @@ mod first_contact_tests {
             let mut state = fresh_state();
             let asker = Identity::generate();
             let to = state.identity.author_key();
-            let request = Message::new_proof_request(&node.mesh, &nick("asker"), to).sign(&asker);
+            let request =
+                Message::new_proof_request(&node.mesh, &nick("asker"), to).sign(&asker, None);
             state.direct.insert(endpoint_id(80), DirectState::Direct);
             state.unicast_arrival = Some(endpoint_id(80));
 
@@ -6047,7 +6049,7 @@ mod first_contact_tests {
                 state.peers.insert(run.author_key());
                 let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint));
                 let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-                let peer_info = Message::new_peer_info(&node.mesh, &twin, body).sign(run);
+                let peer_info = Message::new_peer_info(&node.mesh, &twin, body).sign(run, None);
                 super::handle_peer_info(&peer_info, &mut state, &context).await;
             }
             assert_eq!(
@@ -6091,7 +6093,7 @@ mod first_contact_tests {
             let advertise = |run: &Identity, endpoint| {
                 let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint));
                 let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-                Message::new_peer_info(&node.mesh, &twin, body).sign(run)
+                Message::new_peer_info(&node.mesh, &twin, body).sign(run, None)
             };
             super::handle_peer_info(&advertise(&first, endpoint_id(53)), &mut state, &context)
                 .await;
@@ -6131,7 +6133,7 @@ mod first_contact_tests {
             let mut json = address_json_with_seal(&iroh::EndpointAddr::new(bob_endpoint));
             json["beacon"] = serde_json::Value::Bool(true);
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-            let peer_info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
+            let peer_info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob, None);
 
             let mut state = fresh_state();
             state.peers.insert(bob_signer);
@@ -6174,7 +6176,7 @@ mod first_contact_tests {
             let mut json = address_json_with_seal(&iroh::EndpointAddr::new(bob_endpoint));
             json["proof"] = serde_json::Value::String(proof);
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-            let peer_info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
+            let peer_info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob, None);
 
             let mut state = fresh_state();
             super::handle_peer_info(&peer_info, &mut state, &context).await;
@@ -6241,8 +6243,8 @@ mod first_contact_tests {
             .expect("a vector serializes");
             let signer = Identity::generate();
             state.peers.insert(signer.author_key());
-            let vector =
-                Message::new_link_state(&node.mesh, &nick("alice-aa"), vector_body).sign(&signer);
+            let vector = Message::new_link_state(&node.mesh, &nick("alice-aa"), vector_body)
+                .sign(&signer, None);
             assert!(
                 !super::handle_link_state(&vector, &mut state),
                 "no proof yet: nothing is fed"
@@ -6259,8 +6261,8 @@ mod first_contact_tests {
                 &signer.author_key(),
             ));
             let address_body = MessageBody::try_new(&address.to_string()).expect("an address body");
-            let peer_info =
-                Message::new_peer_info(&node.mesh, &nick("alice-aa"), address_body).sign(&signer);
+            let peer_info = Message::new_peer_info(&node.mesh, &nick("alice-aa"), address_body)
+                .sign(&signer, None);
             super::handle_peer_info(&peer_info, &mut state, &context).await;
             assert_eq!(
                 ours.topology_view().edges.len(),
@@ -6380,7 +6382,7 @@ mod first_contact_tests {
 
         let body = MessageBody::try_new(&address_json_with_seal(address).to_string())
             .expect("an address body");
-        Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(by)
+        Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(by, None)
     }
 
     /// A `PeerInfo` that carries the proof of `signer` for `endpoint_key`, stamped `at`.
@@ -6402,7 +6404,7 @@ mod first_contact_tests {
         let body = MessageBody::try_new(&address.to_string()).expect("an address body");
         let mut message = Message::new_peer_info(&node.mesh, &nick("bob"), body);
         message.timestamp = at;
-        message.sign(signer)
+        message.sign(signer, None)
     }
 
     /// A crash restart keeps the key of the endpoint and makes a new signing key. A `PeerInfo` of
@@ -6694,7 +6696,7 @@ mod first_contact_tests {
             &nick("alice"),
             MessageBody::from("{}"),
         )
-        .sign(&Identity::generate())
+        .sign(&Identity::generate(), None)
         .serialize()
         .expect("serialize");
         let parsed = Message::parse(inbound.as_bytes()).expect("parses");
@@ -6731,7 +6733,7 @@ mod first_contact_tests {
             )
             .expect("an address body");
             let peer_info = Message::new_peer_info(&node.mesh, &nick("lower"), body)
-                .sign(&Identity::generate());
+                .sign(&Identity::generate(), None);
 
             super::handle_peer_info(&peer_info, &mut state, &context).await;
             assert!(
@@ -6780,7 +6782,7 @@ mod first_contact_tests {
             )
             .expect("an address body");
             let peer_info = Message::new_peer_info(&node.mesh, &nick("newcomer"), body)
-                .sign(&Identity::generate());
+                .sign(&Identity::generate(), None);
             let crowd = |state: &mut EventLoopState, members: usize| {
                 for index in 0..members {
                     let id = iroh::SecretKey::generate().public();
@@ -6839,7 +6841,8 @@ mod first_contact_tests {
             let mut peer_info_first = fresh_state();
             let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(7)));
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-            let first = Message::new_peer_info(&node.mesh, &nick("late"), body).sign(&newcomer);
+            let first =
+                Message::new_peer_info(&node.mesh, &nick("late"), body).sign(&newcomer, None);
             ingest(wire(&first), &mut peer_info_first, &mut app, &context).await;
             assert!(
                 peer_info_first.peerinfo_flood.is_some(),
@@ -6853,7 +6856,7 @@ mod first_contact_tests {
                 MessageBody::try_new(r#"{"version":1,"value":{}}"#).expect("a JSON body"),
                 Channel::State,
             )
-            .sign(&newcomer);
+            .sign(&newcomer, None);
             ingest(wire(&change), &mut change_first, &mut app, &context).await;
             assert!(
                 change_first.peerinfo_flood.is_none(),
@@ -6907,7 +6910,7 @@ mod first_contact_tests {
                     ),
                 );
                 message.shard = Some(Shard::new(group.clone(), 2).index(index));
-                message.sign(&author)
+                message.sign(&author, None)
             };
             let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
             // The app and the test share the frames it records.
@@ -6957,7 +6960,7 @@ mod first_contact_tests {
                     ),
                 );
                 message.shard = Some(Shard::new(group.clone(), 2).index(index));
-                message.sign(&author)
+                message.sign(&author, None)
             };
             let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
             let mut app = Inert;
@@ -7002,7 +7005,7 @@ mod first_contact_tests {
                     ),
                 );
                 message.shard = Some(Shard::new(group.clone(), 2).index(index));
-                message.sign(author)
+                message.sign(author, None)
             };
             let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
             // The app and the test share the frames it records.
@@ -7113,8 +7116,8 @@ mod first_contact_tests {
             let (claimant, other_member) = (Identity::generate(), Identity::generate());
             let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
             let proof = other_member.prove(&claimant.author_key(), name, mesh_text, 1);
-            let joined: Verified =
-                Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&claimant);
+            let joined: Verified = Message::new_joined_with_proof(&node.mesh, &node.author, &proof)
+                .sign(&claimant, None);
 
             super::restore_lost_proof(&joined, &mut state, &mut app, &context).await;
             super::restore_lost_proof(&joined, &mut state, &mut app, &context).await;
@@ -7146,7 +7149,8 @@ mod first_contact_tests {
             let mut state = fresh_state();
             let asker = Identity::generate();
             let to = state.identity.author_key();
-            let request = Message::new_proof_request(&node.mesh, &nick("asker"), to).sign(&asker);
+            let request =
+                Message::new_proof_request(&node.mesh, &nick("asker"), to).sign(&asker, None);
             state.direct.insert(endpoint_id(82), DirectState::Direct);
             state.unicast_arrival = Some(endpoint_id(82));
             let gate = state.unicast_pool.hold_next_dial();
@@ -7173,7 +7177,8 @@ mod first_contact_tests {
             let mut state = fresh_state();
             let asker = Identity::generate();
             let to = state.identity.author_key();
-            let request = Message::new_proof_request(&node.mesh, &nick("asker"), to).sign(&asker);
+            let request =
+                Message::new_proof_request(&node.mesh, &nick("asker"), to).sign(&asker, None);
             state.direct.insert(endpoint_id(82), DirectState::Direct);
             state.direct.insert(endpoint_id(83), DirectState::Direct);
             state.retain_refused_endpoint(
@@ -7220,7 +7225,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice)
+            .sign(&alice, None)
             .serialize()
             .expect("a signed root serializes")
             .into_bytes();
@@ -7287,7 +7292,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice);
+            .sign(&alice, None);
             let frame: Bytes = signed
                 .serialize()
                 .expect("a signed page serializes")
@@ -7433,7 +7438,7 @@ mod first_contact_tests {
                 ))
                 .expect("a slice body");
                 Message::new_channel_event(&node.mesh, &nick("alice"), body, Channel::State)
-                    .sign(&alice)
+                    .sign(&alice, None)
                     .serialize()
                     .expect("a signed slice serializes")
                     .into_bytes()
@@ -7467,7 +7472,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice)
+            .sign(&alice, None)
             .serialize()
             .expect("a signed presence serializes")
             .into_bytes();
@@ -7488,7 +7493,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice)
+            .sign(&alice, None)
             .serialize()
             .expect("a signed root serializes")
             .into_bytes();
@@ -7510,7 +7515,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice)
+            .sign(&alice, None)
             .serialize()
             .expect("a signed page serializes")
             .into_bytes();
@@ -7571,7 +7576,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice)
+            .sign(&alice, None)
             .serialize()
             .expect("a signed root serializes")
             .into_bytes();
@@ -7601,7 +7606,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice)
+            .sign(&alice, None)
             .serialize()
             .expect("a signed page serializes")
             .into_bytes();
@@ -7630,7 +7635,7 @@ mod first_contact_tests {
             let body = MessageBody::try_new(r#"{"version":1,"value":{"a":1}}"#).expect("a body");
             let frame: Bytes =
                 Message::new_channel_event(&node.mesh, &nick("alice"), body, Channel::State)
-                    .sign(&alice)
+                    .sign(&alice, None)
                     .serialize()
                     .expect("a signed slice serializes")
                     .into_bytes();
@@ -7663,7 +7668,7 @@ mod first_contact_tests {
             let body = MessageBody::try_new(r#"{"version":1,"value":{"a":1}}"#).expect("a body");
             let frame: Bytes =
                 Message::new_channel_event(&node.mesh, &nick("alice"), body, Channel::State)
-                    .sign(&alice)
+                    .sign(&alice, None)
                     .serialize()
                     .expect("a signed slice serializes")
                     .into_bytes();
@@ -7696,8 +7701,8 @@ mod first_contact_tests {
             state: state.clone(),
             meta: meta.clone(),
         };
-        let signed =
-            Message::new_frame(mesh, &nick("holder"), kind, MessageBody::from("{}")).sign(holder);
+        let signed = Message::new_frame(mesh, &nick("holder"), kind, MessageBody::from("{}"))
+            .sign(holder, None);
         signed
             .serialize()
             .expect("a signed root serializes")
@@ -7711,8 +7716,8 @@ mod first_contact_tests {
             channel: Channel::State,
             page: page.clone(),
         };
-        let signed =
-            Message::new_frame(mesh, &nick("holder"), kind, MessageBody::from("{}")).sign(holder);
+        let signed = Message::new_frame(mesh, &nick("holder"), kind, MessageBody::from("{}"))
+            .sign(holder, None);
         signed
             .serialize()
             .expect("a signed page serializes")
@@ -7750,7 +7755,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice)
+            .sign(&alice, None)
             .serialize()
             .expect("a signed root serializes")
             .into_bytes();
@@ -7854,7 +7859,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&alice)
+            .sign(&alice, None)
             .serialize()
             .expect("a signed root serializes")
             .into_bytes();
@@ -7891,7 +7896,7 @@ mod first_contact_tests {
                 },
                 MessageBody::from("{}"),
             )
-            .sign(&stranger)
+            .sign(&stranger, None)
             .serialize()
             .expect("a signed root serializes")
             .into_bytes();
@@ -7943,7 +7948,7 @@ mod first_contact_tests {
                     },
                     MessageBody::from("{}"),
                 )
-                .sign(&alice);
+                .sign(&alice, None);
                 signed
                     .serialize()
                     .expect("a signed page serializes")
@@ -8039,7 +8044,7 @@ mod link_state_tests {
             state.peers.insert(mallory_id.author_key());
             let message_from = |author: &str, signer: &Identity| {
                 Message::new_link_state(&MeshId::from("test"), &nick(author), body.clone())
-                    .sign(signer)
+                    .sign(signer, None)
             };
 
             super::handle_link_state(&message_from("alice-aa", &alice_id), &mut state);
@@ -8182,7 +8187,7 @@ mod left_tests {
                 external_msg_tx: None,
                 sink: &sink,
             };
-            let message = Message::new_left(&mesh, &leaver).sign(&leaver_run);
+            let message = Message::new_left(&mesh, &leaver).sign(&leaver_run, None);
             let update = MembershipUpdate {
                 returned: false,
                 joined_new: false,
@@ -8371,7 +8376,7 @@ mod parked_link_state_tests {
         handle: &MultihopHandle,
         link: iroh::EndpointId,
     ) -> Verified {
-        vector_message(nickname, handle, vec![(link, 10)]).sign(signer)
+        vector_message(nickname, handle, vec![(link, 10)]).sign(signer, None)
     }
 
     /// Two live keys of one nickname, each with its own origin: the keys, the secret keys of the
@@ -8574,8 +8579,8 @@ mod parked_link_state_tests {
             state.multihop = Some(ours.clone());
 
             let mallory = Identity::generate();
-            let message =
-                vector_message("mallory-mm", &theirs, vec![(bob.public(), 10)]).sign(&mallory);
+            let message = vector_message("mallory-mm", &theirs, vec![(bob.public(), 10)])
+                .sign(&mallory, None);
             super::handle_link_state(&message, &mut state);
             state.note_proven_endpoint(mallory.author_key(), bob.public(), UnixSecs::from(1));
             assert!(
@@ -8602,13 +8607,14 @@ mod parked_link_state_tests {
 
             let signer = Identity::generate();
             state.peers.insert(signer.author_key());
-            let older = vector_message("alice-aa", &theirs, vec![(bob.public(), 10)]).sign(&signer);
+            let older =
+                vector_message("alice-aa", &theirs, vec![(bob.public(), 10)]).sign(&signer, None);
             let newer = vector_message(
                 "alice-aa",
                 &theirs,
                 vec![(bob.public(), 10), (carol.public(), 10)],
             )
-            .sign(&signer);
+            .sign(&signer, None);
             super::handle_link_state(&older, &mut state);
             super::handle_link_state(&newer, &mut state);
             state.note_proven_endpoint(signer.author_key(), alice.public(), UnixSecs::from(1));
@@ -8825,7 +8831,7 @@ mod repeat_tests {
                     MessageBody::from("\"hello\""),
                 ),
             )
-            .sign(&peer);
+            .sign(&peer, None);
             let bytes = chat.serialize().expect("serialize").into_bytes();
             let mut state = fresh_state();
             // Shared with the app, which counts the frames it is handed.
@@ -8883,7 +8889,7 @@ mod repeat_tests {
                     MessageBody::from("\"hello\""),
                 ),
             )
-            .sign(&peer);
+            .sign(&peer, None);
             let bytes = chat.serialize().expect("serialize").into_bytes();
             let mut state = fresh_state();
             // The copy of a frame whose acknowledgement was lost comes on the unicast plane.
@@ -9105,7 +9111,7 @@ mod dedup_counter_tests {
                 MessageBody::from(body.as_str()),
                 Channel::Meta,
             )
-            .sign(&session);
+            .sign(&session, None);
             frame.serialize().expect("serialize").into_bytes()
         };
         let (newer, older) = (slice(2), slice(1));
@@ -9126,7 +9132,7 @@ mod dedup_counter_tests {
 
     /// An alive frame of a session, as the bytes that arrive.
     fn alive_of(session: &Identity, nickname: &str) -> Bytes {
-        let frame = Message::new_alive(&MeshId::from("test"), &nick(nickname)).sign(session);
+        let frame = Message::new_alive(&MeshId::from("test"), &nick(nickname)).sign(session, None);
         frame.serialize().expect("serialize").into_bytes()
     }
 
@@ -9179,7 +9185,7 @@ mod dedup_counter_tests {
         let mut initial = state_with_bound_nickname(&bound, "alice");
         initial.peers.insert(leaver.author_key());
         initial.names.insert(leaver.author_key(), nick("carol"));
-        let left = Message::new_left(&MeshId::from("test"), &nick("alice")).sign(&leaver);
+        let left = Message::new_left(&MeshId::from("test"), &nick("alice")).sign(&leaver, None);
         let frame = left.serialize().expect("serialize").into_bytes();
 
         let reader = reader_with(initial, vec![frame]);
@@ -9206,8 +9212,8 @@ mod dedup_counter_tests {
         let initial = state_with_bound_nickname(&bound, "alice");
         let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(61)));
         let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-        let peer_info =
-            Message::new_peer_info(&MeshId::from("test"), &nick("alice"), body).sign(&intruder);
+        let peer_info = Message::new_peer_info(&MeshId::from("test"), &nick("alice"), body)
+            .sign(&intruder, None);
         let frame = peer_info.serialize().expect("serialize").into_bytes();
 
         let reader = reader_with(initial, vec![frame]);
@@ -9240,8 +9246,8 @@ mod dedup_counter_tests {
         initial.linked_endpoints.insert(endpoint_id(62));
         let json = address_json_with_seal(&address);
         let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-        let peer_info =
-            Message::new_peer_info(&MeshId::from("test"), &nick("carol"), body).sign(&session);
+        let peer_info = Message::new_peer_info(&MeshId::from("test"), &nick("carol"), body)
+            .sign(&session, None);
         let info = peer_info.serialize().expect("serialize").into_bytes();
 
         let reader = reader_with(initial, vec![alive_of(&session, "carol"), info]);
@@ -9263,7 +9269,7 @@ mod dedup_counter_tests {
             run,
         );
         let frame = Message::new_joined_with_proof(&MeshId::from("test"), &nick(nickname), &proof)
-            .sign(session);
+            .sign(session, None);
         frame.serialize().expect("serialize").into_bytes()
     }
 
@@ -9435,7 +9441,7 @@ mod dedup_counter_tests {
         let mut message =
             Message::new_joined_with_proof(&MeshId::from("test"), &nick(nickname), &proof);
         message.timestamp = UnixSecs::from(UnixSecs::now().as_secs() - age_secs);
-        let frame = message.sign(session);
+        let frame = message.sign(session, None);
         frame.serialize().expect("serialize").into_bytes()
     }
 
@@ -9451,7 +9457,7 @@ mod dedup_counter_tests {
         let mut message =
             Message::new_joined_with_proof(&MeshId::from("test"), &nick("alice"), &proof);
         message.timestamp = UnixSecs::from(UnixSecs::now().as_secs() - age_secs);
-        let frame = message.sign(session);
+        let frame = message.sign(session, None);
         frame.serialize().expect("serialize").into_bytes()
     }
 
@@ -9584,7 +9590,7 @@ mod dedup_counter_tests {
         let proof = member.prove(&newer.author_key(), "reader", mesh.as_ref(), 6);
         let mut old = Message::new_joined_with_proof(&mesh, &nick("reader"), &proof);
         old.timestamp = UnixSecs::from(UnixSecs::now().as_secs() - 3 * 86_400);
-        let signed: Verified = old.sign(&newer);
+        let signed: Verified = old.sign(&newer, None);
         let old_answer = signed.serialize().expect("serialize").into_bytes();
         let alive = alive_of(&newer, "reader");
 
@@ -9703,7 +9709,7 @@ mod dedup_counter_tests {
         for index in 0..STEP_BACK_FRAMES {
             let mut alive = Message::new_alive(&MeshId::from("test"), &nick("alice"));
             alive.timestamp = UnixSecs::now() + Duration::from_secs(u64::from(index) * 20);
-            let signed: Verified = alive.sign(&session);
+            let signed: Verified = alive.sign(&session, None);
             let frame = signed.serialize().expect("serialize").into_bytes();
             state = reader_with(state, vec![frame]);
             // the next frame comes one alive interval later on our clock
@@ -9750,7 +9756,8 @@ mod dedup_counter_tests {
             vec![old_joined_run_of(&quiet, &member, 1, 3 * 86_400)],
         );
 
-        let again: Verified = Message::new_alive(&MeshId::from("test"), &nick("alice")).sign(&live);
+        let again: Verified =
+            Message::new_alive(&MeshId::from("test"), &nick("alice")).sign(&live, None);
         assert!(
             after_old.admits_session(&again, &nick("reader")),
             "an old joined of a quiet session bound the nickname: the live session was refused"
@@ -10159,7 +10166,7 @@ mod dedup_counter_tests {
 
     /// A `left` frame of a session, as the bytes that arrive on the gossip plane.
     fn left_of(session: &Identity, nickname: &str) -> Bytes {
-        let frame = Message::new_left(&MeshId::from("test"), &nick(nickname)).sign(session);
+        let frame = Message::new_left(&MeshId::from("test"), &nick(nickname)).sign(session, None);
         frame.serialize().expect("serialize").into_bytes()
     }
 
@@ -10504,8 +10511,8 @@ mod dedup_counter_tests {
         let endpoint = endpoint_id(65);
         let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint));
         let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-        let peer_info =
-            Message::new_peer_info(&MeshId::from("test"), &nick("alice"), body).sign(&session);
+        let peer_info = Message::new_peer_info(&MeshId::from("test"), &nick("alice"), body)
+            .sign(&session, None);
         let info = peer_info.serialize().expect("serialize").into_bytes();
         let frames = || vec![info.clone(), alive_of(&session, "alice")];
 
@@ -10699,7 +10706,8 @@ mod dedup_counter_tests {
             // a run that the member did not sign: the signature of the proof no longer verifies
             proof.run += 1;
         }
-        let frame = Message::new_joined_with_proof(&mesh, &nick("alice"), &proof).sign(session);
+        let frame =
+            Message::new_joined_with_proof(&mesh, &nick("alice"), &proof).sign(session, None);
         let bytes = frame.serialize().expect("serialize").into_bytes();
         (frame, bytes)
     }
@@ -10800,9 +10808,15 @@ mod dedup_counter_tests {
         use crate::gossip::app::{AppClass, InboundApp, NodeApp};
         use crate::gossip::event::{NodeSink, SilentSink};
         use crate::protocol::identity::Identity;
-        use crate::protocol::messages::{AppFrameParams, Authored, MessageBody};
-        use crate::protocol::{AppTag, AuthorKey, MeshId, Message, MessageKind, seal_error};
-        use crate::testing::{address_json_with_seal, endpoint_id, fresh_state, nick};
+        use crate::protocol::messages::{
+            AppFrameParams, Authored, MessageBody, MessageId, Verified,
+        };
+        use crate::protocol::{
+            AppTag, AuthorKey, Channel, MeshId, Message, MessageKind, SymmetricKey, seal_error,
+        };
+        use crate::testing::{
+            address_json_with_seal, endpoint_id, fresh_state, fresh_state_with_mesh_key, nick,
+        };
         use crate::transport::MeshSender;
         use crate::util::tuning;
 
@@ -10889,8 +10903,8 @@ mod dedup_counter_tests {
             body: MessageBody,
         ) -> Bytes {
             let params = AppFrameParams::new(AppTag::try_new(tag).expect("tag"), to, None, body);
-            let frame =
-                Message::new_app(&MeshId::from("test"), &nick(nickname), params).sign(session);
+            let frame = Message::new_app(&MeshId::from("test"), &nick(nickname), params)
+                .sign(session, None);
             frame.serialize().expect("serialize").into_bytes()
         }
 
@@ -11344,7 +11358,7 @@ mod dedup_counter_tests {
                                     signer: &Identity| {
                     let body = MessageBody::try_new(&address_json_with_seal(address).to_string())
                         .expect("an address body");
-                    Message::new_peer_info(&mesh, &nick(nickname), body).sign(signer)
+                    Message::new_peer_info(&mesh, &nick(nickname), body).sign(signer, None)
                 };
 
                 let mut state = fresh_state();
@@ -11400,7 +11414,7 @@ mod dedup_counter_tests {
             );
             let mut frame = Message::new_app(&decoy, &nick("mallory"), params);
             frame.mesh = MeshId::from("test").wire_tag();
-            let signed = frame.sign(&mallory);
+            let signed = frame.sign(&mallory, None);
             let forged = signed.serialize().expect("serialize").into_bytes();
 
             let (_, delivered) = run(
@@ -11419,6 +11433,77 @@ mod dedup_counter_tests {
                 "a frame stamped with the real mesh tag, but signed by an outsider with no \
                  proof of the mesh credential, was delivered to the app"
             );
+        }
+
+        /// R4 redesign: `Message::sign` used to take an optional `mesh_secret(..)` builder step
+        /// that a call site could just never call; review round 2, R4 wired it into 3 of the 15
+        /// production sites that build a frame and left 12 unwired, each failing silently on
+        /// every peer's gate on a password mesh (`own_joined`, `tick_alive`,
+        /// `announce_departure`, `rearrival`, `departure`, `synthetic_arrival`,
+        /// `broadcast_peer_info`, the 2 ping-round sites, `sign_and_commit`, `pong_for`, the
+        /// `link_state` broadcast). `Message::sign` now takes the secret as a required
+        /// parameter, so every `MessageKind` a daemon can sign is exercised here on a mesh with
+        /// a password, read by a peer who holds the same `frame_mac_key`: each must clear the
+        /// mesh-proof gate, the same gate `e6_*` above shows a real outsider's frame does not
+        /// clear.
+        #[test]
+        fn r4_every_frame_kind_a_daemon_signs_clears_the_mesh_proof_gate_on_a_password_mesh() {
+            let shared_key = SymmetricKey::from([9u8; 32]);
+            let mesh = MeshId::from("test");
+            let alice_nick = nick("alice");
+            let alice = fresh_state_with_mesh_key(shared_key.clone());
+            let alice_key = alice.identity.author_key();
+            let proof = alice
+                .own_proof(&alice_nick, &mesh, 1)
+                .expect("fresh_state_with_mesh_key gives a member key");
+            let body = || MessageBody::try_new("{}").expect("a trivial body");
+
+            let joined = alice.sign(Message::new_joined(&mesh, &alice_nick));
+            let alive_frame = alice.sign(Message::new_alive(&mesh, &alice_nick));
+            let left = alice.sign(Message::new_left(&mesh, &alice_nick));
+            let peer_info = alice.sign(Message::new_peer_info(&mesh, &alice_nick, body()));
+            let ping_msg = alice.sign(Message::new_ping(&mesh, &alice_nick));
+            let pong_probe = MessageId::random();
+            let pong_reply = alice.sign(Message::new_pong(
+                &mesh,
+                &alice_nick,
+                alice_key,
+                &pong_probe,
+            ));
+            let proof_request =
+                alice.sign(Message::new_proof_request(&mesh, &alice_nick, alice_key));
+            let proof_answer =
+                alice.sign(Message::new_joined_with_proof(&mesh, &alice_nick, &proof));
+            let state_event =
+                Message::new_channel_event(&mesh, &alice_nick, body(), Channel::State);
+            let state_write = alice.sign(state_event);
+            let link_state = alice.sign(Message::new_link_state(&mesh, &alice_nick, body()));
+            let signed: Vec<(&str, Verified)> = vec![
+                ("joined", joined),
+                ("alive", alive_frame),
+                ("left", left),
+                ("peer_info", peer_info),
+                ("ping", ping_msg),
+                ("pong", pong_reply),
+                ("proof_request", proof_request),
+                ("proof_answer", proof_answer),
+                ("state_write", state_write),
+                ("link_state", link_state),
+            ];
+            let mut kinds: Vec<(&str, Bytes)> = Vec::new();
+            for (label, verified) in signed {
+                let frame = verified.serialize().expect("serialize").into_bytes();
+                kinds.push((label, frame));
+            }
+
+            for (label, frame) in kinds {
+                let bob = fresh_state_with_mesh_key(shared_key.clone());
+                let (_, _delivered) = run(bob, vec![frame], &SilentSink, &[]);
+                // `run` panics on any warning it was not told to expect, so reaching here with no
+                // panic is the proof that this `label` cleared the mesh-proof gate: the test's
+                // whole value is in `run`'s strict unexpected-log check, not an assertion below it.
+                println!("R4 {label}: cleared the mesh-proof gate on a password mesh");
+            }
         }
     }
 }

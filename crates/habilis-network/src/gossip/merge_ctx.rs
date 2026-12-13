@@ -191,8 +191,7 @@ pub fn app_frame<App: NodeApp + ?Sized>(
         Some(_) => {}
     }
     Ok(Message::new_app(context.mesh, context.author, params)
-        .mesh_secret(state.frame_mac_key())
-        .sign(context.identity))
+        .sign(context.identity, state.frame_mac_key()))
 }
 
 /// Seal a whole broadcast body with the mesh key, as [`app_frame`] does for one frame. On a mesh
@@ -303,7 +302,8 @@ pub async fn start_ping_round(
 ) {
     let now = n0future_Instant::now();
     let window = tuning::ping_window();
-    let probe = Message::new_ping(context.mesh, context.author).sign(context.identity);
+    let probe = Message::new_ping(context.mesh, context.author)
+        .sign(context.identity, state.frame_mac_key());
     state.arm_ping_round(PingRound::new(&probe, now, now + window, response));
     broadcast_msg(context.sender, &probe).await;
 }
@@ -311,10 +311,14 @@ pub async fn start_ping_round(
 /// Send the second probe of the round in flight, a fresh ping: a repeat of the first one would be
 /// dropped as a duplicate by gossip and by `ingest`, and would never reach a peer's `auto_pong`.
 pub(crate) async fn send_second_probe(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    if state.ping_round.is_none() {
+        return;
+    }
+    let probe = Message::new_ping(context.mesh, context.author)
+        .sign(context.identity, state.frame_mac_key());
     let Some(round) = state.ping_round.as_mut() else {
         return;
     };
-    let probe = Message::new_ping(context.mesh, context.author).sign(context.identity);
     round
         .probes
         .insert(probe.id.clone(), n0future_Instant::now());
@@ -586,8 +590,12 @@ pub(crate) async fn sign_and_commit(
     draft: habilis_network_doc::LocalDraft,
 ) -> Result<(Verified, WireFrame), transport::SendError> {
     let now = clock::Instant::now();
-    let signed = Message::new_channel_event(mesh, author, draft.body().clone(), channel)
-        .sign(&state.identity);
+    let signed = state.sign(Message::new_channel_event(
+        mesh,
+        author,
+        draft.body().clone(),
+        channel,
+    ));
     // The token that prepare_local spent is not refunded if this serialize fails. The frame_overhead probe keeps
     // a draft at the cap within one frame, so the failure cannot happen for a draft the store took.
     let bytes = signed
@@ -814,7 +822,8 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
         MessageBody::try_new(&addr_data).expect("endpoint address JSON has no control characters");
     broadcast_msg(
         context.sender,
-        &Message::new_peer_info(context.mesh, context.author, addr_body).sign(context.identity),
+        &Message::new_peer_info(context.mesh, context.author, addr_body)
+            .sign(context.identity, state.frame_mac_key()),
     )
     .await;
 }
@@ -1283,7 +1292,8 @@ mod tests {
         let json = peer_info_json(&address, proof, true, &seal);
         let body = MessageBody::try_new(&json.to_string()).expect("a body");
 
-        let frame = Message::new_peer_info(&mesh, &nickname, body).sign(&Identity::generate());
+        let frame =
+            Message::new_peer_info(&mesh, &nickname, body).sign(&Identity::generate(), None);
         let size = frame.wire_len();
 
         assert!(

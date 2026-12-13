@@ -116,7 +116,7 @@ fn a_link_state_message_is_built_signed_and_round_tripped_on_every_target() {
     let _guard = ::habilis_network_test_tracing::init();
     let identity = identity::Identity::generate();
     let message = Message::new_link_state(&sid(), &nick("word-word"), MessageBody::from("{}"))
-        .sign(&identity);
+        .sign(&identity, None);
     assert!(
         message.verify_signature(),
         "a link state message verifies its signature"
@@ -493,8 +493,8 @@ mod signing {
     #[test]
     fn signed_message_verifies() {
         let _guard = ::habilis_network_test_tracing::init();
-        let message =
-            Message::fixture(MessageKind::app_broadcast("app_msg"), "hello").sign(&identity());
+        let message = Message::fixture(MessageKind::app_broadcast("app_msg"), "hello")
+            .sign(&identity(), None);
         assert!(
             message.signer.is_some(),
             "a signed message carries a signer"
@@ -519,7 +519,7 @@ mod signing {
     fn tampered_body_breaks_signature() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut message = Message::fixture(MessageKind::app_broadcast("app_msg"), "hello")
-            .sign(&identity())
+            .sign(&identity(), None)
             .into_message();
         message.body = "tampered".into();
         assert!(
@@ -532,7 +532,7 @@ mod signing {
     fn tampered_author_breaks_signature() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut message = Message::fixture(MessageKind::app_broadcast("app_msg"), "hello")
-            .sign(&identity())
+            .sign(&identity(), None)
             .into_message();
         message.author = "impostor-bot".into();
         assert!(
@@ -548,7 +548,7 @@ mod signing {
             MessageKind::app_to("app_status", super::key_of_seed(1), None),
             "{}",
         )
-        .sign(&identity())
+        .sign(&identity(), None)
         .into_message();
         assert!(
             message.verify_signature(),
@@ -572,7 +572,7 @@ mod signing {
             ),
             "{}",
         )
-        .sign(&identity())
+        .sign(&identity(), None)
         .into_message();
         message.kind = MessageKind::app_to(
             "app_req",
@@ -586,7 +586,7 @@ mod signing {
     fn signature_survives_wire_round_trip() {
         let _guard = ::habilis_network_test_tracing::init();
         let message =
-            Message::fixture(MessageKind::app_broadcast("app_msg"), "hi").sign(&identity());
+            Message::fixture(MessageKind::app_broadcast("app_msg"), "hi").sign(&identity(), None);
         let parsed: Message = Message::parse(
             message
                 .serialize()
@@ -1065,7 +1065,7 @@ mod verified {
         let _guard = ::habilis_network_test_tracing::init();
         let identity = Identity::generate();
         let key = identity.author_key();
-        let verified = message("hello").sign(&identity);
+        let verified = message("hello").sign(&identity, None);
         assert_eq!(verified.key(), key, "a verified message keeps its key");
         let back = verified
             .into_message()
@@ -1100,7 +1100,9 @@ mod verified {
     #[test]
     fn a_tampered_body_fails_verify_and_is_given_back() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut tampered = message("hello").sign(&Identity::generate()).into_message();
+        let mut tampered = message("hello")
+            .sign(&Identity::generate(), None)
+            .into_message();
         tampered.body = "tampered".into();
         let back = tampered
             .verify()
@@ -1115,7 +1117,7 @@ mod verified {
     #[test]
     fn a_fixture_keeps_the_signature_as_parsed() {
         let _guard = ::habilis_network_test_tracing::init();
-        let signed = message("hello").sign(&Identity::generate());
+        let signed = message("hello").sign(&Identity::generate(), None);
         let wire = signed.serialize().expect("serialize");
         let parsed = Message::parse(wire.as_bytes()).expect("parses");
 
@@ -1144,7 +1146,9 @@ mod verified {
     #[test]
     fn verify_canonical_refuses_an_edited_clone() {
         let _guard = ::habilis_network_test_tracing::init();
-        let original = message("hello").sign(&Identity::generate()).into_message();
+        let original = message("hello")
+            .sign(&Identity::generate(), None)
+            .into_message();
         let (_, canonical) = original
             .clone()
             .verify_canonical()
@@ -1308,7 +1312,7 @@ mod slice_repair_kinds {
         let _guard = ::habilis_network_test_tracing::init();
         for kind in each_kind() {
             let display = kind.to_string();
-            let signed = Message::fixture(kind, "{}").sign(&Identity::fixed_secret([7; 32]));
+            let signed = Message::fixture(kind, "{}").sign(&Identity::fixed_secret([7; 32]), None);
             let bytes = signed
                 .serialize()
                 .expect("a signed slice frame serializes")
@@ -1337,7 +1341,7 @@ mod slice_repair_kinds {
         for kind in each_kind() {
             let display = kind.to_string();
             let frame = Message::fixture(kind, "{}")
-                .sign(&Identity::fixed_secret([7; 32]))
+                .sign(&Identity::fixed_secret([7; 32]), None)
                 .serialize()
                 .expect("a signed slice frame serializes")
                 .into_bytes();
@@ -1413,7 +1417,7 @@ fn the_golden_key_signs_the_unsigned_fixture_to_the_signed_fixture() {
     // credential to compute a fresh `mesh_proof` from (see `Message::proof_mesh`), so only a
     // message still in hand from construction can be signed to a *new* golden wire form.
     let unsigned = Message::fixture(MessageKind::app_broadcast("app_msg"), "hello, golden");
-    let signed = unsigned.sign(&identity::Identity::fixed_secret([7; 32]));
+    let signed = unsigned.sign(&identity::Identity::fixed_secret([7; 32]), None);
     assert_eq!(
         serde_json::to_string(&super::Wire(&signed)).expect("the signed message has a wire form"),
         SIGNED_WIRE,

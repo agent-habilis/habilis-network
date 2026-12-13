@@ -59,7 +59,7 @@ fn data_frame(mesh: &MeshId, us: &protocol::Nickname, identity: &Identity, len: 
         ),
     );
     message.timestamp = UnixSecs::now();
-    message.sign(identity)
+    message.sign(identity, None)
 }
 
 /// The bytes of one `PeerInfo` frame that the host and the key of the node do not decide: the
@@ -196,7 +196,7 @@ fn wire_cost_of_one_minute_with_5_peers() {
             "bold-finch",
             "wild-crane",
         ] {
-            let joined = Message::new_joined(&mesh, &nick(name)).sign(&Identity::generate());
+            let joined = Message::new_joined(&mesh, &nick(name)).sign(&Identity::generate(), None);
             let observed = observe(&joined, &mut state, &context);
             handle_presence(
                 PresenceEvent {
@@ -295,7 +295,7 @@ fn the_announce_bytes_follow_the_address_and_the_seal_key_that_each_frame_carrie
         let message =
             Message::new_peer_info(&mesh, &us, MessageBody::from(body.to_string().as_str()));
         let wire = message
-            .sign(&identity)
+            .sign(&identity, None)
             .serialize()
             .expect("a frame serializes");
         wire.into_bytes().to_vec()
@@ -353,5 +353,5 @@ fn a_seal_that_is_not_the_base58_of_32_bytes_is_refused() {
     body["seal"] = serde_json::Value::String("ab".repeat(32));
     let message = Message::new_peer_info(&mesh, &us, MessageBody::from(body.to_string().as_str()));
 
-    let _ = varying_bytes_of(&message.sign(&identity));
+    let _ = varying_bytes_of(&message.sign(&identity, None));
 }

@@ -30,7 +30,7 @@ pub(crate) async fn tick_alive(
     if state.last_sent_at.elapsed() < ALIVE_INTERVAL {
         return;
     }
-    let message = Message::new_alive(mesh, author).sign(&state.identity);
+    let message = state.sign(Message::new_alive(mesh, author));
     if let Ok(bytes) = message.serialize() {
         let _ = sender.broadcast(bytes).await;
     }
@@ -1789,7 +1789,7 @@ mod tests {
             draft.body().clone(),
             Channel::State,
         )
-        .sign(&state.identity);
+        .sign(&state.identity, None);
         state
             .docs
             .commit_local(Channel::State, draft, &frame, Instant::now())
