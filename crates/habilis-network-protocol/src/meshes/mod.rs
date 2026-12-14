@@ -32,15 +32,23 @@ pub use lookup::{
 pub use name::{MeshName, NameError};
 pub use transport::{Transport, TransportPolicy};
 
+use crate::base58check;
+
 /// Id format version. A single byte reserved so the encoding can evolve;
 /// an unknown version is rejected.
 const VERSION: u8 = 2;
-const SEED_LEN: usize = 32;
+pub(crate) const SEED_LEN: usize = 32;
 /// Wire bound for the encoded name in bytes. `MeshName::try_new` caps the
 /// name at `identifier::MAX_CHARS` scalar values; each is at most 4 UTF-8
 /// bytes, so the encoded form fits this many bytes (and inside the
 /// 1-byte length field).
 const NAME_MAX_BYTES: usize = super::identifier::MAX_CHARS * 4;
+/// The longest payload `encode_id` writes: version, seed, name length, name,
+/// config length, config.
+const MAX_ID_BYTES: usize = 1 + SEED_LEN + 1 + NAME_MAX_BYTES + 2 + lookup::MAX_CONFIG_BYTES;
+/// The longest text of a valid id: a mesh that `validate` accepts always has an id
+/// under this cap, and a forged id still has a bound.
+pub(crate) const MAX_ID_TEXT_LEN: usize = base58check::max_text_len(MAX_ID_BYTES);
 
 mod choice_error;
 mod locked_mesh;

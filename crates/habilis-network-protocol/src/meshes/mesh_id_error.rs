@@ -11,7 +11,7 @@ use super::LockedMesh;
 
 use std::error;
 const MIN_LEN: usize = 3;
-const MAX_LEN: usize = 512;
+const MAX_LEN: usize = super::MAX_ID_TEXT_LEN;
 
 /// A mesh identifier — the encoded bare `Base58Check` string.
 ///
