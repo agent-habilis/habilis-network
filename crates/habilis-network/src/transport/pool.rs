@@ -18,7 +18,7 @@ pub use timeouts::LONGEST_SEND_CALL;
 pub(crate) use timeouts::SEND_ANSWER_TIMEOUT;
 pub(crate) use timeouts::{COOLDOWN_REFUSED, DIAL_TIMEOUT};
 mod unicast_pool;
-pub(crate) use unicast_pool::UnicastPool;
+pub(crate) use unicast_pool::{ConnectionProofSender, UnicastPool, connection_proof_sender};
 mod warm_send;
 pub(crate) use warm_send::WarmSend;
 

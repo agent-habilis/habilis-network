@@ -92,7 +92,7 @@ impl NodeDriver for Chat {
             ),
         );
         frame.timestamp = frame.timestamp + AHEAD;
-        let frame = frame.sign(context.identity);
+        let frame = frame.sign(context.identity, None);
         let bytes = frame.serialize().expect("serialize");
         let _ = ops::deliver(&frame, bytes.clone(), state, context.sender)
             .await

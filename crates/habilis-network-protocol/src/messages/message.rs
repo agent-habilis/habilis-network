@@ -6,7 +6,7 @@ use iroh_base::Signature;
 use habilis_network_util::unix_secs::UnixSecs;
 
 use crate::identity::{self, Identity};
-use crate::meshes::MeshId;
+use crate::meshes::{FrameMacKey, MeshId, MeshProof, MeshTag};
 use crate::nickname_error::Nickname;
 use crate::{AuthorKey, ContentHash, DedupKey};
 
@@ -23,7 +23,7 @@ use super::{
 ///
 /// Wire format (compact JSON, one line):
 /// ```json
-/// {"v":"18.0","id":"<uuid>","type":"app","tag":"app_msg","mesh":"...","author":"word-word","ts":1234567890,"body":"{\"messageId\":\"<uuid>\",\"role\":\"ROLE_USER\",...}","ext":{}}
+/// {"v":"19.0","id":"<uuid>","type":"app","tag":"app_msg","mesh":"...","author":"word-word","ts":1234567890,"body":"{\"messageId\":\"<uuid>\",\"role\":\"ROLE_USER\",...}","mproof":"<mac>","ext":{}}
 /// ```
 ///
 /// `to` (the addressee nickname) is inlined into the JSON for a directed app frame.
@@ -37,8 +37,10 @@ pub struct Message {
     pub id: MessageId,
     /// What the message carries.
     pub kind: MessageKind,
-    /// The mesh that the message belongs to.
-    pub mesh: MeshId,
+    /// The one-way tag of the mesh the message belongs to ([`MeshId::wire_tag`]), never the mesh
+    /// id itself: the id is the mesh's join credential, and a frame is readable by anyone who
+    /// finds the gossip topic, member or not.
+    pub mesh: MeshTag,
     /// The member that signed the message.
     pub author: Nickname,
     /// Unix timestamp (seconds, UTC).
@@ -56,6 +58,16 @@ pub struct Message {
     /// too large for a single message (see [`Shard`]). `None` on an ordinary
     /// message, so its wire form is unchanged. Signed like every other field.
     pub shard: Option<Shard>,
+    /// Keyed MAC proving the author knows the mesh credential ([`MeshProof`]), not merely an
+    /// overheard [`MeshTag`]. Filled in by [`Message::sign`] from `Self::proof_mesh`; a message
+    /// built straight from the wire keeps the sender's value, unchanged, for the receiver to
+    /// check against its own mesh.
+    pub mesh_proof: MeshProof,
+    /// The real mesh credential, held only long enough to let [`Message::sign`] compute
+    /// [`Self::mesh_proof`] from the message's *final* canonical bytes — after every builder
+    /// method (`shard`, `id`, …) has run. Never serialized, and `None` once consumed or on a
+    /// message read from the wire (nothing there needs to compute a proof of its own).
+    pub(crate) proof_mesh: Option<MeshId>,
     /// Extension escape hatch. Add experimental fields here; stable fields get promoted to top-level.
     pub ext: serde_json::Value,
 }
@@ -66,12 +78,14 @@ impl Message {
             version: VERSION.to_string(),
             id: MessageId::random(),
             kind,
-            mesh: mesh.clone(),
+            mesh: mesh.wire_tag(),
             author: author.clone(),
             timestamp: UnixSecs::now(),
             body,
             signer: None,
             shard: None,
+            mesh_proof: MeshProof::ZERO,
+            proof_mesh: Some(mesh.clone()),
             ext: default_ext(),
         }
     }
@@ -304,7 +318,7 @@ impl Message {
         field(self.version.as_bytes());
         field(self.id.as_str().as_bytes());
         field(&serde_json::to_vec(&self.kind).unwrap_or_default());
-        field(self.mesh.as_str().as_bytes());
+        field(self.mesh.as_bytes());
         field(self.author.as_str().as_bytes());
         field(&self.timestamp.to_le_bytes());
         field(self.body.as_str().as_bytes());
@@ -373,11 +387,26 @@ impl Message {
     /// Sign this message with `identity` and return it as a [`Verified`], the proof that its
     /// signature covers these exact bytes. The key is part of the signed bytes, so they are
     /// computed with the key and before the signature exists; consuming-builder style so it composes
-    /// in the construction expression (`Message::new_app(..).sign(&id)`).
+    /// in the construction expression (`Message::new_app(..).sign(&id, mesh_secret)`).
+    ///
+    /// `mesh_secret` is the mesh's password-derived secret (review round 2, R4), a required
+    /// parameter rather than an optional builder step: an optional step that a production frame
+    /// path forgot to call compiled and shipped silently (12 of 15 sites, caught only once a
+    /// password-mesh loopback test was run end to end). Pass `None` on a mesh with no password,
+    /// where `MeshProof::compute`'s id-only derivation is correct; a mesh with a password must
+    /// pass `Some`, or every peer's receive gate rejects the frame.
+    ///
+    /// Also computes [`Self::mesh_proof`] from `Self::proof_mesh`, over these same canonical
+    /// bytes — the last step before signing, after every other builder method has run, so the
+    /// proof covers the message's *final* content.
     #[must_use]
-    pub fn sign(mut self, identity: &Identity) -> Verified {
+    pub fn sign(mut self, identity: &Identity, mesh_secret: Option<&FrameMacKey>) -> Verified {
         let key = identity.author_key();
-        let signature = identity.sign(&self.canonical_with_key(Some(&key)));
+        let canonical = self.canonical_with_key(Some(&key));
+        if let Some(mesh) = self.proof_mesh.take() {
+            self.mesh_proof = MeshProof::compute(&mesh, mesh_secret, &canonical);
+        }
+        let signature = identity.sign(&canonical);
         self.signer = Some(Signer::new(key, signature));
         Verified::new(self, key)
     }
@@ -406,7 +435,7 @@ impl Message {
     /// ```compile_fail,E0624
     /// use habilis_network_protocol::messages::Message;
     ///
-    /// const SIGNED: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"6f65d6bd27ae8cc52b7c8c4466b36ee8313d9cb1dca0408cb12e843391586457d96d4ec301a204e602af1c7c1caa3e5918522df3ad847150e2818da6d67dc105","ext":{}}"#;
+    /// const SIGNED: &str = r#"{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"6f65d6bd27ae8cc52b7c8c4466b36ee8313d9cb1dca0408cb12e843391586457d96d4ec301a204e602af1c7c1caa3e5918522df3ad847150e2818da6d67dc105","mproof":"0000000000000000000000000000000000000000000000000000000000000000","ext":{}}"#;
     ///
     /// let message = Message::parse(SIGNED.as_bytes()).unwrap();
     /// let canonical = message.canonical_bytes();
@@ -478,16 +507,20 @@ impl Message {
     /// A fixed test message of `kind` with `body`, from `alice-bot` on mesh `test`.
     #[must_use]
     pub fn fixture(kind: MessageKind, body: &str) -> Self {
+        let mesh_id = MeshId::from("test");
+        let mesh = mesh_id.wire_tag();
         Message {
             version: VERSION.to_string(),
             id: "00000000-0000-0000-0000-000000000001".into(),
             kind,
-            mesh: MeshId::from("test"),
+            mesh,
             author: "alice-bot".into(),
             timestamp: UnixSecs::from(1_700_000_000),
             body: body.into(),
             signer: None,
             shard: None,
+            mesh_proof: MeshProof::ZERO,
+            proof_mesh: Some(mesh_id),
             ext: serde_json::json!({}),
         }
     }

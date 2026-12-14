@@ -142,7 +142,7 @@ habilis-network-iroh-multihop-transport = { workspace = true, optional = true }
 habilis-network-iroh-transport-util = { path = "../habilis-network-iroh-transport-util" }
 # Leaf crate: runtime dirs, clock, tuning dials, bounded containers, build stamp.
 habilis-network-util = { path = "../habilis-network-util", default-features = false, features = ["async-io"] }
-# Wire vocabulary: messages, mesh ids, nicknames, identity, sealing, invites.
+# Wire vocabulary: messages, mesh ids, nicknames, identity, sealing.
 habilis-network-protocol = { path = "../habilis-network-protocol", default-features = false }
 # Shared-state slice store, the tracing sink (owns
 # tracing-subscriber), multipart reassembly, and the directory ad codec.

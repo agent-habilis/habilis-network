@@ -134,6 +134,6 @@ impl LaneNode {
             super::test_key("bob"),
             &protocol::MessageId::random(),
         )
-        .sign(&self.identity)
+        .sign(&self.identity, None)
     }
 }

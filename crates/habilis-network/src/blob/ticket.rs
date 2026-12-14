@@ -8,7 +8,7 @@
 //!
 //! Wire: bare `Base58Check`(`version ‖ kind ‖ payload`) with a `SHA256d`
 //! checksum. The `kind` byte marks this as a *blob* ticket so a wrong-kind
-//! token (invite / bridge) fails cleanly on decode.
+//! token (a bridge ticket, say) fails cleanly on decode.
 
 mod blob_ticket;
 
@@ -18,8 +18,8 @@ pub use blob_ticket::BlobTicket;
 /// version is rejected on decode.
 const VERSION: u8 = 1;
 
-/// Ticket-kind discriminant, framed after [`VERSION`]. Distinct from invite
-/// (`3`) and bridge tickets so a wrong-kind token is rejected on decode.
+/// Ticket-kind discriminant, framed after [`VERSION`]. Distinct from the
+/// bridge ticket's kind so a wrong-kind token is rejected on decode.
 const KIND: u8 = 1;
 
 /// Bit 0 of the flags byte: the password flag.
@@ -40,9 +40,8 @@ mod tests {
     use crate::transport::PayloadPath;
     use iroh::{EndpointAddr, SecretKey};
 
+    use crate::protocol;
     use crate::protocol::meshes;
-    use crate::{invite, protocol};
-    use std::time;
     fn sample_addr(byte: u8) -> EndpointAddr {
         let id = SecretKey::from_bytes(&[byte; 32]).public();
         EndpointAddr::new(id).with_ip_addr(
@@ -219,36 +218,6 @@ mod tests {
         assert!(
             BlobTicket::decode(&mesh).is_err(),
             "a mesh token is rejected as a blob ticket"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn an_invite_and_a_blob_ticket_never_cross_parse() -> anyhow::Result<()> {
-        // Both are bare Base58Check with the same framing, so only the `kind`
-        // byte keeps them apart. The assertion lives on this side because
-        // `habilis-network-protocol` (where invites moved) cannot see `blob`, while this
-        // crate depends on it and can see both.
-        use crate::protocol::meshes::{Mesh, MeshConfig, MeshName};
-
-        let _guard = ::habilis_network_test_tracing::init();
-        let mut creator = Mesh::try_new(
-            protocol::Seed::new([1u8; 32]),
-            MeshName::try_new("t")?,
-            MeshConfig::loopback(),
-        )?;
-        creator.set_invite();
-        let invite =
-            invite::mint(&creator, Some(time::Duration::from_hours(1)), None).expect("mint");
-        let blob = sample(false).encode();
-
-        assert!(
-            protocol::InviteTicket::decode(&blob).is_err(),
-            "an invite does not parse as a blob ticket"
-        );
-        assert!(
-            BlobTicket::decode(&invite).is_err(),
-            "a blob ticket does not parse as an invite"
         );
         Ok(())
     }

@@ -66,7 +66,6 @@ fn the_creator_of_a_plain_mesh_writes_state_at_once() {
             config,
             advertise: None,
             password: None,
-            invite_only: false,
         };
         let params = SetupParams::new(
             Nickname::try_new("creator").expect("a nickname"),

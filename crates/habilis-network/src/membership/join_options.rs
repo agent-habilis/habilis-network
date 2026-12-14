@@ -466,7 +466,6 @@ pub fn resolve_kind(
             let Resolved { kind, author, .. } =
                 CreateParams::new(name, nickname, config, DirectorySelection::Unset)
                     .password(None)
-                    .invite_only(false)
                     .resolve()
                     .map_err(|error| SetupError::internal(anyhow::Error::from(error)))?;
             Ok((kind, author))

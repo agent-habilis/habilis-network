@@ -23,20 +23,35 @@ use std::fmt;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-use super::MessageBody;
 use super::crypto::{SymmetricKey, derive_secret};
+use super::{AuthorKey, MessageBody};
 
-/// KDF label separating the seal key from every other seed-derived secret, and
-/// the AEAD associated data (bound into the tag).
+/// KDF label separating the seal key from every other seed-derived secret.
 const SEAL_LABEL: &[u8] = b"habilis-mesh/seal/v1";
+
+/// The AEAD associated data for a sealed directed body: the construction tag
+/// plus the signing key of the frame the seal travels in. Binding the sender's
+/// key into the tag means a sealed body copied verbatim into a frame signed by
+/// another key fails to authenticate — a copy cannot be re-attributed to a
+/// different sender, only replayed under the same one (which the dedup gate
+/// already catches).
+fn seal_aad(sender: &AuthorKey) -> [u8; SEAL_LABEL.len() + 32] {
+    let mut aad = [0u8; SEAL_LABEL.len() + 32];
+    let (label, key) = aad.split_at_mut(SEAL_LABEL.len());
+    label.copy_from_slice(SEAL_LABEL);
+    key.copy_from_slice(sender.as_bytes());
+    aad
+}
 
 /// AEAD associated data (construction tag) for the symmetric channel seal. The
 /// key is already domain-separated by the caller (a `derive_secret` channel
 /// label), so this only pins the construction version.
 const SYM_AAD: &[u8] = b"habilis-mesh/sym/v1";
 
-/// Envelope construction tag — bumped only on a breaking crypto change.
-const ENVELOPE_VERSION: &str = "x25519-chacha20poly1305/1";
+/// Envelope construction tag — bumped only on a breaking crypto change. `/2` binds the AAD to the
+/// sender's key (see [`seal_aad`]); an old peer computing the old (label-only) AAD cannot open a
+/// `/2` envelope, and this tag makes that a loud version mismatch instead of a silent AEAD failure.
+const ENVELOPE_VERSION: &str = "x25519-chacha20poly1305/2";
 
 /// A sealed payload: the ephemeral X25519 public key, the AEAD nonce, and the
 /// ciphertext (with the 16-byte Poly1305 tag appended by the AEAD).
@@ -124,10 +139,10 @@ impl Error for SealError {
     }
 }
 
-/// Seal `plaintext` to `recipient_pub`. Infallible in practice — the only
-/// fallible step is AEAD encryption, which cannot fail for a well-formed
-/// key/nonce.
-fn seal(recipient_pub: &PublicKey, plaintext: &[u8]) -> Sealed {
+/// Seal `plaintext` to `recipient_pub`, bound to `sender` (see [`seal_aad`]).
+/// Infallible in practice — the only fallible step is AEAD encryption, which
+/// cannot fail for a well-formed key/nonce.
+fn seal(recipient_pub: &PublicKey, sender: &AuthorKey, plaintext: &[u8]) -> Sealed {
     let mut eph_bytes = Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(&mut *eph_bytes);
     let ephemeral = StaticSecret::from(*eph_bytes);
@@ -143,7 +158,7 @@ fn seal(recipient_pub: &PublicKey, plaintext: &[u8]) -> Sealed {
             Nonce::from_slice(&nonce),
             Payload {
                 msg: plaintext,
-                aad: SEAL_LABEL,
+                aad: &seal_aad(sender),
             },
         )
         .expect("ChaCha20-Poly1305 encryption cannot fail for a valid key/nonce");
@@ -154,13 +169,16 @@ fn seal(recipient_pub: &PublicKey, plaintext: &[u8]) -> Sealed {
     }
 }
 
-/// Open a [`Sealed`] with our static X25519 secret.
+/// Open a [`Sealed`] with our static X25519 secret, checking it was sealed to `sender`.
 ///
 /// # Errors
-/// # Errors
 /// A [`SealError::Failed`] when the AEAD fails to authenticate: a wrong recipient
-/// key or a tampered ciphertext or nonce.
-fn unseal(our_secret: &StaticSecret, sealed: &Sealed) -> Result<Vec<u8>, SealError> {
+/// key, a wrong sender, or a tampered ciphertext or nonce.
+fn unseal(
+    our_secret: &StaticSecret,
+    sender: &AuthorKey,
+    sealed: &Sealed,
+) -> Result<Vec<u8>, SealError> {
     let shared = our_secret.diffie_hellman(&PublicKey::from(sealed.epk));
     let key = derive_secret(shared.as_bytes(), SEAL_LABEL);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key));
@@ -169,14 +187,19 @@ fn unseal(our_secret: &StaticSecret, sealed: &Sealed) -> Result<Vec<u8>, SealErr
             Nonce::from_slice(&sealed.nonce),
             Payload {
                 msg: &sealed.ct,
-                aad: SEAL_LABEL,
+                aad: &seal_aad(sender),
             },
         )
-        .map_err(|_| SealError::Failed("unseal failed: wrong recipient key or tampered ciphertext"))
+        .map_err(|_| {
+            SealError::Failed(
+                "unseal failed: wrong recipient key, wrong sender, or tampered ciphertext",
+            )
+        })
 }
 
-/// Seal `plaintext` (a serialized application payload) to `recipient_pub`, returning the
-/// envelope as a [`MessageBody`] ready to drop into a directed frame.
+/// Seal `plaintext` (a serialized application payload) to `recipient_pub`, bound to the frame's
+/// `sender` key (see `seal_aad`), returning the envelope as a [`MessageBody`] ready to drop
+/// into a directed frame signed by that same key.
 ///
 /// # Errors
 /// # Errors
@@ -188,19 +211,26 @@ fn unseal(our_secret: &StaticSecret, sealed: &Sealed) -> Result<Vec<u8>, SealErr
 ///
 /// # Examples
 ///
-/// Only the holder of the matching secret can open the body.
+/// Only the holder of the matching secret can open the body, and only under the sender key it
+/// was sealed to.
 ///
 /// ```
+/// use habilis_network_protocol::AuthorKey;
 /// use habilis_network_protocol::identity::Identity;
 /// use habilis_network_protocol::seal_error::{seal_to_body, unseal_from_body};
 ///
 /// let me = Identity::generate();
-/// let body = seal_to_body(&me.seal_public(), "hello").expect("seal the body");
-/// let text = unseal_from_body(&me.seal_secret(), &body).expect("open the body");
+/// let sender = AuthorKey::from([1u8; 32]);
+/// let body = seal_to_body(&me.seal_public(), &sender, "hello").expect("seal the body");
+/// let text = unseal_from_body(&me.seal_secret(), &sender, &body).expect("open the body");
 /// assert_eq!(text, "hello");
 /// ```
-pub fn seal_to_body(recipient_pub: &PublicKey, plaintext: &str) -> Result<MessageBody, SealError> {
-    let sealed = seal(recipient_pub, plaintext.as_bytes());
+pub fn seal_to_body(
+    recipient_pub: &PublicKey,
+    sender: &AuthorKey,
+    plaintext: &str,
+) -> Result<MessageBody, SealError> {
+    let sealed = seal(recipient_pub, sender, plaintext.as_bytes());
     let envelope: Envelope = Envelope {
         version: ENVELOPE_VERSION.to_string(),
         epk: bs58::encode(sealed.epk).into_string(),
@@ -223,11 +253,13 @@ pub fn seal_to_body(recipient_pub: &PublicKey, plaintext: &str) -> Result<Messag
 /// The bound is at least the length of a real sealed body.
 ///
 /// ```
+/// use habilis_network_protocol::AuthorKey;
 /// use habilis_network_protocol::identity::Identity;
 /// use habilis_network_protocol::seal_error::{seal_to_body, sealed_to_body_len_bound};
 ///
 /// let me = Identity::generate();
-/// let body = seal_to_body(&me.seal_public(), "hello").expect("seal the body");
+/// let sender = AuthorKey::from([1u8; 32]);
+/// let body = seal_to_body(&me.seal_public(), &sender, "hello").expect("seal the body");
 /// assert!(body.as_str().len() <= sealed_to_body_len_bound("hello".len()));
 /// ```
 #[must_use]
@@ -253,26 +285,31 @@ pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
 }
 
 /// Open a sealed directed `body` with our static X25519 secret, recovering the
-/// plaintext application payload string.
+/// plaintext application payload string. `sender` is the signing key of the frame the body
+/// arrived in: it must match the key the body was sealed to, or the seal does not open (see
+/// `seal_aad`).
 ///
 /// # Errors
 /// # Errors
 /// A [`SealError::Source`] when the body is not a sealed envelope or a field does
 /// not decode, [`SealError::UnsupportedVersion`] for another envelope version, or
-/// [`SealError::Failed`] when the seal does not open.
+/// [`SealError::Failed`] when the seal does not open (including a sender mismatch).
 ///
 /// # Examples
 ///
 /// ```
+/// use habilis_network_protocol::AuthorKey;
 /// use habilis_network_protocol::identity::Identity;
 /// use habilis_network_protocol::seal_error::{seal_to_body, unseal_from_body};
 ///
 /// let me = Identity::generate();
-/// let body = seal_to_body(&me.seal_public(), "hello").expect("seal the body");
-/// assert_eq!(unseal_from_body(&me.seal_secret(), &body).expect("open"), "hello");
+/// let sender = AuthorKey::from([1u8; 32]);
+/// let body = seal_to_body(&me.seal_public(), &sender, "hello").expect("seal the body");
+/// assert_eq!(unseal_from_body(&me.seal_secret(), &sender, &body).expect("open"), "hello");
 /// ```
 pub fn unseal_from_body(
     our_secret: &StaticSecret,
+    sender: &AuthorKey,
     body: &MessageBody,
 ) -> Result<String, SealError> {
     let envelope: Envelope = serde_json::from_str(body.as_str())
@@ -287,7 +324,7 @@ pub fn unseal_from_body(
     let ct = bs58::decode(&envelope.ct)
         .into_vec()
         .map_err(SealError::with_step("bad ciphertext"))?;
-    let plaintext = unseal(our_secret, &Sealed { epk, nonce, ct })?;
+    let plaintext = unseal(our_secret, sender, &Sealed { epk, nonce, ct })?;
     String::from_utf8(plaintext)
         .map_err(SealError::with_step("decrypted payload is not valid UTF-8"))
 }
@@ -397,11 +434,16 @@ mod tests {
         ENVELOPE_VERSION, Envelope, SEAL_SYMMETRIC_OVERHEAD, open_symmetric, seal_symmetric,
         seal_to_body, sealed_to_body_len_bound, unseal_from_body,
     };
+    use crate::AuthorKey;
     use crate::crypto::SymmetricKey;
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
+    }
+
+    fn sender(byte: u8) -> AuthorKey {
+        AuthorKey::from([byte; 32])
     }
 
     /// The bound of the sealed length does not overflow, whatever the plain length: on a 32-bit
@@ -504,10 +546,11 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (secret, public) = keypair(1);
         let plaintext = r#"{"kind":"status-update","taskId":"7f3e"}"#;
-        let body = seal_to_body(&public, plaintext)
+        let from = sender(9);
+        let body = seal_to_body(&public, &from, plaintext)
             .expect("the plaintext in this test is valid input to seal");
         assert_eq!(
-            unseal_from_body(&secret, &body)
+            unseal_from_body(&secret, &from, &body)
                 .expect("the body was sealed to this secret just above, so it unseals"),
             plaintext,
             "a sealed body opens to the recipient's plaintext"
@@ -523,15 +566,15 @@ mod tests {
         let (secret, _public) = keypair(1);
         let body = crate::MessageBody::try_new(
             concat!(
-                r#"{"v":"x25519-chacha20poly1305/1","#,
-                r#""epk":"EuHtd9yCn95edmJqLKFeyXeoPw9nPzp1HTwdJEWEw9YL","#,
-                r#""n":"AtaLN3mCmEyUj5ur","#,
-                r#""ct":"79cUk28wvxuqaGBndLf5927gRbiTXuUAaSgPKp2Sho86SQcf1iSKCvXJnj9gvLrpDjSoUarapYeiR"}"#,
+                r#"{"v":"x25519-chacha20poly1305/2","#,
+                r#""epk":"64nFEYg36KzBAoaWyotZvjxEhQFg3DofWUsWdksqF62W","#,
+                r#""n":"5iHLWGkJQnnXLZvDq","#,
+                r#""ct":"4avgvNhQA4LQTfSS13tVoW9uJFqtgkUoRx5r3VixzNHEDmffePmJuDFwbWbhG5nY2zbia93Y8eZGs"}"#,
             ),
         )
         .expect("the JSON built in this test is a valid message body");
         assert_eq!(
-            unseal_from_body(&secret, &body)
+            unseal_from_body(&secret, &sender(9), &body)
                 .expect("the body was sealed to this secret just above, so it unseals"),
             r#"{"kind":"status-update","taskId":"7f3e"}"#,
             "a fixed envelope opens to its plaintext"
@@ -543,11 +586,29 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (_recipient, recipient_pub) = keypair(1);
         let (eavesdropper, _) = keypair(2);
-        let body = seal_to_body(&recipient_pub, "secret")
+        let body = seal_to_body(&recipient_pub, &sender(9), "secret")
             .expect("the secret in this test is a valid recipient key, so sealing succeeds");
         assert!(
-            unseal_from_body(&eavesdropper, &body).is_err(),
+            unseal_from_body(&eavesdropper, &sender(9), &body).is_err(),
             "a non-recipient must not be able to open the envelope"
+        );
+    }
+
+    /// Security assessment E1: a seal is bound to the sender key it was sealed to. A sealed body
+    /// copied verbatim into a frame signed by another key must not open under that other key.
+    #[test]
+    fn e1_a_seal_bound_to_one_sender_does_not_open_under_another() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (secret, public) = keypair(1);
+        let body = seal_to_body(&public, &sender(1), "secret")
+            .expect("the secret in this test is a valid recipient key, so sealing succeeds");
+        assert!(
+            unseal_from_body(&secret, &sender(2), &body).is_err(),
+            "a body sealed to one sender must not open under another sender's key"
+        );
+        assert!(
+            unseal_from_body(&secret, &sender(1), &body).is_ok(),
+            "premise: the same body opens under its own sender key"
         );
     }
 
@@ -555,7 +616,7 @@ mod tests {
     fn a_tampered_ciphertext_fails() {
         let _guard = ::habilis_network_test_tracing::init();
         let (secret, public) = keypair(3);
-        let body = seal_to_body(&public, "the quick brown fox")
+        let body = seal_to_body(&public, &sender(9), "the quick brown fox")
             .expect("the literal plaintext is valid input to seal");
         // Flip the last Base58 char of the `ct` field.
         let mut json: serde_json::Value =
@@ -573,7 +634,7 @@ mod tests {
         let tampered = crate::MessageBody::try_new(&json.to_string())
             .expect("the JSON built in this test is a valid message body");
         assert!(
-            unseal_from_body(&secret, &tampered).is_err(),
+            unseal_from_body(&secret, &sender(9), &tampered).is_err(),
             "a tampered ciphertext must fail the AEAD tag"
         );
     }
@@ -583,10 +644,10 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (secret, public) = keypair(4);
         for plaintext in ["", &"x".repeat(40_000)] {
-            let body = seal_to_body(&public, plaintext)
+            let body = seal_to_body(&public, &sender(9), plaintext)
                 .expect("the plaintext in this test is valid input to seal");
             assert_eq!(
-                unseal_from_body(&secret, &body)
+                unseal_from_body(&secret, &sender(9), &body)
                     .expect("the body was sealed to this secret just above, so it unseals"),
                 plaintext,
                 "empty and large payloads seal and open"
@@ -601,7 +662,7 @@ mod tests {
         let body = crate::MessageBody::try_new(r#"{"kind":"message"}"#)
             .expect("the literal JSON in this test is a valid message body");
         assert!(
-            unseal_from_body(&secret, &body).is_err(),
+            unseal_from_body(&secret, &sender(9), &body).is_err(),
             "an un-sealed body must not be mistaken for an envelope"
         );
     }

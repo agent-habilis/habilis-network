@@ -8,7 +8,7 @@ use crate::clock::SystemTime;
 
 use std::{fmt, ops};
 /// A point in time as whole seconds since the Unix epoch: the unit of a message timestamp, of
-/// the join time, of a window bound and of an invite expiry.
+/// the join time and of a window bound.
 ///
 /// It is a count, so it does not take a number of seconds where a point is meant: a raw
 /// `i64` does not compare with it, and the sum of a point and a [`Duration`] is a point.
@@ -36,7 +36,7 @@ impl From<[u8; 8]> for UnixSecs {
 }
 
 impl UnixSecs {
-    /// The epoch. An invite uses it for "never expires".
+    /// The epoch.
     pub const ZERO: Self = Self(0);
     /// The latest point: the open end of a window, and the expiry that nothing reaches.
     pub const MAX: Self = Self(i64::MAX);
@@ -74,7 +74,7 @@ impl UnixSecs {
         Self(i64::try_from(secs).unwrap_or(if secs < 0 { i64::MIN } else { i64::MAX }))
     }
 
-    /// The 8 little-endian bytes of the count: what a signature and an invite carry.
+    /// The 8 little-endian bytes of the count: what a signature carries.
     #[must_use]
     pub fn to_le_bytes(self) -> [u8; 8] {
         self.0.to_le_bytes()
@@ -148,7 +148,7 @@ mod unix_secs_tests {
             UnixSecs::MAX,
             "a sum past the range saturates at max"
         );
-        // A u64 count of seconds that does not fit an i64 clamps too, as an invite ttl does.
+        // A u64 count of seconds that does not fit an i64 clamps too.
         assert_eq!(
             UnixSecs::from(10) + Duration::from_secs(u64::MAX),
             UnixSecs::MAX,

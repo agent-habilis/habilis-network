@@ -99,11 +99,11 @@ pub(crate) fn slice_of_peer(state: &mut EventLoopState, peer: &Identity, text: &
 fn ingest_body(state: &mut EventLoopState, peer: &Identity, body: MessageBody, version: u64) {
     let frame =
         Message::new_channel_event(&MeshId::from("test"), &nick("peer"), body, Channel::State)
-            .sign(peer);
+            .sign(peer, None);
     assert_eq!(
         state
             .docs
-            .ingest(Channel::State, &frame, true, Instant::now()),
+            .ingest(Channel::State, &frame, true, Instant::now(), |_| true),
         SliceIngest::Applied,
         "the slice of version {version} must apply"
     );

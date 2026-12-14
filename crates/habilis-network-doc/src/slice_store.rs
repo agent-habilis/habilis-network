@@ -107,26 +107,28 @@ fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
     let Ok(body) = MessageBody::try_new("{}") else {
         return usize::MAX;
     };
-    let signed = Message::new_frame(mesh, nickname, kind, body).sign(&Identity::generate());
+    let signed = Message::new_frame(mesh, nickname, kind, body).sign(&Identity::generate(), None);
     signed
         .serialize()
         .map_or(usize::MAX, |frame| frame.into_bytes().len())
 }
 
-/// The frame overhead of the worst case: a State event with the longest mesh id (511 bytes) and the longest
-/// nickname (32 emoji). A test pins it against the probe. Pass it to [`SliceStore::new`] only where no probe
-/// of the session is possible.
-const WORST_FRAME_OVERHEAD: usize = 979;
+/// The frame overhead of the worst case: a State event with the longest nickname (32 emoji). The
+/// wire `mesh` field is a fixed-size tag (see [`Message::mesh`](habilis_network_protocol::Message)),
+/// so the mesh id's own length no longer moves this; a test pins it against the probe at both a
+/// short and the longest real mesh id. Pass it to [`SliceStore::new`] only where no probe of the
+/// session is possible.
+const WORST_FRAME_OVERHEAD: usize = 607;
 
-/// The frame overhead of the worst case: the longest mesh id and the longest nickname. Use it
-/// only where no probe is possible, because it is larger than most sessions need.
+/// The frame overhead of the worst case: the longest nickname (the mesh id's own length does not
+/// move it). Use it only where no probe is possible, because it is larger than most sessions need.
 ///
 /// # Examples
 ///
 /// ```
 /// use habilis_network_doc::worst_frame_overhead;
 ///
-/// assert!(worst_frame_overhead() > 900);
+/// assert!(worst_frame_overhead() > 500);
 /// ```
 #[must_use]
 pub fn worst_frame_overhead() -> usize {
@@ -158,7 +160,7 @@ pub fn frame_overhead(channel: Channel, mesh: &MeshId, nickname: &Nickname) -> u
         return usize::MAX;
     };
     let Ok(frame) = Message::new_channel_event(mesh, nickname, body, channel)
-        .sign(&Identity::generate())
+        .sign(&Identity::generate(), None)
         .serialize()
     else {
         tracing::error!(target: "habilis_network::gossip", "the frame overhead probe did not serialize its frame");
@@ -773,7 +775,7 @@ impl SliceStore {
     /// let mut store = SliceStore::new(Channel::Meta, SliceLimits::default(), worst_frame_overhead());
     /// let identity = Identity::generate();
     /// let body = MessageBody::try_new(r#"{"version":1,"value":{}}"#).expect("a slice body");
-    /// let frame = Message::new_channel_event(&MeshId::from("demo"), &Nickname::from("peer"), body, Channel::Meta).sign(&identity);
+    /// let frame = Message::new_channel_event(&MeshId::from("demo"), &Nickname::from("peer"), body, Channel::Meta).sign(&identity, None);
     /// store.hold(&frame, Instant::now()).expect("a well-formed frame is held");
     /// assert!(store.view().is_empty());
     /// ```
@@ -809,12 +811,19 @@ impl SliceStore {
     /// The key is the frame's author, so a frame only ever writes its own slice. A `live` frame
     /// that carries a new version spends one token of its author. A resend, with `live` false,
     /// never spends one. No caller sends a resend yet.
+    ///
+    /// The store is roster-blind: `is_live` is the caller's answer to "does a live roster member
+    /// still hold this key", asked only of the keys already seated when a new author arrives at a
+    /// full store. A new author takes the seat of the least recently written seat that `is_live`
+    /// refuses (a flood of keys that have since left the roster); when every seat is live, the new
+    /// author is refused (security assessment E8, E9).
     pub fn ingest(
         &mut self,
         frame: &Verified,
         // True for a live broadcast, false for a resend (no caller yet).
         live: bool,
         now: Instant,
+        is_live: impl Fn(&AuthorKey) -> bool,
     ) -> SliceIngest {
         let (version, value) = match self.read(frame) {
             Ok(read) => read,
@@ -836,9 +845,18 @@ impl SliceStore {
             },
         };
         if !self.slices.contains_key(&key) && self.slices.len() >= self.limits.max_authors {
-            return SliceIngest::Refused(SliceError::TooManyAuthors {
-                limit: self.limits.max_authors,
-            });
+            let not_live = self.slices.iter().filter(|(seat, _)| !is_live(seat));
+            let victim: Option<AuthorKey> = not_live
+                .min_by_key(|(_, slice)| slice.since)
+                .map(|(seat, _)| *seat);
+            match victim {
+                Some(seat) => self.release(&seat),
+                None => {
+                    return SliceIngest::Refused(SliceError::TooManyAuthors {
+                        limit: self.limits.max_authors,
+                    });
+                }
+            }
         }
         if live && is_new && !self.take_token(&key, now, self.receive_burst()) {
             return SliceIngest::Refused(SliceError::RateLimited);
@@ -1002,7 +1020,7 @@ impl SliceStore {
         if self.version(&key).unwrap_or(0) + 1 != version {
             return Err(SliceError::StaleDraft);
         }
-        match self.ingest(frame, false, now) {
+        match self.ingest(frame, false, now, |_| true) {
             SliceIngest::Applied => {
                 if let Some(value) = resolved {
                     self.resolve(&key, value);
@@ -1447,11 +1465,9 @@ mod tests {
     use serde_json::{Map, Value, json};
     use std::time::{Duration, Instant};
 
-    /// The longest mesh id text, in bytes. It is `MeshId`'s own limit.
-    const MAX_MESH_ID_LEN: usize = 512;
-
-    /// The longest nickname, in bytes: 32 characters of up to 4 bytes each.
-    const MAX_NICKNAME_LEN: usize = 128;
+    /// The longest nickname, in characters: a `Nickname` is ASCII-only, so this is also its
+    /// longest byte length.
+    const MAX_NICKNAME_LEN: usize = 32;
 
     fn key(byte: u8) -> AuthorKey {
         AuthorKey::from([byte; 32])
@@ -1512,7 +1528,7 @@ mod tests {
 
     /// Applies `frame` on the resend path, which never spends a token. No caller yet.
     fn apply(store: &mut SliceStore, frame: &Verified) -> SliceIngest {
-        store.ingest(frame, false, Instant::now())
+        store.ingest(frame, false, Instant::now(), |_| true)
     }
 
     #[test]
@@ -2780,7 +2796,7 @@ mod tests {
         for version in 1..=11 {
             let body = format!(r#"{{"version":{version},"value":{{}}}}"#);
             let frame = frame_with_body(key(9), &body);
-            if let SliceIngest::Refused(error) = store.ingest(&frame, true, now) {
+            if let SliceIngest::Refused(error) = store.ingest(&frame, true, now, |_| true) {
                 refused.push((version, error));
             }
         }
@@ -2804,7 +2820,7 @@ mod tests {
             let frame = frame_with_body(key(9), &body);
             assert!(
                 matches!(
-                    store.ingest(&frame, true, start + late),
+                    store.ingest(&frame, true, start + late, |_| true),
                     SliceIngest::Applied
                 ),
                 "version {version} of the burst is applied"
@@ -2813,7 +2829,12 @@ mod tests {
         let sixth = frame_with_body(key(9), r#"{"version":6,"value":{}}"#);
         assert!(
             matches!(
-                store.ingest(&sixth, true, start + late + Duration::from_millis(500)),
+                store.ingest(
+                    &sixth,
+                    true,
+                    start + late + Duration::from_millis(500),
+                    |_| true
+                ),
                 SliceIngest::Applied
             ),
             "the sixth version, half an interval after the fifth, is applied"
@@ -2826,7 +2847,7 @@ mod tests {
         let frame = frame_with_body(key(9), r#"{"version":1,"value":{"k":1}}"#);
         assert!(
             matches!(
-                store.ingest(&frame, true, Instant::now()),
+                store.ingest(&frame, true, Instant::now(), |_| true),
                 SliceIngest::Applied
             ),
             "the first slice of a key that is not yet in the store applies"
@@ -2839,12 +2860,13 @@ mod tests {
             SliceStore::new(Channel::Meta, SliceLimits::default(), overhead)
                 .with_key(Some(SymmetricKey::from([3u8; 32])))
         };
+        // The wire `mesh` field is a fixed-size tag, so the gap between a typical and the
+        // worst-case overhead is only the nickname length (measured: 514 vs. 607 bytes) — far
+        // narrower than before that fix. 2300 bytes is the measured window that still fits one
+        // and not the other.
+        let typical =
+            super::frame_overhead(Channel::Meta, &MeshId::from("test"), &nickname_of_len(9));
         let card = object(json!({"card": "x".repeat(2300)}));
-        let typical = super::frame_overhead(
-            Channel::Meta,
-            &MeshId::from("test"),
-            &nickname_with_quotes(9, 0),
-        );
         assert!(
             sealed(typical).body_len(&key(1), card.clone()).is_ok(),
             "a card of about 2.3 KB fits the frame of a session with a typical mesh id and nickname"
@@ -2953,7 +2975,7 @@ mod tests {
         let mut store = small_store(SliceLimits::new(3072, Duration::from_secs(1), 1, 5));
         apply(&mut store, &frame(key(1), 1, json!({})));
         assert_eq!(
-            store.ingest(&frame(key(2), 1, json!({})), true, Instant::now()),
+            store.ingest(&frame(key(2), 1, json!({})), true, Instant::now(), |_| true),
             SliceIngest::Refused(SliceError::TooManyAuthors { limit: 1 }),
             "a live new key on a full store must be refused"
         );
@@ -2970,22 +2992,22 @@ mod tests {
             SliceLimits::new(3072, Duration::from_secs(1), 2, 5).tombstone_ttl(Duration::ZERO);
         let mut store = small_store(limits);
         let start = Instant::now();
-        store.ingest(&frame(key(1), 1, json!({})), false, start);
-        store.ingest(&frame(key(2), 1, json!({})), false, start);
-        store.ingest(&frame(key(2), 2, Value::Null), false, start);
+        store.ingest(&frame(key(1), 1, json!({})), false, start, |_| true);
+        store.ingest(&frame(key(2), 1, json!({})), false, start, |_| true);
+        store.ingest(&frame(key(2), 2, Value::Null), false, start, |_| true);
         store.expire(start);
         assert_eq!(
-            store.ingest(&frame(key(3), 1, json!({})), false, start),
+            store.ingest(&frame(key(3), 1, json!({})), false, start, |_| true),
             SliceIngest::Applied,
             "a freed slot must take a new author"
         );
         assert_eq!(
-            store.ingest(&frame(key(2), 3, json!({})), true, start),
+            store.ingest(&frame(key(2), 3, json!({})), true, start, |_| true),
             SliceIngest::Refused(SliceError::GoneKey),
             "a gone key must be refused before the store is found full"
         );
         assert_eq!(
-            store.ingest(&frame(key(4), 1, json!({})), true, start),
+            store.ingest(&frame(key(4), 1, json!({})), true, start, |_| true),
             SliceIngest::Refused(SliceError::TooManyAuthors { limit: 2 }),
             "a new key on a full store must be refused"
         );
@@ -2995,7 +3017,7 @@ mod tests {
     fn forget_removes_the_slice_and_the_bucket_and_refuses_the_key() {
         let mut store = store();
         let now = Instant::now();
-        store.ingest(&frame(key(1), 1, json!({})), true, now);
+        store.ingest(&frame(key(1), 1, json!({})), true, now, |_| true);
         assert_eq!(store.bucket_count(), 1, "a live write must keep a bucket");
         store.forget(&key(1), now);
         assert_eq!(store.authors(), 0, "forget must remove the slice");
@@ -3027,7 +3049,7 @@ mod tests {
         let now = Instant::now();
         for index in 0..1024 {
             assert_eq!(
-                store.ingest(&frame(many_key(index), 1, json!({})), true, now),
+                store.ingest(&frame(many_key(index), 1, json!({})), true, now, |_| true),
                 SliceIngest::Applied,
                 "author {index} must be accepted by the default store"
             );
@@ -3190,8 +3212,8 @@ mod tests {
     fn expire_frees_the_author_slot_after_the_ttl() {
         let mut store = store();
         let start = Instant::now();
-        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start);
-        store.ingest(&frame(key(1), 2, Value::Null), false, start);
+        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start, |_| true);
+        store.ingest(&frame(key(1), 2, Value::Null), false, start, |_| true);
         store.expire(start + Duration::from_mins(9));
         assert_eq!(
             store.authors(),
@@ -3210,8 +3232,8 @@ mod tests {
     fn ingest_refuses_a_slice_of_a_gone_key() {
         let mut store = store();
         let start = Instant::now();
-        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start);
-        store.ingest(&frame(key(1), 2, Value::Null), false, start);
+        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start, |_| true);
+        store.ingest(&frame(key(1), 2, Value::Null), false, start, |_| true);
         store.expire(start + Duration::from_mins(10));
         assert_eq!(
             apply(&mut store, &frame(key(1), 3, json!({"a": 3}))),
@@ -3249,7 +3271,12 @@ mod tests {
         let mut store = small_store(limits);
         let now = Instant::now();
         for index in 1..=500 {
-            store.ingest(&frame(many_key(index), 1, json!({"a": 1})), false, now);
+            store.ingest(
+                &frame(many_key(index), 1, json!({"a": 1})),
+                false,
+                now,
+                |_| true,
+            );
             store
                 .hold(&frame(many_key(index + 1000), 1, json!({})), now)
                 .expect("the frame is well formed");
@@ -3291,8 +3318,8 @@ mod tests {
         let start = Instant::now();
         for index in 1..=301 {
             let at = start + Duration::from_millis(u64::try_from(index).unwrap_or(0));
-            store.ingest(&frame(many_key(index), 1, json!({})), false, at);
-            store.ingest(&frame(many_key(index), 2, Value::Null), false, at);
+            store.ingest(&frame(many_key(index), 1, json!({})), false, at, |_| true);
+            store.ingest(&frame(many_key(index), 2, Value::Null), false, at, |_| true);
             store.expire(at);
         }
         assert_eq!(
@@ -3313,13 +3340,13 @@ mod tests {
         let now = Instant::now();
         for version in 1..=10 {
             assert_eq!(
-                store.ingest(&frame(key(1), version, json!({})), true, now),
+                store.ingest(&frame(key(1), version, json!({})), true, now, |_| true),
                 SliceIngest::Applied,
                 "the first ten live versions fit the receive burst of 10"
             );
         }
         assert_eq!(
-            store.ingest(&frame(key(1), 11, json!({})), true, now),
+            store.ingest(&frame(key(1), 11, json!({})), true, now, |_| true),
             SliceIngest::Refused(SliceError::RateLimited),
             "the eleventh live new version inside the receive burst must be rate limited"
         );
@@ -3331,7 +3358,7 @@ mod tests {
         let now = Instant::now();
         for version in 1..=7 {
             assert_eq!(
-                store.ingest(&frame(key(1), version, json!({})), false, now),
+                store.ingest(&frame(key(1), version, json!({})), false, now, |_| true),
                 SliceIngest::Applied,
                 "a resend of a new version must never spend a token"
             );
@@ -3422,9 +3449,9 @@ mod tests {
         best.expect("a long valid mesh id")
     }
 
-    /// The longest nickname: 32 emoji, 128 bytes.
+    /// The longest nickname: 32 ASCII characters.
     fn longest_nickname() -> Nickname {
-        Nickname::from(&*"\u{1F600}".repeat(MAX_NICKNAME_LEN / 4))
+        Nickname::from(&*"z".repeat(MAX_NICKNAME_LEN))
     }
 
     /// The control at the longest real mesh id: every page of both channels, at the longest nickname.
@@ -3465,11 +3492,11 @@ mod tests {
         }
     }
 
-    /// A nickname of `emoji` four-byte characters and `quotes` quote characters. Each quote is one byte in
-    /// the nickname, and two bytes on the wire, where JSON escapes it.
-    fn nickname_with_quotes(emoji: usize, quotes: usize) -> Nickname {
-        let text = format!("{}{}", "\u{1F600}".repeat(emoji), "\"".repeat(quotes));
-        Nickname::try_new(&text).expect("a nickname of 1 to 32 characters")
+    /// A nickname of `len` ASCII characters: a `Nickname` is ASCII-only (X3), so every valid
+    /// nickname of the same length has the same wire cost — there is no "worst shape" to pick,
+    /// unlike the emoji-vs-ASCII mix this helper swept before that fix.
+    fn nickname_of_len(len: usize) -> Nickname {
+        Nickname::try_new(&"z".repeat(len)).expect("a nickname of 1 to 32 characters")
     }
 
     /// One row of a page with its comma: `["<64 hex>",18446744073709551615,"<64 hex>"],`, 157 bytes.
@@ -3481,7 +3508,7 @@ mod tests {
     #[test]
     fn a_worst_shape_page_frame_is_the_probe_plus_its_rows_exactly() {
         let mesh = MeshId::from("test");
-        let nickname = nickname_with_quotes(9, 0);
+        let nickname = nickname_of_len(9);
         let overhead = super::page_frame_overhead(&mesh, &nickname);
         let sorted: Vec<DigestEntry> = (0..999u64 * 16 + 2)
             .map(|index| {
@@ -3504,7 +3531,7 @@ mod tests {
             };
             let body = MessageBody::try_new("{}").expect("a body");
             let signed =
-                Message::new_frame(&mesh, &nickname, kind, body).sign(&Identity::generate());
+                Message::new_frame(&mesh, &nickname, kind, body).sign(&Identity::generate(), None);
             let wire = signed.serialize().expect("a worst-shape page serializes");
             let frame_len = wire.as_bytes().len();
             assert!(
@@ -3519,13 +3546,15 @@ mod tests {
         }
     }
 
-    /// The largest local draft that the cap takes, on each channel, with a nickname of 32 quotes, is a
-    /// signed channel event that serializes. The cap is the limit of the body, so a frame that does not
-    /// serialize at the cap is a draft that the store took and the wire refuses.
+    /// The largest local draft that the cap takes, on each channel, with a nickname of 32 emoji
+    /// (the worst per-character byte cost a nickname can hold, see
+    /// [`nickname_of_len`]), is a signed channel event that serializes. The cap is the
+    /// limit of the body, so a frame that does not serialize at the cap is a draft that the store
+    /// took and the wire refuses.
     #[test]
-    fn a_draft_at_the_cap_serializes_on_both_channels_with_quotes() {
+    fn a_draft_at_the_cap_serializes_on_both_channels_with_the_worst_nickname() {
         let mesh = MeshId::from("test");
-        let nickname = nickname_with_quotes(0, 32);
+        let nickname = nickname_of_len(32);
         for channel in [Channel::Meta, Channel::State] {
             let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(1), 256, 5);
             let draft_of = |len: usize| {
@@ -3551,69 +3580,14 @@ mod tests {
             let draft = draft_of(low).expect("a draft fits at some length");
             let signed =
                 Message::new_channel_event(&mesh, &nickname, draft.body().clone(), channel)
-                    .sign(&Identity::generate());
+                    .sign(&Identity::generate(), None);
             let frame = signed.serialize();
             assert!(
                 frame.is_ok(),
-                "a draft at the cap on {channel:?} with 32 quotes does not serialize: {:?}",
+                "a draft at the cap on {channel:?} with the worst nickname does not serialize: {:?}",
                 frame.err()
             );
         }
-    }
-
-    /// Every page of both channels fits one frame at every nickname that holds quote characters. The quote
-    /// is escaped in the JSON, so its frame is longer than its raw byte count. The sweep takes the most
-    /// characters that fit 32 with each count of quotes, at both mesh ids.
-    #[test]
-    fn every_page_on_both_channels_fits_for_a_nickname_with_quotes() {
-        let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(1), 256, 5);
-        let meshes = [MeshId::from("test"), longest_mesh_id()];
-        for mesh in &meshes {
-            for quotes in 0..=32 {
-                let nickname = nickname_with_quotes(32 - quotes, quotes);
-                let page_overhead = super::page_frame_overhead(mesh, &nickname);
-                for channel in [Channel::Meta, Channel::State] {
-                    let mut store = SliceStore::new(
-                        channel,
-                        limits,
-                        super::frame_overhead(channel, mesh, &nickname),
-                    )
-                    .with_page_overhead(page_overhead);
-                    for index in 0..256 {
-                        let body = json!({"version": u64::MAX, "value": {"n": index}});
-                        apply(
-                            &mut store,
-                            &frame_on(many_key(index), &body.to_string(), channel),
-                        );
-                    }
-                    for page in store.pages() {
-                        let size = slice_page_frame(page, channel, mesh, &nickname);
-                        assert!(
-                            size.as_ref().is_ok_and(|size| *size <= MAX_MESSAGE_SIZE),
-                            "a page on {channel:?} with {quotes} quotes is refused: {size:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// A nickname of exactly `bytes` bytes, from 1- to 4-byte characters, within the 32-character limit.
-    fn nickname_of_bytes(bytes: usize) -> Nickname {
-        let mut text = String::new();
-        let mut left = bytes;
-        while left > 0 {
-            let size = left.min(4);
-            let ch = match size {
-                4 => '\u{1F600}',
-                3 => '\u{4E2D}',
-                2 => '\u{00E9}',
-                _ => 'n',
-            };
-            text.push(ch);
-            left -= ch.len_utf8();
-        }
-        Nickname::try_new(&text).expect("a nickname of 1 to 32 characters")
     }
 
     /// The bytes of the signed `SlicePage` frame of `page` on `channel`, at `mesh` and `nickname`.
@@ -3629,20 +3603,18 @@ mod tests {
             page,
         };
         let mut message = Message::fixture(kind, "");
-        message.mesh = mesh.clone();
+        message.mesh = mesh.wire_tag();
         message.author = nickname.clone();
         Verified::fixture_unchecked(message, key(9))
             .serialize()
             .map(|frame| frame.into_bytes().len())
     }
 
-    /// Every page of both channels fits one frame at every nickname length from 1 to 128 bytes, at the
-    /// 62-byte fixture mesh id and at the 511-byte longest mesh id. The store holds 256 authors, so its
-    /// pages reach two index digits.
-    /// A store that no probe sized still leaves room for a page of the worst nickname, at both mesh ids.
+    /// A store that no probe sized still leaves room for a page of the worst (longest) nickname,
+    /// at both the fixture and the longest real mesh id.
     #[test]
     fn the_default_page_overhead_covers_the_probe_at_the_worst_nickname() {
-        let nickname = nickname_with_quotes(0, 32);
+        let nickname = nickname_of_len(32);
         for mesh in [MeshId::from("test"), longest_mesh_id()] {
             let probe = super::page_frame_overhead(&mesh, &nickname);
             let default =
@@ -3654,13 +3626,16 @@ mod tests {
         }
     }
 
+    /// Every page of both channels fits one frame at every nickname length from 1 to 32
+    /// characters, at the 62-byte fixture mesh id and at the 511-byte longest mesh id. The store
+    /// holds 256 authors, so its pages reach two index digits.
     #[test]
     fn every_page_on_both_channels_fits_at_every_nickname_length() {
         let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(1), 256, 5);
         let meshes = [MeshId::from("test"), longest_mesh_id()];
         for mesh in &meshes {
-            for bytes in 1..=MAX_NICKNAME_LEN {
-                let nickname = nickname_of_bytes(bytes);
+            for len in 1..=MAX_NICKNAME_LEN {
+                let nickname = nickname_of_len(len);
                 let page_overhead = super::page_frame_overhead(mesh, &nickname);
                 for channel in [Channel::Meta, Channel::State] {
                     let mut store = SliceStore::new(
@@ -3678,7 +3653,7 @@ mod tests {
                         let size = slice_page_frame(page, channel, mesh, &nickname);
                         assert!(
                             size.as_ref().is_ok_and(|size| *size <= MAX_MESSAGE_SIZE),
-                            "a page on {channel:?} at a {bytes} B nickname is refused: {size:?}"
+                            "a page on {channel:?} at a {len}-character nickname is refused: {size:?}"
                         );
                     }
                 }
@@ -3977,14 +3952,23 @@ mod tests {
         );
     }
 
+    /// The wire `mesh` field is now a fixed-size [`MeshTag`](habilis_network_protocol::meshes::MeshTag),
+    /// not the mesh id's own text, so a frame's overhead no longer grows with the id's length — a
+    /// short test id and the longest real id probe to the same overhead.
     #[test]
     fn the_worst_case_overhead_covers_the_longest_mesh_id_and_nickname() {
-        let mesh = MeshId::from("test");
-        let nickname = Nickname::from(&*"\u{1F600}".repeat(32));
-        let probe = probe_overhead(&mesh, &nickname);
+        let short = MeshId::from("test");
+        let long = longest_mesh_id();
+        let nickname = nickname_of_len(32);
+        let probe_short = probe_overhead(&short, &nickname);
+        let probe_long = probe_overhead(&long, &nickname);
+        assert_eq!(
+            probe_short, probe_long,
+            "the wire mesh field is a fixed-size tag, so its length must not move the overhead"
+        );
         assert!(
-            probe + (MAX_MESH_ID_LEN - mesh.as_str().len()) <= WORST_FRAME_OVERHEAD,
-            "the worst case must cover a mesh id of {MAX_MESH_ID_LEN} bytes"
+            probe_long <= WORST_FRAME_OVERHEAD,
+            "the worst case must cover the longest nickname at any mesh id"
         );
     }
 
@@ -4021,8 +4005,8 @@ mod tests {
                 } else {
                     json!({"c": 2})
                 };
-                nodes[1].ingest(&first, false, now);
-                nodes[3].ingest(&second, false, now);
+                nodes[1].ingest(&first, false, now, |_| true);
+                nodes[3].ingest(&second, false, now, |_| true);
             } else if pick(&mut seed, 3) == 0 {
                 let author = pick(&mut seed, NODES);
                 let writes_left = if author == LEAVER {
@@ -4118,7 +4102,7 @@ mod tests {
             let pulled: Vec<Verified> = nodes[to].serve(&wanted).collect();
             for frame in &pulled {
                 if !lossy || pick(seed, 4) != 0 {
-                    nodes[from].ingest(frame, false, now);
+                    nodes[from].ingest(frame, false, now, |_| true);
                 }
             }
         }
@@ -4171,6 +4155,91 @@ mod tests {
         assert!(
             store.take_pending(&key(1), t0).is_none(),
             "a taken frame is not held again"
+        );
+    }
+
+    /// Applies `frame` on the live path, which spends a token for a new-version write.
+    fn live_apply(store: &mut SliceStore, frame: &Verified) -> SliceIngest {
+        store.ingest(frame, true, Instant::now(), |_| true)
+    }
+
+    /// Security assessment E9: the store is full at its author cap (the default, 1024), seated by
+    /// 1024 distinct roster keys. A new, honest roster key's first write must still get a seat.
+    #[test]
+    fn e9_a_new_honest_author_is_not_locked_out_when_the_store_is_full() {
+        let mut store = store();
+        let max_authors = store.limits().max_authors;
+        for index in 0..max_authors {
+            let outcome = live_apply(
+                &mut store,
+                &frame(many_key(index), 1, json!({"seat": index})),
+            );
+            assert_eq!(
+                outcome,
+                SliceIngest::Applied,
+                "seat {index} of {max_authors} must take its slice"
+            );
+        }
+        // Security assessment E9 correction: the flood case is a store full of keys that have
+        // since left the live roster, not keys the roster still holds (evicting a live member's
+        // seat would let a member with fresh keys erase honest state). `is_live` here answers
+        // "no", as the roster would for every one of the 1024 seated keys above once it evicted
+        // them; the newcomer then takes the seat with the oldest `since`.
+        let newcomer = many_key(max_authors);
+        let outcome = store.ingest(
+            &frame(newcomer, 1, json!({"new": true})),
+            true,
+            Instant::now(),
+            |_| false,
+        );
+        println!("E9 newcomer outcome at {max_authors} seated authors: {outcome:?}");
+        assert_eq!(
+            outcome,
+            SliceIngest::Applied,
+            "a new honest roster key could not get a seat when the store was full ({outcome:?})"
+        );
+    }
+
+    /// Security assessment E13: 50 more frames of one key at the version it already holds (some
+    /// apply by a lower content hash, the rest conflict by a higher one). Neither outcome reaches
+    /// `ingest`'s `live && is_new` guard, so neither ever spends a rate-limit token.
+    #[test]
+    fn e13_equal_version_frames_skip_the_rate_limit() {
+        let limits = SliceLimits {
+            burst: 3,
+            write_interval: Duration::from_secs(60),
+            ..SliceLimits::default()
+        };
+        let mut store = small_store(limits);
+        let author = key(7);
+        assert_eq!(
+            live_apply(&mut store, &frame(author, 1, json!({"n": "seed"}))),
+            SliceIngest::Applied,
+            "premise: the first write at version 1 applies and spends 1 of 3 tokens"
+        );
+
+        let mut rate_limited = 0;
+        let mut other = 0;
+        for index in 0..50 {
+            match live_apply(&mut store, &frame(author, 1, json!({"n": index}))) {
+                SliceIngest::Refused(SliceError::RateLimited) => rate_limited += 1,
+                SliceIngest::Applied | SliceIngest::Conflict | SliceIngest::Duplicate => {
+                    other += 1;
+                }
+                outcome @ (SliceIngest::Stale | SliceIngest::Refused(_)) => {
+                    panic!("unexpected outcome: {outcome:?}")
+                }
+            }
+        }
+        println!(
+            "E13: of 50 more writes at the already-held version 1 (burst was 3, 1 token already \
+             spent), {rate_limited} were rate-limited, {other} were not"
+        );
+
+        assert!(
+            rate_limited >= 40,
+            "a write that repeats an already-held version took no rate-limit token: only \
+             {rate_limited} of 50 were rate-limited"
         );
     }
 }

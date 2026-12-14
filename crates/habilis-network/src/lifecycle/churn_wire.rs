@@ -25,6 +25,7 @@ use crate::protocol::{
 use crate::testing::{FrameClass, WireCounter, endpoint_id, fresh_state, nick};
 use crate::transport::{MeshSender, PayloadPath};
 use crate::util::clock::Instant;
+use crate::util::tuning::NEWCOMER_FLOOD_INTERVAL;
 use crate::{gossip, protocol};
 
 struct Inert;
@@ -58,13 +59,13 @@ fn data_frame(mesh: &MeshId, us: &protocol::Nickname, identity: &Identity, len: 
         ),
     );
     message.timestamp = UnixSecs::now();
-    message.sign(identity)
+    message.sign(identity, None)
 }
 
 /// The bytes of one `PeerInfo` frame that the host and the key of the node do not decide: the
 /// envelope, the nickname, the stamp, the proof and the signature. The address of the node and the
 /// Base58 text of its seal key vary per run, so each frame counts them from its own body.
-const ANNOUNCE_FIXED_BYTES: usize = 563;
+const ANNOUNCE_FIXED_BYTES: usize = 641;
 
 /// The bytes that one `PeerInfo` frame has on top of [`ANNOUNCE_FIXED_BYTES`], read back from the
 /// frame itself.
@@ -105,9 +106,10 @@ fn announce_varying_bytes(frames: &[Vec<u8>]) -> usize {
 }
 
 /// The unmeshed minute sends no membership, document or other frame. The bytes of the data frames
-/// and of the keepalives are exact: 15 runs gave the same line. The bytes of the 5 `PeerInfo` frames
-/// are the fixed part of each frame plus its own address and seal key text, which the host and the
-/// key decide: `varying_bytes` is the sum over the 5 frames. A change to the wire form moves them.
+/// and of the keepalives are exact: 15 runs gave the same line. The bytes of the 2 `PeerInfo`
+/// frames (review round 2, R7: 1 at once plus 1 trailing, not 1 per arrival) are the fixed part
+/// of each frame plus its own address and seal key text, which the host and the key decide:
+/// `varying_bytes` is the sum over those frames. A change to the wire form moves them.
 fn assert_no_other_frame_and_exact_bytes(counter: &WireCounter, varying_bytes: usize) {
     for class in [
         FrameClass::Membership,
@@ -120,11 +122,12 @@ fn assert_no_other_frame_and_exact_bytes(counter: &WireCounter, varying_bytes: u
             "the unmeshed minute sent a {class:?} frame: {counter}"
         );
     }
-    let announce = 5 * ANNOUNCE_FIXED_BYTES + varying_bytes;
+    // Review round 2, R7 changed the unmeshed minute's own Announce count from 5 to 2.
+    let announce = 2 * ANNOUNCE_FIXED_BYTES + varying_bytes;
     for (class, bytes) in [
-        (FrameClass::Data, 4655),
+        (FrameClass::Data, 5045),
         (FrameClass::Announce, announce),
-        (FrameClass::Alive, 852),
+        (FrameClass::Alive, 1008),
     ] {
         assert_eq!(
             counter.bytes(class),
@@ -134,7 +137,7 @@ fn assert_no_other_frame_and_exact_bytes(counter: &WireCounter, varying_bytes: u
     }
     assert_eq!(
         counter.total_bytes(),
-        4655 + announce + 852,
+        5045 + announce + 1008,
         "the bytes of the minute moved: {counter}"
     );
 }
@@ -193,7 +196,7 @@ fn wire_cost_of_one_minute_with_5_peers() {
             "bold-finch",
             "wild-crane",
         ] {
-            let joined = Message::new_joined(&mesh, &nick(name)).sign(&Identity::generate());
+            let joined = Message::new_joined(&mesh, &nick(name)).sign(&Identity::generate(), None);
             let observed = observe(&joined, &mut state, &context);
             handle_presence(
                 PresenceEvent {
@@ -207,6 +210,16 @@ fn wire_cost_of_one_minute_with_5_peers() {
                 &context,
             )
             .await;
+        }
+        // Review round 2, R7: the first of the 5 newcomers floods PeerInfo at once; the other 4
+        // defer to a trailing flood once NEWCOMER_FLOOD_INTERVAL ends. Advance time (not a real
+        // sleep) to pay it, matching what the next alive tick would do in the real loop.
+        let after_newcomer_interval =
+            Instant::now() + NEWCOMER_FLOOD_INTERVAL + Duration::from_millis(1);
+        if state.take_deferred_newcomer_peerinfo(after_newcomer_interval) {
+            gossip::broadcast_peer_info(&mut state, &context).await;
+            state.last_sent_at = after_newcomer_interval;
+            state.note_newcomer_flood(after_newcomer_interval);
         }
         for _ in 0..5 {
             gossip::broadcast_msg(&sender, &data_frame(&mesh, &us, &identity, 512)).await;
@@ -235,10 +248,13 @@ fn wire_cost_of_one_minute_with_5_peers() {
             0,
             "this node announced its own joined again for an arrival: {counter}"
         );
+        // Review round 2, R7 changed this from 5 (one PeerInfo flood per arrival) to 2: the
+        // first of the 5 newcomers floods at once, the other 4 share 1 trailing flood once the
+        // newcomer-flood interval ends, since one flood already serves every newcomer of it.
         assert_eq!(
             counter.frames(FrameClass::Announce),
-            5,
-            "each arrival needs exactly one PeerInfo dial hint: {counter}"
+            2,
+            "a burst of 5 arrivals needs 1 PeerInfo dial hint at once plus 1 trailing: {counter}"
         );
         assert_eq!(
             counter.frames(FrameClass::Alive),
@@ -279,7 +295,7 @@ fn the_announce_bytes_follow_the_address_and_the_seal_key_that_each_frame_carrie
         let message =
             Message::new_peer_info(&mesh, &us, MessageBody::from(body.to_string().as_str()));
         let wire = message
-            .sign(&identity)
+            .sign(&identity, None)
             .serialize()
             .expect("a frame serializes");
         wire.into_bytes().to_vec()
@@ -337,5 +353,5 @@ fn a_seal_that_is_not_the_base58_of_32_bytes_is_refused() {
     body["seal"] = serde_json::Value::String("ab".repeat(32));
     let message = Message::new_peer_info(&mesh, &us, MessageBody::from(body.to_string().as_str()));
 
-    let _ = varying_bytes_of(&message.sign(&identity));
+    let _ = varying_bytes_of(&message.sign(&identity, None));
 }

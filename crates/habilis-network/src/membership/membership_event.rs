@@ -253,8 +253,8 @@ mod tests {
         let hex: String = key.to_string();
         let nickname = Nickname::from("twin");
         let mesh = MeshId::from("test");
-        let joined = Message::new_joined(&mesh, &nickname).sign(&identity);
-        let left = Message::new_left(&mesh, &nickname).sign(&identity);
+        let joined = Message::new_joined(&mesh, &nickname).sign(&identity, None);
+        let left = Message::new_left(&mesh, &nickname).sign(&identity, None);
         let events: [(&str, NodeEvent); 4] = [
             (
                 "joined",

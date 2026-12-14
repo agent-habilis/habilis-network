@@ -73,6 +73,14 @@ features = [
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
 
+# Host-only, for `fs::disk_store`'s private-temp-file write: an unpredictable temp name needs
+# real randomness, and a unix host's open additionally refuses to follow a symlink there.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rand.workspace = true
+
+[target.'cfg(all(not(target_arch = "wasm32"), unix))'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [features]
 default = []
 # Browsers have no native BLAKE3 — `crypto.subtle` does not offer it — so wasm

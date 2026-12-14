@@ -87,7 +87,7 @@ mod tests {
             test_key("bob"),
             &MessageId::random(),
         )
-        .sign(&Identity::generate())
+        .sign(&Identity::generate(), None)
     }
 
     fn open_broadcast() -> Verified {
@@ -101,7 +101,7 @@ mod tests {
                 body(),
             ),
         )
-        .sign(&Identity::generate())
+        .sign(&Identity::generate(), None)
     }
 
     // ── lane peers ────────────────────────────────────────────────────
@@ -959,14 +959,14 @@ mod tests {
                 body(),
             ),
         )
-        .sign(&Identity::generate());
+        .sign(&Identity::generate(), None);
         let pong = Message::new_pong(
             &mesh(),
             &nick("alice"),
             test_key("bob"),
             &MessageId::random(),
         )
-        .sign(&Identity::generate());
+        .sign(&Identity::generate(), None);
         assert_eq!(
             route(&request, &state),
             Route::Unicast(bob),
@@ -999,7 +999,7 @@ mod tests {
     /// The frame that these tests send to a key: a `Pong`, the simplest directed kind.
     fn directed_msg_to(key: AuthorKey) -> Verified {
         Message::new_pong(&mesh(), &nick("alice"), key, &MessageId::random())
-            .sign(&Identity::generate())
+            .sign(&Identity::generate(), None)
     }
 
     /// Two live keys use one nickname. A frame names its recipient by key, so each key has its
@@ -1522,12 +1522,13 @@ mod tests {
                 body(),
             ),
         )
-        .sign(&state.identity)
+        .sign(&state.identity, None)
     }
 
     /// A frame that this node signed, directed to `key`.
     fn own_directed(state: &EventLoopState, key: AuthorKey) -> Verified {
-        Message::new_pong(&mesh(), &nick("alice"), key, &MessageId::random()).sign(&state.identity)
+        Message::new_pong(&mesh(), &nick("alice"), key, &MessageId::random())
+            .sign(&state.identity, None)
     }
 
     fn resolved_to(

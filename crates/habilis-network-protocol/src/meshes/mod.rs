@@ -45,11 +45,15 @@ const NAME_MAX_BYTES: usize = super::identifier::MAX_CHARS * 4;
 mod choice_error;
 mod locked_mesh;
 mod mesh;
+mod mesh_proof;
 mod mesh_secret;
+mod mesh_tag;
 
 pub use choice_error::ChoiceError;
 pub use locked_mesh::{LockedMesh, UnlockError};
 pub use mesh::Mesh;
+pub use mesh_proof::{FrameMacKey, MeshProof};
+pub use mesh_tag::MeshTag;
 
 #[cfg(test)]
 #[path = "tests.rs"]

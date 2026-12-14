@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, EndpointId};
+use n0_future::time::Instant as TokioInstant;
 
 use super::proof_exchange::ProofExchange;
 use crate::chunk_fetch::{ChunkServeBudget, Fetches};
@@ -33,7 +34,7 @@ use crate::gossip::digest_round::DigestRound;
 use crate::gossip::outstanding_pulls::OutstandingPulls;
 use crate::gossip::serve_budget::ServeBudget;
 use crate::protocol::identity::{Identity, IdentityProof, verify_proof};
-use crate::protocol::meshes::Mesh;
+use crate::protocol::meshes::FrameMacKey;
 use crate::protocol::messages::{Authored, Message, Verified, WireFrame};
 use crate::protocol::{AuthorKey, DedupKey, MeshId, Nickname, ShardGroup, SymmetricKey, UnixSecs};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
@@ -46,8 +47,9 @@ use habilis_network_protocol::ContentHash;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
-    KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,
-    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
+    KNOWN_ENDPOINTS_CAP, LANE_WANTED, NEWCOMER_FLOOD_INTERVAL, PENDING_OUTBOUND_CAP, QUIET_CAP,
+    REASSEMBLED_GROUPS_CAP, RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED,
+    UNPROVEN_ROSTER_CAP, UNSUPPORTED_VERSION_CAP,
 };
 
 use crate::gossip::lan;
@@ -334,15 +336,18 @@ impl ChannelDocs {
         protocol::MessageBody::try_new(&body.to_string()).ok()
     }
 
-    /// Takes a signed slice frame of `channel` into the store.
+    /// Takes a signed slice frame of `channel` into the store. `is_live` is the caller's roster
+    /// check, asked only of an already-seated key when a new author arrives at a full store (see
+    /// [`SliceStore::ingest`]).
     pub(crate) fn ingest(
         &mut self,
         channel: protocol::Channel,
         frame: &Verified,
         live: bool,
         now: Instant,
+        is_live: impl Fn(&AuthorKey) -> bool,
     ) -> SliceIngest {
-        self.get_mut(channel).ingest(frame, live, now)
+        self.get_mut(channel).ingest(frame, live, now, is_live)
     }
 
     /// Holds a signed slice frame of `channel` for an author that is not in the roster yet.
@@ -638,6 +643,18 @@ pub struct EventLoopState {
     /// `broadcast_peer_info`; read by the `joined` and `NeighborUp` re-flood gates and by the
     /// periodic refresh.
     pub(crate) peerinfo_flood: Option<PeerInfoFlood>,
+    /// The last flood of our `PeerInfo` a newcomer's first sighting caused, kept separate from
+    /// `peerinfo_flood` (any cause): at most one such flood per `RELINK_COOLDOWN` window, since
+    /// one flood is a broadcast that already serves every newcomer of the same window. Stamped
+    /// by [`Self::note_newcomer_flood`]; read by `joined_refloods_peerinfo`'s newcomer branch
+    /// (review round 2, R7).
+    pub(crate) last_newcomer_flood: Option<Instant>,
+    /// When a held-back newcomer flood (see [`Latch::NewcomerPeerInfoDeferred`]) is due:
+    /// `last_newcomer_flood + NEWCOMER_FLOOD_INTERVAL` at the moment it was deferred. The event
+    /// loop's own `select!` sleeps on this directly (`sleep_until_opt`), rather than on a
+    /// periodic tick, so a held-back newcomer never waits longer than the interval itself for
+    /// its trailing flood. `None` while nothing is deferred (review round 2, R7).
+    pub(crate) newcomer_flood_deadline: Option<TokioInstant>,
     /// The latches that this member has set and not yet cleared, see [`Latch`].
     pub(crate) latches: BTreeSet<Latch>,
     /// The address our last `PeerInfo` carried. `None` until the first flood.
@@ -775,6 +792,11 @@ pub struct EventLoopState {
     /// Last time we broadcast anything. Lets idle daemons suppress
     /// their `Alive` keepalive when they're already chatty.
     pub(crate) last_sent_at: Instant,
+    /// Last time `greet_new_peer` (`crate::gossip::recv`) broadcast our `PeerInfo` for a newcomer's
+    /// first frame. A burst of newcomers in one `ALIVE_INTERVAL` window shares one broadcast
+    /// (security assessment E8): each one already learns our address from the single flood, so
+    /// repeating it once per newcomer answers nobody new.
+    pub(crate) last_peer_info_greet: Option<Instant>,
     /// Wall-clock unix seconds when this daemon started — its join
     /// instant. The node still receives & relays older messages
     /// (the backfill keeps the mesh's set uniform), but messages
@@ -1004,15 +1026,16 @@ pub struct EventLoopState {
     /// blob ticket inherits the same password — a scraped ticket then can't be
     /// redeemed without it. Kept out of logs (`Password` redacts its `Debug`).
     pub(crate) mesh_password: Option<crypto::Password>,
-    /// The invite-only **creator's** mesh (secrets and all), retained so the
-    /// `invite` IPC command can mint. `Some` only on the creator; set from
-    /// `EventLoopConfig` after construction, so `new` defaults it to `None`
-    /// and the many test call sites need no new argument.
-    pub(crate) mint_mesh: Option<Mesh>,
     /// Symmetric key for broadcast-chat app bodies on a passworded
     /// mesh, `derive_secret(mesh_key, "broadcast")` — domain-separated from
     /// the state/meta doc keys. `None` ⇒ chat stays plaintext. Wiped on drop.
     pub(crate) broadcast_key: Option<SymmetricKey>,
+    /// Symmetric key for a frame's [`crate::protocol::meshes::MeshProof`] on a passworded mesh,
+    /// `derive_secret(mesh_key, "frame-mac")` — domain-separated from the other per-channel keys
+    /// above (review round 2, R4: the id's text alone, which a directory listing publishes,
+    /// must not be enough to build a proof the receive gate accepts). `None` ⇒ the proof stays
+    /// keyed on the id alone, correct for a mesh with no password. Wiped on drop.
+    pub(crate) frame_mac_key: Option<FrameMacKey>,
     /// Where the event loop's wakeups went since the last census.
     pub(crate) idle: IdleCounters,
 }
@@ -1103,7 +1126,8 @@ impl EventLoopState {
         } = init.secrets;
         // Per-channel keys, domain-separated from each other and from every other seed-derived
         // secret. `None` (passwordless): the docs and the broadcast chat stay plaintext.
-        let [state_key, meta_key, broadcast_key, chunk_key] = Self::channel_keys(mesh_key.as_ref());
+        let ([state_key, meta_key, broadcast_key, chunk_key], frame_mac_key) =
+            Self::channel_keys(mesh_key.as_ref());
         Self {
             linked_endpoints: HashSet::new(),
             orphaned_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
@@ -1123,6 +1147,8 @@ impl EventLoopState {
             peer_info_proof: None,
             relink: Cooldown::new(RELINK_COOLDOWN),
             peerinfo_flood: None,
+            last_newcomer_flood: None,
+            newcomer_flood_deadline: None,
             latches: BTreeSet::new(),
             last_flooded_addr: None,
             below_target_since: None,
@@ -1157,6 +1183,7 @@ impl EventLoopState {
             left_keys: Goodbyes::default(),
             surfaced: HashSet::new(),
             last_sent_at: now,
+            last_peer_info_greet: None,
             joined_at: UnixSecs::now(),
             standing: BTreeSet::from([Standing::GossipOpen]),
             rendezvous_flags: BTreeSet::from([RendezvousFlag::AnswersJsep]),
@@ -1247,21 +1274,22 @@ impl EventLoopState {
             recovery_trips: 0,
             ping_round: None,
             mesh_password,
-            mint_mesh: None,
             broadcast_key,
+            frame_mac_key,
             idle: IdleCounters::default(),
         }
     }
 
-    /// The keys of the `state` channel, the `meta` channel, the broadcast chat and the chunks of a large value.
-    fn channel_keys(mesh_key: Option<&SymmetricKey>) -> [Option<SymmetricKey>; 4] {
-        [
-            b"state-doc".as_slice(),
-            b"meta-doc",
-            b"broadcast",
-            b"chunks",
-        ]
-        .map(|label| mesh_key.map(|key| key.derive(label)))
+    /// The keys of the `state` channel, the `meta` channel, the broadcast chat, and the chunks
+    /// of a large value, together with a frame's mesh proof's own key: the latter is a
+    /// [`FrameMacKey`], a distinct type from the other four (review round 4, G2), so the two
+    /// cannot share one homogeneous array.
+    fn channel_keys(
+        mesh_key: Option<&SymmetricKey>,
+    ) -> ([Option<SymmetricKey>; 4], Option<FrameMacKey>) {
+        let labels: [&[u8]; 4] = [b"state-doc", b"meta-doc", b"broadcast", b"chunks"];
+        let per_channel = labels.map(|label| mesh_key.map(|key| key.derive(label)));
+        (per_channel, Self::derive_frame_mac_key(mesh_key))
     }
 
     /// The number of members of the mesh as this node counts them: the peers whose arrival was
@@ -1719,17 +1747,76 @@ impl EventLoopState {
         now.duration_since(flood.at) >= period
     }
 
-    /// Whether a `joined` received at `now` re-floods our `PeerInfo`. A first
-    /// sighting (`joined_new`) always does: the newcomer linked to the
-    /// rendezvous, so no `NeighborUp` on this loop will send it our address.
-    /// A re-announce does only once per window since any flood: one newcomer
-    /// makes every member re-announce, and a per-trigger key would let each
-    /// member flood once per re-announce it hears (N²).
+    /// Whether a `joined` received at `now` re-floods our `PeerInfo` at once. A first sighting
+    /// (`joined_new`) and a re-announce are throttled by two separate windows, since the two
+    /// have different causes:
+    ///
+    /// - A first sighting means the newcomer linked to the rendezvous, so no `NeighborUp` on
+    ///   this loop will send it our address, and no other newcomer's flood of the same burst
+    ///   helps it either. But one flood is a broadcast: it already serves every newcomer of the
+    ///   same window, so a first sighting floods at once only when no newcomer-caused flood has
+    ///   gone out this window; otherwise it defers one, paid once the window ends (review round
+    ///   2, R7 — see [`Self::defer_newcomer_peerinfo`]), so no newcomer is missed.
+    /// - A re-announce floods only once per window since any flood, whatever caused it: one
+    ///   newcomer makes every member re-announce, and a per-trigger key would let each member
+    ///   flood once per re-announce it hears (N²).
     pub(crate) fn joined_refloods_peerinfo(&self, joined_new: bool, now: Instant) -> bool {
-        joined_new
-            || self
-                .peerinfo_flood
+        if joined_new {
+            self.last_newcomer_flood
+                .is_none_or(|at| now.duration_since(at) >= NEWCOMER_FLOOD_INTERVAL)
+        } else {
+            self.peerinfo_flood
                 .is_none_or(|flood| now.duration_since(flood.at) >= RELINK_COOLDOWN)
+        }
+    }
+
+    /// Record a `PeerInfo` flood that a newcomer's first sighting caused, at `now`.
+    pub(crate) fn note_newcomer_flood(&mut self, now: Instant) {
+        self.last_newcomer_flood = Some(now);
+    }
+
+    /// Remember that a newcomer's first sighting wanted to flood our `PeerInfo` but was held
+    /// back by the newcomer-flood window, at `now`: paid once the window ends (see
+    /// [`Self::take_newcomer_flood_fired`]), so the newcomer is not missed. Sets
+    /// [`Self::newcomer_flood_deadline`] to the moment the window ends, for the event loop's own
+    /// `select!` to sleep on directly, rather than wait for a periodic tick.
+    pub(crate) fn defer_newcomer_peerinfo(&mut self, now: Instant) {
+        self.latches.insert(Latch::NewcomerPeerInfoDeferred);
+        let elapsed = self
+            .last_newcomer_flood
+            .map_or(Duration::ZERO, |at| now.duration_since(at));
+        let remaining = NEWCOMER_FLOOD_INTERVAL.saturating_sub(elapsed);
+        self.newcomer_flood_deadline = Some(TokioInstant::now() + remaining);
+    }
+
+    /// Whether a held-back newcomer flood is due at `now`: the newcomer-flood window has ended.
+    /// Taking it clears the mark and [`Self::newcomer_flood_deadline`]. Tests only: production
+    /// takes the flood through [`Self::take_newcomer_flood_fired`] instead, which the event
+    /// loop's `select!` branch itself gates on firing, not a second elapsed check.
+    #[cfg(test)]
+    pub(crate) fn take_deferred_newcomer_peerinfo(&mut self, now: Instant) -> bool {
+        let due = self.latches.contains(&Latch::NewcomerPeerInfoDeferred)
+            && self
+                .last_newcomer_flood
+                .is_none_or(|at| now.duration_since(at) >= NEWCOMER_FLOOD_INTERVAL);
+        if due {
+            self.latches.remove(&Latch::NewcomerPeerInfoDeferred);
+            self.newcomer_flood_deadline = None;
+        }
+        due
+    }
+
+    /// Whether the event loop's own `select!` branch just woke on [`Self::newcomer_flood_deadline`]:
+    /// unconditional, with no re-check against `last_newcomer_flood` on the other clock. The two
+    /// clocks ([`Instant`], real off wasm, and the `select!` branch's `TokioInstant`, pausable
+    /// off wasm) can disagree by a small scheduling margin at the exact moment the deadline
+    /// fires; re-checking elapsed time there could read "not yet due" and lose the flood rather
+    /// than merely delay it. The `TokioInstant` deadline that woke the branch is itself the sole
+    /// authority for "when" (review round 2, R7).
+    pub(crate) fn take_newcomer_flood_fired(&mut self) -> bool {
+        let fired = self.latches.remove(&Latch::NewcomerPeerInfoDeferred);
+        self.newcomer_flood_deadline = None;
+        fired
     }
 
     /// Drop `nick`'s dial hint and, with it, the path verdict keyed on that
@@ -2166,6 +2253,101 @@ impl EventLoopState {
         for key in &strangers {
             self.docs.release(key);
         }
+    }
+
+    /// Whether `key` has shown any identity proof of its claimed nickname, active or pending.
+    ///
+    /// Security assessment E8: a proof is self-made, so a holder of the mesh credential can sign
+    /// one for any nickname it likes. "Proven" is not a trust level here, only a bound on the cost
+    /// of a flood of fresh keys, each with its own nickname and no proof at all.
+    fn roster_entry_is_proven(&self, key: &AuthorKey) -> bool {
+        self.names
+            .get(key)
+            .is_some_and(|nickname| self.proofs.proof_for_admission(key, nickname).is_some())
+    }
+
+    /// Removes `key` from the roster to make room, as [`crate::lifecycle::heartbeat::tick_sweep`]'s
+    /// quiet-TTL lapse does: the key can return, so it keeps its name and loses no trust, only its
+    /// roster entry and the slices that [`Self::release_strangers`] would otherwise drop at the
+    /// next sweep.
+    fn evict_for_roster_cap(&mut self, key: AuthorKey) {
+        let was_peer = self.peers.remove(&key);
+        self.quiet.remove(&key);
+        self.quiet_since.remove(&key);
+        self.clock_evidence.quiet_aged.remove(&key);
+        self.clock_evidence.lapsed_quiet.remove(&key);
+        self.clock_evidence.lapsed_quiet.insert(key);
+        if was_peer {
+            self.surfaced.remove(&key);
+            self.write_peer_count();
+        }
+        self.release_strangers();
+    }
+
+    /// Whether `held` counts as live right now: heard inside the liveness window
+    /// ([`crate::util::tuning::alive_timeout`]) *and* in the roster as a peer, not merely
+    /// quiet — a key that lapsed quiet is, by definition, a key the sweep saw no traffic from
+    /// (review round 2, R5).
+    fn is_live(&self, held: &AuthorKey, now: Instant) -> bool {
+        self.peers.contains(held)
+            && self
+                .last_seen
+                .get(held)
+                .is_some_and(|heard| now.duration_since(*heard) < tuning::alive_timeout())
+    }
+
+    /// Makes room in the roster for `key`, new under `nickname`, before `lifecycle::observe`
+    /// admits it. Security assessment E8: a flood of fresh, unproven keys must not grow the
+    /// roster past [`UNPROVEN_ROSTER_CAP`] unproven entries, nor the whole roster (`peers` +
+    /// `quiet`) past [`QUIET_CAP`] (the slice store's own author cap, architecture doc section 8).
+    /// The least recently heard entry that is not live makes room for it, an unproven one first,
+    /// and the own key is never a victim. Review round 2, R5: a live entry (heard inside the
+    /// liveness window) is never a victim either, whatever its proof or how long ago it was heard
+    /// relative to the others — a burst of fresh keys, each newer than every live entry, must not
+    /// be able to evict a live entry just for being the *least* recently heard live one. Returns
+    /// whether `key` was given room: `false` only when every held entry is live, in which case
+    /// nothing is evicted (and so no slice — [`Self::release_strangers`] only drops the slice of
+    /// an entry this evicts) and the caller refuses `key` instead of admitting it over the cap.
+    #[must_use]
+    pub(crate) fn make_room_for_newcomer(&mut self, key: AuthorKey, nickname: &Nickname) -> bool {
+        let own = self.identity.author_key();
+        if key == own || self.peers.contains(&key) || self.quiet.contains(&key) {
+            return true;
+        }
+        let incoming_proven = self.proofs.proof_for_admission(&key, nickname).is_some();
+        let others = self.peers.iter().chain(self.quiet.iter());
+        let held_keys = others.filter(|held| **held != own);
+        let entries: Vec<(AuthorKey, bool)> = held_keys
+            .map(|held| (*held, self.roster_entry_is_proven(held)))
+            .collect();
+        let unproven_count = entries.iter().filter(|(_, proven)| !proven).count();
+        let needs_room = entries.len() >= QUIET_CAP
+            || (!incoming_proven && unproven_count >= UNPROVEN_ROSTER_CAP);
+        if !needs_room {
+            return true;
+        }
+        let now = Instant::now();
+        let last_heard = |held: &AuthorKey| self.last_seen.get(held).copied().unwrap_or(now);
+        let not_live = |(held, _): &&(AuthorKey, bool)| !self.is_live(held, now);
+        let unproven_entries = entries
+            .iter()
+            .filter(|(_, proven)| !proven)
+            .filter(not_live);
+        let oldest_not_live = || {
+            entries
+                .iter()
+                .filter(not_live)
+                .min_by_key(|(held, _)| last_heard(held))
+        };
+        let victim: Option<AuthorKey> = unproven_entries
+            .min_by_key(|(held, _)| last_heard(held))
+            .or_else(oldest_not_live)
+            .map(|(held, _)| *held);
+        let Some(victim) = victim else {
+            return false;
+        };
+        self.evict_for_roster_cap(victim);
+        true
     }
 
     /// A `NeighborDown` for `peer`: the gossip link is gone, the path verdict
@@ -2619,6 +2801,21 @@ impl EventLoopState {
         &self.identity
     }
 
+    /// Sign `message` with this session's own identity, binding its mesh proof to this mesh's
+    /// password (`Self::frame_mac_key`, `None` with no password) so the two can never come apart.
+    /// The convenience for a call site that signs as this state's own identity; a call site that
+    /// signs as `context.identity` instead (most of the daemon, since `HandlerCtx` carries the
+    /// session's identity separately from `EventLoopState`) calls `Message::sign` directly with
+    /// `state.frame_mac_key()`. Review round 2, R4 found 12 of 15 production call sites that
+    /// built a frame with `Message::sign` and never threaded the secret through at all: an
+    /// optional builder step a call site can skip compiles clean and fails silently on every
+    /// receiver's gate. `Message::sign` now takes the secret as a required parameter instead, so
+    /// every call site, this one included, must decide it.
+    #[must_use]
+    pub(crate) fn sign(&self, message: Message) -> Verified {
+        message.sign(&self.identity, self.frame_mac_key())
+    }
+
     /// The address book of the member endpoint: one per endpoint, made by
     /// `lookup::address_book`. Write to it with `add_peer_addr`.
     #[must_use]
@@ -2670,17 +2867,29 @@ impl EventLoopState {
         self.broadcast_key.as_ref()
     }
 
+    /// The Argon2id-derived key a frame's mesh proof is bound to, for a password-protected mesh
+    /// (review round 2, R4).
+    #[must_use]
+    pub fn frame_mac_key(&self) -> Option<&FrameMacKey> {
+        self.frame_mac_key.as_ref()
+    }
+
+    /// Derive this mesh's frame-MAC key from `mesh_key`: the one key a daemon signs a frame
+    /// with ([`Self::sign`]) and proves a unicast connection with
+    /// (`transport::connection_proof_check`, `transport::connection_proof_sender`). The one
+    /// source for both sides: review round 3, F1 found the acceptor's own connection check
+    /// built with the raw `mesh_key` (`daemon::setup` has no `EventLoopState` yet when it builds
+    /// the acceptor, so it held the raw key, not this derived one) while every dialer signed and
+    /// proved with this derived key (`Self::channel_keys`'s own `frame_mac_key` slot, below), so
+    /// the 2 sides never matched and no connection of a password mesh ever promoted.
+    pub(crate) fn derive_frame_mac_key(mesh_key: Option<&SymmetricKey>) -> Option<FrameMacKey> {
+        mesh_key.map(FrameMacKey::derive)
+    }
+
     /// The raw mesh password, retained for blob-ticket keying.
     #[must_use]
     pub fn mesh_password(&self) -> Option<&crypto::Password> {
         self.mesh_password.as_ref()
-    }
-
-    /// The creator's invite-minting mesh; `Some` only on the creator of an
-    /// invite-only mesh.
-    #[must_use]
-    pub fn mint_mesh(&self) -> Option<&Mesh> {
-        self.mint_mesh.as_ref()
     }
 
     /// Arm a ping round, replacing any already in flight.
@@ -3129,7 +3338,7 @@ impl EventLoopState {
             Some(proof) => Message::new_joined_with_proof(mesh, nickname, &proof),
             None => Message::new_joined(mesh, nickname),
         };
-        joined.sign(&self.identity)
+        self.sign(joined)
     }
 
     /// The request to send for an `alive` frame whose session this node holds no proof for. It asks
@@ -3157,7 +3366,7 @@ impl EventLoopState {
     ) -> Verified {
         #[cfg(test)]
         self.proof_requests_signed.fetch_add(1, Ordering::Relaxed);
-        Message::new_proof_request(mesh, own, *session).sign(&self.identity)
+        self.sign(Message::new_proof_request(mesh, own, *session))
     }
 
     /// Whether a frame of a session that this node holds no proof for asks for one now: the session is in
@@ -3258,7 +3467,7 @@ impl EventLoopState {
             return Some(held.clone());
         }
         let proof = self.own_proof(own, mesh, self.run)?;
-        let frame = Message::new_joined_with_proof(mesh, own, &proof).sign(&self.identity);
+        let frame = self.sign(Message::new_joined_with_proof(mesh, own, &proof));
         self.own_answer = Some(frame.clone());
         Some(frame)
     }
@@ -3486,7 +3695,7 @@ mod slice_surface_tests {
             .prepare_local(Channel::Meta, &own, value, now)
             .expect("a draft that fits");
         let frame = Message::new_channel_event(&mesh, &alice, draft.body().clone(), Channel::Meta)
-            .sign(&identity);
+            .sign(&identity, None);
         docs.commit_local(Channel::Meta, draft, &frame, now)
             .expect("the sealed slice is committed");
 

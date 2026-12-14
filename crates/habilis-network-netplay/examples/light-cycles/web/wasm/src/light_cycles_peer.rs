@@ -64,7 +64,6 @@ impl LightCyclesPeer {
             MeshConfig::new(
                 LookupOpts::public_preset(),
                 None,
-                None,
                 TransportPolicy::default().relay_transport(relay_transport),
             ),
         )

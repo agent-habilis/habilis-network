@@ -3,6 +3,7 @@ use crate::daemon::state::EventLoopState;
 use crate::gossip::backfill;
 use crate::gossip::event::NodeEvent;
 use crate::protocol::identity::Identity;
+use crate::protocol::meshes::FrameMacKey;
 use crate::protocol::messages::Verified;
 use crate::protocol::{
     AuthorKey, MeshId, Message, MessageId, MessageKind, PresenceSubtype, UnixSecs,
@@ -213,9 +214,12 @@ pub(crate) fn observe(
             });
             tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer returned");
         } else {
-            context
-                .sink
-                .emit(synthetic_arrival(context.mesh, context.identity, message));
+            context.sink.emit(synthetic_arrival(
+                context.mesh,
+                context.identity,
+                state.frame_mac_key(),
+                message,
+            ));
             tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer joined");
         }
     }
@@ -238,11 +242,12 @@ pub(crate) fn observe(
 pub(crate) fn synthetic_arrival(
     mesh: &MeshId,
     identity: &Identity,
+    mesh_secret: Option<&FrameMacKey>,
     triggering: &Verified,
 ) -> NodeEvent {
     let mut arrival = Message::new_joined(mesh, &triggering.author);
     arrival.id = arrival_id(triggering.key(), triggering.timestamp);
-    let arrival = arrival.sign(identity);
+    let arrival = arrival.sign(identity, mesh_secret);
     NodeEvent::Presence {
         message: Box::new(arrival.authored()),
         peer: triggering.key(),
@@ -427,19 +432,19 @@ mod churn_red {
             ),
         );
         message.timestamp = at;
-        message.sign(by)
+        message.sign(by, None)
     }
 
     fn alive(mesh: &MeshId, who: &Nickname, by: &Identity, at: UnixSecs) -> Verified {
         let mut message = Message::new_alive(mesh, who);
         message.timestamp = at;
-        message.sign(by)
+        message.sign(by, None)
     }
 
     fn peer_info(mesh: &MeshId, who: &Nickname, by: &Identity, at: UnixSecs) -> Verified {
         let mut message = Message::new_peer_info(mesh, who, MessageBody::from("{}"));
         message.timestamp = at;
-        message.sign(by)
+        message.sign(by, None)
     }
 
     fn channel_event(
@@ -451,7 +456,7 @@ mod churn_red {
     ) -> Verified {
         let mut message = Message::new_channel_event(mesh, who, MessageBody::from("{}"), channel);
         message.timestamp = at;
-        message.sign(by)
+        message.sign(by, None)
     }
 
     fn state_change(mesh: &MeshId, who: &Nickname, by: &Identity, at: UnixSecs) -> Verified {
@@ -585,8 +590,8 @@ mod churn_red {
             };
             message.id.to_string()
         };
-        let first = id_of(synthetic_arrival(&mesh, &node, &trigger));
-        let second = id_of(synthetic_arrival(&mesh, &node, &trigger));
+        let first = id_of(synthetic_arrival(&mesh, &node, None, &trigger));
+        let second = id_of(synthetic_arrival(&mesh, &node, None, &trigger));
         assert_eq!(
             first, second,
             "two synthetic joined for one peer have two ids"
@@ -608,7 +613,7 @@ mod churn_red {
             for _ in 0..4 {
                 let mut joined = Message::new_joined(&rig.mesh, &who);
                 joined.timestamp = UnixSecs::now();
-                let joined = joined.sign(&peer);
+                let joined = joined.sign(&peer, None);
                 assert!(
                     !state.mark_seen(&joined),
                     "the frame is new to the seen set"
@@ -656,7 +661,7 @@ mod churn_red {
             ),
         );
         message.timestamp = UnixSecs::now();
-        message.sign(&rig.identity)
+        message.sign(&rig.identity, None)
     }
 
     /// The wire cost of a join burst. Five peers join while this node sends five data frames of
@@ -678,7 +683,7 @@ mod churn_red {
                 "wild-crane",
             ] {
                 let joined =
-                    Message::new_joined(&rig.mesh, &nick(name)).sign(&Identity::generate());
+                    Message::new_joined(&rig.mesh, &nick(name)).sign(&Identity::generate(), None);
                 let observed = observe(&joined, &mut state, &context);
                 handle_presence(
                     PresenceEvent {
@@ -772,7 +777,7 @@ mod churn_red {
             );
             let mut joined = Message::new_joined(&rig.mesh, &who);
             joined.timestamp = UnixSecs::now();
-            let joined = joined.sign(&peer);
+            let joined = joined.sign(&peer, None);
             assert!(
                 !state.mark_seen(&joined),
                 "the frame is new to the seen set"
@@ -955,7 +960,7 @@ mod churn_red {
             let probe = Message::new_ping(&rig.mesh, &who);
             let sign_at = |mut message: Message| {
                 message.timestamp = old;
-                message.sign(&peer)
+                message.sign(&peer, None)
             };
             let replays = [
                 ("alive", alive(&rig.mesh, &who, &peer, old)),
@@ -1119,7 +1124,7 @@ mod churn_red {
             );
             let mut joined = Message::new_joined(&rig.mesh, &who);
             joined.timestamp = UnixSecs::now();
-            let joined = joined.sign(&peer);
+            let joined = joined.sign(&peer, None);
             assert!(
                 !state.mark_seen(&joined),
                 "the frame is new to the seen set"
@@ -2386,7 +2391,7 @@ mod churn_red {
 
             let mut bye = Message::new_left(&rig.mesh, &who);
             bye.timestamp = now - Duration::from_secs(5);
-            let bye = bye.sign(&old_run);
+            let bye = bye.sign(&old_run, None);
             assert!(!state.mark_seen(&bye), "the frame is new to the seen set");
             let observed = observe(&bye, &mut state, &context);
             handle_presence(
@@ -2408,7 +2413,7 @@ mod churn_red {
 
             let mut hello = Message::new_joined(&rig.mesh, &who);
             hello.timestamp = now - Duration::from_secs(2);
-            let hello = hello.sign(&new_run);
+            let hello = hello.sign(&new_run, None);
             assert!(
                 receive(&hello, &mut state, &context),
                 "the frame is new to the seen set"
@@ -2521,7 +2526,7 @@ mod churn_red {
 
             let mut joined = Message::new_joined(&rig.mesh, &who);
             joined.timestamp = UnixSecs::now();
-            let joined = joined.sign(&peer);
+            let joined = joined.sign(&peer, None);
             assert!(
                 !state.mark_seen(&joined),
                 "the frame is new to the seen set"
@@ -2706,7 +2711,7 @@ mod churn_red {
         let mut message =
             Message::new_channel_event(mesh, who, MessageBody::from("{}"), Channel::Meta);
         message.timestamp = at;
-        message.sign(by)
+        message.sign(by, None)
     }
 
     /// The clock of a live peer steps back (it is set right after it ran ahead) while the peer
@@ -3054,7 +3059,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
 
-            let left = Message::new_left(&rig.mesh, &who).sign(&old_run);
+            let left = Message::new_left(&rig.mesh, &who).sign(&old_run, None);
             assert!(!state.mark_seen(&left), "the frame is new to the seen set");
             let observed = observe(&left, &mut state, &context);
             handle_presence(
@@ -3118,7 +3123,7 @@ mod churn_red {
                 "an old frame of the killed run added a peer"
             );
 
-            let left = Message::new_left(&rig.mesh, &who).sign(&live_run);
+            let left = Message::new_left(&rig.mesh, &who).sign(&live_run, None);
             assert!(!state.mark_seen(&left), "the frame is new to the seen set");
             let observed = observe(&left, &mut state, &context);
             handle_presence(
@@ -3175,7 +3180,7 @@ mod churn_red {
         let context = rig.context();
         let mut left = Message::new_left(&rig.mesh, who);
         left.timestamp = at;
-        let left = left.sign(by);
+        let left = left.sign(by, None);
         assert!(!state.mark_seen(&left), "the frame is new to the seen set");
         let observed = observe(&left, state, &context);
         handle_presence(
@@ -3203,7 +3208,7 @@ mod churn_red {
         let stamp = UnixSecs::now();
         let id_of = |by: &Identity, at: UnixSecs| {
             let frame = alive(&mesh, &who, by, at);
-            let NodeEvent::Presence { message, .. } = synthetic_arrival(&mesh, &node, &frame)
+            let NodeEvent::Presence { message, .. } = synthetic_arrival(&mesh, &node, None, &frame)
             else {
                 panic!("the arrival is not a presence event");
             };
@@ -3252,7 +3257,7 @@ mod churn_red {
 
         let mut joined = Message::new_joined(&mesh, &who);
         joined.timestamp = at;
-        let joined = joined.sign(&new_run);
+        let joined = joined.sign(&new_run, None);
         let update = membership_update::compute_for(&joined, &state);
         assert!(
             !update.stale && update.joined_new,

@@ -56,7 +56,7 @@ pub fn build_msg_bytes(
             body: params.body,
         },
     )
-    .sign(identity);
+    .sign(identity, None);
     let raw = message.serialize()?;
     Ok((raw, message))
 }

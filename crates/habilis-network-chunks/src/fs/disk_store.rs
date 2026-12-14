@@ -10,8 +10,8 @@ use crate::ChunkError;
 
 use crate::{ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Root, chunk_hash};
 
-use std::error;
 use std::io::ErrorKind;
+use std::{error, io};
 /// Wraps a backend's error as a store failure. The step is built only when the
 /// call fails, so a `format!` in it costs nothing on the success path.
 pub(super) fn store<E, S>(step: impl FnOnce() -> S) -> impl FnOnce(E) -> ChunkError
@@ -25,6 +25,52 @@ where
     }
 }
 
+/// Build an unpredictable sibling of `path`: its directory, a leading dot, and
+/// `.tmp.<16 random hex digits>` appended to its name.
+fn random_temp_sibling(path: &Path) -> PathBuf {
+    let stem: &str = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("chunk");
+    let suffix: u64 = rand::random();
+    let parent = path.parent().unwrap_or(Path::new("."));
+    parent.join(format!(".{stem}.tmp.{suffix:016x}"))
+}
+
+/// Create a new, private file at an unpredictable sibling of `path`, for an atomic-rename write.
+/// Returns the file and the path it was opened at.
+///
+/// A fixed or guessable temp name (the crate's own name used to be `.<stem>.tmp`, no suffix at
+/// all) lets a local attacker plant a symlink or a hard-linked file there ahead of every write, a
+/// standing TOCTOU window that either corrupts whatever the link points at or, with no retry,
+/// fails the write forever. The random name closes that: a stranger cannot plant ahead of a name
+/// it cannot predict. The open itself still uses `create_new` (`O_EXCL`), so a name that somehow
+/// still collides is refused rather than truncated and written through, and a fresh name is drawn
+/// and the create retried, up to `attempts` times (0 is treated as 1). On unix the open also adds
+/// `O_NOFOLLOW`, so a symlink at a drawn name is refused rather than followed.
+fn create_private_temp(path: &Path, attempts: u32) -> io::Result<(PathBuf, fs::File)> {
+    let mut last_error = None;
+    for _ in 0..attempts.max(1) {
+        let temp = random_temp_sibling(path);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags({
+                use rustix::fs::OFlags;
+                i32::try_from(OFlags::NOFOLLOW.bits()).unwrap_or(0)
+            });
+        }
+        match options.open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => last_error = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("no attempt ran")))
+}
+
 /// Write `bytes` to `path` so a reader sees all of it or none of it.
 ///
 /// Temp file, flush, rename. Rename is atomic within a filesystem, so a crash
@@ -36,18 +82,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
         .parent()
         .ok_or_else(|| ChunkError::Malformed("a chunk path has a parent".to_owned()))?;
     fs::create_dir_all(parent).map_err(store(|| format!("creating {}", parent.display())))?;
-    let stem: &str = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("chunk");
-    let temp: PathBuf = parent.join(format!(".{stem}.tmp"));
-    {
-        let mut handle =
-            fs::File::create(&temp).map_err(store(|| format!("creating {}", temp.display())))?;
-        handle.write_all(bytes).map_err(store(|| "write a chunk"))?;
-        handle.sync_all().map_err(store(|| "sync a chunk"))?;
+    let (temp, mut handle) =
+        create_private_temp(path, 8).map_err(store(|| "creating a private temp file"))?;
+    let flushed = handle.write_all(bytes).and_then(|()| handle.sync_all());
+    let written = flushed.and_then(|()| fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    fs::rename(&temp, path).map_err(store(|| format!("renaming into {}", path.display())))?;
+    written.map_err(store(|| format!("writing {}", path.display())))?;
     Ok(())
 }
 

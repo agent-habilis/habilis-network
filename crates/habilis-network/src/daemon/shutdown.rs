@@ -88,7 +88,7 @@ pub(super) async fn shutdown<Driver: NodeDriver>(
     // post-departure-join test's SIGKILL choreography).
     gossip::broadcast_msg(
         context.sender,
-        &Message::new_left(context.mesh, context.author).sign(&state.identity),
+        &state.sign(Message::new_left(context.mesh, context.author)),
     )
     .await;
     // After the broadcast, so peers get the `Left` even when logging fails.

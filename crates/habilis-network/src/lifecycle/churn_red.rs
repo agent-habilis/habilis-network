@@ -33,7 +33,7 @@ fn chat(author: &str, by: &Identity, at: UnixSecs) -> Verified {
         ),
     );
     message.timestamp = at;
-    message.sign(by)
+    message.sign(by, None)
 }
 
 /// H5. A late joiner gets frames that are older than its join: the iroh-gossip cache delivers them,

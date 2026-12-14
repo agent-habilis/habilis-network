@@ -869,6 +869,15 @@ pub const NO_RUNG_REPEAT: Duration = Duration::from_mins(5);
 /// realistic live roster.
 pub const QUIET_CAP: usize = 1024;
 
+/// Max live-or-quiet roster entries that hold no identity proof of their own nickname (security
+/// assessment E8). A proof is self-made: a holder of the mesh credential signs one for any
+/// nickname it likes, so "proven" bounds the cost of a flood of fresh keys, not its trust. The
+/// total roster (`peers` + `quiet`) still has its own ceiling, [`QUIET_CAP`]; this is a sub-cap of
+/// it for the unproven share, well below a realistic live roster, so a flood of unproven sessions
+/// cannot itself grow the roster, let alone the slice store seated behind it, past a small
+/// fraction of either cap.
+pub const UNPROVEN_ROSTER_CAP: usize = 100;
+
 /// Max protocol versions that the loop has named in an error line. A frame that names another
 /// version does not parse, so the key of its sender is not proven: the line is once for each
 /// version. The set takes no version past the cap, and one line says that many are unknown, so a
@@ -884,6 +893,12 @@ pub const UNSUPPORTED_VERSION_CAP: usize = 16;
 /// healer stays the backstop for legitimate re-bridge. iroh-gossip's own membership
 /// still maintains links independently — this only throttles *our* piling-on.
 pub const RELINK_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Minimum gap between two `PeerInfo` floods that a newcomer's first sighting causes, kept
+/// separate from and far shorter than [`RELINK_COOLDOWN`]: one flood already serves every
+/// newcomer of the window, but an honest burst (several peers joining at once) must not make
+/// the later ones wait `RELINK_COOLDOWN`'s 10 s for their dial hint (review round 2, R7).
+pub const NEWCOMER_FLOOD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long after a proven pair loses its gossip link it is grafted again, before the
 /// jitter of 30 %. The heal tick would take 10 to 15 s. The relink cooldown above paces a pair

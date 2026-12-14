@@ -11,10 +11,11 @@ mod content_meta;
 mod new_secret;
 mod registered;
 
-use std::fs;
 use std::path::Path;
+use std::{fs, io};
 
 use anyhow::Context;
+use habilis_network_util::private_temp;
 
 #[cfg(test)]
 use crate::util::consts::{MAX_BLOB_OWNERS, MAX_BLOB_STORE_BYTES, MAX_BLOB_STORE_ENTRIES};
@@ -30,12 +31,22 @@ pub(crate) use registered::Registered;
 /// pre-existing `dest` of the source's size (same content, since it's
 /// hash-named) is left as is. A `dest` of another size is what a copy cut short
 /// leaves, and is replaced.
+///
+/// `dest`'s own file type is checked with `symlink_metadata` (does not follow), not `metadata`
+/// (review round 2, R9): a symlink planted at `dest` (predictable, hash-named) must never be
+/// trusted as an existing snapshot by a coincidentally matching target length, and must never be
+/// written *through* on the replace path either, so the copy fallback goes through
+/// `habilis_network_util::private_temp::create_private_temp` (the same unpredictable-sibling-
+/// then-rename helper `StateFile::write` uses) instead of `fs::copy`'s own create-and-truncate
+/// open of `dest` — `rename` replaces whatever directory entry sits at `dest`, symlink or not,
+/// rather than opening through it.
 fn snapshot_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
-    if let Ok(existing) = fs::metadata(dest) {
-        let src_len = fs::metadata(src)
-            .with_context(|| format!("reading {} failed", src.display()))?
-            .len();
-        if existing.len() == src_len {
+    if let Ok(existing) = fs::symlink_metadata(dest) {
+        let src_metadata =
+            fs::metadata(src).with_context(|| format!("reading {} failed", src.display()))?;
+        let is_regular_file = existing.file_type().is_file();
+        let same_content = is_regular_file && existing.len() == src_metadata.len();
+        if same_content {
             return Ok(());
         }
         let _ = fs::remove_file(dest);
@@ -43,11 +54,15 @@ fn snapshot_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
     if fs::hard_link(src, dest).is_ok() {
         return Ok(());
     }
-    fs::copy(src, dest)
-        .inspect_err(|_| {
-            let _ = fs::remove_file(dest);
-        })
-        .with_context(|| format!("snapshotting {} into the blob spool failed", src.display()))?;
+    let (temp, mut file) = private_temp::create_private_temp(dest, 8)
+        .with_context(|| format!("opening a temp sibling of {} failed", dest.display()))?;
+    let copied = fs::File::open(src)
+        .and_then(|mut source| io::copy(&mut source, &mut file))
+        .and_then(|_bytes| fs::rename(&temp, dest));
+    if copied.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    copied.with_context(|| format!("snapshotting {} into the blob spool failed", src.display()))?;
     Ok(())
 }
 
@@ -69,6 +84,143 @@ mod tests {
         ));
         fs::create_dir_all(&path).expect("temp dir");
         path
+    }
+
+    /// Review round 2, R9: `snapshot_file`'s idempotency check used `fs::metadata` (follows a
+    /// symlink) to compare `dest`'s length against `src`'s. A symlink planted at `dest`, pointed
+    /// at some other file of the same length, read as "already the right content" and was left
+    /// in place untouched — the spool would go on serving whatever the symlink pointed at (a
+    /// stranger's file, if the spool dir is shared) instead of a real snapshot of `src`, and the
+    /// snapshot never happened. A symlink's own `lstat` size (its target path's byte length) is
+    /// practically never equal to a real blob's size, so switching to `fs::symlink_metadata`
+    /// makes a planted symlink fall through to the replace path like a size-mismatched file does.
+    #[test]
+    fn a_symlink_at_dest_of_the_same_length_is_replaced_not_trusted() -> anyhow::Result<()> {
+        use std::os::unix::fs as unix_fs;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = temp_dir("snapshot-symlink");
+        let src = dir.join("src.bin");
+        fs::write(&src, b"real content")?;
+        let victim = dir.join("victim.bin");
+        fs::write(&victim, b"stranger---!")?; // same length as `src`'s content
+        let dest = dir.join("dest.bin");
+        unix_fs::symlink(&victim, &dest)?;
+
+        super::snapshot_file(&src, &dest)?;
+
+        let dest_is_symlink = fs::symlink_metadata(&dest)?.file_type().is_symlink();
+        let dest_contents = fs::read(&dest)?;
+        let victim_contents = fs::read(&victim)?;
+        fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            !dest_is_symlink,
+            "a symlink at dest must be replaced by a real snapshot, not trusted as one"
+        );
+        assert_eq!(
+            dest_contents, b"real content",
+            "dest must read as src's own content after the snapshot"
+        );
+        assert_eq!(
+            victim_contents, b"stranger---!",
+            "the symlink's former target must be untouched"
+        );
+        Ok(())
+    }
+
+    /// Review round 5, J4: `BlobStore::try_new`'s sweep used to accept any base at all ahead of
+    /// a `.tmp.<16 hex>` suffix (the blob spool has no 1 fixed final name to check against, 1
+    /// entry per content hash) — including a file no program of ours ever created, if another
+    /// program's own temp-file scheme happens to share the same `.tmp.<16 hex>` shape.
+    #[test]
+    fn try_new_leaves_a_stray_file_of_another_program_alone() -> anyhow::Result<()> {
+        use std::time::{Duration, SystemTime};
+
+        let dir = temp_dir("stray-other-program");
+        let stray = dir.join("other.tmp.0123456789abcdef");
+        fs::write(&stray, b"another program's own temp file")?;
+        let stray_file = fs::File::open(&stray)?;
+        stray_file.set_modified(SystemTime::now() - Duration::from_secs(120))?;
+
+        let _store = BlobStore::try_new(dir.clone())?;
+
+        let stray_contents = fs::read(&stray).unwrap_or_default();
+        fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(
+            stray_contents, b"another program's own temp file",
+            "a file whose base is not a blob digest's own hex shape must survive the spool's \
+             own stale-temp-file sweep"
+        );
+        Ok(())
+    }
+
+    /// Review round 6, K4: the sweep's own doc comment claims it removes a stale own-shape temp
+    /// file (a crash between `create_private_temp`'s open and its own `rename`), and separately
+    /// that it never follows a symlink planted at a name that happens to match. Each half had
+    /// its own test, but never both against the blob spool's own `is_blob_digest_hex` shape in 1
+    /// place: this proves the sweep removes a stale `<64 hex>.tmp.<16 hex>` file, and leaves a
+    /// symlink of that exact shape, and its target, untouched.
+    #[test]
+    fn try_new_sweeps_a_stale_own_shape_file_but_not_a_same_shape_symlink() -> anyhow::Result<()> {
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+        use std::os::unix::fs as unix_fs;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = temp_dir("sweep-file-vs-symlink");
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let old_timespec = Timespec {
+            tv_sec: old.duration_since(UNIX_EPOCH)?.as_secs().try_into()?,
+            tv_nsec: 0,
+        };
+
+        let digest_hex = "a".repeat(HASH_LEN * 2);
+        let stale_file = dir.join(format!("{digest_hex}.tmp.0123456789abcdef"));
+        fs::write(&stale_file, b"a crash leftover of our own")?;
+        fs::File::open(&stale_file)?.set_modified(old)?;
+
+        let other_digest_hex = "b".repeat(HASH_LEN * 2);
+        let symlink_name = dir.join(format!("{other_digest_hex}.tmp.0123456789abcdef"));
+        let target = dir.join("symlink-target.bin");
+        fs::write(&target, b"the symlink's real target")?;
+        unix_fs::symlink(&target, &symlink_name)?;
+        // The symlink's own mtime (not its target's) is backdated too, past the sweep's own
+        // staleness floor: this proves the sweep skips it for being a symlink, not merely for
+        // looking fresh.
+        utimensat(
+            CWD,
+            &symlink_name,
+            &Timestamps {
+                last_access: old_timespec,
+                last_modification: old_timespec,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+
+        let _store = BlobStore::try_new(dir.clone())?;
+
+        let stale_file_gone = !stale_file.exists();
+        let symlink_is_still_a_symlink = fs::symlink_metadata(&symlink_name)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let target_contents = fs::read(&target).unwrap_or_default();
+        fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            stale_file_gone,
+            "a stale file of the spool's own <64 hex>.tmp.<16 hex> shape must not survive the \
+             sweep"
+        );
+        assert!(
+            symlink_is_still_a_symlink,
+            "a symlink of the spool's own temp-file shape must never be followed or replaced \
+             by the sweep, however old it looks"
+        );
+        assert_eq!(
+            target_contents, b"the symlink's real target",
+            "the symlink's target must be untouched"
+        );
+        Ok(())
     }
 
     /// A passwordless capability: the ticket secret is also the compare secret.

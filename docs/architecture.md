@@ -1,7 +1,7 @@
 # habilis-network — Architecture
 
-This document describes the architecture of the habilis-network workspace at version 0.6.0.
-The wire protocol described here is message version `14.0`.
+This document describes the architecture of the habilis-network workspace at version 0.7.1.
+The wire protocol described here is message version `19.0`.
 The style follows ASD-STE100 Simplified Technical English.
 
 ## Abstract
@@ -111,7 +111,7 @@ The engine depends on `habilis-network-iroh-webrtc-transport` on both targets: t
 | Crate | Role |
 |---|---|
 | `habilis-network-util` | Host helpers: runtime directories, clock, tuning dials, bounded containers, every constant. |
-| `habilis-network-protocol` | Wire vocabulary: messages, mesh ids, identity, sealing, invites, multipart reassembly, the directory ad codec. Depends on `iroh-base` only. |
+| `habilis-network-protocol` | Wire vocabulary: messages, mesh ids, identity, sealing, multipart reassembly, the directory ad codec. Depends on `iroh-base` only. |
 | `habilis-network-doc` | The `state` and `meta` slice channels: one signed slice for each author, the slice store, and the pointer of a slice whose value is chunked. |
 | `habilis-network-logging` | Tracing sink and directive filter. |
 | `habilis-network` | The engine. The only crate that names `iroh` and `iroh-gossip`. |
@@ -176,7 +176,13 @@ The mesh id is a bare Base58Check string, called the **join id** in user-facing 
 The decoded wire format is: one version byte, the 32-byte seed, the name length and name, the configuration length and configuration.
 No peer address is ever stored, so the mesh is creator-independent.
 The id carries the seed, so the id **is** the bearer credential.
-For this reason the logs print the derived topic id and never the mesh id.
+For this reason the logs print the derived topic id and never the mesh id, and a frame on the wire carries only the fixed-size `mesh` tag (`MeshId::wire_tag`), a one-way hash of the id, never the id itself.
+The tag alone is a static value: anyone on the gossip topic reads it off one frame and copies it, verbatim, into a frame of their own.
+A frame also carries `mproof`, a keyed BLAKE3 MAC over the frame's canonical bytes, under a key derived from the real mesh id and never from the tag.
+Only a holder of the mesh id can compute a valid proof for a frame's own content, so a copied tag with no matching proof fails the mesh gate on receive.
+Message wire version 19.0 added the field; an older peer gets a loud `UnsupportedVersion` error instead of a silently-accepted forged frame.
+
+The mesh's display name carried in the id is an ASCII allow-list, not a deny-list (security assessment E1/H1): ASCII letters and digits, `- _ .`, the path separator `/`, and `:` (so a name can still be a URL), opening with a letter or a digit (review round 2, R6: the owner's narrower decided set; an earlier reading had widened this to the full RFC 3986 URL punctuation). A non-ASCII script, including a confusable look-alike of another mesh's name, is refused. **Breaking change**: an id encoded by an older build with a non-ASCII name, or with a character this narrower set now excludes, no longer decodes; the seed and the cryptographic identity of the mesh are unaffected (the name is a label, never an input of the seed), so a creator can re-mint the same mesh under an allowed name.
 
 ### 4.4 Topic meshes
 
@@ -184,15 +190,19 @@ A topic mesh derives its seed from an arbitrary shared string: `SHA256(domain �
 The only normalization is a trim.
 Case-folding is platform-dependent and URL paths are case-sensitive, so any stronger normalization breaks convergence across machines.
 Two callers that pass the same string converge with zero coordination.
+The mesh's *display* name is a separate, deterministic function of the same string (`MeshName::sanitize_topic`): a leading URL scheme and, for an http(s) URL, the query/fragment are dropped for readability only (the seed above still hashes the full string), then every run of characters outside the ASCII allow-list becomes a single `-`, capped at 32 characters with the overlong tail marked `...`, falling back to `topic` when nothing valid survives.
 
-### 4.5 Passwords and invites
+### 4.5 Passwords
 
 A password mesh stretches the password with Argon2id.
 The salt is the mesh seed, and the parameters (19 MiB, 2 iterations, 1 lane) are a network-wide wire contract.
 A parameter change strands every existing password mesh, so the values are frozen.
 On a password mesh, receivers drop every plaintext broadcast body.
-An invite-only mesh holds its issuer key in memory only.
-An invite ticket has a default life of 24 hours.
+
+**Removed (security assessment E5)**: the invite-only mesh kind, its ticket, and the mint/redeem commands.
+For an invite with no password, the derivation root lived in the ticket itself, so an expiry bound only a cooperating client, not an attacker who captured the ticket.
+A password mesh gives the same gate with no such gap: the verifier is checked before any derivation, and a wrong or missing password never yields the mesh's secret.
+An id minted by an older build with the retired invite-only feature bit no longer decodes.
 
 ### 4.6 Sealed frames
 
@@ -200,6 +210,8 @@ A directed frame is sealed in the NaCl style.
 A fresh ephemeral X25519 key agrees with the static key of the recipient, and ChaCha20-Poly1305 encrypts the body.
 The ephemeral key gives forward secrecy.
 Sender authenticity comes from the Ed25519 signature of the frame, which covers the ciphertext.
+The seal's associated data also binds the sender's key, so a ciphertext copied into a frame signed by another key fails to open: the plaintext cannot be re-attributed to a different sender.
+This is envelope version `x25519-chacha20poly1305/2`; an older peer, computing the prior (label-only) associated data, gets a loud version mismatch instead of a silent AEAD failure.
 A relay forwards the frame and can verify the signature, but it cannot open the body.
 The app decides by tag which directed bodies are sealed, through `NodeApp::seals`.
 The engine seals such a body in `app_frame`, before it signs, and the receiver opens it by the same rule.
@@ -645,7 +657,7 @@ A node holds two keys.
 The session key is new at each start. It signs the frames, it names the slice of its node, and it seals the directed frames.
 The seed of the member key is stored in `<state>.key` (mode 0600) and does not change. The member key of a mesh is derived from the seed and the mesh id, so one state path shows another member key on each mesh, and no two meshes are linked by the key. It signs one thing: the proof of a session.
 The proof is a signature over the session key, the nickname, the mesh and the run number. The run number rises by 1 at each start (`<state>.run`).
-A lock file `<state>.key.lock` is an OS lock that the node holds for its whole life. A second start on the same state path fails and names the file. A start that finds a holder that is stopping waits up to 2 s for it. A node that leaves removes its state file. It keeps the key file and the run file when the run has an owner (`--owner-pid`) or a state file that the caller named; a run with neither removes them with the state file. The run counter has its own lock file, `<state>.run.lock`, which a start holds for one read and one write of the counter. A start that finds it held tries again every 50 ms. The wait ends with an error when the counter file has not been written for 2 s, and in any case after 30 s. The write is read from the modification time of the counter file, with no link followed, so a file system with a coarse clock (FAT keeps 2 s) shows a write late, which the cap of 30 s bounds.
+A lock file `<state>.key.lock` is an OS lock that the node holds for its whole life. A second start on the same state path fails and names the file. A start that finds a holder that is stopping waits up to 2 s for it. A node that leaves removes its state file. It keeps the key file and the run file when the run has an owner (`--owner-pid`) or a state file that the caller named; a run with neither removes them with the state file. The run counter has its own lock file, `<state>.run.lock`, which a start holds for one read and one write of the counter. A start that finds it held tries again every 50 ms. The wait ends with an error when the counter file has not been written for 2 s, and in any case after 30 s. The write is read from the modification time of the counter file, with no link followed, so a file system with a coarse clock (FAT keeps 2 s) shows a write late, which the cap of 30 s bounds. The run counter and the state file are each written through a private temp file first, then renamed into place: the temp name carries a random suffix rather than a fixed or pid-derived one, so a local attacker cannot plant a symlink or a stranger's file there ahead of the write, and the open itself still refuses to follow a symlink or to open anything already at a drawn name (`habilis_network_util::private_temp`). A stale temp file is removed by its own mtime, once it is older than 60 s; a writer that stalls for 60 s after its last write to a temp file can lose it to that sweep, and its own write then fails with an error.
 The state folder must be private to the user. If another user owns it (root excepted), or if its group or other users can write it and it has no sticky bit (as `/tmp` has), the start fails and names the folder, because another user could remove the key file, the run file or the lock while they are held. A folder that only the group can write is refused too, because a trusted group cannot be known: a folder at mode 0775 needs `chmod g-w`. The folders above the state folder are not checked. The state folder is checked by its path, and the files in it are opened by their path, so a folder above it that others can write without the sticky bit can swap the checked folder between the check and the open. This is a known limit: the fix would open the files relative to a handle of the folder that is opened with no link followed.
 The `joined` frame carries the proof.
 A node that holds a session with no proof asks the session for it with a `ProofRequest`, addressed to the session key, and the session answers with its `joined` frame.
@@ -659,7 +671,7 @@ A calm mesh carries no proof bytes beyond the `joined` frames. A host with no fi
 
 A stable member is the same node that starts again on the same state path: a leave and a join on that path keep the seed and the run counter, so the member key of a mesh is the same, one run later.
 A run that has an owner binds the key file to the start time of the owner process (`set_owner_pid`): another process that names the same state file, such as a later process with a reused pid, starts as a new member. A state file that the caller named, with no owner, is reused as it is: the engine cannot tell a path that a person chose from a path that a tool built, so a tool that names its state file by a pid must give the engine the process that the file belongs to.
-A member is stable for as long as its files live: the default runtime base is under `/tmp`, so a reboot, or a sweep of `/tmp`, ends it. The seed stays readable by every process of the same user for as long as the file lives, and a copy of it lets a process sign a higher run and end the session of the real node. The key links the runs of a node: the key of a mesh is derived per mesh, so two meshes are not linked by it, and a caller that wants two runs not to be linked uses two state paths.
+A member is stable for as long as its files live: the default runtime base is under `/tmp`, so a reboot, or a sweep of `/tmp`, ends it. The seed stays readable by every process of the same user for as long as the file lives, and a copy of it lets a process sign a higher run and end the session of the real node. The key links the runs of a node: the key of a mesh is derived per mesh, so two meshes are not linked by it, and a caller that wants two runs not to be linked uses two state paths. The default base is `/tmp/<product>-<uid>`, a fixed function of the uid alone, rather than `$XDG_RUNTIME_DIR`: that variable differs across an interactive shell, a cron job and a `sudo` session for the same user, and two processes of one user must compute the same base to ever find each other (security assessment H6, gap 1 — kept as `/tmp`; the IPC client and the daemon registry already refuse an unsafe base).
 One runtime base holds one live daemon for each mesh and nickname. The chunk folder, the control socket and the tracing log are named by the mesh and the nickname alone, so a start takes the lock `<runtime base>/locks/<mesh folder>-<nickname>.lock` before it creates any file, and a second start of the same pair is refused at once with the pid of the holder, whatever state file it names. A start that comes right after a leave meets no holder, because the leave waits for the daemon to end (`wait_daemon_lock`). The key lock of a state file refuses at once too.
 The locks folder is a registry of the daemons. It has mode 700 and nothing removes its files: it stays until the runtime base goes (a reboot, or a sweep of `/tmp`), one small file for each mesh and nickname that was used. The daemon writes one line of JSON into its lock file after it took the lock: `{"pid":N,"start":N,"mesh":"<mesh id>","nickname":"<nickname>","state_file":"<absolute path>"}`. `start` is the start of the process (`ProcessStart`), and `state_file` is the real state file, or the default path of the pair when the run has none. `habilis_network::runtime` gives `registry` (the lock files), `read_record` and `DaemonRecord::state` (Live, Gone or Unknown, from the pid and the start, with no lock), and `wait_daemon_lock` (blocks until the daemon of a lock file ends). The record is a hint, and a reader takes no lock. A clean stop removes the socket and the chunk folder of the daemon. After a crash the next start of the same pair cleans its member: it unlinks the stale socket, clears the chunk folder, and writes its state file again; a restart with another state file leaves the old state file where it was.
 A roster row shows the member key as `member`, and the snapshot shows our own as `own_member`. A row shows a member key only when a proof that the node verified for exactly that session, and for the nickname of the row, is held as active. A pending proof, a proof for another nickname, and no proof show `null`. `null` means that no proof was verified, and it never shows a key that a peer wrote in a card or in the meta document.
@@ -679,6 +691,8 @@ A nickname is bound to the member key that proved it, while a session of that me
 
 A member holds one session, the newest. A proof with a higher run replaces the older sessions of the member, in the proof book and in the roster, as a goodbye does, when its sender is live (in the roster after the frame). A proof of a sender that is not live, such as an old copy of a frame that a relay hands out, or the proof of a quiet session, is kept PENDING: valid (its signature was checked, and a forged one is never kept) and inactive. A pending proof binds no nickname, replaces no session and ends none, and it counts only for the admission of its own session (in the gate of our own nickname too, where it also lets a newer run of our own member be reported as superseding this node): when that session is admitted and live, the proof is activated and does what a proof of a live sender does. A quiet peer whose clock stepped back returns after a run of rising frames, and its proof is activated right after the frame that completes the run. The pending proofs have two classes of 32 at most, the oldest dropped when a class is full: the proofs of a member that already holds the nickname, with a run above every run of that member in the book (the sender can only be a restart of that member, and nobody else can sign its proofs: an old copy of the frame of a past run is not above, and goes to the other class), and all the others. In the class of the holders each member has 4 proofs at most and keeps its highest runs, so one member cannot push out the restart proof of another, however many valid proofs it signs for its own nickname; a full class drops the lowest run of the member that has the most. The limit of that isolation: the class holds 32 proofs, so when 32 different members that hold a name have one pending proof each, a proof of one more member takes the place of one of them (they tie, so the victim is any of them) and that member waits for its fresh `joined` frame. An attacker would need 32 members that hold names in the mesh, each with a valid proof, to do it. The limit of that rule: when a member already has 4 pending proofs, a new proof with a run not above the lowest of them is refused. A proof of a lower run cannot be told from an old copy of the frame of a past run, since both are valid signatures of the member, and accepting it would let a replay push out the real newest run. A member that restored an older run counter and has 4 higher pending proofs relies on the fresh `joined` frame that its new session sends at its start: that frame takes the live path, which does not use the pending proofs. So a flood of proofs that an attacker signs for its own nicknames cannot push out the proof of a restart. A dropped proof comes again with a valid `joined` frame of its session (the answer to our request, its arrival, or its re-announce): an `alive` frame carries no proof, and a request that finds no path waits for one. A duplicate `joined` frame gives a proof back to a session that lost it, when the proof passes the acceptance checks: an ACTIVE proof for a live session, and a PENDING proof for any other session (a quiet one, or one that the nickname gate refused). A session that said goodbye gets nothing. A proof with a run that is not higher than a session of the member in the roster is a late copy: the active proof book does not hold it. If its sender is not live it can stay pending, and it admits its session.
 The proof book holds 1024 sessions at most. When it is full, the oldest session that is not in the roster goes first, and a book of sessions in the roster refuses the new proof.
+
+The roster itself (the live peers and the quiet ones together) holds 1024 entries at most, the same cap as the proof book and the slice store's author cap (section 8): a session that the nickname gate admits is never refused a roster entry for this alone. Up to 100 of the 1024 can hold no identity proof of their own nickname at all ("unproven" bounds the cost of a flood of fresh keys, not trust: a proof is self-made, so a holder of the mesh credential can sign one for any nickname it likes). A newcomer past either cap still gets its entry: the least recently heard entry makes room for it, an unproven one first, and this node's own entry is never a victim. The evicted key is not told it left and keeps its name; like a peer that lapsed past the quiet TTL, it can return.
 
 ## 8. Shared state: one signed slice for each author
 
@@ -701,10 +715,10 @@ On a passworded mesh the body is sealed with the channel key, and the store open
 Authenticity is the job of the engine.
 
 The store has four caps:
-- A slice and its frame must fit the wire limit, `MAX_MESSAGE_SIZE` (3840 bytes). The cap of a body is that limit minus the frame overhead of the session, which holds the envelope, the mesh id and the nickname. A value that does not fit is not refused: the engine cuts it into chunks, and the slice holds a pointer to them (section 8.3).
+- A slice and its frame must fit the wire limit, `MAX_MESSAGE_SIZE` (3840 bytes). The cap of a body is that limit minus the frame overhead of the session, which holds the envelope, the mesh tag (a fixed 32 bytes; the wire never carries the mesh id itself), the mesh proof (a fixed 32-byte MAC, see section 4.3) and the nickname. A value that does not fit is not refused: the engine cuts it into chunks, and the slice holds a pointer to them (section 8.3).
 - The encoded value of a slice is 1 MiB at most (`SLICE_VALUE_MAX_BYTES`), on both channels. The cap applies to the whole value after the merge, so a patch that makes the value larger than the cap is refused, and a shrink, a replace and a tombstone always work. The refusal is the error `ValueTooLarge`, and its text says to store the data as a blob and to put the ticket in the value.
 - The encoded value of a slice has 32768 structure units at most (`SLICE_VALUE_UNITS_MAX`), on both channels. A unit is one `{`, `[` or `,` outside a string, so a document has at most one node more than it has units. The byte cap does not bound the memory of the parsed value: nested small objects take up to 97 times their encoded size, and the parsed value takes up to 486 bytes for each unit. This cap holds one value to about 13 MB (12 times the byte cap). Like the byte cap, it applies to the whole value after the merge, and the refusal is the error `ValueTooComplex`, with the same advice. The cap is a constant, not a setting of the store: every member must refuse the same pointers, and a change of it needs a bump of the wire version (`messages::VERSION`).
-- A channel holds 1024 authors at most. This is the cap of the live roster.
+- A channel holds 1024 authors at most. This is the cap of the live roster. A new author at a full store takes the seat of the author seated the longest ago among the ones no longer in the live roster; when every seat belongs to a live roster member, the new author is refused. The store itself holds no roster: its caller passes the liveness check. Since the roster cap (section 7) matches this one, a live roster member always finds a seat.
 - An author has a burst of 5 versions, and then 1 version for each write interval (1 s). An arrival has a burst of 10, so the jitter of a network does not refuse an honest version. A write or an arrival past the rate limit is refused with the error `RateLimited`. Every arrival of a key that the store keeps is charged, a replay from the gossip cache too. A frame that answers a pull takes no token. A slice that waits in the pending set is charged when it is applied (section 8.1).
 
 The caps bound the memory of the slice frames.
@@ -935,6 +949,20 @@ Either end closes the connection with one of five codes. The reader sends `DONE`
 
 The same stream is reachable from Rust, from C (`habilis_network_stream_*`), from the browser (`bindStreams` in `packages/habilis-network-wasm`), from the `habilis-network-stream` binary, and from the stream web page.
 
+### 9.5 Unicast connection admission
+
+A unicast connection arrives with no proof that its dialer holds the mesh credential: QUIC authenticates the endpoint id, not mesh membership.
+The acceptor treats every connection as **unproven**, capped at 1 held frame, until the dialer sends a dedicated connection proof: a frame that passes the mesh gate (section 4.3) never promotes a connection on its own, only a connection proof does (review round 4, G3).
+
+The connection proof (review round 2, R2; `MeshProof::connection_proof`) is a keyed MAC over the dialer's and acceptor's own endpoint ids, under the same key a frame's own proof uses.
+It promotes the connection itself, with no frame needed first: a dialer that has just connected and has nothing to send yet still proves itself within the unproven grace window (5 s), not only when it happens to send a frame.
+Because the ids it covers are the ones QUIC's own handshake already ties to that specific connection, a value captured off one connection does not verify replayed on another, dialed by a different endpoint.
+On a password mesh the proof's key also folds in the mesh's own secret (review round 2, R4, carried into this round as F1): the acceptor and the dialer must derive that key the same way, since the acceptor's half of the derivation lives beside the frame-MAC key it already holds per connection (`EventLoopState::derive_frame_mac_key`), the one shared place both the frame gate and the connection proof read from.
+
+An unproven connection is capped at 1 held frame rather than the full per-connection share, and closed if it goes `UNPROVEN_GRACE` (5 s) with no passing proof; the acceptor also keeps at most 16 unproven connections at once (section 11), evicting the one held longest unproven before taking in one more. A connection proof promotes a connection on its own arrival, through a dedicated branch of the accept loop's event select, rather than waiting for some other event (a frame, the sweep tick) to happen to drain it (review round 3, F2) — a dialer that sends only the proof and nothing else still promotes within the 5 s grace, not only when a coincidental frame wakes the loop. A bad connection proof is not closed at once; the 5 s grace closes it, the same as sending no proof at all. A dialer of a build with no connection proof at all is closed every 5 s, for as long as it keeps reconnecting. This grace close carries the `UNPROVEN_TIMED_OUT` code, not a generic idle close (review round 4, G3).
+
+The mesh check (the mesh id, and the password secret on a password mesh) that an unproven connection is judged against is set once the daemon knows the mesh, which is slightly after the acceptor itself starts taking connections. A connection accepted in that short gap is still held to the unproven cap and grace, the same as one accepted after the check is set: the acceptor re-reads the check at the top of every pass through its accept loop, so a connection already waiting there picks up the check as soon as it exists, rather than being judged by whether a check happened to exist at the moment it was first accepted (review round 3, F5).
+
 ## 10. Embedding the engine
 
 ### 10.1 The facade
@@ -979,7 +1007,8 @@ The example `crates/habilis-network/examples/mesh_peer.rs` is the smallest embed
 
 With the `host` feature, a CLI-driven node binds a Unix socket, with newline-delimited JSON in both directions.
 The socket is a full control plane with no in-band authentication.
-The protection is filesystem permissions: a uid-scoped `0700` runtime directory and a `0600` socket.
+The first protection is filesystem permissions: a uid-scoped `0700` runtime directory and a `0600` socket.
+A listener also checks each accepted peer's own effective uid against its own, through the kernel's peer-credentials call, and refuses the connection otherwise (security assessment H6): fails closed on a credentials error or on a peer that reports no uid at all, so a reachable socket is never enough on its own. This is a second gate behind the filesystem permissions above, not a replacement for them: a socket with loose permissions still lets a stranger connect, and this check is what then refuses them.
 The bind happens before the node reports ready, so a client that observes readiness always connects.
 The socket module compiles out on wasm32, and a browser binds nothing.
 
@@ -1021,6 +1050,7 @@ Capacity ceilings:
   It is also the size of the HyParView active view, raised from the iroh-gossip default of 5.
   A mesh of 17 members or fewer forms a full mesh with zero membership churn.
 - Each live link costs about 0.5 MB of resident memory, and broadcast amplification grows with the square of the mesh size.
+- The unicast acceptor's inbound inbox holds `max_connections` times 16 held frames (its own cap on one connection), plus a reserve of 16 (security assessment E7). A frame whose place does not free within a short bound is refused rather than dropped outright. Every connection the acceptor takes in is "unproven" until it passes the connection proof (section 9.5); a frame that passes the signature and the mesh proof never promotes a connection on its own, and an endpoint with no mesh credential can never pass the connection proof check either way. An unproven connection holds 1 frame at most, not the full per-connection share, whether or not the mesh check is set yet at the moment it is accepted. The acceptor keeps at most 16 unproven connections at once, apart from `max_connections`: past that cap, accepting a newcomer closes the one it has held unproven longest. One left unproven for 5 s (`UNPROVEN_GRACE`) with no passing proof is also closed on its own. So a flood of connections with no credential is always bounded, whatever a member's own connection does, including in the short gap before the daemon has set the mesh check (section 9.5).
 
 What the engine is not:
 

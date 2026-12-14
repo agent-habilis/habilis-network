@@ -15,6 +15,8 @@ pub mod cooldown;
 #[cfg(feature = "async-io")]
 pub mod line_read;
 pub mod log_config;
+#[cfg(feature = "host")]
+pub mod private_temp;
 /// Process helpers for the daemon: the parent-process walk that the orphan watch uses.
 #[cfg(feature = "host")]
 pub mod process;

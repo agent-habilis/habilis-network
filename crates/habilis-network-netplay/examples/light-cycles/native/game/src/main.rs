@@ -177,7 +177,6 @@ async fn run(room: &str, nick: &str, local: bool, relay_transport: bool) -> Resu
         MeshConfig::new(
             lookups,
             None,
-            None,
             TransportPolicy::default().relay_transport(relay_transport),
         ),
     )?;

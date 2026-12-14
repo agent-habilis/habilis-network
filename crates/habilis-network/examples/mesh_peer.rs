@@ -112,7 +112,6 @@ async fn main() -> anyhow::Result<()> {
             MeshConfig::new(
                 LookupOpts::new(ladder).mdns(true).dht(true),
                 None,
-                None,
                 transport,
             ),
         )?;
@@ -147,11 +146,10 @@ async fn main() -> anyhow::Result<()> {
             // Public preset: mDNS + DHT + the pinned relay ladder. The relay
             // rung is the part that matters here — it is the only leg a browser
             // peer has, and the rendezvous homes on it.
-            MeshConfig::new(LookupOpts::public_preset(), None, None, create_transport),
+            MeshConfig::new(LookupOpts::public_preset(), None, create_transport),
             DirectorySelection::Unset,
         )
         .password(None)
-        .invite_only(false)
         .resolve()?,
     };
 

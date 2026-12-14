@@ -325,18 +325,16 @@ pub(super) fn read_u16(bytes: &[u8], position: &mut usize) -> Result<u16, Config
     Ok(u16::from_le_bytes(pair))
 }
 
-/// Feature byte appended after the lookups when a mesh carries a password
-/// and/or is invite-only. Appended — not a spare lookup-flags bit — because
-/// old binaries ignore unknown flag bits (they would silently decode a
-/// featured id and sit in an empty topic) but hard-error on trailing config
-/// bytes. One feature byte gates both features; their fields follow in a fixed
-/// order (password verifier, then issuer pubkey).
+/// Feature byte appended after the lookups when a mesh carries a password.
+/// Appended — not a spare lookup-flags bit — because old binaries ignore
+/// unknown flag bits (they would silently decode a featured id and sit in an
+/// empty topic) but hard-error on trailing config bytes.
 const FEATURE_PASSWORD: u8 = 0b0001;
 
-/// Feature bit marking an invite-only mesh: joining needs a creator-minted
-/// an invite, not the bare hash. The issuer public key (below) follows the
-/// password verifier when both bits are set.
-const FEATURE_INVITE_ONLY: u8 = 0b0010;
+// Bit 0b0010 named a mesh kind that needed a creator-minted invite to join,
+// rather than a password or the bare hash (removed, security assessment E5).
+// Never reuse it for a new feature: an old id with it set must keep failing
+// the `KNOWN_FEATURES` check below, not silently decode as something else.
 
 /// The transport policy is always written, as one byte right after the
 /// lookups, so no id leaves a path to an implicit default. Each bit spells a
@@ -352,10 +350,7 @@ pub(super) const TRANSPORT_RELAY: u8 = 0b1000;
 pub(super) const KNOWN_TRANSPORT_BITS: u8 =
     TRANSPORT_UDP | TRANSPORT_WEBRTC | TRANSPORT_MULTIHOP | TRANSPORT_RELAY;
 
-const KNOWN_FEATURES: u8 = FEATURE_PASSWORD | FEATURE_INVITE_ONLY;
-
-/// Byte length of the Ed25519 issuer public key an invite-only mesh carries.
-const ISSUER_PUBKEY_LEN: usize = 32;
+const KNOWN_FEATURES: u8 = FEATURE_PASSWORD;
 
 /// The mesh-wide configuration carried in the id and mixed into the
 /// gossip topic, so every member that joins behaves identically. A
@@ -381,11 +376,6 @@ pub struct MeshConfig {
     /// password itself. `None` ⇒ passwordless. Carried in the id so `join`
     /// can verify a candidate password locally before any network.
     pub password: Option<[u8; PASSWORD_VERIFIER_LEN]>,
-    /// The Ed25519 issuer public key of an **invite-only** mesh — the mint
-    /// authority. `Some` ⇒ invite-only: the bare hash reaches nothing (the
-    /// derivation secret lives only in creator-minted invites), and a redeemer
-    /// verifies each invite's signature against this key. `None` ⇒ open join.
-    pub issuer_pubkey: Option<[u8; ISSUER_PUBKEY_LEN]>,
     /// Which transports may carry payload. See [`TransportPolicy`].
     pub transport: TransportPolicy,
 }
@@ -399,18 +389,16 @@ impl<const N: usize> TryFrom<&[u8; N]> for MeshConfig {
 }
 
 impl MeshConfig {
-    /// The mesh config from its four parts.
+    /// The mesh config from its three parts.
     #[must_use]
     pub fn new(
         lookups: LookupOpts,
         password: Option<[u8; PASSWORD_VERIFIER_LEN]>,
-        issuer_pubkey: Option<[u8; ISSUER_PUBKEY_LEN]>,
         transport: TransportPolicy,
     ) -> Self {
         Self {
             lookups,
             password,
-            issuer_pubkey,
             transport,
         }
     }
@@ -433,7 +421,6 @@ impl MeshConfig {
         MeshConfig {
             lookups: LookupOpts::loopback(),
             password: None,
-            issuer_pubkey: None,
             transport: Self::default_transport(&LookupOpts::loopback()),
         }
     }
@@ -446,7 +433,6 @@ impl MeshConfig {
         MeshConfig {
             lookups: LookupOpts::public_preset(),
             password: None,
-            issuer_pubkey: None,
             transport: TransportPolicy::default(),
         }
     }
@@ -489,8 +475,8 @@ impl MeshConfig {
     }
 
     /// The config a create names, from its three independent choices: the
-    /// lookups, the relay ladder, and the transports. Password and invite
-    /// stay unset; a caller that wants them fills those fields in.
+    /// lookups, the relay ladder, and the transports. The password stays
+    /// unset; a caller that wants one fills that field in.
     ///
     /// This is the one place that knows all three, so the rules that need two
     /// of them live here and nowhere else: a ladder needs `relay` among the
@@ -517,7 +503,6 @@ impl MeshConfig {
         let config = MeshConfig {
             lookups,
             password: None,
-            issuer_pubkey: None,
             transport,
         };
         config.validate()?;
@@ -538,18 +523,10 @@ impl MeshConfig {
         if self.password.is_some() {
             features |= FEATURE_PASSWORD;
         }
-        if self.issuer_pubkey.is_some() {
-            features |= FEATURE_INVITE_ONLY;
-        }
         if features != 0 {
             buffer.push(features);
-            // Fixed field order so the encoding is canonical: password verifier
-            // then issuer pubkey, each present iff its bit is set.
             if let Some(verifier) = &self.password {
                 buffer.extend_from_slice(verifier);
-            }
-            if let Some(pubkey) = &self.issuer_pubkey {
-                buffer.extend_from_slice(pubkey);
             }
         }
         buffer
@@ -575,8 +552,8 @@ impl TryFrom<&[u8]> for MeshConfig {
             .ok_or(ConfigError::Truncated("missing transport policy byte"))?;
         position += 1;
         let transport = TransportPolicy::try_from(transport_byte)?;
-        let (password, issuer_pubkey) = if position == bytes.len() {
-            (None, None)
+        let password = if position == bytes.len() {
+            None
         } else {
             let features = bytes[position];
             position += 1;
@@ -593,7 +570,7 @@ impl TryFrom<&[u8]> for MeshConfig {
                     "non-canonical mesh config: zero feature flags".to_owned(),
                 ));
             }
-            let password = if features & FEATURE_PASSWORD != 0 {
+            if features & FEATURE_PASSWORD != 0 {
                 let end = position
                     .checked_add(PASSWORD_VERIFIER_LEN)
                     .ok_or(ConfigError::Truncated("password verifier length overflow"))?;
@@ -606,22 +583,7 @@ impl TryFrom<&[u8]> for MeshConfig {
                 Some(verifier)
             } else {
                 None
-            };
-            let issuer_pubkey = if features & FEATURE_INVITE_ONLY != 0 {
-                let end = position
-                    .checked_add(ISSUER_PUBKEY_LEN)
-                    .ok_or(ConfigError::Truncated("issuer pubkey length overflow"))?;
-                let raw = bytes
-                    .get(position..end)
-                    .ok_or(ConfigError::Truncated("truncated issuer pubkey"))?;
-                position = end;
-                let mut pubkey = [0u8; ISSUER_PUBKEY_LEN];
-                pubkey.copy_from_slice(raw);
-                Some(pubkey)
-            } else {
-                None
-            };
-            (password, issuer_pubkey)
+            }
         };
         if position != bytes.len() {
             return Err(ConfigError::Invalid(
@@ -631,7 +593,6 @@ impl TryFrom<&[u8]> for MeshConfig {
         let config = MeshConfig {
             lookups,
             password,
-            issuer_pubkey,
             transport,
         };
         config.validate()?;
@@ -1263,7 +1224,6 @@ mod lookup_tests {
                 ]),
             },
             password: None,
-            issuer_pubkey: None,
             transport: TransportPolicy::default(),
         };
         let decoded = MeshConfig::try_from(config.to_bytes().as_slice())
@@ -1304,7 +1264,6 @@ mod lookup_tests {
         let config = MeshConfig {
             lookups: LookupOpts::public_preset(),
             password: Some([0xa5u8; 16]),
-            issuer_pubkey: None,
             transport: TransportPolicy::default(),
         };
         let decoded = MeshConfig::try_from(config.to_bytes().as_slice())
@@ -1316,7 +1275,7 @@ mod lookup_tests {
     fn a_passwordless_config_has_no_feature_byte() {
         let _guard = ::habilis_network_test_tracing::init();
         // The lookups byte, the policy byte, and nothing else: the feature
-        // byte only exists for a password or an invite.
+        // byte only exists for a password.
         assert_eq!(
             MeshConfig::loopback().to_bytes(),
             vec![0b0000, 0b0111],
@@ -1355,7 +1314,7 @@ mod lookup_tests {
         };
         let bytes = config.to_bytes();
         // Lookups byte, then the policy byte with udp, webrtc and the relay. No feature byte:
-        // no password and no invite.
+        // no password.
         assert_eq!(
             bytes,
             vec![0b0111, 0b1011],
@@ -1664,7 +1623,6 @@ mod lookup_tests {
         let config = MeshConfig {
             lookups: LookupOpts::public_preset(),
             password: Some([0xa5u8; 16]),
-            issuer_pubkey: None,
             transport: TransportPolicy::default().relay_transport(true),
         };
         let decoded = MeshConfig::try_from(config.to_bytes().as_slice())
@@ -1692,50 +1650,17 @@ mod lookup_tests {
     }
 
     #[test]
-    fn config_round_trips_issuer_pubkey() {
+    fn config_rejects_a_retired_feature_bit() {
         let _guard = ::habilis_network_test_tracing::init();
-        let config = MeshConfig {
-            lookups: LookupOpts::public_preset(),
-            password: None,
-            issuer_pubkey: Some([0x3cu8; 32]),
-            transport: TransportPolicy::default(),
-        };
-        let decoded = MeshConfig::try_from(config.to_bytes().as_slice())
-            .expect("the config was just encoded by to_bytes, so it decodes");
-        assert_eq!(
-            decoded, config,
-            "an issuer public key survives a round trip"
-        );
-    }
-
-    #[test]
-    fn config_round_trips_password_and_invite_together() {
-        let _guard = ::habilis_network_test_tracing::init();
-        // Both feature bits set: the fixed field order (verifier, then issuer
-        // pubkey) must round-trip.
-        let config = MeshConfig {
-            lookups: LookupOpts::loopback(),
-            password: Some([0xa5u8; 16]),
-            issuer_pubkey: Some([0x3cu8; 32]),
-            transport: TransportPolicy::default().relay_transport(false),
-        };
-        let decoded = MeshConfig::try_from(config.to_bytes().as_slice())
-            .expect("the config was just encoded by to_bytes, so it decodes");
-        assert_eq!(
-            decoded, config,
-            "a password and an invite survive a round trip together"
-        );
-    }
-
-    #[test]
-    fn config_rejects_truncated_issuer_pubkey() {
-        let _guard = ::habilis_network_test_tracing::init();
+        // Bit 0b0010 named the removed invite-only feature (security
+        // assessment E5). An old id that set it must keep failing, not
+        // silently decode as something else.
         let mut bytes = MeshConfig::public_preset().to_bytes();
-        bytes.push(0b0010); // invite-only bit
-        bytes.extend_from_slice(&[0u8; 16]); // half a pubkey
+        bytes.push(0b0010);
+        bytes.extend_from_slice(&[0u8; 32]);
         assert!(
             MeshConfig::try_from(&bytes[..]).is_err(),
-            "a truncated issuer public key is refused"
+            "the retired invite-only feature bit is refused"
         );
     }
 
@@ -2019,8 +1944,8 @@ mod choice_tests {
             "the three choices resolve to a pinned relay lookup"
         );
         assert!(
-            config.password.is_none() && config.issuer_pubkey.is_none(),
-            "the three choices leave the password and issuer unset"
+            config.password.is_none(),
+            "the three choices leave the password unset"
         );
 
         let bare = MeshConfig::resolve(&[], None, &[])

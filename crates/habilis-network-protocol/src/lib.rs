@@ -24,17 +24,13 @@ mod topic_id;
 use topic_id as topic;
 
 pub mod identity;
-/// Creator-minted invites to an invite-only mesh. Lives here rather than in
-/// the engine because `InviteTicket` is part of the join vocabulary a
-/// consumer speaks, and `resolver::JoinTarget` is defined in terms of it.
-pub mod invite;
 pub mod meshes;
 pub mod messages;
 /// Nicknames: display labels for members. A nickname is not an identity.
 pub mod nickname_error;
 pub mod peer_addr_error;
 pub mod reassembly;
-/// A join token: a literal mesh id, or a creator-minted invite ticket.
+/// A join token: a literal mesh id.
 pub mod resolver;
 pub mod seal_error;
 mod wordlist;
@@ -75,10 +71,7 @@ pub use nickname_error::{Nickname, NicknameError};
 pub use seal_error::{SealError, seal_to_body};
 pub use topic::TopicId;
 
-/// The invite token itself. Minting lives in
-/// `habilis_network::ops::invite`; decoding is part of the join vocabulary.
-pub use crate::invite::InviteTicket;
-/// A join token: a literal mesh id, or a creator-minted invite.
+/// A join token: a literal mesh id.
 pub use crate::resolver::{JoinTarget, JoinTargetError};
 
 // Gate matches the definitions' (`any(test, feature)`): a narrower gate here

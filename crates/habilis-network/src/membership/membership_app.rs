@@ -1831,7 +1831,7 @@ mod tests {
     use std::iter;
     #[cfg(feature = "host")]
     use tokio::sync::oneshot;
-    /// The longest nickname there is: 32 four-byte scalars.
+    /// The longest nickname there is: 32 ASCII characters.
     fn widest_nick(seed: char) -> Nickname {
         let text: String = iter::repeat_n(seed, 32).collect();
         Nickname::try_new(&text).expect("32 scalars")
@@ -1857,7 +1857,7 @@ mod tests {
     fn signed_len(text: &str) -> usize {
         Message::new_app(
             &long_mesh(),
-            &widest_nick('\u{1F980}'),
+            &widest_nick('z'),
             AppFrameParams::new(
                 AppTag::try_new(MSG_TAG).expect("a valid app tag"),
                 Some(AuthorKey::from_bytes([0xab; 32])),
@@ -1865,7 +1865,7 @@ mod tests {
                 MessageBody::try_new(text).expect("body"),
             ),
         )
-        .sign(&Identity::generate())
+        .sign(&Identity::generate(), None)
         .wire_len()
     }
 
@@ -2200,7 +2200,7 @@ mod tests {
                     MessageBody::from(text),
                 );
                 Message::new_app(&MeshId::from("test"), &Nickname::from("alice"), params)
-                    .sign(&sender)
+                    .sign(&sender, None)
             };
             let other = test_key("twin#other");
 
@@ -2249,7 +2249,7 @@ mod tests {
                 MessageBody::from("from a refused session"),
             );
             let frame = Message::new_app(&MeshId::from("test"), &Nickname::from("alice"), params)
-                .sign(&Identity::generate());
+                .sign(&Identity::generate(), None);
 
             let retain = app
                 .on_app_frame(
@@ -2293,7 +2293,7 @@ mod tests {
                     None,
                     MessageBody::from("hello"),
                 );
-                let frame = Message::new_app(&mesh, &nickname, params).sign(twin);
+                let frame = Message::new_app(&mesh, &nickname, params).sign(twin, None);
                 app.on_app_frame(
                     InboundApp {
                         message: &frame.authored(),

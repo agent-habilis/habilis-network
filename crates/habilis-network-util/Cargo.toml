@@ -18,7 +18,7 @@ default = ["host"]
 #
 # `async-io` rides along: `bounded_read` exists only for the engine's IPC
 # listener, which is itself host-only.
-host = ["dep:libc", "dep:rustix", "async-io"]
+host = ["dep:libc", "dep:rustix", "dep:rand", "async-io"]
 # Exposes helpers that exist only for assertions (clock::unix_nanos,
 # Cooldown::len). habilis-network turns it on through dev-dependencies.
 test-fixtures = []
@@ -44,6 +44,7 @@ path = "src/lib.rs"
 # tokio's `AsyncBufRead` for `bounded_read`.
 [dependencies]
 libc = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing.workspace = true
 web-time.workspace = true
@@ -51,7 +52,7 @@ web-time.workspace = true
 # Only the host reaches a process table, and a wasm32 build has none, so rustix is never a
 # dependency there.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, optional = true, features = ["time"] }
+rustix = { workspace = true, optional = true, features = ["time", "fs"] }
 
 # Stamps the build's git short hash + dirty flag into `version::VERSION`.
 [build-dependencies]

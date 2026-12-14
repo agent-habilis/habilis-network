@@ -1,14 +1,15 @@
 //! `Base58Check`: the encoding every bare identifier and ticket in this
-//! workspace shares — a mesh id, an invite ticket, a blob ticket.
+//! workspace shares — a mesh id, a stream hash, a blob ticket.
 //!
 //! Payload, then a 4-byte SHA-256d checksum over it, then Base58. Decoding
 //! reverses that and rejects a payload whose checksum does not match, which is
 //! what turns a mistyped id into an error instead of a wrong lookup.
 //!
-//! This lives in one module because it is a **wire contract**: `mesh`,
-//! `invite::ticket` and the engine's `blob::ticket` share it. Two copies of a
-//! checksum rule can drift, and a drifted copy is not a compile error: it is a
-//! ticket that one path mints and another path does not decode.
+//! This lives in one module because it is a **wire contract**: `mesh`, the
+//! stream crate's `hash::StreamHash` and the engine's `blob::ticket` share
+//! it. Two copies of a checksum rule can drift, and a drifted copy is not a
+//! compile error: it is a ticket that one path mints and another path does
+//! not decode.
 
 use std::fmt;
 
@@ -26,7 +27,7 @@ use std::error;
 /// ```
 /// use habilis_network_protocol::base58check::{Base58Error, decode};
 ///
-/// let error = decode("0OIl", "invite ticket").unwrap_err();
+/// let error = decode("0OIl", "mesh identifier").unwrap_err();
 /// assert!(matches!(error, Base58Error::Alphabet(_)));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]

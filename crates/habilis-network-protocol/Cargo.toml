@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors = ["Caio Gondim <me@caiogondim.com>"]
-description = "wire vocabulary for habilis-network: messages, mesh ids, nicknames, seed-derived identity, sealing, invites"
+description = "wire vocabulary for habilis-network: messages, mesh ids, nicknames, seed-derived identity, sealing"
 license = "MIT"
 readme = "README.md"
 publish = false
@@ -48,6 +48,7 @@ tracing.workspace = true
 uuid.workspace = true
 bs58.workspace = true
 sha2.workspace = true
+blake3.workspace = true
 rand.workspace = true
 # Argon2id password stretching for `--password`. default-features off: no
 # `password-hash` string format — only the raw `hash_password_into` KDF.

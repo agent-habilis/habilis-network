@@ -89,7 +89,7 @@ fn shard_frame(context: &HandlerCtx<'_>, index: u32, text: &str) -> Verified {
         ),
     )
     .shard(Some(Shard::new(group, 2).index(index)))
-    .sign(context.identity)
+    .sign(context.identity, None)
 }
 
 #[habilis_network::async_trait]

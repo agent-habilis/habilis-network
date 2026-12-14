@@ -95,23 +95,6 @@ pub(crate) fn stretch_mesh_password(password: &Password, seed: &Seed) -> Symmetr
     SymmetricKey::from(stretch_password(password, seed.as_bytes(), b"password"))
 }
 
-/// The 32-byte key that wraps an invite ticket's root secret when the mesh's
-/// creator minted it with a password. Argon2id-stretched from the password,
-/// salted by the mesh's public identity salt (the wire seed of an invite-only
-/// mesh — public, in the hash, so both minter and redeemer derive the same key
-/// without already holding the root). Domain-separated from the mesh-password
-/// and ticket labels so no stretch is shared. The wrapped root is
-/// `seal_symmetric`ed under this key, so a redeemer without the password can't
-/// recover it — bullet: a leaked invite still needs the password.
-#[must_use]
-pub(crate) fn invite_wrap_key(password: &Password, salt: &Seed) -> SymmetricKey {
-    SymmetricKey::from(stretch_password(
-        password,
-        salt.as_bytes(),
-        b"invite-ticket",
-    ))
-}
-
 /// Length of the password verifier carried in a passworded mesh hash.
 /// 16 bytes: only guess-checking matters (collisions are irrelevant), and
 /// every extra byte grows the shared id string.

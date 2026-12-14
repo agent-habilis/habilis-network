@@ -1657,6 +1657,8 @@ dependencies = [
  "habilis-network-test-tracing",
  "js-sys",
  "num-traits",
+ "rand 0.9.4",
+ "rustix",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
@@ -1793,6 +1795,7 @@ version = "0.7.3"
 dependencies = [
  "anyhow",
  "argon2",
+ "blake3",
  "bs58",
  "bytes",
  "chacha20poly1305",
@@ -1863,6 +1866,7 @@ version = "0.7.3"
 dependencies = [
  "habilis-network-test-tracing",
  "libc",
+ "rand 0.9.4",
  "rustix",
  "tokio",
  "tracing",

@@ -10,6 +10,8 @@ use super::timeouts::{
     PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
 };
 use super::warm_send::WarmSend;
+use crate::protocol::MeshId;
+use crate::protocol::meshes::{FrameMacKey, MeshProof};
 use crate::transport::admission::{BusyGuard, SignalAdmission};
 use crate::transport::ceiling::DialPlan;
 use crate::transport::payload_path;
@@ -46,6 +48,32 @@ use std::sync::{Mutex as std_Mutex, OnceLock, OnceLock as std_OnceLock};
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
+/// What a dial sends, once, on a unidirectional stream right after the connection opens and
+/// before any frame, to prove it holds the mesh credential with no frame at all (review round 2,
+/// R2): given the acceptor's endpoint id, the dialer's own
+/// [`MeshProof::connection_proof`](crate::protocol::meshes::MeshProof::connection_proof) to it.
+/// `None` until the daemon knows the mesh and installs one
+/// ([`UnicastPool::set_connection_proof`]); a pool with none sends no proof stream, and its
+/// connections rely on the plain idle/grace handling the acceptor already gives a connection it
+/// has no check for. Shared: every clone of the pool, and every dial it runs, reads the same one.
+pub(crate) type ConnectionProofSender = Arc<dyn Fn(EndpointId) -> [u8; 32] + Send + Sync>;
+
+/// Builds the sender [`UnicastPool::set_connection_proof`] takes: given the acceptor's endpoint
+/// id, `dialer`'s (this node's own) [`MeshProof::connection_proof`] to it, under `mesh`'s
+/// credential and `secret` (the mesh's password-derived key, on a password mesh). Self-contained:
+/// this closure needs only `mesh`, `secret` and `dialer`, which this node already holds.
+pub(crate) fn connection_proof_sender(
+    mesh: MeshId,
+    secret: Option<FrameMacKey>,
+    dialer: EndpointId,
+) -> ConnectionProofSender {
+    let dialer = *dialer.as_bytes();
+    // Shared: see [`ConnectionProofSender`].
+    Arc::new(move |acceptor: EndpointId| {
+        MeshProof::connection_proof(&mesh, secret.as_ref(), &dialer, acceptor.as_bytes())
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct UnicastPool {
     // the pool and its clones share the inner state
@@ -84,7 +112,6 @@ pub(in crate::transport::pool) struct Pooled {
     pub(in crate::transport::pool) hold: Hold,
 }
 
-#[derive(Debug)]
 pub(in crate::transport::pool) struct PoolInner {
     /// `None` for a detached pool (unit-test states / pre-wiring default): every
     /// operation is inert, so a directed send simply errors instead of dialing.
@@ -162,6 +189,24 @@ pub(in crate::transport::pool) struct PoolInner {
     /// Where the frames of this pool are counted: the tally of the loop that owns it. Set once, like
     /// the table. A pool that no loop owns counts nothing.
     pub(in crate::transport::pool) tally: std_OnceLock<WireOutTally>,
+    /// [`ConnectionProofSender`], once the daemon knows the mesh and installs one. Set once, like
+    /// `tally`.
+    pub(in crate::transport::pool) connection_proof: std_OnceLock<ConnectionProofSender>,
+}
+
+impl fmt::Debug for PoolInner {
+    // `connection_proof` holds a `dyn Fn`, which has no `Debug`; every other field shown stays
+    // the same as before this field existed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("PoolInner");
+        debug.field("endpoint", &self.endpoint);
+        debug.field("idle", &self.idle);
+        debug.field("probe_hold", &self.probe_hold);
+        debug.field("pinned_idle", &self.pinned_idle);
+        debug.field("relay_transport", &self.relay_transport);
+        debug.field("connection_proof", &self.connection_proof.get().is_some());
+        debug.finish_non_exhaustive()
+    }
 }
 
 /// What the dialer of a peer publishes to the callers that wait on its dial: nothing while the dial
@@ -229,6 +274,7 @@ impl UnicastPool {
                 relay_transport,
                 admission: std_OnceLock::new(),
                 tally: std_OnceLock::new(),
+                connection_proof: std_OnceLock::new(),
             }),
         }
     }
@@ -339,6 +385,35 @@ impl UnicastPool {
         let _ = self.inner.tally.set(tally);
     }
 
+    /// Sets what each dial of this pool sends as its own connection proof (review round 2, R2).
+    /// Settable once; a second call is a bug in the caller, and is ignored.
+    pub(crate) fn set_connection_proof(&self, sender: ConnectionProofSender) {
+        let _ = self.inner.connection_proof.set(sender);
+    }
+
+    /// Sends this dial's own connection proof on a fresh unidirectional stream, with no wait for
+    /// an acknowledgement: the acceptor's own check recomputes the value from the connection it
+    /// rode, so there is nothing to confirm here, and a failed write (the connection died the
+    /// instant it opened) costs nothing beyond the connection staying unproven until a caller
+    /// redials. Spawned rather than awaited: opening a uni stream still has no round trip, but a
+    /// dial's own caller is already about to send its first frame on the same connection, and
+    /// must not wait on this at all (review round 2, R2: "before or with its first frame, with
+    /// no extra round trip").
+    fn send_connection_proof(&self, eid: EndpointId, connection: &Connection) {
+        let Some(sender) = self.inner.connection_proof.get().cloned() else {
+            return;
+        };
+        let proof = sender(eid);
+        let connection = connection.clone();
+        task::spawn(async move {
+            if let Ok(mut stream) = connection.open_uni().await
+                && stream.write_all(&proof).await.is_ok()
+            {
+                let _ = stream.finish();
+            }
+        });
+    }
+
     /// [`send_one`], marked busy in the ledger for as long as it runs.
     pub(in crate::transport::pool) async fn send_marked(
         &self,
@@ -410,6 +485,7 @@ impl UnicastPool {
                 relay_transport: false,
                 admission: OnceLock::new(),
                 tally: std_OnceLock::new(),
+                connection_proof: std_OnceLock::new(),
             }),
         }
     }
@@ -1160,6 +1236,7 @@ impl UnicastPool {
         match dial(&endpoint, address).await {
             Ok(connection) => {
                 self.inner.dial_failures.lock().await.forget(&eid);
+                self.send_connection_proof(eid, &connection);
                 let mut conns = self.inner.conns.lock().await;
                 debug_assert!(
                     conns

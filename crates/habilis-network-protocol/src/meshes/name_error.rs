@@ -1,8 +1,9 @@
 //! [`MeshName`] — a human-readable mesh label, bound cryptographically
-//! into the topic id. Nearly the same charset as `Nickname` (see
-//! `crate::ident`) but, unlike a nickname, a mesh name may contain
-//! the path separators `/ \` (it is never a filename), so it can be a URL. The
-//! newtype is the single validation point.
+//! into the topic id. An ASCII allow-list like `Nickname` (see
+//! `crate::ident`), widened for a mesh name's own use with the path
+//! separator `/` and `:` (review round 2, R6: the owner's decided set, not
+//! the full RFC 3986 URL punctuation an earlier reading widened it to), so
+//! it can still be a URL. The newtype is the single validation point.
 
 use std::fmt;
 use std::str::FromStr;
@@ -12,13 +13,16 @@ use crate::{identifier, wordlist};
 use std::error;
 /// A human-readable mesh label, bound cryptographically into the topic id.
 ///
-/// 1..=32 "safe UTF-8" scalar values from any script; see
-/// `crate::ident` for the exact exclusions (control, whitespace,
-/// bidi formatting, and `<` `>` `#` reserved for the `<nick>`/`#mesh` display
-/// conventions). Unlike a `Nickname`, a mesh name **may contain the path
-/// separators `/ \`** — it is never used in a filesystem path — so a mesh name
-/// can be a URL. The newtype is the single validation point — every
-/// construction path goes through `new`.
+/// 1..=32 scalar values from an ASCII allow-list; see
+/// `crate::identifier::is_allowed_mesh_name_char` for the exact set: ASCII
+/// letters and digits, `-`, `_`, `.`, the path separator `/`, and `:` (a
+/// mesh name is never used in a filesystem path, so a mesh name can still
+/// be a URL), opening with a letter or a digit
+/// (`crate::identifier::is_allowed_mesh_name_first_char`). Review round 2,
+/// R6: the owner's decided set. Security assessment E1/H1: an allow-list,
+/// not a deny-list, so no non-ASCII script can carry a confusable
+/// look-alike of another mesh's name. The newtype is the single
+/// validation point — every construction path goes through `new`.
 ///
 /// # Examples
 ///
@@ -94,7 +98,8 @@ impl fmt::Display for NameError {
             NameError::Charset(value) => {
                 write!(
                     formatter,
-                    "mesh name must not contain control characters, whitespace, bidirectional formatting characters, or any of < > #, got {value:?}"
+                    "mesh name must be ASCII letters, digits, - _ . / :, opening with a letter \
+                     or a digit, got {value:?}"
                 )
             }
         }
@@ -154,15 +159,21 @@ impl MeshName {
     ///
     /// # Errors
     /// Returns [`NameError`] if `value` is empty, longer than 32 scalar
-    /// values, or contains a forbidden character (control, whitespace, bidi
-    /// formatting, or any of `< > #`).
+    /// values, has a scalar outside `identifier::is_allowed_mesh_name_char`, or opens with a
+    /// scalar outside `identifier::is_allowed_mesh_name_first_char` (review round 2, R6).
     pub fn try_new(value: &str) -> Result<Self, NameError> {
         let value: String = value.to_owned();
         let count = value.chars().count();
         if !(identifier::MIN_CHARS..=identifier::MAX_CHARS).contains(&count) {
             return Err(NameError::Length(count));
         }
-        if value.chars().any(identifier::is_forbidden_mesh_name) {
+        if !value.chars().all(identifier::is_allowed_mesh_name_char) {
+            return Err(NameError::Charset(value));
+        }
+        let Some(first) = value.chars().next() else {
+            return Err(NameError::Charset(value));
+        };
+        if !identifier::is_allowed_mesh_name_first_char(first) {
             return Err(NameError::Charset(value));
         }
         Ok(Self(value))
@@ -182,29 +193,30 @@ impl MeshName {
     /// Derive a `topic` mesh's display name from its shared string. A leading
     /// URL scheme (`https://`, `git://`, …) is dropped so the name reads
     /// cleanly, and for an http(s) URL the `?query`/`#fragment` are dropped too
-    /// (display only — the seed still hashes the full string); then every run of
-    /// invalid chars ([`identifier::is_forbidden_mesh_name`] —
-    /// whitespace, control, bidi, `< > #`) becomes a single `-`
-    /// (leading/trailing suppressed), capped at [`identifier::MAX_CHARS`] scalar
-    /// values (an over-long name keeps the first `MAX_CHARS - 1` and ends in
-    /// `…`), falling back to `topic` when nothing valid survives. Path
-    /// separators `/ \` and the rest of the URL charset survive verbatim.
+    /// (display only — the seed still hashes the full string); then every run
+    /// of chars outside the [`identifier::is_allowed_mesh_name_char`]
+    /// allow-list becomes a single `-` (leading/trailing suppressed), capped
+    /// at [`identifier::MAX_CHARS`] scalar values (an over-long name keeps
+    /// the first `MAX_CHARS - 3` and ends in `...`), falling back to `topic`
+    /// when nothing valid survives. Path separators `/ \` and the rest of
+    /// the URL charset survive verbatim; a non-ASCII script does not.
     /// Deterministic, so every peer passing the same string derives the same
     /// name.
     ///
     /// # Panics
     /// Never: the sanitized string (or the `topic` fallback) is always a valid
-    /// name — every kept char is non-forbidden, `-` and `…` are allowed, and
-    /// the length is bounded.
+    /// name — every kept char is allowed, `-` and `...` are allowed (all
+    /// ASCII), and the length is bounded.
     #[must_use]
     pub(crate) fn sanitize_topic(raw: &str) -> Self {
         let mut out = String::new();
         let mut pending_dash = false;
         for ch in topic_name_source(raw.trim()).chars() {
-            if identifier::is_forbidden_mesh_name(ch) {
-                // Any invalid char (incl. whitespace) → a single `-`; runs
-                // collapse and a leading `-` is suppressed. A trailing run
-                // leaves `pending_dash` set but is never emitted.
+            if !identifier::is_allowed_mesh_name_char(ch) {
+                // Any char outside the allow-list (incl. whitespace) → a
+                // single `-`; runs collapse and a leading `-` is suppressed.
+                // A trailing run leaves `pending_dash` set but is never
+                // emitted.
                 pending_dash = !out.is_empty();
                 continue;
             }
@@ -219,13 +231,18 @@ impl MeshName {
         let name = if chars.len() <= identifier::MAX_CHARS {
             out
         } else {
-            // Keep MAX_CHARS-1 scalar values, drop a trailing `-` a mid-run cut
-            // may leave, then mark the truncation with `…` (total <= MAX_CHARS).
-            let mut head: String = chars[..identifier::MAX_CHARS - 1].iter().collect();
+            // Keep MAX_CHARS - ELLIPSIS.len() scalar values, drop a trailing `-`
+            // a mid-run cut may leave, then mark the truncation with the ASCII
+            // ellipsis (total <= MAX_CHARS). Security assessment E1/H1: the
+            // marker is ASCII, like every other kept char.
+            const ELLIPSIS: &str = "...";
+            let mut head: String = chars[..identifier::MAX_CHARS - ELLIPSIS.len()]
+                .iter()
+                .collect();
             while head.ends_with('-') {
                 head.pop();
             }
-            head.push('…');
+            head.push_str(ELLIPSIS);
             head
         };
 
@@ -270,10 +287,10 @@ mod tests {
     fn url_scheme_stripped_and_slashes_kept() {
         let _guard = ::habilis_network_test_tracing::init();
         // The scheme is stripped and the `/`s kept; this URL also exceeds the
-        // 32-char name cap, so the tail truncates to `…` (see `MAX_CHARS`).
+        // 32-char name cap, so the tail truncates to `...` (see `MAX_CHARS`).
         assert_eq!(
             MeshName::sanitize_topic("https://github.com/example-org/example-project").as_str(),
-            "github.com/example-org/example…",
+            "github.com/example-org/exampl...",
             "a url scheme is stripped and the slashes are kept"
         );
         assert_eq!(
@@ -297,7 +314,7 @@ mod tests {
                 "https://github.com/example-org/example-project?tab=readme#install"
             )
             .as_str(),
-            "github.com/example-org/example…",
+            "github.com/example-org/exampl...",
             "an http url drops its query and fragment"
         );
         assert_eq!(
@@ -316,11 +333,12 @@ mod tests {
             "x",
             "an upper-case http scheme is stripped"
         );
-        // Non-http schemes keep the query (scheme-strip only).
+        // Non-http schemes keep the query (scheme-strip only); `?` itself is outside the
+        // narrowed allow-list (review round 2, R6) and maps to `-` like any other such char.
         assert_eq!(
             MeshName::sanitize_topic("git://x?y").as_str(),
-            "x?y",
-            "a git url keeps its query"
+            "x-y",
+            "a git url keeps its query, mapped through the narrowed allow-list"
         );
         // Empty after stripping the query ⇒ the `topic` fallback.
         assert_eq!(
@@ -366,9 +384,9 @@ mod tests {
             identifier::MAX_CHARS,
             "an overlong name is truncated to the character cap"
         );
-        assert!(name.as_str().ends_with('…'), "got {name}");
-        // The `…` never lands right after a truncation dash.
-        assert!(!name.as_str().ends_with("-…"), "got {name}");
+        assert!(name.as_str().ends_with("..."), "got {name}");
+        // The `...` never lands right after a truncation dash.
+        assert!(!name.as_str().ends_with("-..."), "got {name}");
     }
 
     #[test]
@@ -386,28 +404,94 @@ mod tests {
         );
     }
 
+    /// Review round 2, R6: the owner's decided set is narrower than an earlier reading of RFC
+    /// 3986 URL punctuation had widened it to. This test replaces
+    /// `all_url_rfc_chars_except_hash_are_valid_names`, which pinned that wider set (every
+    /// RFC 3986 sub/gen-delim and unreserved punctuation mark except `#`) as valid — the exact
+    /// set this item narrows away.
     #[test]
-    fn all_url_rfc_chars_except_hash_are_valid_names() {
+    fn only_the_owners_decided_set_is_valid_after_the_first_char() {
         let _guard = ::habilis_network_test_tracing::init();
-        // RFC 3986 sub/gen-delims + unreserved punctuation, minus `#`.
-        // (Letters/digits are obviously valid.)
-        let url_specials = "-._~:/?[]@!$&'()*+,;=%";
+        // The decided set, after a leading letter so length/first-char rules don't interfere.
+        let decided = "a-._/:9";
         assert!(
-            MeshName::try_new(url_specials).is_ok(),
-            "the URL punctuation set must be a valid mesh name"
+            MeshName::try_new(decided).is_ok(),
+            "the decided set must be a valid mesh name"
         );
-        for ch in url_specials.chars() {
+        for ch in "-._/:".chars() {
             assert!(
-                !identifier::is_forbidden_mesh_name(ch),
-                "URL char {ch:?} must be allowed in a mesh name"
+                identifier::is_allowed_mesh_name_char(ch),
+                "{ch:?} is in the decided set and must be allowed in a mesh name"
             );
         }
-        // The reserved trio stays forbidden.
-        for ch in ['#', '<', '>'] {
+        // Every RFC 3986 punctuation mark this set does not name, plus the display-convention
+        // trio, must stay forbidden.
+        for ch in [
+            '~', '?', '[', ']', '@', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', '%',
+            '\\', '#', '<', '>',
+        ] {
             assert!(
-                identifier::is_forbidden_mesh_name(ch),
-                "{ch:?} must stay forbidden in a mesh name"
+                !identifier::is_allowed_mesh_name_char(ch),
+                "{ch:?} must be forbidden in a mesh name"
             );
         }
+    }
+
+    /// Review round 2, R6: none of `- _ . / :` may open a mesh name, even though each is
+    /// allowed elsewhere in one.
+    #[test]
+    fn a_mesh_name_must_open_with_a_letter_or_a_digit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert!(
+            MeshName::try_new("9chat").is_ok(),
+            "a name opening with a digit is valid"
+        );
+        for opener in ['-', '_', '.', '/', ':'] {
+            let name = format!("{opener}chat");
+            assert!(
+                MeshName::try_new(&name).is_err(),
+                "a name opening with {opener:?} must be refused, got {name:?}"
+            );
+        }
+    }
+
+    /// Review round 2, R6: narrowing the allow-list must not break the common case
+    /// `sanitize_topic` exists for — a plain URL still gives a valid, readable name.
+    #[test]
+    fn a_url_topic_still_gives_a_valid_name_after_the_narrowed_set() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let name = MeshName::sanitize_topic("https://github.com/example-org/example-project");
+        assert_eq!(
+            name.as_str(),
+            "github.com/example-org/exampl...",
+            "a url topic still sanitizes the same way under the narrowed set"
+        );
+        assert!(
+            MeshName::try_new(name.as_str()).is_ok(),
+            "the sanitized url name must itself be a valid mesh name"
+        );
+    }
+
+    #[test]
+    fn a_non_ascii_script_is_forbidden_in_a_mesh_name() {
+        let _guard = ::habilis_network_test_tracing::init();
+        // Security assessment E1/H1: a mesh name is an ASCII allow-list, so a
+        // non-ASCII confusable look-alike of another mesh's name is refused
+        // rather than reasoned about case by case.
+        for ch in ['а', 'е', '\u{202E}', '\u{200E}', 'Ω', '中'] {
+            assert!(
+                !identifier::is_allowed_mesh_name_char(ch),
+                "{ch:?} must be forbidden in a mesh name"
+            );
+        }
+        assert!(
+            MeshName::try_new("chаt").is_err(),
+            "a Cyrillic 'а' confusable of the Latin 'a' must be refused"
+        );
+        assert_eq!(
+            MeshName::sanitize_topic("chаt").as_str(),
+            "ch-t",
+            "a topic name with a confusable script falls back to a dash, not the raw script"
+        );
     }
 }

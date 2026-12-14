@@ -62,8 +62,8 @@ impl fmt::Debug for Seed {
 #[cfg(test)]
 mod golden_tests {
     use crate::crypto::{
-        Keying, Password, Seed, SymmetricKey, derive_topic_id, invite_wrap_key, password_verifier,
-        rendezvous_id, rendezvous_ports, stretch_mesh_password,
+        Keying, Password, Seed, SymmetricKey, derive_topic_id, password_verifier, rendezvous_id,
+        rendezvous_ports, stretch_mesh_password,
     };
     use crate::meshes::MeshName;
 
@@ -109,11 +109,6 @@ mod golden_tests {
             hex(&password_verifier(&key)),
             "58756a1b4f3ce544517606c0abccdf8e",
             "the golden password verifier is pinned"
-        );
-        assert_eq!(
-            hex(invite_wrap_key(&password, &seed).as_bytes()),
-            "541efc2dd477ce08854291e7da56e3297d537044170c90f78373e84960ad58ab",
-            "the golden invite wrap key is pinned"
         );
     }
 

@@ -219,6 +219,8 @@ impl HolderContest {
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
+
     use iroh::{EndpointId, SecretKey};
 
     use super::{
@@ -774,5 +776,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Security assessment E12: a rival id with no proof of mesh membership, only a raw id below
+    /// ours. `Contest::own_yields` compares ids alone, so `on_answer` yields unconditionally.
+    #[test]
+    fn e12_a_holder_does_not_yield_to_an_unproven_rival() {
+        let (mut own, mut rival) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        if own < rival {
+            mem::swap(&mut own, &mut rival);
+        }
+        assert!(
+            rival < own,
+            "premise: the rival's raw id is lower than ours"
+        );
+
+        let action = HolderContest::default().on_answer(own, WhoAnswer::Rival(rival));
+        println!("E12 a lower, unproven rival id: {action:?}");
+
+        assert_eq!(
+            action,
+            ContestAction::Stay,
+            "a holder yielded the rendezvous to a rival with no proof that it is a mesh member"
+        );
     }
 }

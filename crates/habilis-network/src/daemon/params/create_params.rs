@@ -39,14 +39,11 @@ pub struct CreateParams {
     /// Password to protect the mesh with; the verifier is baked into the
     /// id at setup (the salt is the seed, minted there).
     pub password: Option<Password>,
-    /// `--invite-only`: the mesh's issuer keypair + invite root are minted at
-    /// setup and only creator-signed invites can join.
-    pub invite_only: bool,
 }
 
 impl CreateParams {
-    /// The name, nickname, config and advertisement of a new mesh. Set the password and the
-    /// invite-only flag with their `with_` methods.
+    /// The name, nickname, config and advertisement of a new mesh. Set the
+    /// password with its `with_` method.
     #[must_use]
     pub fn new(
         name: MeshName,
@@ -60,7 +57,6 @@ impl CreateParams {
             config,
             advertise,
             password: None,
-            invite_only: false,
         }
     }
 
@@ -68,17 +64,6 @@ impl CreateParams {
     #[must_use]
     pub fn password(mut self, password: Option<Password>) -> Self {
         self.password = password;
-        self
-    }
-
-    /// Set whether the mesh is invite-only.
-    #[must_use]
-    pub fn invite_only(
-        mut self,
-        // true makes the mesh invite-only
-        invite_only: bool,
-    ) -> Self {
-        self.invite_only = invite_only;
         self
     }
 }
@@ -99,7 +84,6 @@ impl CreateParams {
                 config: self.config,
                 advertise: advertise_directory.clone(),
                 password: self.password,
-                invite_only: self.invite_only,
             },
             author: self.nickname.unwrap_or_else(Nickname::random),
             advertise_directory,

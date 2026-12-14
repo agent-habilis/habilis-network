@@ -1480,6 +1480,8 @@ dependencies = [
  "blake3",
  "js-sys",
  "num-traits",
+ "rand 0.9.5",
+ "rustix 1.1.6",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1581,6 +1583,7 @@ version = "0.7.3"
 dependencies = [
  "anyhow",
  "argon2",
+ "blake3",
  "bs58",
  "bytes",
  "chacha20poly1305",
@@ -1615,6 +1618,7 @@ name = "habilis-network-util"
 version = "0.7.3"
 dependencies = [
  "libc",
+ "rand 0.9.5",
  "rustix 1.1.6",
  "tokio",
  "tracing",

@@ -1,26 +1,21 @@
 //! Shared validation for human identifiers (`Nickname`, `MeshName`).
-//! "Safe UTF-8" means any scalar from any script (letters, marks,
-//! numbers, symbols, emoji) except:
 //!
-//! - control characters and whitespace — unsafe to embed raw in the
-//!   per-member filenames or in line-oriented output (logs, `--output json`);
-//! - the Unicode `Bidi_Control` set (text-reordering Trojan-Source
-//!   class, e.g. U+202E), which can disguise how a name renders;
-//! - `<` `>` `#`, reserved for the prose display conventions `<nick>`
-//!   and `#mesh`.
-//!
-//! The two types differ on the **path separators** `/` `\`. A `Nickname`
-//! forbids them ([`is_forbidden`]) because it is embedded raw in the
+//! A [`Nickname`](crate::Nickname) is an allow-list ([`is_allowed_nickname_char`]):
+//! ASCII letters, digits, `-`, `_`, `.`. It is embedded raw in the
 //! per-member filenames (`transport::ipc` builds `<prefix>/<nick>.ipc.sock`,
-//! and the log/state files mirror it), and clients recompute those paths — a
-//! `/` would break the socket. A `MeshName` is never in a path (paths key on
-//! the base58 mesh-id prefix), so it allows `/ \` ([`is_forbidden_mesh_name`])
-//! and may be a URL.
+//! and the log/state files mirror it) and in the `<nick>` display
+//! convention, so nothing outside that set reaches a path, a terminal, or
+//! `--output json` unexamined.
 //!
-//! This is not a full confusables/invisibles defense. Other
-//! default-ignorable scalars such as U+200B ZWSP stay allowed, because
-//! a blanket invisibles filter would also reject legitimate emoji
-//! joiners (ZWJ/ZWNJ, U+200C/U+200D) and variation selectors.
+//! A [`MeshName`](crate::meshes::MeshName) is also an allow-list
+//! ([`is_allowed_mesh_name_char`]), for the same reason as a nickname: any
+//! non-ASCII script lets a mesh name carry a confusable look-alike of
+//! another mesh's name (security assessment E1/H1). Review round 2, R6: the
+//! set is ASCII letters, digits, `- _ . / :`, with the first scalar a
+//! letter or a digit. Narrower than a first reading of RFC 3986 URL
+//! punctuation might suggest — that wider set (`~ ? [ ] @ ! $ & ' ( ) * +
+//! , ; = %`, on top of the above) was the owner's decision before this
+//! review, not the one that applies now.
 
 /// Minimum identifier length in Unicode scalar values.
 pub(super) const MIN_CHARS: usize = 1;
@@ -28,32 +23,35 @@ pub(super) const MIN_CHARS: usize = 1;
 /// Maximum identifier length in Unicode scalar values.
 pub(super) const MAX_CHARS: usize = 32;
 
-/// Forbidden in a [`MeshName`](crate::meshes::MeshName): control,
-/// whitespace, bidi-control, and the display-reserved `< > #`. Unlike a
-/// nickname, a mesh name is never embedded in a filesystem path, so the path
-/// separators `/ \` are allowed — a mesh name may be a URL.
-pub(super) fn is_forbidden_mesh_name(ch: char) -> bool {
-    ch.is_control() || ch.is_whitespace() || is_bidi_control(ch) || matches!(ch, '<' | '>' | '#')
+/// Allowed in a [`MeshName`](crate::meshes::MeshName): ASCII letters and
+/// digits, `-`, `_`, `.`, the path separator `/`, and `:` (review round 2,
+/// R6, the owner's decided set — a mesh name may be a URL, and is never
+/// embedded in a filesystem path, but is otherwise narrow on the same
+/// reasoning as [`is_allowed_nickname_char`]). An allow-list, not a
+/// deny-list (security assessment E1/H1): every scalar not named here —
+/// control, whitespace, bidi-control, a confusable look-alike, any
+/// non-ASCII script, and every RFC 3986 punctuation mark this set does not
+/// name (`~ ? [ ] @ ! $ & ' ( ) * + , ; = % \ # < >`) — is refused rather
+/// than reasoned about case by case.
+pub(super) fn is_allowed_mesh_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':')
 }
 
-/// Forbidden in a [`Nickname`](crate::Nickname): the mesh-name rule
-/// plus the path separators `/ \`. A nickname is embedded raw in the per-member
-/// filenames (`<prefix>/<nick>.ipc.sock`, `<nick>.tracing.log`,
-/// `<nick>.state.json`), and clients recompute those paths to reach the daemon,
-/// so a path separator would break the socket bind/connect.
-pub(super) fn is_forbidden(ch: char) -> bool {
-    is_forbidden_mesh_name(ch) || matches!(ch, '/' | '\\')
+/// Whether `ch` is allowed as a [`MeshName`](crate::meshes::MeshName)'s first scalar: a letter or
+/// a digit (review round 2, R6) — none of `- _ . / :` may open a name, even though each is
+/// allowed elsewhere in it.
+pub(super) fn is_allowed_mesh_name_first_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
 }
 
-/// The Unicode `Bidi_Control` set: invisible scalars that reorder
-/// surrounding text and can disguise how a name renders in a terminal
-/// or filename. ZWJ/ZWNJ (U+200C/U+200D) are not in this set; they are
-/// needed for emoji sequences and several scripts.
-fn is_bidi_control(ch: char) -> bool {
-    matches!(ch,
-        '\u{061C}'                // ALM (Arabic Letter Mark)
-        | '\u{200E}' | '\u{200F}' // LRM, RLM
-        | '\u{202A}'..='\u{202E}' // LRE, RLE, PDF, LRO, RLO
-        | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
-    )
+/// Allowed in a [`Nickname`](crate::Nickname): ASCII letters, digits, `-`,
+/// `_`, `.`. An allow-list, not a deny-list: a nickname is embedded raw in
+/// the per-member filenames (`<prefix>/<nick>.ipc.sock`,
+/// `<nick>.tracing.log`, `<nick>.state.json`), surfaced in `--output json`
+/// and the `<nick>` display convention, and compared across peers, so every
+/// scalar not named here — a path separator, a shell metacharacter, a
+/// zero-width or bidi-control scalar, a confusable look-alike, any
+/// non-ASCII script — is refused rather than reasoned about case by case.
+pub(super) fn is_allowed_nickname_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')
 }

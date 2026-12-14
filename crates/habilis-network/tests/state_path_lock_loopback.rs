@@ -61,7 +61,6 @@ async fn start(name: &str, state: &Path) -> Result<EventLoopConfig, SetupError> 
         config: MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh"),
         advertise: None,
         password: None,
-        invite_only: false,
     };
     let params = SetupParams::new(
         Nickname::try_new("member").expect("a nickname"),

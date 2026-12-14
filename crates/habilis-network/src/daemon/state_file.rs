@@ -53,7 +53,7 @@ use crate::util::unix_secs;
 use crate::util;
 use std::io::ErrorKind;
 use std::sync::atomic;
-use std::{error, ffi, fmt, fs, io, process, sync};
+use std::{error, fmt, fs, io, process, sync};
 /// Owns a session state file for the lifetime of a daemon process.
 /// Drop removes the file (best effort), but because the daemon exits
 /// via `std::process::exit`, callers must also call `remove()`
@@ -143,6 +143,15 @@ impl StateFile {
         let mesh = mesh.as_str().to_string();
         let name = name.as_str().to_string();
         let nickname = nickname.as_str().to_string();
+        // A crash between a past write's `create_private_temp` open and its own `rename` leaves
+        // a stray sibling with a random name behind forever; the only time it can be swept is
+        // the next time this same path is attached (security assessment R9).
+        if let (Some(parent), Some(final_name)) = (path.parent(), path.file_name()) {
+            util::private_temp::remove_stale_temp_files_in(
+                parent,
+                util::private_temp::exact_name(final_name),
+            );
+        }
         Self {
             path,
             base: None,
@@ -220,7 +229,6 @@ impl StateFile {
         match self.try_write(peer_count, ready) {
             Ok(()) => self.write_failing.store(false, Ordering::Relaxed),
             Err(error) => {
-                let _ = fs::remove_file(tmp_sibling(&self.path));
                 // Warn once per failing streak: the heartbeat retries every
                 // few seconds, and a full disk fails every one of them.
                 if !self.write_failing.swap(true, Ordering::Relaxed) {
@@ -277,29 +285,30 @@ impl StateFile {
 
         // No fsync: statusline is best-effort; kernel buffer-writeback
         // is plenty. Atomic rename still gives readers a consistent view.
-        let temp = tmp_sibling(&self.path);
-        // 0o600 at create, not chmod-after: an app's discovery fields may carry
-        // a bearer token, and a create-then-chmod sequence leaves a
-        // window where the token is written at the umask-default mode (often
-        // world-readable) — a local co-tenant polling the predictable tmp
-        // path could open an fd during that window (POSIX checks perms at
-        // open, not per read). Being born at 0o600 closes the window; the
-        // uniform mode also keeps the common (no-token) case indistinguishable.
-        let mut file = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create(true).truncate(true).mode(0o600);
-                options.open(&temp)?
-            }
-            #[cfg(not(unix))]
-            {
-                fs::File::create(&temp)?
-            }
-        };
-        file.write_all(&json)?;
-        fs::rename(&temp, &self.path)
+        //
+        // 0o600 at create, not chmod-after: an app's discovery fields may carry a bearer token,
+        // and a create-then-chmod sequence leaves a window where the token is written at the
+        // umask-default mode (often world-readable) — a local co-tenant that found the temp
+        // file's name (see below) could open an fd during that window (POSIX checks perms at
+        // open, not per read). Being born at 0o600 closes the window; the uniform mode also keeps
+        // the common (no-token) case indistinguishable.
+        //
+        // The temp name carries a random suffix rather than a fixed or pid-derived one: a
+        // predictable name lets a local attacker plant a symlink or a stranger's file at it ahead
+        // of the open below, every single time, which would either corrupt a hard-linked target
+        // or simply fail the write forever (a quiet, permanent denial of the statusline). An
+        // unpredictable name cannot be pre-planted; the open itself keeps the same `O_EXCL`
+        // (`create_new`) and `O_NOFOLLOW` guards as a second, redundant line of defense for the
+        // astronomically unlikely case that a name still collides with one a stranger already
+        // holds (see `habilis_network_util::private_temp`).
+        let (temp, mut file) = util::private_temp::create_private_temp(&self.path, 8)?;
+        let result = file
+            .write_all(&json)
+            .and_then(|()| fs::rename(&temp, &self.path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 
     /// Delete the state file, and the member key and the run counter that live beside it, unless this
@@ -558,13 +567,34 @@ pub fn read_snapshot(path: &Path) -> Result<Option<ReadySnapshot>, StateFileErro
     }))
 }
 
-fn tmp_sibling(path: &Path) -> PathBuf {
-    let mut file_name = path
-        .file_name()
-        .map(ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    file_name.push(format!(".tmp.{}", process::id()));
-    path.with_file_name(file_name)
+/// Every `.tmp.<hex>` sibling of `path` that [`util::private_temp::create_private_temp`] could
+/// have drawn, still sitting in `path`'s directory: a leftover from a crash between that create
+/// and the rename that was meant to follow it. Used only to prove a failed or finished write
+/// leaves none, since the name itself can no longer be guessed in advance.
+#[cfg(test)]
+fn stray_temp_siblings(path: &Path) -> Vec<PathBuf> {
+    use std::ffi;
+
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = path.file_name().and_then(ffi::OsStr::to_str) else {
+        return Vec::new();
+    };
+    let prefix = format!("{stem}.tmp.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|candidate| {
+            candidate
+                .file_name()
+                .and_then(ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -575,7 +605,9 @@ mod tests {
 
     use crate::testing;
     use std::error::Error;
+    use std::os::unix::fs as unix_fs;
     use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
     use std::{env, fs, io, process};
     /// The variants of a public error hold a boxed source, so no third-party type is named in
     /// the public API. This builds them that way.
@@ -642,20 +674,60 @@ mod tests {
         state_file.write(1, true);
         state_file.write(1, true);
         drop(guard);
-        let temp = super::tmp_sibling(&path);
-        let leftover = temp.exists();
-        let _ = fs::remove_file(&temp);
+        let stray = super::stray_temp_siblings(&path);
+        for leftover in &stray {
+            let _ = fs::remove_file(leftover);
+        }
         fs::remove_dir_all(&path).expect("the test directory can be removed");
         assert!(
-            !leftover,
-            "a failed write must not leave {}",
-            temp.display()
+            stray.is_empty(),
+            "a failed write must not leave a temp file, found {stray:?}"
         );
         let logged = logs.text();
         assert_eq!(
             logged.matches("state file write failed").count(),
             1,
             "two failed writes must warn once, got: {logged}"
+        );
+    }
+
+    /// Security assessment R9: a crash between a past write's `create_private_temp` open and
+    /// its own `rename` leaves a `.tmp.<hex>` sibling behind with no name anything recorded.
+    /// Attaching the same path again is the only chance to reclaim it.
+    #[test]
+    fn a_stale_temp_sibling_of_an_earlier_crash_is_swept_when_the_state_file_is_attached() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = unique_path("stale-crash");
+        fs::create_dir_all(path.parent().expect("the test path has a parent"))
+            .expect("the test dir can be created");
+        let file_name = path.file_name().expect("the test path has a name");
+        let stray = path.with_file_name(format!(
+            "{}.tmp.a1b2c3d4e5f60708",
+            file_name.to_string_lossy()
+        ));
+        fs::write(&stray, b"half-written by an earlier crash").expect("the stray can be planted");
+        // Review round 3, F3: the sweep now only removes a temp sibling past a minimum age, so a
+        // stray that stands in for an earlier crash (not one a writer in progress just made)
+        // must be backdated past it.
+        fs::File::open(&stray)
+            .expect("reopen the stray to backdate it")
+            .set_modified(SystemTime::now() - Duration::from_secs(61))
+            .expect("set the stray's modified time back");
+
+        let _state_file = StateFile::new(
+            path.clone(),
+            &MeshId::from("abcd"),
+            &Nickname::from("treat-empire"),
+            &name("cool-team"),
+            &author(),
+        );
+
+        let stray_gone = !stray.exists();
+        let _ = fs::remove_file(&stray);
+        let _ = fs::remove_file(&path);
+        assert!(
+            stray_gone,
+            "attaching the same path again must sweep a stale temp sibling of an earlier crash"
         );
     }
 
@@ -1378,6 +1450,56 @@ mod tests {
             "a malformed snapshot reads as an error"
         );
         let _ = fs::remove_file(&path);
+    }
+
+    /// Security assessment E14: the temp path used to be `<state>.tmp.<pid>`, a name any local
+    /// attacker could compute in advance and plant a symlink or a stranger's file at. The fix
+    /// (`util::private_temp::create_private_temp`) makes the name unpredictable, so that exact
+    /// attack has no path left to take: a symlink planted at the *old* guessed name is simply a
+    /// stray file the write never visits. This proves that: the write still lands its real
+    /// content, and the stray symlink's target is never touched. The open primitive's own refusal
+    /// of a symlink or a stranger's file that does land at the *actually drawn* name — which this
+    /// black-box test can no longer force, now that the name is unpredictable by design — is
+    /// proven directly, with an injectable draw, in `habilis_network_util::private_temp`'s own
+    /// tests (`a_symlink_at_the_drawn_name_is_refused_and_the_next_draw_still_succeeds` and the
+    /// stranger's-file counterpart).
+    #[test]
+    fn e14_a_symlink_at_the_old_predictable_temp_name_is_simply_never_visited() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = unique_path("symlink-toctou");
+        let victim = unique_path("symlink-toctou-victim");
+        fs::write(&victim, b"untouched").expect("the victim file can be written");
+        let guessed = {
+            let mut file_name = path.file_name().expect("a file name").to_os_string();
+            file_name.push(format!(".tmp.{}", process::id()));
+            path.with_file_name(file_name)
+        };
+        unix_fs::symlink(&victim, &guessed).expect("the symlink can be planted");
+
+        let state_file = StateFile::new(
+            path.clone(),
+            &MeshId::from("abcd"),
+            &Nickname::from("treat-empire"),
+            &name("cool-team"),
+            &author(),
+        );
+        state_file.write(1, true);
+
+        let victim_contents = fs::read_to_string(&victim).unwrap_or_default();
+        let written = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(&guessed);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&victim);
+
+        assert_eq!(
+            victim_contents, "untouched",
+            "a symlink at the old guessable temp name was followed even though the write now \
+             draws an unpredictable name"
+        );
+        assert!(
+            written.contains("treat-empire"),
+            "the write must still land its real content at an unrelated stray symlink: {written}"
+        );
     }
 }
 

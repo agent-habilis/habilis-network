@@ -56,14 +56,6 @@ A password adds a knowledge factor to the bearer secret. For a mesh, the passwor
 
 Code: `crypto::stretch_mesh_password`, `crypto::password_verifier`, `TicketAuth`, `LockedMesh::unlock`.
 
-### invite
-
-Layer: identity. Optional, per mesh.
-
-An invite-only mesh keeps its derivation secret out of the mesh id. A bare id reaches nothing. Joining needs an invite that the creator minted. The invite carries the root key, an expiry, and the creator's signature. Only the creating session holds the issuer key, so only that session mints invites.
-
-Code: `invite::mint`, `InviteTicket`, `Mesh::set_invite`.
-
 ### rendezvous
 
 Layer: identity. Keyed by seed.
@@ -472,7 +464,7 @@ A newtype is a struct with one field that gives a primitive a domain meaning. Th
 | `Epoch`, `SessionId`, `Tick`, `TickSpan` | `habilis-network-netplay/src/mesh/lobby.rs` | The match number, the match id, and the lobby clock. |
 | `LinkMetric` | `habilis-network-iroh-multihop-transport/src/metric.rs` | The cost of a link. |
 | `ChunkHash`, `Root` | `habilis-network-chunks/src/lib.rs` | A chunk hash and the root of a chunk tree. |
-| `UnixSecs` | `habilis-network-util/src/clock.rs` | A point in time, in whole seconds since the epoch. `Message::timestamp`, `Listing::first_seen_unix`, and the expiry of an invite ticket hold one. A wire struct converts with `as_secs`. |
+| `UnixSecs` | `habilis-network-util/src/clock.rs` | A point in time, in whole seconds since the epoch. `Message::timestamp` and `Listing::first_seen_unix` hold one. A wire struct converts with `as_secs`. |
 | `AppId`, `UnderlayId` | `habilis-network-iroh-multihop-transport/src/role.rs` | The application endpoint and the underlay endpoint of a node. |
 | `Leg` | `habilis-network-iroh-multihop-transport/src/graph.rs` | The two ends of a route, `src` and `dst`, both `AppId`. |
 | `Contest` | `habilis-network/src/beacon/mod.rs` | The two holders of one beacon, `own` and `rival`. |
@@ -510,7 +502,6 @@ A type that the guide asks to derive a trait, and that cannot derive it, is list
 | R16 | `DiskStore` | `habilis-network-chunks/src/fs/disk_store.rs` | holds a `Mutex` field, which is not Clone |
 | R16 | `InMemoryStore` | `habilis-network-chunks/src/in_memory_store.rs` | holds a `Mutex` field, which is not Clone |
 | R16 | `ProtocolSet` | `habilis-network-iroh-transport-util/src/protocol_set.rs` | holds a `dyn` field, which is not Clone |
-| R16 | `InviteError` | `habilis-network-protocol/src/invite/invite_error.rs` | holds a field type that is not Clone |
 | R16 | `ConfigError` | `habilis-network-protocol/src/meshes/config_error.rs` | holds a field type that is not Clone |
 | R16 | `MessageError` | `habilis-network-protocol/src/messages/message_error.rs` | holds a field type that is not Clone |
 | R16 | `PeerAddrError` | `habilis-network-protocol/src/peer_addr_error.rs` | holds a `dyn` field, which is not Clone |

@@ -180,13 +180,18 @@ pub fn app_frame<App: NodeApp + ?Sized>(
             let seal = state
                 .seal_key_of(&to)
                 .ok_or(AppFrameError::NoSealKey { to })?;
-            params.body = seal_error::seal_to_body(seal, params.body.as_str())
-                .map_err(|error| AppFrameError::Seal(Box::new(error)))?;
+            params.body = seal_error::seal_to_body(
+                seal,
+                &context.identity.author_key(),
+                params.body.as_str(),
+            )
+            .map_err(|error| AppFrameError::Seal(Box::new(error)))?;
         }
         None => params.body = seal_broadcast_body(state, &params.body)?,
         Some(_) => {}
     }
-    Ok(Message::new_app(context.mesh, context.author, params).sign(context.identity))
+    Ok(Message::new_app(context.mesh, context.author, params)
+        .sign(context.identity, state.frame_mac_key()))
 }
 
 /// Seal a whole broadcast body with the mesh key, as [`app_frame`] does for one frame. On a mesh
@@ -297,7 +302,8 @@ pub async fn start_ping_round(
 ) {
     let now = n0future_Instant::now();
     let window = tuning::ping_window();
-    let probe = Message::new_ping(context.mesh, context.author).sign(context.identity);
+    let probe = Message::new_ping(context.mesh, context.author)
+        .sign(context.identity, state.frame_mac_key());
     state.arm_ping_round(PingRound::new(&probe, now, now + window, response));
     broadcast_msg(context.sender, &probe).await;
 }
@@ -305,10 +311,14 @@ pub async fn start_ping_round(
 /// Send the second probe of the round in flight, a fresh ping: a repeat of the first one would be
 /// dropped as a duplicate by gossip and by `ingest`, and would never reach a peer's `auto_pong`.
 pub(crate) async fn send_second_probe(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    if state.ping_round.is_none() {
+        return;
+    }
+    let probe = Message::new_ping(context.mesh, context.author)
+        .sign(context.identity, state.frame_mac_key());
     let Some(round) = state.ping_round.as_mut() else {
         return;
     };
-    let probe = Message::new_ping(context.mesh, context.author).sign(context.identity);
     round
         .probes
         .insert(probe.id.clone(), n0future_Instant::now());
@@ -580,8 +590,12 @@ pub(crate) async fn sign_and_commit(
     draft: habilis_network_doc::LocalDraft,
 ) -> Result<(Verified, WireFrame), transport::SendError> {
     let now = clock::Instant::now();
-    let signed = Message::new_channel_event(mesh, author, draft.body().clone(), channel)
-        .sign(&state.identity);
+    let signed = state.sign(Message::new_channel_event(
+        mesh,
+        author,
+        draft.body().clone(),
+        channel,
+    ));
     // The token that prepare_local spent is not refunded if this serialize fails. The frame_overhead probe keeps
     // a draft at the cap within one frame, so the failure cannot happen for a draft the store took.
     let bytes = signed
@@ -808,7 +822,8 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
         MessageBody::try_new(&addr_data).expect("endpoint address JSON has no control characters");
     broadcast_msg(
         context.sender,
-        &Message::new_peer_info(context.mesh, context.author, addr_body).sign(context.identity),
+        &Message::new_peer_info(context.mesh, context.author, addr_body)
+            .sign(context.identity, state.frame_mac_key()),
     )
     .await;
 }
@@ -1251,7 +1266,7 @@ mod tests {
     }
 
     /// **A `PeerInfo` frame fits the frame limit at every longest field.** The longest real mesh id
-    /// (about 511 bytes), a nickname of 32 characters of 4 bytes, an address with 16 `IPv6` addresses
+    /// (about 511 bytes), a nickname of 32 ASCII characters, an address with 16 `IPv6` addresses
     /// and a relay `URL`, the proof, the beacon flag and the seal key go in one signed frame under
     /// `MAX_MESSAGE_SIZE`. The seal key adds 58 bytes, so the room that is left says how many
     /// addresses fit.
@@ -1264,7 +1279,7 @@ mod tests {
             "the mesh id of {} bytes is not a longest real id",
             mesh.as_str().len()
         );
-        let nickname = Nickname::from("\u{1F600}".repeat(32).as_str());
+        let nickname = Nickname::from("z".repeat(32).as_str());
         let relay: iroh::RelayUrl = "https://relay.example.com./".parse().expect("a relay url");
         let id = iroh::SecretKey::generate().public();
         let mut address = iroh::EndpointAddr::new(id).with_relay_url(relay);
@@ -1277,7 +1292,8 @@ mod tests {
         let json = peer_info_json(&address, proof, true, &seal);
         let body = MessageBody::try_new(&json.to_string()).expect("a body");
 
-        let frame = Message::new_peer_info(&mesh, &nickname, body).sign(&Identity::generate());
+        let frame =
+            Message::new_peer_info(&mesh, &nickname, body).sign(&Identity::generate(), None);
         let size = frame.wire_len();
 
         assert!(
@@ -1292,12 +1308,13 @@ mod tests {
     fn the_sealed_length_bound_covers_every_sealed_body() {
         let _guard = ::habilis_network_test_tracing::init();
         let recipient = Identity::generate();
+        let sender = Identity::generate().author_key();
         let key = SymmetricKey::from([3u8; 32]);
         for plain_len in [0usize, 1, 2, 31, 32, 33, 100, 500, 1000, 2000, 3000] {
             let text = "x".repeat(plain_len);
             let body = MessageBody::try_new(&text).expect("a body");
-            let to_peer =
-                seal_to_body(&recipient.seal_public(), &text).expect("a body sealed to a peer");
+            let to_peer = seal_to_body(&recipient.seal_public(), &sender, &text)
+                .expect("a body sealed to a peer");
             let with_key = wire::encrypt_body(&body, &key).expect("a sealed body");
             let bound = super::sealed_body_len_bound(plain_len);
             for sealed in [&to_peer, &with_key] {

@@ -1,6 +1,6 @@
 //! The wire version of the message envelope.
 
-/// Protocol version embedded in every message, `18.0`. `parse` reads only this exact version: it
+/// Protocol version embedded in every message, `19.0`. `parse` reads only this exact version: it
 /// refuses a frame of any other version, and the error names that version, also when the frame
 /// fails on a field too.
 ///
@@ -10,10 +10,10 @@
 /// to a no-op and diverges. Change a domain or the envelope, bump this.
 ///
 /// The domains carry the **engine's** name (`habilis-mesh/…`): the unicast and blob ALPNs, the
-/// seal/sym/x25519/invite seeds, the message signing domain, the directory base seed, and the
+/// seal/sym/x25519 seeds, the message signing domain, the directory base seed, and the
 /// shared-document genesis actor. A consumer's own bridge ALPN carries the name of the application,
 /// because it belongs to the application, not to this engine.
 ///
 /// The identity wire key is **`mesh`**, and so is the internal vocabulary. The user-facing noun for
 /// a session is **gossip**, but that is a CLI/docs/MCP surface word and never reaches the wire.
-pub(crate) const VERSION: &str = "18.0";
+pub(crate) const VERSION: &str = "19.0";

@@ -3,7 +3,6 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::invite::InviteError;
 use crate::protocol::UnlockError;
 use crate::resolver::ResolveError;
 use crate::util::tuning;
@@ -34,10 +33,6 @@ pub enum SetupError {
     PasswordRequired,
     /// The password does not open the id, or the id has none to open.
     Unlock(UnlockError),
-    /// The invite carries no password, and one was given. Drop the flag.
-    InviteNoPassword,
-    /// The invite does not redeem.
-    Invite(InviteError),
     /// The mesh id does not resolve.
     Resolve(ResolveError),
     /// The config refuses the mesh.
@@ -71,10 +66,6 @@ impl fmt::Display for SetupError {
                 formatter.write_str("this mesh is password-protected — pass --password")
             }
             Self::Unlock(error) => fmt::Display::fmt(error, formatter),
-            Self::InviteNoPassword => {
-                formatter.write_str("this invite has no password — drop --password")
-            }
-            Self::Invite(error) => fmt::Display::fmt(error, formatter),
             Self::Resolve(error) => fmt::Display::fmt(error, formatter),
             Self::Config(error) => fmt::Display::fmt(error, formatter),
             Self::MeshAndTopic => formatter.write_str("pass only one of mesh / topic"),
@@ -95,12 +86,10 @@ impl Error for SetupError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         let inner: &dyn Error = match self {
             Self::Unlock(error) => error,
-            Self::Invite(error) => error,
             Self::Resolve(error) => error,
             Self::Config(error) => error,
             Self::Internal(error) => &**error,
             Self::PasswordRequired
-            | Self::InviteNoPassword
             | Self::MeshAndTopic
             | Self::EmptyTopic
             | Self::MaxConnectionsBelowMinimum { .. } => return None,

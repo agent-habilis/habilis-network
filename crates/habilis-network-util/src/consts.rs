@@ -9,6 +9,8 @@
 
 use std::time::Duration;
 
+use crate::tuning::MAX_CONNECTIONS;
+
 // The runtime base for per-mesh files is per-user and computed at runtime —
 // see [`crate::runtime_base`] / [`crate::ensure_runtime_base`]. It is a
 // uid-scoped, `0700` directory, so other local users cannot traverse it and
@@ -16,13 +18,8 @@ use std::time::Duration;
 
 // Mesh ids and tickets carry no sigil and no `://` separator: both are bare
 // Base58Check, told apart by the kind byte inside the payload (see
-// `protocol::meshes`, `blob::ticket`, `invite::ticket`). Being pure ASCII, an
-// id drops into a path, a URL, or a shell word verbatim.
-
-/// Default lifetime of a minted invite ticket when `--ttl` is omitted (24h).
-/// A finite window by default so a forgotten invite stops admitting; the
-/// creator can override, and `--ttl none`/`0` mints a no-expiry invite.
-pub const INVITE_DEFAULT_TTL: Duration = Duration::from_hours(24);
+// `protocol::meshes`, `blob::ticket`). Being pure ASCII, an id drops into a
+// path, a URL, or a shell word verbatim.
 
 /// Maximum size in bytes of a serialized mesh message. A network-wide
 /// wire contract (must be uniform across members), so it lives here.
@@ -172,11 +169,36 @@ pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 #[cfg(feature = "host")]
 pub const MAX_BLOB_STORE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
+/// How many frames of one connection the `UNICAST_ALPN` acceptor holds at once, uncommitted,
+/// whether the connection is proven or not (security assessment E7: a connection is proven once
+/// one of its frames passes the signature and the mesh proof). The loop of the connection takes
+/// no new stream while it holds this many, which is back pressure by a rule and not by a timer.
+pub const MAX_HELD_FRAMES: usize = 16;
+
+/// Most unicast connections the acceptor holds unproven at once (security assessment E7): an
+/// endpoint with no mesh credential cannot sign a valid proof, so it can open connections forever
+/// but can never become proven. Below this cap a newcomer is accepted; at the cap the least
+/// recently accepted unproven connection is closed to make room, so an unbounded flood of
+/// connections never grows past this cap, whatever a member's own connection does. A connection
+/// that stays unproven past its grace closes on its own too. This is the reserve
+/// [`UNICAST_INBOX_CAP`] adds on top of every proven connection's own [`MAX_HELD_FRAMES`] share.
+pub const UNPROVEN_CONNECTION_CAP: usize = 16;
+
 /// Capacity of the unicast inbound channel — frames the `UNICAST_ALPN` acceptor
 /// forwards to the event loop for `gossip::ingest`. Bounded so a peer flooding a
-/// unicast stream can't back-pressure the loop; over the cap a frame is dropped
-/// (non-blocking `try_send`).
-pub const UNICAST_INBOX_CAP: usize = 256;
+/// unicast stream can't back-pressure the loop. Sized so that every one of
+/// `MAX_CONNECTIONS` proven connections (the most the node holds direct) can fill its
+/// [`MAX_HELD_FRAMES`] hold at once, plus a reserve of [`UNPROVEN_CONNECTION_CAP`]: a flood of
+/// unproven connections, each held at the acceptor's own small pool cap, can fill only that
+/// reserve, never a proven member's share. A frame whose place does not free within the
+/// acceptor's bound (security assessment E7) is refused.
+pub const UNICAST_INBOX_CAP: usize = MAX_CONNECTIONS * MAX_HELD_FRAMES + UNPROVEN_CONNECTION_CAP;
+
+const _: () = assert!(
+    UNICAST_INBOX_CAP >= MAX_CONNECTIONS * MAX_HELD_FRAMES + UNPROVEN_CONNECTION_CAP,
+    "the unicast inbox must always have room for every proven connection's own hold, plus the \
+     unproven reserve, or an unproven flood can starve a proven member (security assessment E7)"
+);
 
 /// Max bytes for one IPC command line: a full logical body in a JSON envelope
 /// (mesh id, nickname, keys). The body travels JSON-escaped inside the line

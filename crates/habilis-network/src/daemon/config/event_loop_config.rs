@@ -16,7 +16,7 @@ use iroh_gossip::api::GossipTopic;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::gossip::event::NodeSink;
-use crate::protocol::meshes::{Mesh, MeshName};
+use crate::protocol::meshes::MeshName;
 use crate::protocol::{AuthorKey, MeshId, Nickname};
 
 use crate::beacon;
@@ -72,11 +72,6 @@ pub(crate) struct MeshSpec {
     /// so this is what the joined/left lines, the state file, and `leave`'s
     /// report show for a topic gossip.
     pub(crate) topic_string: Option<String>,
-    /// The invite-only **creator's** mesh, retained (in-memory, secrets and
-    /// all) so the `invite` command can mint from its issuer key + root. `Some`
-    /// only on the creator of an invite-only mesh; `None` everywhere else (a
-    /// joiner holds no issuer key, so it could never mint).
-    pub(crate) mint_mesh: Option<Mesh>,
     pub(crate) author: Nickname,
     /// The two keys of this run (Ed25519), made in `setup_mesh`: a session key that is new each
     /// run, and a member key that a restart keeps (see [`crate::protocol::identity`]).

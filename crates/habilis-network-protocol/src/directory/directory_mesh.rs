@@ -25,8 +25,8 @@ const DIRECTORY_BASE_SEED: Seed = Seed::new(*b"habilis-mesh/directory/domain/v1"
 /// directory.
 ///
 /// # Panics
-/// Never. The directory config carries no password or invite issuer, which
-/// [`Mesh::try_new`] refuses, so the constructor cannot fail here.
+/// Never. The directory config carries no password, which [`Mesh::try_new`]
+/// refuses, so the constructor cannot fail here.
 ///
 /// # Examples
 ///
@@ -79,7 +79,6 @@ pub fn directory_config(lookups: LookupOpts) -> MeshConfig {
     MeshConfig {
         lookups,
         password: None,
-        issuer_pubkey: None,
         // Whatever the advertised mesh chose: the directory is a separate rendezvous mesh that
         // carries advertisements, not data, and never uses the relay for payload, which its
         // lookups may not have.

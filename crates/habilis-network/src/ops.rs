@@ -1,5 +1,5 @@
 //! What a consumer *does* from inside a hook: send, merge a shared document,
-//! advertise into a directory, mint an invite.
+//! advertise into a directory.
 //!
 //! Every entry point here takes the state and context the engine already handed
 //! the hook, so none of it can be called out of band.
@@ -26,9 +26,4 @@ pub mod blob {
 /// The directory: a well-known mesh whose traffic is other meshes' ids.
 pub mod directory {
     pub use crate::directory::{Ad, Listing, ListingChange, Listings, directory_mesh};
-}
-
-/// Creator-minted invites to an invite-only mesh.
-pub mod invite {
-    pub use crate::invite::mint;
 }
