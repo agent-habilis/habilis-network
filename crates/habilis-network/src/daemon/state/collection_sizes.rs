@@ -9,6 +9,7 @@ use super::EventLoopState;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CollectionSizes {
     pub(crate) seen: usize,
+    pub(crate) seen_shards: usize,
     pub(crate) known_endpoints: usize,
     pub(crate) quiet: usize,
     pub(crate) left_keys: usize,
@@ -57,6 +58,7 @@ impl CollectionSizes {
             ..Self::default()
         };
         sizes.seen = state.seen.len();
+        sizes.seen_shards = state.receive_memory.seen_shards.len();
         sizes.known_endpoints = state.known_endpoints.len();
         sizes.quiet = state.quiet.len();
         sizes.left_keys = state.left_keys.len();

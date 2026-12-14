@@ -56,10 +56,11 @@ pub const MAX_SHARD_TOTAL: u32 = 65_536;
 pub const MAX_LOGICAL_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
 /// Ceiling applied to an already-**sealed** directed body (task legs, RPC).
-/// Sealing base58-encodes the payload (~1.37× inflation), so checking a
+/// Sealing base64-encodes the payload (~1.34× inflation), so checking a
 /// sealed body against the raw input ceiling would silently shrink the
-/// documented limit to ~46 `MiB` for directed sends only; 1.5× headroom keeps
-/// the caller-facing ceiling uniform at [`MAX_LOGICAL_BODY_BYTES`].
+/// documented limit to ~48 `MiB` for directed sends only; 1.5× headroom keeps
+/// the caller-facing ceiling uniform at [`MAX_LOGICAL_BODY_BYTES`]. The decode
+/// of a sealed text refuses a text above this ceiling by its length.
 pub const MAX_SEALED_BODY_BYTES: usize = MAX_LOGICAL_BODY_BYTES + MAX_LOGICAL_BODY_BYTES / 2;
 
 // ── Shard reassembly budgets ──────────────────────────────────────
@@ -67,7 +68,7 @@ pub const MAX_SEALED_BODY_BYTES: usize = MAX_LOGICAL_BODY_BYTES + MAX_LOGICAL_BO
 // The reassembly store buffers *partial* multipart bodies until every shard
 // arrives. Its bounds are byte budgets (not shard counts), expressed as
 // multiples of [`MAX_LOGICAL_BODY_BYTES`] so they scale with the input
-// ceiling: sealing (base58) + JSON escaping inflate a body ~1.5×, hence the
+// ceiling: sealing (base64) + JSON escaping inflate a body ~1.5×, hence the
 // 2× per-group headroom.
 
 /// Ceiling for one partial group's buffered bytes — a sealed max-size body

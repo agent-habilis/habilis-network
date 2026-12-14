@@ -93,6 +93,51 @@ fn test_alive_round_trip() {
     );
 }
 
+/// Only an app frame is cut into shards: the receive path hands a joined group to the app, and a
+/// shard skips the handler of an engine kind. A shard header on any other kind does not parse.
+#[test]
+fn parse_rejects_a_shard_header_on_a_kind_that_is_not_an_app_frame() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let group = super::ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+        .expect("a valid group");
+    let header = || Some(super::Shard::new(group.clone(), 2).index(0));
+    for message in [
+        Message::new_alive(&sid(), &nick("word-word")),
+        Message::new_joined(&sid(), &nick("word-word")),
+        Message::new_ping(&sid(), &nick("word-word")),
+    ] {
+        let kind = message.kind.clone();
+        let bytes = message
+            .shard(header())
+            .serialize()
+            .expect("the fixture message is well formed, so it serializes");
+        let error = Message::parse(&bytes).expect_err(&format!("should reject: {kind:?}"));
+        assert_eq!(
+            error.to_string(),
+            "a shard header on a kind that is not an app frame",
+            "for: {kind:?}"
+        );
+    }
+    let app = Message::new_app(
+        &sid(),
+        &nick("word-word"),
+        AppFrameParams {
+            tag: AppTag::try_new("app_msg").expect("a valid app tag"),
+            to: None,
+            corr: None,
+            body: MessageBody::from("hello "),
+        },
+    );
+    let bytes = app
+        .shard(header())
+        .serialize()
+        .expect("the fixture message is well formed, so it serializes");
+    assert!(
+        Message::parse(&bytes).is_ok(),
+        "a shard of an app frame parses"
+    );
+}
+
 #[test]
 fn test_ping_round_trip() {
     let _guard = ::habilis_network_test_tracing::init();
@@ -319,7 +364,7 @@ const FIXTURE_MESH: &str = "DqrLWcbLaiVzMV2mvqefxWxWmgLCYmGWAK5jCxeTgFqc6dk1MQrf
 fn test_unknown_ext_fields_ignored() {
     let _guard = ::habilis_network_test_tracing::init();
     let json = format!(
-        r#"{{"v":"18.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"hi","ext":{{"future_field":"value","another":42}}}}"#
+        r#"{{"v":"19.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"hi","ext":{{"future_field":"value","another":42}}}}"#
     );
     let parsed =
         Message::parse(json.as_bytes()).expect("the JSON literal in this test is a valid message");
@@ -338,7 +383,7 @@ fn test_unknown_ext_fields_ignored() {
 fn test_missing_ext_defaults_to_empty_object() {
     let _guard = ::habilis_network_test_tracing::init();
     let json = format!(
-        r#"{{"v":"18.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"hi"}}"#
+        r#"{{"v":"19.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"hi"}}"#
     );
     let parsed =
         Message::parse(json.as_bytes()).expect("the JSON literal in this test is a valid message");
@@ -370,7 +415,7 @@ fn test_version_mismatch_rejected() {
 #[test]
 fn parse_rejects_non_uuid_id() {
     let _guard = ::habilis_network_test_tracing::init();
-    let json = r#"{"v":"18.0","id":"not-a-uuid","type":"app","tag":"app_msg","mesh":"test","author":"a-b","ts":0,"body":"hi","ext":{}}"#;
+    let json = r#"{"v":"19.0","id":"not-a-uuid","type":"app","tag":"app_msg","mesh":"test","author":"a-b","ts":0,"body":"hi","ext":{}}"#;
     assert!(
         Message::parse(json.as_bytes()).is_err(),
         "a message with a non-uuid id is refused"
@@ -381,7 +426,7 @@ fn parse_rejects_non_uuid_id() {
 fn parse_rejects_control_char_body() {
     let _guard = ::habilis_network_test_tracing::init();
     let json = format!(
-        r#"{{"v":"18.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"test","author":"a-b","ts":0,"body":"evil\u0000body","ext":{{}}}}"#
+        r#"{{"v":"19.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"test","author":"a-b","ts":0,"body":"evil\u0000body","ext":{{}}}}"#
     );
     assert!(
         Message::parse(json.as_bytes()).is_err(),
@@ -393,7 +438,7 @@ fn parse_rejects_control_char_body() {
 fn parse_rejects_unsafe_author_nickname() {
     let _guard = ::habilis_network_test_tracing::init();
     let json = format!(
-        r#"{{"v":"18.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"test","author":"a#b","ts":0,"body":"hi","ext":{{}}}}"#
+        r#"{{"v":"19.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"test","author":"a#b","ts":0,"body":"hi","ext":{{}}}}"#
     );
     assert!(
         Message::parse(json.as_bytes()).is_err(),
@@ -408,7 +453,7 @@ fn parse_rejects_malformed_integrity_fields() {
     // well-formed lowercase hex, so a crafted value never reaches signature verification.
     let base = |extra: &str| {
         format!(
-            r#"{{"v":"18.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"hi"{extra},"ext":{{}}}}"#
+            r#"{{"v":"19.0","id":"{FIXTURE_ID}","type":"app","tag":"app_msg","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"hi"{extra},"ext":{{}}}}"#
         )
     };
     // Each malformed field comes with a well-formed partner, so that the pairing rule (a key
@@ -859,23 +904,23 @@ mod prop {
 /// The wire form of a signed message, captured from the code at the base commit with a fixed key
 /// (`SecretKey::from_bytes(&[7; 32])`). A change that moves one byte of it is a wire change.
 // The verified.rs doctests repeat this literal, so a change to it touches both files.
-const SIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"6f65d6bd27ae8cc52b7c8c4466b36ee8313d9cb1dca0408cb12e843391586457d96d4ec301a204e602af1c7c1caa3e5918522df3ad847150e2818da6d67dc105","ext":{}}"#;
+const SIGNED_WIRE: &str = r#"{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"67f052538a110b8ef81fdf210ece35a6fe699bfbcd025fbb9d4dbc4e1c5ee517fbeacaf1b4f0bc20e5a7ba4eddb2236e38ce22c9b6a99d8fc93a2af6c7ec2c04","ext":{}}"#;
 
 /// The same message with no `pubkey` and no `sig` key: the canonical pre-signing form.
-const UNSIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","ext":{}}"#;
+const UNSIGNED_WIRE: &str = r#"{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","ext":{}}"#;
 
 /// [`UNSIGNED_WIRE`] with both keys present and empty.
-const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
+const EMPTY_KEYS_WIRE: &str = r#"{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
 
 /// [`SIGNED_WIRE`] with the `sig` key removed: a key and no signature.
-const KEY_ONLY_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
+const KEY_ONLY_WIRE: &str = r#"{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
 
 const SIGNED_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
 /// The canonical bytes of [`SIGNED_WIRE`], hex, one line per piece: a 4-byte little-endian length,
 /// then the field.
 const SIGNED_CANONICAL_HEX: &str = concat!(
     "10000000686162696c69732d6d6573682f6d7367",
-    "0400000031382e30",
+    "0400000031392e30",
     "2400000030303030303030302d303030302d303030302d303030302d303030303030303030303031",
     "1e0000007b2274797065223a22617070222c22746167223a226170705f6d7367227d",
     "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a367779373250397776416473734b6352374239",
@@ -889,7 +934,7 @@ const SIGNED_CANONICAL_HEX: &str = concat!(
 /// The canonical bytes of [`UNSIGNED_WIRE`]. The `pubkey` field is the empty `00000000`.
 const UNSIGNED_CANONICAL_HEX: &str = concat!(
     "10000000686162696c69732d6d6573682f6d7367",
-    "0400000031382e30",
+    "0400000031392e30",
     "2400000030303030303030302d303030302d303030302d303030302d303030303030303030303031",
     "1e0000007b2274797065223a22617070222c22746167223a226170705f6d7367227d",
     "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a367779373250397776416473734b6352374239",
@@ -908,9 +953,9 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn a_message_of_another_version_is_refused_and_the_error_names_both_versions() {
     let _guard = ::habilis_network_test_tracing::init();
-    let other = SIGNED_WIRE.replacen(r#""v":"18.0""#, r#""v":"15.0""#, 1);
+    let other = SIGNED_WIRE.replacen(r#""v":"19.0""#, r#""v":"15.0""#, 1);
     let Err(error) = Message::parse(other.as_bytes()) else {
-        panic!("a 18.0 build parsed a message of version 15.0");
+        panic!("a 19.0 build parsed a message of version 15.0");
     };
     assert!(
         matches!(&error, MessageError::UnsupportedVersion(version) if version == "15.0"),
@@ -918,7 +963,7 @@ fn a_message_of_another_version_is_refused_and_the_error_names_both_versions() {
     );
     assert_eq!(
         error.to_string(),
-        "unsupported protocol version: 15.0 (this build reads 18.0)",
+        "unsupported protocol version: 15.0 (this build reads 19.0)",
         "the error names the wire version and the version of this build"
     );
 }
@@ -954,7 +999,7 @@ fn a_signed_message_keeps_its_wire_form() {
     );
     assert_eq!(
         parsed.content_hash().to_string(),
-        "d1f382faf2013c0423de1f53c4511cbbdb7e34c7463398e1bde94c30d3d4a13f",
+        "4e2c42327a62b227633f9f23cf0f46ab73005488a6399649658ff7d93678d5c6",
         "the content hash keeps its hex form"
     );
     assert_eq!(
@@ -991,7 +1036,7 @@ fn a_message_with_no_key_fields_parses_as_unsigned() {
     );
     assert_eq!(
         parsed.content_hash().to_string(),
-        "50e41a4c2af6e577dec747586dd9821af1816d0994e04608b9b1604fd23848e5",
+        "74e207cdc9e9faa804b3410660e606e90dab861563abf7b6414fad785681b4ed",
         "the unsigned content hash keeps its hex form"
     );
 }
@@ -1229,7 +1274,7 @@ fn a_nickname_as_the_recipient_of_a_frame_is_refused_at_parse() {
         ("pong", pong_probe.as_str()),
     ] {
         let json = format!(
-            r#"{{"v":"18.0","id":"{FIXTURE_ID}","type":"{kind}",{extra}"to":"bob","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"","ext":{{}}}}"#
+            r#"{{"v":"19.0","id":"{FIXTURE_ID}","type":"{kind}",{extra}"to":"bob","mesh":"{FIXTURE_MESH}","author":"a-b","ts":0,"body":"","ext":{{}}}}"#
         );
         assert!(
             Message::parse(json.as_bytes()).is_err(),
@@ -1422,11 +1467,11 @@ fn the_golden_key_signs_the_unsigned_fixture_to_the_signed_fixture() {
 #[test]
 fn a_frame_of_an_unknown_kind_is_refused_by_its_kind() {
     let _guard = ::habilis_network_test_tracing::init();
-    let frame = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
+    let frame = r#"{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
     let refused = Message::parse(frame.as_bytes()).expect_err("a digest frame parses");
     assert!(
         matches!(&refused, MessageError::Source { .. })
             && format!("{refused:?}").contains("unknown variant `digest`"),
-        "a digest frame at 18.0 was not refused as an unknown kind: {refused:?}"
+        "a digest frame at 19.0 was not refused as an unknown kind: {refused:?}"
     );
 }

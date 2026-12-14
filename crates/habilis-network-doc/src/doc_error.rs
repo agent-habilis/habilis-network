@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use habilis_network_protocol::SealError;
 use habilis_network_protocol::messages::BodyError;
 
 use std::error;
@@ -27,6 +28,8 @@ pub enum DocError {
     Body(BodyError),
     /// The envelope did not encode.
     Encode(Box<dyn error::Error + Send + Sync + 'static>),
+    /// The body is not sealed: its sealed text would pass the limit of a sealed body.
+    Seal(SealError),
 }
 
 impl DocError {
@@ -46,6 +49,7 @@ impl fmt::Display for DocError {
         formatter.write_str(match self {
             Self::Body(_) => "the body is not a valid message body",
             Self::Encode(_) => "the body could not be encoded",
+            Self::Seal(_) => "the body could not be sealed",
         })
     }
 }
@@ -55,6 +59,7 @@ impl error::Error for DocError {
         match self {
             Self::Body(error) => Some(error),
             Self::Encode(error) => Some(&**error),
+            Self::Seal(error) => Some(error),
         }
     }
 }

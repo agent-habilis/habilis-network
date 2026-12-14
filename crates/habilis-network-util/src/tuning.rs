@@ -10,15 +10,27 @@
 use std::time::Duration;
 
 use std::sync;
+
+use crate::consts;
 /// How many completed shard groups are remembered, so that a group is surfaced once. A group
 /// that a repeat of its shards would re-complete is not surfaced again. It stays 1000 as the
 /// count of groups a member keeps.
 pub const REASSEMBLED_GROUPS_CAP: usize = 1000;
 
 /// How many recently-seen message ids are retained for duplicate suppression. Shard frames are
-/// not in this set: the reassembly store dedups their slots. It stays 2000, twice the 1000 that
-/// it was derived from, so the dedup window of a busy room is the same as before.
+/// not in this set: [`SEEN_SHARDS_CAP`] bounds the set of their ids, so a large body does not
+/// push the ids of other frames out.
 pub const SEEN_IDS_CAP: usize = 2000;
+
+/// How many recently-seen shard ids are retained for duplicate suppression. It is the largest
+/// count of shards that the reassembly store can hold at one time, because each held shard is
+/// charged at least [`consts::REASSEMBLY_SLOT_MIN_CHARGE_BYTES`] of
+/// [`consts::REASSEMBLY_TOTAL_BUDGET_BYTES`]. The set also takes the ids of shards that the store
+/// does not hold, such as a directed shard for another peer, so this many newer shards push an id
+/// out while its group is still partial. A full legal body fits several times. The count is
+/// 196,608, and one id is 16 bytes, so the full set is below 9 `MiB`.
+pub const SEEN_SHARDS_CAP: usize =
+    consts::REASSEMBLY_TOTAL_BUDGET_BYTES / consts::REASSEMBLY_SLOT_MIN_CHARGE_BYTES;
 
 /// How many outbound frames are buffered while the node has no gossip link
 /// yet (sent before the first `NeighborUp`). Flushed in order once connected;
@@ -80,8 +92,8 @@ pub const LINKSTATE_INTERVAL: Duration = Duration::from_secs(15);
 /// dropped by every peer and its routes go until its next vector (it comes back
 /// with that vector). That costs a backup path for up to one interval. A longer
 /// age keeps a crashed peer's routes longer instead. A peer's clock more than
-/// this behind ours has its vectors refused, because a vector's `seq` is the
-/// sender's wall-clock time in milliseconds.
+/// this behind ours, or ahead of it, has its vectors refused, because a vector's
+/// `seq` is the sender's wall-clock time in milliseconds.
 pub const LINKSTATE_MAX_AGE: Duration = LINKSTATE_INTERVAL.saturating_mul(3);
 
 /// How long a next hop's underlay may stay on the relay, refused by the relay

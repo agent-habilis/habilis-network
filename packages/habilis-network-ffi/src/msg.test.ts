@@ -12,8 +12,8 @@ describe('decodeMsg', () => {
     }
   })
 
-  test('reads a nick at the 63-byte limit `write_nick` truncates to', () => {
-    const nick = 'n'.repeat(63)
+  test('reads the longest valid nick whole: 32 characters of 4 bytes', () => {
+    const nick = '\u{1F600}'.repeat(32)
     expect(decodeMsg(encodeMsg({ nick, key: KEY, directed: false, len: 1 })).nick).toBe(nick)
   })
 
@@ -32,7 +32,7 @@ describe('decodeMsg', () => {
 
   test('an unterminated nick is an error, not a read into the integers', () => {
     const bytes = encodeMsg({ nick: 'ana', key: KEY, directed: false, len: 3 })
-    bytes.fill(0x61, 0, 64)
+    bytes.fill(0x61, 0, 129)
 
     expect(() => decodeMsg(bytes)).toThrow(/NUL-terminated/)
   })
@@ -49,7 +49,7 @@ describe('decodeMsg', () => {
     expect(decodeMsg(scratch.subarray(MSG_BYTES))).toEqual(meta)
   })
 
-  test('reads the key of the author, 64 digits at offset 64', () => {
+  test('reads the key of the author, 64 digits at offset 129', () => {
     const other = 'f'.repeat(64)
 
     expect(decodeMsg(encodeMsg({ nick: 'twin', key: other, directed: true, len: 2 })).key).toBe(other)
@@ -57,7 +57,7 @@ describe('decodeMsg', () => {
 
   test('a key that is not 64 digits and a NUL is an error, not a read into the padding', () => {
     const bytes = encodeMsg({ nick: 'ana', key: KEY, directed: false, len: 3 })
-    bytes.fill(0x61, 64, 129)
+    bytes.fill(0x61, 129, 194)
 
     expect(() => decodeMsg(bytes)).toThrow(/key is not 64 digits/)
   })
@@ -67,14 +67,14 @@ describe('decodeMsg', () => {
     const view = new DataView(bytes.buffer)
 
     expect(new TextDecoder().decode(bytes.subarray(0, 3))).toBe('ana')
-    expect(new TextDecoder().decode(bytes.subarray(64, 128))).toBe(KEY)
-    expect(bytes[128]).toBe(0)
-    expect(view.getInt32(132, true)).toBe(1)
-    expect(view.getBigUint64(136, true)).toBe(7n)
+    expect(new TextDecoder().decode(bytes.subarray(129, 193))).toBe(KEY)
+    expect(bytes[193]).toBe(0)
+    expect(view.getInt32(196, true)).toBe(1)
+    expect(view.getBigUint64(200, true)).toBe(7n)
   })
 
-  test('the struct is 144 bytes, which is what the C layout says', () => {
-    expect(MSG_BYTES).toBe(144)
-    expect(encodeMsg({ nick: '', key: KEY, directed: false, len: 0 }).byteLength).toBe(144)
+  test('the struct is 208 bytes, which is what the C layout says', () => {
+    expect(MSG_BYTES).toBe(208)
+    expect(encodeMsg({ nick: '', key: KEY, directed: false, len: 0 }).byteLength).toBe(208)
   })
 })

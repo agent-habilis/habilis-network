@@ -111,39 +111,44 @@ mod tests {
         test_key,
     };
 
-    /// The seal key of a key is kept only for a key that is a peer, quiet or named, so the roster
-    /// bounds the map. The accessor reads it, and the key leaves with the roster entry.
+    /// The seal key of a key is kept only for a key in the roster (a peer, quiet or lapsed), so the
+    /// roster bounds the map. A nickname alone is no membership. The accessor reads the key, and
+    /// the key leaves with the roster entry.
     #[test]
     fn a_seal_key_is_kept_for_a_known_key_only_and_leaves_with_it() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        let (peer, quiet, named, stranger) = (
+        let (peer, quiet, lapsed, named, stranger) = (
             test_key("peer"),
             test_key("quiet"),
+            test_key("lapsed"),
             test_key("named"),
             test_key("stranger"),
         );
         state.peers.insert(peer);
         state.quiet.insert(quiet);
+        state.clock_evidence.lapsed_quiet.insert(lapsed);
         state.names.insert(named, nick("named"));
         let seal = x25519_dalek::PublicKey::from([3u8; 32]);
 
-        for key in [peer, quiet, named, stranger] {
+        for key in [peer, quiet, lapsed, named, stranger] {
             state.note_seal_key(key, seal, Instant::now());
         }
 
-        for kept in [peer, quiet, named] {
+        for kept in [peer, quiet, lapsed] {
             assert_eq!(
                 state.seal_key_of(&kept),
                 Some(&seal),
                 "a known key keeps its seal key"
             );
         }
-        assert_eq!(
-            state.seal_key_of(&stranger),
-            None,
-            "a key that nobody knows keeps none"
-        );
+        for outside in [named, stranger] {
+            assert_eq!(
+                state.seal_key_of(&outside),
+                None,
+                "a key outside the roster keeps none"
+            );
+        }
         assert_eq!(
             state.seal_keys.len(),
             3,

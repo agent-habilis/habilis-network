@@ -503,15 +503,13 @@ The parser rejects a key with no signature and a signature with no key.
 The signature covers the canonical form of the message with the key and signature fields empty.
 Unknown keys must be ignored, which leaves room for extension.
 
-The parser gates on an **exact** version match, `18.0`.
+The parser gates on an **exact** version match, `19.0`.
 A frame of another version is refused by its version, also when the frame fails to parse on a field that the version changed.
-A `13.0` peer and a `14.0` peer drop every frame of each other.
-Version `13.0` made the recipient of a directed frame an author key: `to` holds 64 lowercase hex digits, and a nickname there is a parse error.
+Two peers of different versions drop every frame of each other.
+The recipient of a directed frame is an author key: `to` holds 64 lowercase hex digits, and a nickname there is a parse error.
 The `to` field is part of the signed kind, so the signature binds the recipient.
-Version `17.0` made the shared state one signed slice for each author.
-A `16.0` peer sends an automerge change in a `state` or `meta` frame, so a `17.0` build refuses its frames by version.
-Version `18.0` added the digest kinds `SliceRoot`, `SlicePull`, `SlicePageRequest` and `SlicePage`, and removed the resend trailer.
-A `17.0` peer carries no digest kind, so an `18.0` build refuses its frames by version.
+The shared state is one signed slice for each author.
+The digest kinds are `SliceRoot`, `SlicePull`, `SlicePageRequest` and `SlicePage`.
 The crypto byte-domains are mixed into every signature and derivation transcript.
 A silent domain change makes verification fail invisibly, and the exact gate turns that into a loud rejection.
 
@@ -991,7 +989,7 @@ A send names a nickname (`habilis_network_msg_send`) or an author key (`habilis_
 A nickname names its one live member, whether or not a member key proved it. If no live member uses the nickname, it names the one quiet member that does, because a quiet member can return.
 A send refuses a nickname that two or more live members use, or that two or more quiet members use when no live member does. An author key names exactly one member, and it is the way to reach a member whose nickname is shared.
 A receive with `habilis_network_msg_recv` gives the key of the author in `habilis_network_msg.key`.
-The struct has 144 bytes on a 64-bit target and no size field, so a caller built with an older header must be rebuilt.
+The struct has 208 bytes on a 64-bit target and no size field. Its `nick` field holds each valid nickname whole.
 A stream node (`habilis_network_streams_*`, `habilis_network_stream_*`) creates and opens byte streams (§9.4).
 Panics stop at the boundary through `catch_unwind`.
 For this reason the release profile keeps unwinding and does not set `panic = "abort"`.

@@ -1,6 +1,6 @@
 //! The wire version of the message envelope.
 
-/// Protocol version embedded in every message, `18.0`. `parse` reads only this exact version: it
+/// Protocol version embedded in every message, `19.0`. `parse` reads only this exact version: it
 /// refuses a frame of any other version, and the error names that version, also when the frame
 /// fails on a field too.
 ///
@@ -16,4 +16,4 @@
 ///
 /// The identity wire key is **`mesh`**, and so is the internal vocabulary. The user-facing noun for
 /// a session is **gossip**, but that is a CLI/docs/MCP surface word and never reaches the wire.
-pub(crate) const VERSION: &str = "18.0";
+pub(crate) const VERSION: &str = "19.0";

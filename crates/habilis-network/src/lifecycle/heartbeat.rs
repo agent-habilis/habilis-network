@@ -249,7 +249,8 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
     state.parked_link_states.expire(now);
 }
 
-/// The per-key state follows the roster: a key that is neither a peer nor quiet drops it.
+/// The per-key state follows the roster: a key that is neither a peer nor quiet drops it. The
+/// nickname and the seal key stay for a lapsed key too, which can still return.
 fn prune_per_key_state(state: &mut EventLoopState) {
     let (roster, evicted) = (&state.peers, &state.quiet);
     let is_peer = |key: &AuthorKey| roster.contains(key);
@@ -273,6 +274,7 @@ fn prune_per_key_state(state: &mut EventLoopState) {
     let lapsed = &state.clock_evidence.lapsed_quiet;
     let in_roster = |key: &AuthorKey| is_peer(key) || is_quiet(key) || lapsed.contains(key);
     state.names.retain(|key, _| in_roster(key));
+    state.seal_keys.retain(|key, _| in_roster(key));
     state
         .clock_evidence
         .name_stamp
@@ -1810,6 +1812,42 @@ mod tests {
         assert!(
             gone_ttl >= floor,
             "gone_ttl {gone_ttl:?} must cover QUIET_TTL plus ALIVE_TIMEOUT {floor:?}"
+        );
+    }
+
+    /// The roster bounds `seal_keys`. A session key is new at each start, so a peer that dies with
+    /// no goodbye and starts again leaves one seal key behind for each run: the sweep drops it with
+    /// the other per-key records.
+    #[test]
+    fn the_sweep_drops_the_seal_key_of_a_key_that_left_the_roster() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let seal = x25519_dalek::PublicKey::from([7u8; 32]);
+        let long_silent = Instant::now()
+            .checked_sub(tuning::alive_timeout() + Duration::from_secs(5))
+            .expect("the monotonic clock has run past one alive timeout since boot");
+        // 50 sessions, each with a new key (a key is minted per run), that join, publish a
+        // `PeerInfo` seal key, and die with no goodbye before their arrival is shown.
+        for index in 0..50 {
+            let name = format!("ghost-{index}");
+            state.peer_for_test(&name);
+            let key = test_key(&name);
+            state.note_seal_key(key, seal, Instant::now());
+            state.last_seen.insert(key, long_silent);
+        }
+        assert_eq!(state.seal_keys.len(), 50, "each live peer has a seal key");
+
+        tick_sweep(&mut state, &SilentSink);
+
+        assert!(state.peers.is_empty(), "every silent peer left the roster");
+        assert!(
+            state.names.is_empty() && state.peer_stamp.is_empty(),
+            "the other per-key records followed the roster"
+        );
+        assert_eq!(
+            state.seal_keys.len(),
+            0,
+            "the seal key of a key that is no peer, quiet or lapsed must go with it"
         );
     }
 }

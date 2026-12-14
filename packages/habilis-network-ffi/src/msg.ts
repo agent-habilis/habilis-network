@@ -3,15 +3,16 @@
  *
  * ```c
  * typedef struct {
- *   char nick[64];
+ *   char nick[129];
  *   char key[65];
  *   int directed;
  *   size_t len;
  * } habilis_network_msg;
  * ```
  *
- * 144 bytes, alignment 8: `nick` at 0, `key` at 64 (64 lowercase hex digits and the NUL), three
- * bytes of padding, `directed` at 132, `len` at 136. The struct has no size field.
+ * 208 bytes, alignment 8: `nick` at 0 (a nickname has 128 bytes at most, so each one fits whole),
+ * `key` at 129 (64 lowercase hex digits and the NUL), two bytes of padding, `directed` at 196,
+ * `len` at 200. The struct has no size field.
  * `crates/habilis-network-ffi/src/ffi/habilis_network_msg.rs` pins the same offsets at compile
  * time.
  *
@@ -20,18 +21,18 @@
  * instead of one place per runtime.
  *
  * 32-bit targets are out of scope — `size_t` is four bytes there and the struct
- * is 140 (nick 0, key 64, directed 132, len 136).
+ * is 204 (nick 0, key 129, directed 196, len 200).
  */
 
 const NICK_OFFSET = 0
-const NICK_CAP = 64
-const KEY_OFFSET = 64
+const NICK_CAP = 129
+const KEY_OFFSET = 129
 const KEY_HEX = 64
 const KEY_CAP = KEY_HEX + 1
-const DIRECTED_OFFSET = 132
-const LEN_OFFSET = 136
+const DIRECTED_OFFSET = 196
+const LEN_OFFSET = 200
 
-export const MSG_BYTES = 144
+export const MSG_BYTES = 208
 
 /**
  * Computed rather than assumed, so a big-endian port fails a test instead of
@@ -55,7 +56,7 @@ export interface MsgMeta {
  * Read one `habilis_network_msg` out of a scratch buffer the engine just wrote.
  *
  * @throws if `meta` is not message-sized, or if `nick` has no terminator —
- * `write_nick` truncates at 63 bytes and always writes the NUL, so its absence
+ * `write_nick` writes at most 128 bytes and always writes the NUL, so its absence
  * means the struct is not what we think it is, and reading on would run off the
  * end of the name into the integers. The same holds for `key`, which must be 64 digits before
  * its NUL.

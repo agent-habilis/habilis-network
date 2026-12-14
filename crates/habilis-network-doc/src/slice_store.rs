@@ -807,12 +807,12 @@ impl SliceStore {
     /// Takes a verified slice frame into the slice of its author, and says what it did.
     ///
     /// The key is the frame's author, so a frame only ever writes its own slice. A `live` frame
-    /// that carries a new version spends one token of its author. A resend, with `live` false,
-    /// never spends one. No caller sends a resend yet.
+    /// that replaces the held slice spends one token of its author: a new version, and a frame
+    /// that wins a tie of versions too. A resend, with `live` false, never spends one.
     pub fn ingest(
         &mut self,
         frame: &Verified,
-        // True for a live broadcast, false for a resend (no caller yet).
+        // True for a live broadcast, false for a resend (the answer to a digest pull).
         live: bool,
         now: Instant,
     ) -> SliceIngest {
@@ -825,22 +825,21 @@ impl SliceStore {
             return SliceIngest::Refused(SliceError::GoneKey);
         }
         let hash = frame.content_hash();
-        let is_new = match self.slices.get(&key) {
-            None => true,
-            Some(held) => match version.cmp(&held.version) {
-                Ordering::Greater => true,
+        if let Some(held) = self.slices.get(&key) {
+            match version.cmp(&held.version) {
+                Ordering::Greater => {}
                 Ordering::Less => return SliceIngest::Stale,
                 Ordering::Equal if hash == held.hash => return SliceIngest::Duplicate,
-                Ordering::Equal if hash < held.hash => false,
+                Ordering::Equal if hash < held.hash => {}
                 Ordering::Equal => return SliceIngest::Conflict,
-            },
-        };
+            }
+        }
         if !self.slices.contains_key(&key) && self.slices.len() >= self.limits.max_authors {
             return SliceIngest::Refused(SliceError::TooManyAuthors {
                 limit: self.limits.max_authors,
             });
         }
-        if live && is_new && !self.take_token(&key, now, self.receive_burst()) {
+        if live && !self.take_token(&key, now, self.receive_burst()) {
             return SliceIngest::Refused(SliceError::RateLimited);
         }
         let held = self.slices.get_mut(&key).map(|held| &mut held.value);
@@ -1445,6 +1444,7 @@ mod tests {
     use habilis_network_util::consts::MAX_MESSAGE_SIZE;
     use habilis_network_util::tuning;
     use serde_json::{Map, Value, json};
+    use std::cmp::Reverse;
     use std::time::{Duration, Instant};
 
     /// The longest mesh id text, in bytes. It is `MeshId`'s own limit.
@@ -3322,6 +3322,26 @@ mod tests {
             store.ingest(&frame(key(1), 11, json!({})), true, now),
             SliceIngest::Refused(SliceError::RateLimited),
             "the eleventh live new version inside the receive burst must be rate limited"
+        );
+    }
+
+    /// One author must not make a store apply more live writes than its receive burst inside one instant.
+    #[test]
+    fn ingest_live_charges_a_token_for_a_frame_that_wins_a_version_tie() {
+        let mut store = store();
+        let now = Instant::now();
+        let mut frames: Vec<Verified> = (0..100)
+            .map(|index| frame(key(1), 1, json!({"n": index})))
+            .collect();
+        // The author sends the frames of version 1 from the highest hash to the lowest, so each one wins the tie.
+        frames.sort_by_key(|frame| Reverse(frame.content_hash()));
+        let applied: usize = frames
+            .iter()
+            .filter(|frame| store.ingest(frame, true, now) == SliceIngest::Applied)
+            .count();
+        assert_eq!(
+            applied, 10,
+            "the live writes of one author in one instant stop at the receive burst of 10"
         );
     }
 

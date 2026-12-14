@@ -21,8 +21,9 @@ pub(crate) struct Pong {
 /// yet, a dropped frame) is made up for. A pong names the probe it answers, so its RTT is read
 /// from that probe's send, and a pong that names no probe of this round is dropped. A peer's
 /// first pong is the one kept. The price is one more broadcast per round and one more pong per
-/// peer. A peer is an author key, so two live keys of one nickname are two responders. The round is
-/// emitted and cleared at `deadline`.
+/// peer. A peer is an author key, so two live keys of one nickname are two responders. A ping that
+/// starts while the round is in flight joins it. The round is emitted and cleared at `deadline`,
+/// or when the event loop ends.
 #[derive(Debug)]
 pub(crate) struct PingRound {
     pub(crate) t1: TokioInstant,
@@ -31,11 +32,10 @@ pub(crate) struct PingRound {
     pub(crate) probes: HashMap<MessageId, TokioInstant>,
     /// The first pong of each peer, by author key.
     pub(crate) pongs: HashMap<AuthorKey, Pong>,
-    /// When set (the in-process `ping` request), the finalized RTT rows are
-    /// delivered here instead of only emitted as a `ping_report` event — the
-    /// in-process driver has no event stream to read the report from. `None`
-    /// for the CLI/IPC path, which consumes the event.
-    pub(crate) response: Option<oneshot::Sender<Vec<(Nickname, u64)>>>,
+    /// The callers that wait for the finalized RTT rows: an in-process `ping` request has no event
+    /// stream to read the `ping_report` event from. A caller of the CLI/IPC path is not here,
+    /// because it consumes the event.
+    pub(crate) responses: Vec<oneshot::Sender<Vec<(Nickname, u64)>>>,
 }
 
 impl PingRound {
@@ -51,8 +51,13 @@ impl PingRound {
             deadline,
             probes: HashMap::from([(first.id.clone(), t1)]),
             pongs: HashMap::new(),
-            response,
+            responses: response.into_iter().collect(),
         }
+    }
+
+    /// Add a caller to the round: it gets the rows when the round is finalized.
+    pub(crate) fn join(&mut self, response: Option<oneshot::Sender<Vec<(Nickname, u64)>>>) {
+        self.responses.extend(response);
     }
 
     /// When the second probe is due: the middle of the window, once.

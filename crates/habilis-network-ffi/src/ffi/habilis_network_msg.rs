@@ -4,13 +4,12 @@ use std::ffi::{c_char, c_int};
 /// text itself lands in the caller's own buffer, NUL-terminated; `len` says how
 /// many bytes it has, excluding the NUL.
 ///
-/// The struct has no size field. The caller allocates it with the header it was built from, so a
-/// caller built with an older header must be rebuilt.
+/// The struct has no size field. The caller allocates it with the header.
 #[repr(C)]
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HabilisNetworkMsg {
-    /// The nickname of the sender, NUL-terminated. Two members can use one nickname only if no
+    /// The nickname of the sender, whole and NUL-terminated. Two members can use one nickname only if no
     /// member key proved it.
     pub nick: [c_char; super::NICK_CAP],
     /// The key of the sender: 64 lowercase hex digits and the NUL. A reply to this key goes to
@@ -40,7 +39,7 @@ impl HabilisNetworkMsg {
 const _: () = {
     use std::mem::{align_of, offset_of, size_of};
 
-    assert!(size_of::<HabilisNetworkMsg>() == 144, "msg.ts MSG_BYTES");
+    assert!(size_of::<HabilisNetworkMsg>() == 208, "msg.ts MSG_BYTES");
     assert!(
         align_of::<HabilisNetworkMsg>() == 8,
         "HabilisNetworkMsg has the alignment the C header declares, 8"
@@ -50,15 +49,15 @@ const _: () = {
         "nick is at offset 0 of HabilisNetworkMsg"
     );
     assert!(
-        offset_of!(HabilisNetworkMsg, key) == 64,
-        "key is at offset 64 of HabilisNetworkMsg"
+        offset_of!(HabilisNetworkMsg, key) == 129,
+        "key is at offset 129 of HabilisNetworkMsg"
     );
     assert!(
-        offset_of!(HabilisNetworkMsg, directed) == 132,
-        "directed is at offset 132 of HabilisNetworkMsg"
+        offset_of!(HabilisNetworkMsg, directed) == 196,
+        "directed is at offset 196 of HabilisNetworkMsg"
     );
     assert!(
-        offset_of!(HabilisNetworkMsg, len) == 136,
-        "len is at offset 136 of HabilisNetworkMsg"
+        offset_of!(HabilisNetworkMsg, len) == 200,
+        "len is at offset 200 of HabilisNetworkMsg"
     );
 };
