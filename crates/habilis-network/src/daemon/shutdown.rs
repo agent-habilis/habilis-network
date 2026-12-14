@@ -4,8 +4,10 @@
 //! once, on the way out, and it was the largest block of the file that never
 //! touched a tick.
 
-use std::mem;
 #[cfg(feature = "host")]
+use std::io;
+use std::mem;
+#[cfg(all(feature = "host", not(unix)))]
 use tokio::signal;
 
 mod owned_endpoints;
@@ -127,26 +129,37 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
 /// daemon for a `/gossip-*` session) tends to send; without catching it
 /// the default action terminated the daemon without cleanup, stranding a
 /// ghost pill on the statusline. Only SIGKILL stays uncatchable.
+///
+/// On unix every handler is registered before this returns, not when its task first runs: a
+/// signal that comes before the registration takes the default action, which ends the process
+/// and leaves the state file.
+///
+/// # Errors
+/// A unix handler cannot be registered.
 #[cfg(feature = "host")]
 pub(super) fn spawn_quit_signal_tasks(
     exit_on_quit: bool,
     owner: Option<Owner>,
-) -> mpsc::Receiver<()> {
+) -> io::Result<mpsc::Receiver<()>> {
     let (quit_tx, quit_rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel(1);
-    let ctrl_c_tx = quit_tx.clone();
-    tokio::spawn(async move {
-        let _ = signal::ctrl_c().await;
-        let _ = ctrl_c_tx.send(()).await;
-    });
+    #[cfg(not(unix))]
+    {
+        let ctrl_c_tx = quit_tx.clone();
+        tokio::spawn(async move {
+            let _ = signal::ctrl_c().await;
+            let _ = ctrl_c_tx.send(()).await;
+        });
+    }
     #[cfg(unix)]
     for kind in [
+        unix::SignalKind::interrupt(),
         unix::SignalKind::terminate(),
         unix::SignalKind::hangup(),
         unix::SignalKind::quit(),
     ] {
+        let mut signal = unix::signal(kind)?;
         let signal_tx = quit_tx.clone();
         tokio::spawn(async move {
-            let mut signal = unix::signal(kind).expect("failed to register termination handler");
             signal.recv().await;
             let _ = signal_tx.send(()).await;
         });
@@ -158,7 +171,7 @@ pub(super) fn spawn_quit_signal_tasks(
     if exit_on_quit {
         spawn_orphan_watch(quit_tx, owner);
     }
-    quit_rx
+    Ok(quit_rx)
 }
 /// Whether `pid` can own a daemon, with the checks and messages of
 /// `EventLoopConfig::owner_pid`. For a launcher that must refuse a bad
@@ -278,7 +291,7 @@ pub(super) fn never_quit() -> mpsc::Receiver<()> {
 #[cfg(all(unix, feature = "host"))]
 #[cfg(test)]
 mod tests {
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, ExitStatus};
     use std::time::Duration;
 
     use tokio::sync::mpsc;
@@ -524,6 +537,59 @@ mod tests {
                 stdout.contains(&format!("QUIT_ANNOUNCED exit={exit}")),
                 "the process exited inside the quit, before the loop released its endpoints: {stdout}"
             );
+        });
+    }
+
+    /// The test binary runs the signal test again, in a process of its own, with the signal to send
+    /// in this variable.
+    const SIGNAL_CHILD: &str = "HABILIS_TEST_EARLY_SIGNAL_CHILD";
+
+    /// Each termination signal that comes right after the handlers are spawned reaches the quit
+    /// channel.
+    ///
+    /// The run writes its state file once this returns, so a handler that a task registers only
+    /// when it first runs leaves a window in which the signal takes the default action: the process
+    /// ends and the state file stays. Each signal runs in a child process of its own, on a runtime
+    /// with one thread that does not yield before the signal, so no spawned task has run when it
+    /// lands. A child, because the default action ends the process.
+    #[test]
+    fn each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            if let Some(signal) = env::var_os(SIGNAL_CHILD) {
+                let signal = signal.to_string_lossy().into_owned();
+                let mut quit_rx = super::spawn_quit_signal_tasks(false, None)
+                    .expect("the handlers can be registered");
+                let pid = process::id().to_string();
+                let sent: ExitStatus = Command::new("kill")
+                    .args([&signal, &pid])
+                    .status()
+                    .expect("kill can be run");
+                assert!(sent.success(), "kill could not signal this process");
+                // Block without yielding, so that the signal lands while no spawned task has run.
+                thread::sleep(Duration::from_millis(200));
+                let quit = time::timeout(Duration::from_secs(5), quit_rx.recv()).await;
+                println!("QUIT_RECEIVED {signal} {}", matches!(quit, Ok(Some(()))));
+                return;
+            }
+            // TERM is what `leave` sends, HUP what a closing parent sends, INT is Ctrl-C.
+            for signal in ["-INT", "-TERM", "-HUP", "-QUIT"] {
+                let mut command = Command::new(env::current_exe().expect("the test binary"));
+                command
+                    .args([
+                        "--exact",
+                        "daemon::shutdown::tests::each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(SIGNAL_CHILD, signal);
+                let output = command.output().expect("run the test binary");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    stdout.contains(&format!("QUIT_RECEIVED {signal} true")),
+                    "{signal} did not reach the quit channel (child {}): {stdout}",
+                    output.status
+                );
+            }
         });
     }
 }

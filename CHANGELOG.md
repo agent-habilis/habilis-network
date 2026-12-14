@@ -1,3 +1,19 @@
+## 0.7.3 (2026-12-14)
+
+### Fixes
+
+#### FreeGuard releases its registry lock explicitly
+
+`FreeGuard` now unlocks its registry lock when it drops, and does not rely on closing the file. A copy of the descriptor that a child process holds between spawn and exec no longer keeps the lock after the guard is gone. This fixes a flaky registry test.
+
+## 0.7.2 (2026-12-14)
+
+### Fixes
+
+#### Register the signal handlers before the state file is written
+
+A daemon that got SIGTERM, SIGHUP or SIGINT while it started, after it wrote its state file and before its handlers were in, ended with the default action and left the state file of a dead process behind. The handlers are now registered before the state file exists, so a signal at any point after that takes the graceful shutdown, which removes the file. A handler that the operating system refuses to register is now an error of the start, not a daemon that ignores that signal.
+
 ## 0.7.1 (2026-12-12)
 
 ### Fixes
