@@ -3542,6 +3542,33 @@ mod tests {
         drop(fs::remove_dir_all(&dir));
     }
 
+    /// The member key is free when the last holder of its lock drops, even while a copy of the lock
+    /// descriptor lives. A child that a test or a daemon spawns holds a copy of every descriptor between
+    /// its fork and its exec, and a `flock` belongs to the open file description that the copies share:
+    /// a close of the file alone left the lock with the copy, and a restart of the state file in that
+    /// moment was refused as "another daemon still runs". A `try_clone` is such a copy.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_member_key_is_free_after_its_lock_drops_while_a_copy_of_the_descriptor_lives() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-key-lock-copy");
+        let state = dir.path().join("copy.json");
+        let held = super::hold_member_key(Some(&state))
+            .expect("the first start")
+            .expect("a state file has a key lock");
+        // a copy of the descriptor, as the child of a fork holds it before its exec
+        let copy = held.try_clone().expect("a copy of the lock descriptor");
+
+        drop(held);
+
+        let again = super::hold_member_key(Some(&state));
+        assert!(
+            again.is_ok(),
+            "the restart takes the member key while a copy of the descriptor lives: {again:?}"
+        );
+        drop(copy);
+    }
+
     /// The lock goes with the daemon: when the holder is dropped (or dies, since the lock is an OS
     /// lock on a descriptor) the next start of the path works and keeps the member key. A child that
     /// the daemon spawned must not keep the lock after the daemon is gone, so the lock file is
