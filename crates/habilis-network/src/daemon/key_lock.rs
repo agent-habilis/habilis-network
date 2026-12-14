@@ -22,7 +22,7 @@ impl KeyLock {
     }
 
     /// The lock file, for a copy of its descriptor in a test.
-    #[cfg(test)]
+    #[cfg(all(test, unix, feature = "host"))]
     pub(crate) fn file(&self) -> &File {
         &self.file
     }
