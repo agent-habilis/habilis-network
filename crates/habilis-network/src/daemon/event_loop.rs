@@ -64,9 +64,9 @@ use super::cohost_arm::{
     offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
     start_holder_probe_if_due, verdict_after_known_holders,
 };
-#[cfg(feature = "host")]
-use super::config::RuntimeConfig;
-use super::config::{CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, TransportSet};
+use super::config::{
+    CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RuntimeConfig, TransportSet,
+};
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
 use super::node::SignalHandling;
@@ -144,11 +144,12 @@ async fn run_checked<Driver: NodeDriver>(
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
     let (named_path, owned, _daemon_lock) = claim_host(&mut runtime, &mesh, owned).await?;
+    let (quit_rx, owned) = take_quit_channel(&runtime, exit_on_quit, owned).await?;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
     #[cfg(not(feature = "host"))]
     let state_file = runtime.state_file;
-    let (external_quit_rx, external_msg_tx, ipc_listener_disabled, handle_signals) =
+    let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
         driver_channels(runtime.driver);
     let started = Instant::now();
     let leave_label = leave_label(&mesh);
@@ -202,10 +203,6 @@ async fn run_checked<Driver: NodeDriver>(
     // `gossip::handle_gossip_event`.
 
     let intervals = build_maintenance_intervals().await;
-    #[cfg(feature = "host")]
-    let quit_rx = quit_channel(handle_signals, exit_on_quit, runtime.owner);
-    #[cfg(not(feature = "host"))]
-    let quit_rx = quit_channel(handle_signals, exit_on_quit);
 
     // Flip `ready` to `true` only once the daemon can actually serve, then
     // re-write the state file (the earlier write reported `ready: false`) and
@@ -288,23 +285,28 @@ async fn run_checked<Driver: NodeDriver>(
     .await
 }
 
-/// What the driver hands the loop: its quit and message channels, whether the loop binds the unix
-/// socket, and how it handles signals.
+/// What the driver hands the loop: its quit and message channels, and whether the loop binds the
+/// unix socket.
 fn driver_channels(
     driver: DriverMode,
 ) -> (
     Option<mpsc::Receiver<()>>,
     Option<broadcast::Sender<Authored>>,
     bool,
-    SignalHandling,
 ) {
     match driver {
-        DriverMode::Cli => (None, None, false, SignalHandling::Handle),
+        DriverMode::Cli => (None, None, false),
         DriverMode::InProcess {
-            msg_tx,
-            quit_rx,
-            handle_signals,
-        } => (Some(quit_rx), msg_tx, true, handle_signals),
+            msg_tx, quit_rx, ..
+        } => (Some(quit_rx), msg_tx, true),
+    }
+}
+
+/// How the driver handles signals. The CLI always does.
+fn signal_handling(driver: &DriverMode) -> SignalHandling {
+    match driver {
+        DriverMode::Cli => SignalHandling::Handle,
+        DriverMode::InProcess { handle_signals, .. } => *handle_signals,
     }
 }
 
@@ -345,23 +347,44 @@ fn control_socket<Ipc>(
 /// dying on ctrl-c. Give the loop a quit channel that never fires instead; shutdown comes from
 /// `external_quit_rx` / drop. A browser is always this case: there are no process signals to
 /// listen for.
+///
+/// The run takes its quit channel before it writes the state file: a signal that came before the
+/// handlers would end the process with the default action and leave the file.
 #[cfg(feature = "host")]
-fn quit_channel(
-    handle_signals: SignalHandling,
-    exit_on_quit: bool,
-    owner: Option<shutdown::Owner>,
-) -> mpsc::Receiver<()> {
-    if handle_signals == SignalHandling::Handle {
-        shutdown::spawn_quit_signal_tasks(exit_on_quit, owner)
+fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+    use anyhow::Context as _;
+    if signal_handling(&runtime.driver) == SignalHandling::Handle {
+        shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner)
+            .context("the termination signal handlers could not be registered")
     } else {
-        never_quit()
+        Ok(never_quit())
     }
 }
 
 #[cfg(not(feature = "host"))]
-fn quit_channel(handle_signals: SignalHandling, _exit_on_quit: bool) -> mpsc::Receiver<()> {
-    let _ = handle_signals;
-    never_quit()
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the version for a target with signals, so the caller is one call"
+)]
+fn quit_channel(runtime: &RuntimeConfig, _exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+    let _ = signal_handling(&runtime.driver);
+    Ok(never_quit())
+}
+
+/// The quit channel of the run and the endpoints that it owns. A failed registration closes those
+/// endpoints before it returns, as a refused claim does, so that nothing is dropped without a close.
+async fn take_quit_channel(
+    runtime: &RuntimeConfig,
+    exit_on_quit: bool,
+    owned: OwnedEndpoints,
+) -> Result<(mpsc::Receiver<()>, OwnedEndpoints)> {
+    match quit_channel(runtime, exit_on_quit) {
+        Ok(quit_rx) => Ok((quit_rx, owned)),
+        Err(error) => {
+            owned.close().await;
+            Err(error)
+        }
+    }
 }
 
 /// Whether the member key and the run counter stay at a clean end. A state file that the caller named, or an

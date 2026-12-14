@@ -326,7 +326,7 @@ Issue #29 records each decision.
 
 ### Remaining `#[expect]` attributes
 
-Nineteen `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C ABI of the ffi crate and its test, libc calls that have no safe wrapper, and a test hook between a fork and its exec), one that suppresses `deprecated`, eight that suppress a `clippy` lint, and one that suppresses `dead_code`. Each one names the lint it suppresses and the reason it cannot go. A new `#[expect]` needs a row here. The iroh trait impls that do no async work return a ready future, so they need no `clippy::unused_async_trait_impl` expect.
+Twenty `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C ABI of the ffi crate and its test, libc calls that have no safe wrapper, and a test hook between a fork and its exec), one that suppresses `deprecated`, nine that suppress a `clippy` lint, and one that suppresses `dead_code`. Each one names the lint it suppresses and the reason it cannot go. A new `#[expect]` needs a row here. The iroh trait impls that do no async work return a ready future, so they need no `clippy::unused_async_trait_impl` expect.
 
 | File | Lint | Reason |
 | --- | --- | --- |
@@ -347,6 +347,7 @@ Nineteen `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the
 | `habilis-network/src/daemon/setup.rs` (test `a_restart_waits_out_a_child_that_holds_a_copy_of_the_lock_until_its_exec`) | `unsafe_code` | `CommandExt::pre_exec`: only a hook between the fork and the exec keeps a child in the gap where it holds a copy of the lock file |
 | `habilis-network/src/daemon/setup.rs` (`next_run`) | `clippy::unnecessary_wraps` | the same signature as the file-backed version, so the caller is one call |
 | `habilis-network/src/daemon/setup.rs` (`member_key`) | `clippy::unnecessary_wraps` | the same signature as the version for a target with files |
+| `habilis-network/src/daemon/event_loop.rs` (`quit_channel`, no `host`) | `clippy::unnecessary_wraps` | the same signature as the version for a target with signals, so the caller is one call |
 | `habilis-network/src/daemon/setup.rs` (`setup_mesh_inner`) | `clippy::too_many_lines` | the setup is one assembly of the mesh, in the order that its parts need |
 | `habilis-network/src/daemon/state/event_loop_state.rs` (field `key_lock`) | `dead_code` | the field is held for the lock it carries, and it is never read |
 
