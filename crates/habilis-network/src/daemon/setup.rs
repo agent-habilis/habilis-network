@@ -906,9 +906,10 @@ fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
 /// holder wrote into the lock file), and names the way out. A start that cannot write that line fails, as the
 /// record of the daemon lock does. A restart after a leave meets no
 /// holder, because the leave waits for the daemon to end (the daemon lock). It is an OS lock on the descriptor, so
-/// it goes with the process, and a crash frees the key. The file is opened close-on-exec (the default of Rust), so
-/// a child of the daemon does not keep the lock after the daemon is gone. No state path means no key to keep. A
-/// file system that has no file locks cannot start a daemon with a member key: the error names the lock file.
+/// it goes with the process, and a crash frees the key. The file is opened close-on-exec (the default of Rust), and
+/// the [`KeyLock`] unlocks when it drops, so a child of the daemon does not keep the lock after the daemon is gone,
+/// not even between its fork and its exec, when it holds a copy of the descriptor. No state path means no key to
+/// keep. A file system that has no file locks cannot start a daemon with a member key: the error names the lock file.
 #[cfg(all(unix, feature = "host"))]
 // the lock is shared with every clone of the keys, and the last one to drop frees it
 fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
@@ -2918,21 +2919,13 @@ mod tests {
         }
     }
 
-    /// A restart of `state`, the way the setup takes it. The engine tries the lock once. A test process runs other
-    /// tests that spawn children, and between its fork and its exec a child holds a copy of the lock file, so a
-    /// try at that moment fails with no holder: the helper tries again for a short time, and only the test does.
+    /// A restart of `state`, the way the setup takes it: one try of the lock, as the engine makes. A test process
+    /// runs other tests that spawn children, and between its fork and its exec a child holds a copy of the lock
+    /// file. The lock unlocks when it drops, so that copy does not keep it, and a test that meets a held lock here
+    /// has found a fault.
     #[cfg(all(unix, feature = "host"))]
-    async fn start_again(state: &Path) -> anyhow::Result<RunKeys> {
-        use std::time::Instant;
-        use tokio::time;
-        let give_up = Instant::now() + super::KEY_LOCK_RETRY;
-        let key_lock = loop {
-            match super::hold_member_key(Some(state)) {
-                Ok(lock) => break lock,
-                Err(error) if Instant::now() >= give_up => return Err(error),
-                Err(_) => time::sleep(super::KEY_LOCK_STEP).await,
-            }
-        };
+    fn start_again(state: &Path) -> anyhow::Result<RunKeys> {
+        let key_lock = super::hold_member_key(Some(state))?;
         super::run_keys_holding(Some(state), key_lock, &super::NEVER_CANCELLED)
     }
 
@@ -2992,7 +2985,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"),
             );
-            let second = start_again(&state).await.expect("the second start");
+            let second = start_again(&state).expect("the second start");
 
             let bytes = fs::read(state.with_extension("key")).expect("the key file");
             let named = bytes
@@ -3135,7 +3128,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&default), &super::NEVER_CANCELLED).expect("the first start"),
             );
-            let second = start_again(&default).await.expect("the restart");
+            let second = start_again(&default).expect("the restart");
 
             assert!(
                 default.starts_with(base),
@@ -3268,7 +3261,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"),
             );
-            let second = ended(start_again(&state).await.expect("the second start"));
+            let second = ended(start_again(&state).expect("the second start"));
             assert_eq!(
                 (first.run, second.run),
                 (1, 2),
@@ -3276,9 +3269,7 @@ mod tests {
             );
             fs::remove_file(state.with_extension("run")).expect("the run file is deleted");
 
-            let third = start_again(&state)
-                .await
-                .expect("the start after the deletion");
+            let third = start_again(&state).expect("the start after the deletion");
 
             assert!(
                 third.run > 1_000_000_000,
@@ -3316,7 +3307,7 @@ mod tests {
                 Some(100),
             ));
             let restart = ended(super::bind_to_owner(
-                start_again(&state).await.expect("restart"),
+                start_again(&state).expect("restart"),
                 Some(&state),
                 Some(100),
             ));
@@ -3328,9 +3319,7 @@ mod tests {
             assert_eq!(restart.run, 2, "and the run counter goes on");
 
             let reused_pid = ended(super::bind_to_owner(
-                start_again(&state)
-                    .await
-                    .expect("a start of another process"),
+                start_again(&state).expect("a start of another process"),
                 Some(&state),
                 Some(200),
             ));
@@ -3341,7 +3330,7 @@ mod tests {
                 "another owner start time is a new member"
             );
             assert_eq!(reused_pid.run, 1, "and its run counter starts again");
-            let next = start_again(&state).await.expect("the start after");
+            let next = start_again(&state).expect("the start after");
             assert_eq!(
                 member_of(&reused_pid),
                 member_of(&next),
@@ -3366,9 +3355,7 @@ mod tests {
                 Some(&state),
                 None,
             ));
-            let old = start_again(&state)
-                .await
-                .expect("a start with the pair of the first");
+            let old = start_again(&state).expect("a start with the pair of the first");
             let checked = super::bind_to_owner(old.clone(), Some(&state), None);
 
             assert_eq!(made.run, 1, "a pair made by this start is kept");
@@ -3391,7 +3378,7 @@ mod tests {
             let state = dir.join("session.json");
             let first =
                 ended(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"));
-            let second = start_again(&state).await.expect("restart");
+            let second = start_again(&state).expect("restart");
             assert_eq!(
                 member_of(&first),
                 member_of(&second),
@@ -3568,6 +3555,7 @@ mod tests {
             again.is_ok(),
             "the restart takes the member key while a copy of the descriptor lives: {again:?}"
         );
+        // the copy lives until here, so the restart above ran while it was open
         drop(copy);
     }
 
@@ -3575,6 +3563,7 @@ mod tests {
     /// lock on a descriptor) the next start of the path works and keeps the member key. A child that
     /// the daemon spawned must not keep the lock after the daemon is gone, so the lock file is
     /// opened close-on-exec (the default of Rust): a child that outlives the holder frees the key.
+    /// Before its exec the child still holds a copy; the fork-gap test covers that moment.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_start_after_the_holder_is_gone_works_even_while_a_child_of_it_lives() {
@@ -3598,7 +3587,7 @@ mod tests {
             BufRead::read_line(&mut BufReader::new(pipe), &mut ready)
                 .expect("the child says that it runs");
             drop(first);
-            let second = start_again(&state).await;
+            let second = start_again(&state);
             child.kill().expect("the child is stopped");
             child.wait().expect("the child is reaped");
             let second = second.expect("the child does not keep the lock");
@@ -3614,19 +3603,19 @@ mod tests {
     #[cfg(all(unix, feature = "host"))]
     const FORK_GAP_CHILD: &str = "HABILIS_TEST_FORK_GAP_CHILD";
 
-    /// A restart waits out a child that another thread spawns. Between its fork and its exec the child holds a
-    /// copy of every descriptor of this process, the lock file too, so the lock stays held for a moment after its
-    /// holder drops. Each test of this binary that spawns a child opens that gap, and a restart that tried the
-    /// lock once failed in it. Here the child stays in the gap for 1 s. The body runs in a process of its own: the
-    /// child of a gap holds a copy of every descriptor of its parent, so in the process of the other tests it
-    /// would hold the key locks that they take at the same time.
+    /// A restart takes the member key while a child that another thread spawns is between its fork and its exec.
+    /// In that gap the child holds a copy of every descriptor of this process, the lock file too. The lock unlocks
+    /// when its holder drops, so the copy does not keep it, and the one try of the restart works. Each test of this
+    /// binary that spawns a child opens that gap. Here the child stays in the gap for 1 s. The body runs in a process
+    /// of its own: the child of a gap holds a copy of every descriptor of its parent, so in the process of the other
+    /// tests it would hold the key locks that they take at the same time.
     #[cfg(all(unix, feature = "host"))]
     #[expect(
         unsafe_code,
         reason = "`CommandExt::pre_exec`: only a hook between the fork and the exec keeps the child in that gap"
     )]
     #[test]
-    fn a_restart_waits_out_a_child_that_holds_a_copy_of_the_lock_until_its_exec() {
+    fn a_restart_takes_the_key_while_a_child_holds_a_copy_of_the_lock_until_its_exec() {
         use std::io::{self, Read as _, Write as _};
         use std::os::unix::process::CommandExt as _;
         use std::time::Duration;
@@ -3635,7 +3624,7 @@ mod tests {
             again
                 .args([
                     "--exact",
-                    "daemon::setup::tests::a_restart_waits_out_a_child_that_holds_a_copy_of_the_lock_until_its_exec",
+                    "daemon::setup::tests::a_restart_takes_the_key_while_a_child_holds_a_copy_of_the_lock_until_its_exec",
                     "--nocapture",
                     "--test-threads=1",
                 ])
@@ -3672,14 +3661,14 @@ mod tests {
                 .expect("the child says that it forked");
 
             drop(ended(first));
-            let second = start_again(&state).await;
+            let second = start_again(&state);
 
             let status = spawner.join().expect("the spawner ends");
             assert!(
                 status.as_ref().is_ok_and(process::ExitStatus::success),
                 "the child runs: {status:?}"
             );
-            let second = second.expect("the restart waits until the child has done its exec");
+            let second = second.expect("the restart takes the key while the child is in the gap");
             assert_eq!(
                 (member_of(&second), second.run),
                 (first_member, 2),
@@ -3714,7 +3703,7 @@ mod tests {
                 &super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"),
                 5,
             );
-            let after = write(&start_again(&state).await.expect("restart"), 1);
+            let after = write(&start_again(&state).expect("restart"), 1);
             let mut replica = SliceStore::new(
                 Channel::State,
                 SliceLimits::default(),
