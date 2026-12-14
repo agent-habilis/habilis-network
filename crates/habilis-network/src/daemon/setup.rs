@@ -1,7 +1,5 @@
 use crate::{beacon, transport};
 use iroh_gossip::{api, net, proto};
-#[cfg(not(all(unix, feature = "host")))]
-use std::fs::File;
 #[cfg(all(unix, feature = "host"))]
 use std::fs::{File, OpenOptions};
 #[cfg(all(unix, feature = "host"))]
@@ -21,6 +19,7 @@ use crate::transport::UdpTransport;
 
 use anyhow::Result;
 
+use super::key_lock::KeyLock;
 use super::setup_error::SetupError;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
@@ -912,7 +911,7 @@ fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
 /// file system that has no file locks cannot start a daemon with a member key: the error names the lock file.
 #[cfg(all(unix, feature = "host"))]
 // the lock is shared with every clone of the keys, and the last one to drop frees it
-fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<File>>> {
+fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
     let Some(state) = state else {
         return Ok(None);
     };
@@ -931,7 +930,7 @@ fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<File>>> {
     if try_lock(&lock, &lock_path)? {
         record_key_holder(&mut lock)?;
         // shared with every clone of the keys: the lock goes when the last one drops
-        Ok(Some(sync::Arc::new(lock)))
+        Ok(Some(sync::Arc::new(KeyLock::new(lock))))
     } else {
         Err(key_held_error(state, &lock))
     }
@@ -1205,7 +1204,7 @@ const KEY_LOCK_STEP: Duration = Duration::from_millis(50);
     reason = "the same signature as the version for a target with files"
 )]
 // the same type as the version for a target with files
-fn hold_member_key(_state: Option<&Path>) -> Result<Option<sync::Arc<File>>> {
+fn hold_member_key(_state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
     Ok(None)
 }
 
@@ -1501,7 +1500,7 @@ async fn run_keys_for(
     keys_in_default_state: bool,
     (mesh, author): (&MeshId, &Nickname),
     // shared with every clone of the keys; `None` where the lock was not taken before the setup
-    key_lock: Option<sync::Arc<File>>,
+    key_lock: Option<sync::Arc<KeyLock>>,
 ) -> Result<RunKeys> {
     let keys_path = keys_state_path(
         state_file,
@@ -1542,7 +1541,7 @@ impl Drop for CancelOnDrop {
 async fn run_keys_off_the_runtime(
     keys_path: Option<PathBuf>,
     // the lock is shared with every clone of the keys, and the last one to drop frees it
-    key_lock: Option<sync::Arc<File>>,
+    key_lock: Option<sync::Arc<KeyLock>>,
 ) -> Result<RunKeys> {
     // The worker cannot be stopped from outside: when this future is dropped (the setup was cancelled) the guard
     // sets the flag, and the wait for the run lock ends at its next step and takes nothing.
@@ -1597,7 +1596,7 @@ fn run_keys(state: Option<&Path>, cancel: &AtomicBool) -> Result<RunKeys> {
 fn run_keys_holding(
     state: Option<&Path>,
     // the lock is shared with every clone of the keys, and the last one to drop frees it
-    key_lock: Option<sync::Arc<File>>,
+    key_lock: Option<sync::Arc<KeyLock>>,
     cancel: &AtomicBool,
 ) -> Result<RunKeys> {
     // read before `member_key` makes the file: a member key that exists is from an earlier start
@@ -3557,7 +3556,10 @@ mod tests {
             .expect("the first start")
             .expect("a state file has a key lock");
         // a copy of the descriptor, as the child of a fork holds it before its exec
-        let copy = held.try_clone().expect("a copy of the lock descriptor");
+        let copy = held
+            .file()
+            .try_clone()
+            .expect("a copy of the lock descriptor");
 
         drop(held);
 
