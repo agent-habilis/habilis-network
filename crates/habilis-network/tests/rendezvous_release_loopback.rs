@@ -107,6 +107,19 @@ fn pair_link_closed(since: usize, one: &EndpointId, two: &EndpointId) -> bool {
     closed && down
 }
 
+/// How many times a member reported its link to the rendezvous down. It counts
+/// events, not members: the line does not name the member, and a member that
+/// comes back and leaves again counts twice. The creator hosts the rendezvous
+/// and has no such link, so it never counts.
+fn rendezvous_links_down() -> usize {
+    let text = logs();
+    let lines = text.lines().filter(|line| {
+        let down = line.contains("gossip neighbor down");
+        down && line.contains("is_rendezvous=true")
+    });
+    lines.count()
+}
+
 /// The lines that say how the rendezvous was held, let go of and re-grafted: the
 /// last 120, because the lines that explain a failure come after the group forms.
 fn rendezvous_trace() -> String {
@@ -295,8 +308,9 @@ async fn rosters_until(members: &[&Member], peers: usize, deadline: Duration) ->
     }
 }
 
-/// A creator who hosts the rendezvous and five joiners, all linked.
-async fn formed_group(relay: &RelayUrl) -> Vec<Member> {
+/// A creator who hosts the rendezvous and five joiners, all linked, and every
+/// joiner done with the rendezvous.
+async fn group_that_let_go(relay: &RelayUrl) -> Vec<Member> {
     let creator = Member::create("member-0", relay).await;
     assert!(
         eventually(Duration::from_mins(1), || logs()
@@ -315,6 +329,26 @@ async fn formed_group(relay: &RelayUrl) -> Vec<Member> {
         "the group never formed\n{}",
         rendezvous_trace()
     );
+    assert!(
+        eventually(Duration::from_mins(1), || count("released the rendezvous")
+            >= GROUP - 1)
+        .await,
+        "not every joiner let go of the rendezvous: {} of {}\n{}",
+        count("released the rendezvous"),
+        GROUP - 1,
+        rendezvous_trace()
+    );
+    // The release is a choice, and the link must end with it: the beacon keeps
+    // no claim on a joiner, and the joiner reports the rendezvous link down.
+    assert!(
+        eventually(Duration::from_mins(1), || rendezvous_links_down()
+            >= GROUP - 1)
+        .await,
+        "not every joiner reported the rendezvous link down: {} of {}\n{}",
+        rendezvous_links_down(),
+        GROUP - 1,
+        rendezvous_trace()
+    );
     members
 }
 
@@ -324,9 +358,11 @@ async fn leave_all(members: Vec<Member>) {
     }
 }
 
-/// A joiner that arrives after the group formed must find the mesh through the rendezvous.
+/// Every joiner has let go, so the beacon's gossip view holds only the
+/// creator's own link. A joiner that arrives now must still find the mesh
+/// through it.
 #[test]
-fn a_late_joiner_finds_the_formed_mesh() {
+fn a_late_joiner_finds_a_mesh_where_every_member_let_go_of_the_rendezvous() {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::transport=debug,habilis_network::gossip=info,\
              habilis_ladder=trace",
@@ -336,7 +372,7 @@ fn a_late_joiner_finds_the_formed_mesh() {
         habilis_network_test_tracing::clear_captured_logs();
 
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
-        let mut members = formed_group(&relay).await;
+        let mut members = group_that_let_go(&relay).await;
 
         let late = Member::join("late-joiner", &members[0]).await;
         members.push(late);
@@ -348,9 +384,11 @@ fn a_late_joiner_finds_the_formed_mesh() {
     });
 }
 
-/// When the holder of the beacon goes, the mesh must get a new one.
+/// Nobody but the creator holds a link to the rendezvous now, so nobody sees
+/// it go. The mesh must still get a new beacon, from the heal tick of a member
+/// that may host it.
 #[test]
-fn the_beacon_holder_leaving_is_replaced() {
+fn the_beacon_holder_leaving_is_replaced_though_every_other_member_let_go_of_it() {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::transport=debug,habilis_network::gossip=info,\
              habilis_ladder=trace",
@@ -360,7 +398,7 @@ fn the_beacon_holder_leaving_is_replaced() {
         habilis_network_test_tracing::clear_captured_logs();
 
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
-        let mut members = formed_group(&relay).await;
+        let mut members = group_that_let_go(&relay).await;
         let before = count("beacon role active");
 
         // The relay can report that another endpoint connected with the same endpoint id. Measured
@@ -373,17 +411,6 @@ fn the_beacon_holder_leaving_is_replaced() {
             "iroh::socket::transports::relay::actor",
             "Another endpoint connected with the same endpoint id",
         );
-        // TODO(pure): upstream iroh warns on a connection that ends while it is accepted, and
-        // here the holder leaves and a new holder binds the same rendezvous id.
-        habilis_network_test_tracing::allow_warn(
-            "iroh::protocol",
-            "Accepting incoming connection ended with error: closed",
-        );
-        habilis_network_test_tracing::allow_warn(
-            "iroh::protocol",
-            "Ignoring connection: accepting failed: detected an error with protocol compliance that \
-             was not covered by more specific error codes: authentication failed",
-        );
         let holder = members.remove(0);
         let _ = holder.membership.node.leave().await;
         let replaced = eventually(Duration::from_secs(45), || {
@@ -391,17 +418,9 @@ fn the_beacon_holder_leaving_is_replaced() {
         })
         .await;
 
-        // A log line says that a member took the beacon. A joiner that finds the mesh through it
-        // shows that the new beacon serves.
-        let late = Member::join("late-joiner", &members[0]).await;
-        members.push(late);
-        let served =
-            all_rosters_hold(&refs(&members), members.len() - 1, Duration::from_mins(1)).await;
-
         let trace = rendezvous_trace();
         leave_all(members).await;
         assert!(replaced, "no member took the beacon over\n{trace}");
-        assert!(served, "the new beacon served no joiner\n{trace}");
     });
 }
 

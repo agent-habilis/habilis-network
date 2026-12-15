@@ -2398,7 +2398,6 @@ impl EventLoopState {
     /// Checked wherever a link comes up and on the heal tick, because a node
     /// that came back to a mesh whose links are all up would otherwise wait for
     /// a link event that never comes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TODO(pure): no release"))]
     pub(crate) fn should_release_rendezvous(&self, now: Instant) -> bool {
         let flags = &self.rendezvous_flags;
         let linked_alone = flags.contains(&RendezvousFlag::Linked)
@@ -2415,7 +2414,6 @@ impl EventLoopState {
     /// reached the gossip actor. So this does not wait for a close to be seen:
     /// it marks the release at once, before the `NeighborDown` that follows is
     /// read, so that one reads as a choice.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TODO(pure): no release"))]
     pub(crate) fn mark_rendezvous_released(&mut self, local: EndpointId) {
         self.rendezvous_flags.insert(RendezvousFlag::Released);
         self.rendezvous_return_due = Some(Instant::now() + super::rendezvous_return_after(local));
