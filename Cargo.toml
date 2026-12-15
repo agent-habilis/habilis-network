@@ -193,7 +193,7 @@ sha2 = "0.11"
 rand = "0.9"
 libc = "0.2"
 rustix = { version = "1.1", features = ["process", "param", "fs"] }
-# Shared dev-deps (unit + integration tests, benches).
+# Shared dev-deps (unit and integration tests).
 proptest = "1.6"
 insta = "1"
 
