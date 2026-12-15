@@ -2174,12 +2174,26 @@ mod tests {
     }
 
     /// A temp dir that goes away when the test ends, also when an assert fails.
+    ///
+    /// The name ends in the pid. Two live processes never share a pid, and each test of this binary uses its own
+    /// name, so no 2 tests meet in one dir. A process that was killed runs no drop and leaves its dir, and the
+    /// system gives pids in order and starts again after the last one, so a later process can get the same pid:
+    /// `new` removes the dir first, so a test never reads the files of a dead one.
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(name: &str) -> Self {
+            use std::io;
             let dir = env::temp_dir().join(format!("{name}-{}", process::id()));
-            drop(fs::remove_dir_all(&dir));
+            // a dir that stays would give the test the state of a dead process: fail here, not in an assert
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => panic!(
+                    "the old temp dir {} cannot be removed: {error}",
+                    dir.display()
+                ),
+            }
             fs::create_dir_all(&dir).expect("a temp dir");
             Self(dir)
         }
