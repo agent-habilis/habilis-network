@@ -23,6 +23,7 @@ use crate::protocol::{
 use crate::util::clock::Instant;
 use crate::{chunk_fetch, lifecycle, lookup};
 use habilis_network_doc::SliceIngest;
+use n0_future::task as n0future_task;
 // The timer-driver clock the ping round's deadlines are kept in — distinct from
 // `clock::Instant` off wasm32. See `daemon::state`.
 use n0_future::time::Instant as TokioInstant;
@@ -2023,7 +2024,15 @@ async fn handle_peer_info(
     if first_sighting || changed {
         lookup::add_peer_addr(&state.address_book, peer_addr.clone());
         state.unicast_pool.note_addr(&peer_addr);
-        // TODO(pure): no `add_endpoint_addr`, only the address book above has the address.
+        if !peer_addr.addrs.is_empty() {
+            let endpoint = context.endpoint.clone();
+            let address = peer_addr.clone();
+            n0future_task::spawn(async move {
+                if let Err(error) = endpoint.add_endpoint_addr(address).await {
+                    tracing::debug!(target: "habilis_network::gossip", peer = %peer_id.fmt_short(), %error, "the endpoint did not take the peer address");
+                }
+            });
+        }
     }
     // The address of a session that is in the roster with no proof is the warm path that its proof
     // request was waiting for: ask now, and not at its next alive frame, 30 s or more away. The ask comes
@@ -6237,6 +6246,96 @@ mod first_contact_tests {
             theirs.close().await;
             node.endpoint.close().await;
         });
+    }
+
+    /// The address in the first `PeerInfo` of a peer must reach the endpoint, not only
+    /// a lookup: the endpoint reads a lookup at a dial, and a connection that is live
+    /// gets a path only from the call that hands the address over.
+    #[test]
+    fn the_address_of_a_first_peer_info_reaches_the_endpoint() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let peer = iroh::SecretKey::generate().public();
+            let first = iroh::EndpointAddr::new(peer).with_ip_addr(test_ip());
+
+            super::handle_peer_info(&peer_info(&node, &first), &mut state, &context).await;
+
+            assert!(
+                eventually(|| async { node.endpoint.remote_info(peer).await.is_some() }).await,
+                "the first address reaches the endpoint"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A peer that is linked is not asked for its address again, so a change of it
+    /// (a home relay that came late, an interface that changed) reaches us only
+    /// through its `PeerInfo`. The endpoint already knows the peer here, so only the
+    /// change is under test: a relay that the peer gained must be handed over too.
+    #[test]
+    fn a_linked_peers_changed_address_is_applied() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let peer = iroh::SecretKey::generate().public();
+            state.link(peer);
+            let relay: iroh::RelayUrl = "https://relay.example".parse().expect("a relay url");
+            let knows_relay = || async {
+                let info = node.endpoint.remote_info(peer).await;
+                info.is_some_and(|info| {
+                    info.addrs().any(|known| matches!(known.addr(), iroh::TransportAddr::Relay(url) if *url == relay))
+                })
+            };
+            let first = iroh::EndpointAddr::new(peer).with_ip_addr(test_ip());
+            node.endpoint
+                .add_endpoint_addr(first.clone())
+                .await
+                .expect("the endpoint takes the first address");
+            let holder = Identity::generate();
+            super::handle_peer_info(
+                &peer_info_signed_by(&node, &first, &holder),
+                &mut state,
+                &context,
+            )
+            .await;
+            state.names.insert(holder.author_key(), nick("bob"));
+            state.peers.insert(holder.author_key());
+            assert!(!knows_relay().await, "no relay yet");
+
+            let later = first.with_relay_url(relay.clone());
+            super::handle_peer_info(
+                &peer_info_signed_by(&node, &later, &holder),
+                &mut state,
+                &context,
+            )
+            .await;
+
+            assert!(
+                eventually(knows_relay).await,
+                "the relay that a linked peer gained reaches the endpoint"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// Polls `check` until it holds or five seconds pass. The endpoint takes an address
+    /// from a task, so the test waits for the effect and not for a time.
+    async fn eventually<F, Fut>(mut check: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let deadline = std_Instant::now() + Duration::from_secs(5);
+        while std_Instant::now() < deadline {
+            if check().await {
+                return true;
+            }
+            tokio_time::sleep(Duration::from_millis(10)).await;
+        }
+        check().await
     }
 
     /// A dial of a peer reads the book, so the address in its first `PeerInfo` must be there.
