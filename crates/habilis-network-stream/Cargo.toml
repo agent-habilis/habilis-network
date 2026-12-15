@@ -22,11 +22,9 @@ workspace = true
 # (`habilis_network::net`). Nothing here touches the gossip mesh. `default-features =
 # false` because this crate must compile for wasm32.
 habilis-network = { path = "../habilis-network", default-features = false }
-anyhow.workspace = true
 bytes.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-tracing.workspace = true
 rand.workspace = true
 # `sync` only: the attach hand-off is a oneshot. No `rt`, no `time`: wasm32 has
 # no thread pool, and `tokio::time` has no driver there.

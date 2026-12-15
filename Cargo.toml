@@ -196,7 +196,6 @@ rustix = { version = "1.1", features = ["process", "param", "fs"] }
 # Shared dev-deps (unit + integration tests, benches).
 proptest = "1.6"
 insta = "1"
-divan = "0.1"
 
 # Note: there is NO `rust_2021_idioms` group. `rust_2018_idioms` is the only
 # idioms group and is still correct on edition 2021 (it bundles
