@@ -1648,8 +1648,9 @@ fn a_claim_leaves_the_endpoint_knowing_only_the_rung_it_bound() {
         let peer = loopback_endpoint().await;
         let book = lookup::address_book(&peer);
         setup::register_rendezvous(&book, &params, &[]);
-        // TODO(pure): the book in place of `add_endpoint_addr`.
-        book.add_endpoint_info(rendezvous_addr(&params).expect("the ladder"));
+        peer.add_endpoint_addr(rendezvous_addr(&params).expect("the ladder"))
+            .await
+            .expect("the endpoint takes the ladder");
         let mut beacon = None;
 
         let claimed = claim::claim(&params, &peer, &book, &mut beacon).await;

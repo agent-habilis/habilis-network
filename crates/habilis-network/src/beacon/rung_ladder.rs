@@ -131,8 +131,7 @@ pub(crate) async fn forget_rungs(
         return;
     }
     forget_rungs_in_book(params, peer_book, &forget);
-    // TODO(pure): no `remove_endpoint_addr`, the endpoint keeps the addresses.
-    let _ = (peer, forgotten);
+    peer.remove_endpoint_addr(forgotten).await;
 }
 
 /// [`forget_rungs`] on the book alone: for a caller that cannot wait, which leaves the endpoint to
@@ -160,8 +159,11 @@ pub(crate) async fn settle_on_rung(
     port: u16,
 ) {
     forget_rungs(params, peer, peer_book, |rung| rung != port).await;
-    add_peer_addr(peer_book, rendezvous_holder_addr(params, port));
-    // TODO(pure): no `add_endpoint_addr`, only the book above has the rung.
+    let holder = rendezvous_holder_addr(params, port);
+    add_peer_addr(peer_book, holder.clone());
+    if let Err(error) = peer.add_endpoint_addr(holder).await {
+        tracing::debug!(target: "habilis_network::beacon", %error, port, "the endpoint did not take the rung of the holder");
+    }
 }
 
 /// Read the ladder without claiming a rung: a member that knows a holder skips the walk, and the
