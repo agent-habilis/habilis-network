@@ -2417,19 +2417,20 @@ mod first_contact_tests {
         dialed
     }
 
-    /// Upstream gossip can only join, and a join to a full view evicts a neighbor. So a node with
-    /// no link joins, and a node with a link leaves the view to gossip.
+    /// The gossip fork has a low priority ask, which evicts nobody: a peer with a full view refuses
+    /// it and keeps its neighbors. So a graft asks from any node, linked or not. A `Join`, which
+    /// evicts a neighbor of a full peer, only comes from a starved node or goes to the rendezvous.
     #[test]
-    fn a_graft_joins_only_from_a_node_with_no_link() {
+    fn a_graft_asks_from_a_linked_node_with_a_low_priority_neighbor() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             for site in [GraftSite::Probe, GraftSite::Lan] {
                 assert!(
                     Box::pin(graft_dials(site, false)).await,
-                    "{site:?}: a lone node joins"
+                    "{site:?}: a lone node asks"
                 );
                 assert!(
-                    !Box::pin(graft_dials(site, true)).await,
-                    "{site:?}: a linked node joins nobody"
+                    Box::pin(graft_dials(site, true)).await,
+                    "{site:?}: a linked node asks with a low priority Neighbor, which evicts nobody"
                 );
             }
         });

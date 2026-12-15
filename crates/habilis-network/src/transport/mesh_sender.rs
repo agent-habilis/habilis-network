@@ -125,14 +125,15 @@ impl MeshSender {
     }
 
     pub(crate) async fn join_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
+        tracing::info!(target: "habilis_network::gossip", count = peers.len(), "storm: join sent");
         self.current().join_peers(peers).await
     }
 
     /// Ask `peers` for a link with low priority: a peer with a full view refuses
     /// and keeps its neighbors, where a [`Self::join_peers`] evicts one.
     pub(crate) async fn neighbor_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
-        // TODO(pure): upstream has no low priority ask. A join can evict a neighbor.
-        self.current().join_peers(peers).await
+        tracing::info!(target: "habilis_network::gossip", count = peers.len(), "storm: neighbor sent");
+        self.current().neighbor_peers(peers).await
     }
 
     /// Leave `peers` on purpose: gossip tells each that we are not coming back,
