@@ -71,11 +71,10 @@ allowed-duplicate-crates = [
     "rand",
     "signature",
     "spki",
-    # hickory-net (through iroh) pulls the rand 0.10 line, so rand_core and chacha20 keep two lines.
-    "chacha20",
+    # hickory-net (through iroh) pulls the rand 0.10 line, so rand_core keeps two lines.
     "rand_core",
     # the iroh fork's noq-proto pins aes-gcm 0.10 (aead 0.5, crypto-common 0.1, aes 0.8 with cpufeatures 0.2,
-    # rand_core 0.6, getrandom 0.2); our chacha20poly1305 0.10 keeps chacha20 0.9 until that moves.
+    # rand_core 0.6, getrandom 0.2).
     "crypto-common",
     "cpufeatures",
     "getrandom",

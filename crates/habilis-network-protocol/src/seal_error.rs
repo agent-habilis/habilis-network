@@ -135,12 +135,12 @@ fn seal(recipient_pub: &PublicKey, plaintext: &[u8]) -> Sealed {
     let shared = ephemeral.diffie_hellman(recipient_pub);
 
     let key = derive_secret(shared.as_bytes(), SEAL_LABEL);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: plaintext,
                 aad: SEAL_LABEL,
@@ -163,10 +163,10 @@ fn seal(recipient_pub: &PublicKey, plaintext: &[u8]) -> Sealed {
 fn unseal(our_secret: &StaticSecret, sealed: &Sealed) -> Result<Vec<u8>, SealError> {
     let shared = our_secret.diffie_hellman(&PublicKey::from(sealed.epk));
     let key = derive_secret(shared.as_bytes(), SEAL_LABEL);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     cipher
         .decrypt(
-            Nonce::from_slice(&sealed.nonce),
+            &Nonce::from(sealed.nonce),
             Payload {
                 msg: &sealed.ct,
                 aad: SEAL_LABEL,
@@ -339,12 +339,12 @@ pub const SEAL_SYMMETRIC_OVERHEAD: usize = 12 + 16;
 /// assert_eq!(open_symmetric(&key, &blob).expect("open the blob"), b"state");
 /// ```
 pub fn seal_symmetric(key: &SymmetricKey, plaintext: &[u8]) -> Vec<u8> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key.as_bytes()));
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: plaintext,
                 aad: SYM_AAD,
@@ -379,10 +379,12 @@ pub fn open_symmetric(key: &SymmetricKey, blob: &[u8]) -> Result<Vec<u8>, SealEr
         return Err(SealError::Failed("symmetric blob too short for a nonce"));
     }
     let (nonce, ct) = blob.split_at(12);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
+    let nonce = Nonce::try_from(nonce)
+        .map_err(|_| SealError::Failed("symmetric blob too short for a nonce"))?;
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key.as_bytes()));
     cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: ct,
                 aad: SYM_AAD,
