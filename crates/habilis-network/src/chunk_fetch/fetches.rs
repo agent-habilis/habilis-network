@@ -932,6 +932,10 @@ mod tests {
             let mut state = state_waiting(&author, pointer);
             let folder =
                 env::temp_dir().join(format!("habilis-fetches-broken-store-{}", process::id()));
+            // A run that died before its cleanup left a file at `run.chunks`, and a later process can get its pid.
+            if folder.exists() {
+                fs::remove_dir_all(&folder).expect("the old folder of this pid goes");
+            }
             let chunks_folder = folder.join("run.chunks");
             state.chunks = MeshChunks::open(Some(&chunks_folder)).expect("a store on disk");
             fs::remove_dir_all(&chunks_folder).expect("the folder goes");
