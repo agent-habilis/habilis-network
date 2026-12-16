@@ -41,6 +41,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use iroh_base::EndpointId;
+#[cfg(feature = "native")]
+use tokio::sync::Notify;
 
 use std::{mem, sync};
 /// One peer's slot: reserved while `value` is `None`, live once it is `Some`.
@@ -55,6 +57,12 @@ struct Slot<T> {
 pub(crate) struct Registry<T> {
     slots: Mutex<HashMap<EndpointId, Slot<T>>>,
     next_generation: AtomicU64,
+    /// Woken each time a live session leaves the registry, whatever removed it: a detach, the
+    /// close hook of the session, or a clear. A holder that builds on the set of live sessions
+    /// reads it again then. Native only: the browser backend has no tokio.
+    #[cfg(feature = "native")]
+    // the registry and each holder that waits for a session end share the wake
+    ended: Arc<Notify>,
 }
 
 impl<T> Registry<T> {
@@ -64,7 +72,23 @@ impl<T> Registry<T> {
         Arc::new(Self {
             slots: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
+            #[cfg(feature = "native")]
+            // the registry and each holder that waits for a session end share the wake
+            ended: Arc::new(Notify::new()),
         })
+    }
+
+    /// The wake that rings each time a live session leaves the registry.
+    #[cfg(feature = "native")]
+    // the registry and each holder that waits for a session end share the wake
+    pub(crate) fn ended(&self) -> Arc<Notify> {
+        Arc::clone(&self.ended)
+    }
+
+    /// Ring the wake: a live session left.
+    #[cfg(feature = "native")]
+    fn ring_ended(&self) {
+        self.ended.notify_one();
     }
 
     /// Claim `remote`'s slot, or `None` if anyone already holds it.
@@ -132,9 +156,15 @@ impl<T> Registry<T> {
     /// This is the caller-initiated detach. It also takes a reservation, so a
     /// shutdown cannot leave one stranded.
     pub(crate) fn remove(&self, remote: &EndpointId) -> bool {
-        self.lock()
+        let live: bool = self
+            .lock()
             .remove(remote)
-            .is_some_and(|slot| slot.value.is_some())
+            .is_some_and(|slot| slot.value.is_some());
+        #[cfg(feature = "native")]
+        if live {
+            self.ring_ended();
+        }
+        live
     }
 
     /// Drop `remote`'s slot only if it is still the one stamped `generation`.
@@ -150,9 +180,15 @@ impl<T> Registry<T> {
         if slot.generation != generation {
             return false;
         }
-        slots
+        let live = slots
             .remove(remote)
-            .is_some_and(|removed| removed.value.is_some())
+            .is_some_and(|removed| removed.value.is_some());
+        drop(slots);
+        #[cfg(feature = "native")]
+        if live {
+            self.ring_ended();
+        }
+        live
     }
 
     /// Drop every slot. Returns how many of them were live.
@@ -161,6 +197,11 @@ impl<T> Registry<T> {
         let filled = slots.values().filter(|slot| slot.value.is_some());
         let live = filled.count();
         slots.clear();
+        drop(slots);
+        #[cfg(feature = "native")]
+        if live > 0 {
+            self.ring_ended();
+        }
         live
     }
 
@@ -300,6 +341,51 @@ mod tests {
     // `Registry::new` hands out the registry that the transport and its sessions share
     fn probe_registry() -> Arc<Registry<Probe>> {
         Registry::new()
+    }
+
+    /// Whether `ended` rang since it was last read.
+    #[cfg(feature = "native")]
+    async fn rang(ended: &super::Notify) -> bool {
+        use std::time::Duration;
+        use tokio::time;
+        time::timeout(Duration::from_millis(50), ended.notified())
+            .await
+            .is_ok()
+    }
+
+    /// The wake rings when a live session leaves, by a detach, by its own close, or by a clear;
+    /// a reservation that is released was never live, and rings nothing.
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_wake_rings_when_a_live_session_leaves_and_not_for_a_reservation() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            // `Registry::new` hands out the registry that the transport and its sessions share
+            let registry: Arc<Registry<u8>> = Registry::new();
+            let ended = registry.ended();
+
+            drop(registry.reserve(peer(1)).expect("first reserve"));
+            assert!(!rang(&ended).await, "a released reservation was never live");
+
+            let first = registry.reserve(peer(1)).expect("reserve");
+            first.fulfil(1).expect("slot is ours").commit();
+            assert!(registry.remove(&peer(1)), "the live session is detached");
+            assert!(rang(&ended).await, "a detach of a live session");
+
+            let second = registry.reserve(peer(2)).expect("reserve");
+            let generation = second.generation();
+            second.fulfil(2).expect("slot is ours").commit();
+            assert!(
+                registry.remove_if_generation(&peer(2), generation),
+                "the close hook of the session removes it"
+            );
+            assert!(rang(&ended).await, "the close of a live session");
+
+            let third = registry.reserve(peer(3)).expect("reserve");
+            third.fulfil(3).expect("slot is ours").commit();
+            assert_eq!(registry.clear(), 1, "one live session is cleared");
+            assert!(rang(&ended).await, "a clear of a live session");
+            assert!(!rang(&ended).await, "nothing more left");
+        });
     }
 
     #[test]

@@ -5,6 +5,8 @@ use crate::{AttachError, web_rtc_preferred};
 use crate::{BrowserHubTransport, BrowserSessionGuard, DataChannelCounters, SessionCounts};
 #[cfg(feature = "native")]
 use crate::{NegotiatedSession, WebRtcTransport};
+#[cfg(feature = "native")]
+use tokio::sync::Notify;
 
 #[cfg(any(
     all(feature = "web", not(feature = "native")),
@@ -108,6 +110,14 @@ impl WebRtcHandle {
     /// The remote ids of every live session.
     pub fn live_peer_ids(&self) -> impl Iterator<Item = iroh_base::EndpointId> {
         self.inner.live_peer_ids()
+    }
+
+    /// A wake that rings each time a live session ends, whatever ended it. See
+    /// `WebRtcTransport::session_ended`.
+    #[must_use]
+    // the registry and each holder that waits for a session end share the wake
+    pub fn session_ended(&self) -> sync::Arc<Notify> {
+        self.inner.session_ended()
     }
 
     /// Tear down the session for `remote`, if any.
