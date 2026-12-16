@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use crate::daemon::key_lock::KeyLock;
 use crate::protocol::meshes::MeshName;
 use crate::protocol::{AuthorKey, MeshId, Nickname};
 use crate::util::unix_secs;
@@ -95,7 +96,7 @@ pub struct StateFile {
     /// cleanup: a replacement that waits for the lock gets it after the files are gone, and its own
     /// key and run counter cannot be deleted under it. Held, never read.
     // shared with the loop state, which holds the same lock for as long as this node runs
-    key_lock: Option<sync::Arc<fs::File>>,
+    key_lock: Option<sync::Arc<KeyLock>>,
     /// Whether the member key and the run counter stay when this file is cleaned up. A run that keeps
     /// its identity is the same member when it starts again on the same state path.
     keeps_identity: bool,
@@ -121,7 +122,7 @@ impl StateFile {
     /// publishes it as `owner_pid`. A no-op `None`, as for [`Self::topic`].
     /// Hold the lock on the member key until this file is cleaned up (see the field of the same
     /// name).
-    pub(crate) fn key_lock(mut self, key_lock: Option<sync::Arc<fs::File>>) -> Self {
+    pub(crate) fn key_lock(mut self, key_lock: Option<sync::Arc<KeyLock>>) -> Self {
         self.key_lock = key_lock;
         self
     }
@@ -572,6 +573,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::StateFileError;
+    use crate::daemon::key_lock::KeyLock;
 
     use crate::testing;
     use std::error::Error;
@@ -928,7 +930,7 @@ mod tests {
             &author(),
         )
         // shared with the loop state in production; here the file is the only holder
-        .key_lock(Some(Arc::new(held)));
+        .key_lock(Some(Arc::new(KeyLock::new(held))));
         let mut rival_options = fs::OpenOptions::new();
         rival_options.write(true);
         let rival: fs::File = rival_options
@@ -1061,7 +1063,7 @@ mod tests {
             &author(),
         )
         // shared with the loop state in production; here the file is the only holder
-        .key_lock(Some(Arc::new(held)))
+        .key_lock(Some(Arc::new(KeyLock::new(held))))
         .keeps_identity(true);
         let mut rival_options = fs::OpenOptions::new();
         rival_options.write(true);
