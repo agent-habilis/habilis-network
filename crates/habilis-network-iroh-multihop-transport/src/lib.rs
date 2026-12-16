@@ -504,10 +504,12 @@ impl MultihopHandle {
             .map(Vec::into_iter)
     }
 
-    /// Woken when the relay rule starts to refuse a hop, and when it admits one
-    /// that it refused: the moments at which the best route to a peer can change,
-    /// well before the stuck deadline and the next link-state tick. A holder that
-    /// dials by [`route_addr`](Self::route_addr) can choose again then.
+    /// Woken when the relay rule starts to refuse a hop, when a refused hop becomes
+    /// stuck, and when it admits one that it refused: the moments at which the best
+    /// route to a peer, or the links of [`link_vector`](Self::link_vector), can change,
+    /// well before the next link-state tick. A holder that dials by
+    /// [`route_addr`](Self::route_addr) can choose again then, and a holder that
+    /// advertises links can send its vector again.
     #[must_use]
     // the caller awaits the same Notify the topology signals
     pub fn route_wake(&self) -> Arc<Notify> {

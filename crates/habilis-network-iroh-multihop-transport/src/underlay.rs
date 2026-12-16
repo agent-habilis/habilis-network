@@ -307,8 +307,9 @@ struct WriterPool {
     refused_on_relay: AtomicU64,
     /// The relay rule's verdict per next hop, keyed like `writers`.
     health: Mutex<HashMap<UnderlayId, HopHealth>>,
-    /// Woken when the gate starts to refuse a hop, and when it admits one that it
-    /// refused: the moments at which the best first hop to a peer can change.
+    /// Woken when the gate starts to refuse a hop, when a refused hop becomes stuck, and when it admits one
+    /// that it refused: the moments at which the best first hop to a peer, or the links that this node
+    /// advertises, can change.
     route_wake: Arc<sync::Notify>,
     /// Raised each time a hop changes its state (admit, wait, stuck), so a next hop that was computed from the
     /// states can tell that it is stale.
@@ -405,6 +406,9 @@ impl WriterPool {
             HopState::Wait { since } if since.elapsed() >= stuck_after => {
                 hop.state = HopState::Stuck;
                 self.gate_generation.fetch_add(1, Ordering::Relaxed);
+                // A stuck hop leaves the link vector: the node advertises its links again now, not at the
+                // next link-state tick.
+                self.route_wake.notify_one();
                 tracing::warn!(
                     hop = %underlay.fmt_short(),
                     app_id = %hop.app_id.fmt_short(),
@@ -1840,6 +1844,28 @@ mod tests {
             assert!(woke(&wake).await, "the recovery of a refused hop");
             pool.note_admitted(hop);
             assert!(!woke(&wake).await, "an admitted hop that stays admitted");
+        });
+    }
+
+    /// A hop that waited for the deadline becomes stuck and leaves the link vector: the pool wakes then too,
+    /// once, so that the node advertises its links at once and not at the next link-state tick.
+    #[test]
+    fn the_pool_wakes_when_a_waiting_hop_becomes_stuck() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network_iroh_multihop_transport::underlay",
+                "multihop underlay stays on the relay: this hop is not advertised as a link",
+            );
+            let (hop, app) = (stranger(15).underlay_id, stranger(16).app_id);
+            let pool = super::WriterPool::default();
+            let wake = Arc::clone(&pool.route_wake);
+            pool.track(hop, app);
+            pool.note_waiting(hop, Duration::ZERO);
+            assert!(woke(&wake).await, "the first refusal");
+            pool.note_waiting(hop, Duration::ZERO);
+            assert!(woke(&wake).await, "the wait that reached the deadline");
+            pool.note_waiting(hop, Duration::ZERO);
+            assert!(!woke(&wake).await, "a hop that stays stuck is not news");
         });
     }
 
