@@ -2174,12 +2174,26 @@ mod tests {
     }
 
     /// A temp dir that goes away when the test ends, also when an assert fails.
+    ///
+    /// The name ends in the pid. Two live processes never share a pid, and each test of this binary uses its own
+    /// name, so no 2 tests meet in one dir. A process that was killed runs no drop and leaves its dir, and the
+    /// system gives pids in order and starts again after the last one, so a later process can get the same pid:
+    /// `new` removes the dir first, so a test never reads the files of a dead one.
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(name: &str) -> Self {
+            use std::io;
             let dir = env::temp_dir().join(format!("{name}-{}", process::id()));
-            drop(fs::remove_dir_all(&dir));
+            // a dir that stays would give the test the state of a dead process: fail here, not in an assert
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => panic!(
+                    "the old temp dir {} cannot be removed: {error}",
+                    dir.display()
+                ),
+            }
             fs::create_dir_all(&dir).expect("a temp dir");
             Self(dir)
         }
@@ -2654,9 +2668,8 @@ mod tests {
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_restart_keeps_its_identity() {
-        let dir = env::temp_dir().join(format!("habilis-identity-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("session.json");
+        let dir = TempDir::new("habilis-identity");
+        let state = dir.path().join("session.json");
         let first = super::load_or_create_identity(Some(&state)).expect("first start");
         let second = super::load_or_create_identity(Some(&state)).expect("restart");
         assert_eq!(
@@ -3387,9 +3400,8 @@ mod tests {
     #[test]
     fn a_restart_keeps_the_member_key_and_changes_the_session_key() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let dir = env::temp_dir().join(format!("habilis-run-keys-{}", process::id()));
-            fs::create_dir_all(&dir).expect("a temp dir");
-            let state = dir.join("session.json");
+            let dir = TempDir::new("habilis-run-keys");
+            let state = dir.path().join("session.json");
             let first =
                 ended(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"));
             let second = start_again(&state).await.expect("restart");
@@ -3422,9 +3434,8 @@ mod tests {
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_second_start_on_a_state_path_that_a_live_start_holds_fails() {
-        let dir = env::temp_dir().join(format!("habilis-key-lock-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("held.json");
+        let dir = TempDir::new("habilis-key-lock");
+        let state = dir.path().join("held.json");
         let first = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
         let refused = super::run_keys(Some(&state), &super::NEVER_CANCELLED);
         let error = refused.expect_err("a second live start of one state path is refused");
@@ -3469,9 +3480,8 @@ mod tests {
     fn a_start_that_meets_a_live_holder_is_refused_at_once() {
         use std::time::Instant;
         let _guard = ::habilis_network_test_tracing::init();
-        let dir = env::temp_dir().join(format!("habilis-key-lock-once-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("once.json");
+        let dir = TempDir::new("habilis-key-lock-once");
+        let state = dir.path().join("once.json");
         let holder = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
 
         let started = Instant::now();
@@ -3496,9 +3506,8 @@ mod tests {
     #[test]
     fn a_start_that_meets_a_live_holder_names_its_pid() {
         let _guard = ::habilis_network_test_tracing::init();
-        let dir = env::temp_dir().join(format!("habilis-key-lock-pid-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("pid.json");
+        let dir = TempDir::new("habilis-key-lock-pid");
+        let state = dir.path().join("pid.json");
         let holder = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
 
         let second = super::hold_member_key(Some(&state));
@@ -3510,7 +3519,6 @@ mod tests {
             text.contains(&format!("(pid {})", process::id())),
             "the refusal names the pid of the holder: {text}"
         );
-        drop(fs::remove_dir_all(&dir));
     }
 
     /// A lock file that holds the line of an earlier holder, or no line yet (the holder has the lock and has not
@@ -3519,9 +3527,8 @@ mod tests {
     #[test]
     fn a_start_that_meets_a_holder_with_no_current_record_says_unknown() {
         let _guard = ::habilis_network_test_tracing::init();
-        let dir = env::temp_dir().join(format!("habilis-key-lock-stale-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("stale.json");
+        let dir = TempDir::new("habilis-key-lock-stale");
+        let state = dir.path().join("stale.json");
         let lock_path = super::key_lock_path(&state);
         let held = super::open_lock(&lock_path).expect("the lock file");
         assert!(
@@ -3539,7 +3546,6 @@ mod tests {
             );
         }
         drop(held);
-        drop(fs::remove_dir_all(&dir));
     }
 
     /// The lock goes with the daemon: when the holder is dropped (or dies, since the lock is an OS
@@ -3551,9 +3557,8 @@ mod tests {
     fn a_start_after_the_holder_is_gone_works_even_while_a_child_of_it_lives() {
         use std::io::{BufRead, BufReader};
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let dir = env::temp_dir().join(format!("habilis-key-lock-child-{}", process::id()));
-            fs::create_dir_all(&dir).expect("a temp dir");
-            let state = dir.join("child.json");
+            let dir = TempDir::new("habilis-key-lock-child");
+            let state = dir.path().join("child.json");
             let first =
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
             let first_member = member_of(&first);
@@ -3670,9 +3675,8 @@ mod tests {
         use crate::testing;
         use crate::util::clock::Instant;
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let dir = env::temp_dir().join(format!("habilis-restart-actor-{}", process::id()));
-            fs::create_dir_all(&dir).expect("a temp dir");
-            let state = dir.join("session.json");
+            let dir = TempDir::new("habilis-restart-actor");
+            let state = dir.path().join("session.json");
             let mesh = MeshId::from("💬test");
             let author = testing::nick("alice");
             let write = |keys: &RunKeys, version: u8| {
