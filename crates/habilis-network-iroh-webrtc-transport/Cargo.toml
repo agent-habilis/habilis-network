@@ -97,9 +97,9 @@ noq-udp = { workspace = true, optional = true }
 n0-watcher = { workspace = true, optional = true }
 
 # ── native backend ───────────────────────────────────────────────────────
-str0m = { version = "0.21", optional = true }
+str0m = { version = "0.26", optional = true }
 # DTLS crypto provider for str0m (sans-io WebRTC has no built-in default).
-str0m-aws-lc-rs = { version = "0.5", optional = true }
+str0m-aws-lc-rs = { version = "0.7", optional = true }
 tokio = { workspace = true, optional = true }
 # Advertise a non-loopback host candidate when the ephemeral UDP socket binds
 # 0.0.0.0 (vanilla ICE: candidates ride inside the SDP).

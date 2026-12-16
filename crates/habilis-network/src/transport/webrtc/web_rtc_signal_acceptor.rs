@@ -375,5 +375,5 @@ pub(crate) async fn answer_one(
         .await
         .context("send signal answer")?;
     send.finish().context("finish signal stream")?;
-    answer.complete(remote, handle).await
+    Box::pin(answer.complete(remote, handle)).await
 }

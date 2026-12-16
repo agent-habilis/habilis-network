@@ -160,9 +160,7 @@ pub(crate) async fn dial_signal_round(
         EndpointError::internal(anyhow::Error::new(error).context("parse signal answer"))
     })?;
 
-    offer
-        .answer(answer)
-        .complete(remote, handle)
+    Box::pin(offer.answer(answer).complete(remote, handle))
         .await
         .map_err(EndpointError::internal)?;
     web_rtc_signal_acceptor::register_session_addr(book, remote);
