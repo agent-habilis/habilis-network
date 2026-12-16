@@ -53,6 +53,15 @@ allow-unwrap-in-tests = false
 # Duplicate crate versions the owner accepted (PR 30). The lint is on, so any new duplicate fails
 # CI; each name below is one this repo cannot unify today. Each group names what forces it.
 allowed-duplicate-crates = [
+    # Build time only (proc macros): upstream iroh-gossip requires serde 1.0.229 or newer, whose
+    # serde_derive is on syn 3; the rest of the tree is on syn 2.
+    "syn",
+    # iroh-relay: tokio-rustls-acme takes pem 4 with base64 0.23; rcgen, reqwest and ureq stay on 0.22.
+    "base64",
+    # iroh-relay: tokio-rustls-acme 0.11 is on pem 4, rcgen 0.14 on pem 3.
+    "pem",
+    # upstream iroh 1.7.0: n0-dns-resolver 0.1.2 is on lru 0.18, iroh-relay on lru 0.19.
+    "lru",
     # dimpl 0.7 via str0m 0.21 (habilis-network-iroh-webrtc-transport); str0m 0.24.1 pins the same
     # dimpl 0.7 line, so no newer str0m clears these.
     "base16ct",
