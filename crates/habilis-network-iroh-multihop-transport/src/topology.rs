@@ -1001,8 +1001,8 @@ mod tests {
     /// `HandleConfig::default()` and `HandleConfig::for_browser()`, and the guard in `lib.rs`
     /// pins the relation between them. The cost is data in the signed vector: nothing in the
     /// route search knows what a browser is.
-    const NATIVE_COST: u32 = crate::DEFAULT_LINK_COST;
-    const BROWSER_COST: u32 = crate::DEFAULT_LINK_COST * crate::BROWSER_HOP_FACTOR;
+    const NATIVE_COST: u32 = crate::NATIVE_LINK_FLOOR;
+    const BROWSER_COST: u32 = crate::BROWSER_LINK_FLOOR + crate::NATIVE_LINK_FLOOR;
 
     /// The neighbor that `src` picks as the next hop of a cell for `dst`, with no neighbor refused.
     fn first_hop(store: &Topology, src: AppId, dst: AppId) -> Option<AppId> {

@@ -30,6 +30,9 @@ pub(super) mod tick_gap;
 use iroh::EndpointId;
 #[cfg(feature = "multihop")]
 use std::collections::{BTreeSet, HashSet};
+
+#[cfg(feature = "multihop")]
+use habilis_network_iroh_multihop_transport::{AppId, CostRefresh};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -762,23 +765,22 @@ fn linkstate_arm(state: &mut EventLoopState, context: &HandlerCtx<'_>) -> impl F
     future::ready(())
 }
 
-/// The edges that our link-vector advertises: one per gossip neighbour, and one per member
-/// whose underlay holds a live session with us (`held`), whether or not a gossip link to it is
-/// up. The relay watcher closes a gossip link on purpose, and a gossip dial that came before the
-/// session of its pair was refused, so a session that carries a route must not lose its edge
-/// with the link. A hop that the underlay holds stuck is no edge: the set that goes out, and the
-/// set that the next vector is compared with, both leave it out.
+/// The members at the other end of the edges that our link-vector advertises: one per gossip
+/// neighbour, and one per member whose underlay holds a live session with us (`held`), whether
+/// or not a gossip link to it is up. The relay watcher closes a gossip link on purpose, and a
+/// gossip dial that came before the session of its pair was refused, so a session that carries
+/// a route must not lose its edge with the link. A hop that the underlay holds stuck is no edge:
+/// the set that goes out, and the set that the next vector is compared with, both leave it out.
 #[cfg(feature = "multihop")]
-fn advertised_links(
+fn advertised_members(
     linked: &HashSet<EndpointId>,
     held: &[EndpointId],
     stuck: &HashSet<EndpointId>,
-    cost: u32,
-) -> Vec<(EndpointId, u32)> {
+) -> Vec<EndpointId> {
     let mut members: BTreeSet<EndpointId> = linked.iter().copied().collect();
     members.extend(held.iter().copied());
     members.retain(|member| !stuck.contains(member));
-    members.into_iter().map(|member| (member, cost)).collect()
+    members.into_iter().collect()
 }
 
 #[cfg(feature = "multihop")]
@@ -821,11 +823,20 @@ async fn advertise_links(
         .as_ref()
         .map(|underlay| underlay_webrtc::held_members(state, underlay))
         .unwrap_or_default();
-    let stuck: HashSet<EndpointId> = handle
-        .stuck_hops()
-        .map(habilis_network_iroh_multihop_transport::AppId::get)
+    let stuck: HashSet<EndpointId> = handle.stuck_hops().map(AppId::get).collect();
+    let members = advertised_members(&state.linked_endpoints, &held, &stuck);
+    // The tick measures each link again; a vector between two ticks keeps the costs that went
+    // out, so that a measure that moves does not send a broadcast of its own.
+    let refresh = if only_if_changed {
+        CostRefresh::Keep
+    } else {
+        CostRefresh::Measure
+    };
+    let neighbors = members.into_iter().map(AppId::new);
+    let links: Vec<(EndpointId, u32)> = handle
+        .link_costs(neighbors, refresh)
+        .map(|(neighbor, cost)| (neighbor.get(), cost))
         .collect();
-    let links = advertised_links(&state.linked_endpoints, &held, &stuck, handle.link_cost());
     if only_if_changed && !advertised_changed(state.last_advertised.as_deref(), &links) {
         return;
     }
@@ -836,12 +847,7 @@ async fn advertise_links(
     state.last_advertised = Some(links.clone());
     let edges: Vec<_> = links
         .iter()
-        .map(|&(id, cost)| {
-            (
-                habilis_network_iroh_multihop_transport::AppId::new(id),
-                cost,
-            )
-        })
+        .map(|&(id, cost)| (AppId::new(id), cost))
         .collect();
     let vector = handle.link_vector(edges);
     // Fold our own vector into our own routing table: gossip never loops a
@@ -2934,17 +2940,19 @@ mod route_wake_tests {
             .expect("bind an underlay")
     }
 
-    /// The cost on the links that a node advertises is the one of its handle, so that a browser
-    /// (a handle made with `for_browser`) costs more as a hop in the middle of a route.
+    /// The cost on the links that a node advertises starts at the floor of its handle, so that a
+    /// browser (a handle made with `for_browser`) costs more as a hop in the middle of a route.
     #[test]
     fn the_link_state_arm_advertises_the_link_cost_of_its_handle() {
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             2,
             async {
+                // The linked peer has no writer yet, so its link has no reading: the floor and the
+                // unknown part.
                 for (config, expected) in [
-                    (HandleConfig::default(), 10),
-                    (HandleConfig::for_browser(), 100),
+                    (HandleConfig::default(), 105),
+                    (HandleConfig::for_browser(), 10_105),
                 ] {
                     let secret = SecretKey::generate();
                     let underlay = loopback_underlay(&secret).await;
@@ -3071,10 +3079,15 @@ mod advertised_changed_tests {
 
     use iroh::{EndpointId, SecretKey};
 
-    use super::{advertised_changed, advertised_links};
+    use super::{advertised_changed, advertised_members};
 
     fn id(seed: u8) -> EndpointId {
         SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    /// The links to `members`, each at one cost.
+    fn with_cost(members: Vec<EndpointId>) -> Vec<(EndpointId, u32)> {
+        members.into_iter().map(|member| (member, 10)).collect()
     }
 
     #[test]
@@ -3105,8 +3118,8 @@ mod advertised_changed_tests {
     fn a_session_that_attached_is_a_new_set() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let before = advertised_links(&linked, &[], &HashSet::new(), 10);
-        let after = advertised_links(&linked, &[id(2)], &HashSet::new(), 10);
+        let before = with_cost(advertised_members(&linked, &[], &HashSet::new()));
+        let after = with_cost(advertised_members(&linked, &[id(2)], &HashSet::new()));
         assert!(
             advertised_changed(Some(&before), &after),
             "a session that attached is a new set"
@@ -3130,7 +3143,7 @@ mod advertised_changed_tests {
 }
 
 #[cfg(all(test, feature = "multihop"))]
-mod advertised_links_tests {
+mod advertised_members_tests {
     use std::collections::HashSet;
 
     use iroh::{EndpointId, SecretKey};
@@ -3139,9 +3152,9 @@ mod advertised_links_tests {
         SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    fn sorted(mut links: Vec<(EndpointId, u32)>) -> Vec<(EndpointId, u32)> {
-        links.sort_unstable();
-        links
+    fn sorted(mut members: Vec<EndpointId>) -> Vec<EndpointId> {
+        members.sort_unstable();
+        members
     }
 
     /// The route graph of every member is built from these links. A pair whose gossip dial
@@ -3152,10 +3165,10 @@ mod advertised_links_tests {
     fn a_member_with_a_held_session_and_no_gossip_link_is_an_edge() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let links = super::advertised_links(&linked, &[id(2)], &HashSet::new(), 10);
+        let members = super::advertised_members(&linked, &[id(2)], &HashSet::new());
         assert_eq!(
-            sorted(links),
-            sorted(vec![(id(1), 10), (id(2), 10)]),
+            sorted(members),
+            sorted(vec![id(1), id(2)]),
             "a held session with no gossip link is an edge"
         );
     }
@@ -3164,22 +3177,18 @@ mod advertised_links_tests {
     fn a_member_that_is_linked_and_held_is_one_edge() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let links = super::advertised_links(&linked, &[id(1)], &HashSet::new(), 10);
-        assert_eq!(
-            links,
-            vec![(id(1), 10)],
-            "a linked and held member is one edge"
-        );
+        let members = super::advertised_members(&linked, &[id(1)], &HashSet::new());
+        assert_eq!(members, vec![id(1)], "a linked and held member is one edge");
     }
 
     #[test]
     fn with_no_held_session_the_edges_are_the_gossip_links() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1), id(2)]);
-        let links = super::advertised_links(&linked, &[], &HashSet::new(), 100);
+        let members = super::advertised_members(&linked, &[], &HashSet::new());
         assert_eq!(
-            sorted(links),
-            sorted(vec![(id(1), 100), (id(2), 100)]),
+            sorted(members),
+            sorted(vec![id(1), id(2)]),
             "with no held session the edges are the gossip links"
         );
     }
@@ -3191,15 +3200,18 @@ mod advertised_links_tests {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1), id(2)]);
         let held = [id(3)];
-        let before = super::advertised_links(&linked, &held, &HashSet::new(), 10);
-        let after = super::advertised_links(&linked, &held, &HashSet::from([id(2), id(3)]), 10);
+        let before = super::advertised_members(&linked, &held, &HashSet::new());
+        let after = super::advertised_members(&linked, &held, &HashSet::from([id(2), id(3)]));
         assert_eq!(
             after,
-            vec![(id(1), 10)],
+            vec![id(1)],
             "the stuck gossip link and the stuck held session are no edge"
         );
+        let cost = |members: Vec<EndpointId>| -> Vec<(EndpointId, u32)> {
+            members.into_iter().map(|member| (member, 10)).collect()
+        };
         assert!(
-            super::advertised_changed(Some(&before), &after),
+            super::advertised_changed(Some(&cost(before)), &cost(after)),
             "the step to stuck is a new set, so an early vector goes out"
         );
     }

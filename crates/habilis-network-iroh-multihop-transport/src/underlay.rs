@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use habilis_network_iroh_transport_util::{Rung, custom_rung, is_blocked_to, remote_id_of};
-use iroh::endpoint::Connection;
 use iroh::endpoint::transports::Addr;
+use iroh::endpoint::{Connection, Path};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use n0_future::StreamExt;
 use n0_future::time::{Duration, Instant, MissedTickBehavior};
@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, write_cell};
+use crate::link_cost::{LinkEstimate, PathReading};
 
 use n0_future::time as n0future_time;
 use std::mem;
@@ -67,6 +68,10 @@ const DIAL_ATTEMPTS: usize = 4;
 /// How long a reading of a connection's paths stands. The path moves
 /// rarely, and asking for it on every cell would cost more than the cell.
 const PATH_RECHECK: Duration = Duration::from_millis(250);
+
+/// How often a writer reads the round trip and the counters of its selected path for the cost
+/// of the link.
+const COST_READING_EVERY: Duration = Duration::from_secs(1);
 
 /// The open paths of a connection, each with whether it is the selected one.
 fn paths_of(connection: &Connection) -> Vec<(TransportAddr, bool)> {
@@ -317,6 +322,10 @@ struct WriterPool {
     /// The connection of each live writer, keyed like `writers`, for a test that reads its paths.
     #[cfg(feature = "test-hooks")]
     connections: Mutex<HashMap<UnderlayId, Connection>>,
+    /// What the writers measured on the link to each hop, by its application id. An entry
+    /// outlives its writer: a link that went quiet and closed keeps its cost, so traffic that
+    /// left a slow link does not come back to it only because its measure is gone.
+    estimates: Mutex<HashMap<AppId, LinkEstimate>>,
 }
 
 impl WriterPool {
@@ -466,6 +475,59 @@ impl WriterPool {
         (stuck, waiting)
     }
 
+    /// Take a reading of the selected direct path to the hop of `underlay`.
+    fn note_reading(&self, underlay: UnderlayId, reading: PathReading) {
+        let app_id = {
+            let health = self.health.lock().expect("health mutex poisoned");
+            let Some(hop) = health.get(&underlay) else {
+                return;
+            };
+            hop.app_id
+        };
+        let now = Instant::now();
+        let mut estimates = self.estimates.lock().expect("estimates mutex poisoned");
+        estimates
+            .entry(app_id)
+            .and_modify(|estimate| estimate.update(reading, now))
+            .or_insert_with(|| LinkEstimate::new(reading, now));
+    }
+
+    /// The measured part of the cost of the link to `app_id`, when a reading came less than
+    /// `max_age` ago. An older estimate is dropped.
+    pub(crate) fn measured_part(&self, app_id: AppId, max_age: Duration) -> Option<u32> {
+        let mut estimates = self.estimates.lock().expect("estimates mutex poisoned");
+        let estimate = estimates.get(&app_id)?;
+        if estimate.read_at().elapsed() >= max_age {
+            estimates.remove(&app_id);
+            return None;
+        }
+        Some(estimate.measured_part())
+    }
+
+    /// Tests only: the link to `app_id` measured `rtt` and no loss, now.
+    #[cfg(test)]
+    fn set_rtt_for_test(&self, app_id: AppId, rtt: Duration) {
+        use iroh::endpoint::PathId;
+        let reading = PathReading {
+            path: PathId::ZERO,
+            rtt,
+            sent: 0,
+            lost: 0,
+        };
+        self.estimates
+            .lock()
+            .expect("estimates mutex poisoned")
+            .insert(app_id, LinkEstimate::new(reading, Instant::now()));
+    }
+
+    /// Forget what was measured on the link to `app_id`: the peer left.
+    pub(crate) fn forget_estimate(&self, app_id: AppId) {
+        self.estimates
+            .lock()
+            .expect("estimates mutex poisoned")
+            .remove(&app_id);
+    }
+
     /// The hops that waited for the whole deadline: no candidates, and not advertised as links.
     fn stuck_app_ids(&self) -> Vec<AppId> {
         let health = self.health.lock().expect("health mutex poisoned");
@@ -474,6 +536,27 @@ impl WriterPool {
             .filter(|hop| matches!(hop.state, HopState::Stuck));
         stuck.map(|hop| hop.app_id).collect()
     }
+}
+
+/// A reading of the selected path of `connection` for the cost of the link: none while no path is
+/// selected, while the selected path is the relay, and while nothing came back on it, as the round
+/// trip is then the initial guess of QUIC and not a measure.
+fn reading_of(connection: &Connection) -> Option<PathReading> {
+    let paths = connection.paths();
+    let selected = paths.iter().find(Path::is_selected)?;
+    if selected.is_relay() {
+        return None;
+    }
+    let stats = selected.stats();
+    if stats.udp_rx.datagrams == 0 {
+        return None;
+    }
+    Some(PathReading {
+        path: selected.id(),
+        rtt: stats.rtt,
+        sent: stats.udp_tx.datagrams,
+        lost: stats.lost_packets,
+    })
 }
 
 /// A cell that this node does not send: counted, and its bytes go back to the budget with the charge.
@@ -561,6 +644,7 @@ async fn drain_to_hop(
     // A cell that the writer took from its queue while the hop was in wait. It goes first when the wait ends.
     let mut held: Option<Charged> = None;
     let mut state = settle(&mut gate, &connection, pool, key, rule);
+    let mut next_reading = Instant::now();
     loop {
         // While the hop waits, the queue is not read: the cells stay in its bounded channel.
         let reading = !matches!(state, HopState::Wait { .. });
@@ -613,6 +697,12 @@ async fn drain_to_hop(
                     drop_cell(pool, cell);
                 }
             }
+        }
+        if matches!(state, HopState::Admit) && Instant::now() >= next_reading {
+            if let Some(measure) = reading_of(&connection) {
+                pool.note_reading(key, measure);
+            }
+            next_reading = Instant::now() + COST_READING_EVERY;
         }
     }
     let _ = send.finish();

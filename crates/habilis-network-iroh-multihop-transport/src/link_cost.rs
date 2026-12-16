@@ -1,0 +1,311 @@
+//! The cost of a link, from what the underlay measured on it.
+//!
+//! A link costs the floor of the node that advertises it, plus a measured part: the round trip of
+//! the selected direct path of the underlay connection to the neighbor, in milliseconds, raised by
+//! the loss on it as ETX does (`1 / (1 - loss)²`). A path cost is then about the round trip of the
+//! route plus a small charge per hop. Every number is an integer, so that a browser and a native
+//! node compute the same cost from the same reading.
+
+use std::time::Duration;
+
+use iroh::endpoint::PathId;
+use n0_future::time::Instant;
+
+/// The floor of a link of a native node: the charge of one hop, as many milliseconds.
+pub const NATIVE_LINK_FLOOR: u32 = 5;
+
+/// The most that a link of a native node costs, floor included. A route has at most
+/// `MAX_CELL_HOPS + 1` links, so a native route costs at most that many times this.
+pub const NATIVE_LINK_MAX: u32 = 1_000;
+
+/// What a browser adds to the floor of each link that leaves it: one browser hop in the middle of
+/// a route costs more than the longest native route, so a route through a browser is taken only
+/// when no native route exists. A proposal, not a measured number.
+pub const BROWSER_LINK_FLOOR: u32 = 10_000;
+
+/// The measured part of a link that has no reading yet, or whose reading is too old: a measured
+/// link of a round trip under 100 ms is taken before it, and it is not ruled out.
+pub(crate) const UNKNOWN_PART: u32 = 100;
+
+/// The round trip is rounded up to a multiple of this many milliseconds, so that jitter under it
+/// does not move the cost.
+const RTT_QUANTUM_MS: u32 = 5;
+
+/// The least change of an advertised cost: a fresh cost closer than this to the one that went out,
+/// or than a fifth of it, is not advertised.
+const HOLD_BAND: u32 = RTT_QUANTUM_MS;
+
+/// The datagrams that a loss sample needs. Fewer, and one lost datagram of two would read as half
+/// of them lost.
+const LOSS_SAMPLE_FLOOR: u64 = 16;
+
+/// The highest loss that the cost takes, in thousandths: 75 % raises the round trip sixteen times.
+const LOSS_MAX_PERMILLE: u64 = 750;
+
+/// How long a quiet link keeps its loss before the loss decays by a quarter.
+const LOSS_DECAY_AFTER: Duration = Duration::from_secs(15);
+
+/// One reading of the selected direct path of the underlay connection to a hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathReading {
+    /// The path the reading is of: the counters start again on another path.
+    pub(crate) path: PathId,
+    /// The smoothed round trip of the path.
+    pub(crate) rtt: Duration,
+    /// The datagrams sent on the path, since it opened.
+    pub(crate) sent: u64,
+    /// The packets lost on the path, since it opened.
+    pub(crate) lost: u64,
+}
+
+/// What the readings of one hop say: its round trip, and its loss over the last samples.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinkEstimate {
+    path: PathId,
+    rtt: Duration,
+    /// The counters at the start of the current loss sample.
+    sample_sent: u64,
+    sample_lost: u64,
+    sample_start: Instant,
+    /// The loss, in thousandths, averaged over the samples (each new one weighs a quarter).
+    loss_permille: u64,
+    /// When the last reading came.
+    read_at: Instant,
+}
+
+impl LinkEstimate {
+    /// The estimate of a first reading: its round trip, and no loss yet.
+    pub(crate) fn new(reading: PathReading, now: Instant) -> Self {
+        Self {
+            path: reading.path,
+            rtt: reading.rtt,
+            sample_sent: reading.sent,
+            sample_lost: reading.lost,
+            sample_start: now,
+            loss_permille: 0,
+            read_at: now,
+        }
+    }
+
+    /// Take a new reading. The round trip is the reading's. The loss takes a sample once enough
+    /// datagrams went out since the last one; a quiet link decays its loss instead. A reading of
+    /// another path starts again.
+    pub(crate) fn update(&mut self, reading: PathReading, now: Instant) {
+        if reading.path != self.path {
+            *self = Self::new(reading, now);
+            return;
+        }
+        self.rtt = reading.rtt;
+        self.read_at = now;
+        let sent = reading.sent.saturating_sub(self.sample_sent);
+        if sent >= LOSS_SAMPLE_FLOOR {
+            let lost = reading.lost.saturating_sub(self.sample_lost);
+            let sample = (lost.saturating_mul(1_000) / sent).min(LOSS_MAX_PERMILLE);
+            self.loss_permille = (self.loss_permille * 3 + sample + 2) / 4;
+            self.restart_sample(reading, now);
+        } else if now.saturating_duration_since(self.sample_start) >= LOSS_DECAY_AFTER {
+            self.loss_permille = self.loss_permille * 3 / 4;
+            self.restart_sample(reading, now);
+        }
+    }
+
+    fn restart_sample(&mut self, reading: PathReading, now: Instant) {
+        self.sample_sent = reading.sent;
+        self.sample_lost = reading.lost;
+        self.sample_start = now;
+    }
+
+    /// When the last reading came.
+    pub(crate) fn read_at(&self) -> Instant {
+        self.read_at
+    }
+
+    /// The measured part of the cost of the link: the round trip in milliseconds, rounded up to the
+    /// quantum, raised by the loss, and capped so that a native link stays under
+    /// [`NATIVE_LINK_MAX`].
+    pub(crate) fn measured_part(&self) -> u32 {
+        let rtt_ms = u64::try_from(self.rtt.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX);
+        let quantum = u64::from(RTT_QUANTUM_MS);
+        let rounded = rtt_ms.max(1).div_ceil(quantum).saturating_mul(quantum);
+        let delivered = 1_000 - self.loss_permille.min(LOSS_MAX_PERMILLE);
+        let raised = rounded.saturating_mul(1_000_000) / (delivered * delivered);
+        let cap = u64::from(NATIVE_LINK_MAX - NATIVE_LINK_FLOOR);
+        u32::try_from(raised.min(cap)).unwrap_or(u32::MAX)
+    }
+}
+
+/// The cost of a link: the floor of the node that advertises it, plus the measured part, or
+/// [`UNKNOWN_PART`] when there is none.
+pub(crate) fn link_cost(floor: u32, measured: Option<u32>) -> u32 {
+    floor.saturating_add(measured.unwrap_or(UNKNOWN_PART))
+}
+
+/// The cost to advertise: the one that went out, while `fresh` stays within the band of it (the
+/// larger of [`HOLD_BAND`] and a fifth of it), else `fresh`. Every member then routes over the same
+/// costs until one moves for real: the band is applied where the cost is made, never in the route
+/// search, where a node-local stickiness could leave two nodes each routing through the other.
+pub(crate) fn held_cost(advertised: Option<u32>, fresh: u32) -> u32 {
+    match advertised {
+        Some(advertised) if fresh.abs_diff(advertised) < HOLD_BAND.max(advertised / 5) => {
+            advertised
+        }
+        _ => fresh,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use iroh::endpoint::PathId;
+    use n0_future::time::Instant;
+
+    use super::{
+        BROWSER_LINK_FLOOR, LinkEstimate, NATIVE_LINK_FLOOR, NATIVE_LINK_MAX, PathReading,
+        UNKNOWN_PART, held_cost, link_cost,
+    };
+    use crate::cell::MAX_CELL_HOPS;
+
+    fn reading(rtt_ms: u64, sent: u64, lost: u64) -> PathReading {
+        PathReading {
+            path: PathId::ZERO,
+            rtt: Duration::from_millis(rtt_ms),
+            sent,
+            lost,
+        }
+    }
+
+    #[test]
+    fn the_measured_part_is_the_round_trip_rounded_up_to_the_quantum() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        for (rtt, part) in [(0, 5), (1, 5), (5, 5), (6, 10), (42, 45), (180, 180)] {
+            let estimate = LinkEstimate::new(reading(rtt, 0, 0), now);
+            assert_eq!(estimate.measured_part(), part, "a round trip of {rtt} ms");
+        }
+        let loopback = PathReading {
+            rtt: Duration::from_micros(120),
+            ..reading(0, 0, 0)
+        };
+        assert_eq!(
+            LinkEstimate::new(loopback, now).measured_part(),
+            5,
+            "a loopback round trip of 0.12 ms is one quantum"
+        );
+    }
+
+    #[test]
+    fn loss_raises_the_cost_as_etx_does_and_is_capped() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut estimate = LinkEstimate::new(reading(20, 0, 0), start);
+        // Half of 100 datagrams lost, four samples in a row: the average climbs to 500 thousandths.
+        for round in 1..=20 {
+            estimate.update(reading(20, 100 * round, 50 * round), start);
+        }
+        let part = estimate.measured_part();
+        assert!(
+            (76..=80).contains(&part),
+            "20 ms at about 50 % loss costs about four times: {part}"
+        );
+        for round in 21..=60 {
+            estimate.update(reading(20, 100 * round, 100 * round), start);
+        }
+        let capped = estimate.measured_part();
+        assert!(
+            (310..=320).contains(&capped),
+            "the loss is capped at 75 %, about sixteen times the round trip (the integer average settles a thousandth under the cap): {capped}"
+        );
+    }
+
+    #[test]
+    fn a_loss_sample_needs_enough_datagrams_and_a_quiet_link_forgets_its_loss() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut estimate = LinkEstimate::new(reading(10, 0, 0), start);
+        estimate.update(reading(10, 2, 1), start + Duration::from_secs(1));
+        assert_eq!(
+            estimate.measured_part(),
+            10,
+            "one lost datagram of two is no sample"
+        );
+        estimate.update(reading(10, 102, 51), start + Duration::from_secs(2));
+        let lossy = estimate.measured_part();
+        assert!(
+            lossy > 10,
+            "a full sample with loss raises the cost: {lossy}"
+        );
+        let mut quiet = start + Duration::from_secs(2);
+        for _ in 0..20 {
+            quiet += Duration::from_secs(16);
+            estimate.update(reading(10, 102, 51), quiet);
+        }
+        assert_eq!(
+            estimate.measured_part(),
+            10,
+            "a link that stayed quiet has forgotten its loss"
+        );
+    }
+
+    #[test]
+    fn a_reading_of_another_path_starts_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut estimate = LinkEstimate::new(reading(10, 0, 0), start);
+        estimate.update(reading(10, 100, 100), start);
+        assert!(estimate.measured_part() > 10, "the first path is lossy");
+        let other = PathReading {
+            path: PathId::MAX,
+            ..reading(30, 500, 0)
+        };
+        estimate.update(other, start);
+        assert_eq!(
+            estimate.measured_part(),
+            30,
+            "the new path has its own round trip and no loss"
+        );
+    }
+
+    #[test]
+    fn a_native_link_costs_at_most_the_native_max() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let estimate = LinkEstimate::new(reading(60_000, 0, 0), Instant::now());
+        assert_eq!(
+            link_cost(NATIVE_LINK_FLOOR, Some(estimate.measured_part())),
+            NATIVE_LINK_MAX,
+            "a link of a minute's round trip is capped"
+        );
+        assert_eq!(
+            link_cost(NATIVE_LINK_FLOOR, None),
+            NATIVE_LINK_FLOOR + UNKNOWN_PART,
+            "a link with no reading costs the unknown part"
+        );
+    }
+
+    /// Decision D5: a route through a browser costs more than any native route. A deliverable route
+    /// has at most `MAX_CELL_HOPS + 1` links (the source, eight forwards, the destination), each at
+    /// most `NATIVE_LINK_MAX`. A route through a browser has at least two links, one into it (a
+    /// native floor) and one out of it (the browser floor). Whoever changes a constant sees this fail.
+    #[test]
+    fn a_route_through_a_browser_costs_more_than_any_native_route() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let longest_native = (u64::from(MAX_CELL_HOPS) + 1) * u64::from(NATIVE_LINK_MAX);
+        let cheapest_browser_hop = u64::from(link_cost(NATIVE_LINK_FLOOR, Some(0)))
+            + u64::from(link_cost(BROWSER_LINK_FLOOR + NATIVE_LINK_FLOOR, Some(0)));
+        assert!(
+            cheapest_browser_hop > longest_native,
+            "one browser hop ({cheapest_browser_hop}) must cost more than the longest native route ({longest_native})"
+        );
+    }
+
+    #[test]
+    fn an_advertised_cost_holds_inside_its_band() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(held_cost(None, 37), 37, "nothing went out: the fresh cost");
+        assert_eq!(held_cost(Some(10), 14), 10, "4 under the band of 5");
+        assert_eq!(held_cost(Some(10), 15), 15, "5 is the band");
+        assert_eq!(held_cost(Some(200), 239), 200, "inside a fifth of 200");
+        assert_eq!(held_cost(Some(200), 240), 240, "a fifth of 200 is 40");
+        assert_eq!(held_cost(Some(200), 161), 200, "the band holds both ways");
+    }
+}

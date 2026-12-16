@@ -196,6 +196,23 @@ impl Forwarder {
         self.pool.stuck_app_ids()
     }
 
+    /// The measured part of the cost of the link to `app_id`, when a reading came less than
+    /// `max_age` ago.
+    pub(crate) fn measured_part(&self, app_id: AppId, max_age: Duration) -> Option<u32> {
+        self.pool.measured_part(app_id, max_age)
+    }
+
+    /// Forget what was measured on the link to `app_id`.
+    pub(crate) fn forget_estimate(&self, app_id: AppId) {
+        self.pool.forget_estimate(app_id);
+    }
+
+    /// Tests only: the link to `app_id` measured `rtt` and no loss, now.
+    #[cfg(test)]
+    pub(crate) fn set_rtt_for_test(&self, app_id: AppId, rtt: Duration) {
+        self.pool.set_rtt_for_test(app_id, rtt);
+    }
+
     /// Woken when the gate starts to refuse a hop, and when it admits one that it
     /// refused.
     pub(crate) fn route_wake(&self) -> Arc<sync::Notify> {
