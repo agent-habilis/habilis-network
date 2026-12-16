@@ -25,7 +25,6 @@ crate-type = ["cdylib", "rlib"]
 # `native`, and the crate is built for one backend at a time.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["web", "bench"] }
-anyhow.workspace = true
 serde_json.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true

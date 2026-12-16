@@ -1102,6 +1102,21 @@ mod tests {
             assert!(claimed, "the member claims the rendezvous");
         }
 
+        /// [`Self::claim`], then wait until the new beacon is connected to its relay. A claim returns
+        /// before that, and a relay serves the connection of an id that it registered last (while that
+        /// one is connected), so 2 claims in a row reach the relay in either order unless each one
+        /// waits.
+        async fn claim_and_reach_the_relay(&mut self, params: &beacon::RendezvousParams) {
+            self.claim(params).await;
+            let held = self
+                .rendezvous
+                .as_ref()
+                .expect("the beacon that was claimed");
+            time::timeout(Duration::from_secs(5), held.endpoint.online())
+                .await
+                .expect("the beacon reaches its relay");
+        }
+
         /// The probe of the holder, as the loop runs it: ask who serves the id on the own rung from a
         /// throwaway endpoint, then give the answer to the contest.
         async fn ask_and_apply(&mut self, params: &beacon::RendezvousParams) {
@@ -1381,11 +1396,11 @@ mod tests {
                     (second, first)
                 };
                 if lower_claims_first {
-                    lower.claim(&params).await;
-                    higher.claim(&params).await;
+                    lower.claim_and_reach_the_relay(&params).await;
+                    higher.claim_and_reach_the_relay(&params).await;
                 } else {
-                    higher.claim(&params).await;
-                    lower.claim(&params).await;
+                    higher.claim_and_reach_the_relay(&params).await;
+                    lower.claim_and_reach_the_relay(&params).await;
                 }
 
                 let mut rounds = 0;
@@ -1410,6 +1425,11 @@ mod tests {
                             "the old endpoint closed after the claim again"
                         );
                         assert!(!held.endpoint.is_closed(), "the new endpoint is live");
+                        // As after the first claims: the new beacon must reach the relay before the
+                        // next ask, or the relay can still serve the rival and the lower id claims again.
+                        time::timeout(Duration::from_secs(5), held.endpoint.online())
+                            .await
+                            .expect("the beacon of the claim again reaches its relay");
                         claimed_again += 1;
                     }
                     higher.ask_and_apply(&params).await;

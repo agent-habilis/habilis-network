@@ -34,11 +34,7 @@ habilis-network-util = { path = "../habilis-network-util", default-features = fa
 tracing.workspace = true
 # The file sink only exists on a host; a browser logs to the console.
 tracing-subscriber = { workspace = true, optional = true }
-serde_json.workspace = true
-anyhow.workspace = true
 
 [dev-dependencies]
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 habilis-network-protocol = { path = "../habilis-network-protocol", default-features = false, features = ["test-fixtures"] }
-proptest.workspace = true
-insta.workspace = true

@@ -1295,14 +1295,12 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyhow",
- "argon2",
  "async-trait",
  "bs58",
  "bytes",
- "chacha20poly1305",
  "futures-util",
  "habilis-network-chunks",
  "habilis-network-doc",
@@ -1324,16 +1322,14 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "web-time",
  "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
 name = "habilis-network-chunks"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
- "anyhow",
  "blake3",
  "js-sys",
  "num-traits",
@@ -1344,10 +1340,9 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-doc"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "bs58",
- "chacha20poly1305",
  "habilis-network-chunks",
  "habilis-network-protocol",
  "habilis-network-util",
@@ -1358,14 +1353,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1391,18 +1386,16 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
- "anyhow",
  "habilis-network-protocol",
  "habilis-network-util",
- "serde_json",
  "tracing",
 ]
 
 [[package]]
 name = "habilis-network-netplay"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -1414,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1438,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1449,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "tokio",
  "tracing",

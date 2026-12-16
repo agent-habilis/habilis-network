@@ -143,7 +143,6 @@ tokio = { workspace = true, features = ["io-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-std"] }
 serde_json.workspace = true
 habilis-network-util = { path = "../habilis-network-util" }
-n0-error = "1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

@@ -38,7 +38,6 @@ path = "src/lib.rs"
 # `default-features = false` floor that keeps the wasm build honest; `std`
 # comes back there for `std::io` and threading on the host.
 blake3.workspace = true
-anyhow.workspace = true
 # Checked conversions between numbers and floats, so a count or a version needs no `as` cast.
 num-traits = "0.2"
 

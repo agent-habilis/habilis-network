@@ -323,7 +323,7 @@ fn surface(state: &EventLoopState, context: &HandlerCtx<'_>, channel: Channel, a
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::{env, fs, process};
+    use std::{env, fs, io, process};
 
     use habilis_network_chunks::{CHUNK_BYTES_USIZE, Root};
     use habilis_network_doc::ChunkPointer;
@@ -932,6 +932,15 @@ mod tests {
             let mut state = state_waiting(&author, pointer);
             let folder =
                 env::temp_dir().join(format!("habilis-fetches-broken-store-{}", process::id()));
+            // A run that died before its cleanup left a file at `run.chunks`, and a later process can get its pid.
+            match fs::remove_dir_all(&folder) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => panic!(
+                    "the old folder {} cannot be removed: {error}",
+                    folder.display()
+                ),
+            }
             let chunks_folder = folder.join("run.chunks");
             state.chunks = MeshChunks::open(Some(&chunks_folder)).expect("a store on disk");
             fs::remove_dir_all(&chunks_folder).expect("the folder goes");

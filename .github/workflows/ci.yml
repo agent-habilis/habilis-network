@@ -219,8 +219,8 @@ jobs:
           # gate the wasm target rots on the next edit that reaches for a file
           # or a socket.
           #
-          # Not `--all-targets`: the unit tests pull proptest and insta, which
-          # are host-only dev-deps. The one wasm test target is named below.
+          # Not `--all-targets`: the unit tests pull proptest, a host-only
+          # dev-dep. The one wasm test target is named below.
           cargo check --target wasm32-unknown-unknown -p habilis-network --no-default-features
           cargo check --target wasm32-unknown-unknown -p habilis-network --no-default-features --test wasm_runtime
           # habilis-network-netplay sits above the engine (rollback netcode for

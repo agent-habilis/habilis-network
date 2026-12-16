@@ -21,7 +21,6 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-anyhow.workspace = true
 # `--no-default-features`: the portable half only — no `host`, no IPC
 # listener, no state file, nothing a browser has no equivalent of. `multihop`: the tab relays
 # and takes routes through other members, over its WebRTC sessions and the relay (it has no IP).
