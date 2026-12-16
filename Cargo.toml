@@ -193,10 +193,9 @@ sha2 = "0.11"
 rand = "0.9"
 libc = "0.2"
 rustix = { version = "1.1", features = ["process", "param", "fs"] }
-# Shared dev-deps (unit + integration tests, benches).
+# Shared dev-deps (unit and integration tests).
 proptest = "1.6"
 insta = "1"
-divan = "0.1"
 
 # Note: there is NO `rust_2021_idioms` group. `rust_2018_idioms` is the only
 # idioms group and is still correct on edition 2021 (it bundles

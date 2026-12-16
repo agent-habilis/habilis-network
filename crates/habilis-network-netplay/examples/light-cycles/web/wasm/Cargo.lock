@@ -1298,11 +1298,9 @@ name = "habilis-network"
 version = "0.7.3"
 dependencies = [
  "anyhow",
- "argon2",
  "async-trait",
  "bs58",
  "bytes",
- "chacha20poly1305",
  "futures-util",
  "habilis-network-chunks",
  "habilis-network-doc",
@@ -1324,7 +1322,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "web-time",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1333,7 +1330,6 @@ dependencies = [
 name = "habilis-network-chunks"
 version = "0.7.3"
 dependencies = [
- "anyhow",
  "blake3",
  "js-sys",
  "num-traits",
@@ -1347,7 +1343,6 @@ name = "habilis-network-doc"
 version = "0.7.3"
 dependencies = [
  "bs58",
- "chacha20poly1305",
  "habilis-network-chunks",
  "habilis-network-protocol",
  "habilis-network-util",
@@ -1393,10 +1388,8 @@ dependencies = [
 name = "habilis-network-logging"
 version = "0.7.3"
 dependencies = [
- "anyhow",
  "habilis-network-protocol",
  "habilis-network-util",
- "serde_json",
  "tracing",
 ]
 
