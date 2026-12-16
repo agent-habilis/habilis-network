@@ -1267,10 +1267,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         probe::top_up_lane_offers(&mut self.state, &context).await;
     }
 
-    /// A round of the multihop underlay ended, offered or answered: an offer that its
-    /// answerer turned away, because our link vector had not reached it yet, is made again
-    /// now, and not at the alive tick. A session that the round attached is an edge of this
-    /// node: its vector goes out at once, and nothing goes out when the set did not change.
+    /// A round of the multihop underlay ended, offered or answered, or a session of the underlay
+    /// ended: an offer that its answerer turned away, because our link vector had not reached it
+    /// yet, is made again now, and not at the alive tick. A session that the round attached, or
+    /// that ended, changes the edges of this node: its vector goes out at once, and nothing goes
+    /// out when the set did not change.
     #[cfg(feature = "multihop")]
     async fn underlay_round_ended(&mut self) {
         underlay_webrtc::tick_now(&self.state);
@@ -1881,6 +1882,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     state.webrtc_admission.set_rendezvous(rendezvous_params.id);
     let slot_freed = state.webrtc_admission.slot_freed();
     let underlay_slot_freed = underlay_slot_freed_of(&state);
+    let underlay_session_ended = underlay_session_ended_of(&state);
     let route_wake = route_wake_of(&state);
 
     // The surfaced-events ring (`poll`/`fetch` history) lives app-side, fed by
@@ -1970,6 +1972,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         &mut address_changes,
         &slot_freed,
         &underlay_slot_freed,
+        &underlay_session_ended,
         &route_wake,
     )
     .await;
@@ -1983,6 +1986,7 @@ async fn run_loop<Driver: NodeDriver>(
     address_changes: &mut (impl n0_future::Stream<Item = EndpointAddr> + Unpin),
     slot_freed: &Notify,
     underlay_slot_freed: &Notify,
+    underlay_session_ended: &Notify,
     route_wake: &Notify,
 ) -> Result<bool> {
     use n0_future::StreamExt as _;
@@ -2010,6 +2014,11 @@ async fn run_loop<Driver: NodeDriver>(
             Some(outcome) = lp.direct_rx.recv() => { lp.direct_outcome(outcome).await; },
             () = slot_freed.notified() => { lp.top_up_lanes().await; },
             () = underlay_slot_freed.notified() => {
+                lp.state.idle.ext.other += 1;
+                #[cfg(feature = "multihop")]
+                lp.underlay_round_ended().await;
+            }
+            () = underlay_session_ended.notified() => {
                 lp.state.idle.ext.other += 1;
                 #[cfg(feature = "multihop")]
                 lp.underlay_round_ended().await;
@@ -2190,6 +2199,29 @@ fn underlay_slot_freed_of(state: &EventLoopState) -> Arc<Notify> {
 // without the feature, a fresh wake that nothing rings
 fn underlay_slot_freed_of(_state: &EventLoopState) -> Arc<Notify> {
     // without the feature, a fresh wake that nothing rings
+    Arc::new(Notify::new())
+}
+
+/// The wake of the `WebRTC` sessions of the multihop underlay, which rings when one ends: a
+/// detach of ours, or a close of the far end. A member that a session held is an edge of this
+/// node, so its end sends the vector, as a session that attached does (`underlay_round_ended`).
+/// Only a native node with a multihop handle has an underlay.
+#[cfg(all(feature = "multihop", not(target_arch = "wasm32")))]
+// the wake is the underlay registry's, which the loop and the sessions share
+fn underlay_session_ended_of(state: &EventLoopState) -> Arc<Notify> {
+    state.underlay_webrtc.as_ref().map_or_else(
+        // without an underlay, a fresh wake that nothing rings
+        || Arc::new(Notify::new()),
+        |underlay| underlay.handle.session_ended(),
+    )
+}
+
+/// A browser has no multihop underlay, and without the `multihop` feature there is none: the wake
+/// never rings.
+#[cfg(not(all(feature = "multihop", not(target_arch = "wasm32"))))]
+// without an underlay, a fresh wake that nothing rings
+fn underlay_session_ended_of(_state: &EventLoopState) -> Arc<Notify> {
+    // without an underlay, a fresh wake that nothing rings
     Arc::new(Notify::new())
 }
 
