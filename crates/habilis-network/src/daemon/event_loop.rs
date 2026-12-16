@@ -766,15 +766,18 @@ fn linkstate_arm(state: &mut EventLoopState, context: &HandlerCtx<'_>) -> impl F
 /// whose underlay holds a live session with us (`held`), whether or not a gossip link to it is
 /// up. The relay watcher closes a gossip link on purpose, and a gossip dial that came before the
 /// session of its pair was refused, so a session that carries a route must not lose its edge
-/// with the link. A hop that the underlay holds stuck is still dropped by `link_vector`.
+/// with the link. A hop that the underlay holds stuck is no edge: the set that goes out, and the
+/// set that the next vector is compared with, both leave it out.
 #[cfg(feature = "multihop")]
 fn advertised_links(
     linked: &HashSet<EndpointId>,
     held: &[EndpointId],
+    stuck: &HashSet<EndpointId>,
     cost: u32,
 ) -> Vec<(EndpointId, u32)> {
     let mut members: BTreeSet<EndpointId> = linked.iter().copied().collect();
     members.extend(held.iter().copied());
+    members.retain(|member| !stuck.contains(member));
     members.into_iter().map(|member| (member, cost)).collect()
 }
 
@@ -818,8 +821,16 @@ async fn advertise_links(
         .as_ref()
         .map(|underlay| underlay_webrtc::held_members(state, underlay))
         .unwrap_or_default();
-    let links = advertised_links(&state.linked_endpoints, &held, handle.link_cost());
+    let stuck: HashSet<EndpointId> = handle
+        .stuck_hops()
+        .map(habilis_network_iroh_multihop_transport::AppId::get)
+        .collect();
+    let links = advertised_links(&state.linked_endpoints, &held, &stuck, handle.link_cost());
     if only_if_changed && !advertised_changed(state.last_advertised.as_deref(), &links) {
+        return;
+    }
+    let now = TokioInstant::now();
+    if only_if_changed && !state.early_vector.admit(now) {
         return;
     }
     state.last_advertised = Some(links.clone());
@@ -845,6 +856,7 @@ async fn advertise_links(
         return;
     };
     state.idle.broadcasts += 1;
+    state.early_vector.sent(now);
     // The next tick's vector replaces this one, so nothing is kept of it.
     let vector_msg =
         protocol::Message::new_link_state(context.mesh, context.author, body).sign(&state.identity);
@@ -865,14 +877,54 @@ fn advertised_changed(last: Option<&[(EndpointId, u32)]>, links: &[(EndpointId, 
     last != Some(links)
 }
 
-/// [`linkstate_arm`] now, for a link that came up: the vector of this node is what lets a
-/// neighbor offer a session on the underlay and route over its edges, and the first tick is
-/// `LINKSTATE_INTERVAL` away. It sends only when the links are another set than the last
-/// vector had: a second link that comes up 100 ms after the first goes out at once, and a link
-/// that flaps back to the set that went out sends nothing.
+/// [`linkstate_arm`] now, for a change of the links: a link that came up (the vector of this
+/// node is what lets a neighbor offer a session on the underlay and route over its edges), a
+/// link that went, or a hop that became stuck (the others must stop routing over it). The next
+/// tick is up to `LINKSTATE_INTERVAL` away. It sends only when the links are another set than
+/// the last vector had, and at most one vector per `EARLY_VECTOR_GAP`: a change inside the gap
+/// is due at its end ([`linkstate_due`]), so a second link that comes up 100 ms after the first
+/// goes out within the gap, and a link that flaps back to the set that went out sends nothing.
 #[cfg(feature = "multihop")]
 pub(crate) async fn linkstate_now(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    if state.multihop.is_none() {
+        return;
+    }
     advertise_links(state, context, true).await;
+}
+
+/// A change of the links that [`linkstate_now`] held back is due: the vector goes out now if the
+/// links are still another set than the last vector had.
+#[cfg(feature = "multihop")]
+pub(crate) async fn linkstate_due(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    state.early_vector.take_due();
+    linkstate_now(state, context).await;
+}
+
+/// When a change of the links that [`linkstate_now`] held back is due. Only a node with a
+/// multihop handle sends vectors, so on any other node nothing is ever due.
+#[cfg(feature = "multihop")]
+fn linkstate_due_at(state: &EventLoopState) -> Option<TokioInstant> {
+    state.early_vector.due()
+}
+
+/// Without the `multihop` feature no vector is ever due.
+#[cfg(not(feature = "multihop"))]
+fn linkstate_due_at(_state: &EventLoopState) -> Option<TokioInstant> {
+    None
+}
+
+/// Whether this node runs the multihop transport: the mesh policy has `multihop` and the node
+/// has a direct path. The link-state tick runs only then, so a node without it does not wake
+/// for a tick that has nothing to send.
+#[cfg(feature = "multihop")]
+fn multihop_on(state: &EventLoopState) -> bool {
+    state.multihop.is_some()
+}
+
+/// Without the `multihop` feature there is no multihop transport.
+#[cfg(not(feature = "multihop"))]
+fn multihop_on(_state: &EventLoopState) -> bool {
+    false
 }
 
 /// The sweep-tick arm: note the gap, then evict silent peers. The app's own
@@ -1226,13 +1278,29 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         linkstate_now(&mut self.state, &context).await;
     }
 
-    /// The gate of the multihop underlay began to refuse a hop, or admitted one that it refused:
-    /// the best first hop to a pair on the relay can be another now, and waiting for the stuck
-    /// deadline and a link-state tick would cost 20 s or more.
+    /// The gate of the multihop underlay began to refuse a hop, made a refused hop stuck, or
+    /// admitted one that it refused: the best first hop to a pair on the relay can be another
+    /// now, and waiting for the stuck deadline and a link-state tick would cost 20 s or more.
     fn route_wake(&mut self) {
         self.state.idle.ext.other += 1;
         let context = self.parts.handler_ctx(&self.sender);
         route_wake_arm(&mut self.state, &context);
+    }
+
+    /// A hop that became stuck or was admitted again changes the links of this node, so the
+    /// vector goes out now, not at the next tick.
+    #[cfg(feature = "multihop")]
+    async fn gate_changed_links(&mut self) {
+        let context = self.parts.handler_ctx(&self.sender);
+        linkstate_now(&mut self.state, &context).await;
+    }
+
+    /// A change of the links that the pace of the early vectors held back is due.
+    #[cfg(feature = "multihop")]
+    async fn linkstate_due(&mut self) {
+        self.state.idle.linkstate += 1;
+        let context = self.parts.handler_ctx(&self.sender);
+        linkstate_due(&mut self.state, &context).await;
     }
 
     async fn lan_event(&mut self, event: lookup::LanEvent) {
@@ -1946,7 +2014,15 @@ async fn run_loop<Driver: NodeDriver>(
                 #[cfg(feature = "multihop")]
                 lp.underlay_round_ended().await;
             }
-            () = route_wake.notified() => { lp.route_wake(); },
+            () = route_wake.notified() => {
+                lp.route_wake();
+                #[cfg(feature = "multihop")]
+                lp.gate_changed_links().await;
+            }
+            () = sleep_until_opt(linkstate_due_at(&lp.state)) => {
+                #[cfg(feature = "multihop")]
+                lp.linkstate_due().await;
+            }
             lan_event = recv_opt(&mut lp.lan_contacts) => match lan_event {
                 None => { lp.lan_contacts = None; },
                 Some(event) => { lp.lan_event(event).await; },
@@ -1990,7 +2066,7 @@ async fn run_loop<Driver: NodeDriver>(
             _ = lp.intervals.reclaim.tick() => { lp.reclaim().await; },
             _ = lp.intervals.backfill.tick() => { lp.backfill().await; },
             _ = lp.intervals.state_refresh.tick() => { lp.state_refresh().await; },
-            _ = lp.intervals.linkstate.tick() => { lp.linkstate().await; },
+            _ = lp.intervals.linkstate.tick(), if multihop_on(&lp.state) => { lp.linkstate().await; },
             _ = recv_opt(&mut lp.external_quit_rx) => {
                 lp.external_quit().await;
                 break;
@@ -2997,8 +3073,8 @@ mod advertised_changed_tests {
     fn a_session_that_attached_is_a_new_set() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let before = advertised_links(&linked, &[], 10);
-        let after = advertised_links(&linked, &[id(2)], 10);
+        let before = advertised_links(&linked, &[], &HashSet::new(), 10);
+        let after = advertised_links(&linked, &[id(2)], &HashSet::new(), 10);
         assert!(
             advertised_changed(Some(&before), &after),
             "a session that attached is a new set"
@@ -3044,7 +3120,7 @@ mod advertised_links_tests {
     fn a_member_with_a_held_session_and_no_gossip_link_is_an_edge() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let links = super::advertised_links(&linked, &[id(2)], 10);
+        let links = super::advertised_links(&linked, &[id(2)], &HashSet::new(), 10);
         assert_eq!(
             sorted(links),
             sorted(vec![(id(1), 10), (id(2), 10)]),
@@ -3056,7 +3132,7 @@ mod advertised_links_tests {
     fn a_member_that_is_linked_and_held_is_one_edge() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let links = super::advertised_links(&linked, &[id(1)], 10);
+        let links = super::advertised_links(&linked, &[id(1)], &HashSet::new(), 10);
         assert_eq!(
             links,
             vec![(id(1), 10)],
@@ -3068,11 +3144,31 @@ mod advertised_links_tests {
     fn with_no_held_session_the_edges_are_the_gossip_links() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1), id(2)]);
-        let links = super::advertised_links(&linked, &[], 100);
+        let links = super::advertised_links(&linked, &[], &HashSet::new(), 100);
         assert_eq!(
             sorted(links),
             sorted(vec![(id(1), 100), (id(2), 100)]),
             "with no held session the edges are the gossip links"
+        );
+    }
+
+    /// A stuck hop is no edge, whether a gossip link or a held session names it: the set that the
+    /// next vector is compared with leaves it out too, so the step to stuck is a new set.
+    #[test]
+    fn a_stuck_hop_is_no_edge_and_its_step_to_stuck_is_a_new_set() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let linked = HashSet::from([id(1), id(2)]);
+        let held = [id(3)];
+        let before = super::advertised_links(&linked, &held, &HashSet::new(), 10);
+        let after = super::advertised_links(&linked, &held, &HashSet::from([id(2), id(3)]), 10);
+        assert_eq!(
+            after,
+            vec![(id(1), 10)],
+            "the stuck gossip link and the stuck held session are no edge"
+        );
+        assert!(
+            super::advertised_changed(Some(&before), &after),
+            "the step to stuck is a new set, so an early vector goes out"
         );
     }
 }
