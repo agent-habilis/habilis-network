@@ -593,7 +593,7 @@ struct Assembled {
     endpoint: Endpoint,
     router: iroh_Router,
     gossip: net::Gossip,
-    topic: api::GossipTopic,
+    topic: (api::GossipSender, api::GossipReceiver),
     rdv: RendezvousParams,
     cohost: CoHostPolicy,
     /// The raw mesh password (passworded mesh) — retained so the daemon can

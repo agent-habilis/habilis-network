@@ -238,7 +238,7 @@ pub(super) async fn try_resubscribe(
     match gossip::split::subscribe_mesh(env.gossip, env.params.topic_id, env.params.id, bootstrap)
         .await
     {
-        Ok(topic) => {
+        Ok((sender, receiver)) => {
             *attempts = 0;
             tracing::warn!(
                 target: "habilis_network::gossip",
@@ -247,7 +247,6 @@ pub(super) async fn try_resubscribe(
             env.parts.sink.emit(NodeEvent::Info(
                 "gossip stream restored; rejoining the mesh".to_owned(),
             ));
-            let (sender, receiver) = topic.split();
             let receiver = gossip::split::spawn_split(receiver);
             Resubscribe::Restored(sender, receiver)
         }
@@ -414,7 +413,7 @@ mod tests {
                 )
                 .await
                 .expect("subscribe while the actor lives");
-                let (gossip_sender, gossip_receiver) = topic.split();
+                let (gossip_sender, gossip_receiver) = topic;
                 let mut sender = transport::MeshSender::new(gossip_sender);
                 let mut receiver = split::spawn_split(gossip_receiver);
                 node.stop_gossip().await;

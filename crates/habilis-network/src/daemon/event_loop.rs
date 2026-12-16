@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
-use iroh_gossip::{Error as ApiError, Event, GossipReceiver, GossipTopic};
+use iroh_gossip::{Error as ApiError, Event, GossipReceiver, GossipSender};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[cfg(feature = "host")]
@@ -683,9 +683,9 @@ async fn start_rendezvous(
 /// the gossip actor.
 fn join_gossip(
     state: &mut EventLoopState,
-    topic: GossipTopic,
+    topic: (GossipSender, GossipReceiver),
 ) -> (MeshSender, gossip::split::MeshReceiver<GossipReceiver>) {
-    let (gossip_sender, receiver) = topic.split();
+    let (gossip_sender, receiver) = topic;
     let receiver = gossip::split::spawn_split(receiver);
 
     let sender = MeshSender::new(gossip_sender).counting(state.idle.wire_out.clone());

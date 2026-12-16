@@ -249,20 +249,21 @@ fn a_mesh_of_ten_links_every_member_to_every_other() {
     });
 }
 
-/// G + 1 members: every member holds at least half of G, and each message reaches all of them.
-/// Gossip refills a view only when it is below half, so no full mesh is owed.
+/// G + 1 members form a full mesh, so every member holds G links: the holder of the beacon too.
+/// Its link to its own rendezvous is no link to a peer, and it must not take one of its G slots,
+/// or the holder stays at G - 1 peers forever and, by parity, so does one member more.
 #[test]
-fn a_mesh_of_g_plus_one_keeps_half_a_view_and_delivers_to_all() {
+fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
         let (mut members, keep) = mesh(VIEW_CAP + 1, VIEW_CAP).await;
 
-        let result = until_every_view_holds_at_least(&members, VIEW_CAP / 2, FILL_DEADLINE).await;
+        let result = until_every_view_holds(&members, VIEW_CAP, FILL_DEADLINE).await;
         assert!(
             result.is_ok(),
-            "every member must hold {} links or more; (roster, linked) per member: {:?}",
-            VIEW_CAP / 2,
+            "every member must hold {VIEW_CAP} links, the holder of the beacon too; \
+             (roster, linked) per member: {:?}",
             result.expect_err("the message prints only when is_ok failed")
         );
         assert_each_message_reaches_all(&mut members).await;
@@ -271,28 +272,6 @@ fn a_mesh_of_g_plus_one_keeps_half_a_view_and_delivers_to_all() {
         report_slow_closes();
         keep.abort();
     });
-}
-
-/// Wait until every member holds `want` links or more, or return the last counts read.
-async fn until_every_view_holds_at_least(
-    members: &[Member],
-    want: usize,
-    deadline: Duration,
-) -> Result<(), Vec<(usize, usize)>> {
-    let started = Instant::now();
-    loop {
-        let mut counts = Vec::with_capacity(members.len());
-        for member in members {
-            counts.push(member.counts().await);
-        }
-        if counts.iter().all(|(_, linked)| *linked >= want) {
-            return Ok(());
-        }
-        if started.elapsed() >= deadline {
-            return Err(counts);
-        }
-        time::sleep(Duration::from_secs(1)).await;
-    }
 }
 
 /// Each member broadcasts once, and every other member gets it.

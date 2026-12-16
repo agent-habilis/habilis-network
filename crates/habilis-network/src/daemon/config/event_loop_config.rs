@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use iroh::Endpoint;
 use iroh::protocol::Router;
-use iroh_gossip::GossipTopic;
+use iroh_gossip::{GossipReceiver, GossipSender};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::gossip::event::NodeSink;
@@ -141,7 +141,7 @@ pub(crate) struct TransportSet {
 /// The endpoint the loop runs on, the gossip topic on it, and the accept loop that serves it.
 #[derive(Debug)]
 pub(crate) struct Endpoints {
-    pub(crate) topic: GossipTopic,
+    pub(crate) topic: (GossipSender, GossipReceiver),
     /// The gossip frontend the topic was subscribed on. Held by the
     /// event loop so it can **re-subscribe** after the topic stream
     /// terminally ends (for example when the actor drops the

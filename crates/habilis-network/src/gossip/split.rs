@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::{Stream, StreamExt as _};
 use iroh::EndpointId;
-use iroh_gossip::{Error as ApiError, Event, Gossip, GossipTopic, JoinOptions, TopicId};
+use iroh_gossip::{Error as ApiError, Event, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::util::tuning::MESH_TOPIC_EVENTS_CAP;
@@ -36,7 +36,7 @@ pub(crate) async fn subscribe_mesh(
     topic_id: TopicId,
     rendezvous: EndpointId,
     bootstrap: impl IntoIterator<Item = EndpointId>,
-) -> Result<GossipTopic, ApiError> {
+) -> Result<(GossipSender, GossipReceiver), ApiError> {
     let topic = gossip
         .subscribe_with_opts(
             topic_id,
@@ -44,9 +44,9 @@ pub(crate) async fn subscribe_mesh(
                 .with_subscription_capacity(MESH_TOPIC_EVENTS_CAP),
         )
         .await?;
-    // TODO(pure): upstream has no uncounted peers, the rendezvous takes a slot of the view.
-    let _ = rendezvous;
-    Ok(topic)
+    let (sender, receiver) = topic.split();
+    sender.uncounted_peers(vec![rendezvous]).await?;
+    Ok((sender, receiver))
 }
 
 /// Where an item of the topic goes.
