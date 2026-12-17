@@ -20,8 +20,6 @@ use iroh_gossip::net;
 use n0_future::time;
 #[cfg(feature = "host")]
 use serde::de;
-#[cfg(feature = "host")]
-use std::fs::File;
 use std::{future, path, process};
 pub(super) mod ctx_parts;
 mod event_loop_error;
@@ -70,6 +68,8 @@ use super::cohost_arm::{
 use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RuntimeConfig, TransportSet,
 };
+#[cfg(feature = "host")]
+use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
 use super::node::SignalHandling;
@@ -407,7 +407,7 @@ async fn claim_host(
     runtime: &mut RuntimeConfig,
     mesh: &MeshSpec,
     owned: OwnedEndpoints,
-) -> Result<(Option<path::PathBuf>, OwnedEndpoints, Option<File>)> {
+) -> Result<(Option<path::PathBuf>, OwnedEndpoints, Option<DaemonLock>)> {
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
     let base = runtime.runtime_base.as_deref();
     match setup::hold_daemon_lock(base, &mesh.mesh, &mesh.author, named_path.as_deref()) {

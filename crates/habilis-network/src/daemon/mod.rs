@@ -22,6 +22,9 @@
 // browser runs the same event loop as the CLI; it just has fewer inputs to it.
 pub(crate) mod app;
 pub(crate) mod config;
+/// The lock of the one live daemon of a nickname, which unlocks when it drops.
+#[cfg(feature = "host")]
+pub(crate) mod daemon_lock;
 pub(crate) mod handler_ctx;
 /// The lock of the member key of a state file, which unlocks when it drops.
 pub(crate) mod key_lock;
