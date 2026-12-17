@@ -1,6 +1,6 @@
 //! Kani proofs of the hex codec and the identity proof framing.
 
-use crate::identity;
+use crate::{AuthorKey, identity};
 
 /// The lowercase hex of any 32 bytes decodes back to them.
 #[kani::proof]
@@ -62,4 +62,33 @@ fn the_run_of_a_proof_fits_its_wire_text_bound() {
         "a proof with any run fits the bound that decode enforces"
     );
     kani::cover!(digits == 20, "a run of 20 digits is reachable");
+}
+
+/// The nickname sits behind its 4 byte length, right after the label and the session key, so a
+/// boundary that moves between the nickname and the mesh changes the length field: the same joined
+/// text cut at two places is two claims.
+#[kani::proof]
+#[kani::unwind(40)]
+fn a_moved_boundary_between_nickname_and_mesh_changes_the_length_field() {
+    let session = AuthorKey::from([0; 32]);
+    let joined: [u8; 2] = [kani::any(), kani::any()];
+    let run: u64 = kani::any();
+
+    let cut_at_zero = identity::claim_bytes(&session, &joined[..0], &joined[0..], run);
+    let cut_at_one = identity::claim_bytes(&session, &joined[..1], &joined[1..], run);
+    let cut_at_two = identity::claim_bytes(&session, &joined[..2], &joined[2..], run);
+
+    let lengths = [
+        cut_at_zero[62..66].to_vec(),
+        cut_at_one[62..66].to_vec(),
+        cut_at_two[62..66].to_vec(),
+    ];
+    assert!(
+        lengths[0] != lengths[1] && lengths[1] != lengths[2] && lengths[0] != lengths[2],
+        "two cuts of one text have two nickname lengths"
+    );
+    assert!(
+        cut_at_zero.len() == cut_at_one.len() && cut_at_one.len() == cut_at_two.len(),
+        "the total length is the same, so the length fields alone tell the claims apart"
+    );
 }

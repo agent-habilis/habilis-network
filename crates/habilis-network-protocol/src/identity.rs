@@ -203,6 +203,11 @@ impl IdentityProof {
 /// # Panics
 /// If a string is longer than `u32::MAX` bytes: a nickname and a mesh id are far below it.
 fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: u64) -> Vec<u8> {
+    claim_bytes(session, nickname.as_bytes(), mesh.as_bytes(), run)
+}
+
+/// [`proof_bytes`] on the bytes of the two strings.
+fn claim_bytes(session: &AuthorKey, nickname: &[u8], mesh: &[u8], run: u64) -> Vec<u8> {
     const LABEL: &[u8] = b"habilis-mesh/identity-proof/v2";
     let capacity = LABEL.len() + 32 + 4 + nickname.len() + 4 + mesh.len() + 8;
     let mut bytes = Vec::with_capacity(capacity);
@@ -211,7 +216,7 @@ fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: u64) -> Vec
     for text in [nickname, mesh] {
         let length = u32::try_from(text.len()).expect("a nickname and a mesh id are short");
         bytes.extend_from_slice(&length.to_be_bytes());
-        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(text);
     }
     bytes.extend_from_slice(&run.to_be_bytes());
     bytes
