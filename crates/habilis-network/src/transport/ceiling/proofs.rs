@@ -138,3 +138,22 @@ fn a_free_unit_keeps_units_and_reservations_within_the_cap() {
         "a count that would wrap"
     );
 }
+
+/// A peer that is pinned to a multihop connection and holds no session unit and is no gossip neighbor takes no
+/// unit: the pin is a connection above the ceiling, so it never makes an admission evict a peer.
+#[kani::proof]
+fn a_pinned_connection_takes_no_unit() {
+    let mut entry = any_entry();
+    entry.quic = Quic::Pinned;
+    kani::assume(entry.session != Session::Unit && !entry.neighbor);
+
+    assert!(
+        !entry.counted(),
+        "a pinned connection with no session unit and no neighbor is not a direct unit of the ceiling"
+    );
+    kani::cover!(entry.rendezvous, "a pinned rendezvous");
+    kani::cover!(
+        !entry.rendezvous && entry.session == Session::Extra,
+        "a pinned peer with an extra session"
+    );
+}
