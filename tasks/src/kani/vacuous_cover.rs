@@ -104,7 +104,11 @@ impl VacuousCover {
             status: status.to_owned(),
         };
         match blocks.summary {
-            None if blocks.read == 0 => {}
+            None if blocks.read == 0 => found.push(gap(
+                "the harness has no kani::cover!, so contradictory assumptions would pass it"
+                    .to_owned(),
+                "NO COVER",
+            )),
             None => found.push(gap(
                 format!(
                     "{} cover check(s) were read and no summary line",
@@ -233,11 +237,18 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
 
     /// A real run of two harnesses: the first has one satisfied cover, the second has none.
     #[test]
-    fn a_real_run_reads_clean() {
+    fn a_real_run_flags_the_harness_with_no_cover_and_only_it() {
         assert_eq!(
             VacuousCover::in_output(include_str!("real_run.txt")),
-            Vec::new(),
-            "a captured run of Kani 0.68 has one satisfied cover, and a harness with none is not read as a finding yet"
+            [VacuousCover {
+                harness: "cell_fate::proofs::a_cell_over_the_limit_is_dropped_whoever_it_is_for"
+                    .to_owned(),
+                description:
+                    "the harness has no kani::cover!, so contradictory assumptions would pass it"
+                        .to_owned(),
+                status: "NO COVER".to_owned(),
+            }],
+            "a captured run of Kani 0.68 reads clean except for the harness that has no cover"
         );
     }
 
