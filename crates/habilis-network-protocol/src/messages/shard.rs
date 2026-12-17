@@ -7,9 +7,9 @@
 //! asks for the missing indexes over the `shard/repair` gossip RPC. No store keeps a shard,
 //! so this repair is the only heal for a shard that the transport lost.
 
+use super::id_error;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
-use uuid::Uuid;
 
 use habilis_network_util::consts::MAX_SHARD_TOTAL;
 
@@ -64,8 +64,7 @@ impl ShardGroup {
     /// split across two reassembly keys.
     #[must_use]
     pub fn parse_uuid(raw: &str) -> Option<Self> {
-        let uuid = Uuid::parse_str(raw).ok()?;
-        (uuid.hyphenated().to_string() == raw).then(|| Self(raw.to_owned()))
+        id_error::is_canonical_uuid(raw).then(|| Self(raw.to_owned()))
     }
 }
 
