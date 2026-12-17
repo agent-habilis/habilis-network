@@ -436,16 +436,21 @@ impl RungWatch {
                 .await
                 .ok()
             };
+            let asked = Instant::now();
             let answer = match &prober {
                 Some(prober) => rung_answer(prober, id, port).await,
-                // A rung that says nothing answers after the probe gave up, not at once: a probe
-                // that could not dial (blind, or no endpoint) takes that time too, so that the walk
-                // that waits for it does not ask again in a loop.
-                None => {
-                    time::sleep(RENDEZVOUS_PROBE).await;
-                    ProbeAnswer::NoAnswer
-                }
+                None => ProbeAnswer::NoAnswer,
             };
+            // Silence is read once the probe has given up, never sooner: a probe that could not
+            // dial (blind, no endpoint, a dial that failed at once) waits out the rest of that
+            // time, so that a walk that asks a silent rung again does not ask in a loop.
+            if answer == ProbeAnswer::NoAnswer {
+                time::sleep(
+                    RENDEZVOUS_PROBE
+                        .saturating_sub(Instant::now().saturating_duration_since(asked)),
+                )
+                .await;
+            }
             // The report goes before the close: closing an endpoint that dialed a silent rung
             // takes about 3 s, and the silence of a rung is timed from the arrival of the report.
             // A closed channel means the loop is gone: the report is stale.
