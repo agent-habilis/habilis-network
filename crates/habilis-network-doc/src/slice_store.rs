@@ -829,15 +829,12 @@ impl SliceStore {
             return SliceIngest::Refused(SliceError::GoneKey);
         }
         let hash = frame.content_hash();
-        let is_new = match self.slices.get(&key) {
-            None => true,
-            Some(held) => match version.cmp(&held.version) {
-                Ordering::Greater => true,
-                Ordering::Less => return SliceIngest::Stale,
-                Ordering::Equal if hash == held.hash => return SliceIngest::Duplicate,
-                Ordering::Equal if hash < held.hash => false,
-                Ordering::Equal => return SliceIngest::Conflict,
-            },
+        let held_stamp = self.slices.get(&key).map(|held| (held.version, held.hash));
+        let is_new = match judge(held_stamp, (version, hash)) {
+            Judged::Take { is_new } => is_new,
+            Judged::Stale => return SliceIngest::Stale,
+            Judged::Duplicate => return SliceIngest::Duplicate,
+            Judged::Conflict => return SliceIngest::Conflict,
         };
         if !self.slices.contains_key(&key) && self.slices.len() >= self.limits.max_authors {
             return SliceIngest::Refused(SliceError::TooManyAuthors {
@@ -1148,8 +1145,7 @@ impl SliceStore {
     /// counts do not have to agree.
     #[must_use]
     pub fn page_rows(&self) -> usize {
-        let budget = MAX_MESSAGE_SIZE.saturating_sub(self.page_overhead);
-        (budget / PAGE_ROW).max(1)
+        rows_for(self.page_overhead)
     }
 
     /// The stored entries, sorted by key.
@@ -1378,11 +1374,7 @@ impl SliceStore {
     /// inside the gone TTL. The case is a peer that missed the `Left` of a member but got its tombstone: the key is
     /// quiet there, and only the gone set refuses a late old slice of it.
     fn keep_gone(&mut self, key: AuthorKey, now: Instant) {
-        self.gone.retain(|(held, _)| *held != key);
-        self.gone.push_back((key, now));
-        while self.gone.len() > self.limits.max_authors {
-            self.gone.pop_front();
-        }
+        keep_in(&mut self.gone, key, now, self.limits.max_authors);
     }
 
     /// Gives one token back to `own`, up to the burst.
@@ -1409,8 +1401,7 @@ impl SliceStore {
         });
         let elapsed = now.saturating_duration_since(bucket.refilled);
         let earned = elapsed.as_nanos() / interval.as_nanos().max(1);
-        let capped = earned.min(u128::from(burst));
-        let add = u32::try_from(capped).unwrap_or(burst);
+        let add = tokens_added(earned, burst);
         bucket.tokens = bucket.tokens.saturating_add(add).min(burst);
         bucket.refilled = if bucket.tokens == burst {
             now
@@ -1425,6 +1416,67 @@ impl SliceStore {
     }
 }
 
+/// What the winner rule says of a frame against the slice that a store holds for its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    /// The frame takes the slice. `is_new` is `false` for a frame that wins a tie of versions by its
+    /// lower hash: it is the same write, seen again, so it spends no token.
+    Take { is_new: bool },
+    /// The held slice has a higher version.
+    Stale,
+    /// The frame is the held one.
+    Duplicate,
+    /// The versions tie and the held hash is the lower one, so the held slice stays.
+    Conflict,
+}
+
+/// The winner rule of a slice: the higher version wins, and on a tie of versions the lower content
+/// hash wins, so every member that sees the same frames in any order keeps the same one. `held` and
+/// `incoming` are the `(version, hash)` of the held slice, if any, and of the frame.
+fn judge<Hash: Ord>(held: Option<(u64, Hash)>, incoming: (u64, Hash)) -> Judged {
+    let Some((held_version, held_hash)) = held else {
+        return Judged::Take { is_new: true };
+    };
+    let (version, hash) = incoming;
+    match version.cmp(&held_version) {
+        Ordering::Greater => Judged::Take { is_new: true },
+        Ordering::Less => Judged::Stale,
+        Ordering::Equal => match hash.cmp(&held_hash) {
+            Ordering::Equal => Judged::Duplicate,
+            Ordering::Less => Judged::Take { is_new: false },
+            Ordering::Greater => Judged::Conflict,
+        },
+    }
+}
+
+/// Puts `key` at the end of the gone set `gone`, which holds at most `cap` keys, oldest first: a key
+/// that is already there moves to the end and takes one entry, and the oldest keys go when the set is
+/// past the cap. A cap of zero keeps nothing.
+fn keep_in<Name: PartialEq, Stamp>(
+    gone: &mut VecDeque<(Name, Stamp)>,
+    key: Name,
+    stamp: Stamp,
+    cap: usize,
+) {
+    gone.retain(|(held, _)| *held != key);
+    gone.push_back((key, stamp));
+    while gone.len() > cap {
+        gone.pop_front();
+    }
+}
+
+/// The tokens that a bucket of `burst` earns when `earned` write intervals have passed: no more than
+/// `burst`, which is all that a bucket can hold.
+fn tokens_added(earned: u128, burst: u32) -> u32 {
+    u32::try_from(earned.min(u128::from(burst))).unwrap_or(burst)
+}
+
+/// The rows of a digest page whose frame has `overhead` bytes besides its rows: as many as fit one message,
+/// and at least one, so that a digest always has a page.
+fn rows_for(overhead: usize) -> usize {
+    (MAX_MESSAGE_SIZE.saturating_sub(overhead) / PAGE_ROW).max(1)
+}
+
 /// The version after `current`, the version of the slice that a store holds: the first one for no slice, and
 /// none past the last version, where `+ 1` would wrap.
 fn next_version(current: Option<u64>) -> Option<u64> {
@@ -1437,6 +1489,9 @@ fn build_page(sorted: &[DigestEntry], rows: usize, index: usize, total: usize) -
     DigestPage::build(sorted, rows, index, total)
         .expect("a store lists sorted entries, with rows and total at least one")
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

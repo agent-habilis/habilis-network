@@ -1,0 +1,204 @@
+//! Kani proofs of the winner rule, the write bucket, the gone set and the version of a slice.
+
+use std::collections::VecDeque;
+
+use crate::slice_store::{self, Judged};
+use habilis_network_util::consts::MAX_MESSAGE_SIZE;
+
+/// The winner rule on one frame: a higher version takes the slice and spends a token, a lower one is
+/// stale, and a tie goes to the lower hash without a token, the same frame being a duplicate and the
+/// higher hash a conflict. A store with no slice takes any frame.
+#[kani::proof]
+fn the_winner_rule_orders_by_version_then_by_the_lower_hash() {
+    let held_version: u64 = kani::any();
+    let held_hash: u8 = kani::any();
+    let version: u64 = kani::any();
+    let hash: u8 = kani::any();
+
+    let judged = slice_store::judge(Some((held_version, held_hash)), (version, hash));
+
+    if version > held_version {
+        assert_eq!(
+            judged,
+            Judged::Take { is_new: true },
+            "a higher version takes"
+        );
+    } else if version < held_version {
+        assert_eq!(judged, Judged::Stale, "a lower version is stale");
+    } else if hash == held_hash {
+        assert_eq!(judged, Judged::Duplicate, "the same frame is a duplicate");
+    } else if hash < held_hash {
+        assert_eq!(
+            judged,
+            Judged::Take { is_new: false },
+            "a tie goes to the lower hash"
+        );
+    } else {
+        assert_eq!(judged, Judged::Conflict, "the higher hash loses a tie");
+    }
+    assert_eq!(
+        slice_store::judge(None, (version, hash)),
+        Judged::Take { is_new: true },
+        "an empty slot takes any frame"
+    );
+    kani::cover!(judged == Judged::Conflict, "a conflict is reachable");
+    kani::cover!(
+        judged == Judged::Take { is_new: false },
+        "a tie won by the lower hash is reachable"
+    );
+    kani::cover!(judged == Judged::Duplicate, "a duplicate is reachable");
+}
+
+/// Plays `frames` into an empty slot in `order` and returns the slice that is held at the end.
+fn play(frames: [(u64, u8); 3], order: [usize; 3]) -> Option<(u64, u8)> {
+    let mut held: Option<(u64, u8)> = None;
+    for at in order {
+        if let Judged::Take { .. } = slice_store::judge(held, frames[at]) {
+            held = Some(frames[at]);
+        }
+    }
+    held
+}
+
+/// Three frames of one key give the same slice in every order: the one with the highest version and,
+/// among those, the lowest hash. Every member that sees the same frames keeps the same slice, so the
+/// digest round converges.
+#[kani::proof]
+#[kani::unwind(9)]
+fn three_frames_give_the_same_slice_in_every_order() {
+    let frames: [(u64, u8); 3] = [
+        (
+            kani::any_where(|version: &u64| *version <= 2),
+            kani::any_where(|hash: &u8| *hash <= 2),
+        ),
+        (
+            kani::any_where(|version: &u64| *version <= 2),
+            kani::any_where(|hash: &u8| *hash <= 2),
+        ),
+        (
+            kani::any_where(|version: &u64| *version <= 2),
+            kani::any_where(|hash: &u8| *hash <= 2),
+        ),
+    ];
+    let order: [usize; 3] = [kani::any(), kani::any(), kani::any()];
+    kani::assume(order[0] < 3 && order[1] < 3 && order[2] < 3);
+    kani::assume(order[0] != order[1] && order[1] != order[2] && order[0] != order[2]);
+
+    let held = play(frames, order);
+
+    let best = frames
+        .iter()
+        .copied()
+        .min_by_key(|(version, hash)| (u64::MAX - *version, *hash));
+    assert_eq!(
+        held, best,
+        "the slice is the highest version, then the lowest hash"
+    );
+    kani::cover!(
+        frames[0].0 == frames[1].0 && frames[0].1 != frames[1].1,
+        "a tie of versions is reachable"
+    );
+    kani::cover!(
+        order[0] == 2 && order[1] == 1 && order[2] == 0,
+        "a reversed order is reachable"
+    );
+}
+
+/// A bucket never earns more than its burst, and one that cannot hold a token earns none: a burst of
+/// zero refuses every write.
+#[kani::proof]
+fn a_bucket_earns_no_more_than_its_burst() {
+    let earned: u128 = kani::any();
+    let burst: u32 = kani::any();
+    let tokens: u32 = kani::any_where(|tokens: &u32| *tokens <= burst);
+
+    let add = slice_store::tokens_added(earned, burst);
+    let after = tokens.saturating_add(add).min(burst);
+
+    assert!(add <= burst, "the earned tokens are within the burst");
+    assert!(after <= burst, "the bucket holds at most its burst");
+    if burst == 0 {
+        assert_eq!(after, 0, "a burst of zero leaves no token to take");
+    }
+    assert_eq!(
+        u128::from(add),
+        earned.min(u128::from(burst)),
+        "the bucket earns the intervals that passed, up to its burst"
+    );
+    kani::cover!(
+        u128::from(burst) < earned,
+        "a long wait is capped by the burst"
+    );
+    kani::cover!(add > 0 && add < burst, "a part of a burst is earned");
+}
+
+/// The gone set holds at most `cap` keys, each once, and the newest key last whenever the set can
+/// hold one: a cap of zero keeps nothing, and the oldest key is the one that goes. The set starts
+/// with two keys, whatever the cap, as a set whose cap was lowered would.
+#[kani::proof]
+#[kani::unwind(6)]
+fn the_gone_set_holds_each_key_once_within_its_cap() {
+    let cap: usize = kani::any_where(|cap: &usize| *cap <= 3);
+    let key: u8 = kani::any_where(|key: &u8| *key < 4);
+    let mut gone: VecDeque<(u8, u8)> = VecDeque::new();
+    gone.push_back((0, 0));
+    gone.push_back((1, 1));
+
+    slice_store::keep_in(&mut gone, key, 9, cap);
+
+    assert!(gone.len() <= cap, "the gone set is within its cap");
+    assert_eq!(
+        gone.back().copied(),
+        (cap > 0).then_some((key, 9)),
+        "the newest key is last"
+    );
+    let entries_of_key = gone.iter().filter(|(held, _)| *held == key).count();
+    assert!(entries_of_key <= 1, "a key takes one entry");
+    if cap == 2 && key > 1 {
+        assert_eq!(gone.front().copied(), Some((1, 1)), "the oldest key went");
+    }
+    kani::cover!(
+        cap == 2 && key > 1,
+        "an eviction of the oldest is reachable"
+    );
+    kani::cover!(
+        cap >= 2 && key == 0,
+        "a key that is moved to the end is reachable"
+    );
+    kani::cover!(cap == 0, "a cap of zero is reachable");
+}
+
+/// The next version of a slice is its version plus one, the first for no slice, and none past the last
+/// version, where it would wrap.
+#[kani::proof]
+fn the_next_version_never_wraps() {
+    let current: Option<u64> = if kani::any() { Some(kani::any()) } else { None };
+
+    let next = slice_store::next_version(current);
+
+    match current {
+        None => assert_eq!(next, Some(1), "the first write is version one"),
+        Some(u64::MAX) => assert_eq!(next, None, "the last version has no next one"),
+        Some(version) => assert_eq!(next, Some(version + 1), "the next version is one more"),
+    }
+    kani::cover!(next.is_none(), "the last version is reachable");
+}
+
+/// A digest page holds at least one row, and when it holds more than the one that is owed, its rows
+/// and its overhead fit one message.
+#[kani::proof]
+fn a_page_has_a_row_and_fits_one_message() {
+    let overhead: usize = kani::any();
+
+    let rows = slice_store::rows_for(overhead);
+
+    assert!(rows >= 1, "a digest always has a page row");
+    if rows > 1 {
+        assert!(
+            rows * slice_store::PAGE_ROW + overhead <= MAX_MESSAGE_SIZE,
+            "the rows and the overhead fit one message"
+        );
+    }
+    kani::cover!(rows > 1, "a page of many rows is reachable");
+    kani::cover!(rows == 1, "a page of the one owed row is reachable");
+}
