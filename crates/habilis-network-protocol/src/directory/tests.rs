@@ -253,3 +253,42 @@ fn junk_directory_traffic_is_ignored() {
         "junk directory traffic adds no listing"
     );
 }
+
+/// The ad of the mesh number `number`, as a directory message body.
+fn ad_body(number: u16) -> String {
+    use crate::crypto::Seed;
+    use crate::meshes::{Mesh, MeshConfig};
+
+    let mut seed = [0u8; 32];
+    seed[..2].copy_from_slice(&number.to_be_bytes());
+    let mesh = Mesh::try_new(Seed::new(seed), directory("chat"), MeshConfig::loopback())
+        .expect("a loopback mesh");
+    format!(r#"{{"id":"{mesh}","peers":1}}"#)
+}
+
+/// Which listing goes when the set is full must not depend on the order of a hash map: every ad
+/// here has the same last-seen instant, and two sets fed the same ads in the same order keep the
+/// same listings.
+#[test]
+fn the_listing_that_goes_when_the_set_is_full_does_not_depend_on_hash_order() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let now = Instant::now();
+    let bodies: Vec<String> = (0..257).map(ad_body).collect();
+    let mut kept: Vec<Vec<MeshId>> = Vec::new();
+    for _ in 0..4 {
+        let mut listings = Listings::new();
+        for body in &bodies {
+            let _ = listings.note(body, now);
+        }
+        let snapshot: Vec<_> = listings.snapshot().collect();
+        let ids: Vec<MeshId> = snapshot
+            .iter()
+            .map(|listing| listing.mesh.clone())
+            .collect();
+        kept.push(ids);
+    }
+    assert!(
+        kept.iter().all(|ids| *ids == kept[0]),
+        "two sets fed the same ads kept different listings"
+    );
+}

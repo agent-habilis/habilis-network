@@ -35,7 +35,7 @@ const MAX_LEN: usize = 512;
 /// let id = MeshId::try_new(&text).expect("a valid id");
 /// assert_eq!(id.as_str(), text);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, ::serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize)]
 #[serde(transparent)]
 pub struct MeshId(String);
 
