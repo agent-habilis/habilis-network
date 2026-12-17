@@ -205,6 +205,8 @@ insta = "1"
 [workspace.lints.rust]
 # Every public item carries a doc comment, so the rustdoc and the reader agree.
 missing_docs = "warn"
+# `cfg(kani)` gates the Kani proof modules; Kani sets it, cargo does not know it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 # A warning is a test failure: the output of a build and of a test stays clean.
 warnings = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
