@@ -27,6 +27,7 @@ const PROOF_CRATES: &[&str] = &[
     "habilis-network-util",
     "habilis-network-chunks",
     "habilis-network-netplay",
+    "habilis-network-ffi",
     "habilis-network-stream",
     "habilis-network-doc",
 ];

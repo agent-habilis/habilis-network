@@ -173,27 +173,53 @@ impl ReadEnd {
     /// # Errors
     /// The producer refused or abandoned the stream, or the link was lost.
     pub(crate) fn read(&mut self, buffer: &mut [u8], timeout: Duration) -> Result<Read> {
-        if self.leftover.is_empty() && !self.ended {
-            let reader = &mut self.reader;
-            // Inside `block_on`: the timer registers with the runtime's reactor
-            // when it is created, and there is none out here.
-            let next = self
-                .runtime
-                .block_on(async { time::timeout(timeout, reader.read()).await });
-            match next {
-                Err(_elapsed) => return Ok(Read::Timeout),
-                Ok(chunk) => match chunk? {
-                    Some(chunk) => self.leftover = chunk,
-                    None => self.ended = true,
-                },
+        loop {
+            match next_step(self.leftover.is_empty(), self.ended) {
+                Step::Fetch => {
+                    let reader = &mut self.reader;
+                    // Inside `block_on`: the timer registers with the runtime's reactor
+                    // when it is created, and there is none out here.
+                    let next = self
+                        .runtime
+                        .block_on(async { time::timeout(timeout, reader.read()).await });
+                    match next {
+                        Err(_elapsed) => return Ok(Read::Timeout),
+                        Ok(chunk) => match chunk? {
+                            Some(chunk) => self.leftover = chunk,
+                            None => self.ended = true,
+                        },
+                    }
+                }
+                Step::End => return Ok(Read::End),
+                Step::Drain => {
+                    let taken = self.leftover.len().min(buffer.len());
+                    buffer[..taken].copy_from_slice(&self.leftover.split_to(taken));
+                    return Ok(Read::Bytes(taken));
+                }
             }
         }
-        if self.leftover.is_empty() {
-            return Ok(Read::End);
-        }
-        let taken = self.leftover.len().min(buffer.len());
-        buffer[..taken].copy_from_slice(&self.leftover.split_to(taken));
-        Ok(Read::Bytes(taken))
+    }
+}
+
+/// What a read does next, given whether the bytes kept from the last chunk are used up and whether the
+/// producer has closed the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Wait for the next chunk.
+    Fetch,
+    /// Hand over the kept bytes.
+    Drain,
+    /// Nothing is kept and nothing more will come.
+    End,
+}
+
+/// The next step of a read: kept bytes go first, then the stream ends if it is closed, else more are
+/// fetched. A chunk with no bytes in it is fetched past, so it is never taken for the end.
+fn next_step(leftover_is_empty: bool, ended: bool) -> Step {
+    match (leftover_is_empty, ended) {
+        (false, _) => Step::Drain,
+        (true, true) => Step::End,
+        (true, false) => Step::Fetch,
     }
 }
 
@@ -203,3 +229,6 @@ fn runtime() -> Result<Runtime> {
         .build()
         .context("building the stream runtime")
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -202,17 +202,40 @@ unsafe fn copy_out(text: &str, buffer: *mut c_char, cap: usize) -> c_long {
 }
 
 /// Fill `HabilisNetworkMsg::nick`, truncating a pathologically long nickname rather than
-/// overflowing the caller's fixed array.
-fn write_nick(field: &mut [c_char; NICK_CAP], nick: &str) {
-    let bytes = nick.as_bytes();
-    let take = bytes.len().min(NICK_CAP - 1);
+/// overflowing the caller's fixed array. The cut is the longest prefix of whole characters that
+/// leaves room for the NUL, so the field is always valid UTF-8.
+fn write_nick<const CAP: usize>(field: &mut [c_char; CAP], nick: &str) {
+    let take = text_prefix_len(nick, CAP - 1);
     let destination: *mut u8 = field.as_mut_ptr().cast();
-    // SAFETY: `take < NICK_CAP` elements are written into an array of that size,
+    // SAFETY: `take < CAP` elements are written into an array of that size,
     // from a distinct Rust-owned allocation.
     unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), destination, take);
+        ptr::copy_nonoverlapping(nick.as_ptr(), destination, take);
     }
     field[take] = 0;
+}
+
+/// The length in bytes of the longest prefix of `text` that is at most `most` bytes and ends between
+/// two characters.
+fn text_prefix_len(text: &str, most: usize) -> usize {
+    let mut take = text.len().min(most);
+    while !text.is_char_boundary(take) {
+        take -= 1;
+    }
+    take
+}
+
+/// Why `len` bytes at `buffer` cannot be read or written as one Rust slice, or `None` when they can:
+/// a NULL buffer with bytes in it, or more bytes than any allocation holds (`slice::from_raw_parts`
+/// is undefined behaviour past `isize::MAX`).
+fn caller_slice_error<Item>(buffer: *const Item, len: usize) -> Option<&'static str> {
+    if len > 0 && buffer.is_null() {
+        return Some("buf is NULL with a non-zero len");
+    }
+    if isize::try_from(len).is_err() {
+        return Some("len is larger than any allocation");
+    }
+    None
 }
 
 /// Fill `HabilisNetworkMsg::key` with the 64 hex digits of an author key, NUL-terminated.
@@ -777,8 +800,8 @@ pub unsafe extern "C" fn habilis_network_stream_write(
             set_error("habilis_network_stream_write: handle is NULL");
             return -1;
         };
-        if len > 0 && buffer.is_null() {
-            set_error("habilis_network_stream_write: buf is NULL with a non-zero len");
+        if let Some(reason) = caller_slice_error(buffer, len) {
+            set_error(&format!("habilis_network_stream_write: {reason}"));
             return -1;
         }
         let bytes = if len == 0 {
@@ -872,8 +895,12 @@ pub unsafe extern "C" fn habilis_network_stream_read(
             set_error("habilis_network_stream_read: handle is NULL");
             return -1;
         };
-        if buffer.is_null() || cap == 0 {
-            set_error("habilis_network_stream_read: buf is NULL or cap is 0");
+        if cap == 0 {
+            set_error("habilis_network_stream_read: cap is 0");
+            return -1;
+        }
+        if let Some(reason) = caller_slice_error(buffer.cast_const(), cap) {
+            set_error(&format!("habilis_network_stream_read: {reason}"));
             return -1;
         }
         // SAFETY: writable for `cap` bytes per the contract above.
@@ -958,5 +985,34 @@ fn report(outcome: anyhow::Result<()>) -> c_int {
             set_error(&format!("{error:#}"));
             -1
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CStr;
+
+    use super::{NICK_CAP, write_nick};
+
+    /// A nickname that does not fit is cut, and the cut is on a character: the C field is text, and a
+    /// consumer that reads it as UTF-8 must not meet half of a character.
+    #[test]
+    fn a_nickname_that_is_cut_is_cut_between_characters() {
+        let mut field = [0; NICK_CAP];
+        // Two bytes a character: byte 63 is the first byte of a character that ends at byte 64.
+        let nick = "é".repeat(NICK_CAP);
+
+        write_nick(&mut field, &nick);
+
+        // SAFETY: `write_nick` NUL-terminates the field within its bounds.
+        let written = unsafe { CStr::from_ptr(field.as_ptr()) };
+        assert!(
+            written.to_str().is_ok(),
+            "the field holds valid text, not half a character: {:?}",
+            written.to_bytes()
+        );
     }
 }
