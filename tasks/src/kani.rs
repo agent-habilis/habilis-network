@@ -20,6 +20,7 @@ use vacuous_cover::VacuousCover;
 /// The crates with a `#[cfg(kani)]` proof module. A crate joins the list in the commit that
 /// brings its first proof.
 const PROOF_CRATES: &[&str] = &[
+    "habilis-network",
     "habilis-network-iroh-multihop-transport",
     "habilis-network-iroh-transport-util",
     "habilis-network-protocol",
