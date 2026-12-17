@@ -19,7 +19,7 @@ jobs:
   # half, `test-shard` runs the workspace tests in two shards, `test-blob` the `blob` row, and
   # `test-features` the other test rows that need a feature set the workspace run does not have.
   # `test` gates the shards and the blob row under one required name. Each has its own cache key.
-  # `kani` is a sixth job, outside of that split: the proofs of `cargo task kani`, which need CBMC and
+  # `kani` is outside that split: the proofs of `cargo task kani`, which need CBMC and
   # so stay out of `cargo task ci` (see its own comment below).
   #
   # A branch protection rule that names the old `Check` job as required must name these four.
