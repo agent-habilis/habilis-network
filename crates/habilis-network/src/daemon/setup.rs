@@ -2313,6 +2313,39 @@ mod tests {
         );
     }
 
+    /// The lock of the one live daemon of a nickname is free when its holder drops, even while a copy of the lock
+    /// descriptor lives. A child that a test or a daemon spawns holds a copy of every descriptor between its fork
+    /// and its exec, and a `flock` belongs to the open file description that the copies share: a close of the file
+    /// alone left the lock with the copy, and a restart of the nickname in that moment was refused as "another
+    /// daemon already runs". A `try_clone` is such a copy.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_daemon_lock_is_free_after_its_holder_drops_while_a_copy_of_the_descriptor_lives() {
+        use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-daemon-lock-copy");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([5u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("swift-cedar").expect("a nickname");
+        let held = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+            .expect("the first start")
+            .expect("a runtime base has a daemon lock");
+        // a copy of the descriptor, as the child of a fork holds it before its exec
+        let copy = held.try_clone().expect("a copy of the lock descriptor");
+
+        drop(held);
+
+        let again = super::hold_daemon_lock(Some(dir.path()), &id, &author, None);
+        assert!(
+            again.is_ok(),
+            "the restart takes the daemon lock while a copy of the descriptor lives: {again:?}"
+        );
+        // the copy lives until here, so the restart above ran while it was open
+        drop(copy);
+    }
+
     /// The member key, the run counter and the lock live in the folder of the state file. A user that can write
     /// that folder can unlink or rename them while they are held, and a second start then reads the same
     /// member key at a higher run and replaces the first session. A folder that others can write is refused
