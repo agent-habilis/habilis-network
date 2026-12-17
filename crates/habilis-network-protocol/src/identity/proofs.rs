@@ -46,3 +46,19 @@ fn lower_hex_refuses_a_wrong_length() {
         "a text that is not 64 bytes is no key"
     );
 }
+
+/// The decimal text of any run counter is at most 20 digits, so the wire text of a proof (64 hex
+/// digits of key, the run, 128 of signature, and 2 separators) never passes `MAX_TEXT_LEN`.
+#[kani::proof]
+#[kani::unwind(23)]
+fn the_run_of_a_proof_fits_its_wire_text_bound() {
+    let run: u64 = kani::any();
+
+    let digits = run.to_string().len();
+
+    assert!(
+        64 + digits + 128 + 2 <= identity::IdentityProof::MAX_TEXT_LEN,
+        "a proof with any run fits the bound that decode enforces"
+    );
+    kani::cover!(digits == 20, "a run of 20 digits is reachable");
+}
