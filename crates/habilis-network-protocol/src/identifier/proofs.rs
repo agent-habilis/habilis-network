@@ -27,15 +27,29 @@ fn a_nickname_forbids_exactly_the_mesh_name_set_and_the_path_separators() {
     kani::cover!(!nickname, "an ordinary scalar is allowed");
 }
 
-/// The display reserved scalars, the bidi controls and every ASCII control are forbidden in both
-/// kinds of name, and a plain ASCII letter or digit never is.
+/// The display reserved scalars, the 12 bidi controls, every ASCII control and the space are
+/// forbidden in both kinds of name; a plain ASCII letter or digit never is, and neither are the emoji
+/// joiners ZWNJ and ZWJ, which the bidi set leaves out.
 #[kani::proof]
 fn the_unsafe_scalars_are_forbidden_and_letters_are_not() {
     let scalar: char = kani::any();
 
     if matches!(
         scalar,
-        '<' | '>' | '#' | '\u{202E}' | '\u{200E}' | '\u{2066}' | '\u{061C}'
+        '<' | '>'
+            | '#'
+            | '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'
+            | '\u{202B}'
+            | '\u{202C}'
+            | '\u{202D}'
+            | '\u{202E}'
+            | '\u{2066}'
+            | '\u{2067}'
+            | '\u{2068}'
+            | '\u{2069}'
     ) || scalar.is_ascii_control()
         || scalar == ' '
     {
@@ -50,41 +64,56 @@ fn the_unsafe_scalars_are_forbidden_and_letters_are_not() {
             "a letter or a digit is allowed"
         );
     }
+    assert!(
+        !identifier::is_forbidden('\u{200C}') && !identifier::is_forbidden('\u{200D}'),
+        "ZWNJ and ZWJ are allowed, emoji sequences need them"
+    );
 }
 
-/// The refusal of an identifier of up to two scalars: none for one or two clean scalars, a length
-/// for the empty text, and a charset for a forbidden scalar. The length is checked first.
+/// The refusal of an identifier of up to 34 scalars, whose first and last are symbolic and whose
+/// middle is plain: none for 1 to 32 clean scalars, a length refusal outside the bounds, and the
+/// length wins over a forbidden scalar.
 #[kani::proof]
-#[kani::unwind(4)]
-fn a_short_identifier_is_refused_by_length_then_by_charset() {
-    let scalars: [char; 2] = [kani::any(), kani::any()];
-    let count: usize = kani::any_where(|count: &usize| *count <= scalars.len());
-    let chars = scalars[..count].iter().copied();
+#[kani::unwind(36)]
+fn an_identifier_is_refused_by_length_before_charset() {
+    let first: char = kani::any();
+    let last: char = kani::any();
+    let count: usize = kani::any_where(|count: &usize| *count <= 34);
+    let chars = (0..count).map(|at| {
+        if at == 0 {
+            first
+        } else if at + 1 == count {
+            last
+        } else {
+            'a'
+        }
+    });
 
     let refused = identifier::refusal(chars, identifier::is_forbidden);
 
-    let forbidden = scalars[..count]
-        .iter()
-        .any(|scalar| identifier::is_forbidden(*scalar));
-    match refused {
-        Some(identifier::Refusal::Length(length)) => {
-            assert_eq!(count, 0, "only the empty text is out of the length bounds");
-            assert_eq!(length, count, "the length refusal reports the count");
-        }
-        Some(identifier::Refusal::Charset) => {
-            assert!(
-                count >= 1 && forbidden,
-                "a charset refusal names a forbidden scalar"
-            );
-        }
-        None => {
-            assert!(
-                count >= 1 && !forbidden,
-                "an accepted text is not empty and clean"
-            );
-        }
+    let forbidden = count >= 1
+        && (identifier::is_forbidden(first) || (count >= 2 && identifier::is_forbidden(last)));
+    if count == 0 || count > identifier::MAX_CHARS {
+        assert!(
+            matches!(refused, Some(identifier::Refusal::Length(length)) if length == count),
+            "a count outside 1..=32 is a length refusal, whatever the scalars"
+        );
+    } else if forbidden {
+        assert!(
+            matches!(refused, Some(identifier::Refusal::Charset)),
+            "a forbidden scalar inside the bounds is a charset refusal"
+        );
+    } else {
+        assert!(refused.is_none(), "1 to 32 clean scalars are accepted");
     }
-    kani::cover!(refused.is_none(), "an accepted identifier is reachable");
+    kani::cover!(count == 32 && refused.is_none(), "32 scalars are accepted");
+    kani::cover!(
+        count == 33 && forbidden && matches!(refused, Some(identifier::Refusal::Length(33))),
+        "length wins over a forbidden scalar"
+    );
     kani::cover!(count == 0, "the empty text is reachable");
-    kani::cover!(forbidden, "a forbidden scalar is reachable");
+    kani::cover!(
+        matches!(refused, Some(identifier::Refusal::Charset)),
+        "a charset refusal is reachable"
+    );
 }
