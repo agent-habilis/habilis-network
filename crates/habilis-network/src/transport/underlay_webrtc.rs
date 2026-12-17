@@ -61,6 +61,27 @@ mod tests {
         }
     }
 
+    /// A neighbor listed twice takes one place of the room, not two: the cap goes to different peers.
+    #[test]
+    fn a_neighbor_listed_twice_takes_one_place_of_the_room() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (low, high) = ordered();
+        let other = (3..=250)
+            .map(id)
+            .find(|candidate| low < *candidate && *candidate != high)
+            .expect("an id above the low one");
+        let (first, second) = if high < other {
+            (high, other)
+        } else {
+            (other, high)
+        };
+        assert_eq!(
+            plan::plan(low, &[first, first, second], &[first, second], &[], 2).dial,
+            [first, second],
+            "the room of two goes to two different peers"
+        );
+    }
+
     #[test]
     fn the_lower_id_dials_a_wanted_neighbor_with_no_session() {
         let _guard = ::habilis_network_test_tracing::init();

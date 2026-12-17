@@ -44,8 +44,10 @@ pub(crate) fn plan(
     let mut dial: Vec<EndpointId> = fresh
         .filter(|peer| local < *peer && !held.contains(peer))
         .collect();
-    // Sorted, so that a cap that bites picks the same peers on each run.
+    // Sorted, so that a cap that bites picks the same peers on each run, and without a repeat, so that a
+    // neighbor listed twice does not take two places of the room.
     dial.sort_unstable();
+    dial.dedup();
     dial.truncate(room);
     let unkept = held.iter().copied();
     let detach: Vec<EndpointId> = unkept.filter(|peer| !kept.contains(peer)).collect();
