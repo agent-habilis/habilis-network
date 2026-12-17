@@ -71,10 +71,11 @@ impl Epoch {
         self.0
     }
 
-    /// The match after this one.
+    /// The match after this one. The last match is followed by itself, so no epoch read off the wire
+    /// can overflow this.
     #[must_use]
     pub fn next(self) -> Self {
-        Self(self.0 + 1)
+        Self(self.0.saturating_add(1))
     }
 }
 
@@ -313,6 +314,43 @@ pub struct StartedMatch {
     pub local_handle: PlayerHandle,
 }
 
+/// A match as it is proposed: the epoch, the tie-breaker and the roster.
+#[derive(Debug, Clone, Copy)]
+struct Proposal<'players, Key> {
+    epoch: Epoch,
+    session_id: SessionId,
+    players: &'players [Key],
+}
+
+impl<Key: Ord> Proposal<'_, Key> {
+    /// This proposal's position in the roster of `me`, when `me` takes it up over the `held` one.
+    ///
+    /// A proposal is taken up when it is a real match (counted from epoch 1, with a roster of at
+    /// least two keys, sorted and with no key twice, because the position is the handle), `me` is
+    /// in it, and it outranks the held one. The rank is the epoch, and between proposals of one
+    /// epoch the lower session id, and between those of one session id the lower roster, so the
+    /// rank is a total order and every peer that sees the same proposals settles on the same one in
+    /// whatever order they arrive.
+    fn accepted_by(&self, me: &Key, held: Option<&Self>) -> Option<usize> {
+        let canonical = self.players.windows(2).all(|pair| pair[0] < pair[1]);
+        if self.epoch == Epoch::ZERO || self.players.len() < 2 || !canonical {
+            return None;
+        }
+        let handle = self.players.iter().position(|key| key == me)?;
+        match held {
+            Some(current) if !self.outranks(current) => None,
+            Some(_) | None => Some(handle),
+        }
+    }
+
+    /// Whether this proposal retires `other`.
+    fn outranks(&self, other: &Self) -> bool {
+        self.epoch > other.epoch
+            || (self.epoch == other.epoch
+                && (self.session_id, self.players) < (other.session_id, other.players))
+    }
+}
+
 /// One peer we have heard from.
 #[derive(Debug, Clone)]
 struct Presence {
@@ -472,26 +510,20 @@ impl Lobby {
     /// proposing the same epoch at once. Every peer applies both rules to
     /// the same proposals, so they converge without a round trip.
     fn adopt(&mut self, epoch: Epoch, session_id: SessionId, players: Vec<AuthorKey>) {
-        if !players.contains(&self.my_pubkey) {
-            // A match between other people.
-            return;
-        }
-        if epoch < self.epoch {
-            return;
-        }
-        if let Some(current) = &self.started
-            && epoch == self.epoch
-            && current.session_id <= session_id
-        {
-            return;
-        }
-        let Some(local_handle) = players
-            .iter()
-            .position(|key| *key == self.my_pubkey)
-            .map(PlayerHandle::new)
-        else {
+        let held = self.started.as_ref().map(|current| Proposal {
+            epoch: current.epoch,
+            session_id: current.session_id,
+            players: &current.players,
+        });
+        let proposal = Proposal {
+            epoch,
+            session_id,
+            players: &players,
+        };
+        let Some(local_handle) = proposal.accepted_by(&self.my_pubkey, held.as_ref()) else {
             return;
         };
+        let local_handle = PlayerHandle::new(local_handle);
         // A replacement at the *same* epoch is the tie-break resolving a
         // proposal race, and it is the one transition a consumer can miss:
         // it changes the agreed session id without changing the epoch, so a
@@ -579,6 +611,9 @@ fn session_id_for(players: &[AuthorKey], proposer: &AuthorKey, epoch: Epoch) -> 
     eat(&epoch.get().to_le_bytes());
     SessionId(hash)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -1046,6 +1081,88 @@ mod tests {
             alice.started(),
             Some(&current),
             "an epoch-1 packet arriving after epoch 2 must be ignored"
+        );
+    }
+
+    fn start(epoch: u64, session: u64, players: &[u8]) -> String {
+        raw(&LobbyMessage::Start {
+            epoch: Epoch::new(epoch),
+            session_id: SessionId::new(session),
+            players: players.iter().copied().map(key).collect(),
+        })
+    }
+
+    fn lobby_of(me: u8) -> Lobby {
+        Lobby::new(key(me), nick("me"))
+    }
+
+    #[test]
+    fn a_start_with_epoch_zero_is_not_a_match() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+
+        lobby.on_message(&key(2), &start(0, 5, &[1, 2]), Tick::new(0));
+
+        assert!(lobby.started().is_none(), "matches count from 1");
+    }
+
+    #[test]
+    fn a_start_with_one_player_is_not_a_match() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+
+        lobby.on_message(&key(2), &start(1, 5, &[1]), Tick::new(0));
+
+        assert!(lobby.started().is_none(), "a match needs two players");
+    }
+
+    #[test]
+    fn a_start_with_a_repeated_or_unsorted_roster_is_not_a_match() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut repeated = lobby_of(1);
+        let mut unsorted = lobby_of(1);
+
+        repeated.on_message(&key(2), &start(1, 5, &[1, 1]), Tick::new(0));
+        unsorted.on_message(&key(2), &start(1, 5, &[2, 1]), Tick::new(0));
+
+        assert!(repeated.started().is_none(), "one key is one player");
+        assert!(
+            unsorted.started().is_none(),
+            "the roster is sorted, because the position is the handle"
+        );
+    }
+
+    #[test]
+    fn a_proposal_after_the_last_epoch_is_a_proposal_not_an_overflow() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+        lobby.on_message(&key(2), &start(u64::MAX, 5, &[1, 2]), Tick::new(0));
+        lobby.on_message(
+            &key(2),
+            &raw(&LobbyMessage::Present { nick: nick("two") }),
+            Tick::new(0),
+        );
+
+        let proposal = lobby.propose();
+
+        assert!(proposal.is_ok(), "two players are present");
+    }
+
+    #[test]
+    fn two_proposals_with_one_epoch_and_one_session_id_settle_on_one_roster_in_either_order() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut first, mut second) = (lobby_of(1), lobby_of(1));
+
+        first.on_message(&key(2), &start(1, 7, &[1, 2]), Tick::new(0));
+        first.on_message(&key(3), &start(1, 7, &[1, 3]), Tick::new(0));
+        second.on_message(&key(3), &start(1, 7, &[1, 3]), Tick::new(0));
+        second.on_message(&key(2), &start(1, 7, &[1, 2]), Tick::new(0));
+
+        let first_roster = first.started().map(|current| current.players.clone());
+        let second_roster = second.started().map(|current| current.players.clone());
+        assert_eq!(
+            first_roster, second_roster,
+            "the order the proposals arrive in does not decide the roster"
         );
     }
 }
