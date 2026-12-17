@@ -16,6 +16,7 @@ mod logs;
 pub(crate) mod membership_update;
 mod observed;
 mod presence_event;
+mod run_step;
 pub(crate) use logs::{log_leaving, log_ready};
 pub(crate) use observed::{Observed, observe};
 pub(crate) use presence_event::{

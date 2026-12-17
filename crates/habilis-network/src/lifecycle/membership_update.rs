@@ -6,6 +6,7 @@
 
 use crate::daemon::state::{EventLoopState, LiveRun};
 use crate::lifecycle::heartbeat;
+use crate::lifecycle::run_step::RunStep;
 use crate::protocol::{AuthorKey, MessageKind, PresenceSubtype, UnixSecs, Verified};
 use crate::util::clock::Instant;
 use crate::util::tuning::{self, ALIVE_INTERVAL};
@@ -129,7 +130,7 @@ pub(crate) fn step_back_spacing() -> Duration {
 /// a live peer sends a frame every alive interval, so three intervals leave room for one lost
 /// frame. A relay that re-sends old frames of a dead peer one by one, minutes apart, never keeps
 /// a run alive.
-fn step_back_window() -> Duration {
+pub(super) fn step_back_window() -> Duration {
     ALIVE_INTERVAL * 3
 }
 
@@ -264,7 +265,7 @@ fn compute_for_proving(
 
 /// How far the stamps of a run may drift from our clock, from one counted frame to the next. The
 /// stamps are whole seconds and a frame can wait in a queue, so a live peer is a few seconds off.
-const RUN_PACE_TOLERANCE: Duration = Duration::from_secs(5);
+pub(super) const RUN_PACE_TOLERANCE: Duration = Duration::from_secs(5);
 
 /// Count a live frame that is stamped before our join. Say whether its sender is sending now. One such frame looks
 /// like backlog. A run does not: [`STEP_BACK_FRAMES`] frames of one key, each arriving
@@ -305,24 +306,19 @@ fn advance_run(
         return false;
     };
     let waited = now.duration_since(run.at);
-    if waited > step_back_window() {
-        *run = start;
-        return false;
+    match RunStep::of(run.last.as_secs(), timestamp.as_secs(), waited) {
+        RunStep::Restart => {
+            *run = start;
+            false
+        }
+        RunStep::Hold => run.count >= STEP_BACK_FRAMES,
+        RunStep::Advance => {
+            run.last = timestamp;
+            run.at = now;
+            run.count = RunStep::grown(run.count);
+            run.count >= STEP_BACK_FRAMES
+        }
     }
-    if waited < step_back_spacing() {
-        return run.count >= STEP_BACK_FRAMES;
-    }
-    let advanced = timestamp.as_secs().saturating_sub(run.last.as_secs());
-    let waited_secs: i64 = i64::try_from(waited.as_secs()).unwrap_or(i64::MAX);
-    let at_our_pace = advanced.abs_diff(waited_secs) <= RUN_PACE_TOLERANCE.as_secs();
-    if advanced < i64::try_from(step_back_spacing().as_secs()).unwrap_or(i64::MAX) || !at_our_pace {
-        *run = start;
-        return false;
-    }
-    run.last = timestamp;
-    run.at = now;
-    run.count = run.count.saturating_add(1).min(STEP_BACK_FRAMES);
-    run.count >= STEP_BACK_FRAMES
 }
 
 /// [`compute_for`] for the receive path, which may also complete a step back (see
