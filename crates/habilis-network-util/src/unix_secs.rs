@@ -63,6 +63,22 @@ impl UnixSecs {
     /// `now + ttl`. Rounding the start down instead (the whole second of now, plus `ttl` in whole
     /// seconds) gives up to a second less: a deadline of one second set at `x.999` would pass one
     /// millisecond later.
+    ///
+    /// # Examples
+    ///
+    /// A deadline one second out is a whole second after now, at most two away.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use habilis_network_util::unix_secs::UnixSecs;
+    ///
+    /// let before = UnixSecs::now();
+    /// let deadline = UnixSecs::deadline_after(Duration::from_secs(1));
+    /// let after = UnixSecs::now();
+    /// assert!(deadline > before, "at least the ttl from now");
+    /// assert!(deadline <= after + Duration::from_secs(2), "less than a second past the ttl");
+    /// ```
     #[must_use]
     pub fn deadline_after(ttl: Duration) -> Self {
         let since_epoch = SystemTime::now()

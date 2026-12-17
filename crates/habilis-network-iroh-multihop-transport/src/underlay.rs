@@ -1634,7 +1634,10 @@ mod tests {
                 .expect("writers mutex poisoned");
             writers.get(&to.hop.underlay_id).map(mpsc::Sender::capacity)
         };
-        let held = free_places == Some(super::WRITER_QUEUE);
+        // Held: the writer took the cell from its queue, and its bytes are still charged. A cell that
+        // went out, or was dropped at once, frees its bytes before the close and proves nothing.
+        let held = free_places == Some(super::WRITER_QUEUE)
+            && from.forwarder.pool.queued_bytes.load(Ordering::Relaxed) > 0;
         if held {
             to.forwarder.underlay.close().await;
             let deadline = std_Instant::now() + Duration::from_secs(8);
@@ -2397,7 +2400,8 @@ mod tests {
         use habilis_network_iroh_transport_util::{Rung, block_rung};
 
         let _guard = ::habilis_network_test_tracing::init();
-        let local: EndpointId = SecretKey::from_bytes(&[41; 32]).public();
+        // A seed no node of another test uses: the block tables are shared by the tests of the process.
+        let local: EndpointId = SecretKey::from_bytes(&[146; 32]).public();
         let relay: iroh::RelayUrl = "http://127.0.0.1:1".parse().expect("relay url");
         let ip: SocketAddr = "127.0.0.1:2".parse().expect("ip addr");
         let paths = || {

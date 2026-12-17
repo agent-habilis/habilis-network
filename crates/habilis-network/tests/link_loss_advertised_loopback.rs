@@ -255,7 +255,12 @@ async fn cut_ip_between(first: &Member, second: &Member) {
 
 /// For each direction of the link between bob and carol, the time from the moment its end holds
 /// the hop stuck until the graph of alice drops it.
-async fn advertised_after_stuck() -> [Duration; 2] {
+///
+/// `None` when the run does not measure the stuck hop: the link left the graph of alice before its hop
+/// was stuck, or the gossip link of the pair went down (the gossip watcher closes a link that stays on
+/// the relay after `PROBE_DEADLINE`, 15 s, before the hops are stuck at 20 s, on a slow host). The
+/// caller runs the mesh again then.
+async fn advertised_after_stuck() -> Option<[Duration; 2]> {
     let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
     let list = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop];
     let alice = Member::create("alice", &relay, list).await;
@@ -291,12 +296,21 @@ async fn advertised_after_stuck() -> [Duration; 2] {
     cut_ip_between(&bob, &carol).await;
     let cut_at = Instant::now();
     // Traffic each way starts the writer of each end toward the other now, so both hops wait from
-    // the cut and become stuck at the deadline.
-    bob.send("carol", "after the cut").await;
-    carol.send("bob", "after the cut").await;
+    // the cut and become stuck at the deadline. Both at once: a send to a peer with no path waits
+    // for its dial, and two in a row would spend most of the time before the hops are stuck.
+    tokio::join!(
+        bob.send("carol", "after the cut"),
+        carol.send("bob", "after the cut")
+    );
 
     let ends = [(&bob, bob_id, carol_id), (&carol, carol_id, bob_id)];
-    let mut directions = [Direction::default(), Direction::default()];
+    // The graph of alice held both directions right before the deny and the cut.
+    let held_at_cut = || Direction {
+        held_before_stuck: true,
+        ..Direction::default()
+    };
+    let mut directions = [held_at_cut(), held_at_cut()];
+    let mut applies = true;
     while directions
         .iter()
         .any(|direction| direction.advertised_after().is_none())
@@ -313,10 +327,7 @@ async fn advertised_after_stuck() -> [Duration; 2] {
                 if end.holds_stuck(to).await {
                     // The link must have been in the graph at the poll before the stuck one, or a
                     // drop before the hop was stuck (a neighbor down) would read as a drop at once.
-                    assert!(
-                        direction.held_before_stuck,
-                        "the link left the graph of alice before its hop was stuck: the measure does not apply"
-                    );
+                    applies &= direction.held_before_stuck;
                     direction.stuck_at = Some(now);
                 } else {
                     direction.held_before_stuck = held;
@@ -352,26 +363,42 @@ async fn advertised_after_stuck() -> [Duration; 2] {
     // its end only when its hop is stuck, so every drop measured above came from the stuck hop, and not
     // from a neighbor down that fell between two polls.
     let downs = neighbor_events_between("down", bob_id, carol_id);
-    assert!(
-        downs.is_empty(),
-        "the gossip link of bob and carol went down during the measure, so a drop may not come from the stuck hop: {downs:?}"
-    );
+    if !downs.is_empty() {
+        eprintln!("NOT APPLICABLE the gossip link of bob and carol went down: {downs:?}");
+        applies = false;
+    }
+    if !applies {
+        eprintln!("NOT APPLICABLE a link left the graph of alice before its hop was stuck");
+    }
     for member in [alice, bob, carol] {
         let _ = member.membership.node.leave().await;
     }
-    after
+    applies.then_some(after)
 }
+
+/// How many times the mesh runs before the test gives up on a run that measures the stuck hop.
+const TRIES: usize = 3;
 
 #[test]
 fn a_stuck_hop_leaves_the_graph_of_the_others_soon_after() {
     // The log of the gossip target is kept, to read every neighbor down of the pair.
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::gossip=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        for advertised in advertised_after_stuck().await {
-            assert!(
-                advertised <= ADVERTISE_MARGIN,
-                "a stuck hop stayed in the graph of alice for {advertised:?}, more than {ADVERTISE_MARGIN:?}"
-            );
+        habilis_network_test_tracing::allow_warn(STUCK_TARGET, STUCK_TEXT);
+        for _ in 0..TRIES {
+            let Some(measured) = advertised_after_stuck().await else {
+                continue;
+            };
+            for advertised in measured {
+                assert!(
+                    advertised <= ADVERTISE_MARGIN,
+                    "a stuck hop stayed in the graph of alice for {advertised:?}, more than {ADVERTISE_MARGIN:?}"
+                );
+            }
+            return;
         }
+        panic!(
+            "no run of {TRIES} measured the stuck hop: each lost the gossip link of the pair or the link early"
+        );
     });
 }
