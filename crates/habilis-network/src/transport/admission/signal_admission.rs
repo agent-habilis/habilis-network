@@ -273,11 +273,7 @@ impl SignalAdmission {
             // the table keeps the hub as a shared trait object
             inner.hub = Some(Arc::new(handle.clone()));
         }
-        let slot = inner.slot(peer);
-        slot.round = Some(Round::Admitted);
-        slot.epoch = slot.epoch.next();
-        slot.outgoing = outgoing;
-        let epoch = slot.epoch;
+        let epoch = inner.slot(peer).begin(outgoing);
         drop(inner);
         Ok(AdmissionGuard {
             admission: self.clone(),
@@ -327,11 +323,9 @@ impl SignalAdmission {
         else {
             return false;
         };
-        if let Some(Round::Running(abort)) = slot.round.take() {
+        if let Some(abort) = slot.end_round() {
             abort.abort();
         }
-        slot.epoch = slot.epoch.next();
-        slot.outgoing = false;
         true
     }
 
@@ -350,11 +344,9 @@ impl SignalAdmission {
         else {
             return false;
         };
-        if let Some(Round::Running(abort)) = slot.round.take() {
+        if let Some(abort) = slot.end_round() {
             abort.abort();
         }
-        slot.epoch = slot.epoch.next();
-        slot.outgoing = false;
         drop(inner);
         tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "cancelled the signalling round of a peer whose holder changed");
         self.freed.notify_one();
@@ -371,14 +363,12 @@ impl SignalAdmission {
     /// its task was recorded has its task aborted here.
     pub(crate) fn track(&self, peer: EndpointId, epoch: RoundEpoch, abort: AbortHandle) {
         let mut inner = self.lock();
-        let found = inner
-            .slots
-            .get_mut(&peer)
-            .filter(|slot| slot.epoch.holds(epoch));
-        let round = found.and_then(|slot| slot.round.as_mut());
-        match round {
-            Some(round) => *round = Round::Running(abort),
-            None => abort.abort(),
+        let unrecorded = match inner.slots.get_mut(&peer) {
+            Some(slot) => slot.track(epoch, abort),
+            None => Some(abort),
+        };
+        if let Some(cancelled) = unrecorded {
+            cancelled.abort();
         }
     }
 
@@ -477,11 +467,10 @@ impl SignalAdmission {
     pub(crate) fn release(&self, peer: EndpointId, epoch: RoundEpoch) {
         let ended: bool = {
             let mut inner = self.lock();
-            let held = inner
+            inner
                 .slots
                 .get_mut(&peer)
-                .filter(|slot| slot.epoch.holds(epoch));
-            held.map(|slot| slot.round = None).is_some()
+                .is_some_and(|slot| slot.release(epoch))
         };
         if ended {
             self.freed.notify_one();
