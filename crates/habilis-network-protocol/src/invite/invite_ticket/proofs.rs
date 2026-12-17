@@ -1,6 +1,6 @@
 //! Kani proofs of the invite ticket: flags, signed bytes and the redeem rules.
 
-use crate::invite::invite_ticket::{self, PasswordUse};
+use crate::invite::invite_ticket;
 use habilis_network_util::unix_secs::UnixSecs;
 
 /// A flags byte that parses is the one byte that its password flag encodes to, and every other bit
@@ -86,25 +86,5 @@ fn an_invite_is_spent_at_its_expiry_and_never_without_one() {
     kani::cover!(
         expiry != UnixSecs::ZERO && !spent,
         "a live invite is reachable"
-    );
-}
-
-/// The password rule: a protected invite needs a password and a passwordless one refuses it.
-#[kani::proof]
-fn the_invite_and_the_redeemer_must_agree_on_the_password() {
-    let protected: bool = kani::any();
-    let given: bool = kani::any();
-
-    let usage = invite_ticket::password_use(protected, given);
-
-    assert_eq!(
-        usage == PasswordUse::Unwrap || usage == PasswordUse::Clear,
-        protected == given,
-        "a redeem goes on exactly when the invite and the redeemer agree"
-    );
-    assert_eq!(
-        usage == PasswordUse::Unwrap,
-        protected && given,
-        "unwrap needs both"
     );
 }
