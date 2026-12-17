@@ -14,6 +14,7 @@ use iroh_base::Signature;
 use n0_future::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
+use crate::admission::{Admission, Standing};
 use crate::app_id::{AppId, UnderlayId};
 use crate::graph::{Graph, Link};
 use crate::hop_budget::HopBudget;
@@ -236,48 +237,43 @@ impl Topology {
             return false;
         }
         let behind_ms = wall_ms.saturating_sub(vector.seq);
-        if u128::from(behind_ms) > self.max_age.as_millis() {
-            if self.should_report_skew(now) {
-                tracing::warn!(
-                    origin = %vector.origin.fmt_short(),
-                    skew_secs = behind_ms / 1000,
-                    max_age_secs = self.max_age.as_secs(),
-                    "link-state refused: the sender's clock is behind ours by more than \
-                     the max age (or ours is ahead), so it is no hop and no destination \
-                     until the clocks agree"
-                );
-            }
+        let existing = self.vectors.get(&vector.origin);
+        let gone = self.tombstones.get(&vector.origin);
+        let standing = Standing {
+            seq: existing.map(|held| held.vector.seq),
+            same_content: existing.is_some_and(|held| {
+                held.vector.underlay == vector.underlay && held.vector.links == vector.links
+            }),
+            gone_seq: gone.map(|tombstone| tombstone.seq),
+        };
+        let admission = Admission::of(vector.seq, behind_ms, self.max_age.as_millis(), standing);
+        if admission == Admission::TooOld && self.should_report_skew(now) {
+            tracing::warn!(
+                origin = %vector.origin.fmt_short(),
+                skew_secs = behind_ms / 1000,
+                max_age_secs = self.max_age.as_secs(),
+                "link-state refused: the sender's clock is behind ours by more than \
+                 the max age (or ours is ahead), so it is no hop and no destination \
+                 until the clocks agree"
+            );
+        }
+        if !admission.is_taken() {
             return false;
         }
-        if self
-            .tombstones
-            .get(&vector.origin)
-            .is_some_and(|gone| vector.seq <= gone.seq)
-        {
-            return false;
+        // A vector that only renews the one held (the same address and links, a newer seq) keeps its age
+        // fresh and changes no route: the generation stays, and the next hops cached for it stay.
+        self.tombstones.remove(&vector.origin);
+        if admission == Admission::Change {
+            self.generation += 1;
         }
-        match self.vectors.get(&vector.origin) {
-            Some(existing) if existing.vector.seq >= vector.seq => false,
-            existing => {
-                // A vector that only renews the one held (the same address and links, a newer seq) keeps its age
-                // fresh and changes no route: the generation stays, and the next hops cached for it stay.
-                let renewal = existing.is_some_and(|held| {
-                    held.vector.underlay == vector.underlay && held.vector.links == vector.links
-                });
-                self.tombstones.remove(&vector.origin);
-                if !renewal {
-                    self.generation += 1;
-                }
-                self.vectors.insert(
-                    vector.origin,
-                    Held {
-                        vector,
-                        received: now,
-                    },
-                );
-                true
-            }
-        }
+        self.vectors.insert(
+            vector.origin,
+            Held {
+                vector,
+                received: now,
+            },
+        );
+        true
     }
 
     /// Drop an origin's advertised links (e.g. when the peer leaves the mesh) and
@@ -478,6 +474,25 @@ mod tests {
     use iroh::{EndpointAddr, SecretKey};
 
     use crate::link_metric;
+
+    /// A clock that reads earlier than the last report (a browser clock, or a test that passes a time out of
+    /// order) does not panic: the report is held back, as inside the max age.
+    #[test]
+    fn a_skew_report_with_an_earlier_clock_does_not_panic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let later = Instant::now() + Duration::from_secs(10);
+        let earlier = Instant::now();
+        let mut topology = Topology::with_max_age(Duration::from_secs(45));
+
+        assert!(
+            topology.should_report_skew(later),
+            "the first report goes out"
+        );
+        assert!(
+            !topology.should_report_skew(earlier),
+            "a time before the last report is inside the max age"
+        );
+    }
     fn eid(seed: u8) -> AppId {
         AppId::new(SecretKey::from_bytes(&[seed; 32]).public())
     }

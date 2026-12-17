@@ -55,6 +55,7 @@
 
 use iroh::protocol;
 use tokio::sync::mpsc;
+mod admission;
 mod app_id;
 mod cell;
 mod cell_fate;
