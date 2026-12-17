@@ -7,11 +7,11 @@ use tokio::sync::mpsc;
 use crate::lookup::{ProbeAnswer, TransportHandles, await_close, build_endpoint};
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
-use crate::util::tuning::{RECLAIM_WINDOW, RENDEZVOUS_CLOSE, heal_interval};
+use crate::util::tuning::{RECLAIM_WINDOW, RENDEZVOUS_CLOSE, RENDEZVOUS_PROBE, heal_interval};
 
 use super::{RendezvousParams, rung_answer, rung_is_busy, rung_probes_are_blind};
 
-use n0_future::task;
+use n0_future::{task, time};
 use std::mem;
 #[cfg(test)]
 use std::time::Duration;
@@ -436,10 +436,21 @@ impl RungWatch {
                 .await
                 .ok()
             };
+            let asked = Instant::now();
             let answer = match &prober {
                 Some(prober) => rung_answer(prober, id, port).await,
                 None => ProbeAnswer::NoAnswer,
             };
+            // Silence is read once the probe has given up, never sooner: a probe that could not
+            // dial (blind, no endpoint, a dial that failed at once) waits out the rest of that
+            // time, so that a walk that asks a silent rung again does not ask in a loop.
+            if answer == ProbeAnswer::NoAnswer {
+                time::sleep(
+                    RENDEZVOUS_PROBE
+                        .saturating_sub(Instant::now().saturating_duration_since(asked)),
+                )
+                .await;
+            }
             // The report goes before the close: closing an endpoint that dialed a silent rung
             // takes about 3 s, and the silence of a rung is timed from the arrival of the report.
             // A closed channel means the loop is gone: the report is stale.
