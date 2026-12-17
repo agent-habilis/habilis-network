@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::tuning::{NODE_LEAVE, ROUTER_SHUTDOWN, Tuning, node_leave_for, relay_times};
+use crate::tuning::{self, NODE_LEAVE, ROUTER_SHUTDOWN, Tuning};
 
 /// Every relay time has a floor of one millisecond, and the cap of the backoff is never under the
 /// return probe interval, for any override.
@@ -15,7 +15,7 @@ fn the_relay_times_keep_their_floors_for_any_override() {
     tuning.relay_reprobe_backoff_max = any_span();
     tuning.relay_home_settle = any_span();
 
-    let times = relay_times(&tuning);
+    let times = tuning::relay_times(&tuning);
 
     let floor = Duration::from_millis(1);
     assert!(
@@ -43,7 +43,7 @@ fn the_relay_times_keep_their_floors_for_any_override() {
 fn the_leave_wait_covers_the_router_shutdown() {
     let router = any_span();
 
-    let wait = node_leave_for(router);
+    let wait = tuning::node_leave_for(router);
 
     assert!(wait >= NODE_LEAVE, "the leave wait is at least the default");
     assert!(

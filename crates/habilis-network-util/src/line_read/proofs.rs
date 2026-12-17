@@ -1,6 +1,6 @@
 //! Kani proofs of the bounded line framing.
 
-use crate::line_read::{absorb, would_overflow};
+use crate::line_read;
 
 /// The buffer never holds more than `max` bytes, and a piece that does not fit leaves it as it was.
 #[kani::proof]
@@ -13,7 +13,7 @@ fn an_overflowing_piece_leaves_the_buffer_untouched() {
     let piece_len: usize = kani::any_where(|length: &usize| *length <= 4);
     let mut buffer = held[..held_len].to_vec();
 
-    let overflowed = would_overflow(&mut buffer, &piece[..piece_len], max);
+    let overflowed = line_read::would_overflow(&mut buffer, &piece[..piece_len], max);
 
     assert_eq!(
         overflowed,
@@ -33,6 +33,16 @@ fn an_overflowing_piece_leaves_the_buffer_untouched() {
             held_len + piece_len,
             "a piece that fits is kept whole"
         );
+        assert_eq!(
+            buffer[..held_len],
+            held[..held_len],
+            "what was held stays where it was"
+        );
+        assert_eq!(
+            buffer[held_len..],
+            piece[..piece_len],
+            "the appended bytes are the piece"
+        );
     }
     kani::cover!(overflowed, "a piece overflows");
     kani::cover!(!overflowed && piece_len > 0, "a piece fits");
@@ -49,11 +59,11 @@ fn the_framing_does_not_depend_on_where_the_chunks_split() {
     let mut buffer: Vec<u8> = Vec::new();
     let mut overflow = false;
 
-    let first = absorb(&mut buffer, &mut overflow, &bytes[..split], max);
+    let first = line_read::absorb(&mut buffer, &mut overflow, &bytes[..split], max);
     let mut consumed = first.consumed;
     let mut ended = first.line_ended;
     if !ended {
-        let second = absorb(&mut buffer, &mut overflow, &bytes[split..], max);
+        let second = line_read::absorb(&mut buffer, &mut overflow, &bytes[split..], max);
         consumed = split + second.consumed;
         ended = second.line_ended;
     }
@@ -78,6 +88,21 @@ fn the_framing_does_not_depend_on_where_the_chunks_split() {
                 bytes[..end],
                 "a kept line is the bytes before the newline"
             );
+        }
+    }
+    if !ended {
+        assert_eq!(
+            consumed,
+            bytes.len(),
+            "with no newline every byte is consumed"
+        );
+        assert_eq!(
+            overflow,
+            bytes.len() > max,
+            "the open line is dropped exactly when it is over the cap so far"
+        );
+        if !overflow {
+            assert_eq!(buffer, bytes, "an open line that fits is kept whole");
         }
     }
     kani::cover!(

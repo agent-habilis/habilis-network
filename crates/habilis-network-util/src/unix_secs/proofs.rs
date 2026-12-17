@@ -74,12 +74,24 @@ fn a_deadline_is_the_first_whole_second_at_or_after_the_exact_time() {
 
     let deadline = UnixSecs::first_second_at_or_after(since_epoch);
 
-    let exact_ceiling = i128::from(secs) + i128::from(nanos > 0);
-    assert_eq!(
-        i128::from(deadline.as_secs()),
-        exact_ceiling.min(i128::from(i64::MAX)),
-        "the deadline rounds the time up to a whole second, and stops at the top of the range"
-    );
+    let deadline_secs =
+        u64::try_from(deadline.as_secs()).expect("a deadline is not before the epoch");
+    if secs < i64::MAX.unsigned_abs() {
+        assert!(
+            Duration::from_secs(deadline_secs) >= since_epoch,
+            "the deadline is not before the time"
+        );
+        assert!(
+            deadline_secs == 0 || Duration::from_secs(deadline_secs - 1) < since_epoch,
+            "no earlier whole second is at or after the time"
+        );
+    } else {
+        assert_eq!(
+            deadline.as_secs(),
+            i64::MAX,
+            "a time at the top of the range stops at the top of it"
+        );
+    }
     kani::cover!(nanos > 0 && secs < 100, "a fraction rounds up");
     kani::cover!(nanos == 0, "a whole second stays");
 }
