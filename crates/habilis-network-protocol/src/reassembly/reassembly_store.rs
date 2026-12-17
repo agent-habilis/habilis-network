@@ -97,13 +97,13 @@ pub struct ReassemblyStore {
 impl ReassemblyStore {
     /// Buffer one shard; when it completes its group, synthesize and return
     /// the logical message and free the group's budget. The caller keys
-    /// surfacing-once separately (`reassembled_groups`). A message with no shard header,
-    /// is dropped: a `Verified` shard always has its author key.
+    /// surfacing-once separately (`reassembled_groups`). A message with no shard header, or one whose
+    /// total or index is out of bounds, is dropped: a `Verified` shard always has its author key.
     ///
     /// # Panics
     /// Never: the group that just completed is by construction still stored.
     pub fn ingest(&mut self, shard_msg: &Verified, now: Instant) -> ShardIngest {
-        let Some(shard) = shard_msg.shard.as_ref() else {
+        let Some(shard) = shard_msg.shard.as_ref().filter(|shard| shard.in_bounds()) else {
             return ShardIngest::Dropped;
         };
         let key: GroupKey = (shard_msg.key(), shard.group.clone());

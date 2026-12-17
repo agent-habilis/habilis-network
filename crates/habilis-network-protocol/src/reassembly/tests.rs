@@ -955,3 +955,36 @@ fn a_small_group_that_lost_a_shard_completes_from_its_repair_ticket() {
         "the re-served shard completes the small group"
     );
 }
+
+/// A shard whose index is not below its total never fills a slot: two such shards must not complete
+/// a group of two whose slot 1 never arrived.
+#[test]
+fn shards_past_the_total_do_not_complete_a_group() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut store = ReassemblyStore::default();
+    let now = Instant::now();
+    let first = shard_msg("a", "author", Shard::new(group_a(), 2));
+    let second = shard_msg("b", "author", Shard::new(group_a(), 2).index(5));
+    let _ = ingest(&mut store, &first, now);
+    let outcome = ingest(&mut store, &second, now);
+    assert!(
+        matches!(outcome, ShardIngest::Dropped),
+        "slots 0 and 5 of a group of two completed it, slot 1 missing: {outcome:?}"
+    );
+}
+
+/// A header past the tripwire of `MAX_SHARD_TOTAL`, or below two, is refused at ingest too.
+#[test]
+fn a_total_outside_the_bounds_is_dropped_at_ingest() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut store = ReassemblyStore::default();
+    let now = Instant::now();
+    for total in [0, 1, habilis_network_util::consts::MAX_SHARD_TOTAL + 1] {
+        let shard = shard_msg("a", "author", Shard::new(group_a(), total));
+        let outcome = ingest(&mut store, &shard, now);
+        assert!(
+            matches!(outcome, ShardIngest::Dropped),
+            "a total of {total} was buffered: {outcome:?}"
+        );
+    }
+}

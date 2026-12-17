@@ -120,6 +120,20 @@ impl Shard {
     }
 }
 
+/// Whether `total` is a count of shards that a sender can produce: two at least, `MAX_SHARD_TOTAL`
+/// at most.
+pub(crate) fn total_in_bounds(total: u32) -> bool {
+    (2..=MAX_SHARD_TOTAL).contains(&total)
+}
+
+impl Shard {
+    /// Whether the header is one that the receiver's `Deserialize` accepts: the total is in bounds
+    /// and the index is below it. The fields are public, so a header built by hand can break this.
+    pub(crate) fn in_bounds(&self) -> bool {
+        total_in_bounds(self.total) && self.index < self.total
+    }
+}
+
 impl<'de> Deserialize<'de> for Shard {
     fn deserialize<Decoder>(deserializer: Decoder) -> Result<Self, Decoder::Error>
     where
@@ -136,7 +150,7 @@ impl<'de> Deserialize<'de> for Shard {
         // A single message never carries `shard` (the sender only splits when a
         // body won't fit), so the smallest real `total` is 2; the upper bound
         // rejects a header no budget-respecting sender can produce.
-        if raw.total < 2 || raw.total > MAX_SHARD_TOTAL {
+        if !total_in_bounds(raw.total) {
             return Err(Error::custom("shard total out of range"));
         }
         if raw.index >= raw.total {
