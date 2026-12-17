@@ -14,7 +14,7 @@ interface Koffi {
     unload(): void
   }
   struct(name: string, fields: Record<string, string>): unknown
-  decode(pointer: unknown, type: string): unknown
+  decode(pointer: unknown, type: string, len?: number): unknown
   types: Record<string, unknown>
 }
 
@@ -120,7 +120,9 @@ export async function loadWithKoffi(path: string): Promise<NativeLibrary> {
 
   return {
     call,
-    readCString: (pointer) => koffi.decode(pointer, 'char *') as string,
+    // The pointer is the string itself: read its chars up to the NUL. `'char *'` would
+    // read a pointer stored at this address, the first bytes of the string, and follow it.
+    readCString: (pointer) => koffi.decode(pointer, 'char', -1) as string,
     isNull: (pointer) => pointer === null || pointer === 0,
     open: (opts: WireOpts) =>
       openFn({
