@@ -73,7 +73,7 @@ pub(crate) trait DistanceMap<Node> {
 
 impl<Node: Eq + Hash> DistanceMap<Node> for HashMap<Node, LinkMetric> {
     fn get(&self, node: &Node) -> Option<LinkMetric> {
-        self.get(node).copied()
+        HashMap::get(self, node).copied()
     }
 
     fn insert(&mut self, node: Node, distance: LinkMetric) {
@@ -82,7 +82,7 @@ impl<Node: Eq + Hash> DistanceMap<Node> for HashMap<Node, LinkMetric> {
 }
 
 /// The rounds of the bounded search over `edges` as `(from, to, cost)`. `best` holds the destination at
-/// zero when the search starts and `scratch` is an empty map of the same kind. The core knows nothing of
+/// zero when the search starts and `next` is an empty map of the same kind. The core knows nothing of
 /// `AppId` or `HashMap`, so a proof runs it on small integers and an array.
 fn bounded_distances<Node, Map>(
     links: u8,
@@ -184,7 +184,7 @@ mod tests {
         );
     }
 
-    /// Two usable links whose costs add past `u32::MAX` give no distance: a sum that saturates is the unusable
+    /// Two usable links whose costs reach `u32::MAX` give no distance: a sum that saturates is the unusable
     /// cost, and a node that only the unusable cost reaches is absent, as with `insert_link`.
     /// The counterexample that Kani found: costs `u32::MAX - 2` and 4.
     #[test]
