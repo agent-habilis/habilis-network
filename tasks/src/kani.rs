@@ -6,7 +6,7 @@
 
 use std::error;
 use std::io::{BufRead as _, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use xshell::{Shell, cmd};
 
@@ -50,7 +50,7 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
     }
     let packages: Vec<&str> = crates.iter().flat_map(|name| ["-p", name]).collect();
     output::status("Proving", &crates.join(", "));
-    let output = stream_kani(sh, &packages, extra)?;
+    let (output, status) = stream_kani(sh, &packages, extra)?;
     let vacuous = VacuousCover::in_output(&output);
     for cover in &vacuous {
         output::failure(
@@ -60,6 +60,13 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
                 cover.harness, cover.description, cover.status
             ),
         );
+    }
+    if !status.success() {
+        return Err(format!(
+            "cargo kani failed: {status}; {} cover finding(s) above",
+            vacuous.len()
+        )
+        .into());
     }
     if !vacuous.is_empty() {
         return Err(format!(
@@ -71,12 +78,13 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
     Ok(())
 }
 
-/// Run `cargo kani` with the stdout streamed as it comes and kept: the vacuity guard reads it afterwards.
+/// Run `cargo kani` with the stdout streamed as it comes and kept, and its exit status: the vacuity guard reads
+/// the output even when a harness failed, so one run reports both.
 fn stream_kani(
     sh: &Shell,
     packages: &[&str],
     extra: &[String],
-) -> Result<String, Box<dyn error::Error>> {
+) -> Result<(String, ExitStatus), Box<dyn error::Error>> {
     let mut child = Command::new("cargo")
         .arg("kani")
         .args(packages)
@@ -94,10 +102,7 @@ fn stream_kani(
         }
     }
     let status = child.wait()?;
-    if !status.success() {
-        return Err(format!("cargo kani failed: {status}").into());
-    }
-    Ok(kept)
+    Ok((kept, status))
 }
 
 /// The proof crates that `packages` keeps: all of them when it names none.

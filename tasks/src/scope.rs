@@ -26,7 +26,7 @@ pub(crate) struct Scope {
     ///
     /// The diff is the one against the merge base with `origin/main`, plus the staged, unstaged
     /// and untracked files. A change at the workspace root (`Cargo.toml`, `Cargo.lock`,
-    /// `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`) or under `tasks/` selects
+    /// `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`, `.github/workflows/ci.yml`) or under `tasks/` selects
     /// the whole workspace. A diff that touches no crate runs nothing.
     #[arg(long, conflicts_with = "packages")]
     changed: bool,
