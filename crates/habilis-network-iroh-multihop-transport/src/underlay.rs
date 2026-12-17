@@ -745,6 +745,7 @@ mod tests {
     use crate::app_id::{AppId, UnderlayId};
     use crate::cell::{Cell, MAX_CELL_HOPS};
     use crate::destination::Destination;
+    use crate::hop_budget::HopBudget;
     use crate::next_hop::NextHop;
     use crate::test_support;
     use crate::topology::{LinkVector, Topology};
@@ -1056,11 +1057,12 @@ mod tests {
         });
     }
 
-    /// 9c. A loop ends at the limit. Three nodes whose tables form a ring (each believes that the next one reaches `destination`)
-    /// pass one cell round and round: it is forwarded 8 times at most, one node counts a `hop_limit`, and nothing is
-    /// delivered.
+    /// 9c. A loop ends within the limit. Three nodes whose tables form a ring (each believes that the next one
+    /// reaches `destination` in one more link) pass one cell round and round. Each node looks only at paths that the
+    /// forwards left can finish, so the node that holds the cell with one forward left finds no neighbor that is the
+    /// destination: the cell is forwarded 7 times, dropped as `no_next_hop`, and nothing is delivered.
     #[test]
-    fn a_cell_in_a_ring_of_tables_is_forwarded_eight_times_and_then_dropped() {
+    fn a_cell_in_a_ring_of_tables_is_dropped_when_no_path_fits_its_forwards_left() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (first, second, third) = (
                 loopback_node(11, Duration::from_secs(20)).await,
@@ -1107,19 +1109,24 @@ mod tests {
                 sum
             };
             let deadline = std_Instant::now() + Duration::from_secs(20);
-            while total(|counters| counters.hop_limit) == 0 && std_Instant::now() < deadline {
+            while total(|counters| counters.no_next_hop) == 0 && std_Instant::now() < deadline {
                 time::sleep(Duration::from_millis(50)).await;
             }
 
             assert_eq!(
-                total(|counters| counters.hop_limit),
+                total(|counters| counters.no_next_hop),
                 1,
-                "one node dropped the cell at the limit"
+                "the node with one forward left found no path that fits it"
+            );
+            assert_eq!(
+                total(|counters| counters.hop_limit),
+                0,
+                "no cell ran out of forwards"
             );
             assert_eq!(
                 total(|counters| counters.forwarded),
-                u64::from(MAX_CELL_HOPS),
-                "the cell was forwarded as many times as the limit allows, and no more"
+                u64::from(MAX_CELL_HOPS - 1),
+                "the cell was forwarded while a path fit its forwards left"
             );
             assert_eq!(
                 total(|counters| counters.delivered),
@@ -1868,14 +1875,14 @@ mod tests {
             learn_vector(&forwarder, 6, &underlay_of(6), &[(near.app_id, 1)]);
 
             assert_eq!(
-                forwarder.next_hop(near.app_id, None),
+                forwarder.next_hop(near.app_id, None, HopBudget::ORIGIN),
                 NextHop::Forward(far.app_id),
                 "the near neighbor has no vector, so the way through the far one is taken"
             );
 
             learn_vector(&forwarder, 5, &underlay_of(5), &[]);
             assert_eq!(
-                forwarder.next_hop(near.app_id, None),
+                forwarder.next_hop(near.app_id, None, HopBudget::ORIGIN),
                 NextHop::Forward(near.app_id),
                 "with its vector the near neighbor is the next hop"
             );

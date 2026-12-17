@@ -14,6 +14,7 @@ use n0_future::stream;
 
 use crate::app_id::AppId;
 use crate::destination::Destination;
+use crate::hop_budget::HopBudget;
 use crate::next_hop::NextHop;
 use crate::underlay::Forwarder;
 
@@ -43,7 +44,7 @@ impl AddressLookup for MultihopLookup {
 
     fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, Error>>> {
         let dst = AppId::new(endpoint_id);
-        let next = self.forwarder.next_hop(dst, None);
+        let next = self.forwarder.next_hop(dst, None, HopBudget::ORIGIN);
         let found = matches!(next, NextHop::Forward(_));
         tracing::debug!(target: "habilis_lookup", me = %self.self_id.fmt_short(), remote = %endpoint_id.fmt_short(), found, "multihop lookup");
         if !found {

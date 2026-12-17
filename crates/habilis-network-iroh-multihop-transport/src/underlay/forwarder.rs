@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, MAX_CELL_HOPS};
 use crate::destination::Destination;
+use crate::hop_budget::HopBudget;
 use crate::next_hop::NextHop;
 use crate::next_hop_cache::{CacheKey, NextHopCache};
 use crate::topology::Topology;
@@ -125,18 +126,18 @@ impl Forwarder {
     /// The generation of the refused set is read BEFORE the set. The pool changes the set under its lock and
     /// raises the generation after it, so a value can be kept under an older key than the set that it was made
     /// from, never under a newer one, and the next call then makes it again. Do not swap the two reads.
-    pub(crate) fn next_hop(&self, dst: AppId, from: Option<AppId>) -> NextHop {
+    pub(crate) fn next_hop(&self, dst: AppId, from: Option<AppId>, budget: HopBudget) -> NextHop {
         let topology = self.topology.read().expect("topology lock poisoned");
         let key = CacheKey {
             topology: topology.generation(),
             gate: self.pool.gate_generation(),
         };
         let mut cache = self.next_hops.lock().expect("next hop cache poisoned");
-        let kept: NextHop = cache.get_or_compute(key, dst, || {
+        let kept: NextHop = cache.get_or_compute(key, dst, budget, || {
             let (stuck, waiting) = self.pool.gate_sets();
             let stuck: HashSet<AppId> = stuck.into_iter().collect();
             let waiting: HashSet<AppId> = waiting.into_iter().collect();
-            topology.next_hop(self.self_app_id, dst, &stuck, &waiting)
+            topology.next_hop(self.self_app_id, dst, &stuck, &waiting, budget)
         });
         kept.unless_from(from)
     }
@@ -146,7 +147,7 @@ impl Forwarder {
         if dst == self.self_app_id {
             return Err(NotSent::ToSelf);
         }
-        let NextHop::Forward(neighbor) = self.next_hop(dst, None) else {
+        let NextHop::Forward(neighbor) = self.next_hop(dst, None, HopBudget::ORIGIN) else {
             self.no_next_hop.fetch_add(1, Ordering::Relaxed);
             return Err(NotSent::NoNextHop);
         };
@@ -370,7 +371,7 @@ impl Forwarder {
             let topology = self.topology.read().expect("topology lock poisoned");
             topology.app_id_of(from)
         };
-        match self.next_hop(cell.dst, from_app) {
+        match self.next_hop(cell.dst, from_app, HopBudget::relayed(cell.hops_left)) {
             NextHop::Forward(neighbor) => {
                 self.forwarded.fetch_add(1, Ordering::Relaxed);
                 self.enqueue(neighbor, cell.forwarded());

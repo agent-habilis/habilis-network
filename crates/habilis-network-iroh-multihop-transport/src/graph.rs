@@ -1,10 +1,9 @@
 //! The link-state graph as a metric-weighted directed graph, assembled from
 //! peers' gossiped link-vectors, and the distances over it: the cost of the
-//! shortest path from each node to one destination (Dijkstra over the reversed
-//! links). A node uses them to pick the next hop of a cell from its own table.
+//! cheapest path of at most a given number of links from each node to one
+//! destination. A node uses them to pick the next hop of a cell from its own table.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 
 use crate::app_id::AppId;
 use crate::link_metric::LinkMetric;
@@ -40,34 +39,33 @@ impl Graph {
         self.adj.get(&node).map_or(&[], Vec::as_slice)
     }
 
-    /// For each node that can reach `dst`, the total cost of its shortest path to `dst` (the cost of `dst`
-    /// itself is zero). One Dijkstra over the reversed links, so a node that no path leaves toward `dst` is
-    /// absent. A directed link `a -> b` makes `a` reach `dst` only when `b` does.
-    pub(crate) fn distances_to(&self, dst: AppId) -> HashMap<AppId, LinkMetric> {
-        let mut reversed: HashMap<AppId, Vec<(AppId, LinkMetric)>> = HashMap::new();
-        for (from, edges) in &self.adj {
-            for (to, cost) in edges {
-                reversed.entry(*to).or_default().push((*from, *cost));
-            }
-        }
+    /// For each node that can reach `dst` in at most `links` links, the total cost of its cheapest such
+    /// path (the cost of `dst` itself is zero). A node that no such path leaves toward `dst` is absent.
+    /// A directed link `a -> b` makes `a` reach `dst` only when `b` does.
+    ///
+    /// The bound is the point: a cell crosses a limited number of links, and the cheapest path with no
+    /// bound can be longer than that, so a cell that took it would be dropped on the way although a
+    /// shorter path exists. Bellman-Ford in `links` rounds: round `k` holds the cheapest path of at
+    /// most `k` links, for a cost of `links` times the number of links of the graph.
+    pub(crate) fn distances_within(&self, dst: AppId, links: u8) -> HashMap<AppId, LinkMetric> {
         let mut best: HashMap<AppId, LinkMetric> = HashMap::from([(dst, LinkMetric::ZERO)]);
-        let mut heap: BinaryHeap<Reverse<(LinkMetric, AppId)>> = BinaryHeap::new();
-        heap.push(Reverse((LinkMetric::ZERO, dst)));
-        while let Some(Reverse((cost, node))) = heap.pop() {
-            // Skip a stale heap entry superseded by a cheaper relaxation.
-            if best.get(&node).is_some_and(|known| *known < cost) {
-                continue;
-            }
-            let Some(incoming) = reversed.get(&node) else {
-                continue;
-            };
-            for (from, weight) in incoming {
-                let through = cost.add(*weight);
-                if best.get(from).is_none_or(|known| through < *known) {
-                    best.insert(*from, through);
-                    heap.push(Reverse((through, *from)));
+        for _ in 0..links {
+            let mut next = best.clone();
+            for (from, edges) in &self.adj {
+                for (to, cost) in edges {
+                    let Some(rest) = best.get(to) else {
+                        continue;
+                    };
+                    let through = cost.add(*rest);
+                    if next.get(from).is_none_or(|known| through < *known) {
+                        next.insert(*from, through);
+                    }
                 }
             }
+            if next == best {
+                break;
+            }
+            best = next;
         }
         best
     }
@@ -80,6 +78,9 @@ mod tests {
     use crate::app_id::AppId;
 
     use super::{Graph, Link, LinkMetric};
+
+    /// A bound that the small graphs of these tests never reach.
+    const ANY: u8 = 16;
 
     fn eid(seed: u8) -> AppId {
         AppId::new(SecretKey::from_bytes(&[seed; 32]).public())
@@ -112,7 +113,7 @@ mod tests {
         link(&mut graph, na, nc, 1);
         link(&mut graph, nc, nd, 1);
 
-        let distances = graph.distances_to(nd);
+        let distances = graph.distances_within(nd, ANY);
 
         assert_eq!(
             distances.get(&nd),
@@ -152,8 +153,8 @@ mod tests {
             });
         }
 
-        let toward_end = graph.distances_to(nc);
-        let toward_start = graph.distances_to(na);
+        let toward_end = graph.distances_within(nc, ANY);
+        let toward_start = graph.distances_within(na, ANY);
 
         assert_eq!(
             toward_end.get(&na),
@@ -187,11 +188,11 @@ mod tests {
         });
 
         assert!(
-            !graph.distances_to(nb).contains_key(&na),
+            !graph.distances_within(nb, ANY).contains_key(&na),
             "the unusable link gives no distance"
         );
         assert_eq!(
-            graph.distances_to(na).get(&nb),
+            graph.distances_within(na, ANY).get(&nb),
             Some(&LinkMetric::new(4)),
             "the usable link gives its cost"
         );
@@ -203,6 +204,36 @@ mod tests {
         assert!(
             graph.links_of(na).is_empty(),
             "the unusable link is not listed"
+        );
+    }
+
+    /// A path of more links than the bound is not a path: a node reaches the destination only by a
+    /// way within the bound, even a dearer one, and not at all when no way fits.
+    #[test]
+    fn a_path_of_more_links_than_the_bound_is_not_a_path() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb, nc, nd, ne) = (eid(1), eid(2), eid(3), eid(4), eid(5));
+        let mut graph = Graph::default();
+        // na - nb - nc - nd - ne costs 4 in 4 links; na - ne costs 50 in 1 link.
+        link(&mut graph, na, nb, 1);
+        link(&mut graph, nb, nc, 1);
+        link(&mut graph, nc, nd, 1);
+        link(&mut graph, nd, ne, 1);
+        link(&mut graph, na, ne, 50);
+        assert_eq!(
+            graph.distances_within(ne, 4).get(&na),
+            Some(&LinkMetric::new(4)),
+            "four links fit: the cheap long way"
+        );
+        assert_eq!(
+            graph.distances_within(ne, 3).get(&na),
+            Some(&LinkMetric::new(50)),
+            "three links do not: the dear direct way"
+        );
+        assert_eq!(
+            graph.distances_within(nd, 0).get(&na),
+            None,
+            "no link: only the destination reaches itself"
         );
     }
 }

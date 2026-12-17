@@ -60,6 +60,7 @@ mod cell;
 mod destination;
 mod graph;
 mod handle_error;
+mod hop_budget;
 mod link_estimate;
 mod link_metric;
 mod multihop_ladder;
@@ -121,6 +122,7 @@ pub use link_metric::LinkMetric;
 pub use topology::{LinkVector, Topology, TopologyEdge, TopologyView};
 
 use crate::destination::Destination;
+use crate::hop_budget::HopBudget;
 use crate::multihop_ladder::MultihopLadder;
 use crate::multihop_lookup::MultihopLookup;
 use crate::multihop_transport::{MultihopTransport, Shared};
@@ -460,7 +462,7 @@ impl MultihopHandle {
     /// If the routing-table lock is poisoned by a panic in another thread.
     #[must_use]
     pub fn next_hop_of(&self, dst: AppId) -> Option<AppId> {
-        match self.inner.forwarder.next_hop(dst, None) {
+        match self.inner.forwarder.next_hop(dst, None, HopBudget::ORIGIN) {
             NextHop::Forward(neighbor) => Some(neighbor),
             NextHop::TurnedBack | NextHop::Unreachable => None,
         }
@@ -475,7 +477,13 @@ impl MultihopHandle {
     #[must_use]
     pub fn has_route_in_table(&self, dst: AppId) -> bool {
         let topology = self.inner.topology.read().expect("topology lock poisoned");
-        let next = topology.next_hop(self.inner.self_id, dst, &HashSet::new(), &HashSet::new());
+        let next = topology.next_hop(
+            self.inner.self_id,
+            dst,
+            &HashSet::new(),
+            &HashSet::new(),
+            HopBudget::ORIGIN,
+        );
         matches!(next, NextHop::Forward(_))
     }
 
@@ -841,6 +849,7 @@ mod tests {
     };
     use crate::cell::Cell;
     use crate::destination::Destination;
+    use crate::hop_budget::HopBudget;
     use crate::link_estimate::UNKNOWN_PART;
     use crate::next_hop::NextHop;
     use crate::test_support;
@@ -1645,7 +1654,12 @@ mod tests {
                     (dst, _),
                 ],
             ) = handle_with_two_routes().await;
-            let next = |from: Option<AppId>| handle.inner.forwarder.next_hop(dst, from);
+            let next = |from: Option<AppId>| {
+                handle
+                    .inner
+                    .forwarder
+                    .next_hop(dst, from, HopBudget::ORIGIN)
+            };
 
             assert_eq!(next(None), NextHop::Forward(short), "the shorter way");
             assert_eq!(

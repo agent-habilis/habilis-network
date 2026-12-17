@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_id::{AppId, UnderlayId};
 use crate::graph::{Graph, Link};
+use crate::hop_budget::HopBudget;
 use crate::link_metric::LinkMetric;
 use crate::next_hop;
 use crate::next_hop::NextHop;
@@ -338,14 +339,19 @@ impl Topology {
 
     /// The next hop of a cell at `node` for `dst`, from the vectors that we hold, with the hops that are stuck
     /// removed and the hops in wait behind the others: see [`next_hop::next_hop`]. No cell came from anywhere
-    /// here (`from` is applied by the caller).
+    /// here (`from` is applied by the caller). Only a path of at most `budget` links counts: the link to the
+    /// neighbor, and at most one fewer from it.
     pub(crate) fn next_hop(
         &self,
         node: AppId,
         dst: AppId,
         stuck: &HashSet<AppId>,
         waiting: &HashSet<AppId>,
+        budget: HopBudget,
     ) -> NextHop {
+        let Some(beyond) = budget.links().checked_sub(1) else {
+            return NextHop::Unreachable;
+        };
         let graph = self.graph();
         // A neighbor with no vector has no underlay address: this node cannot dial it, so it is no candidate
         // until its vector is here.
@@ -354,7 +360,7 @@ impl Topology {
         let dialable: Vec<(AppId, LinkMetric)> = known.copied().collect();
         next_hop::next_hop(
             &dialable,
-            &graph.distances_to(dst),
+            &graph.distances_within(dst, beyond),
             next_hop::GateView { waiting, stuck },
             None,
         )
@@ -455,10 +461,12 @@ pub struct TopologyEdge {
 mod tests {
     use n0_future::time::{Duration, Instant};
 
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use super::{LinkVector, Topology};
     use crate::app_id::{AppId, UnderlayId};
+    use crate::cell::MAX_CELL_HOPS;
+    use crate::hop_budget::HopBudget;
     use crate::next_hop::NextHop;
     use iroh::{EndpointAddr, SecretKey};
 
@@ -664,7 +672,7 @@ mod tests {
             "no edge of the crashed peer is left"
         );
         assert_eq!(
-            store.next_hop(na, nb, &HashSet::new(), &HashSet::new()),
+            store.next_hop(na, nb, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Unreachable,
             "its underlay is gone too, so it is no next hop"
         );
@@ -850,17 +858,17 @@ mod tests {
         ingest(&mut store, vector(nd, 1, &[]));
         let none = HashSet::new();
         assert_eq!(
-            store.next_hop(na, nd, &none, &HashSet::new()),
+            store.next_hop(na, nd, &none, &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nb),
             "na reaches nd through nb"
         );
         assert_eq!(
-            store.next_hop(nb, nd, &none, &HashSet::new()),
+            store.next_hop(nb, nd, &none, &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nc),
             "nb reaches nd through nc"
         );
         assert_eq!(
-            store.next_hop(nc, nd, &none, &HashSet::new()),
+            store.next_hop(nc, nd, &none, &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nd),
             "nc is next to nd"
         );
@@ -915,14 +923,14 @@ mod tests {
         ingest(&mut store, vector(nb, 1, &[(nc, 1)]));
         // nc never advertised its own vector, so its underlay addr is unknown.
         assert_eq!(
-            store.next_hop(na, nc, &HashSet::new(), &HashSet::new()),
+            store.next_hop(na, nc, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nb),
             "the destination needs no vector: nb is a neighbor with one"
         );
         let mut alone = Topology::default();
         ingest(&mut alone, vector(na, 1, &[(nb, 1)]));
         assert_eq!(
-            alone.next_hop(na, nb, &HashSet::new(), &HashSet::new()),
+            alone.next_hop(na, nb, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Unreachable,
             "a neighbor with no vector cannot be dialed, so it is no next hop"
         );
@@ -938,7 +946,7 @@ mod tests {
         ingest(&mut store, vector(nc, 1, &[(nd, 1)]));
         ingest(&mut store, vector(nd, 1, &[]));
         assert_eq!(
-            store.next_hop(na, nd, &HashSet::new(), &HashSet::new()),
+            store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nd),
             "the cheaper direct hop wins over the chain"
         );
@@ -957,16 +965,24 @@ mod tests {
         ingest(&mut store, vector(nd, 1, &[]));
 
         assert_eq!(
-            store.next_hop(na, nd, &HashSet::new(), &HashSet::new()),
+            store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nx),
             "control: with nothing refused the direct neighbor is the best"
         );
         assert_eq!(
-            store.next_hop(na, nd, &HashSet::from([nx]), &HashSet::new()),
+            store.next_hop(
+                na,
+                nd,
+                &HashSet::from([nx]),
+                &HashSet::new(),
+                HopBudget::ORIGIN
+            ),
             NextHop::Forward(nh),
             "a refused x is no next hop of a, and it is still on the way of h"
         );
-        let distances = store.graph().distances_to(nd);
+        let distances = store
+            .graph()
+            .distances_within(nd, HopBudget::ORIGIN.links());
         assert_eq!(
             distances.get(&nh).map(|cost| cost.get()),
             Some(2),
@@ -984,13 +1000,19 @@ mod tests {
         ingest(&mut store, vector(nb, 1, &[(nd, 1)]));
         ingest(&mut store, vector(nc, 1, &[(nd, 1)]));
         ingest(&mut store, vector(nd, 1, &[]));
-        let first = store.next_hop(na, nd, &HashSet::new(), &HashSet::new());
+        let first = store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN);
         let NextHop::Forward(arm) = first else {
             panic!("a way exists: {first:?}");
         };
         let other = if arm == nb { nc } else { nb };
         assert_eq!(
-            store.next_hop(na, nd, &HashSet::from([arm]), &HashSet::new()),
+            store.next_hop(
+                na,
+                nd,
+                &HashSet::from([arm]),
+                &HashSet::new(),
+                HopBudget::ORIGIN
+            ),
             NextHop::Forward(other),
             "the other arm of the diamond takes over"
         );
@@ -1006,7 +1028,13 @@ mod tests {
 
     /// The neighbor that `src` picks as the next hop of a cell for `dst`, with no neighbor refused.
     fn first_hop(store: &Topology, src: AppId, dst: AppId) -> Option<AppId> {
-        match store.next_hop(src, dst, &HashSet::new(), &HashSet::new()) {
+        match store.next_hop(
+            src,
+            dst,
+            &HashSet::new(),
+            &HashSet::new(),
+            HopBudget::ORIGIN,
+        ) {
             NextHop::Forward(neighbor) => Some(neighbor),
             NextHop::TurnedBack | NextHop::Unreachable => None,
         }
@@ -1014,7 +1042,9 @@ mod tests {
 
     /// The cost of the cheapest path from `src` to `dst`.
     fn best_cost(store: &Topology, src: AppId, dst: AppId) -> Option<u32> {
-        let distances = store.graph().distances_to(dst);
+        let distances = store
+            .graph()
+            .distances_within(dst, HopBudget::ORIGIN.links());
         distances.get(&src).map(|cost| cost.get())
     }
 
@@ -1053,7 +1083,13 @@ mod tests {
             "the best cost is the native path's cost"
         );
         assert_eq!(
-            store.next_hop(src, dst, &HashSet::from([n1]), &HashSet::new()),
+            store.next_hop(
+                src,
+                dst,
+                &HashSet::from([n1]),
+                &HashSet::new(),
+                HopBudget::ORIGIN
+            ),
             NextHop::Forward(tab),
             "the browser way is still a way: it takes over when the native neighbor is refused"
         );
@@ -1166,6 +1202,88 @@ mod tests {
         assert!(
             ingest(&mut store, vector(tab, 1, &[(dst, BROWSER_COST)])),
             "a changed browser cost is refused"
+        );
+    }
+
+    /// Where a cell ends when every node on its way picks the next hop from the same table: `search` is the
+    /// budget each node searches with, given the forwards that the cell has left.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Walk {
+        /// Delivered after this many links.
+        Delivered(u8),
+        /// Dropped with no forward left, after this many links.
+        OutOfForwards(u8),
+        /// Dropped by a node that found no next hop, after this many links.
+        NoNextHop(u8),
+    }
+
+    /// The way of one cell, by the rules of the forwarder: the origin sends it with `MAX_CELL_HOPS` forwards
+    /// left, a relay that holds it with `hops_left` forwards searches within that many links and sends it on with
+    /// one fewer, and a relay that holds it with none drops it.
+    fn walk(store: &Topology, src: AppId, dst: AppId, search: impl Fn(u8) -> HopBudget) -> Walk {
+        let none = HashSet::new();
+        let (mut at, mut budget, mut links) = (src, HopBudget::ORIGIN, 0_u8);
+        // The forwards that the cell carries when it leaves `at`.
+        let mut hops_left = MAX_CELL_HOPS;
+        loop {
+            let NextHop::Forward(next) =
+                store.next_hop(at, dst, &none, &none, search(budget.links()))
+            else {
+                return Walk::NoNextHop(links);
+            };
+            links += 1;
+            if next == dst {
+                return Walk::Delivered(links);
+            }
+            if hops_left == 0 {
+                return Walk::OutOfForwards(links);
+            }
+            (at, budget) = (next, HopBudget::relayed(hops_left));
+            hops_left -= 1;
+        }
+    }
+
+    /// The route search keeps to the forwards a cell has: a cheap way of ten links and a dear way of two links lead
+    /// to the destination. A search with no bound takes the cheap way, and the cell runs out of forwards on it; the
+    /// bounded search takes the way that the cell can finish.
+    #[test]
+    fn a_cell_takes_the_cheapest_way_that_its_forwards_can_finish() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let src = eid(1);
+        let dst = eid(2);
+        let dear = eid(3);
+        let chain: Vec<AppId> = (10..19).map(eid).collect();
+        let mut store = Topology::default();
+        let mut way = vec![src];
+        way.extend(chain.iter().copied());
+        way.push(dst);
+        let mut links: HashMap<AppId, Vec<(AppId, u32)>> = HashMap::new();
+        for pair in way.windows(2) {
+            links.entry(pair[0]).or_default().push((pair[1], 5));
+        }
+        links.entry(src).or_default().push((dear, 500));
+        links.entry(dear).or_default().push((dst, 500));
+        links.entry(dst).or_default();
+        for (origin, out) in &links {
+            assert!(
+                ingest(&mut store, vector(*origin, 1, out.as_slice())),
+                "every vector of the mesh is accepted"
+            );
+        }
+        let unbounded = walk(&store, src, dst, |_| HopBudget::relayed(u8::MAX));
+        let bounded = walk(&store, src, dst, HopBudget::relayed);
+        eprintln!(
+            "MEASURE cheap_way_links=10 dear_way_links=2 unbounded={unbounded:?} bounded={bounded:?}"
+        );
+        assert_eq!(
+            unbounded,
+            Walk::OutOfForwards(MAX_CELL_HOPS + 1),
+            "with no bound the cell takes the ten links and runs out of forwards"
+        );
+        assert_eq!(
+            bounded,
+            Walk::Delivered(2),
+            "within the bound the cell takes the dear way and arrives"
         );
     }
 }

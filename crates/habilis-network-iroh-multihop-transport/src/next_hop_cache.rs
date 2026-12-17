@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::app_id::AppId;
+use crate::hop_budget::HopBudget;
 use crate::next_hop::NextHop;
 
 /// What a cached next hop was computed from: the generation of the topology, and the generation of the states of
@@ -13,27 +14,30 @@ pub(crate) struct CacheKey {
     pub(crate) gate: u64,
 }
 
-/// One map from destination to its next hop, valid for one [`CacheKey`]. A different key clears the map, so no
-/// entry of an older table is ever read.
+/// One map from destination and hop budget to the next hop, valid for one [`CacheKey`]. A different key clears
+/// the map, so no entry of an older table is ever read. The budget is part of the entry: a cell with fewer links
+/// left can need a shorter, dearer way than a cell that starts here.
 #[derive(Debug, Default)]
 pub(crate) struct NextHopCache {
     key: CacheKey,
-    hops: HashMap<AppId, NextHop>,
+    hops: HashMap<(AppId, HopBudget), NextHop>,
 }
 
 impl NextHopCache {
-    /// The next hop of `dst` for `key`: the cached one, or the one that `compute` gives, which is then kept.
+    /// The next hop of `dst` within `budget` for `key`: the cached one, or the one that `compute` gives, which is
+    /// then kept.
     pub(crate) fn get_or_compute(
         &mut self,
         key: CacheKey,
         dst: AppId,
+        budget: HopBudget,
         compute: impl FnOnce() -> NextHop,
     ) -> NextHop {
         if self.key != key {
             self.hops.clear();
             self.key = key;
         }
-        *self.hops.entry(dst).or_insert_with(compute)
+        *self.hops.entry((dst, budget)).or_insert_with(compute)
     }
 }
 
@@ -45,6 +49,7 @@ mod tests {
 
     use super::{CacheKey, NextHopCache};
     use crate::app_id::AppId;
+    use crate::hop_budget::HopBudget;
     use crate::next_hop::NextHop;
 
     fn id(seed: u8) -> AppId {
@@ -59,7 +64,7 @@ mod tests {
         answer: NextHop,
         calls: &Cell<u32>,
     ) -> NextHop {
-        cache.get_or_compute(key, dst, || {
+        cache.get_or_compute(key, dst, HopBudget::ORIGIN, || {
             calls.set(calls.get() + 1);
             answer
         })
