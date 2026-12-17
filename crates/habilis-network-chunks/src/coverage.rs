@@ -150,20 +150,27 @@ impl Coverage {
     /// # Errors
     /// [`ChunkError::Malformed`] when the bitmap is too short for the count it claims to cover.
     pub fn decode_bits(bits: &[u8], len: usize) -> Result<Self, ChunkError> {
-        let needed = len.div_ceil(8);
-        let Some(kept) = bits.get(..needed) else {
+        let Some(bits) = canonical_bits(bits, len) else {
             return Err(ChunkError::Malformed(format!(
-                "a coverage of {len} chunks needs {needed} bytes, got {}",
+                "a coverage of {len} chunks needs {} bytes, got {}",
+                len.div_ceil(8),
                 bits.len()
             )));
         };
-        let mut bits = kept.to_vec();
-        if let Some(last) = bits.last_mut() {
-            // The bits past `len` hold no chunk. Clearing them keeps one coverage one value for `Eq`.
-            *last &= u8::MAX >> (needed * 8 - len);
-        }
         Ok(Self { bits, len })
     }
+}
+
+/// The first `len.div_ceil(8)` bytes of `bits` with the bits past `len` cleared, or `None` when `bits`
+/// is shorter than that. The padding bits hold no chunk, and clearing them keeps one coverage one
+/// value for `Eq`.
+fn canonical_bits(bits: &[u8], len: usize) -> Option<Vec<u8>> {
+    let needed = len.div_ceil(8);
+    let mut kept = bits.get(..needed)?.to_vec();
+    if let Some(last) = kept.last_mut() {
+        *last &= u8::MAX >> (needed * 8 - len);
+    }
+    Some(kept)
 }
 
 /// What a caller knows about a file, independent of where its bytes live.
@@ -217,6 +224,9 @@ impl FileId {
         self.key == other.key && self.size == other.size && self.mtime == other.mtime
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
