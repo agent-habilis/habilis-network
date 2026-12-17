@@ -4,11 +4,18 @@
 //! build. The task is not part of `cargo task ci`: the gate must keep working on a machine with
 //! no CBMC, and the CI workflow has its own `kani` job.
 
+use std::error;
+use std::io::{BufRead as _, BufReader};
+use std::process::{Command, Stdio};
+
 use xshell::{Shell, cmd};
+
+mod vacuous_cover;
 
 use crate::TaskOutcome;
 use crate::scope::Scope;
 use crate::util::output;
+use vacuous_cover::VacuousCover;
 
 /// The crates with a `#[cfg(kani)]` proof module. A crate joins the list in the commit that
 /// brings its first proof.
@@ -40,10 +47,54 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
     }
     let packages: Vec<&str> = crates.iter().flat_map(|name| ["-p", name]).collect();
     output::status("Proving", &crates.join(", "));
-    cmd!(sh, "cargo kani {packages...} {extra...}")
-        .quiet()
-        .run()?;
+    let output = stream_kani(sh, &packages, extra)?;
+    let vacuous = VacuousCover::in_output(&output);
+    for cover in &vacuous {
+        output::failure(
+            "Vacuous",
+            &format!(
+                "{} · {} ({})",
+                cover.harness, cover.description, cover.status
+            ),
+        );
+    }
+    if !vacuous.is_empty() {
+        return Err(format!(
+            "{} cover(s) that no execution reaches: Kani exits 0 for them, so the harness proves nothing there",
+            vacuous.len()
+        )
+        .into());
+    }
     Ok(())
+}
+
+/// Run `cargo kani` with the stdout streamed as it comes and kept: the vacuity guard reads it afterwards.
+fn stream_kani(
+    sh: &Shell,
+    packages: &[&str],
+    extra: &[String],
+) -> Result<String, Box<dyn error::Error>> {
+    let mut child = Command::new("cargo")
+        .arg("kani")
+        .args(packages)
+        .args(extra)
+        .current_dir(sh.current_dir())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut kept = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines() {
+            let line = line?;
+            println!("{line}");
+            kept.push_str(&line);
+            kept.push('\n');
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(format!("cargo kani failed: {status}").into());
+    }
+    Ok(kept)
 }
 
 /// The proof crates that `packages` keeps: all of them when it names none.
