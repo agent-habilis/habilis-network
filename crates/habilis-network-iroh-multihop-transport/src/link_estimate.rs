@@ -11,6 +11,8 @@ use std::time::Duration;
 use iroh::endpoint::PathId;
 use n0_future::time::Instant;
 
+use crate::link_metric::LinkMetric;
+
 /// The floor of a link of a native node: the charge of one hop, as many milliseconds.
 pub const NATIVE_LINK_FLOOR: u32 = 5;
 
@@ -152,7 +154,11 @@ impl LinkEstimate {
 /// The cost of a link: the floor of the node that advertises it, plus the measured part, or
 /// [`UNKNOWN_PART`] when there is none.
 pub(crate) fn link_cost(floor: u32, measured: Option<u32>) -> u32 {
-    floor.saturating_add(measured.unwrap_or(UNKNOWN_PART))
+    // A finite floor stays a finite cost: the graph drops a link of the infinite cost.
+    let finite_max = LinkMetric::INFINITE.get() - 1;
+    floor
+        .saturating_add(measured.unwrap_or(UNKNOWN_PART))
+        .min(finite_max)
 }
 
 /// The cost to advertise: the one that went out, while `fresh` stays within the band of it (the
@@ -349,6 +355,11 @@ mod tests {
             link_cost(NATIVE_LINK_FLOOR, None),
             NATIVE_LINK_FLOOR + UNKNOWN_PART,
             "a link with no reading costs the unknown part"
+        );
+        assert_eq!(
+            link_cost(u32::MAX - 1, None),
+            u32::MAX - 1,
+            "a finite floor near the top stays finite"
         );
     }
 

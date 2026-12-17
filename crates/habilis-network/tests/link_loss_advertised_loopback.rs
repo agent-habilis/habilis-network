@@ -167,6 +167,8 @@ impl Member {
 struct Direction {
     stuck_at: Option<Instant>,
     gone_at: Option<Instant>,
+    /// Whether the graph of alice held the link at the last poll before the hop was stuck.
+    held_before_stuck: bool,
 }
 
 impl Direction {
@@ -259,15 +261,22 @@ async fn advertised_after_stuck() -> [Duration; 2] {
         );
         for (direction, (end, from, to)) in directions.iter_mut().zip(ends) {
             let now = Instant::now();
-            if direction.stuck_at.is_none() && end.holds_stuck(to).await {
-                direction.stuck_at = Some(now);
+            let held = alice.holds_link(from, to).await;
+            if direction.stuck_at.is_none() {
+                if end.holds_stuck(to).await {
+                    // The link must have been in the graph at the poll before the stuck one, or a
+                    // drop before the hop was stuck (a neighbor down) would read as a drop at once.
+                    assert!(
+                        direction.held_before_stuck,
+                        "the link left the graph of alice before its hop was stuck: the measure does not apply"
+                    );
+                    direction.stuck_at = Some(now);
+                } else {
+                    direction.held_before_stuck = held;
+                }
             }
-            // Only a drop after the hop is stuck counts: a drop before it (a neighbor down whose
-            // link grafts again) says nothing about the vector that the stuck hop sends.
-            if direction.stuck_at.is_some()
-                && direction.gone_at.is_none()
-                && !alice.holds_link(from, to).await
-            {
+            // Only a drop after the hop is stuck counts.
+            if direction.stuck_at.is_some() && direction.gone_at.is_none() && !held {
                 direction.gone_at = Some(now);
             }
         }

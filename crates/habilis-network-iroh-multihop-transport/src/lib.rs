@@ -577,8 +577,9 @@ impl MultihopHandle {
     /// for twice the age of a vector, so a link that went quiet keeps its cost for that long.
     ///
     /// With [`CostRefresh::Measure`] a cost moves only when the measure left the band of the cost
-    /// that went out, and the neighbors that are not named are forgotten. With
-    /// [`CostRefresh::Keep`] each link keeps the cost that went out.
+    /// that went out. With [`CostRefresh::Keep`] each link keeps the cost that went out. Nothing is
+    /// recorded here: the costs that went out are the ones of the last [`link_vector`](Self::link_vector),
+    /// so a vector that the pace holds back leaves them as they were.
     ///
     /// # Panics
     /// If the lock of the advertised costs is poisoned by a panic in another thread.
@@ -589,13 +590,12 @@ impl MultihopHandle {
     ) -> impl Iterator<Item = (AppId, u32)> {
         let floor = self.inner.config.link_cost;
         let max_age = self.inner.config.vector_max_age.saturating_mul(2);
-        let mut advertised = self
+        let advertised = self
             .inner
             .advertised
             .lock()
             .expect("advertised mutex poisoned");
         let mut costs = Vec::new();
-        let mut kept = HashMap::new();
         for neighbor in neighbors {
             let went_out = advertised.get(&neighbor).copied();
             let cost = if let (CostRefresh::Keep, Some(cost)) = (refresh, went_out) {
@@ -604,15 +604,10 @@ impl MultihopHandle {
                 let measured = self.inner.forwarder.measured_part(neighbor, max_age);
                 link_estimate::held_cost(went_out, link_estimate::link_cost(floor, measured))
             };
-            kept.insert(neighbor, cost);
             costs.push((neighbor, cost));
         }
-        match refresh {
-            CostRefresh::Measure => {
-                *advertised = kept;
-                self.inner.forwarder.prune_estimates(max_age);
-            }
-            CostRefresh::Keep => advertised.extend(kept),
+        if refresh == CostRefresh::Measure {
+            self.inner.forwarder.prune_estimates(max_age);
         }
         costs.into_iter()
     }
@@ -726,11 +721,21 @@ impl MultihopHandle {
     ///
     /// Its `seq` is the wall-clock time in milliseconds, kept strictly above the
     /// last one this handle made, so a restart with the same key never loses to
-    /// the vectors it sent before.
+    /// the vectors it sent before. Its links are the costs that went out, which
+    /// [`link_costs`](Self::link_costs) holds to.
+    ///
+    /// # Panics
+    /// If the lock of the advertised costs is poisoned by a panic in another thread.
     #[must_use]
     pub fn link_vector(&self, mut links: Vec<(AppId, u32)>) -> LinkVector {
         let stuck: Vec<_> = self.stuck_hops().collect();
         links.retain(|(neighbour, _)| !stuck.contains(neighbour));
+        let went_out: HashMap<AppId, u32> = links.iter().copied().collect();
+        *self
+            .inner
+            .advertised
+            .lock()
+            .expect("advertised mutex poisoned") = went_out;
         let now = topology::wall_clock_ms();
         let mut seq = now;
         // The closure can run again if another thread wins the exchange.
@@ -1524,8 +1529,10 @@ mod tests {
             )
             .expect("a handle");
             let peer = AppId::new(SecretKey::from_bytes(&[94; 32]).public());
+            // The cost of the link, in a vector that goes out.
             let cost = |refresh| {
                 let costs: Vec<(AppId, u32)> = handle.link_costs([peer], refresh).collect();
+                let _ = handle.link_vector(costs.clone());
                 costs[0].1
             };
             assert_eq!(
@@ -1560,10 +1567,22 @@ mod tests {
                 .inner
                 .forwarder
                 .set_rtt_for_test(peer, Duration::from_millis(90));
+            let held_back: Vec<(AppId, u32)> =
+                handle.link_costs([peer], CostRefresh::Measure).collect();
+            assert_eq!(
+                held_back[0].1,
+                NATIVE_LINK_FLOOR + 90,
+                "a measure out of the band moves it"
+            );
+            assert_eq!(
+                cost(CostRefresh::Keep),
+                NATIVE_LINK_FLOOR + 40,
+                "a vector that did not go out leaves the cost that went out"
+            );
             assert_eq!(
                 cost(CostRefresh::Measure),
                 NATIVE_LINK_FLOOR + 90,
-                "a measure out of the band moves it"
+                "the next vector that goes out takes the measure"
             );
             let _ = handle.remove_origin(peer);
             assert_eq!(

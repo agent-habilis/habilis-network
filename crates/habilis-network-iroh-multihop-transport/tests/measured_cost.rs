@@ -33,6 +33,8 @@ const DELAY: Duration = Duration::from_millis(75);
 const TICK: Duration = Duration::from_secs(2);
 /// How long each mode echoes.
 const RUN: Duration = Duration::from_secs(12);
+/// How long one echo may take: far more than the slow route's round trip.
+const ECHO_DEADLINE: Duration = Duration::from_secs(10);
 /// When the steady part of the run starts: the echoes after it give the steady round trip.
 const STEADY_FROM: Duration = RUN.saturating_sub(Duration::from_secs(4));
 /// The fixed cost of every link in the fixed mode: the floor of a native node and the unknown part,
@@ -190,15 +192,30 @@ fn app_links(links: &[(EndpointId, u32)]) -> Vec<(AppId, u32)> {
         .collect()
 }
 
-/// The time of one echo over `connection`.
+/// The time of one echo over `connection`. An echo that takes longer than `ECHO_DEADLINE` fails
+/// the test, so a stalled echo cannot hold the run past its end.
 async fn echo_time(connection: &Connection) -> Duration {
     let started = Instant::now();
-    let (mut send, mut recv) = connection.open_bi().await.expect("open bi stream");
-    send.write_all(b"ping").await.expect("write");
-    send.finish().expect("finish");
-    let echoed = recv.read_to_end(16).await.expect("read echo");
+    let echo = async {
+        let (mut send, mut recv) = connection.open_bi().await.expect("open bi stream");
+        send.write_all(b"ping").await.expect("write");
+        send.finish().expect("finish");
+        recv.read_to_end(16).await.expect("read echo")
+    };
+    let echoed = time::timeout(ECHO_DEADLINE, echo)
+        .await
+        .expect("an echo stalled past its deadline");
     assert_eq!(echoed, b"ping", "echo mismatch over multihop");
     started.elapsed()
+}
+
+/// The first hop of alice toward bob at the end of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstHop {
+    Slow,
+    Fast,
+    /// No route, or a hop that is neither relay: the run says nothing about the costs.
+    Other,
 }
 
 fn median(mut samples: Vec<Duration>) -> Duration {
@@ -208,7 +225,7 @@ fn median(mut samples: Vec<Duration>) -> Duration {
 
 /// One run of the mesh in `mode`: the first hop of alice at the end, and the median echo time of
 /// the steady part.
-async fn run(mode: Mode, seeds: [u8; 4]) -> (bool, Duration) {
+async fn run(mode: Mode, seeds: [u8; 4]) -> (FirstHop, Duration) {
     let [alice_secret, first, second, bob_secret] =
         seeds.map(|seed| SecretKey::from_bytes(&[seed; 32]));
     // The slow relay is the one with the lower app id: a tie of costs goes to it.
@@ -259,12 +276,13 @@ async fn run(mode: Mode, seeds: [u8; 4]) -> (bool, Duration) {
                 measured.collect()
             }
         };
-        let vector = node.handle.link_vector(links);
+        let vector = node.handle.link_vector(links.clone());
         for handle in [&node.handle, &slow, &fast, &bob.handle] {
             let _ = handle.feed_topology(vector.clone());
         }
+        links
     };
-    tick(&alice);
+    let mut fed = tick(&alice);
 
     let echo = Router::builder(bob.app.clone())
         .accept(ECHO_ALPN, Echo)
@@ -286,7 +304,7 @@ async fn run(mode: Mode, seeds: [u8; 4]) -> (bool, Duration) {
             steady.push(took);
         }
         if last_tick.elapsed() >= TICK {
-            tick(&alice);
+            fed = tick(&alice);
             last_tick = Instant::now();
         }
         let on_fast = alice.handle.next_hop_of(AppId::new(bob.id)) == Some(AppId::new(fast_id));
@@ -295,23 +313,25 @@ async fn run(mode: Mode, seeds: [u8; 4]) -> (bool, Duration) {
         }
         time::sleep(Duration::from_millis(100)).await;
     }
-    let first_hop = alice.handle.next_hop_of(AppId::new(bob.id));
-    let costs: Vec<(AppId, u32)> = alice
-        .handle
-        .link_costs(
-            [AppId::new(slow_id), AppId::new(fast_id)],
-            CostRefresh::Keep,
-        )
-        .collect();
-    let through_fast = first_hop == Some(AppId::new(fast_id));
+    let first_hop = match alice.handle.next_hop_of(AppId::new(bob.id)) {
+        Some(hop) if hop == AppId::new(slow_id) => FirstHop::Slow,
+        Some(hop) if hop == AppId::new(fast_id) => FirstHop::Fast,
+        _ => FirstHop::Other,
+    };
+    // The costs of the last vector that alice fed to the mesh, which the route was taken on.
+    let cost_of = |id: EndpointId| {
+        fed.iter()
+            .find(|(neighbor, _)| *neighbor == AppId::new(id))
+            .map_or(0, |(_, cost)| *cost)
+    };
     let steady_rtt = median(steady);
     let switched: String =
         switched_after.map_or_else(|| "never".to_owned(), |at| at.as_millis().to_string());
     let steady_ms = steady_rtt.as_secs_f64() * 1_000.0;
-    let hop = if through_fast { "fast" } else { "slow" };
     eprintln!(
-        "MEASURE mode={mode:?} first_hop={hop} steady_echo_ms={steady_ms:.1} switched_after_ms={switched} costs=slow:{} fast:{}",
-        costs[0].1, costs[1].1,
+        "MEASURE mode={mode:?} first_hop={first_hop:?} steady_echo_ms={steady_ms:.1} switched_after_ms={switched} costs=slow:{} fast:{}",
+        cost_of(slow_id),
+        cost_of(fast_id),
     );
 
     connection.close(0u32.into(), b"done");
@@ -322,21 +342,23 @@ async fn run(mode: Mode, seeds: [u8; 4]) -> (bool, Duration) {
     }
     slow.close().await;
     fast.close().await;
-    (through_fast, steady_rtt)
+    (first_hop, steady_rtt)
 }
 
 #[test]
 fn a_measured_cost_moves_the_route_off_a_slow_relay_that_a_fixed_cost_keeps() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        let (fixed_fast, fixed_rtt) = run(Mode::Fixed, [41, 42, 43, 44]).await;
-        let (measured_fast, measured_rtt) = run(Mode::Measured, [51, 52, 53, 54]).await;
-        assert!(
-            !fixed_fast,
+        let (fixed_hop, fixed_rtt) = run(Mode::Fixed, [41, 42, 43, 44]).await;
+        let (measured_hop, measured_rtt) = run(Mode::Measured, [51, 52, 53, 54]).await;
+        assert_eq!(
+            fixed_hop,
+            FirstHop::Slow,
             "with fixed costs the tie goes to the slow relay"
         );
-        assert!(
-            measured_fast,
+        assert_eq!(
+            measured_hop,
+            FirstHop::Fast,
             "with measured costs the route moves to the fast relay"
         );
         assert!(
