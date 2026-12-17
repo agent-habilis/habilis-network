@@ -383,6 +383,15 @@ The style scripts read proof files even though clippy never compiles them.
 - No glob import and no bare fn import. Import the type or the module.
 - No banned abbreviation (`idx`, `msg`, `buf`, `pos`, `prev`, `cfg`, `addr`, `ctx`, `rng`, `sig`, ...).
 - A harness with a loop carries `#[kani::unwind(N)]`.
+- A generic parameter has a CamelCase name of three letters or more (`Node`, `Peer`, `Time`), because `min_ident_chars` and `generic_name` refuse a single letter that is not one of the listed ones.
+- A doc sentence in `proofs.rs` starts with a capital letter (`doc-sentence`, D5).
+- Never put a `#[cfg(kani)]` item in `lib.rs` or a `mod.rs`: `module-layout` (O11) refuses a definition there. Only the declaration `#[cfg(kani)] mod proofs;` goes in the module that owns the proof.
+- A helper that both a proof and a test use sits under `#[cfg(any(test, kani))]`.
+- A commit that declares `mod proofs;` adds the file in the same commit, so every commit builds.
+- Kani 0.68 has a confirmed bug (model-checking/kani#5232, fixed by #5234, not in a release yet): `<`, `<=`, `>`, `>=` on a `bool`, and the same operators and `.min()` and `.max()` on a tuple that holds a `bool`, give an unconstrained result. In an `assert!` that is a false failure, and in a `kani::assume` or a `kani::cover!` it is silently unsound. Never use them in code that a harness runs or in `proofs.rs`. Use `u8::from(flag)` in a key, or `.cmp()`. `==`, `!=`, `&&`, `!` and a derived `Ord` on a named struct or enum are safe. Upgrade Kani and the toolchain together when a release carries #5234, and drop this rule.
+- Build a small symbolic array element by element (`[kani::any(), kani::any(), kani::any()]`): `kani::any()` on `[T; N]` runs a loop of `N` steps and needs a larger unwind.
+- A `kani::cover!` is enforced: `cargo task kani` fails with the harness and the description of every cover that is unsatisfiable or unreachable, because Kani 0.68 exits 0 for them and a vacuous harness would pass. A harness whose assumptions leave no execution is a finding, not a pass.
+- A proof of a bug fix must fail when the guard is removed. Remove the guard once, see the harness fail, and put it back.
 
 ### Sizing
 
