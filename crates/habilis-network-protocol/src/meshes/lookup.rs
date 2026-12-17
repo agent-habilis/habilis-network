@@ -665,6 +665,13 @@ impl TryFrom<&[u8]> for MeshConfig {
             transport,
         };
         config.validate()?;
+        // One config has one id: bytes that decode to a config which encodes to other bytes (a
+        // relay URL spelled in another way than its canonical text, say) are another spelling of it.
+        if config.to_bytes() != bytes {
+            return Err(ConfigError::Invalid(
+                "non-canonical mesh config: another spelling of one config".to_owned(),
+            ));
+        }
         Ok(config)
     }
 }

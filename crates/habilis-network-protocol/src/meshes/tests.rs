@@ -827,3 +827,39 @@ fn a_transport_byte_with_no_direct_path_is_refused() {
         );
     }
 }
+
+/// The config region of a mesh id with a custom relay ladder of one URL spelled as `url`: the lookups
+/// flags (relay and custom bits), the count, the URL behind its length, and the transport byte (udp).
+fn config_bytes_with_relay(url: &str) -> Vec<u8> {
+    let length = u16::try_from(url.len()).expect("a short URL");
+    let mut bytes = vec![0b1100, 1];
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(url.as_bytes());
+    bytes.push(0b0001);
+    bytes
+}
+
+/// One config has one id: a relay URL spelled in another way than the canonical text of
+/// `RelayUrl` (a missing trailing slash, an upper case host, a default port) parses to the same URL,
+/// and the config would encode to other bytes than the id carries.
+#[test]
+fn a_relay_url_spelled_other_than_its_canonical_text_is_refused() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let canonical = config_bytes_with_relay("https://relay.example/");
+    assert!(
+        MeshConfig::try_from(canonical.as_slice()).is_ok(),
+        "the canonical spelling decodes"
+    );
+    for url in [
+        "https://relay.example",
+        "https://RELAY.example/",
+        "https://relay.example:443/",
+    ] {
+        let bytes = config_bytes_with_relay(url);
+        let decoded = MeshConfig::try_from(bytes.as_slice());
+        assert!(
+            decoded.is_err(),
+            "the spelling {url} decoded to the config of the canonical one: {decoded:?}"
+        );
+    }
+}
