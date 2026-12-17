@@ -71,6 +71,7 @@ mod multihop_transport;
 mod next_hop;
 mod next_hop_cache;
 mod preset;
+mod staleness;
 #[cfg(test)]
 mod test_support;
 mod topology;

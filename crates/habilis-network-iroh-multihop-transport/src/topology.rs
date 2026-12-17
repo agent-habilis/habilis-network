@@ -21,6 +21,7 @@ use crate::hop_budget::HopBudget;
 use crate::link_metric::LinkMetric;
 use crate::next_hop;
 use crate::next_hop::NextHop;
+use crate::staleness::Staleness;
 /// How long a vector stays without a newer one, unless the handle says otherwise.
 pub(crate) const DEFAULT_VECTOR_MAX_AGE: Duration = Duration::from_secs(45);
 
@@ -303,16 +304,16 @@ impl Topology {
     /// Returns how many vectors were dropped.
     pub fn expire_older_than(&mut self, now: Instant) -> usize {
         let max_age = self.max_age;
-        let stale = self
-            .vectors
-            .iter()
-            .filter(|(_, held)| now.saturating_duration_since(held.received) > max_age);
+        let stale = self.vectors.iter().filter(|(_, held)| {
+            Staleness::of(now.saturating_duration_since(held.received), max_age) == Staleness::Stale
+        });
         let expired: Vec<AppId> = stale.map(|(origin, _)| *origin).collect();
         for origin in &expired {
             self.remove_at(*origin, now);
         }
-        self.tombstones
-            .retain(|_, gone| now.saturating_duration_since(gone.at) <= max_age);
+        self.tombstones.retain(|_, gone| {
+            Staleness::of(now.saturating_duration_since(gone.at), max_age) == Staleness::Fresh
+        });
         expired.len()
     }
 
@@ -352,7 +353,7 @@ impl Topology {
         waiting: &HashSet<AppId>,
         budget: HopBudget,
     ) -> NextHop {
-        let Some(beyond) = budget.links().checked_sub(1) else {
+        let Some(beyond) = budget.after_first_link() else {
             return NextHop::Unreachable;
         };
         let graph = self.graph();
