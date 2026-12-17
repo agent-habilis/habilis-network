@@ -8,40 +8,48 @@ use crate::{Coverage, coverage};
 /// The most chunks a proof covers: two bytes of bitmap, the last one only partly used.
 const MOST_CHUNKS: usize = 9;
 
-/// After any inserts and removes, the bitmap agrees with a plain boolean model on every index,
-/// counts and completeness follow, and the padding bits past the length stay clear.
+/// One step from any canonical state keeps the bitmap in agreement with a plain boolean model read
+/// from that state: contains follows the model, counts and completeness follow, and no bit at an
+/// index at or past the length is set. The state comes from two symbolic bytes through the decoder, so
+/// it holds three bits or more as well as none.
 #[kani::proof]
 #[kani::unwind(12)]
-fn the_bitmap_follows_a_boolean_model_and_keeps_its_padding_clear() {
+fn one_step_from_any_canonical_state_follows_the_boolean_model() {
     let len: usize = kani::any_where(|len: &usize| *len <= MOST_CHUNKS);
-    let mut coverage = Coverage::empty(len);
+    let bytes: [u8; 2] = [kani::any(), kani::any()];
+    let needed = len.div_ceil(8);
+    let Some(bits) = coverage::canonical_bits(&bytes[..needed], len) else {
+        panic!("a bitmap of exactly the needed bytes decodes");
+    };
     let mut model = [false; MOST_CHUNKS];
+    for (index, slot) in model.iter_mut().enumerate() {
+        *slot = index < len && bytes[index / 8] & (1 << (index % 8)) != 0;
+    }
+    let mut coverage = Coverage { bits, len };
+    let index: usize =
+        kani::any_where(|index: &usize| *index <= MOST_CHUNKS || *index == usize::MAX);
 
-    for _ in 0..2 {
-        let index: usize =
-            kani::any_where(|index: &usize| *index <= MOST_CHUNKS || *index == usize::MAX);
-        if kani::any() {
-            coverage.insert(index);
-            if index < len {
-                model[index] = true;
-            }
-        } else {
-            coverage.remove(index);
-            if index < len {
-                model[index] = false;
-            }
+    if kani::any() {
+        coverage.insert(index);
+        if index < len {
+            model[index] = true;
+        }
+    } else {
+        coverage.remove(index);
+        if index < len {
+            model[index] = false;
         }
     }
 
     let mut held = 0usize;
     let indexed_model: Enumerate<slice::Iter<'_, bool>> = model.iter().enumerate();
-    for (index, expected) in indexed_model {
+    for (position, expected) in indexed_model {
         assert_eq!(
-            coverage.contains(index),
-            *expected && index < len,
+            coverage.contains(position),
+            *expected,
             "contains follows the model, and nothing past the length is held"
         );
-        held += usize::from(*expected && index < len);
+        held += usize::from(*expected);
     }
     assert!(
         !coverage.contains(usize::MAX),
@@ -57,15 +65,16 @@ fn the_bitmap_follows_a_boolean_model_and_keeps_its_padding_clear() {
         held == len,
         "complete means every chunk is held, and an empty map is complete"
     );
-    if let Some(last) = coverage.as_bits().last() {
-        assert_eq!(
-            *last & !(u8::MAX >> (coverage.as_bits().len() * 8 - len)),
-            0,
-            "the bits past the length stay clear"
+    for position in len..coverage.as_bits().len() * 8 {
+        assert!(
+            coverage.as_bits()[position / 8] & (1 << (position % 8)) == 0,
+            "no bit at an index at or past the length is set"
         );
     }
+    kani::cover!(held >= 3, "three chunks or more held");
     kani::cover!(held > 0 && held < len, "a partial coverage");
     kani::cover!(len > 0 && held == len, "a full coverage");
+    kani::cover!(len == 0, "an empty map");
 }
 
 /// The complete coverage holds every index of its length and equals the empty coverage filled one by
@@ -123,6 +132,7 @@ fn a_decoded_bitmap_is_canonical_and_one_of_another_length_is_refused() {
     }
     kani::cover!(given < needed, "a short bitmap");
     kani::cover!(given > needed, "a long bitmap");
+    kani::cover!(len == 0 && given == 0, "an empty map");
     kani::cover!(
         len % 8 != 0 && given == needed && given > 0,
         "a padded last byte"

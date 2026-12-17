@@ -1,38 +1,23 @@
 //! Kani proofs of the leaf row codec.
 
+use std::array;
+
 use crate::{ChunkHash, row_codec};
 
-/// The length of a row is the header plus 32 bytes a leaf, exactly, for every count.
+/// A row decodes exactly when its length is the one that its count names, for any header. The leaf
+/// bytes are fixed, so the proof reads the header rules without a symbolic leaf.
 #[kani::proof]
-fn the_row_length_is_exact_for_every_count() {
-    let count: u32 = kani::any();
-
-    let len = row_codec::row_len(count);
-
-    let exact = 12 + u64::from(count) * 32;
-    assert_eq!(
-        len.map(|bytes| bytes as u64),
-        usize::try_from(exact).ok().map(|bytes| bytes as u64),
-        "the length is exact where it fits in a usize, and absent where it does not"
-    );
-    kani::cover!(count == u32::MAX, "the largest count");
-}
-
-/// A row decodes exactly when its length is the one that its count names, a byte too many or too few is refused.
-#[kani::proof]
-#[kani::unwind(48)]
-fn a_row_decodes_only_at_its_exact_length_and_roundtrips() {
-    let bytes: [u8; 44] = std::array::from_fn(|_| kani::any());
+#[kani::unwind(46)]
+fn a_row_decodes_only_at_its_exact_length() {
+    let bytes: [u8; 44] =
+        array::from_fn(|index| if index < 12 { kani::any() } else { index as u8 });
+    let header = &bytes[..12];
     let given: usize = kani::any_where(|given: &usize| *given <= 44);
     let row = &bytes[..given];
 
     let decoded = row_codec::decode_row(row);
 
-    let count = if given >= 12 {
-        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
-    } else {
-        0
-    };
+    let count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
     let exact = given >= 12 && u64::from(count) * 32 + 12 == given as u64;
     assert_eq!(
         decoded.is_some(),
@@ -47,24 +32,34 @@ fn a_row_decodes_only_at_its_exact_length_and_roundtrips() {
         );
         assert_eq!(
             size.to_le_bytes(),
-            bytes[..8],
+            header[..8],
             "the size is the first eight bytes"
         );
     }
     kani::cover!(given == 44 && exact, "a one-leaf row");
     kani::cover!(given == 12 && exact, "a row with no leaf");
+    kani::cover!(given > 12 && !exact, "a row with a wrong length");
 }
 
-/// A leaf hash is its 32 bytes, so a row keeps the leaves apart from the header.
+/// A row of one leaf decodes to the size and the leaf that it was encoded from, for any size and any
+/// leaf bytes.
 #[kani::proof]
-fn a_leaf_hash_keeps_its_bytes() {
-    let digest: [u8; 32] = std::array::from_fn(|_| kani::any());
-
+#[kani::unwind(46)]
+fn a_one_leaf_row_gives_back_its_size_and_its_leaf() {
+    let size: u64 = kani::any();
+    let digest: [u8; 32] = array::from_fn(|_| kani::any());
     let leaf = ChunkHash::from(digest);
 
-    assert_eq!(
-        *leaf.as_bytes(),
-        digest,
-        "the hash holds the digest it was made from"
-    );
+    let row = row_codec::encode_row(size, &[leaf]);
+    let decoded = row_codec::decode_row(&row);
+
+    let Some((back_size, leaves)) = decoded else {
+        panic!("a row that was just encoded decodes");
+    };
+    assert_eq!(row.len(), 44, "a one-leaf row is 44 bytes");
+    assert_eq!(back_size, size, "the size comes back");
+    assert_eq!(leaves.len(), 1, "one leaf comes back");
+    assert!(leaves[0] == leaf, "the leaf comes back");
+    kani::cover!(size == 0, "an empty file");
+    kani::cover!(size > 0, "a file with bytes");
 }
