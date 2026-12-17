@@ -136,6 +136,11 @@ use tokio::sync::Notify;
 /// table that reads it.
 pub use habilis_network_iroh_transport_util::MULTIHOP_TRANSPORT_ID;
 
+/// The `seq` of the next link-vector: the wall clock, kept strictly above the last one made.
+fn next_seq(now: u64, last: u64) -> u64 {
+    now.max(last.saturating_add(1))
+}
+
 /// The key of the underlay endpoint that belongs to the peer holding `app`.
 ///
 /// Derived with a fixed domain label, so the same peer always has the same
@@ -748,14 +753,14 @@ impl MultihopHandle {
             .expect("advertised mutex poisoned");
         *advertised = went_out;
         let now = topology::wall_clock_ms();
-        let next = |last: u64| now.max(last.saturating_add(1));
-        // `update` gives the value it replaced, and the closure can run again
-        // if another thread wins the exchange, so it holds no outer state.
-        let last = self
+        // `update` gives the value it replaced, so the new one is the same step again.
+        let previous = self
             .inner
             .last_seq
-            .update(Ordering::SeqCst, Ordering::SeqCst, next);
-        let seq = next(last);
+            .update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                next_seq(now, last)
+            });
+        let seq = next_seq(now, previous);
         drop(advertised);
         LinkVector::signed(&self.inner.secret, seq, self.underlay_addr(), links)
     }
