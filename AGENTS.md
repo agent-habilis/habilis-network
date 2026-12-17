@@ -360,6 +360,41 @@ Twenty `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C
 
 - Everything else follows the guide until issue #29 records a decision.
 
+## Kani
+
+Kani proves a property for every input of a small domain, where a test checks one input. A proof lives in `<module>/proofs.rs`, declared in its module as a private `#[cfg(kani)] mod proofs;`. The first one is the saturating sum of `LinkMetric` in `habilis-network-iroh-multihop-transport/src/link_metric/proofs.rs`. Kani 0.68 pins the project nightly (`rust-toolchain.toml`), so the proofs build with the toolchain of everything else.
+
+Install once: `cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`.
+
+### Run
+
+- `cargo task kani` runs one `cargo kani` call with a `-p` for each crate of `PROOF_CRATES` in `tasks/src/kani.rs`. A crate joins that list in the commit that brings its first proof.
+- `cargo task kani -p <crate>` narrows it, and `--changed` keeps the listed crates that the diff reaches and prints a skip line when none.
+- `cargo task kani -- --harness <name>` passes the rest to `cargo kani`.
+- `cargo task ci` does not run Kani, so the gate works without CBMC. The `kani` job of `ci.yml` runs `cargo task kani --changed` on a pull request and `cargo task kani` on a push to `main`.
+
+### Rules of a proof file
+
+The style scripts read proof files even though clippy never compiles them.
+
+- Every item is private.
+- No turbofish: write `let value: u32 = kani::any();`.
+- Every `assert!` has a message that gives a reason and does not repeat the condition.
+- No glob import and no bare fn import. Import the type or the module.
+- No banned abbreviation (`idx`, `msg`, `buf`, `pos`, `prev`, `cfg`, `addr`, `ctx`, `rng`, `sig`, ...).
+- A harness with a loop carries `#[kani::unwind(N)]`.
+
+### Sizing
+
+- Keep the symbolic domain small. Bound a key with `kani::assume`.
+- Prefer a one-step inductive invariant (assume it holds, take one step, assert it holds) to a long trace. Add a `kani::cover!` that shows the assumed state is reachable, so the proof is not vacuous.
+- Give every unwind bound explicitly.
+- No `HashMap`, `HashSet`, `EndpointId`, `Instant`, SHA-256 or blake3 inside a proof. Extract a pure core that takes plain values, and prove that.
+
+### A counterexample
+
+A counterexample becomes a hand-written `#[test]`. Get the concrete values with `cargo kani --concrete-playback=print`, and write the test from them. Never commit the generated test.
+
 ## Scripts
 
 Write every script in TypeScript, and run it with Bun (`bun scripts/<name>.ts`). CI fails on any `.sh`, `.bash` or `.py` file, or a shell or Python shebang file. Do not write a new shell script or Python script. A test for a script is a `bun test` file next to it. A script in another language is a fault to port, not a model to copy.
