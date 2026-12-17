@@ -56,3 +56,6 @@ impl LinkMetric {
         self != Self::INFINITE
     }
 }
+
+#[cfg(kani)]
+mod proofs;
