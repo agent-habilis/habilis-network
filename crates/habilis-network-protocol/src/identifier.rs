@@ -57,3 +57,6 @@ fn is_bidi_control(ch: char) -> bool {
         | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
     )
 }
+
+#[cfg(kani)]
+mod proofs;
