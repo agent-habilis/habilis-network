@@ -46,7 +46,8 @@ pub(crate) struct GateView<'sets> {
 /// total cost of its shortest path to `dst`. The rule, in this order:
 ///
 /// 1. The cost of a neighbor is the cost of its link plus its distance to `dst`. A neighbor with no path to
-///    `dst` has no cost and is not a candidate.
+///    `dst` has no cost and is not a candidate. A cost that saturates is no cost: that neighbor is not a
+///    candidate either.
 /// 2. A neighbor that is stuck (`gate.stuck`) is removed before the choice. It is a fact of this node, and it
 ///    is certain: the node takes a longer way.
 /// 3. No candidate is left: [`NextHop::Unreachable`].
@@ -87,7 +88,7 @@ fn best_neighbor<Node>(
 where
     Node: Copy + Ord,
 {
-    let mut best: Option<(bool, LinkMetric, Node)> = None;
+    let mut best: Option<(u8, LinkMetric, Node)> = None;
     for (neighbor, link) in neighbors {
         if stuck(neighbor) {
             continue;
@@ -95,7 +96,13 @@ where
         let Some(distance) = distances.get(neighbor) else {
             continue;
         };
-        let key = (waiting(neighbor), link.add(distance), *neighbor);
+        let cost = link.add(distance);
+        // A saturated sum is the unusable cost: no path, the same as a neighbor with no distance.
+        if !cost.is_usable() {
+            continue;
+        }
+        // The tier is 0 for a neighbor that admits and 1 for a neighbor in wait, so the order is the order of the rule.
+        let key = (u8::from(waiting(neighbor)), cost, *neighbor);
         if best.is_none_or(|known| key < known) {
             best = Some(key);
         }
@@ -140,6 +147,24 @@ mod tests {
             },
             from,
         )
+    }
+
+    /// A neighbor whose link and distance are usable but add past `u32::MAX` has no path cost: it is no
+    /// candidate, so the cell is not forwarded to it. The counterexample that Kani found: a link of 2 and a
+    /// distance of `u32::MAX - 1`.
+    #[test]
+    fn a_neighbor_whose_path_cost_saturates_is_no_candidate() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let neighbor = id(1);
+        let distances = HashMap::from([(neighbor, metric(u32::MAX - 1))]);
+
+        let hop = pick(&[(neighbor, metric(2))], &distances, &[], &[], None);
+
+        assert_eq!(
+            hop,
+            NextHop::Unreachable,
+            "the cost of the path through the neighbor saturates, which is no path"
+        );
     }
 
     /// Two neighbors at the same total cost: the lower app id wins, each time, whatever the order of the links.
@@ -294,3 +319,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;
