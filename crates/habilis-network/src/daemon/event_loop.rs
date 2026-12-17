@@ -72,13 +72,11 @@ use super::heal::{
     GossipLink, ResubscribeEnv, apply_rung_change, relink_after_lag, resubscribe_tick, run_heal,
 };
 use super::node::SignalHandling;
-#[cfg(feature = "host")]
-use super::shutdown;
 use super::shutdown::{
     OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, ending, never_quit,
 };
 use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
-use super::timers;
+use super::{shutdown, timers};
 use crate::daemon::setup::LiveCount;
 use crate::protocol::Channel;
 use ctx_parts::CtxParts;
@@ -148,7 +146,7 @@ async fn run_checked<Driver: NodeDriver>(
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
     let (named_path, owned, _daemon_lock) = claim_host(&mut runtime, &mesh, owned).await?;
-    let (quit_rx, owned) = take_quit_channel(&runtime, exit_on_quit, owned).await?;
+    let (quit_rx, _run_guard, owned) = take_quit_channel(&runtime, exit_on_quit, owned).await?;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
     #[cfg(not(feature = "host"))]
@@ -355,13 +353,16 @@ fn control_socket<Ipc>(
 /// The run takes its quit channel before it writes the state file: a signal that came before the
 /// handlers would end the process with the default action and leave the file.
 #[cfg(feature = "host")]
-fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+fn quit_channel(
+    runtime: &RuntimeConfig,
+    exit_on_quit: bool,
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard)> {
     use anyhow::Context as _;
     if signal_handling(&runtime.driver) == SignalHandling::Handle {
-        shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner)
+        shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner, runtime.exit_when_owner_lost)
             .context("the termination signal handlers could not be registered")
     } else {
-        Ok(never_quit())
+        Ok((never_quit(), None))
     }
 }
 
@@ -370,9 +371,12 @@ fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Rec
     clippy::unnecessary_wraps,
     reason = "the same signature as the version for a target with signals, so the caller is one call"
 )]
-fn quit_channel(runtime: &RuntimeConfig, _exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+fn quit_channel(
+    runtime: &RuntimeConfig,
+    _exit_on_quit: bool,
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard)> {
     let _ = signal_handling(&runtime.driver);
-    Ok(never_quit())
+    Ok((never_quit(), None))
 }
 
 /// The quit channel of the run and the endpoints that it owns. A failed registration closes those
@@ -381,9 +385,9 @@ async fn take_quit_channel(
     runtime: &RuntimeConfig,
     exit_on_quit: bool,
     owned: OwnedEndpoints,
-) -> Result<(mpsc::Receiver<()>, OwnedEndpoints)> {
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard, OwnedEndpoints)> {
     match quit_channel(runtime, exit_on_quit) {
-        Ok(quit_rx) => Ok((quit_rx, owned)),
+        Ok((quit_rx, run_guard)) => Ok((quit_rx, run_guard, owned)),
         Err(error) => {
             owned.close().await;
             Err(error)

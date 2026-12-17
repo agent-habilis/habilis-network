@@ -1794,6 +1794,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             driver: DriverMode::Cli,
             #[cfg(feature = "host")]
             owner: None,
+            #[cfg(feature = "host")]
+            exit_when_owner_lost: false,
         },
     })
 }
