@@ -182,6 +182,24 @@ mod tests {
         );
     }
 
+    /// A neighbor whose path cost saturates does not take the cell from a neighbor in wait that has a real
+    /// path: the saturated one is no candidate, whatever its tier.
+    #[test]
+    fn a_saturated_neighbor_that_admits_does_not_beat_a_waiting_neighbor_with_a_path() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (saturated, waiting) = (id(1), id(2));
+        let distances = HashMap::from([(saturated, metric(u32::MAX - 1)), (waiting, metric(8))]);
+        let neighbors = [(saturated, metric(2)), (waiting, metric(2))];
+
+        let hop = pick(&neighbors, &distances, &[waiting], &[], None);
+
+        assert_eq!(
+            hop,
+            NextHop::Forward(waiting),
+            "the neighbor that admits has no usable path, so the one in wait is the only candidate"
+        );
+    }
+
     /// Two neighbors at the same total cost: the lower app id wins, each time, whatever the order of the links.
     #[test]
     fn equal_cost_takes_the_lowest_app_id_each_time() {
