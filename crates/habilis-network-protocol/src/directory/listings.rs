@@ -120,7 +120,8 @@ impl Listings {
         let public = !mesh.is_loopback();
         let password = mesh.requires_password();
         let name = mesh.name().clone();
-        self.arrivals += 1;
+        // The count saturates: a set that admitted 2^64 meshes has no arrival order left to keep.
+        self.arrivals = self.arrivals.saturating_add(1);
         self.entries.insert(
             mesh_id.clone(),
             Entry {

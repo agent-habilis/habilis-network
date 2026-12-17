@@ -495,8 +495,10 @@ impl MeshConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.lookups.validate()?;
         let transport = &self.transport;
-        transport
-            .check_direct_path("a mesh needs a direct path: transport `udp`, `webrtc`, or both")?;
+        let byte = transport.to_byte();
+        if let Some(refusal) = super::transport::refuse_bits(byte) {
+            return Err(refusal.into_error(byte));
+        }
         let no_relay = self.lookups.relay_lookup == RelayChoice::Disabled;
         if transport.allows(Transport::Relay) && no_relay {
             return Err(ConfigError::Invalid("transport `relay` needs lookup `relay`: with the relay disabled there is none to carry payload".to_owned()));
@@ -658,6 +660,8 @@ impl TryFrom<&[u8]> for MeshConfig {
         config.validate()?;
         // One config has one id: bytes that decode to a config which encodes to other bytes (a
         // relay URL spelled in another way than its canonical text, say) are another spelling of it.
+        // This check covers every case that the flag and feature checks above refuse; those stay for
+        // the message that says what is wrong.
         if config.to_bytes() != bytes {
             return Err(ConfigError::Invalid(
                 "non-canonical mesh config: another spelling of one config".to_owned(),
@@ -1580,7 +1584,7 @@ mod lookup_tests {
     }
 
     const NEEDS_A_DIRECT_PATH: &str =
-        "a transport list needs a direct path: name `udp`, `webrtc`, or both";
+        "a transport policy needs a direct path: name `udp`, `webrtc`, or both";
     const MULTIHOP_ALONE: &str = "transport `multihop` cannot be the only transport: it forwards over a direct path, name `udp` or `webrtc`";
 
     /// Every subset of the four transports, each with its result: `Ok`, or the

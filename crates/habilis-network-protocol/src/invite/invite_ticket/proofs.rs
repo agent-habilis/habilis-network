@@ -54,12 +54,12 @@ fn assert_reads_back(hash: &[u8]) {
     );
 }
 
-/// The signed bytes read back for a hash of none, one and two bytes: the ends do not move with the
+/// The signed bytes read back for these lengths of the hash only (none, one and two bytes): the ends do not move with the
 /// length of the hash.
 #[kani::proof]
 #[kani::unwind(70)]
 fn the_signed_bytes_read_back_into_the_invite() {
-    let hash: [u8; 2] = kani::any();
+    let hash: [u8; 2] = [kani::any(), kani::any()];
 
     assert_reads_back(&hash[..0]);
     assert_reads_back(&hash[..1]);
