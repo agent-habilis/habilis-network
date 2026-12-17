@@ -251,6 +251,32 @@ impl TryFrom<&[Transport]> for TransportPolicy {
     }
 }
 
+/// Why a transport policy byte is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BitsRefusal {
+    /// A bit that this build does not know.
+    Unknown,
+    /// `multihop` with neither `udp` nor `webrtc`: it has nothing to ride.
+    MultihopAlone,
+    /// Neither `udp` nor `webrtc`, `multihop` or not: no two members can open a direct path.
+    NoDirectPath,
+}
+
+/// The refusal of a transport policy byte, or `None` for a byte that names a policy with a direct
+/// path.
+pub(super) fn refuse_bits(byte: u8) -> Option<BitsRefusal> {
+    let direct = super::lookup::TRANSPORT_UDP | super::lookup::TRANSPORT_WEBRTC;
+    if byte & !super::lookup::KNOWN_TRANSPORT_BITS != 0 {
+        Some(BitsRefusal::Unknown)
+    } else if byte & direct != 0 {
+        None
+    } else if byte & super::lookup::TRANSPORT_MULTIHOP != 0 {
+        Some(BitsRefusal::MultihopAlone)
+    } else {
+        Some(BitsRefusal::NoDirectPath)
+    }
+}
+
 impl TryFrom<u8> for TransportPolicy {
     type Error = ConfigError;
 
@@ -260,10 +286,21 @@ impl TryFrom<u8> for TransportPolicy {
     /// A [`ConfigError::Invalid`] when the byte sets a bit this build does not know, or names no
     /// direct path: neither `udp` nor `webrtc`, with or without `multihop` and `relay`.
     fn try_from(byte: u8) -> Result<Self, Self::Error> {
-        if byte & !super::lookup::KNOWN_TRANSPORT_BITS != 0 {
-            return Err(ConfigError::Invalid(format!(
-                "unsupported transport policy bits {byte:#04x}: upgrade to a newer build"
-            )));
+        match refuse_bits(byte) {
+            Some(BitsRefusal::Unknown) => {
+                return Err(ConfigError::Invalid(format!(
+                    "unsupported transport policy bits {byte:#04x}: upgrade to a newer build"
+                )));
+            }
+            Some(BitsRefusal::MultihopAlone) => {
+                return Err(ConfigError::Invalid(MULTIHOP_ALONE.to_owned()));
+            }
+            Some(BitsRefusal::NoDirectPath) => {
+                return Err(ConfigError::Invalid(format!(
+                    "transport policy {byte:#04x} names no direct path: it needs `udp`, `webrtc`, or both"
+                )));
+            }
+            None => {}
         }
         let transports: BTreeSet<Transport> = [
             Transport::Udp,
@@ -275,14 +312,6 @@ impl TryFrom<u8> for TransportPolicy {
         .filter(|transport| byte & transport.bit() != 0)
         .collect();
         let policy = Self { transports };
-        if policy.multihop_has_no_direct_path() {
-            return Err(ConfigError::Invalid(MULTIHOP_ALONE.to_owned()));
-        }
-        if !policy.has_direct_path() {
-            return Err(ConfigError::Invalid(format!(
-                "transport policy {byte:#04x} names no direct path: it needs `udp`, `webrtc`, or both"
-            )));
-        }
         Ok(policy)
     }
 }
@@ -294,3 +323,6 @@ impl<const N: usize> TryFrom<&[Transport; N]> for TransportPolicy {
         Self::try_from(transports.as_slice())
     }
 }
+
+#[cfg(kani)]
+mod proofs;

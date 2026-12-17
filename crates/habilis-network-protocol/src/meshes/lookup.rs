@@ -201,18 +201,12 @@ impl LookupOpts {
     /// rejects both, and every mint runs it, so this is a broken invariant
     /// rather than bad input.
     pub fn encode_into(&self, buffer: &mut Vec<u8>) {
-        let mut flags: u8 = 0;
-        if self.mdns {
-            flags |= 0b0001;
-        }
-        if self.dht {
-            flags |= 0b0010;
-        }
-        match &self.relay_lookup {
-            RelayChoice::Disabled => {}
-            RelayChoice::Pinned => flags |= 0b0100,
-            RelayChoice::Custom(_) => flags |= 0b0100 | 0b1000,
-        }
+        let relay = match &self.relay_lookup {
+            RelayChoice::Disabled => RelayBits::Off,
+            RelayChoice::Pinned => RelayBits::Pinned,
+            RelayChoice::Custom(_) => RelayBits::Custom,
+        };
+        let flags = flags_byte(self.mdns, self.dht, relay);
         buffer.push(flags);
         if let RelayChoice::Custom(ladder) = &self.relay_lookup {
             // The ladder is created locally and bounded by the CLI / library API,
@@ -242,41 +236,29 @@ impl LookupOpts {
             .get(*position)
             .ok_or(ConfigError::Truncated("truncated lookup flags"))?;
         *position += 1;
-        if flags & !KNOWN_LOOKUP_FLAGS != 0 {
-            return Err(ConfigError::Invalid(format!(
-                "unsupported lookup flag bits {flags:#04x}: one config has one encoding"
-            )));
-        }
-        let mdns = flags & 0b0001 != 0;
-        let dht = flags & 0b0010 != 0;
-        let relay_enabled = flags & 0b0100 != 0;
-        let relay_custom = flags & 0b1000 != 0;
-        if relay_custom && !relay_enabled {
-            return Err(ConfigError::Invalid(
-                "custom-relay bit set without relay-enabled bit".to_owned(),
-            ));
-        }
-        let relay_lookup = if !relay_enabled {
-            RelayChoice::Disabled
-        } else if !relay_custom {
-            RelayChoice::Pinned
-        } else {
-            let count = *bytes
-                .get(*position)
-                .ok_or(ConfigError::Truncated("truncated relay ladder count"))?
-                as usize;
-            *position += 1;
-            if count == 0 {
-                return Err(ConfigError::Invalid(
-                    "custom relay ladder is empty".to_owned(),
-                ));
+        let (mdns, dht, relay) =
+            parse_flags(flags).map_err(|reason| ConfigError::Invalid(reason.to_owned()))?;
+        let relay_lookup = match relay {
+            RelayBits::Off => RelayChoice::Disabled,
+            RelayBits::Pinned => RelayChoice::Pinned,
+            RelayBits::Custom => {
+                let count = *bytes
+                    .get(*position)
+                    .ok_or(ConfigError::Truncated("truncated relay ladder count"))?
+                    as usize;
+                *position += 1;
+                if count == 0 {
+                    return Err(ConfigError::Invalid(
+                        "custom relay ladder is empty".to_owned(),
+                    ));
+                }
+                if count > MAX_RELAY_LADDER {
+                    return Err(ConfigError::Invalid(format!(
+                        "relay ladder too long: {count}"
+                    )));
+                }
+                RelayChoice::Custom(decode_relay_ladder(bytes, position, count)?)
             }
-            if count > MAX_RELAY_LADDER {
-                return Err(ConfigError::Invalid(format!(
-                    "relay ladder too long: {count}"
-                )));
-            }
-            RelayChoice::Custom(decode_relay_ladder(bytes, position, count)?)
         };
         Ok(LookupOpts {
             mdns,
@@ -284,6 +266,44 @@ impl LookupOpts {
             relay_lookup,
         })
     }
+}
+
+/// How the flags byte spells the relay lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelayBits {
+    /// No relay lookup.
+    Off,
+    /// The pinned relay.
+    Pinned,
+    /// A custom ladder follows the flags byte.
+    Custom,
+}
+
+/// The flags byte of the lookups: `mdns` is bit 0, `dht` bit 1, the relay bit 2, and the custom
+/// ladder bit 3, which comes with the relay bit.
+pub(super) fn flags_byte(mdns: bool, dht: bool, relay: RelayBits) -> u8 {
+    let relay_bits = match relay {
+        RelayBits::Off => 0,
+        RelayBits::Pinned => 0b0100,
+        RelayBits::Custom => 0b1100,
+    };
+    u8::from(mdns) | (u8::from(dht) << 1) | relay_bits
+}
+
+/// The lookups that a flags byte names. A bit that no lookup owns, and the custom ladder bit
+/// without the relay bit, are refused: such a byte would decode to a config that encodes to another
+/// byte, so one mesh would have two ids.
+pub(super) fn parse_flags(flags: u8) -> Result<(bool, bool, RelayBits), &'static str> {
+    if flags & !KNOWN_LOOKUP_FLAGS != 0 {
+        return Err("unsupported lookup flag bits: one config has one encoding");
+    }
+    let relay = match (flags & 0b0100 != 0, flags & 0b1000 != 0) {
+        (false, false) => RelayBits::Off,
+        (true, false) => RelayBits::Pinned,
+        (true, true) => RelayBits::Custom,
+        (false, true) => return Err("custom-relay bit set without relay-enabled bit"),
+    };
+    Ok((flags & 0b0001 != 0, flags & 0b0010 != 0, relay))
 }
 
 /// Decode `count` length-prefixed relay URLs from the cursor, advancing `pos`.
@@ -1777,6 +1797,9 @@ mod lookup_tests {
 #[cfg(test)]
 #[path = "lookup_tests.rs"]
 mod directory_selection_tests;
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod choice_tests {
