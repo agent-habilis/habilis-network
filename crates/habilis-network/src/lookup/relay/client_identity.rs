@@ -1,0 +1,327 @@
+//! The identity that the engine sends to its own relays.
+
+use std::sync::OnceLock;
+
+use iroh::{RelayConfig, RelayUrl};
+pub use iroh_relay::ClientIdentity;
+
+/// The domain of the relays that carry our identity. A host matches when it is this domain or a
+/// subdomain of it. No other relay gets the identity, n0's included.
+const OUR_RELAY_DOMAIN: &str = "agent-habilis.com";
+
+/// The identity that the app set, once.
+static CLIENT_IDENTITY: OnceLock<ClientIdentity> = OnceLock::new();
+
+/// Set the identity that this process sends to our own relays, as `User-Agent: <name>/<version>`
+/// on the `WebSocket` upgrade of each relay connection. Call it once at startup, before the first
+/// endpoint is built. A second call keeps the first identity.
+///
+/// A relay that is not under `agent-habilis.com` never gets the identity, so a custom relay and
+/// the n0 relays see no header.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network::{ClientIdentity, set_client_identity};
+///
+/// if let Ok(identity) = ClientIdentity::new("agent-gossip", "0.21.0") {
+///     set_client_identity(identity);
+/// }
+/// ```
+pub fn set_client_identity(identity: ClientIdentity) {
+    if CLIENT_IDENTITY.set(identity).is_err() {
+        tracing::debug!(
+            target: "habilis_network::lookup",
+            "the client identity is already set, so the new one is ignored"
+        );
+    }
+}
+
+/// `config` with the identity of the process, when the identity is set and the relay is ours.
+pub(super) fn identified(config: RelayConfig) -> RelayConfig {
+    match identity() {
+        Some(identity) if is_our_relay(&config.url) => config.with_client_identity(identity),
+        Some(_) | None => config,
+    }
+}
+
+/// Whether the host of `url` is `agent-habilis.com` or one of its subdomains. A trailing dot and
+/// the case of the host do not matter.
+pub(super) fn is_our_relay(url: &RelayUrl) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    #[cfg(test)]
+    if test_override::loopback_is_ours() && matches!(host, "127.0.0.1" | "localhost") {
+        return true;
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == OUR_RELAY_DOMAIN
+        || host
+            .strip_suffix(OUR_RELAY_DOMAIN)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
+#[cfg(not(test))]
+fn identity() -> Option<ClientIdentity> {
+    CLIENT_IDENTITY.get().cloned()
+}
+
+#[cfg(test)]
+fn identity() -> Option<ClientIdentity> {
+    test_override::identity()
+}
+
+/// A per-thread identity for a test, because the process holds one identity for good. It makes
+/// the loopback relay of the test ours too, so a test can see what a relay of ours gets.
+#[cfg(test)]
+pub(super) mod test_override {
+    use std::cell::RefCell;
+
+    use super::ClientIdentity;
+
+    /// What this thread sees as the identity of the process.
+    #[derive(Debug, Clone)]
+    enum Override {
+        /// The real setting.
+        Real,
+        /// No identity.
+        Unset,
+        /// This identity.
+        Set(ClientIdentity),
+    }
+
+    thread_local! {
+        static OVERRIDE: RefCell<Override> = const { RefCell::new(Override::Real) };
+    }
+
+    /// Holds the override until it drops.
+    #[derive(Debug)]
+    pub(in crate::lookup) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDE.with(|cell| *cell.borrow_mut() = Override::Real);
+        }
+    }
+
+    /// Make this thread see `identity` (or none) as the identity of the process.
+    pub(in crate::lookup) fn set(identity: Option<ClientIdentity>) -> Guard {
+        let value = identity.map_or(Override::Unset, Override::Set);
+        OVERRIDE.with(|cell| *cell.borrow_mut() = value);
+        Guard
+    }
+
+    /// The identity of this thread: the override, or the real setting.
+    pub(super) fn identity() -> Option<ClientIdentity> {
+        match OVERRIDE.with(|cell| cell.borrow().clone()) {
+            Override::Real => super::CLIENT_IDENTITY.get().cloned(),
+            Override::Unset => None,
+            Override::Set(identity) => Some(identity),
+        }
+    }
+
+    pub(super) fn loopback_is_ours() -> bool {
+        OVERRIDE.with(|cell| !matches!(*cell.borrow(), Override::Real))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{self, Future};
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::time;
+
+    use iroh::endpoint::{Builder, presets};
+    use iroh::{Endpoint, RelayUrl};
+    use iroh_relay::server::{
+        Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig,
+    };
+
+    use super::{ClientIdentity, test_override};
+    use crate::lookup::relay::{
+        RENDEZVOUS_RELAY_LADDER_URLS, move_relay_in_place, one_rung_mode, rung_config,
+    };
+
+    fn identity() -> ClientIdentity {
+        ClientIdentity::new("agent-gossip", "0.21.0").expect("a valid identity")
+    }
+
+    fn url(raw: &str) -> RelayUrl {
+        raw.parse().expect("a literal relay URL parses")
+    }
+
+    /// **Only the hosts under `agent-habilis.com` are ours.**
+    #[test]
+    fn the_allowlist_takes_our_hosts_and_nothing_else() {
+        let ours = [
+            "https://agent-habilis.com/",
+            "https://nyc-relay1.agent-habilis.com/",
+            "https://nyc-relay1.agent-habilis.com./",
+            "https://NYC-RELAY1.Agent-Habilis.COM/",
+            "https://a.b.agent-habilis.com:8443/relay",
+        ];
+        for raw in ours {
+            assert!(super::is_our_relay(&url(raw)), "{raw} is one of our relays");
+        }
+        for rung in &RENDEZVOUS_RELAY_LADDER_URLS[..3] {
+            assert!(super::is_our_relay(rung), "{rung} is a rung of our fleet");
+        }
+        let theirs = [
+            "https://evil-agent-habilis.com/",
+            "https://agent-habilis.com.evil.com/",
+            "https://relay.habilis.network/",
+            "https://example.com/",
+            "http://127.0.0.1:3340/",
+        ];
+        for raw in theirs {
+            assert!(!super::is_our_relay(&url(raw)), "{raw} is not ours");
+        }
+        for rung in &RENDEZVOUS_RELAY_LADDER_URLS[3..] {
+            assert!(!super::is_our_relay(rung), "{rung} is a relay of n0");
+        }
+    }
+
+    /// **The identity goes to our relays and to no other, and only once it is set.**
+    #[test]
+    fn a_relay_config_carries_the_identity_only_for_our_relays() {
+        let identity_of = |url: &RelayUrl| rung_config(url).client_identity;
+        {
+            let _unset = test_override::set(None);
+            for rung in RENDEZVOUS_RELAY_LADDER_URLS.iter() {
+                assert_eq!(
+                    identity_of(rung),
+                    None,
+                    "{rung} gets none while it is unset"
+                );
+            }
+        }
+        let _set = test_override::set(Some(identity()));
+        for (index, rung) in RENDEZVOUS_RELAY_LADDER_URLS.iter().enumerate() {
+            let expected = (index < 3).then(identity);
+            assert_eq!(identity_of(rung), expected, "rung {index}: {rung}");
+        }
+        assert_eq!(
+            identity_of(&url("https://example.com/")),
+            None,
+            "a custom relay of another domain gets none"
+        );
+        assert_eq!(
+            identity_of(&url("https://custom.agent-habilis.com/")),
+            Some(identity()),
+            "a custom relay under our domain gets it"
+        );
+    }
+
+    /// A relay access that lets everyone in and keeps the `User-Agent` of each connect.
+    #[derive(Debug, Default)]
+    struct Recorder {
+        agents: Mutex<Vec<Option<String>>>,
+    }
+
+    impl AccessControl for Recorder {
+        fn on_connect(&self, request: &ClientRequest) -> impl Future<Output = Access> + Send {
+            let agent = request
+                .headers()
+                .get("user-agent")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            self.agents.lock().expect("the recorder lock").push(agent);
+            future::ready(Access::Allow)
+        }
+    }
+
+    impl Recorder {
+        fn agents(&self) -> Vec<Option<String>> {
+            self.agents.lock().expect("the recorder lock").clone()
+        }
+    }
+
+    /// A plain-HTTP relay on this machine that reports each connect to a recorder.
+    async fn recording_relay() -> (RelayUrl, Server, Arc<Recorder>) {
+        // The relay server holds the access hook, and the test reads it.
+        let recorder = Arc::new(Recorder::default());
+        let mut config = ServerConfig::default();
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.access = Arc::clone(&recorder) as _;
+        config.relay = Some(relay);
+        config.quic = None;
+        let server = Server::spawn(config).await.expect("the relay spawns");
+        let address = server.http_addr().expect("the relay has an HTTP address");
+        (url(&format!("http://{address}/")), server, recorder)
+    }
+
+    async fn online(builder: Builder) -> Endpoint {
+        let endpoint = builder.bind().await.expect("bind the endpoint");
+        time::timeout(Duration::from_secs(15), endpoint.online())
+            .await
+            .expect("the endpoint is online within 15 s");
+        endpoint
+    }
+
+    /// **Every endpoint of a session sends the identity once the setter ran.**
+    ///
+    /// Two endpoints, one of them moved to a second relay in place as a failover does it: each
+    /// `/relay` upgrade the relays count carries the identity.
+    #[test]
+    fn every_relay_connect_of_a_session_carries_the_identity() {
+        let guard = ::habilis_network_test_tracing::init();
+        let _set = test_override::set(Some(identity()));
+        ::habilis_network_test_tracing::run(guard, async {
+            let (first, _first_server, first_recorder) = recording_relay().await;
+            let (second, _second_server, second_recorder) = recording_relay().await;
+            let one_builder: Builder =
+                Endpoint::builder(presets::Minimal).relay_mode(one_rung_mode(Some(&first)));
+            let one = online(one_builder).await;
+            let other_builder: Builder =
+                Endpoint::builder(presets::Minimal).relay_mode(one_rung_mode(Some(&first)));
+            let other = online(other_builder).await;
+            move_relay_in_place(&one, &first, &second).await;
+            time::timeout(Duration::from_secs(15), async {
+                while second_recorder.agents().is_empty() {
+                    time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the endpoint connects to the relay it moved to");
+            let expected = Some("agent-gossip/0.21.0".to_owned());
+            for (name, agents) in [
+                ("first", first_recorder.agents()),
+                ("second", second_recorder.agents()),
+            ] {
+                assert!(!agents.is_empty(), "the {name} relay saw a connect");
+                assert!(
+                    agents.iter().all(|agent| *agent == expected),
+                    "every connect to the {name} relay carries the identity: {agents:?}"
+                );
+            }
+            one.close().await;
+            other.close().await;
+        });
+    }
+
+    /// **With no identity set, no connect carries a `User-Agent` of ours.**
+    #[test]
+    fn no_relay_connect_carries_an_identity_before_the_setter_runs() {
+        let guard = ::habilis_network_test_tracing::init();
+        let _unset = test_override::set(None);
+        ::habilis_network_test_tracing::run(guard, async {
+            let (relay, _server, recorder) = recording_relay().await;
+            let builder: Builder =
+                Endpoint::builder(presets::Minimal).relay_mode(one_rung_mode(Some(&relay)));
+            let endpoint = online(builder).await;
+            let agents = recorder.agents();
+            assert!(!agents.is_empty(), "the relay saw a connect");
+            assert!(
+                agents.iter().all(|agent| agent
+                    .as_deref()
+                    .is_none_or(|agent| !agent.starts_with("agent-gossip/"))),
+                "no connect carries the identity: {agents:?}"
+            );
+            endpoint.close().await;
+        });
+    }
+}

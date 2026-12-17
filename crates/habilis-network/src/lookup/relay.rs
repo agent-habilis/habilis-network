@@ -13,6 +13,7 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
+mod client_identity;
 mod default_rung;
 mod return_watch;
 mod rung_decision;
@@ -34,6 +35,7 @@ use iroh::endpoint::{RelayStatus, presets};
 use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
+pub use client_identity::{ClientIdentity, set_client_identity};
 pub use default_rung::DefaultRung;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
@@ -173,14 +175,16 @@ pub fn relay_ladder(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
 /// not name takes the rule of its scheme. An `https://` rung asks for QUIC address discovery on
 /// the default port. An `http://` rung has no TLS, and QUIC needs TLS, so it asks for none.
 fn rung_config(url: &RelayUrl) -> RelayConfig {
-    if let Some(config) = RENDEZVOUS_RELAY_LADDER_CONFIGS
+    let config = if let Some(config) = RENDEZVOUS_RELAY_LADDER_CONFIGS
         .iter()
         .find(|config| config.url == *url)
     {
-        return config.clone();
-    }
-    let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
-    config_with_qad(url.clone(), qad_port)
+        config.clone()
+    } else {
+        let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
+        config_with_qad(url.clone(), qad_port)
+    };
+    client_identity::identified(config)
 }
 
 /// The relay config of `url`, with QUIC address discovery on `qad_port`, or none. The QUIC config
