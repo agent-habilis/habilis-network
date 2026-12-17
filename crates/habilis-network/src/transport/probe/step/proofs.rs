@@ -43,7 +43,8 @@ fn a_step_nudges_only_a_pair_that_can_climb_and_with_the_right_addresses() {
     assert_eq!(
         answer.nudge.is_some(),
         dialled,
-        "a pair on UDP or a session is not dialled, a pair on the relay or on no path is dialled with a session or a route, and a pair on multihop only with a session"
+        "a pair on UDP or a session is not dialled; one on the relay or on no path is dialled with \
+         a session or a route; one on multihop only with a session"
     );
     if let Some(nudge) = &answer.nudge {
         assert_eq!(

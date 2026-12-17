@@ -3,7 +3,8 @@
 use crate::transport::probe::PathKind;
 use crate::transport::webrtc::session_policy;
 
-/// Only the higher id waits for the offer, and not when it holds a frame for the peer or when its proof of a
+/// A pinned spec, not a discovery: this restates the rule of `waits_for_the_offer` beside the six unit rows of the
+/// `webrtc` tests, so that a change of the rule must change this line too. Only the higher id waits for the offer, and not when it holds a frame for the peer or when its proof of a
 /// direct path is stale (it was proven, and the selected path now reads as the relay or multihop). The policy
 /// of one end does not say that the other end offers: each end reads its own path, so the two can disagree,
 /// and no property of the pair follows from one end alone.
