@@ -214,7 +214,9 @@ impl TryFrom<PageWire> for DigestPage {
         let zero = AuthorKey::from([0; 32]);
         let first_starts_wrong = wire.index == 0 && first_key.as_bytes() != zero.as_bytes();
         let last_ends_wrong = wire.index + 1 == wire.total && end_key.is_some();
-        if first_starts_wrong || last_ends_wrong {
+        let middle_is_open = wire.index + 1 != wire.total && end_key.is_none();
+        let range_is_empty = end_key.is_some_and(|end| end.as_bytes() <= first_key.as_bytes());
+        if first_starts_wrong || last_ends_wrong || middle_is_open || range_is_empty {
             return Err(DigestError::BadRange);
         }
         if entries.windows(2).any(|pair| {
@@ -404,6 +406,27 @@ mod tests {
 
     fn hex(byte: u8) -> Value {
         json!(String::from_utf8(key(byte).hex().to_vec()).expect("hex is text"))
+    }
+
+    /// A page that is not the last has an end key, and a range that ends at or before its start is
+    /// empty: a store builds neither, so the wire refuses them.
+    #[test]
+    fn a_middle_page_without_an_end_key_and_an_empty_range_are_refused() {
+        let (mut first, _) = two_pages();
+        first["end_key"] = Value::Null;
+        let open_ended: Result<DigestPage, _> = serde_json::from_value(first.clone());
+        assert!(
+            open_ended.is_err(),
+            "a page before the last must have an end key"
+        );
+
+        let (mut second, _) = two_pages();
+        second["end_key"] = hex(0);
+        let empty_range: Result<DigestPage, _> = serde_json::from_value(second);
+        assert!(
+            empty_range.is_err(),
+            "an end key at or before the first key is an empty range"
+        );
     }
 
     /// The contract of a range: the first page starts at the zero key, and the last page has no end
