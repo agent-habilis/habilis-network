@@ -20,7 +20,7 @@ use iroh_gossip::net;
 use n0_future::time;
 #[cfg(feature = "host")]
 use serde::de;
-use std::{future, path, process};
+use std::{future, mem, path, process};
 pub(super) mod ctx_parts;
 mod event_loop_error;
 pub(super) mod tick_gap;
@@ -66,7 +66,8 @@ use super::cohost_arm::{
     start_holder_probe_if_due, verdict_after_known_holders,
 };
 use super::config::{
-    CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RuntimeConfig, TransportSet,
+    CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RendezvousConfig, RuntimeConfig,
+    TransportSet,
 };
 #[cfg(feature = "host")]
 use super::daemon_lock::DaemonLock;
@@ -136,7 +137,7 @@ async fn run_checked<Driver: NodeDriver>(
         mut mesh,
         transports,
         endpoints,
-        rendezvous,
+        mut rendezvous,
         mut runtime,
     } = config;
 
@@ -146,17 +147,19 @@ async fn run_checked<Driver: NodeDriver>(
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
-    let (named_path, owned, _daemon_lock) = claim_host(&mut runtime, &mesh, owned).await?;
-    let (quit_rx, owned) = take_quit_channel(&runtime, exit_on_quit, owned).await?;
+    let (named_path, owned, _daemon_lock) =
+        claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
+    let (quit_rx, owned) =
+        take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
     #[cfg(not(feature = "host"))]
-    let state_file = runtime.state_file;
-    let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
-        driver_channels(runtime.driver);
+    let state_file = runtime.state_file.take();
     let started = Instant::now();
     let leave_label = leave_label(&mesh);
-    let chunks = open_chunks(runtime.runtime_base.as_deref(), &mesh.mesh, &mesh.author)?;
+    let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
+    let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
+        driver_channels(runtime.driver);
     let mut state: EventLoopState = initial_state(
         mesh.keys.for_mesh(&mesh.mesh),
         MeshSecrets {
@@ -380,14 +383,27 @@ async fn take_quit_channel(
     runtime: &RuntimeConfig,
     exit_on_quit: bool,
     owned: OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
 ) -> Result<(mpsc::Receiver<()>, OwnedEndpoints)> {
     match quit_channel(runtime, exit_on_quit) {
         Ok(quit_rx) => Ok((quit_rx, owned)),
         Err(error) => {
-            owned.close().await;
+            tokio::join!(owned.close(), release_setup_probes(rendezvous));
             Err(error)
         }
     }
+}
+
+/// Stops the relay ladder walk and waits for the closes of the endpoints that read the busy rungs at setup, for a
+/// run that ends before its loop starts. The end of the loop does the same in `finish`, and the callers run it at
+/// the same time as the close of the owned endpoints, as `finish` does. Without it, a refused start hands those
+/// closes to tasks that nobody waits for: one that a runtime drop cuts off leaves its endpoint open, and iroh logs
+/// an ERROR for it.
+async fn release_setup_probes(rendezvous: &mut RendezvousConfig) {
+    if let Some(rung_probe) = rendezvous.rung_probe.take() {
+        rung_probe.stop_and_wait().await;
+    }
+    super::cohost_arm::wait_for_prober_closes(mem::take(&mut rendezvous.prober_closes)).await;
 }
 
 /// Whether the member key and the run counter stay at a clean end. A state file that the caller named, or an
@@ -400,20 +416,21 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
 
 /// What a host daemon claims before it creates a file: the lock of the one live daemon of this nickname on the mesh.
 /// The run holds it until it ends, after it removed its files. Gives the state file that the caller named, if any.
-/// A start that another daemon refuses closes the endpoint that setup bound for it, so that nothing is dropped without
-/// a close.
+/// A start that another daemon refuses closes the endpoint that setup bound for it, and the probes of setup, so that
+/// nothing is dropped without a close.
 #[cfg(feature = "host")]
 async fn claim_host(
     runtime: &mut RuntimeConfig,
     mesh: &MeshSpec,
     owned: OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
 ) -> Result<(Option<path::PathBuf>, OwnedEndpoints, Option<DaemonLock>)> {
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
     let base = runtime.runtime_base.as_deref();
     match setup::hold_daemon_lock(base, &mesh.mesh, &mesh.author, named_path.as_deref()) {
         Ok(lock) => Ok((named_path, owned, lock)),
         Err(error) => {
-            owned.close().await;
+            tokio::join!(owned.close(), release_setup_probes(rendezvous));
             Err(error)
         }
     }
@@ -458,6 +475,23 @@ fn leave_label(mesh: &MeshSpec) -> String {
         || format!("#{}", mesh.name),
         |raw_topic| format!("topic {raw_topic}"),
     )
+}
+
+/// [`open_chunks`] for the run, which ends at once when the store cannot open: it closes the endpoints and the
+/// probes of setup first, as a refused start does, so that nothing is dropped without a close.
+async fn open_run_chunks(
+    runtime: &RuntimeConfig,
+    mesh: &MeshSpec,
+    owned: &OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
+) -> Result<MeshChunks> {
+    match open_chunks(runtime.runtime_base.as_deref(), &mesh.mesh, &mesh.author) {
+        Ok(chunks) => Ok(chunks),
+        Err(error) => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            Err(error)
+        }
+    }
 }
 
 /// The chunk store of this run: in the folder of the node under the runtime base, and in memory when there is no
