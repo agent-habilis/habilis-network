@@ -309,9 +309,8 @@ impl UnicastPool {
                 Err(error) => Err(error),
             },
         };
-        let unconfirmed = SendVerdict::unconfirms(committed(first), outcome.is_ok());
         match outcome {
-            Err(error) if unconfirmed => {
+            Err(error) if committed(first) => {
                 SendVerdict::Unconfirmed(format!("{error:#}")).into_result()
             }
             other => other,
