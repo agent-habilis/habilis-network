@@ -30,4 +30,13 @@ fn the_sum_never_drops_and_is_infinite_exactly_at_the_saturation() {
         !(infinite_operand || saturates),
         "usability follows the same rule as the infinite cost"
     );
+    kani::cover!(
+        !infinite_operand && !saturates,
+        "two usable costs whose sum stays usable"
+    );
+    kani::cover!(
+        !infinite_operand && saturates,
+        "two usable costs whose sum saturates to the unusable cost"
+    );
+    kani::cover!(infinite_operand, "an operand that is already unusable");
 }
