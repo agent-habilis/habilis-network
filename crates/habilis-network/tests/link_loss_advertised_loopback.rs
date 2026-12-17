@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 use habilis_network::embed::TopologySnapshot;
 use habilis_network::iroh::{EndpointId, RelayUrl};
-use habilis_network::membership::{self, Blocking, Inspect, InspectTest, Membership, Request};
+use habilis_network::membership::{
+    self, Blocking, Inspect, InspectTest, Membership, Messaging, Request,
+};
 use habilis_network::net;
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
@@ -117,6 +119,17 @@ impl Member {
             })
         })
         .await;
+    }
+
+    /// Send a directed message, so that this member's writer toward `to` starts now. A refusal is
+    /// an answer, not a failure: the cut can refuse it.
+    async fn send(&self, to: &str, text: &str) {
+        let to = membership::parse_to(Some(to)).expect("a nickname");
+        let body = membership::msg_body(text).expect("fits one frame");
+        let _ = self
+            .membership
+            .request(|reply| Request::Messaging(Messaging::Send { to, body, reply }))
+            .await;
     }
 
     async fn snapshot(&self) -> TopologySnapshot {
@@ -228,6 +241,10 @@ async fn advertised_after_stuck() -> [Duration; 2] {
     carol.deny_peer("bob").await;
     cut_ip_between(&bob, &carol).await;
     let cut_at = Instant::now();
+    // Traffic each way starts the writer of each end toward the other now, so both hops wait from
+    // the cut and become stuck at the deadline.
+    bob.send("carol", "after the cut").await;
+    carol.send("bob", "after the cut").await;
 
     let ends = [(&bob, bob_id, carol_id), (&carol, carol_id, bob_id)];
     let mut directions = [Direction::default(), Direction::default()];
@@ -245,12 +262,22 @@ async fn advertised_after_stuck() -> [Duration; 2] {
             if direction.stuck_at.is_none() && end.holds_stuck(to).await {
                 direction.stuck_at = Some(now);
             }
-            if direction.gone_at.is_none() && !alice.holds_link(from, to).await {
+            // Only a drop after the hop is stuck counts: a drop before it (a neighbor down whose
+            // link grafts again) says nothing about the vector that the stuck hop sends.
+            if direction.stuck_at.is_some()
+                && direction.gone_at.is_none()
+                && !alice.holds_link(from, to).await
+            {
                 direction.gone_at = Some(now);
             }
         }
         time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(
+        !alice.holds_link(bob_id, carol_id).await && !alice.holds_link(carol_id, bob_id).await,
+        "the graph of alice still holds a link between bob and carol: {:?}",
+        alice.snapshot().await.graph
+    );
     let after: [Duration; 2] = [&directions[0], &directions[1]]
         .map(|direction| direction.advertised_after().expect("both seen"));
     for (name, direction, advertised) in [

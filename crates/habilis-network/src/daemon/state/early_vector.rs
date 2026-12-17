@@ -14,10 +14,19 @@ use n0_future::time::Instant;
 #[derive(Debug, Clone)]
 pub(crate) struct EarlyVector {
     gap: Duration,
-    /// When the last vector went out, whichever arm sent it. None before the first one.
-    last_sent: Option<Instant>,
-    /// When a change that the gap held back is due.
-    due: Option<Instant>,
+    pace: Pace,
+}
+
+/// Where the pace stands.
+#[cfg(feature = "multihop")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// No vector went out in the last gap: a change goes out at once.
+    Ready,
+    /// A vector went out, and the gap ends `until`. No change waits.
+    Cooling { until: Instant },
+    /// A change came inside the gap, and goes out `at` its end.
+    Due { at: Instant },
 }
 
 #[cfg(feature = "multihop")]
@@ -25,40 +34,45 @@ impl EarlyVector {
     pub(crate) fn new(gap: Duration) -> Self {
         Self {
             gap,
-            last_sent: None,
-            due: None,
+            pace: Pace::Ready,
         }
     }
 
     /// Whether a vector for a change may go out at `now`. When the gap since the last one has not
     /// passed, the change is due at its end and the answer is no.
     pub(crate) fn admit(&mut self, now: Instant) -> bool {
-        let Some(last_sent) = self.last_sent else {
-            return true;
-        };
-        let opens_at = last_sent + self.gap;
-        if now >= opens_at {
-            return true;
+        match self.pace {
+            Pace::Ready => true,
+            Pace::Cooling { until } | Pace::Due { at: until } if now >= until => true,
+            Pace::Cooling { until } => {
+                self.pace = Pace::Due { at: until };
+                false
+            }
+            Pace::Due { .. } => false,
         }
-        self.due.get_or_insert(opens_at);
-        false
     }
 
     /// A vector went out at `now`, from a change or from the tick: the gap starts again, and the
     /// change that was due is in it.
     pub(crate) fn sent(&mut self, now: Instant) {
-        self.last_sent = Some(now);
-        self.due = None;
+        self.pace = Pace::Cooling {
+            until: now + self.gap,
+        };
     }
 
     /// When a change that the gap held back is due, if one is.
     pub(crate) fn due(&self) -> Option<Instant> {
-        self.due
+        match self.pace {
+            Pace::Due { at } => Some(at),
+            Pace::Ready | Pace::Cooling { .. } => None,
+        }
     }
 
     /// The due change is being handled now.
     pub(crate) fn take_due(&mut self) {
-        self.due = None;
+        if let Pace::Due { at } = self.pace {
+            self.pace = Pace::Cooling { until: at };
+        }
     }
 }
 

@@ -910,7 +910,7 @@ pub(crate) async fn linkstate_due(state: &mut EventLoopState, context: &HandlerC
 /// multihop handle sends vectors, so on any other node nothing is ever due.
 #[cfg(feature = "multihop")]
 fn linkstate_due_at(state: &EventLoopState) -> Option<TokioInstant> {
-    state.early_vector.due()
+    state.multihop.as_ref().and(state.early_vector.due())
 }
 
 /// Without the `multihop` feature no vector is ever due.
@@ -2030,9 +2030,11 @@ async fn run_loop<Driver: NodeDriver>(
                 lp.underlay_round_ended().await;
             }
             () = route_wake.notified() => {
-                lp.route_wake();
+                // The vector first: a hop that was admitted again is back in our own table, so the
+                // pass over the pairs reads the table as it stands.
                 #[cfg(feature = "multihop")]
                 lp.gate_changed_links().await;
+                lp.route_wake();
             }
             () = sleep_until_opt(linkstate_due_at(&lp.state)) => {
                 #[cfg(feature = "multihop")]
@@ -2883,7 +2885,7 @@ mod route_wake_tests {
     use iroh::endpoint::presets;
     use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 
-    use super::{linkstate_arm, route_wake_arm};
+    use super::{linkstate_arm, linkstate_due, linkstate_now, route_wake_arm};
     use crate::testing::{LaneNode, nick};
     use crate::transport::probe::{PathKind, nudge_climbing_pairs};
 
@@ -2962,6 +2964,77 @@ mod route_wake_tests {
                         "{config:?}"
                     );
                 }
+            },
+        );
+    }
+
+    /// A change of the links sends the vector at once; a change inside the gap is due at its end and
+    /// sends nothing before; a link that came and went inside the gap sends nothing at the end. A
+    /// node without a multihop handle sends nothing and has nothing due.
+    #[test]
+    fn a_change_of_the_links_is_paced_and_a_node_without_multihop_sends_nothing() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let node = LaneNode::start().await;
+                let context = node.context();
+                let mut state = node.state();
+                state.standing.insert(Standing::Meshed);
+                let (first, second) = (
+                    SecretKey::generate().public(),
+                    SecretKey::generate().public(),
+                );
+                state.linked_endpoints.insert(first);
+                linkstate_now(&mut state, &context).await;
+                assert_eq!(
+                    state.last_advertised, None,
+                    "a node without a multihop handle sends no vector"
+                );
+                assert_eq!(state.early_vector.due(), None, "and has nothing due");
+
+                let secret = SecretKey::generate();
+                let me = MultihopHandle::new(
+                    &secret,
+                    loopback_underlay(&secret).await,
+                    HandleConfig::default(),
+                )
+                .expect("a handle");
+                state.multihop = Some(me.clone());
+                linkstate_now(&mut state, &context).await;
+                let sent: Vec<_> = state
+                    .last_advertised
+                    .iter()
+                    .flatten()
+                    .map(|(id, _)| *id)
+                    .collect();
+                assert_eq!(sent, vec![first], "the first change goes out at once");
+                assert_eq!(state.early_vector.due(), None, "nothing is due");
+
+                state.linked_endpoints.insert(second);
+                linkstate_now(&mut state, &context).await;
+                assert_eq!(
+                    state.last_advertised.as_ref().map(Vec::len),
+                    Some(1),
+                    "a change inside the gap does not go out"
+                );
+                assert!(
+                    state.early_vector.due().is_some(),
+                    "it is due at the end of the gap"
+                );
+
+                state.linked_endpoints.remove(&second);
+                linkstate_due(&mut state, &context).await;
+                assert_eq!(
+                    state.last_advertised.as_ref().map(Vec::len),
+                    Some(1),
+                    "a link that came and went inside the gap sends nothing"
+                );
+                assert_eq!(state.early_vector.due(), None, "nothing is due any more");
+
+                state.webrtc_admission.close();
+                me.close().await;
+                node.endpoint.close().await;
             },
         );
     }
