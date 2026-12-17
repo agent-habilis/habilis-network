@@ -67,6 +67,10 @@ fn the_run_of_a_proof_fits_its_wire_text_bound() {
     kani::cover!(digits == 20, "a run of 20 digits is reachable");
 }
 
+/// Injectivity over every string length is a manual argument: the lengths are written ahead of
+/// the strings, so the reading is unique, and this proof checks the layout for one byte of nickname
+/// and one of mesh (a second call or a symbolic length takes it past 150 s).
+///
 /// Reads the signed bytes of a claim back into the claim: a decoder that checks the label, takes the
 /// session key, then the nickname and the mesh each behind a big endian 4 byte length, then the run,
 /// and finds nothing after it. A left inverse of `claim_bytes` is injective: the same joined text cut
@@ -127,7 +131,8 @@ fn assert_reads_back(nickname: &[u8], mesh: &[u8]) {
     assert_eq!(bytes.len(), run_end, "nothing follows the run");
 }
 
-/// The claim reads back for one byte of nickname and one of mesh.
+/// The claim reads back for one byte of nickname and one of mesh. Injectivity over every string
+/// length is a manual argument, not a proof: a second call or a symbolic length passes 150 s.
 #[kani::proof]
 #[kani::unwind(90)]
 fn the_signed_bytes_read_back_for_one_byte_each() {
