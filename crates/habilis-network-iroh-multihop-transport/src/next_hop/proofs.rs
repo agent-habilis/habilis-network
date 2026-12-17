@@ -22,27 +22,18 @@ impl DistanceMap<u8> for DistanceArray {
     }
 }
 
-/// The key of a neighbor in the rule: in wait or not, the cost, the node. `None` when the neighbor is no
-/// candidate: stuck, no path to the destination, or a path whose cost saturates, which is no path.
-fn candidate_key(
-    entry: (u8, LinkMetric),
-    distances: &DistanceArray,
-    waiting: &[bool; NODES],
-    stuck: &[bool; NODES],
-) -> Option<(u8, LinkMetric, u8)> {
-    let (neighbor, link) = entry;
-    let distance = distances.get(&neighbor)?;
-    let cost = link.add(distance);
-    if stuck[usize::from(neighbor)] || !cost.is_usable() {
-        return None;
-    }
-    Some((u8::from(waiting[usize::from(neighbor)]), cost, neighbor))
+/// What a node knows when it chooses: its links, the distances of the nodes, and its gate.
+struct Table {
+    neighbors: [(u8, LinkMetric); LINKS],
+    count: usize,
+    distances: DistanceArray,
+    waiting: [bool; NODES],
+    stuck: [bool; NODES],
 }
 
-/// The choice is the lowest key of the candidates, and none when there is no candidate.
-#[kani::proof]
-#[kani::unwind(5)]
-fn the_choice_is_the_lowest_key_of_the_candidates() {
+/// A symbolic table: up to `LINKS` usable links to nodes `0..NODES`, a distance for each node that is
+/// none or usable, and a symbolic gate.
+fn any_table() -> Table {
     let count: usize = kani::any();
     kani::assume(count <= LINKS);
     let mut neighbors = [(0_u8, LinkMetric::ZERO); LINKS];
@@ -59,49 +50,145 @@ fn the_choice_is_the_lowest_key_of_the_candidates() {
         kani::assume(distance.is_usable());
         *slot = present.then_some(distance);
     }
-    let waiting: [bool; NODES] = [kani::any(), kani::any(), kani::any()];
-    let stuck: [bool; NODES] = [kani::any(), kani::any(), kani::any()];
+    Table {
+        neighbors,
+        count,
+        distances,
+        waiting: [kani::any(), kani::any(), kani::any()],
+        stuck: [kani::any(), kani::any(), kani::any()],
+    }
+}
+
+impl Table {
+    /// The links of this node.
+    fn links(&self) -> &[(u8, LinkMetric)] {
+        &self.neighbors[..self.count]
+    }
+
+    /// The choice of the rule for a cell that came from `from`.
+    fn choose(&self, from: Option<u8>) -> NextHop<u8> {
+        next_hop::choose_hop(
+            self.links(),
+            &self.distances,
+            |node| self.waiting[usize::from(*node)],
+            |node| self.stuck[usize::from(*node)],
+            from,
+        )
+    }
+
+    /// The cost of the link at `index`, when it is a candidate: not stuck, with a path to the destination,
+    /// and a cost that stays usable. A cost that saturates is no path, so it makes no candidate.
+    fn candidate_cost(&self, index: usize) -> Option<LinkMetric> {
+        let (neighbor, link) = self.neighbors[index];
+        if self.stuck[usize::from(neighbor)] {
+            return None;
+        }
+        let cost = link.add(self.distances.get(&neighbor)?);
+        cost.is_usable().then_some(cost)
+    }
+
+    /// Whether `node` is a candidate through some link, and no link of a candidate goes before it: a
+    /// candidate in wait never goes before one that admits, and inside a tier the lower cost goes first,
+    /// and for an equal cost the lower node.
+    fn is_first_candidate(&self, node: u8) -> bool {
+        for chosen in 0..self.count {
+            let Some(chosen_cost) = self.candidate_cost(chosen) else {
+                continue;
+            };
+            if self.neighbors[chosen].0 != node {
+                continue;
+            }
+            let mut first = true;
+            for other in 0..self.count {
+                let Some(other_cost) = self.candidate_cost(other) else {
+                    continue;
+                };
+                let other_node = self.neighbors[other].0;
+                let node_waits = self.waiting[usize::from(node)];
+                let other_waits = self.waiting[usize::from(other_node)];
+                let in_the_same_tier = node_waits == other_waits;
+                let after_the_tier = node_waits && !other_waits;
+                let cost_goes_first =
+                    chosen_cost < other_cost || (chosen_cost == other_cost && node <= other_node);
+                if after_the_tier || (in_the_same_tier && !cost_goes_first) {
+                    first = false;
+                }
+            }
+            if first {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// How many candidate links lead to a node other than `node`.
+    fn candidates_besides(&self, node: u8) -> usize {
+        let mut found = 0;
+        for index in 0..self.count {
+            if self.candidate_cost(index).is_some() && self.neighbors[index].0 != node {
+                found += 1;
+            }
+        }
+        found
+    }
+
+    /// Some link has a distance whose sum with the link reaches the unusable cost.
+    fn has_saturating_link(&self) -> bool {
+        for (neighbor, link) in self.links() {
+            let Some(distance) = self.distances.get(neighbor) else {
+                continue;
+            };
+            if !self.stuck[usize::from(*neighbor)] && !link.add(distance).is_usable() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// There is no choice exactly when no unstuck neighbor has a usable cost. A neighbor that is chosen is
+/// such a candidate, and no candidate goes before it.
+#[kani::proof]
+#[kani::unwind(4)]
+fn the_choice_is_the_first_candidate_of_the_rule() {
+    let table = any_table();
 
     let chosen = next_hop::best_neighbor(
-        &neighbors[..count],
-        &distances,
-        |node| waiting[usize::from(*node)],
-        |node| stuck[usize::from(*node)],
+        table.links(),
+        &table.distances,
+        |node| table.waiting[usize::from(*node)],
+        |node| table.stuck[usize::from(*node)],
     );
 
-    let mut lowest: Option<(u8, LinkMetric, u8)> = None;
-    let mut dropped_for_saturation = false;
-    for entry in &neighbors[..count] {
-        let key = candidate_key(*entry, &distances, &waiting, &stuck);
-        if let Some(found) = key {
-            lowest = Some(lowest.map_or(found, |known| known.min(found)));
-        }
-        let saturated: bool = distances
-            .get(&entry.0)
-            .is_some_and(|distance| !entry.1.add(distance).is_usable());
-        dropped_for_saturation |= saturated && !stuck[usize::from(entry.0)];
+    let mut some_candidate = false;
+    for index in 0..table.count {
+        some_candidate |= table.candidate_cost(index).is_some();
     }
-    let chosen_is_candidate: bool = chosen.is_none_or(|node| {
-        neighbors[..count].iter().any(|entry| {
-            entry.0 == node && candidate_key(*entry, &distances, &waiting, &stuck).is_some()
-        })
-    });
-    assert!(
-        chosen_is_candidate,
-        "a neighbor that is stuck, has no path, or whose path cost saturates is never chosen"
-    );
     assert_eq!(
-        chosen,
-        lowest.map(|key| key.2),
-        "the rule takes the lowest key of the candidates: admitting before waiting, then the cost, then the node"
+        chosen.is_some(),
+        some_candidate,
+        "a neighbor is chosen exactly when an unstuck neighbor has a usable cost"
+    );
+    if let Some(node) = chosen {
+        assert!(
+            table.is_first_candidate(node),
+            "the chosen neighbor is a candidate that no other candidate goes before"
+        );
+    }
+    kani::cover!(
+        table.has_saturating_link(),
+        "a neighbor whose link and distance reach the unusable cost"
     );
     kani::cover!(
-        dropped_for_saturation,
-        "a neighbor whose link and distance sum past the unusable cost"
-    );
-    kani::cover!(
-        chosen.is_some_and(|node| waiting[usize::from(node)]),
+        chosen.is_some_and(|node| table.waiting[usize::from(node)]),
         "a neighbor in wait is chosen when none admits"
+    );
+    kani::cover!(
+        chosen.is_some_and(|node| !table.waiting[usize::from(node)])
+            && table.count == 2
+            && table.waiting[usize::from(table.neighbors[0].0)]
+            && table.candidate_cost(0).is_some(),
+        "a neighbor that admits is chosen over a candidate in wait"
     );
 }
 
@@ -109,45 +196,16 @@ fn the_choice_is_the_lowest_key_of_the_candidates() {
 /// choice with `from` is the choice without `from`, turned back when it is `from`: so a cache that keys
 /// the choice without `from` is exact.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(4)]
 fn the_choice_with_from_is_the_choice_without_from_turned_back() {
-    let count: usize = kani::any();
-    kani::assume(count <= LINKS);
-    let mut neighbors = [(0_u8, LinkMetric::ZERO); LINKS];
-    for neighbor in &mut neighbors[..count] {
-        let node: u8 = kani::any();
-        let link = LinkMetric::new(kani::any());
-        kani::assume(usize::from(node) < NODES && link.is_usable());
-        *neighbor = (node, link);
-    }
-    let mut distances = DistanceArray([None; NODES]);
-    for slot in &mut distances.0 {
-        let present: bool = kani::any();
-        let distance = LinkMetric::new(kani::any());
-        kani::assume(distance.is_usable());
-        *slot = present.then_some(distance);
-    }
-    let waiting: [bool; NODES] = [kani::any(), kani::any(), kani::any()];
-    let stuck: [bool; NODES] = [kani::any(), kani::any(), kani::any()];
+    let table = any_table();
     let has_origin: bool = kani::any();
     let origin: u8 = kani::any();
     kani::assume(usize::from(origin) < NODES);
     let from = has_origin.then_some(origin);
 
-    let with_from = next_hop::choose_hop(
-        &neighbors[..count],
-        &distances,
-        |node| waiting[usize::from(*node)],
-        |node| stuck[usize::from(*node)],
-        from,
-    );
-    let without_from = next_hop::choose_hop(
-        &neighbors[..count],
-        &distances,
-        |node| waiting[usize::from(*node)],
-        |node| stuck[usize::from(*node)],
-        None,
-    );
+    let with_from = table.choose(from);
+    let without_from = table.choose(None);
 
     assert_eq!(
         with_from,
@@ -160,13 +218,13 @@ fn the_choice_with_from_is_the_choice_without_from_turned_back() {
             "a cell never goes back to the hop that it came from"
         );
         assert!(
-            !stuck[usize::from(node)],
+            !table.stuck[usize::from(node)],
             "a stuck neighbor is never chosen"
         );
     }
     kani::cover!(
-        with_from == NextHop::TurnedBack,
-        "the best neighbor is the origin of the cell"
+        with_from == NextHop::TurnedBack && table.candidates_besides(origin) >= 1,
+        "the best neighbor is the origin of the cell although another candidate exists, and it is not taken"
     );
     kani::cover!(
         matches!(with_from, NextHop::Forward(_)),
