@@ -412,6 +412,42 @@ fn one_silent_report_is_not_a_window_of_silence_however_late_it_is_read() {
     );
 }
 
+/// A probe that cannot dial reports silence only once the probe time is over, as a real silent rung
+/// does. An unmeshed member reads the ladder on every report and asks a silent rung again, so an
+/// instant report made it ask in a loop: thousands of probes and re-grafts a second in a loopback
+/// round (habilis-network#94).
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+#[test]
+fn a_probe_that_cannot_dial_reports_silence_after_the_probe_time() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::RungWatch;
+
+        let params = public_params();
+        let node = SecretKey::generate().public();
+        beacon::set_blind_rung_probes(node, true);
+        let (reports, mut arrivals) = mpsc::unbounded_channel();
+        let mut rungs = RungWatch::new(reports);
+
+        let asked = Instant::now();
+        rungs.ask(&params, node, 4343, true);
+        let report = arrivals.recv().await.expect("the probe reports");
+        let took = Instant::now().saturating_duration_since(asked);
+        beacon::set_blind_rung_probes(node, false);
+        rungs.finish().await;
+
+        assert_eq!(
+            report.answer,
+            lookup::ProbeAnswer::NoAnswer,
+            "a blind probe reads silence"
+        );
+        assert!(
+            took >= tuning::RENDEZVOUS_PROBE,
+            "a probe that cannot dial reported silence after {took:?}, before the probe time of {:?}",
+            tuning::RENDEZVOUS_PROBE
+        );
+    });
+}
+
 /// A probe task that was given up can still report. Its report answers an ask that is over, and
 /// it must not end the wait for the probe that replaced it: the loop would walk on an answer
 /// that is older than the ask it waits for.
