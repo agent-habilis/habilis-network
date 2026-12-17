@@ -215,6 +215,12 @@ pub(crate) struct Ceiling {
     last_batch: Option<Instant>,
 }
 
+/// Where a batch eviction stops: ninety percent of the ceiling, rounded up. `cap - cap / 10` is that number, and
+/// unlike `cap * 9 / 10` it cannot overflow for a ceiling near the top of `usize`.
+fn batch_target(cap: usize) -> usize {
+    cap - cap / 10
+}
+
 impl Ceiling {
     pub(crate) fn new(cap: usize) -> Self {
         Self {
@@ -479,7 +485,7 @@ impl Ceiling {
 
     /// The limit `2C` on all the connections of the node: direct, pinned, and inbound above `C`.
     pub(crate) fn total_cap(&self) -> usize {
-        self.cap * 2
+        self.cap.saturating_mul(2)
     }
 
     /// Every peer that holds a connection of any kind.
@@ -762,7 +768,7 @@ impl Ceiling {
             .last_batch
             .is_none_or(|at| now.duration_since(at) >= BATCH_EVERY);
         if batch_due {
-            let target = (self.cap * 9).div_ceil(10);
+            let target = batch_target(self.cap);
             let extra = units.saturating_sub(evict.len()).saturating_sub(target);
             let already = evict.len();
             let remaining = candidates.iter().skip(already);
@@ -798,6 +804,24 @@ mod tests {
     };
     use crate::testing;
     use crate::util::jitter::Spread;
+
+    /// A cap near the top of `usize` must not overflow the limit of all connections or the target of a batch.
+    #[test]
+    fn a_huge_cap_does_not_overflow_the_total_cap_or_the_batch_target() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(usize::MAX);
+        assert_eq!(
+            ceiling.total_cap(),
+            usize::MAX,
+            "twice a huge cap saturates"
+        );
+        let admission = ceiling.register_quic(testing::endpoint_id(1), start);
+        assert!(
+            admission.evict.is_empty(),
+            "a huge cap evicts nobody: {admission:?}"
+        );
+    }
 
     #[test]
     fn an_eviction_holds_proactive_dials_for_a_minute_within_the_jitter() {
@@ -2066,3 +2090,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;
