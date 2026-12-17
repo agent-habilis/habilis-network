@@ -351,11 +351,10 @@ pub(super) fn read_u16(bytes: &[u8], position: &mut usize) -> Result<u16, Config
 }
 
 /// Feature byte appended after the lookups when a mesh carries a password
-/// and/or is invite-only. Appended — not a spare lookup-flags bit — because
-/// old binaries ignore unknown flag bits (they would silently decode a
-/// featured id and sit in an empty topic) but hard-error on trailing config
-/// bytes. One feature byte gates both features; their fields follow in a fixed
-/// order (password verifier, then issuer pubkey).
+/// and/or is invite-only. One feature byte gates both features; their fields
+/// follow in a fixed order (password verifier, then issuer pubkey). A decode
+/// refuses a lookup flag with a bit that no lookup owns, so the feature byte is
+/// not a spare lookup-flags bit.
 const FEATURE_PASSWORD: u8 = 0b0001;
 
 /// Feature bit marking an invite-only mesh: joining needs a creator-minted
@@ -496,16 +495,8 @@ impl MeshConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.lookups.validate()?;
         let transport = &self.transport;
-        if transport.multihop_has_no_direct_path() {
-            return Err(ConfigError::Invalid(
-                super::transport::MULTIHOP_ALONE.to_owned(),
-            ));
-        }
-        if !transport.has_direct_path() {
-            return Err(ConfigError::Invalid(
-                "a mesh needs a direct path: transport `udp`, `webrtc`, or both".to_owned(),
-            ));
-        }
+        transport
+            .check_direct_path("a mesh needs a direct path: transport `udp`, `webrtc`, or both")?;
         let no_relay = self.lookups.relay_lookup == RelayChoice::Disabled;
         if transport.allows(Transport::Relay) && no_relay {
             return Err(ConfigError::Invalid("transport `relay` needs lookup `relay`: with the relay disabled there is none to carry payload".to_owned()));
