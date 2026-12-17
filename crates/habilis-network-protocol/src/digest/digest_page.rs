@@ -30,8 +30,10 @@ impl DigestPage {
     /// # Errors
     ///
     /// The refusals of the parser: no row, an index past the total, entries that are not sorted, and
-    /// an entry outside the page range. The parser refuses a first page that does not start at the
-    /// zero key and a last page that has an end key too, a page that this function never builds.
+    /// an entry outside the page range. A total that is not the number of pages the entries fill at
+    /// `rows` to a page is refused too, so the last page never has an end key and no page is empty
+    /// past the first. The parser refuses a first page that does not start at the zero key and a
+    /// last page that has an end key, a page that this function never builds.
     ///
     /// # Examples
     ///
@@ -55,6 +57,9 @@ impl DigestPage {
         }
         if index >= total {
             return Err(DigestError::IndexPastTotal);
+        }
+        if total != page_count(sorted.len(), rows) {
+            return Err(DigestError::BadTotal);
         }
         if sorted.windows(2).any(|pair| {
             let (below, above) = (pair[0].key(), pair[1].key());
@@ -223,6 +228,12 @@ impl TryFrom<PageWire> for DigestPage {
     }
 }
 
+/// The number of pages that `len` entries fill at `rows` to a page: one page at least, so an empty
+/// store still has a first page.
+fn page_count(len: usize, rows: usize) -> usize {
+    len.div_ceil(rows).max(1)
+}
+
 /// The hash of digest entries in the order given: each entry is its key, its version and its hash.
 #[must_use]
 pub fn page_hash(entries: &[DigestEntry]) -> ContentHash {
@@ -278,11 +289,40 @@ mod tests {
         );
     }
 
+    /// A page that `build` returns is a page its own wire parser accepts.
     #[test]
-    fn build_of_a_huge_index_lists_no_entries_and_does_not_overflow() {
-        let page = DigestPage::build(&[entry(1)], 2, usize::MAX - 1, usize::MAX)
-            .expect("an index below the total is a page");
-        assert!(page.entries().is_empty(), "no entry sits past the end");
+    fn a_built_page_survives_the_wire_round_trip() {
+        let rows = [entry(1), entry(2)];
+        let built = DigestPage::build(&rows, 1, 0, 1);
+        let wire_form = built.map(|page| {
+            let text = serde_json::to_string(&page).expect("a page serializes");
+            serde_json::from_str::<DigestPage>(&text)
+        });
+        assert!(
+            !matches!(wire_form, Ok(Err(_))),
+            "build returned a page that the parser refuses: {wire_form:?}"
+        );
+    }
+
+    /// A total past the number of pages that the entries fill is refused, so no empty trailing page
+    /// falls back to the zero key and overlaps the first page.
+    #[test]
+    fn build_refuses_a_total_that_the_entries_do_not_fill() {
+        let rows = [entry(1), entry(2)];
+        let built = DigestPage::build(&rows, 1, 3, 5);
+        assert!(
+            matches!(built, Err(DigestError::BadTotal)),
+            "an empty trailing page must be refused, got {built:?}"
+        );
+    }
+
+    #[test]
+    fn build_of_a_huge_index_is_refused_and_does_not_overflow() {
+        let built = DigestPage::build(&[entry(1)], 2, usize::MAX - 1, usize::MAX);
+        assert!(
+            matches!(built, Err(DigestError::BadTotal)),
+            "a huge total is not the page count, got {built:?}"
+        );
     }
 
     #[test]
