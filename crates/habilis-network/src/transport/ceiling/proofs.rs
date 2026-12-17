@@ -95,3 +95,38 @@ fn an_admission_reports_exactly_the_units_it_could_not_remove() {
         "an admission that finds every other peer busy"
     );
 }
+
+/// A unit is free exactly when the exact count of units, reservations and claims is below the cap, with no
+/// wrap for a huge count; and taking the free unit keeps the units and reservations within the cap.
+#[kani::proof]
+fn a_free_unit_keeps_units_and_reservations_within_the_cap() {
+    let units: usize = kani::any();
+    let reserved: usize = kani::any();
+    let spoken_for: usize = kani::any();
+    let cap: usize = kani::any();
+
+    let free = ceiling::unit_is_free(units, reserved, spoken_for, cap);
+
+    let exact = u128::try_from(units).expect("a usize fits a u128")
+        + u128::try_from(reserved).expect("a usize fits a u128")
+        + u128::try_from(spoken_for).expect("a usize fits a u128");
+    assert_eq!(
+        free,
+        exact < u128::try_from(cap).expect("a usize fits a u128"),
+        "a unit is free exactly when the exact total is below the cap"
+    );
+    if free {
+        assert!(
+            u128::try_from(units).expect("a usize fits a u128")
+                + u128::try_from(reserved).expect("a usize fits a u128")
+                + 1
+                <= u128::try_from(cap).expect("a usize fits a u128"),
+            "reserving the free unit keeps units and reservations within the cap"
+        );
+    }
+    kani::cover!(free, "a free unit");
+    kani::cover!(
+        !free && units.checked_add(reserved).is_none(),
+        "a count that would wrap"
+    );
+}

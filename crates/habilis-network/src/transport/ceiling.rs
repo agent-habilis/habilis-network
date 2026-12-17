@@ -228,6 +228,12 @@ fn over_after(units: usize, evicted: usize, cap: usize) -> usize {
     units.saturating_sub(evicted).saturating_sub(cap)
 }
 
+/// Whether a unit is free under `cap`: the units that count, the units reserved for dials in flight and the
+/// `spoken_for` of a caller leave room for one more. The sum saturates, so a huge count never wraps to a free unit.
+fn unit_is_free(units: usize, reserved: usize, spoken_for: usize, cap: usize) -> bool {
+    units.saturating_add(reserved).saturating_add(spoken_for) < cap
+}
+
 /// Where a batch eviction stops: ninety percent of the ceiling, rounded up. `cap - cap / 10` is that number, and
 /// unlike `cap * 9 / 10` it cannot overflow for a ceiling near the top of `usize`.
 fn batch_target(cap: usize) -> usize {
@@ -395,7 +401,7 @@ impl Ceiling {
         if self.holds(peer) || !self.evicts || self.rendezvous == Some(peer) {
             return DialPlan::Direct;
         }
-        if self.units() + self.reserved.len() < self.cap {
+        if unit_is_free(self.units(), self.reserved.len(), 0, self.cap) {
             self.reserved.insert(peer);
             return DialPlan::Direct;
         }
@@ -420,7 +426,7 @@ impl Ceiling {
         self.holds(peer)
             || !self.evicts
             || self.rendezvous == Some(peer)
-            || self.units() + self.reserved.len() + extra < self.cap
+            || unit_is_free(self.units(), self.reserved.len(), extra, self.cap)
     }
 
     /// [`Self::has_room`], and a free unit is reserved for the dial, under the same lock, so that
