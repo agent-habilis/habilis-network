@@ -45,7 +45,8 @@ impl PendingSlices {
     /// A full set drops the keys that waited for the TTL first. If it is still full, it evicts the
     /// key that arrived first, and logs the eviction. A newer version restarts the wait of its key
     /// but not its place in the order, so the cap bounds the number of keys, not how long each one
-    /// waits. Returns `true` when the frame is held.
+    /// waits. Returns `true` when the frame is held, and `false` for a version that is not newer than
+    /// the held one, or for a set whose cap is zero.
     pub(crate) fn hold(&mut self, frame: &Verified, version: u64, now: Instant) -> bool {
         let key = frame.key();
         if let Some(held) = self.held.get_mut(&key) {
@@ -58,9 +59,11 @@ impl PendingSlices {
             return true;
         }
         self.expire(now);
-        if self.held.len() >= self.cap
-            && let Some(oldest) = self.order.pop_front()
-        {
+        if self.held.len() >= self.cap {
+            // A set with no place (a cap of zero) has no key to evict, and holds nothing.
+            let Some(oldest) = self.order.pop_front() else {
+                return false;
+            };
             self.held.remove(&oldest);
             tracing::debug!(target: "habilis_network::gossip", "a held slice was evicted at the pending cap");
         }
@@ -235,6 +238,19 @@ mod tests {
         );
         assert_eq!(held.held_version(&key(2)), None, "the expired B is gone");
         assert_eq!(held.held_version(&key(3)), Some(1), "C is held");
+    }
+
+    /// The cap bounds the number of keys, whatever the cap: a set with no place holds no key.
+    #[test]
+    fn a_set_with_a_cap_of_zero_holds_nothing() {
+        let mut held = PendingSlices::new(0, Duration::from_secs(90));
+        let t0 = Instant::now();
+        let kept = held.hold(&frame(key(1), 1), 1, t0);
+        assert!(
+            !kept && held.is_empty(),
+            "a set with a cap of zero held {} key(s)",
+            held.len()
+        );
     }
 
     #[test]
