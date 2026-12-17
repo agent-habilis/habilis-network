@@ -792,3 +792,38 @@ mod prop {
                 }
     }
 }
+
+/// A lookup flags byte with a bit that no lookup owns is refused: two different ids would decode to
+/// one config, and derive one topic.
+#[test]
+fn lookup_flags_with_an_unknown_bit_are_refused() {
+    let _guard = ::habilis_network_test_tracing::init();
+    for flags in [0x10u8, 0x20, 0x40, 0x80, 0xf0, 0xf1] {
+        let mut position = 0;
+        let decoded = LookupOpts::decode_from(&[flags], &mut position);
+        assert!(
+            decoded.is_err(),
+            "the flags byte {flags:#04x} has a bit no lookup owns, and was accepted: {decoded:?}"
+        );
+    }
+}
+
+/// A transport policy byte that names no direct path is refused: no udp and no webrtc leaves the
+/// members with no way to link, and multihop alone has nothing to ride.
+#[test]
+fn a_transport_byte_with_no_direct_path_is_refused() {
+    let _guard = ::habilis_network_test_tracing::init();
+    for byte in [0b0000u8, 0b0100, 0b1000, 0b1100] {
+        let policy = TransportPolicy::try_from(byte);
+        assert!(
+            policy.is_err(),
+            "the byte {byte:#06b} names no direct path, and was accepted: {policy:?}"
+        );
+    }
+    for byte in [0b0001u8, 0b0010, 0b0011, 0b1111] {
+        assert!(
+            TransportPolicy::try_from(byte).is_ok(),
+            "the byte {byte:#06b} has a direct path"
+        );
+    }
+}

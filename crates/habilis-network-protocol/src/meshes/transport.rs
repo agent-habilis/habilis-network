@@ -208,6 +208,11 @@ impl TransportPolicy {
             && !self.allows(Transport::WebRtc)
     }
 
+    /// Whether the policy names a path that two members can open directly: `udp` or `webrtc`.
+    pub(super) fn has_direct_path(&self) -> bool {
+        self.allows(Transport::Udp) || self.allows(Transport::WebRtc)
+    }
+
     /// The policy as the one byte the mesh id carries.
     pub(crate) fn to_byte(&self) -> u8 {
         self.transports
@@ -237,7 +242,7 @@ impl TryFrom<&[Transport]> for TransportPolicy {
         if policy.multihop_has_no_direct_path() {
             return Err(ConfigError::Invalid(MULTIHOP_ALONE.to_owned()));
         }
-        if !policy.allows(Transport::Udp) && !policy.allows(Transport::WebRtc) {
+        if !policy.has_direct_path() {
             return Err(ConfigError::Invalid(
                 "a transport list needs a direct path: name `udp`, `webrtc`, or both".to_owned(),
             ));
@@ -252,7 +257,8 @@ impl TryFrom<u8> for TransportPolicy {
     /// The policy a mesh id's byte names.
     ///
     /// # Errors
-    /// A [`ConfigError::Invalid`] when the byte sets a bit this build does not know.
+    /// A [`ConfigError::Invalid`] when the byte sets a bit this build does not know, or names no
+    /// direct path: neither `udp` nor `webrtc`, with or without `multihop` and `relay`.
     fn try_from(byte: u8) -> Result<Self, Self::Error> {
         if byte & !super::lookup::KNOWN_TRANSPORT_BITS != 0 {
             return Err(ConfigError::Invalid(format!(
@@ -268,7 +274,16 @@ impl TryFrom<u8> for TransportPolicy {
         .into_iter()
         .filter(|transport| byte & transport.bit() != 0)
         .collect();
-        Ok(Self { transports })
+        let policy = Self { transports };
+        if policy.multihop_has_no_direct_path() {
+            return Err(ConfigError::Invalid(MULTIHOP_ALONE.to_owned()));
+        }
+        if !policy.has_direct_path() {
+            return Err(ConfigError::Invalid(format!(
+                "transport policy {byte:#04x} names no direct path: it needs `udp`, `webrtc`, or both"
+            )));
+        }
+        Ok(policy)
     }
 }
 

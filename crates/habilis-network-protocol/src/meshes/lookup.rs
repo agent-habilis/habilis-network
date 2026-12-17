@@ -242,6 +242,11 @@ impl LookupOpts {
             .get(*position)
             .ok_or(ConfigError::Truncated("truncated lookup flags"))?;
         *position += 1;
+        if flags & !KNOWN_LOOKUP_FLAGS != 0 {
+            return Err(ConfigError::Invalid(format!(
+                "unsupported lookup flag bits {flags:#04x}: one config has one encoding"
+            )));
+        }
         let mdns = flags & 0b0001 != 0;
         let dht = flags & 0b0010 != 0;
         let relay_enabled = flags & 0b0100 != 0;
@@ -351,6 +356,11 @@ pub(super) const TRANSPORT_MULTIHOP: u8 = 0b0100;
 pub(super) const TRANSPORT_RELAY: u8 = 0b1000;
 pub(super) const KNOWN_TRANSPORT_BITS: u8 =
     TRANSPORT_UDP | TRANSPORT_WEBRTC | TRANSPORT_MULTIHOP | TRANSPORT_RELAY;
+
+/// The lookup flags that a byte may carry: `mdns`, `dht`, the relay, and the custom ladder. A byte
+/// with another bit would decode to a config that encodes to a different byte, so one mesh would
+/// have two ids.
+const KNOWN_LOOKUP_FLAGS: u8 = 0b1111;
 
 const KNOWN_FEATURES: u8 = FEATURE_PASSWORD | FEATURE_INVITE_ONLY;
 
@@ -471,7 +481,7 @@ impl MeshConfig {
                 super::transport::MULTIHOP_ALONE.to_owned(),
             ));
         }
-        if !transport.allows(Transport::Udp) && !transport.allows(Transport::WebRtc) {
+        if !transport.has_direct_path() {
             return Err(ConfigError::Invalid(
                 "a mesh needs a direct path: transport `udp`, `webrtc`, or both".to_owned(),
             ));
