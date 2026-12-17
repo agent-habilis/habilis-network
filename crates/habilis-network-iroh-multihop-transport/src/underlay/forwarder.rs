@@ -338,10 +338,19 @@ impl Forwarder {
             remote: Destination::new(cell.src).encode(),
             packet: cell.packet,
         };
-        if self.inbound.try_send(delivered).is_ok() {
-            self.delivered.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.note_drop("inbox of the local transport is full");
+        match self.inbound.try_send(delivered) {
+            Ok(()) => {
+                self.delivered.fetch_add(1, Ordering::Relaxed);
+            }
+            // The transport does not keep up: a fault a person can act on.
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.note_drop("inbox of the local transport is full");
+            }
+            // The transport is gone (the endpoint above it shut down) and a cell still arrived on the
+            // underlay: nothing will read it, and nothing is wrong.
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.note_normal_drop("the local transport is closed");
+            }
         }
     }
 

@@ -943,6 +943,24 @@ mod tests {
         });
     }
 
+    /// A cell that ends here after the local transport is gone is dropped and counted, with no warning: the
+    /// endpoint above shut down, and a cell that was already on the way is no fault. A full inbox is one.
+    #[test]
+    fn a_cell_for_a_closed_transport_is_dropped_without_a_warning() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (forwarder, app, received) = forwarder().await;
+            drop(received);
+            let source = stranger(1);
+            forwarder.handle_cell(cell(app, source.app_id, MAX_CELL_HOPS), source.underlay_id);
+            let counters = forwarder.counters();
+            assert_eq!(
+                (counters.delivered, counters.dropped),
+                (0, 1),
+                "the cell is dropped and counted"
+            );
+        });
+    }
+
     #[test]
     fn a_packet_that_does_not_fit_the_buffer_is_counted_as_dropped() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -1628,6 +1646,10 @@ mod tests {
         }
         let charged = from.forwarder.pool.queued_bytes.load(Ordering::Relaxed);
         habilis_network_iroh_transport_util::block_ip_to(local, []);
+        // A try that did not hold its cell ends here, and the cell can still be on the way: both nodes
+        // close now, so no cell reaches a node whose inbox this try no longer reads.
+        to.forwarder.underlay.close().await;
+        from.forwarder.underlay.close().await;
         held.then_some(charged)
     }
 
