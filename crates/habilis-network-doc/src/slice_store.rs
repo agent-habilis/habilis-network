@@ -1200,19 +1200,20 @@ impl SliceStore {
         page_hash(&self.sorted_entries()) == *root
     }
 
-    /// The keys that `page` lists and this store would take: a key it lacks, or a key at a lower
-    /// version, or at the same version with a lower hash. A gone key is never wanted. This is the
+    /// The keys that `page` lists and this store would take, by the winner rule of [`SliceStore::ingest`]: a key it
+    /// lacks, or a key at a lower version, or at the same version with a lower hash. A gone key is never wanted. This is the
     /// pull of the asker.
     pub fn wanted_from<'a>(&'a self, page: &'a DigestPage) -> impl Iterator<Item = AuthorKey> + 'a {
         let listed = page.entries().iter();
         let unknown = listed.filter(move |entry| !self.is_gone(&entry.key()));
         unknown
-            .filter(move |entry| match self.slices.get(&entry.key()) {
-                None => true,
-                Some(held) => {
-                    entry.version() > held.version
-                        || (entry.version() == held.version && entry.hash() < held.hash)
-                }
+            .filter(move |entry| {
+                let held = self.slices.get(&entry.key());
+                let held_stamp = held.map(|held| (held.version, held.hash));
+                matches!(
+                    judge(held_stamp, (entry.version(), entry.hash())),
+                    Judged::Take { .. }
+                )
             })
             .map(DigestEntry::key)
     }
