@@ -20,7 +20,7 @@ fn a_chunk_range_is_its_fixed_slice_clamped_to_the_file() {
     if index < chunk_count(size) {
         assert_eq!(
             range.start,
-            index as u64 * CHUNK_BYTES,
+            u64::try_from(index).expect("a chunk index fits a u64") * CHUNK_BYTES,
             "chunk k starts at k times the chunk width"
         );
         assert_eq!(
@@ -60,12 +60,12 @@ fn the_covering_chunks_hold_the_first_and_the_last_byte_of_the_range() {
         let last_byte = offset.saturating_add(len).min(size) - 1;
         assert_eq!(
             covering.start,
-            chunk_map::index_at(offset),
+            usize::try_from(offset / CHUNK_BYTES).expect("a chunk index fits a usize"),
             "the first chunk holds the first byte"
         );
         assert_eq!(
             covering.end,
-            chunk_map::index_at(last_byte) + 1,
+            usize::try_from(last_byte / CHUNK_BYTES).expect("a chunk index fits a usize") + 1,
             "the last chunk holds the last byte"
         );
     }

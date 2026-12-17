@@ -137,7 +137,8 @@ impl ChunkMap {
         range_of(self.size, index)
     }
 
-    /// Which chunks cover `[offset, offset + len)`.
+    /// Which chunks cover `[offset, offset + len)`. The end is clamped to the chunk count of the size,
+    /// which is the number of leaves by the invariant of `build_tree`.
     #[must_use]
     pub fn indices_for(&self, offset: u64, len: u64) -> ops::Range<usize> {
         indices_for(self.size, offset, len)

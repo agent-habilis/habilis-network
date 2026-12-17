@@ -1,5 +1,7 @@
 //! Kani proofs of the hex digest parser.
 
+use std::array;
+
 use crate::chunk_hash;
 
 /// A 64-byte string decodes to a digest exactly when every byte is a hex digit, and the digest then
@@ -7,7 +9,7 @@ use crate::chunk_hash;
 #[kani::proof]
 #[kani::unwind(70)]
 fn sixty_four_bytes_decode_exactly_when_every_byte_is_a_hex_digit() {
-    let bytes: [u8; 64] = std::array::from_fn(|_| kani::any());
+    let bytes: [u8; 64] = array::from_fn(|_| kani::any());
 
     let decoded = chunk_hash::decode_hex(&bytes);
 
@@ -17,11 +19,13 @@ fn sixty_four_bytes_decode_exactly_when_every_byte_is_a_hex_digit() {
     }
     assert_eq!(decoded.is_some(), all_hex, "only hex digits decode");
     if let Some(digest) = decoded {
-        let high = chunk_hash::hex_nibble(bytes[0]).expect("a hex digit has a value");
+        let at: usize = kani::any_where(|at: &usize| *at < 32);
+        let high = chunk_hash::hex_nibble(bytes[2 * at]).expect("a hex digit has a value");
+        let low = chunk_hash::hex_nibble(bytes[2 * at + 1]).expect("a hex digit has a value");
         assert_eq!(
-            digest[0] >> 4,
-            high,
-            "the first digit is the high half of the first byte"
+            digest[at],
+            (high << 4) | low,
+            "each pair of digits spells one byte of the digest"
         );
     }
     kani::cover!(all_hex, "a valid digest");
