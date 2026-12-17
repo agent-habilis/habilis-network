@@ -52,18 +52,20 @@ impl<'de> Deserialize<'de> for ShardGroup {
         Decoder: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        Uuid::parse_str(&raw).map_err(|_| Error::custom("invalid shard group"))?;
-        Ok(Self(raw))
+        Self::parse_uuid(&raw).ok_or_else(|| Error::custom("invalid shard group"))
     }
 }
 
 impl ShardGroup {
     /// Adopt an existing UUID string as the group id — the chat path names a
     /// split body's group by its payload's own logical id, so the reassembled
-    /// logical id *is* the payload's own id. `None` for a non-UUID.
+    /// logical id *is* the payload's own id. `None` for a non-UUID, and for a UUID that is not in
+    /// its canonical form (lowercase, hyphenated): one group has one spelling, so its shards never
+    /// split across two reassembly keys.
     #[must_use]
     pub fn parse_uuid(raw: &str) -> Option<Self> {
-        Uuid::parse_str(raw).ok().map(|_| Self(raw.to_string()))
+        let uuid = Uuid::parse_str(raw).ok()?;
+        (uuid.hyphenated().to_string() == raw).then(|| Self(raw.to_owned()))
     }
 }
 
@@ -167,6 +169,26 @@ mod shard_tests {
             ShardGroup::parse_uuid("not-a-uuid").is_none(),
             "a non-uuid shard group is refused by parse_uuid"
         );
+    }
+
+    /// One group has one spelling: a UUID in another form names the same group as the canonical
+    /// text, so it would split the shards of one body across two reassembly keys.
+    #[test]
+    fn a_group_in_a_non_canonical_uuid_form_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for form in [
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400e29b41d4a716446655440000",
+            "{550e8400-e29b-41d4-a716-446655440000}",
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert!(
+                ShardGroup::parse_uuid(form).is_none(),
+                "parse_uuid must refuse the form {form}"
+            );
+            let parsed: Result<ShardGroup, _> = serde_json::from_str(&format!("\"{form}\""));
+            assert!(parsed.is_err(), "deserialize must refuse the form {form}");
+        }
     }
 
     #[test]
