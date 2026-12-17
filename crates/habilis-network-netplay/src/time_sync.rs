@@ -68,26 +68,28 @@ impl TimeSync {
     /// exact, and it keeps this crate's "no floats" advice true of its own
     /// code as well as its consumers'.
     pub(crate) fn recommend_skip(&self) -> u32 {
-        let local = sum(&self.local);
-        let remote = sum(&self.remote);
-
-        // The peer is at least as far ahead as us: not our turn to yield.
-        if remote >= local {
-            return 0;
-        }
-        // Half the difference, still scaled by WINDOW. Halved because both
-        // sides correct: yielding the whole gap would overshoot into being
-        // the one behind.
-        let lead_scaled = (local - remote) / 2;
-        let window = i64::try_from(WINDOW).unwrap_or(i64::MAX);
-        if lead_scaled < MIN_ADVANTAGE_TO_CORRECT * window {
-            return 0;
-        }
-        let whole_frames = lead_scaled / window;
-        u32::try_from(whole_frames)
-            .unwrap_or(MAX_SKIP)
-            .min(MAX_SKIP)
+        skip_for(sum(&self.local), sum(&self.remote))
     }
+}
+
+/// The skip for window totals `local` and `remote`, each scaled by [`WINDOW`].
+fn skip_for(local: i64, remote: i64) -> u32 {
+    // The peer is at least as far ahead as us: not our turn to yield.
+    if remote >= local {
+        return 0;
+    }
+    // Half the difference, still scaled by WINDOW. Halved because both
+    // sides correct: yielding the whole gap would overshoot into being
+    // the one behind.
+    let lead_scaled = (local - remote) / 2;
+    let window = i64::try_from(WINDOW).unwrap_or(i64::MAX);
+    if lead_scaled < MIN_ADVANTAGE_TO_CORRECT * window {
+        return 0;
+    }
+    let whole_frames = lead_scaled / window;
+    u32::try_from(whole_frames)
+        .unwrap_or(MAX_SKIP)
+        .min(MAX_SKIP)
 }
 
 /// The window's total, in `i64` so a burst of large advantages cannot
@@ -102,9 +104,13 @@ pub(crate) fn frame_advantage(current_frame: Frame, last_received_frame: Frame) 
     current_frame - last_received_frame
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::TimeSync;
+    use crate::frame::Frame;
 
     #[test]
     fn a_steady_state_recommends_no_correction() {
@@ -174,6 +180,17 @@ mod tests {
             sync.recommend_skip(),
             super::MAX_SKIP,
             "the correction is capped at the drift"
+        );
+    }
+
+    #[test]
+    fn the_advantage_of_the_extreme_frames_is_a_number_not_an_overflow() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert_eq!(
+            super::frame_advantage(Frame::MAX, Frame::NULL),
+            i32::MAX,
+            "the span from no frame to the last frame saturates"
         );
     }
 }
