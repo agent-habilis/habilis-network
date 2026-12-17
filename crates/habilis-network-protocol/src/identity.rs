@@ -378,7 +378,8 @@ pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut bytes = [0u8; 32];
-    for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    let (pairs, _): (&[[u8; 2]], &[u8]) = hex.as_bytes().as_chunks();
+    for (byte, pair) in bytes.iter_mut().zip(pairs) {
         *byte = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Some(bytes)
@@ -388,7 +389,8 @@ pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
 pub(crate) fn encode_lower_hex_32(bytes: &[u8; 32]) -> [u8; 64] {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = [0u8; 64];
-    for (pair, byte) in text.chunks_exact_mut(2).zip(bytes) {
+    let (pairs, _): (&mut [[u8; 2]], &mut [u8]) = text.as_chunks_mut();
+    for (pair, byte) in pairs.iter_mut().zip(bytes) {
         pair[0] = DIGITS[usize::from(byte >> 4)];
         pair[1] = DIGITS[usize::from(byte & 0x0f)];
     }
@@ -432,8 +434,9 @@ fn parse_hex(hex: &str) -> Result<Vec<u8>> {
     if !bytes.len().is_multiple_of(2) {
         anyhow::bail!("hex string has odd length");
     }
-    bytes
-        .chunks_exact(2)
+    let (pairs, _): (&[[u8; 2]], &[u8]) = bytes.as_chunks();
+    pairs
+        .iter()
         .map(|pair| Ok((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
         .collect()
 }

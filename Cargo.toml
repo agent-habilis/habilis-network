@@ -24,7 +24,7 @@ resolver = "3"
 # released on separate cadences.
 [workspace.package]
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 version = "0.8.3"
 
 # Deps shared by the crates here, pinned once so versions stay in lockstep.
@@ -82,7 +82,7 @@ anstream = "1"
 # adds nothing to the build. Pinned 0.1 (the only line; 0.x is stable).
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "tracing-log"] }
-async-trait = "0.1.89"
+async-trait = "0.1.92"
 uuid = { version = "1", features = ["v4"] }
 # ── The iroh family: every one a direct git dep, and no patch table at all ───
 #

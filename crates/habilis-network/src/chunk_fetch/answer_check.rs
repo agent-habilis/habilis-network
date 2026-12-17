@@ -59,9 +59,10 @@ pub(crate) fn decode_map(
     if leaf_bytes.len() != leaves_len {
         return Err(FetchError::Malformed("a map answer of the wrong length"));
     }
-    let leaves: Vec<ChunkHash> = leaf_bytes
-        .chunks_exact(HASH_BYTES)
-        .filter_map(|leaf| <[u8; HASH_BYTES]>::try_from(leaf).ok())
+    let (leaf_arrays, _): (&[[u8; HASH_BYTES]], &[u8]) = leaf_bytes.as_chunks();
+    let leaves: Vec<ChunkHash> = leaf_arrays
+        .iter()
+        .copied()
         .map(ChunkHash::from_bytes)
         .collect();
     let map = ChunkMap::build_tree(leaves, expected_size)

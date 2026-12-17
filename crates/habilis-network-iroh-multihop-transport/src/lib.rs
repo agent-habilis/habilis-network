@@ -748,15 +748,14 @@ impl MultihopHandle {
             .expect("advertised mutex poisoned");
         *advertised = went_out;
         let now = topology::wall_clock_ms();
-        let mut seq = now;
-        // The closure can run again if another thread wins the exchange.
-        let _ = self
+        let next = |last: u64| now.max(last.saturating_add(1));
+        // `update` gives the value it replaced, and the closure can run again
+        // if another thread wins the exchange, so it holds no outer state.
+        let last = self
             .inner
             .last_seq
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-                seq = now.max(last.saturating_add(1));
-                Some(seq)
-            });
+            .update(Ordering::SeqCst, Ordering::SeqCst, next);
+        let seq = next(last);
         drop(advertised);
         LinkVector::signed(&self.inner.secret, seq, self.underlay_addr(), links)
     }

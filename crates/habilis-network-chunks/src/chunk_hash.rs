@@ -59,7 +59,8 @@ fn digest_from_hex(text: &str, what: &str) -> Result<[u8; 32], ChunkError> {
     // above counts bytes, and a slice that lands inside a
     // multibyte char panics. Any non-hex byte is a plain error.
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    let (pairs, _): (&[[u8; 2]], &[u8]) = bytes.as_chunks();
+    for (slot, pair) in out.iter_mut().zip(pairs) {
         let (Some(high), Some(low)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
             return Err(ChunkError::Malformed(format!("a {what} is hex")));
         };
