@@ -52,7 +52,8 @@ fn the_lowest_measured_rtt_wins_and_an_unmeasured_set_falls_back_to_the_first() 
     }));
 
     let picked = picked.expect("a non-empty set always picks one");
-    let measured = rtts.iter().flatten().min().copied();
+    let measured_rtts: Vec<u8> = rtts.iter().flatten().copied().collect();
+    let measured: Option<u8> = measured_rtts.iter().min().copied();
     match measured {
         Some(lowest) => {
             assert_eq!(
@@ -76,10 +77,12 @@ fn the_lowest_measured_rtt_wins_and_an_unmeasured_set_falls_back_to_the_first() 
     kani::cover!(measured.is_none(), "no path has stats");
 }
 
-/// An empty set picks nothing.
+/// With no path to pick from, the pick is empty rather than a panic.
 #[kani::proof]
 fn an_empty_set_picks_nothing() {
-    let picked = lowest_measured(std::iter::empty::<(u8, Option<Duration>)>());
+    let none: [(u8, Option<Duration>); 0] = [];
+
+    let picked = lowest_measured(none.into_iter());
 
     assert!(picked.is_none(), "no path, no pick");
 }
@@ -89,8 +92,20 @@ fn an_empty_set_picks_nothing() {
 #[kani::proof]
 #[kani::unwind(7)]
 fn the_expected_rung_is_the_first_allowed_and_available_one() {
-    let allowed: [bool; 5] = kani::any();
-    let available: [bool; 5] = kani::any();
+    let allowed: [bool; 5] = [
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    ];
+    let available: [bool; 5] = [
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    ];
     let slot = |rung: Rung| {
         Rung::LADDER
             .iter()
