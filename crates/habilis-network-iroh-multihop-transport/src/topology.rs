@@ -1215,6 +1215,8 @@ mod tests {
         OutOfForwards(u8),
         /// Dropped by a node that found no next hop, after this many links.
         NoNextHop(u8),
+        /// Dropped because the best next hop was the hop the cell came from, after this many links.
+        TurnedBack(u8),
     }
 
     /// The way of one cell, by the rules of the forwarder: the origin sends it with `MAX_CELL_HOPS` forwards
@@ -1223,13 +1225,15 @@ mod tests {
     fn walk(store: &Topology, src: AppId, dst: AppId, search: impl Fn(u8) -> HopBudget) -> Walk {
         let none = HashSet::new();
         let (mut at, mut budget, mut links) = (src, HopBudget::ORIGIN, 0_u8);
+        let mut came_from: Option<AppId> = None;
         // The forwards that the cell carries when it leaves `at`.
         let mut hops_left = MAX_CELL_HOPS;
         loop {
-            let NextHop::Forward(next) =
-                store.next_hop(at, dst, &none, &none, search(budget.links()))
-            else {
-                return Walk::NoNextHop(links);
+            let picked = store.next_hop(at, dst, &none, &none, search(budget.links()));
+            let next = match picked.unless_from(came_from) {
+                NextHop::Forward(next) => next,
+                NextHop::TurnedBack => return Walk::TurnedBack(links),
+                NextHop::Unreachable => return Walk::NoNextHop(links),
             };
             links += 1;
             if next == dst {
@@ -1238,7 +1242,7 @@ mod tests {
             if hops_left == 0 {
                 return Walk::OutOfForwards(links);
             }
-            (at, budget) = (next, HopBudget::relayed(hops_left));
+            (came_from, at, budget) = (Some(at), next, HopBudget::relayed(hops_left));
             hops_left -= 1;
         }
     }

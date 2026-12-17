@@ -18,11 +18,13 @@ impl HopBudget {
     pub(crate) const ORIGIN: Self = Self(MAX_CELL_HOPS + 1);
 
     /// The budget of a relayed cell that has `hops_left` forwards left.
+    #[must_use]
     pub(crate) fn relayed(hops_left: u8) -> Self {
         Self(hops_left)
     }
 
     /// The links that the cell may still cross.
+    #[must_use]
     pub(crate) fn links(self) -> u8 {
         self.0
     }

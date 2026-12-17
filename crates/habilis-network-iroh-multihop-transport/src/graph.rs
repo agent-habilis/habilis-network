@@ -4,6 +4,7 @@
 //! destination. A node uses them to pick the next hop of a cell from its own table.
 
 use std::collections::HashMap;
+use std::mem;
 
 use crate::app_id::AppId;
 use crate::link_metric::LinkMetric;
@@ -49,8 +50,12 @@ impl Graph {
     /// most `k` links, for a cost of `links` times the number of links of the graph.
     pub(crate) fn distances_within(&self, dst: AppId, links: u8) -> HashMap<AppId, LinkMetric> {
         let mut best: HashMap<AppId, LinkMetric> = HashMap::from([(dst, LinkMetric::ZERO)]);
+        // Round `k` reads only round `k - 1` (`best`) and writes `next`, so it does not depend on the
+        // order of the map; a round that changes nothing ends the search, as no later round can.
+        let mut next: HashMap<AppId, LinkMetric> = HashMap::new();
         for _ in 0..links {
-            let mut next = best.clone();
+            next.clone_from(&best);
+            let mut changed = false;
             for (from, edges) in &self.adj {
                 for (to, cost) in edges {
                     let Some(rest) = best.get(to) else {
@@ -59,13 +64,14 @@ impl Graph {
                     let through = cost.add(*rest);
                     if next.get(from).is_none_or(|known| through < *known) {
                         next.insert(*from, through);
+                        changed = true;
                     }
                 }
             }
-            if next == best {
+            if !changed {
                 break;
             }
-            best = next;
+            mem::swap(&mut best, &mut next);
         }
         best
     }

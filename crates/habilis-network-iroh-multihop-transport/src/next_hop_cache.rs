@@ -14,6 +14,10 @@ pub(crate) struct CacheKey {
     pub(crate) gate: u64,
 }
 
+/// The most entries the cache holds. The forward protocol accepts a cell from any peer, so a stranger can name
+/// destinations that do not exist, each an entry until the tables change; past the cap the map starts again.
+const MAX_ENTRIES: usize = 4_096;
+
 /// One map from destination and hop budget to the next hop, valid for one [`CacheKey`]. A different key clears
 /// the map, so no entry of an older table is ever read. The budget is part of the entry: a cell with fewer links
 /// left can need a shorter, dearer way than a cell that starts here.
@@ -36,6 +40,9 @@ impl NextHopCache {
         if self.key != key {
             self.hops.clear();
             self.key = key;
+        }
+        if self.hops.len() >= MAX_ENTRIES && !self.hops.contains_key(&(dst, budget)) {
+            self.hops.clear();
         }
         *self.hops.entry((dst, budget)).or_insert_with(compute)
     }
@@ -144,5 +151,28 @@ mod tests {
 
         assert_eq!(answer, NextHop::Unreachable, "the old value is not read");
         assert_eq!(calls.get(), 2, "the value was computed again");
+    }
+
+    /// A flood of destinations that do not exist cannot grow the cache past its cap: past it the map starts again,
+    /// and a destination asked again is computed again.
+    #[test]
+    fn the_cache_holds_at_most_its_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let key = CacheKey {
+            topology: 1,
+            gate: 1,
+        };
+        let mut cache = NextHopCache::default();
+        for index in 0..=super::MAX_ENTRIES {
+            let mut bytes = [7_u8; 32];
+            bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let dst = AppId::new(SecretKey::from_bytes(&bytes).public());
+            let _ = cache.get_or_compute(key, dst, HopBudget::ORIGIN, || NextHop::Unreachable);
+        }
+        assert!(
+            cache.hops.len() <= super::MAX_ENTRIES,
+            "the cache holds {} entries, more than its cap",
+            cache.hops.len()
+        );
     }
 }
