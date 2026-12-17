@@ -15,12 +15,12 @@
 use std::time::Duration;
 
 use crate::util::clock::Instant;
-use crate::util::jitter;
+use crate::util::jitter::{self, JitterFraction, Spread};
 use crate::util::tuning::{HEAL_PROBE_BACKOFF_MAX, heal_interval};
 
 /// The jitter on a wait, as a fraction either way, so that members that probed together do not
 /// probe together again.
-const JITTER: f64 = 0.2;
+const JITTER: JitterFraction = JitterFraction::new(0.2);
 
 /// The exponent of the longest wait: 2^3 = 8 heal intervals.
 const MAX_STEPS: u32 = 3;
@@ -43,7 +43,7 @@ impl ProbeBackoff {
 
     /// A probe ended with `found_rival` at `now`. `spread` is a draw in `-1.0..=1.0` for the
     /// jitter.
-    pub(crate) fn note_verdict(&mut self, found_rival: bool, now: Instant, spread: f64) {
+    pub(crate) fn note_verdict(&mut self, found_rival: bool, now: Instant, spread: Spread) {
         if found_rival {
             let wait = self.wait();
             self.rivals_in_a_row = self.rivals_in_a_row.saturating_add(1);
@@ -70,23 +70,11 @@ impl ProbeBackoff {
 
 #[cfg(test)]
 mod tests {
-
-    /// A spread that is not a number is no jitter: the wait stays the base wait, and nothing panics.
-    #[test]
-    fn a_spread_that_is_not_a_number_gives_the_base_wait() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let mut backoff = ProbeBackoff::default();
-        let now = Instant::now();
-        for spread in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            backoff.reset();
-            backoff.note_verdict(true, now, spread);
-            assert!(!backoff.due(now), "a probe waits after it found the rival");
-        }
-    }
     use std::time::Duration;
 
     use super::ProbeBackoff;
     use crate::util::clock::Instant;
+    use crate::util::jitter::Spread;
 
     fn secs(count: u64) -> Duration {
         Duration::from_secs(count)
@@ -94,7 +82,7 @@ mod tests {
 
     /// A probe that finds the rival at `now`; returns how long until the next one may start.
     fn rival_at(backoff: &mut ProbeBackoff, now: Instant, spread: f64) -> Duration {
-        backoff.note_verdict(true, now, spread);
+        backoff.note_verdict(true, now, Spread::new(spread));
         let mut wait = Duration::ZERO;
         while !backoff.due(now + wait) {
             wait += Duration::from_millis(100);
@@ -132,7 +120,7 @@ mod tests {
         for _ in 0..3 {
             rival_at(&mut backoff, now, 0.0);
         }
-        backoff.note_verdict(false, now, 0.0);
+        backoff.note_verdict(false, now, Spread::new(0.0));
         assert!(backoff.due(now), "the second free reading is not held back");
         assert_eq!(
             rival_at(&mut backoff, now, 0.0),

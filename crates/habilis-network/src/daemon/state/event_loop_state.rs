@@ -40,7 +40,7 @@ use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::bounded_queue::BoundedQueue;
 use crate::util::clock::Instant;
 use crate::util::cooldown::Cooldown;
-use crate::util::jitter;
+use crate::util::jitter::{self, JitterFraction, Spread};
 use habilis_network_chunks::{Root, chunk_count};
 use habilis_network_doc::{ChunkPointer, SliceError, SliceIngest, SliceLimits, SliceStore};
 use habilis_network_protocol::ContentHash;
@@ -53,6 +53,9 @@ use crate::util::tuning::{
 
 use crate::gossip::lan;
 use crate::protocol::crypto;
+/// How far the re-graft after a link loss moves either way: 30 % of [`REGRAFT_AFTER`].
+const REGRAFT_JITTER: JitterFraction = JitterFraction::new(0.3);
+
 #[cfg(test)]
 use crate::testing;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -1524,7 +1527,7 @@ impl EventLoopState {
         &mut self,
         peer: EndpointId,
         now: Instant,
-        spread: f64,
+        spread: Spread,
     ) -> bool {
         if self.direct.get(&peer) != Some(&DirectState::Direct)
             || self.pair_path_kind(peer) == Some(probe::PathKind::Relay)
@@ -1532,7 +1535,7 @@ impl EventLoopState {
         {
             return false;
         }
-        let after = jitter::jittered(REGRAFT_AFTER, 0.3, spread);
+        let after = jitter::jittered(REGRAFT_AFTER, REGRAFT_JITTER, spread);
         self.regraft_at.insert(peer, now + after);
         true
     }
@@ -1665,7 +1668,7 @@ impl EventLoopState {
 
     /// Read which `Neighbor` requests were refused. Every alive tick.
     pub(crate) fn settle_graft_backoff(&mut self, now: Instant) {
-        let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         let linked = &self.linked_endpoints;
         for (peer, wait) in self
             .graft_backoff

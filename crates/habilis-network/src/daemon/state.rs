@@ -811,6 +811,7 @@ mod tests {
         );
     }
     use crate::util::clock::Instant;
+    use crate::util::jitter::Spread;
     use crate::util::tuning::{KNOWN_ENDPOINTS_CAP, QUIET_CAP, RELINK_COOLDOWN};
     use n0_future::time::Instant as TokioInstant;
 
@@ -2056,7 +2057,7 @@ mod tests {
 
         let mut centered = lost(&[], DirectState::Direct);
         assert!(
-            centered.plan_regraft_on_link_loss(bob, now, 0.0),
+            centered.plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
             "a centered jitter regrafts the peer at once"
         );
         assert!(centered.take_regrafts_due(after(900)).is_empty(), "not yet");
@@ -2068,7 +2069,7 @@ mod tests {
 
         let mut early = lost(&[], DirectState::Direct);
         assert!(
-            early.plan_regraft_on_link_loss(bob, now, -1.0),
+            early.plan_regraft_on_link_loss(bob, now, Spread::new(-1.0)),
             "an early jitter does not regraft the peer yet"
         );
         assert_eq!(
@@ -2078,7 +2079,7 @@ mod tests {
         );
         let mut late = lost(&[], DirectState::Direct);
         assert!(
-            late.plan_regraft_on_link_loss(bob, now, 1.0),
+            late.plan_regraft_on_link_loss(bob, now, Spread::new(1.0)),
             "a late jitter still regrafts the peer"
         );
         assert!(late.take_regrafts_due(after(1250)).is_empty(), "jitter up");
@@ -2089,7 +2090,7 @@ mod tests {
         );
 
         let mut back = lost(&[], DirectState::Direct);
-        back.plan_regraft_on_link_loss(bob, now, 0.0);
+        back.plan_regraft_on_link_loss(bob, now, Spread::new(0.0));
         back.link(bob);
         assert!(
             back.take_regrafts_due(after(1100)).is_empty(),
@@ -2098,18 +2099,18 @@ mod tests {
 
         let mut other_link = lost(&[carol], DirectState::Direct);
         assert!(
-            other_link.plan_regraft_on_link_loss(bob, now, 0.0),
+            other_link.plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
             "a proven pair is grafted again whatever the other links are"
         );
         let mut unproven = lost(&[], DirectState::RelayOnly);
         assert!(
-            !unproven.plan_regraft_on_link_loss(bob, now, 0.0),
+            !unproven.plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
             "never proven"
         );
         let mut flapping = lost(&[], DirectState::Direct);
         flapping.note_relink(bob, now);
         assert!(
-            !flapping.plan_regraft_on_link_loss(bob, now, 0.0),
+            !flapping.plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
             "on the relink cooldown"
         );
     }
@@ -2129,11 +2130,11 @@ mod tests {
         };
 
         assert!(
-            !lost(PathKind::Relay).plan_regraft_on_link_loss(bob, now, 0.0),
+            !lost(PathKind::Relay).plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
             "the relay reading belongs to the race"
         );
         assert!(
-            lost(PathKind::Ip).plan_regraft_on_link_loss(bob, now, 0.0),
+            lost(PathKind::Ip).plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
             "an IP path is grafted again"
         );
     }
@@ -3914,17 +3915,23 @@ mod tests {
 
         let mut state = fresh_state();
         state.rendezvous_id = Some(rendezvous);
-        state.probe_backoff.note_verdict(true, now, 0.0);
+        state
+            .probe_backoff
+            .note_verdict(true, now, Spread::new(0.0));
         assert!(!state.probe_backoff.due(now), "the wait is on");
 
         state.arm_reclaim(now);
         assert!(state.probe_backoff.due(now), "the reclaim window");
 
-        state.probe_backoff.note_verdict(true, now, 0.0);
+        state
+            .probe_backoff
+            .note_verdict(true, now, Spread::new(0.0));
         state.forget_rendezvous_verdict();
         assert!(state.probe_backoff.due(now), "the arbitration is forgotten");
 
-        state.probe_backoff.note_verdict(true, now, 0.0);
+        state
+            .probe_backoff
+            .note_verdict(true, now, Spread::new(0.0));
         state.note_peer_endpoint(nick("stranger"), iroh::EndpointAddr::new(stranger));
         state.note_peer_endpoint(
             nick("stranger"),
@@ -4585,7 +4592,7 @@ mod tests {
 
         state.unlink(peer);
         assert!(
-            !state.plan_regraft_on_link_loss(peer, now, 0.0),
+            !state.plan_regraft_on_link_loss(peer, now, Spread::new(0.0)),
             "NeighborDown after confirmed departure must not plan a regraft"
         );
         assert!(

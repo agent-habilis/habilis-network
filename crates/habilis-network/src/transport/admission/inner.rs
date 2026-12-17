@@ -9,6 +9,7 @@ use iroh::EndpointId;
 use iroh::endpoint::WeakConnectionHandle;
 
 use crate::util::clock::Instant;
+use crate::util::jitter::Spread;
 
 use super::{RefusalBackoff, Sessions, Slot, Victims};
 use tokio::sync::mpsc;
@@ -184,7 +185,7 @@ impl Inner {
             self.ceiling.unregister_quic(*peer);
             self.sync_pin(*peer, "eviction");
             self.ceiling.unregister_session(*peer);
-            let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+            let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
             self.we_evicted.note(*peer, Instant::now(), spread);
             if let Some(hub) = self.hub.as_ref().filter(|hub| hub.has_session(peer)) {
                 victims.sessions.push((*peer, Arc::clone(hub)));

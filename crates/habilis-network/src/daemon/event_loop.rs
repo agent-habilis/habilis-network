@@ -47,6 +47,7 @@ use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
 use crate::util::clock::{Instant, millis_saturating};
+use crate::util::jitter::Spread;
 // The timer-driver clock, distinct from `clock::Instant` off wasm32 (there it is
 // `tokio::time::Instant`). Aliased rather than path-qualified, matching
 // `daemon::state` / `daemon::app`.
@@ -1632,7 +1633,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn probe_verdict(&mut self, found_rival: bool) {
         self.state.idle.ext.probe_verdict += 1;
         let found_rival = verdict_after_known_holders(found_rival, &self.state);
-        let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         self.state
             .probe_backoff
             .note_verdict(found_rival, Instant::now(), spread);

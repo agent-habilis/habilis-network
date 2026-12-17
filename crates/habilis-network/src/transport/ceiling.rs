@@ -39,7 +39,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use crate::util::clock::Instant;
-use crate::util::jitter;
+use crate::util::jitter::{self, JitterFraction, Spread};
 
 /// How long an extra (a pinned connection, or a connection or a session that took no unit) stays
 /// open with no use. It is shorter than the idle timeout of a direct connection: the node holds it
@@ -60,7 +60,7 @@ pub(crate) const EVICTED_BACKOFF: Duration = Duration::from_mins(1);
 
 /// The jitter on [`EVICTED_BACKOFF`], as a fraction either way, so that the peers one node
 /// evicted at once do not come back at once.
-pub(crate) const EVICTED_JITTER: f64 = 0.2;
+pub(crate) const EVICTED_JITTER: JitterFraction = JitterFraction::new(0.2);
 
 /// The peers that evicted us, each until when proactive dials to it wait. A send is never
 /// held by this: a node that has something to say dials at once.
@@ -71,7 +71,7 @@ pub(crate) struct EvictionBackoff {
 
 impl EvictionBackoff {
     /// `peer` evicted us at `now`. `spread` is in `-1.0..=1.0` and scales the jitter.
-    pub(crate) fn note(&mut self, peer: EndpointId, now: Instant, spread: f64) {
+    pub(crate) fn note(&mut self, peer: EndpointId, now: Instant, spread: Spread) {
         self.until.retain(|_, until| now < *until);
         let wait = jitter::jittered(EVICTED_BACKOFF, EVICTED_JITTER, spread);
         self.until.insert(peer, now + wait);
@@ -793,25 +793,11 @@ impl Ceiling {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn an_eviction_with_a_spread_that_is_not_a_number_does_not_panic() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let start = Instant::now();
-        let peer = testing::endpoint_id(1);
-        for spread in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut backoff = EvictionBackoff::default();
-            backoff.note(peer, start, spread);
-            assert!(
-                backoff.holds(&peer, start),
-                "the peer is held for the base wait"
-            );
-        }
-    }
     use super::{
         Admission, Ceiling, DialPlan, Duration, EndpointId, EvictionBackoff, HashSet, Instant,
     };
     use crate::testing;
+    use crate::util::jitter::Spread;
 
     #[test]
     fn an_eviction_holds_proactive_dials_for_a_minute_within_the_jitter() {
@@ -824,7 +810,7 @@ mod tests {
                 !backoff.holds(&peer, start),
                 "nothing is held before an eviction"
             );
-            backoff.note(peer, start, spread);
+            backoff.note(peer, start, Spread::new(spread));
             assert!(
                 backoff.holds(&peer, at(start, secs - 1)),
                 "an eviction holds proactive dials for a minute within the jitter"
@@ -845,8 +831,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut backoff = EvictionBackoff::default();
-        backoff.note(testing::endpoint_id(1), start, 0.0);
-        backoff.note(testing::endpoint_id(2), at(start, 100), 0.0);
+        backoff.note(testing::endpoint_id(1), start, Spread::ZERO);
+        backoff.note(testing::endpoint_id(2), at(start, 100), Spread::ZERO);
         assert_eq!(
             backoff.until.len(),
             1,

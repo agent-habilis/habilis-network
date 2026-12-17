@@ -369,6 +369,7 @@ mod tests {
     use crate::lifecycle;
     use crate::testing::{fresh_state, nick, test_key};
     use crate::transport::probe::PathKind;
+    use crate::util::jitter::Spread;
     use std::collections::HashSet;
 
     use super::{
@@ -977,7 +978,7 @@ mod tests {
         let asked = Instant::now();
         state.graft_backoff.asked(endpoint, asked);
         let settled = asked + Duration::from_secs(600);
-        state.graft_backoff.settle(settled, |_| false, 0.0);
+        state.graft_backoff.settle(settled, |_| false, Spread::ZERO);
         assert!(
             state.graft_backoff.is_blocked(&endpoint, settled),
             "the refusal is on record"
@@ -1015,7 +1016,7 @@ mod tests {
         let asked = Instant::now();
         state.graft_backoff.asked(old, asked);
         let settled = asked + Duration::from_secs(600);
-        state.graft_backoff.settle(settled, |_| false, 0.0);
+        state.graft_backoff.settle(settled, |_| false, Spread::ZERO);
 
         state.bind_peer_endpoint(
             test_key("moved-fern"),

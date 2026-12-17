@@ -11,6 +11,7 @@ use iroh::endpoint::{Connection, WeakConnectionHandle};
 use n0_future::task::AbortHandle;
 
 use crate::util::clock::Instant;
+use crate::util::jitter::Spread;
 use crate::util::tuning;
 
 use super::{
@@ -655,7 +656,7 @@ impl SignalAdmission {
             if let ConnectionError::ApplicationClosed(close) = reason
                 && close.error_code.into_inner() == u64::from(webrtc::close_code::EVICTED)
             {
-                let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+                let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
                 inner.evicted_by.note(peer, Instant::now(), spread);
             }
         });
@@ -689,7 +690,9 @@ impl SignalAdmission {
     /// Note an eviction by `peer`, for a test that does not run the eviction.
     #[cfg(test)]
     pub(crate) fn note_evicted(&self, peer: EndpointId) {
-        self.lock().evicted_by.note(peer, Instant::now(), 0.0);
+        self.lock()
+            .evicted_by
+            .note(peer, Instant::now(), Spread::ZERO);
     }
 
     /// Tests only: refuse every round with `peer`, the ones this node offers and the ones it

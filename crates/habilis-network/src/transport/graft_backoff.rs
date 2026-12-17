@@ -27,12 +27,12 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use crate::util::clock::Instant;
-use crate::util::jitter;
+use crate::util::jitter::{self, JitterFraction, Spread};
 use crate::util::tuning::{GRAFT_BACKOFF_FIRST, GRAFT_BACKOFF_MAX, GRAFT_REFUSED_AFTER, STARVED};
 
 /// The jitter on a wait, as a fraction either way, so that the nodes that were refused together
 /// do not ask again together.
-const JITTER: f64 = 0.2;
+const JITTER: JitterFraction = JitterFraction::new(0.2);
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -91,7 +91,7 @@ impl GraftBackoff {
         &mut self,
         now: Instant,
         is_linked: impl Fn(&EndpointId) -> bool,
-        spread: f64,
+        spread: Spread,
     ) -> Vec<(EndpointId, Duration)> {
         let mut refused = Vec::new();
         let refused_after = GRAFT_REFUSED_AFTER;
@@ -150,23 +150,11 @@ impl GraftBackoff {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn a_refusal_with_a_spread_that_is_not_a_number_does_not_panic() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let start = Instant::now();
-        let peer = testing::endpoint_id(1);
-        for spread in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut backoff = GraftBackoff::default();
-            backoff.asked(peer, start);
-            let refused = backoff.settle(at(start, 3_600), unlinked, spread);
-            assert_eq!(refused.len(), 1, "the unanswered ask reads as refused");
-        }
-    }
     use std::collections::HashSet;
 
     use super::{Duration, EndpointId, GRAFT_BACKOFF_MAX, GraftBackoff, Instant};
     use crate::testing;
+    use crate::util::jitter::Spread;
 
     fn at(start: Instant, secs: u64) -> Instant {
         start + Duration::from_secs(secs)
@@ -184,13 +172,13 @@ mod tests {
         let mut backoff = GraftBackoff::default();
         backoff.asked(peer, start);
 
-        backoff.settle(at(start, 19), unlinked, 0.0);
+        backoff.settle(at(start, 19), unlinked, Spread::ZERO);
         assert!(
             !backoff.is_blocked(&peer, at(start, 19)),
             "not yet read as refused"
         );
 
-        backoff.settle(at(start, 21), unlinked, 0.0);
+        backoff.settle(at(start, 21), unlinked, Spread::ZERO);
         assert!(
             backoff.is_blocked(&peer, at(start, 21 + 59)),
             "a refused request blocks the peer for a minute"
@@ -216,7 +204,7 @@ mod tests {
         for _ in 0..7 {
             backoff.asked(peer, now);
             now = at(now, 21);
-            backoff.settle(now, unlinked, 0.0);
+            backoff.settle(now, unlinked, Spread::ZERO);
             let mut wait = 0;
             while backoff.is_blocked(&peer, at(now, wait)) {
                 wait += 1;
@@ -240,7 +228,7 @@ mod tests {
         backoff.asked(peer, start);
         backoff.reset(peer);
 
-        backoff.settle(at(start, 40), unlinked, 0.0);
+        backoff.settle(at(start, 40), unlinked, Spread::ZERO);
         assert!(
             !backoff.is_blocked(&peer, at(start, 40)),
             "a link that comes up after the request is not backed off"
@@ -257,7 +245,7 @@ mod tests {
         let mut backoff = GraftBackoff::default();
         backoff.asked(peer, start);
 
-        backoff.settle(at(start, 30), |id| linked.contains(id), 0.0);
+        backoff.settle(at(start, 30), |id| linked.contains(id), Spread::ZERO);
         assert!(
             !backoff.is_blocked(&peer, at(start, 30)),
             "a linked peer is not read as a refusal"
@@ -271,9 +259,9 @@ mod tests {
         let (start, peer) = (Instant::now(), testing::endpoint_id(1));
         let mut backoff = GraftBackoff::default();
         backoff.asked(peer, start);
-        backoff.settle(at(start, 21), unlinked, 0.0);
+        backoff.settle(at(start, 21), unlinked, Spread::ZERO);
         backoff.asked(peer, at(start, 90));
-        backoff.settle(at(start, 111), unlinked, 0.0);
+        backoff.settle(at(start, 111), unlinked, Spread::ZERO);
         assert!(
             backoff.is_blocked(&peer, at(start, 111 + 100)),
             "the second wait is 120 s"
@@ -285,7 +273,7 @@ mod tests {
             "a reset lifts the block at once"
         );
         backoff.asked(peer, at(start, 300));
-        backoff.settle(at(start, 321), unlinked, 0.0);
+        backoff.settle(at(start, 321), unlinked, Spread::ZERO);
         assert!(
             backoff.is_blocked(&peer, at(start, 321 + 59)),
             "a reset starts a new wait from its first step"
@@ -304,7 +292,7 @@ mod tests {
         for (spread, secs) in [(-1.0, 48), (1.0, 72)] {
             let mut backoff = GraftBackoff::default();
             backoff.asked(peer, start);
-            backoff.settle(at(start, 21), unlinked, spread);
+            backoff.settle(at(start, 21), unlinked, Spread::new(spread));
             assert!(
                 backoff.is_blocked(&peer, at(start, 21 + secs - 1)),
                 "spread {spread}"
@@ -326,7 +314,7 @@ mod tests {
         let mut backoff = GraftBackoff::default();
         for tick in 0..=2_u64 {
             let now = at(start, tick * 15);
-            backoff.settle(now, unlinked, 0.0);
+            backoff.settle(now, unlinked, Spread::ZERO);
             backoff.asked(peer, now);
         }
         assert!(
@@ -347,11 +335,11 @@ mod tests {
         let (start, peer) = (Instant::now(), testing::endpoint_id(1));
         let mut backoff = GraftBackoff::default();
         backoff.asked(peer, start);
-        backoff.settle(at(start, 21), unlinked, 0.0);
+        backoff.settle(at(start, 21), unlinked, Spread::ZERO);
         backoff.asked(peer, at(start, 30));
-        backoff.settle(at(start, 60), unlinked, 0.0);
+        backoff.settle(at(start, 60), unlinked, Spread::ZERO);
         backoff.asked(peer, at(start, 21 + 61));
-        backoff.settle(at(start, 21 + 61 + 21), unlinked, 0.0);
+        backoff.settle(at(start, 21 + 61 + 21), unlinked, Spread::ZERO);
         assert!(
             backoff.is_blocked(&peer, at(start, 21 + 61 + 21 + 100)),
             "the second wait is 120 s"
@@ -372,13 +360,13 @@ mod tests {
         for _ in 0..4 {
             backoff.asked(peer, now);
             now = at(now, 21);
-            backoff.settle(now, unlinked, 0.0);
+            backoff.settle(now, unlinked, Spread::ZERO);
             now = at(now, 500);
         }
         // The wait of 480 s ended long ago.
         now += GRAFT_BACKOFF_MAX + Duration::from_secs(1);
         backoff.asked(peer, now);
-        backoff.settle(at(now, 21), unlinked, 0.0);
+        backoff.settle(at(now, 21), unlinked, Spread::ZERO);
         assert!(
             backoff.is_blocked(&peer, at(now, 21 + 59)),
             "a step decays after a quiet time longer than the longest wait"
@@ -393,9 +381,9 @@ mod tests {
         let (start, peer) = (Instant::now(), testing::endpoint_id(1));
         let mut backoff = GraftBackoff::default();
         backoff.asked(peer, start);
-        backoff.settle(at(start, 21), unlinked, 0.0);
-        backoff.settle(at(start, 40), unlinked, 0.0);
-        backoff.settle(at(start, 70), unlinked, 0.0);
+        backoff.settle(at(start, 21), unlinked, Spread::ZERO);
+        backoff.settle(at(start, 40), unlinked, Spread::ZERO);
+        backoff.settle(at(start, 70), unlinked, Spread::ZERO);
         assert!(
             !backoff.is_blocked(&peer, at(start, 21 + 61)),
             "a refusal is read once"

@@ -21,6 +21,7 @@ use crate::protocol::{
     AuthorKey, Channel, MeshId, Message, MessageKind, Nickname, PresenceSubtype,
 };
 use crate::util::clock::Instant;
+use crate::util::jitter::Spread;
 use crate::{chunk_fetch, lifecycle, lookup};
 use habilis_network_doc::SliceIngest;
 // The timer-driver clock the ping round's deadlines are kept in — distinct from
@@ -298,7 +299,7 @@ async fn peer_neighbor_down(
         state.drop_departed_endpoint_state(node_id);
         lifecycle::end_departed_endpoint(state, context, node_id).await;
     } else {
-        let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         state.plan_regraft_on_link_loss(node_id, Instant::now(), spread);
         if let Some(address) = state.relay_race_on_link_loss(node_id, Instant::now()) {
             webrtc::negotiate_session::negotiate_session(state, context, node_id, address);
