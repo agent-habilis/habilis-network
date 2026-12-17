@@ -19,6 +19,11 @@ use super::LanEvent;
 
 use iroh::endpoint_info;
 use n0_future::task;
+
+/// The mDNS service name of the mesh. It is not the default of iroh, so the LAN carries no record of
+/// other iroh programs to a member.
+pub(crate) const MDNS_SERVICE: &str = "habilisnetv1";
+
 /// Wire the LAN mDNS address-lookup onto a bound endpoint. In iroh 1.0 the
 /// provider is a companion crate built from the endpoint id and added to the
 /// endpoint's address-lookup services.
@@ -29,6 +34,7 @@ use n0_future::task;
 /// endpoint gets the lookup inside [`Heard`], which hands each resolve to the same reader.
 pub(super) async fn wire(endpoint: &Endpoint) -> Result<MdnsHandle> {
     let lookup = MdnsAddressLookup::builder()
+        .service_name(MDNS_SERVICE)
         .build(endpoint.id())
         .context("building mDNS address-lookup")?;
     let events = lookup.subscribe().await;

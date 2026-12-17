@@ -51,6 +51,7 @@ fn record(topic: &proto::TopicId, port: u16) -> EndpointData {
 /// once, so it makes 1 sighting.
 fn announce(id: EndpointId, topic: &proto::TopicId) -> MdnsAddressLookup {
     let lookup = MdnsAddressLookup::builder()
+        .service_name(mdns::MDNS_SERVICE)
         .build(id)
         .expect("an announcer");
     lookup.publish(&record(topic, 4433));
@@ -87,6 +88,7 @@ fn a_reader_that_stalls_ends_with_what_the_lan_says() {
             let topic = proto::TopicId::from_bytes([32u8; 32]);
             let (first, handle) = lan_endpoint().await;
             let witness = MdnsAddressLookup::builder()
+                .service_name(mdns::MDNS_SERVICE)
                 .build(SecretKey::generate().public())
                 .expect("a witness");
             let mut said = witness.subscribe().await;
@@ -302,6 +304,35 @@ fn a_peer_that_another_dial_resolved_gets_its_link() {
             drop(connection);
             first.close().await;
             second.close().await;
+        },
+    );
+}
+
+/// A node that announces under the default mDNS name of iroh is not on the LAN of the mesh.
+#[test]
+#[ignore = "needs a host that sends mDNS multicast: run with --ignored --test-threads=1"]
+fn a_record_under_the_default_iroh_name_is_not_heard() {
+    ::habilis_network_test_tracing::run_multi_thread(
+        ::habilis_network_test_tracing::init(),
+        2,
+        async {
+            let topic = proto::TopicId::from_bytes([34u8; 32]);
+            let (first, handle) = lan_endpoint().await;
+            let mut events = contacts(&handle, &topic, &first);
+            let outsider = SecretKey::generate().public();
+            let default_name = MdnsAddressLookup::builder()
+                .build(outsider)
+                .expect("an announcer");
+            default_name.publish(&record(&topic, 4433));
+            let ours = SecretKey::generate().public();
+            let announcer = announce(ours, &topic);
+
+            let found = seen(&mut events, 2).await;
+
+            assert!(!found.contains(&outsider), "the default iroh name is heard");
+            assert!(found.contains(&ours), "the control announcer is not heard");
+            drop((default_name, announcer));
+            first.close().await;
         },
     );
 }
