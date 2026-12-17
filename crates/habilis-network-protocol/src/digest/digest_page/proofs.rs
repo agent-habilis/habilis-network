@@ -20,7 +20,7 @@ fn the_pages_of_a_digest_partition_the_key_space() {
     let mut expected_first = 0u8;
     let mut index = 0;
     while index < total {
-        let (first, end) = digest_page::page_range(sorted, rows, index, 0u8);
+        let (first, end) = digest_page::page_range(sorted, |key| *key, rows, index, 0u8);
         if index == 0 {
             assert_eq!(first, 0, "the first page starts at the zero key");
         } else {

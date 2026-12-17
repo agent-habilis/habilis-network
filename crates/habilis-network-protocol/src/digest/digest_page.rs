@@ -81,8 +81,13 @@ impl DigestPage {
         let start = index.saturating_mul(rows);
         let window = sorted.iter().skip(start).take(rows);
         let entries: Vec<DigestEntry> = window.cloned().collect();
-        let keys: Vec<AuthorKey> = sorted.iter().map(DigestEntry::key).collect();
-        let (first_key, end_key) = page_range(&keys, rows, index, AuthorKey::from([0; 32]));
+        let (first_key, end_key) = page_range(
+            sorted,
+            DigestEntry::key,
+            rows,
+            index,
+            AuthorKey::from([0; 32]),
+        );
         let hash = hasher(&entries);
         let page = Self {
             index,
@@ -233,18 +238,24 @@ impl TryFrom<PageWire> for DigestPage {
     }
 }
 
-/// The range of page `index` over the sorted `keys`, `rows` to a page: from its first key (the
+/// The range of page `index` over the sorted `items`, whose keys `key_of` reads, `rows` to a page: from its first key (the
 /// `zero` key for the first page) up to the first key of the next page, not included, or to the end
 /// of the key space for the last page. The ranges of the pages of one digest are adjacent, so they
 /// partition the key space.
-fn page_range<Key: Copy>(keys: &[Key], rows: usize, index: usize, zero: Key) -> (Key, Option<Key>) {
+fn page_range<Item, Key>(
+    items: &[Item],
+    key_of: impl Fn(&Item) -> Key,
+    rows: usize,
+    index: usize,
+    zero: Key,
+) -> (Key, Option<Key>) {
     let start = index.saturating_mul(rows);
     let first_key = if index == 0 {
         zero
     } else {
-        keys.get(start).copied().unwrap_or(zero)
+        items.get(start).map_or(zero, &key_of)
     };
-    (first_key, keys.get(start.saturating_add(rows)).copied())
+    (first_key, items.get(start.saturating_add(rows)).map(key_of))
 }
 
 /// Whether `key` is in the range from `first` up to `end`, not included; no `end` runs to the end of
