@@ -185,4 +185,21 @@ mod tests {
             cooldown.len()
         );
     }
+
+    #[test]
+    fn a_clock_that_reads_earlier_than_the_note_neither_panics_nor_throttles_forever() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut cooldown: Cooldown<u8> = Cooldown::new(WINDOW);
+        let later = Instant::now() + WINDOW;
+        cooldown.note(1, later);
+
+        let earlier = later - WINDOW;
+
+        assert!(
+            cooldown.on_cooldown(&1, earlier),
+            "a reading before the note is a zero span, so the key is still on cooldown"
+        );
+        cooldown.note(2, earlier);
+        assert_eq!(cooldown.len(), 2, "a reading before the note prunes nothing and does not panic");
+    }
 }
