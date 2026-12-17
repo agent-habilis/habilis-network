@@ -725,9 +725,9 @@ pub(crate) async fn ingest_from(
 
     maybe_push_inbound(context, &view, surfaceable, app_class.as_ref());
 
-    match &view.kind {
+    match route_of(&view.kind) {
         // The app-payload seam: dispatch RPC legs / chat / task frames.
-        MessageKind::App { .. } => {
+        LogicalRoute::App => {
             app.on_app_frame(
                 InboundApp {
                     message: &view,
@@ -738,6 +738,38 @@ pub(crate) async fn ingest_from(
             )
             .await;
         }
+        LogicalRoute::Infra => {
+            let _ = dispatch_infra(
+                &verified,
+                surfaceable,
+                &observed.update,
+                state,
+                app,
+                context,
+                !pulled,
+            )
+            .await;
+        }
+        LogicalRoute::Unrouted => {}
+    }
+}
+
+/// Where a logical frame goes once it has passed the gate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LogicalRoute {
+    /// The app seam, `NodeApp::on_app_frame`.
+    App,
+    /// The engine's own handlers.
+    Infra,
+    /// No handler: the frame is relayed and nothing more.
+    Unrouted,
+}
+
+/// The one routing rule of a logical frame. A single frame and a reassembled body both ask it, and
+/// only [`LogicalRoute::App`] reaches the app: a body that was cut into shards is an app body.
+fn route_of(kind: &MessageKind) -> LogicalRoute {
+    match kind {
+        MessageKind::App { .. } => LogicalRoute::App,
         // Everything the engine owns itself. Spelled out rather than `_` so
         // a new kind has to be routed deliberately.
         MessageKind::Presence { .. }
@@ -751,19 +783,8 @@ pub(crate) async fn ingest_from(
         | MessageKind::SlicePull { .. }
         | MessageKind::SlicePageRequest { .. }
         | MessageKind::SliceRoot { .. }
-        | MessageKind::SlicePage { .. } => {
-            let _ = dispatch_infra(
-                &verified,
-                surfaceable,
-                &observed.update,
-                state,
-                app,
-                context,
-                !pulled,
-            )
-            .await;
-        }
-        _ => {}
+        | MessageKind::SlicePage { .. } => LogicalRoute::Infra,
+        _ => LogicalRoute::Unrouted,
     }
 }
 
@@ -1440,6 +1461,12 @@ async fn handle_shard(
         return;
     }
     if let Some(logical) = state.reassemble(message) {
+        // A reassembled body is an app body. The roster, the slice store and the other engine
+        // handlers run on the single frame and never on a logical one, so a shard of an
+        // engine kind has no handler and no push.
+        if route_of(&logical.kind) != LogicalRoute::App {
+            return;
+        }
         // The same gate the single-frame path runs, now on the reassembled body:
         // unseal a directed frame sealed to us or a mesh-key-sealed broadcast,
         // then validate the payload. Shared rather than restated, so a change to
@@ -6938,6 +6965,47 @@ mod first_contact_tests {
                 state.last_seen.get(&key),
                 Some(&surfaced),
                 "a repeat of a surfaced shard refreshed the sighting of its author"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A shard header on a kind that is not an app frame is no way to reach the app seam. A member
+    /// that shards a `left` about its own key reaches neither `on_app_frame` nor the push
+    /// subscriber, because only an app kind is dispatched from a reassembled body.
+    #[test]
+    fn a_sharded_presence_reaches_neither_the_app_nor_the_push_subscriber() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let (tx, mut pushed) = broadcast::channel(16);
+            let context = HandlerCtx {
+                external_msg_tx: Some(&tx),
+                ..node.context()
+            };
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32| {
+                let mut message = Message::new_left(&node.mesh, &nick("bob"));
+                message.shard = Some(Shard::new(group.clone(), 2).index(index));
+                message.sign(&author)
+            };
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            // The app and the test share the frames it records.
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut app = Recorded(Arc::clone(&delivered));
+            let mut state = fresh_state();
+
+            ingest(wire(&shard(0)), &mut state, &mut app, &context).await;
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+
+            assert!(
+                delivered.lock().expect("no poison").is_empty(),
+                "a reassembled presence reached on_app_frame"
+            );
+            assert!(
+                pushed.try_recv().is_err(),
+                "a reassembled presence reached the push subscriber"
             );
             node.endpoint.close().await;
         });
