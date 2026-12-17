@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, write_cell};
 use crate::link_estimate::{LinkEstimate, PathReading};
+use open_path::OpenPath;
 
 use n0_future::time as n0future_time;
 use std::mem;
@@ -37,6 +38,7 @@ use tokio::sync;
 mod delivered;
 mod forward_acceptor;
 mod forwarder;
+mod open_path;
 
 pub(crate) use delivered::Delivered;
 pub(crate) use forward_acceptor::ForwardAcceptor;
@@ -86,9 +88,17 @@ fn paths_of(connection: &Connection) -> Vec<(TransportAddr, bool)> {
 /// Nothing selected is not trusted: the engine's own rule for payload
 /// (`payload_allowed_on`) refuses until a path is selected.
 fn direct_for_writer<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>) -> bool {
-    paths
-        .into_iter()
-        .any(|(address, selected)| *selected && !matches!(address, TransportAddr::Relay(_)))
+    OpenPath::any_direct_for_writer(open_paths(paths))
+}
+
+/// The paths as the gate rule reads them: relay or not, selected or not.
+fn open_paths<'a>(
+    paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>,
+) -> impl Iterator<Item = OpenPath> {
+    paths.into_iter().map(|(address, selected)| OpenPath {
+        relay: matches!(address, TransportAddr::Relay(_)),
+        selected: *selected,
+    })
 }
 
 /// Whether a connection that we accepted has an open path that is not the relay.
@@ -100,9 +110,7 @@ fn direct_for_writer<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, boo
 /// came over the relay is admitted while an IP path is also open. The dialler's
 /// writer gate refuses relay cells, and iroh shows no path per datagram.
 fn direct_for_inbound<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>) -> bool {
-    paths
-        .into_iter()
-        .any(|(address, _)| !matches!(address, TransportAddr::Relay(_)))
+    OpenPath::any_direct_for_inbound(open_paths(paths))
 }
 
 /// The paths that a test has not taken from this node: `blocked` names the ones it took.
