@@ -42,14 +42,17 @@ pub(crate) const RENDEZVOUS_LADDER: usize = 8;
 /// Never in practice: the derived port stays within `u16` by construction.
 #[must_use]
 pub(crate) fn rendezvous_ports(source: Keying<'_>) -> [u16; RENDEZVOUS_LADDER] {
+    let digest = derive::derive_secret(source.bytes(), b"port");
+    array::from_fn(|index| port_of([digest[2 * index], digest[2 * index + 1]]))
+}
+
+/// The rung of two digest bytes: mapped into `1024..=32767`.
+fn port_of(pair: [u8; 2]) -> u16 {
     const LOW: u32 = 1024;
     const SPAN: u32 = 32767 - LOW + 1; // 31744
-    let digest = derive::derive_secret(source.bytes(), b"port");
-    array::from_fn(|index| {
-        let raw = u32::from(u16::from_le_bytes([
-            digest[2 * index],
-            digest[2 * index + 1],
-        ]));
-        u16::try_from(LOW + (raw % SPAN)).expect("LOW + (_ % SPAN) <= 32767")
-    })
+    let raw = u32::from(u16::from_le_bytes(pair));
+    u16::try_from(LOW + (raw % SPAN)).expect("LOW + (_ % SPAN) <= 32767")
 }
+
+#[cfg(kani)]
+mod proofs;

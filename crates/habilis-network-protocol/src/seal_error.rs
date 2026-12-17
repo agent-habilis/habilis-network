@@ -237,7 +237,6 @@ pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
     // the escaped length is the one of the envelope with empty fields plus the length of each text.
     // The sums saturate: a count of bytes that passes the width of a 32-bit target gives the
     // largest bound, not a wrapped one.
-    let longest = |bytes: usize| bytes.saturating_mul(138) / 100 + 1;
     let empty: Envelope = Envelope {
         version: ENVELOPE_VERSION.to_string(),
         epk: String::new(),
@@ -247,9 +246,19 @@ pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
     let body = serde_json::to_string(&empty).unwrap_or_default();
     let fixed = serde_json::to_string(&body).map_or(usize::MAX, |escaped| escaped.len());
     fixed
-        .saturating_add(longest(32))
-        .saturating_add(longest(12))
-        .saturating_add(longest(plain_len.saturating_add(16)))
+        .saturating_add(base58_bound(32))
+        .saturating_add(base58_bound(12))
+        .saturating_add(base58_bound(plain_len.saturating_add(16)))
+}
+
+/// The most characters that the Base58 text of `bytes` bytes can have: 1.3657 a byte at most, and 138
+/// percent is the bound, plus one. It is `bytes + 38 percent of bytes + 1`, summed so that no step
+/// multiplies by 138: that product passes `usize::MAX` above 31 MB on a 32-bit target, and a
+/// saturated product divided by 100 would fall below the count it bounds. The sum saturates, so a count
+/// that passes the width of the target gives the largest bound, not a wrapped one.
+fn base58_bound(bytes: usize) -> usize {
+    let extra = bytes / 100 * 38 + bytes % 100 * 38 / 100;
+    bytes.saturating_add(extra).saturating_add(1)
 }
 
 /// Open a sealed directed `body` with our static X25519 secret, recovering the
@@ -391,6 +400,9 @@ pub fn open_symmetric(key: &SymmetricKey, blob: &[u8]) -> Result<Vec<u8>, SealEr
         .map_err(|_| SealError::Failed("symmetric open failed: wrong key or tampered ciphertext"))
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -402,6 +414,20 @@ mod tests {
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
+    }
+
+    /// A bound is a bound: the sealed text of a body is never shorter than its plain length, so a plain
+    /// length past what the 138 percent product can hold (about 31 MB on a 32-bit target) must give a
+    /// bound that is not below it, where a saturated product divided by 100 would fall below.
+    #[test]
+    fn the_directed_length_bound_never_falls_below_the_plain_length() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for plain_len in [usize::MAX / 138 + 1, usize::MAX / 2, usize::MAX - 16] {
+            assert!(
+                sealed_to_body_len_bound(plain_len) >= plain_len,
+                "the bound of {plain_len} plain bytes is below the plain length"
+            );
+        }
     }
 
     /// The bound of the sealed length does not overflow, whatever the plain length: on a 32-bit

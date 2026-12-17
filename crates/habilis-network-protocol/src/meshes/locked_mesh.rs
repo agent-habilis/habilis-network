@@ -165,20 +165,21 @@ impl LockedMesh {
     /// See [`UnlockError`]: the id is invite-only, the password is missing,
     /// unneeded or wrong.
     pub fn unlock(self, password: Option<&crypto::Password>) -> Result<Mesh, UnlockError> {
-        if self.requires_invite() {
-            return Err(UnlockError::InviteOnly);
-        }
-        let secret = match (&self.config.password, password) {
-            (None, None) => MeshSecret::Open,
-            (None, Some(_)) => return Err(UnlockError::NoPassword),
-            (Some(_), None) => return Err(UnlockError::PasswordRequired),
-            (Some(expected), Some(password)) => {
+        let decision = unlock_rule(
+            self.requires_invite(),
+            self.config.password.is_some(),
+            password.is_some(),
+        )?;
+        let secret = match (decision, &self.config.password, password) {
+            (UnlockRule::Open, _, _) => MeshSecret::Open,
+            (UnlockRule::Verify, Some(expected), Some(password)) => {
                 let key = crypto::stretch_mesh_password(password, &self.seed);
                 if crypto::password_verifier(&key) != *expected {
                     return Err(UnlockError::WrongPassword);
                 }
                 MeshSecret::Password(key)
             }
+            (UnlockRule::Verify, _, _) => return Err(UnlockError::PasswordRequired),
         };
         Ok(Mesh {
             name: self.name,
@@ -210,6 +211,33 @@ impl LockedMesh {
     /// under when password-protected.
     pub(crate) fn wrap_salt(&self) -> &Seed {
         &self.seed
+    }
+}
+
+/// What a join does with the password it holds, before any stretching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnlockRule {
+    /// The id has no password and none is given: the mesh is open.
+    Open,
+    /// The id has a password and one is given: stretch it and check the verifier.
+    Verify,
+}
+
+/// The decision matrix of `unlock`, with no password stretched. An invite-only id is refused first,
+/// for a password or not; then the id and the joiner must agree on a password.
+pub(super) fn unlock_rule(
+    invite_only: bool,
+    has_verifier: bool,
+    given: bool,
+) -> Result<UnlockRule, UnlockError> {
+    if invite_only {
+        return Err(UnlockError::InviteOnly);
+    }
+    match (has_verifier, given) {
+        (false, false) => Ok(UnlockRule::Open),
+        (false, true) => Err(UnlockError::NoPassword),
+        (true, false) => Err(UnlockError::PasswordRequired),
+        (true, true) => Ok(UnlockRule::Verify),
     }
 }
 
@@ -294,3 +322,6 @@ impl FromStr for LockedMesh {
         Self::decode_bytes(&bytes)
     }
 }
+
+#[cfg(kani)]
+mod proofs;
