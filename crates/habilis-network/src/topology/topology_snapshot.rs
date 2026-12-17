@@ -163,6 +163,7 @@ impl EventLoopState {
                 turned_back: counters.turned_back,
                 no_next_hop: counters.no_next_hop,
                 hop_limit: counters.hop_limit,
+                stuck: handle.stuck_hops().map(|hop| hop.to_string()).collect(),
             })
         }
         #[cfg(not(feature = "multihop"))]

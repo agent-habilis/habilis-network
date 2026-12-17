@@ -19,6 +19,8 @@ use crate::transport::UdpTransport;
 
 use anyhow::Result;
 
+#[cfg(all(unix, feature = "host"))]
+use super::daemon_lock::DaemonLock;
 use super::key_lock::KeyLock;
 use super::setup_error::SetupError;
 use iroh::{Endpoint, RelayUrl};
@@ -1109,12 +1111,12 @@ fn try_lock(lock: &File, lock_path: &Path) -> Result<bool> {
 /// named by the mesh and the nickname alone, so two daemons of one pair, with two state files, would clear the files
 /// of each other; a lock on the state file does not keep them apart, as each has its own. The lock file stays in the
 /// locks folder when the run ends, and nothing removes it: a lock file that is removed leaves a race between a start
-/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process. The
-/// try is one and does not wait: a start that meets a held lock fails at once and names the holder. A restart after a
-/// leave meets no holder, because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)).
-/// `state_file` is the state file of the run, or `None`
-/// for a run with no state file of its own: the record then names the default state path of the pair. No runtime
-/// base means no files to protect.
+/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process, and
+/// the [`DaemonLock`] unlocks when it drops, so a child of the daemon does not keep it. The try is one and does not
+/// wait: a start that meets a held lock fails at once and names the holder. A restart after a leave meets no holder,
+/// because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)). `state_file` is the state
+/// file of the run, or `None` for a run with no state file of its own: the record then names the default state path of
+/// the pair. No runtime base means no files to protect.
 /// # Errors
 /// The folder or the lock file cannot be used, the start of this process cannot be read, or another daemon holds
 /// the lock.
@@ -1124,7 +1126,7 @@ pub(crate) fn hold_daemon_lock(
     mesh: &MeshId,
     author: &Nickname,
     state_file: Option<&Path>,
-) -> Result<Option<File>> {
+) -> Result<Option<DaemonLock>> {
     use super::registry::{self, DaemonRecord};
     use crate::util;
     use crate::util::process;
@@ -1136,8 +1138,8 @@ pub(crate) fn hold_daemon_lock(
     };
     let lock_path = registry::daemon_lock_path(base, mesh, author);
     util::ensure_parent_private(Some(base), &lock_path)?;
-    let mut lock = open_lock(&lock_path)?;
-    if !try_lock(&lock, &lock_path)? {
+    let file = open_lock(&lock_path)?;
+    if !try_lock(&file, &lock_path)? {
         // The first start takes the lock before it writes its record, so for a moment the file holds the
         // record of an earlier daemon: a pid that does not run now is not the holder, and the system may have
         // given it to another process.
@@ -1150,6 +1152,8 @@ pub(crate) fn hold_daemon_lock(
             "another daemon already runs as {author} on mesh {mesh} in this runtime folder (pid {pid}): use another nickname"
         );
     }
+    // Held from here, so that a start that fails below unlocks too.
+    let lock = DaemonLock::new(file);
     let pid = std_process::id();
     let ProcessStart::Live(start) = process::start_of(pid) else {
         anyhow::bail!("the start of this process (pid {pid}) could not be read");
@@ -1164,8 +1168,9 @@ pub(crate) fn hold_daemon_lock(
         path::absolute(state_path)?,
     );
     // One truncate and one write under the lock. The file is never replaced: a new file would not carry the lock.
-    lock.set_len(0)?;
-    lock.write_all(record.to_line()?.as_bytes())?;
+    let mut record_file = lock.file();
+    record_file.set_len(0)?;
+    record_file.write_all(record.to_line()?.as_bytes())?;
     Ok(Some(lock))
 }
 
@@ -2311,6 +2316,42 @@ mod tests {
             message.contains(&format!("pid {pid}")),
             "the error names the live holder: {message}"
         );
+    }
+
+    /// The lock of the one live daemon of a nickname is free when its holder drops, even while a copy of the lock
+    /// descriptor lives. A child that a test or a daemon spawns holds a copy of every descriptor between its fork
+    /// and its exec, and a `flock` belongs to the open file description that the copies share: a close of the file
+    /// alone left the lock with the copy, and a restart of the nickname in that moment was refused as "another
+    /// daemon already runs". A `try_clone` is such a copy.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_daemon_lock_is_free_after_its_holder_drops_while_a_copy_of_the_descriptor_lives() {
+        use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-daemon-lock-copy");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([5u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("swift-cedar").expect("a nickname");
+        let held = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+            .expect("the first start")
+            .expect("a runtime base has a daemon lock");
+        // a copy of the descriptor, as the child of a fork holds it before its exec
+        let copy = held
+            .file()
+            .try_clone()
+            .expect("a copy of the lock descriptor");
+
+        drop(held);
+
+        let again = super::hold_daemon_lock(Some(dir.path()), &id, &author, None);
+        assert!(
+            again.is_ok(),
+            "the restart takes the daemon lock while a copy of the descriptor lives: {again:?}"
+        );
+        // the copy lives until here, so the restart above ran while it was open
+        drop(copy);
     }
 
     /// The member key, the run counter and the lock live in the folder of the state file. A user that can write
@@ -4199,7 +4240,11 @@ mod tests {
                     "{transports:?}"
                 );
                 if let Some(handle) = config.transports.multihop.as_ref() {
-                    assert_eq!(handle.link_cost(), 10, "{transports:?}");
+                    assert_eq!(
+                        handle.link_cost(),
+                        habilis_network_iroh_multihop_transport::NATIVE_LINK_FLOOR,
+                        "{transports:?}"
+                    );
                 }
                 // Leave closes what setup bound, the endpoint, the underlay and the leg.
                 leave_and_keep_handles(config).await;
@@ -4869,8 +4914,8 @@ mod browser_tests {
                     .as_ref()
                     .expect("a multihop handle")
                     .link_cost(),
-                100,
-                "a browser member's multihop handle carries the browser link cost"
+                habilis_network_iroh_multihop_transport::HandleConfig::for_browser().link_cost,
+                "a browser member's multihop handle carries the browser link floor"
             );
             // The router closes the endpoint that it serves on. The handle closes the underlay, the
             // WebRTC leg of the underlay has an endpoint of its own, and so has the startup rung probe.

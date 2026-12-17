@@ -62,11 +62,21 @@ impl SignalAdmission {
         table
     }
 
+    /// Whether a table that refuses at its ceiling refuses `peer` now: it holds no unit, and the units
+    /// and the rounds in flight fill the cap.
+    fn refuses_at_cap(&self, inner: &Inner, peer: EndpointId) -> bool {
+        let taken = inner.ceiling.units() + inner.rounds_in_flight();
+        inner.ceiling.refuses() && !inner.ceiling.holds(peer) && taken >= self.cap
+    }
+
     /// How many new rounds the table admits now: the cap less the units and the rounds in flight.
     #[cfg(any(feature = "multihop", test))]
     #[must_use]
     pub(crate) fn room(&self) -> usize {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        // A session that ended still holds its unit until a sample reaps it: the loop asks for room
+        // right after a session ends, and must see the unit free.
+        inner.sample();
         self.cap
             .saturating_sub(inner.ceiling.units() + inner.rounds_in_flight())
     }
@@ -251,10 +261,11 @@ impl SignalAdmission {
         if !outgoing && inner.ceiling.pinned(peer) {
             return Err(Refusal::Pinned);
         }
-        if inner.ceiling.refuses()
-            && !inner.ceiling.holds(peer)
-            && inner.ceiling.units() + inner.rounds_in_flight() >= self.cap
-        {
+        // At the cap, a sample first: a session that ended frees its unit only when it is reaped.
+        if self.refuses_at_cap(&inner, peer) {
+            inner.sample();
+        }
+        if self.refuses_at_cap(&inner, peer) {
             return Err(Refusal::AtCapacity);
         }
         if inner.hub.is_none() {

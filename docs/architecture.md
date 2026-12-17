@@ -868,20 +868,34 @@ Without the custom selector, the connection settles on the relay for its whole l
 
 `habilis-network-iroh-multihop-transport` reaches peers through relaying peers when no direct path exists.
 Each node broadcasts a link vector, and every node folds the freshest vectors into one metric-weighted graph.
-The next hop of a cell is computed by each node from its own table: one Dijkstra from the destination over the reversed links gives the distance of each neighbor, and the cost of a neighbor is its link plus its distance.
+A node sends its vector every link-state tick (`LINKSTATE_INTERVAL`, 15 s), and at once when its links change: a gossip link that comes up or goes, an underlay session that attaches or ends, and a hop that becomes stuck or is admitted again.
+An early vector goes out only when the set of links is another one than the last vector had, and at most one goes out per `EARLY_VECTOR_GAP` (1 s): a change inside the gap goes out at its end with the set as it stands, so a link that came and went inside it sends nothing.
+Only a node with a multihop handle sends vectors, so on any other node the tick does not run and no early vector is ever due.
+Measured on loopback (`habilis-network/tests/link_loss_advertised_loopback.rs`): a hop that became stuck left the graph of a third member 0 to 126 ms after, against 6.9 to 10.1 s when the node waited for its next tick.
+The next hop of a cell is computed by each node from its own table: the cost of a neighbor is its link plus its distance to the destination, and the distance counts only paths that the cell's forwards can finish.
+A cell that starts at a node may cross `MAX_CELL_HOPS + 1` links (9), and a relay that holds it with `hops_left` forwards may cross that many (`HopBudget`), so the distance of a neighbor is that of the cheapest path of at most one link fewer: Bellman-Ford over the links of the graph, one round per link.
+Without the bound, measured costs can make a path of ten links the cheapest, and a cell on it runs out of forwards although a shorter path exists; a node's next hop is cached per destination and budget.
+Measured on a table with a way of ten links at cost 50 and a way of two links at cost 1 000 (`a_cell_takes_the_cheapest_way_that_its_forwards_can_finish`): an unbounded search sent the cell on the ten links, where it ran out of forwards after nine; the bounded search delivered it in two.
 The gate of the node puts each neighbor in one of three states. A neighbor that admits cells is taken before a neighbor that waits for a direct path, whatever the cost. A neighbor that waited for the whole deadline (`relay_stuck_after`, 20 s) is stuck: it is no candidate and it leaves the link vector. An equal cost goes to the lowest app id, and a cell never goes back to the hop that it came from.
 The cells for a neighbor in wait stay in the bounded queue of its writer and go out when a direct path is selected. At the deadline they are dropped and counted. A queue that is full drops the cell and counts it, with a debug line.
 The address of a peer is its application id and nothing more: no route is stored in iroh, so none can go stale.
 
-Every node advertises one cost for the links that leave it, `HandleConfig::link_cost`: 10 for a native node.
-A browser advertises ten times more (`HandleConfig::for_browser`, 100), so a route avoids a browser as a hop.
+The cost of a link is the floor of the node that advertises it plus a measured part (`MultihopHandle::link_costs`, `link_estimate.rs`).
+The floor is `HandleConfig::link_cost`: `NATIVE_LINK_FLOOR` (5) for a native node, and `BROWSER_LINK_FLOOR` (10 000) more for a browser (`HandleConfig::for_browser`), so a route avoids a browser as a hop.
+The measured part comes from the writer of the link: once a second it reads the selected direct path of its underlay connection, which must have carried a datagram back (before that the round trip is the initial guess of QUIC).
+It is the smoothed round trip in milliseconds, rounded up to 5 ms, raised by `1 / (1 - loss)²` as ETX does, with the loss averaged over samples of at least 16 datagrams and capped at 75 %.
+Every number is an integer.
+A link with no reading in twice the age of a vector costs an unknown part of 100; the estimate outlives its writer for that long, so a slow link that went idle keeps its cost and traffic does not come back to it.
+A native link costs at most `NATIVE_LINK_MAX` (1 000).
+The tick measures the links again (`CostRefresh::Measure`), and a cost moves only when the measure leaves a band of 5, or of a fifth of the cost that went out; a vector between two ticks keeps the costs that went out (`CostRefresh::Keep`), so a measure that moves sends no broadcast of its own.
+The band is applied where the cost is made and never in the route search: a node-local stickiness there could leave two nodes each routing through the other, which the turned-back rule drops.
 The graph is directed: the link into a node carries the cost of its neighbor, and the links out of it carry its own cost.
 A browser therefore costs once as a hop in the middle of a route, and nothing as the source or the destination of a route.
-A route has at most 8 hops, so the longest native route costs 80, and one browser hop costs at least 110 (10 into the browser, 100 out of it).
-A native route wins whenever one exists, and a route through a browser is used when no native route does.
+A deliverable route has at most 9 links (the source, 8 forwards, the destination), so the longest native route costs 9 000, and one browser hop costs at least 10 010 (5 into the browser, 10 005 out of it).
+A native route wins whenever one exists, and a route through a browser is used when no native route does; the test `a_route_through_a_browser_costs_more_than_any_native_route` fails when a constant breaks the relation.
 The cost is part of the signed vector, so another node cannot change it, but a node can advertise any cost for itself.
-The rule holds while all native links cost the same, and the test `a_route_through_a_browser_costs_more_than_any_native_route` fails when a constant breaks it.
-With measured costs that differ, the guard becomes a relation on the measured floor: one browser hop at its lowest measured cost must exceed a native route of 8 hops at its highest.
+Only a link that carries cells has a writer, so only such a link is measured: a slow link that is in use is left for an idle one once its cost passes the unknown part, and two idle links are not compared.
+Measured on loopback with a proxy that adds 75 ms each way in front of one of two relays (`tests/measured_cost.rs`): with fixed costs the tie kept the slow relay, with an echo of 79 to 88 ms; with measured costs the route moved to the fast relay at the first tick after the reading, with an echo of 0.9 to 8.7 ms.
 
 ```mermaid
 flowchart LR

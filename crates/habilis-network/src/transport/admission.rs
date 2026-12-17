@@ -373,7 +373,7 @@ mod tests {
     fn a_route_table_refuses_at_its_cap_and_evicts_nobody() {
         let _guard = ::habilis_network_test_tracing::init();
         let admission = SignalAdmission::new_route_table(2);
-        let hub = hub();
+        let hub = FakeHub::default();
         assert_eq!(
             admission.room(),
             2,
@@ -390,6 +390,7 @@ mod tests {
             "a route at the cap is refused and no one is evicted"
         );
         // The first round ends in a session: its unit counts, and the third peer is still refused.
+        hub.attach(peer(1));
         admission.note_success(peer(1));
         drop(one);
         assert_eq!(admission.room(), 0, "one unit and one round in flight");
@@ -416,6 +417,14 @@ mod tests {
             "peer 4 is refused once the table is full"
         );
         assert_eq!(admission.direct_units(), 1, "nothing was evicted");
+        // The session of the first peer ends: its unit is free at the next look, with no wait for the
+        // sampler, so a member that waits for a route is offered one at once.
+        hub.detach(&peer(1));
+        assert_eq!(
+            admission.room(),
+            1,
+            "the unit of a session that ended is free at once"
+        );
     }
 
     #[test]

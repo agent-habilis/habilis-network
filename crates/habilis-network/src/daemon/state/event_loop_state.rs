@@ -1,5 +1,3 @@
-#[cfg(feature = "multihop")]
-use super::ParkedLinkStates;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use super::TestDrop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -10,6 +8,8 @@ use super::{
     MeshSecrets, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
     Standing, StateInit, Syncing,
 };
+#[cfg(feature = "multihop")]
+use super::{EarlyVector, ParkedLinkStates};
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
@@ -849,6 +849,10 @@ pub struct EventLoopState {
     /// first is not held back until the tick. See `event_loop::linkstate_now`.
     #[cfg(feature = "multihop")]
     pub(crate) last_advertised: Option<Vec<(EndpointId, u32)>>,
+    /// The pace of the vectors that a change of the links sends between two ticks. See
+    /// `event_loop::linkstate_now`.
+    #[cfg(feature = "multihop")]
+    pub(crate) early_vector: EarlyVector,
     /// The holds that a test places on this node, see [`TestHold`].
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) test_holds: BTreeSet<TestHold>,
@@ -1177,6 +1181,8 @@ impl EventLoopState {
             parked_link_states: ParkedLinkStates::default(),
             #[cfg(feature = "multihop")]
             last_advertised: None,
+            #[cfg(feature = "multihop")]
+            early_vector: EarlyVector::new(tuning::EARLY_VECTOR_GAP),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_holds: BTreeSet::new(),
             rungs: beacon::RungWatch::detached(),

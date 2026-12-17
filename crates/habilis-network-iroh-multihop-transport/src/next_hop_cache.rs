@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::app_id::AppId;
+use crate::hop_budget::HopBudget;
 use crate::next_hop::NextHop;
 
 /// What a cached next hop was computed from: the generation of the topology, and the generation of the states of
@@ -13,27 +14,37 @@ pub(crate) struct CacheKey {
     pub(crate) gate: u64,
 }
 
-/// One map from destination to its next hop, valid for one [`CacheKey`]. A different key clears the map, so no
-/// entry of an older table is ever read.
+/// The most entries the cache holds. The forward protocol accepts a cell from any peer, so a stranger can name
+/// destinations that do not exist, each an entry until the tables change; past the cap the map starts again.
+const MAX_ENTRIES: usize = 4_096;
+
+/// One map from destination and hop budget to the next hop, valid for one [`CacheKey`]. A different key clears
+/// the map, so no entry of an older table is ever read. The budget is part of the entry: a cell with fewer links
+/// left can need a shorter, dearer way than a cell that starts here.
 #[derive(Debug, Default)]
 pub(crate) struct NextHopCache {
     key: CacheKey,
-    hops: HashMap<AppId, NextHop>,
+    hops: HashMap<(AppId, HopBudget), NextHop>,
 }
 
 impl NextHopCache {
-    /// The next hop of `dst` for `key`: the cached one, or the one that `compute` gives, which is then kept.
+    /// The next hop of `dst` within `budget` for `key`: the cached one, or the one that `compute` gives, which is
+    /// then kept.
     pub(crate) fn get_or_compute(
         &mut self,
         key: CacheKey,
         dst: AppId,
+        budget: HopBudget,
         compute: impl FnOnce() -> NextHop,
     ) -> NextHop {
         if self.key != key {
             self.hops.clear();
             self.key = key;
         }
-        *self.hops.entry(dst).or_insert_with(compute)
+        if self.hops.len() >= MAX_ENTRIES && !self.hops.contains_key(&(dst, budget)) {
+            self.hops.clear();
+        }
+        *self.hops.entry((dst, budget)).or_insert_with(compute)
     }
 }
 
@@ -45,6 +56,7 @@ mod tests {
 
     use super::{CacheKey, NextHopCache};
     use crate::app_id::AppId;
+    use crate::hop_budget::HopBudget;
     use crate::next_hop::NextHop;
 
     fn id(seed: u8) -> AppId {
@@ -59,7 +71,7 @@ mod tests {
         answer: NextHop,
         calls: &Cell<u32>,
     ) -> NextHop {
-        cache.get_or_compute(key, dst, || {
+        cache.get_or_compute(key, dst, HopBudget::ORIGIN, || {
             calls.set(calls.get() + 1);
             answer
         })
@@ -139,5 +151,28 @@ mod tests {
 
         assert_eq!(answer, NextHop::Unreachable, "the old value is not read");
         assert_eq!(calls.get(), 2, "the value was computed again");
+    }
+
+    /// A flood of destinations that do not exist cannot grow the cache past its cap: past it the map starts again,
+    /// and a destination asked again is computed again.
+    #[test]
+    fn the_cache_holds_at_most_its_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let key = CacheKey {
+            topology: 1,
+            gate: 1,
+        };
+        let mut cache = NextHopCache::default();
+        for index in 0..=super::MAX_ENTRIES {
+            let mut bytes = [7_u8; 32];
+            bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let dst = AppId::new(SecretKey::from_bytes(&bytes).public());
+            let _ = cache.get_or_compute(key, dst, HopBudget::ORIGIN, || NextHop::Unreachable);
+        }
+        assert!(
+            cache.hops.len() <= super::MAX_ENTRIES,
+            "the cache holds {} entries, more than its cap",
+            cache.hops.len()
+        );
     }
 }
