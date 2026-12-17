@@ -13,9 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use iroh::EndpointId;
-use iroh::endpoint::transports::{Addr, FourTuple, PathSelectionData};
+use iroh::endpoint::transports::{Addr, FourTuple};
 
-use crate::rung::{MULTIHOP_TRANSPORT_ID, Rung, climb, remote_id_of};
+use crate::rung::{Candidate, MULTIHOP_TRANSPORT_ID, Rung, climb, remote_id_of};
 
 type Pins = Mutex<Option<HashMap<EndpointId, HashSet<EndpointId>>>>;
 
@@ -149,7 +149,7 @@ pub fn multihop_remote_of(address: &Addr) -> Option<EndpointId> {
 /// # }
 /// ```
 #[must_use]
-pub fn pinned_in(local: EndpointId, paths: &[PathSelectionData<'_>]) -> bool {
+pub fn pinned_in<Path: Candidate>(local: EndpointId, paths: &[Path]) -> bool {
     paths.iter().any(|path| {
         let address = path.network_path().remote();
         let remote = multihop_remote_of(&address).or_else(|| remote_id_of(&address));
@@ -177,13 +177,13 @@ pub fn pinned_in(local: EndpointId, paths: &[PathSelectionData<'_>]) -> bool {
 /// # }
 /// ```
 #[must_use]
-pub fn climb_pinned<'a>(
+pub fn climb_pinned<'a, Path: Candidate>(
     local: EndpointId,
     current: Option<&FourTuple>,
-    paths: &'a [PathSelectionData<'a>],
+    paths: &'a [Path],
     custom: impl Fn(u64) -> Rung,
-    usable: impl Fn(Rung, &PathSelectionData<'_>) -> bool,
-) -> Option<&'a PathSelectionData<'a>> {
+    usable: impl Fn(Rung, &Path) -> bool,
+) -> Option<&'a Path> {
     let pinned = pinned_in(local, paths);
     climb(current, paths, custom, |rung, path| {
         pin_allows(pinned, rung) && usable(rung, path)
@@ -215,17 +215,12 @@ pub fn pin_allows(
 
 #[cfg(test)]
 mod tests {
-    // TODO(pure): the gated tests leave these helpers and imports unused.
-    #![allow(
-        dead_code,
-        unused_imports,
-        reason = "TODO(pure): the gated tests used them"
-    )]
     use iroh::SecretKey;
-    use iroh::endpoint::transports::{Addr, FourTuple, PathSelectionData};
+    use iroh::endpoint::transports::{Addr, FourTuple};
     use iroh_base::CustomAddr;
 
     use super::{climb_pinned, is_pinned, pin, pin_allows, unpin};
+    use crate::test_path::TestPath;
     use crate::{MULTIHOP_TRANSPORT_ID, Rung, WEBRTC_TRANSPORT_ID, custom_rung};
 
     fn node(seed: u8) -> iroh::EndpointId {
@@ -242,19 +237,15 @@ mod tests {
         ))
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     fn rung_of_choice(tuples: &[FourTuple], local: iroh::EndpointId) -> Option<Rung> {
-        let paths: Vec<PathSelectionData<'_>> = tuples
+        let paths: Vec<TestPath<'_>> = tuples
             .iter()
-            .map(|tuple| PathSelectionData::for_test(tuple, None))
+            .map(|tuple| TestPath { tuple, rtt: None })
             .collect();
         let chosen = climb_pinned(local, None, &paths, custom_rung, |_rung, _path| true)?;
         Some(crate::rung_of(chosen, custom_rung))
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     #[test]
     fn a_pinned_peer_with_a_direct_path_stays_on_multihop() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -283,8 +274,6 @@ mod tests {
         );
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     #[test]
     fn a_pinned_peer_stays_on_multihop_when_only_direct_paths_are_listed() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -305,8 +294,6 @@ mod tests {
         );
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// The limit of the pin in the selector. iroh gives a selector no remote id, and an IP address
     /// names none, so a set of paths that holds only IP paths is not recognized as pinned. A pinned
     /// dial takes the route alone as its address, so a set holds an IP path only when a lookup
