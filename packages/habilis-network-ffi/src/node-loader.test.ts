@@ -13,7 +13,6 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { discover } from './discover.ts'
 
 const library = discover()
@@ -22,7 +21,9 @@ const koffi = resolves('koffi')
 
 describe.skipIf(library.path === null || node === null || !koffi)('the Node loader over the built library', () => {
   test('loopback create on Node reads the identity strings and leaves', () => {
-    const index = fileURLToPath(new URL('./index.ts', import.meta.url))
+    // A file URL, not a path: on Windows a path starts with a drive letter, which `import()` reads
+    // as a URL scheme and refuses.
+    const index = new URL('./index.ts', import.meta.url).href
     const script = [
       `const { create } = await import(${JSON.stringify(index)})`,
       `const mesh = await create({ nick: 'node-loader' })`,
