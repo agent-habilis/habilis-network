@@ -67,6 +67,9 @@ pub(crate) fn row_len(count: u32) -> Option<usize> {
     HEADER_BYTES.checked_add(leaf_bytes)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::{decode_map, encode_map, row_len};
