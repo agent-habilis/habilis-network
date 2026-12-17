@@ -258,9 +258,16 @@ impl Topology {
         }
         match self.vectors.get(&vector.origin) {
             Some(existing) if existing.vector.seq >= vector.seq => false,
-            _ => {
+            existing => {
+                // A vector that only renews the one held (the same address and links, a newer seq) keeps its age
+                // fresh and changes no route: the generation stays, and the next hops cached for it stay.
+                let renewal = existing.is_some_and(|held| {
+                    held.vector.underlay == vector.underlay && held.vector.links == vector.links
+                });
                 self.tombstones.remove(&vector.origin);
-                self.generation += 1;
+                if !renewal {
+                    self.generation += 1;
+                }
                 self.vectors.insert(
                     vector.origin,
                     Held {
@@ -1288,6 +1295,33 @@ mod tests {
             bounded,
             Walk::Delivered(2),
             "within the bound the cell takes the dear way and arrives"
+        );
+    }
+
+    /// A vector that only renews the one held (a newer seq, the same links) changes no route: the generation
+    /// stays, so the next hops cached for it stay. A vector with other links raises it.
+    #[test]
+    fn a_renewal_with_the_same_links_keeps_the_generation() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb) = (eid(1), eid(2));
+        let mut store = Topology::default();
+        assert!(
+            ingest(&mut store, vector(na, 1, &[(nb, 10)])),
+            "the first vector"
+        );
+        let first = store.generation();
+        assert!(
+            ingest(&mut store, vector(na, 2, &[(nb, 10)])),
+            "a renewal is taken in"
+        );
+        assert_eq!(store.generation(), first, "a renewal keeps the generation");
+        assert!(
+            ingest(&mut store, vector(na, 3, &[(nb, 20)])),
+            "a vector with another cost"
+        );
+        assert!(
+            store.generation() > first,
+            "another cost raises the generation"
         );
     }
 }

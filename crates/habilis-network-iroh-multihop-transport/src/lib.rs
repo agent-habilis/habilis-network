@@ -610,7 +610,7 @@ impl MultihopHandle {
                 cost
             } else {
                 let measured = self.inner.forwarder.measured_part(neighbor, max_age);
-                link_estimate::held_cost(went_out, link_estimate::link_cost(floor, measured))
+                link_estimate::held_cost(floor, went_out, link_estimate::link_cost(floor, measured))
             };
             costs.push((neighbor, cost));
         }
@@ -769,6 +769,9 @@ impl MultihopHandle {
     /// If the routing-table lock is poisoned by a panic in another thread.
     #[must_use]
     pub fn expire_stale(&self) -> usize {
+        // The estimates of links that went quiet go too, for a caller that never measures.
+        let max_age = self.inner.config.vector_max_age.saturating_mul(2);
+        self.inner.forwarder.prune_estimates(max_age);
         self.inner
             .topology
             .write()

@@ -161,13 +161,20 @@ pub(crate) fn link_cost(floor: u32, measured: Option<u32>) -> u32 {
         .min(finite_max)
 }
 
-/// The cost to advertise: the one that went out, while `fresh` stays within the band of it (the
-/// larger of [`HOLD_BAND`] and a fifth of it), else `fresh`. Every member then routes over the same
-/// costs until one moves for real: the band is applied where the cost is made, never in the route
-/// search, where a node-local stickiness could leave two nodes each routing through the other.
-pub(crate) fn held_cost(advertised: Option<u32>, fresh: u32) -> u32 {
+/// The cost to advertise: the one that went out, while `fresh` stays within the band of it, else
+/// `fresh`. The band is the larger of [`HOLD_BAND`] and a fifth of the native part of the cost that
+/// went out, the part above `floor` and a native floor: a browser's floor adds 10 000 to every cost,
+/// and a fifth of that would hold its links at their first cost for ever. Every member then routes
+/// over the same costs until one moves for real: the band is applied where the cost is made, never
+/// in the route search, where a node-local stickiness could leave two nodes each routing through the
+/// other.
+pub(crate) fn held_cost(floor: u32, advertised: Option<u32>, fresh: u32) -> u32 {
+    let extra_floor = floor.saturating_sub(NATIVE_LINK_FLOOR);
     match advertised {
-        Some(advertised) if fresh.abs_diff(advertised) < HOLD_BAND.max(advertised / 5) => {
+        Some(advertised)
+            if fresh.abs_diff(advertised)
+                < HOLD_BAND.max(advertised.saturating_sub(extra_floor) / 5) =>
+        {
             advertised
         }
         _ => fresh,
@@ -382,11 +389,54 @@ mod tests {
     #[test]
     fn an_advertised_cost_holds_inside_its_band() {
         let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(held_cost(None, 37), 37, "nothing went out: the fresh cost");
-        assert_eq!(held_cost(Some(10), 14), 10, "4 under the band of 5");
-        assert_eq!(held_cost(Some(10), 15), 15, "5 is the band");
-        assert_eq!(held_cost(Some(200), 239), 200, "inside a fifth of 200");
-        assert_eq!(held_cost(Some(200), 240), 240, "a fifth of 200 is 40");
-        assert_eq!(held_cost(Some(200), 161), 200, "the band holds both ways");
+        assert_eq!(
+            held_cost(NATIVE_LINK_FLOOR, None, 37),
+            37,
+            "nothing went out: the fresh cost"
+        );
+        assert_eq!(
+            held_cost(NATIVE_LINK_FLOOR, Some(10), 14),
+            10,
+            "4 under the band of 5"
+        );
+        assert_eq!(
+            held_cost(NATIVE_LINK_FLOOR, Some(10), 15),
+            15,
+            "5 is the band"
+        );
+        assert_eq!(
+            held_cost(NATIVE_LINK_FLOOR, Some(200), 239),
+            200,
+            "inside a fifth of 200"
+        );
+        assert_eq!(
+            held_cost(NATIVE_LINK_FLOOR, Some(200), 240),
+            240,
+            "a fifth of 200 is 40"
+        );
+        assert_eq!(
+            held_cost(NATIVE_LINK_FLOOR, Some(200), 161),
+            200,
+            "the band holds both ways"
+        );
+    }
+
+    /// A browser's floor does not widen its band: a browser link moves as a native one does, by the
+    /// part of its cost above the floors.
+    #[test]
+    fn a_browser_link_moves_by_the_band_of_its_native_part() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let floor = BROWSER_LINK_FLOOR + NATIVE_LINK_FLOOR;
+        let first = link_cost(floor, None);
+        assert_eq!(
+            held_cost(floor, Some(first), link_cost(floor, Some(40))),
+            floor + 40,
+            "a measure of 40 against the unknown 100 leaves the band"
+        );
+        assert_eq!(
+            held_cost(floor, Some(floor + 40), link_cost(floor, Some(44))),
+            floor + 40,
+            "a measure of 44 against 40 stays in it"
+        );
     }
 }
