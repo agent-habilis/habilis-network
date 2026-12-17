@@ -47,12 +47,19 @@ fn only_the_inbound_rule_trusts_a_direct_path_that_is_not_selected() {
     let inbound = OpenPath::any_direct_for_inbound(paths.iter().copied());
 
     let mut selected_direct = false;
+    let mut unselected_direct = false;
     for path in paths {
         selected_direct |= path.selected && !path.relay;
+        unselected_direct |= !path.selected && !path.relay;
     }
     assert_eq!(
         writer, selected_direct,
         "a writer trusts exactly a selected path that is not the relay"
+    );
+    assert_eq!(
+        inbound,
+        selected_direct || unselected_direct,
+        "an inbound connection trusts exactly an open path that is not the relay, selected or not"
     );
     kani::cover!(
         inbound && !writer,
