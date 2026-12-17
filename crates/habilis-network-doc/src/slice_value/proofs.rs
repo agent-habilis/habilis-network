@@ -188,3 +188,81 @@ fn an_inline_version_stands_alone() {
         "an inline version after a chunked one is reachable"
     );
 }
+
+/// A value that is fetched takes the place of the pointer it names and of nothing else: a slice that
+/// holds that pointer unfetched becomes chunked with the value; another pointer, a pointer fetched
+/// already and an inline value are not touched, and the answer says which.
+#[kani::proof]
+#[kani::unwind(34)]
+fn a_fetched_value_replaces_only_the_pointer_it_names() {
+    let kind: u8 = kani::any_where(|kind: &u8| *kind < 3);
+    let held_pointer: u8 = kani::any_where(|which: &u8| *which < 2);
+    let named: u8 = kani::any_where(|which: &u8| *which < 2);
+    let content: u8 = kani::any();
+    let value: u8 = kani::any();
+    let mut slice = slice_value(kind, held_pointer, content, true);
+
+    let replaced = slice.fetched(pointer(named), value);
+
+    assert_eq!(
+        replaced,
+        kind == 1 && held_pointer == named,
+        "only the unfetched pointer it names"
+    );
+    if replaced {
+        assert_eq!(
+            slice.resolved().copied(),
+            Some(value),
+            "the whole value is kept"
+        );
+        assert_eq!(
+            slice.pointer().copied(),
+            Some(pointer(named)),
+            "the pointer stays with it"
+        );
+    } else {
+        assert_eq!(
+            slice.to_value(),
+            slice_value(kind, held_pointer, content, true).to_value(),
+            "nothing else changes"
+        );
+    }
+    kani::cover!(replaced, "a fetched value taking its place is reachable");
+    kani::cover!(
+        kind == 1 && held_pointer != named,
+        "another pointer is reachable"
+    );
+}
+
+/// The author that chunked its own value completes the pointer that its slice holds, and only that: an
+/// inline slice and a chunked one keep what they hold.
+#[kani::proof]
+#[kani::unwind(34)]
+fn a_completed_slice_keeps_its_pointer_and_only_a_pointer_changes() {
+    let kind: u8 = kani::any_where(|kind: &u8| *kind < 3);
+    let content: u8 = kani::any();
+    let value: u8 = kani::any();
+    let mut slice = slice_value(kind, 1, content, true);
+
+    slice.completed(value);
+
+    if kind == 1 {
+        assert_eq!(
+            slice.resolved().copied(),
+            Some(value),
+            "the pointer is completed with the value"
+        );
+        assert_eq!(
+            slice.pointer().copied(),
+            Some(pointer(1)),
+            "the pointer is kept"
+        );
+    } else {
+        assert_eq!(
+            slice.resolved().copied(),
+            Some(content),
+            "an inline or chunked slice keeps its value"
+        );
+    }
+    kani::cover!(kind == 1, "a pointer completed is reachable");
+}

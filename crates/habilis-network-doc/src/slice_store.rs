@@ -635,15 +635,7 @@ impl SliceStore {
         let Some(slice) = self.slices.get_mut(key) else {
             return Ok(false);
         };
-        match &slice.value {
-            SliceValue::Pointer { pointer: held, .. } if *held == pointer => {
-                slice.value = SliceValue::Chunked { pointer, value };
-                Ok(true)
-            }
-            SliceValue::Pointer { .. } | SliceValue::Inline(_) | SliceValue::Chunked { .. } => {
-                Ok(false)
-            }
-        }
+        Ok(slice.value.fetched(pointer, value))
     }
 
     /// Returns the signed frame held for `key`, which a resend sends. No caller yet.
@@ -1012,9 +1004,7 @@ impl SliceStore {
         let Some(slice) = self.slices.get_mut(key) else {
             return;
         };
-        if let SliceValue::Pointer { pointer, .. } = slice.value {
-            slice.value = SliceValue::Chunked { pointer, value };
-        }
+        slice.value.completed(value);
     }
 
     /// Moves each tombstone that has lasted its TTL to the gone set, drops each gone key that has

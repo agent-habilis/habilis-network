@@ -82,6 +82,26 @@ impl<Content: Body> SliceValue<Content> {
         taken.filter(|value| !value.is_null())
     }
 
+    /// Keeps `value`, the whole value that `pointer` names, in place of the pointer that is not fetched, and says whether
+    /// it did. It does not when the slice holds another pointer, a pointer that is fetched already, or an inline
+    /// value: a newer version replaced the one that `pointer` names. The last complete value is dropped, as the whole
+    /// value takes its place.
+    pub(crate) fn fetched(&mut self, pointer: ChunkPointer, value: Content) -> bool {
+        if !matches!(self, Self::Pointer { pointer: held, .. } if *held == pointer) {
+            return false;
+        }
+        *self = Self::Chunked { pointer, value };
+        true
+    }
+
+    /// Keeps `value` whole with the pointer that the slice holds, for the author that wrote the value and chunked it
+    /// itself. A slice that holds no pointer that is not fetched keeps what it holds.
+    pub(crate) fn completed(&mut self, value: Content) {
+        if let Self::Pointer { pointer, .. } = *self {
+            *self = Self::Chunked { pointer, value };
+        }
+    }
+
     /// The value of a slice that a frame of a new version puts in the place of `held`. A pointer to the root
     /// that `held` holds whole keeps the value, so a sweep keeps its chunks; any other pointer keeps the last
     /// complete value of `held` for readers until the new value is whole; an inline value stands alone.
