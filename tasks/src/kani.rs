@@ -16,6 +16,7 @@ const PROOF_CRATES: &[&str] = &[
     "habilis-network-iroh-multihop-transport",
     "habilis-network-iroh-transport-util",
     "habilis-network-protocol",
+    "habilis-network-util",
 ];
 
 /// How to get `cargo kani`, printed when the subcommand is missing.

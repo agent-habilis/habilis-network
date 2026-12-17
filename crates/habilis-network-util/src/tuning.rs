@@ -316,9 +316,14 @@ pub fn router_shutdown() -> Duration {
 /// ```
 #[must_use]
 pub fn node_leave() -> Duration {
+    node_leave_for(router_shutdown())
+}
+
+/// [`node_leave`] for a given router bound, so that the rule has no global state to read.
+fn node_leave_for(router: Duration) -> Duration {
     NODE_LEAVE
         .saturating_sub(ROUTER_SHUTDOWN)
-        .saturating_add(router_shutdown().max(ROUTER_SHUTDOWN))
+        .saturating_add(router.max(ROUTER_SHUTDOWN))
 }
 
 /// The live value of the longest wait between two probe rounds that found no lower rung, after any override in the process tuning.
@@ -627,6 +632,9 @@ pub fn init(tuning: Tuning) {
 fn current() -> Tuning {
     TUNING.get().copied().unwrap_or(Tuning::DEFAULTS)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 /// The 5 times of the relay rung follower, as the getters read them.
 struct RelayTimes {

@@ -84,6 +84,9 @@ impl<T> BoundedQueue<T> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::BoundedQueue;

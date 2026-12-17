@@ -10,8 +10,15 @@
 //! exactly that.
 
 use std::borrow::Borrow;
-use std::collections::{HashSet, VecDeque};
+#[cfg(not(kani))]
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::hash::Hash;
+
+/// A proof reads the set through a scan of a small vector, because `HashSet` seeds its hasher from
+/// the system and a proof has no system. The set and the order must hold the same items either way.
+#[cfg(kani)]
+use vec_set::VecSet as HashSet;
 
 /// A set that holds at most `capacity` items. When an insert goes past the limit, the oldest item
 /// is dropped.
@@ -113,6 +120,11 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
         self.len() == 0
     }
 }
+
+#[cfg(kani)]
+mod proofs;
+#[cfg(kani)]
+mod vec_set;
 
 #[cfg(test)]
 mod tests {
