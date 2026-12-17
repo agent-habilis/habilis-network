@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use crate::cell::MAX_CELL_HOPS;
-use crate::link_estimate;
 use crate::link_metric::LinkMetric;
+use crate::{HandleConfig, link_estimate};
 
 /// Any round trip: whole seconds up to `u64::MAX` and the nanoseconds of a valid `Duration`.
 fn any_duration() -> Duration {
@@ -31,6 +31,27 @@ fn the_measured_part_is_bounded_for_every_reading() {
         part <= link_estimate::NATIVE_LINK_MAX - link_estimate::NATIVE_LINK_FLOOR,
         "a native link stays under its maximum, floor included"
     );
+    kani::cover!(
+        part == link_estimate::RTT_QUANTUM_MS,
+        "a quick link costs one quantum"
+    );
+    kani::cover!(
+        part == link_estimate::NATIVE_LINK_MAX - link_estimate::NATIVE_LINK_FLOOR,
+        "a slow or lossy link is at the cap"
+    );
+}
+
+/// A round trip of the cap or more rounds to the cap or more, over every `Duration` up to `Duration::MAX`.
+#[kani::proof]
+fn a_round_trip_of_the_cap_rounds_to_the_cap_or_more() {
+    let rtt = any_duration();
+    kani::assume(rtt >= Duration::from_millis(cap_ms()));
+
+    assert!(
+        link_estimate::rounded_rtt_ms(rtt) >= cap_ms(),
+        "rounding up never takes a round trip below the cap"
+    );
+    kani::cover!(rtt == Duration::MAX, "the longest round trip");
 }
 
 /// The rounded round trip from which the raised part is at the cap at any loss: the cap, since the raised
@@ -114,10 +135,12 @@ fn a_route_through_a_browser_costs_more_than_any_native_route() {
     let second_has: bool = kani::any();
     let second: u32 = kani::any();
 
-    let native_link =
-        link_estimate::link_cost(link_estimate::NATIVE_LINK_FLOOR, first_has.then_some(first));
+    let native_link = link_estimate::link_cost(
+        HandleConfig::default().link_cost,
+        first_has.then_some(first),
+    );
     let browser_link = link_estimate::link_cost(
-        link_estimate::BROWSER_LINK_FLOOR + link_estimate::NATIVE_LINK_FLOOR,
+        HandleConfig::for_browser().link_cost,
         second_has.then_some(second),
     );
 
@@ -151,10 +174,82 @@ fn the_held_cost_is_the_advertised_cost_only_inside_the_band() {
         } else {
             assert!(held == advertised, "a move inside the band is held");
         }
+        kani::cover!(
+            held == advertised && fresh != advertised,
+            "a fresh cost inside the band is held"
+        );
+        kani::cover!(
+            held == fresh && fresh != advertised,
+            "a fresh cost outside the band is advertised"
+        );
     } else {
         assert!(
             held == fresh,
             "a link never advertised goes out at its fresh cost"
         );
     }
+}
+
+/// The band is the band of the native part: a browser link, whose cost is shifted up by the browser floor,
+/// holds and moves exactly as the same link without the shift.
+#[kani::proof]
+fn a_browser_link_holds_and_moves_as_the_same_native_link() {
+    let native_advertised: u32 = kani::any();
+    let native_fresh: u32 = kani::any();
+    kani::assume(native_advertised >= link_estimate::NATIVE_LINK_FLOOR);
+    kani::assume(
+        native_advertised
+            .checked_add(link_estimate::BROWSER_LINK_FLOOR)
+            .is_some(),
+    );
+    kani::assume(
+        native_fresh
+            .checked_add(link_estimate::BROWSER_LINK_FLOOR)
+            .is_some(),
+    );
+    let shift = link_estimate::BROWSER_LINK_FLOOR;
+
+    let native = link_estimate::held_cost(
+        link_estimate::NATIVE_LINK_FLOOR,
+        Some(native_advertised),
+        native_fresh,
+    );
+    let browser = link_estimate::held_cost(
+        shift + link_estimate::NATIVE_LINK_FLOOR,
+        Some(shift + native_advertised),
+        shift + native_fresh,
+    );
+
+    assert_eq!(
+        browser,
+        shift + native,
+        "a browser floor does not widen or narrow the band of a link"
+    );
+    kani::cover!(
+        native == native_advertised && native_fresh != native_advertised,
+        "a move inside the band is held"
+    );
+    kani::cover!(
+        native == native_fresh && native_fresh != native_advertised,
+        "a move outside the band goes out"
+    );
+}
+
+/// A loss sample of at least the floor of datagrams never divides by zero, and the average it gives is
+/// under the cap even when more is reported lost than was sent.
+#[kani::proof]
+fn a_loss_sample_never_passes_the_cap() {
+    let previous: u64 = kani::any();
+    let sent: u64 = kani::any();
+    let lost: u64 = kani::any();
+    kani::assume(previous <= link_estimate::LOSS_MAX_PERMILLE);
+    kani::assume(sent >= link_estimate::LOSS_SAMPLE_FLOOR);
+
+    let average = link_estimate::sampled_loss(previous, sent, lost);
+
+    assert!(
+        average <= link_estimate::LOSS_MAX_PERMILLE,
+        "a sample is capped, so the average stays under the cap"
+    );
+    kani::cover!(lost > sent, "more lost than sent is clamped");
 }

@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn the_rounded_round_trip_never_drops_when_the_round_trip_grows() {
         let mut previous = 0;
-        for micros in (0..=2_000_000_u64).step_by(7) {
+        for micros in 0..=1_000_000_u64 {
             let rounded = rounded_rtt_ms(Duration::from_micros(micros));
             assert!(rounded >= previous, "{micros} us");
             previous = rounded;
