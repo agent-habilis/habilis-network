@@ -18,6 +18,12 @@ pub(crate) struct CacheKey {
 /// destinations that do not exist, each an entry until the tables change; past the cap the map starts again.
 const MAX_ENTRIES: usize = 4_096;
 
+/// Whether the map starts again before it takes an entry: it holds [`MAX_ENTRIES`] already, and the entry that
+/// comes is not one of them.
+fn is_full_for_new(len: usize, has_entry: bool) -> bool {
+    len >= MAX_ENTRIES && !has_entry
+}
+
 /// One map from destination and hop budget to the next hop, valid for one [`CacheKey`]. A different key clears
 /// the map, so no entry of an older table is ever read. The budget is part of the entry: a cell with fewer links
 /// left can need a shorter, dearer way than a cell that starts here.
@@ -41,7 +47,7 @@ impl NextHopCache {
             self.hops.clear();
             self.key = key;
         }
-        if self.hops.len() >= MAX_ENTRIES && !self.hops.contains_key(&(dst, budget)) {
+        if is_full_for_new(self.hops.len(), self.hops.contains_key(&(dst, budget))) {
             self.hops.clear();
         }
         *self.hops.entry((dst, budget)).or_insert_with(compute)
@@ -176,3 +182,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;
