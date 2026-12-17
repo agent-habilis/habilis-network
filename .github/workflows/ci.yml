@@ -170,6 +170,8 @@ jobs:
   kani:
     name: Kani
     runs-on: ubuntu-latest
+    # A harness that does not end holds the runner for the default six hours.
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v6
