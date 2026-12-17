@@ -509,6 +509,7 @@ impl WriterPool {
     fn set_rtt_for_test(&self, app_id: AppId, rtt: Duration) {
         use iroh::endpoint::PathId;
         let reading = PathReading {
+            connection: 0,
             path: PathId::ZERO,
             rtt,
             sent: 0,
@@ -518,6 +519,13 @@ impl WriterPool {
             .lock()
             .expect("estimates mutex poisoned")
             .insert(app_id, LinkEstimate::new(reading, Instant::now()));
+    }
+
+    /// Drop the estimates whose last reading is `max_age` old or more: their peers are gone or
+    /// quiet, and the map holds only live links.
+    pub(crate) fn prune_estimates(&self, max_age: Duration) {
+        let mut estimates = self.estimates.lock().expect("estimates mutex poisoned");
+        estimates.retain(|_, estimate| estimate.read_at().elapsed() < max_age);
     }
 
     /// Forget what was measured on the link to `app_id`: the peer left.
@@ -552,6 +560,7 @@ fn reading_of(connection: &Connection) -> Option<PathReading> {
         return None;
     }
     Some(PathReading {
+        connection: connection.stable_id(),
         path: selected.id(),
         rtt: stats.rtt,
         sent: stats.udp_tx.datagrams,
@@ -676,8 +685,12 @@ async fn drain_to_hop(
                 gate.forget_reading();
                 state = settle(&mut gate, &connection, pool, key, rule);
             }
-            _ = recheck.tick(), if !rule.allow_relay => {
-                state = settle(&mut gate, &connection, pool, key, rule);
+            // The tick runs whatever the relay rule, so the writer of a quiet hop reads its path for
+            // the cost of the link; only a hop under the rule is settled again.
+            _ = recheck.tick() => {
+                if !rule.allow_relay {
+                    state = settle(&mut gate, &connection, pool, key, rule);
+                }
             }
         }
         match state {
@@ -698,10 +711,13 @@ async fn drain_to_hop(
                 }
             }
         }
-        if matches!(state, HopState::Admit) && Instant::now() >= next_reading {
-            if let Some(measure) = reading_of(&connection) {
-                pool.note_reading(key, measure);
-            }
+        // A turn with no reading (no direct path selected yet, or nothing back on it) leaves the
+        // next turn free to read.
+        if matches!(state, HopState::Admit)
+            && Instant::now() >= next_reading
+            && let Some(measure) = reading_of(&connection)
+        {
+            pool.note_reading(key, measure);
             next_reading = Instant::now() + COST_READING_EVERY;
         }
     }

@@ -48,6 +48,9 @@ const LOSS_DECAY_AFTER: Duration = Duration::from_secs(15);
 /// One reading of the selected direct path of the underlay connection to a hop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PathReading {
+    /// The connection the reading is of (`Connection::stable_id`): a writer that dials again has
+    /// a new connection, whose path ids and counters start again.
+    pub(crate) connection: usize,
     /// The path the reading is of: the counters start again on another path.
     pub(crate) path: PathId,
     /// The smoothed round trip of the path.
@@ -61,6 +64,7 @@ pub(crate) struct PathReading {
 /// What the readings of one hop say: its round trip, and its loss over the last samples.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LinkEstimate {
+    connection: usize,
     path: PathId,
     rtt: Duration,
     /// The counters at the start of the current loss sample.
@@ -77,6 +81,7 @@ impl LinkEstimate {
     /// The estimate of a first reading: its round trip, and no loss yet.
     pub(crate) fn new(reading: PathReading, now: Instant) -> Self {
         Self {
+            connection: reading.connection,
             path: reading.path,
             rtt: reading.rtt,
             sample_sent: reading.sent,
@@ -89,9 +94,11 @@ impl LinkEstimate {
 
     /// Take a new reading. The round trip is the reading's. The loss takes a sample once enough
     /// datagrams went out since the last one; a quiet link decays its loss instead. A reading of
-    /// another path starts again.
+    /// another connection or path, or one whose counters went back, starts again.
     pub(crate) fn update(&mut self, reading: PathReading, now: Instant) {
-        if reading.path != self.path {
+        let other_path = (reading.connection, reading.path) != (self.connection, self.path);
+        let went_back = reading.sent < self.sample_sent || reading.lost < self.sample_lost;
+        if other_path || went_back {
             *self = Self::new(reading, now);
             return;
         }
@@ -101,11 +108,19 @@ impl LinkEstimate {
         if sent >= LOSS_SAMPLE_FLOOR {
             let lost = reading.lost.saturating_sub(self.sample_lost);
             let sample = (lost.saturating_mul(1_000) / sent).min(LOSS_MAX_PERMILLE);
-            self.loss_permille = (self.loss_permille * 3 + sample + 2) / 4;
+            // Rounded toward the sample, so the average reaches it, whichever way it moves.
+            let weighted = self.loss_permille * 3 + sample;
+            self.loss_permille = if sample >= self.loss_permille {
+                weighted.div_ceil(4)
+            } else {
+                weighted / 4
+            };
             self.restart_sample(reading, now);
         } else if now.saturating_duration_since(self.sample_start) >= LOSS_DECAY_AFTER {
+            // The counters stay: a link with a trickle of traffic adds up to a sample over several
+            // decays, and is not wiped back to no datagram every time.
             self.loss_permille = self.loss_permille * 3 / 4;
-            self.restart_sample(reading, now);
+            self.sample_start = now;
         }
     }
 
@@ -168,6 +183,7 @@ mod tests {
 
     fn reading(rtt_ms: u64, sent: u64, lost: u64) -> PathReading {
         PathReading {
+            connection: 1,
             path: PathId::ZERO,
             rtt: Duration::from_millis(rtt_ms),
             sent,
@@ -211,10 +227,18 @@ mod tests {
         for round in 21..=60 {
             estimate.update(reading(20, 100 * round, 100 * round), start);
         }
-        let capped = estimate.measured_part();
-        assert!(
-            (310..=320).contains(&capped),
-            "the loss is capped at 75 %, about sixteen times the round trip (the integer average settles a thousandth under the cap): {capped}"
+        assert_eq!(
+            estimate.measured_part(),
+            320,
+            "the loss is capped at 75 %, sixteen times the round trip"
+        );
+        for round in 61..=120 {
+            estimate.update(reading(20, 100 * round, 6_000), start);
+        }
+        assert_eq!(
+            estimate.measured_part(),
+            20,
+            "a clean link brings the average back to no loss"
         );
     }
 
@@ -244,6 +268,52 @@ mod tests {
             estimate.measured_part(),
             10,
             "a link that stayed quiet has forgotten its loss"
+        );
+    }
+
+    /// A trickle of 10 datagrams per 15 s, all lost: the counters are kept across the decays, so
+    /// the trickle adds up to a sample and the loss shows.
+    #[test]
+    fn a_trickle_under_the_sample_floor_still_adds_up_to_a_sample() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut estimate = LinkEstimate::new(reading(10, 0, 0), start);
+        let mut at = start;
+        for window in 1..=4 {
+            at += Duration::from_secs(16);
+            estimate.update(reading(10, 10 * window, 10 * window), at);
+        }
+        assert!(
+            estimate.measured_part() > 10,
+            "a lossy trickle raises the cost: {}",
+            estimate.measured_part()
+        );
+    }
+
+    /// A writer that dials again has a new connection, whose first path can have the same id and
+    /// whose counters start again: the reading starts a new estimate, and the old counters do not
+    /// hide the loss of the new connection.
+    #[test]
+    fn a_new_connection_starts_again_even_on_the_same_path_id() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut estimate = LinkEstimate::new(reading(10, 5_000, 0), start);
+        let fresh = PathReading {
+            connection: 2,
+            ..reading(10, 0, 0)
+        };
+        estimate.update(fresh, start);
+        estimate.update(
+            PathReading {
+                connection: 2,
+                ..reading(10, 100, 100)
+            },
+            start,
+        );
+        assert!(
+            estimate.measured_part() > 10,
+            "the loss of the new connection shows: {}",
+            estimate.measured_part()
         );
     }
 

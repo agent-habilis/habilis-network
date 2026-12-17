@@ -2213,8 +2213,8 @@ fn underlay_slot_freed_of(_state: &EventLoopState) -> Arc<Notify> {
 /// The wake of the `WebRTC` sessions of the multihop underlay, which rings when one ends: a
 /// detach of ours, or a close of the far end. A member that a session held is an edge of this
 /// node, so its end sends the vector, as a session that attached does (`underlay_round_ended`).
-/// Only a native node with a multihop handle has an underlay.
-#[cfg(all(feature = "multihop", not(target_arch = "wasm32")))]
+/// A browser has no UDP, so every edge of its own is such a session.
+#[cfg(feature = "multihop")]
 // the wake is the underlay registry's, which the loop and the sessions share
 fn underlay_session_ended_of(state: &EventLoopState) -> Arc<Notify> {
     state.underlay_webrtc.as_ref().map_or_else(
@@ -2224,9 +2224,8 @@ fn underlay_session_ended_of(state: &EventLoopState) -> Arc<Notify> {
     )
 }
 
-/// A browser has no multihop underlay, and without the `multihop` feature there is none: the wake
-/// never rings.
-#[cfg(not(all(feature = "multihop", not(target_arch = "wasm32"))))]
+/// Without the `multihop` feature there is no underlay: the wake never rings.
+#[cfg(not(feature = "multihop"))]
 // without an underlay, a fresh wake that nothing rings
 fn underlay_session_ended_of(_state: &EventLoopState) -> Arc<Notify> {
     // without an underlay, a fresh wake that nothing rings
@@ -2239,10 +2238,8 @@ fn finalize_ping_round(state: &mut EventLoopState, sink: &dyn NodeSink) {
     let Some(round) = state.ping_round.take() else {
         return;
     };
-    // (Live per-neighbour RTT/delivery telemetry once fed the link metric; the
-    // multihop transport currently advertises a flat link cost, so the ping round
-    // only produces the user-facing report below. Re-wiring telemetry into the
-    // multihop metric is a future enhancement.)
+    // The ping round only produces the user-facing report below: the multihop
+    // transport measures its own links (`MultihopHandle::link_costs`).
     let mut peers: Vec<(Nickname, u64)> = round
         .pongs
         .into_values()

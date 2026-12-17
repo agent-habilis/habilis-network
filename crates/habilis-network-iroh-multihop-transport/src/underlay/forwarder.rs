@@ -202,6 +202,11 @@ impl Forwarder {
         self.pool.measured_part(app_id, max_age)
     }
 
+    /// Drop the estimates whose last reading is `max_age` old or more.
+    pub(crate) fn prune_estimates(&self, max_age: Duration) {
+        self.pool.prune_estimates(max_age);
+    }
+
     /// Forget what was measured on the link to `app_id`.
     pub(crate) fn forget_estimate(&self, app_id: AppId) {
         self.pool.forget_estimate(app_id);

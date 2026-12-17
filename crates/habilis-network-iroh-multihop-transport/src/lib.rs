@@ -608,7 +608,10 @@ impl MultihopHandle {
             costs.push((neighbor, cost));
         }
         match refresh {
-            CostRefresh::Measure => *advertised = kept,
+            CostRefresh::Measure => {
+                *advertised = kept;
+                self.inner.forwarder.prune_estimates(max_age);
+            }
             CostRefresh::Keep => advertised.extend(kept),
         }
         costs.into_iter()

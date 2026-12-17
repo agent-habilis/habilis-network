@@ -41,7 +41,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use iroh_base::EndpointId;
-#[cfg(feature = "native")]
 use tokio::sync::Notify;
 
 use std::{mem, sync};
@@ -59,8 +58,7 @@ pub(crate) struct Registry<T> {
     next_generation: AtomicU64,
     /// Woken each time a live session leaves the registry, whatever removed it: a detach, the
     /// close hook of the session, or a clear. A holder that builds on the set of live sessions
-    /// reads it again then. Native only: the browser backend has no tokio.
-    #[cfg(feature = "native")]
+    /// reads it again then.
     // the registry and each holder that waits for a session end share the wake
     ended: Arc<Notify>,
 }
@@ -72,21 +70,18 @@ impl<T> Registry<T> {
         Arc::new(Self {
             slots: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
-            #[cfg(feature = "native")]
             // the registry and each holder that waits for a session end share the wake
             ended: Arc::new(Notify::new()),
         })
     }
 
     /// The wake that rings each time a live session leaves the registry.
-    #[cfg(feature = "native")]
     // the registry and each holder that waits for a session end share the wake
     pub(crate) fn ended(&self) -> Arc<Notify> {
         Arc::clone(&self.ended)
     }
 
     /// Ring the wake: a live session left.
-    #[cfg(feature = "native")]
     fn ring_ended(&self) {
         self.ended.notify_one();
     }
@@ -160,7 +155,6 @@ impl<T> Registry<T> {
             .lock()
             .remove(remote)
             .is_some_and(|slot| slot.value.is_some());
-        #[cfg(feature = "native")]
         if live {
             self.ring_ended();
         }
@@ -184,7 +178,6 @@ impl<T> Registry<T> {
             .remove(remote)
             .is_some_and(|removed| removed.value.is_some());
         drop(slots);
-        #[cfg(feature = "native")]
         if live {
             self.ring_ended();
         }
@@ -198,7 +191,6 @@ impl<T> Registry<T> {
         let live = filled.count();
         slots.clear();
         drop(slots);
-        #[cfg(feature = "native")]
         if live > 0 {
             self.ring_ended();
         }
@@ -344,7 +336,6 @@ mod tests {
     }
 
     /// Whether `ended` rang since it was last read.
-    #[cfg(feature = "native")]
     async fn rang(ended: &super::Notify) -> bool {
         use std::time::Duration;
         use tokio::time;
@@ -355,7 +346,6 @@ mod tests {
 
     /// The wake rings when a live session leaves, by a detach, by its own close, or by a clear;
     /// a reservation that is released was never live, and rings nothing.
-    #[cfg(feature = "native")]
     #[test]
     fn the_wake_rings_when_a_live_session_leaves_and_not_for_a_reservation() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
