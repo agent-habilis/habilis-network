@@ -107,6 +107,34 @@ fn signing_layout(mesh_hash: &[u8], root: &[u8; 32], expiry: [u8; 8], flags: u8)
     bytes
 }
 
+/// Whether an invite with `expiry` is spent at `now`. No expiry ([`UnixSecs::ZERO`]) never is.
+fn is_expired(expiry: UnixSecs, now: UnixSecs) -> bool {
+    expiry != UnixSecs::ZERO && now >= expiry
+}
+
+/// What a redeemer does with the password it holds, given the invite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordUse {
+    /// The invite is protected and a password is given: unwrap the root with it.
+    Unwrap,
+    /// The invite is protected and no password is given.
+    Missing,
+    /// The invite has no password and one is given.
+    Unexpected,
+    /// The invite has no password and none is given: the root is in the clear.
+    Clear,
+}
+
+/// The password rule of a redeem: the invite and the redeemer must agree.
+fn password_use(protected: bool, given: bool) -> PasswordUse {
+    match (protected, given) {
+        (true, true) => PasswordUse::Unwrap,
+        (true, false) => PasswordUse::Missing,
+        (false, true) => PasswordUse::Unexpected,
+        (false, false) => PasswordUse::Clear,
+    }
+}
+
 /// The flags byte of an invite: bit 0 is the password flag.
 fn flags_byte(password: bool) -> u8 {
     if password { PASSWORD_BIT } else { 0 }
@@ -309,7 +337,7 @@ impl InviteTicket {
                 "invalid invite signature — not creator-minted, or tampered",
             ));
         }
-        if self.expiry != UnixSecs::ZERO && UnixSecs::now() >= self.expiry {
+        if is_expired(self.expiry, UnixSecs::now()) {
             return Err(InviteError::Refused("this invite has expired"));
         }
         Ok(locked.redeem_with(root))
@@ -320,23 +348,24 @@ impl InviteTicket {
         mesh: &LockedMesh,
         password: Option<&Password>,
     ) -> Result<SymmetricKey, InviteError> {
-        let raw = match (self.password, password) {
-            (true, Some(password)) => {
+        let raw = match password_use(self.password, password.is_some()) {
+            PasswordUse::Unwrap => {
+                let password = password.ok_or(InviteError::Refused("password expected"))?;
                 let wrap_key = crypto::invite_wrap_key(password, mesh.wrap_salt());
                 seal_error::open_symmetric(&wrap_key, &self.root_field)
                     .map_err(InviteError::with_step("wrong password or corrupt invite"))?
             }
-            (true, None) => {
+            PasswordUse::Missing => {
                 return Err(InviteError::Refused(
                     "this invite is password-protected — pass --password",
                 ));
             }
-            (false, Some(_)) => {
+            PasswordUse::Unexpected => {
                 return Err(InviteError::Refused(
                     "this invite has no password — drop --password",
                 ));
             }
-            (false, None) => self.root_field.clone(),
+            PasswordUse::Clear => self.root_field.clone(),
         };
         let raw = Zeroizing::new(raw);
         let mut bytes = Zeroizing::new([0u8; 32]);
@@ -350,6 +379,9 @@ impl InviteTicket {
 
 /// Read `N` bytes at `*pos` into a fixed array, advancing `*pos`. `None` if the
 /// slice is too short.
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
