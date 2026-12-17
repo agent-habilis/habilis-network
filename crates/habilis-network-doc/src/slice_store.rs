@@ -82,8 +82,9 @@ pub fn page_frame_overhead(mesh: &MeshId, nickname: &Nickname) -> usize {
 }
 
 /// The length of a signed `SlicePage` frame of `rows` rows, at the worst shape of the page: index 997
-/// of 999 pages (999 pages of `rows` rows, so the total is the page count the build requires), so both numbers take 3 digits, and the page has an end key. It is a middle page: the
-/// last page has no end key, and a frame that the wire refuses sizes nothing.
+/// of 999 pages (999 pages of `rows` rows, so the total is the page count the build requires), so
+/// both numbers take 3 digits, and the page has an end key. It is a middle page: the last page has
+/// no end key, and a frame that the wire refuses sizes nothing.
 fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
     let entries: Vec<DigestEntry> = (0..999 * rows as u64)
         .map(|index| {
@@ -92,7 +93,7 @@ fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
             DigestEntry::new(
                 AuthorKey::from(bytes),
                 u64::MAX,
-                ContentHash::of(&index.to_be_bytes()),
+                ContentHash::from([0xaa; 32]),
             )
         })
         .collect();
@@ -3491,7 +3492,7 @@ mod tests {
                     DigestEntry::new(
                         AuthorKey::from(bytes),
                         u64::MAX,
-                        ContentHash::of(&index.to_be_bytes()),
+                        ContentHash::from([0xaa; 32]),
                     )
                 })
                 .collect();

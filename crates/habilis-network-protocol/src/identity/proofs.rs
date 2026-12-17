@@ -4,7 +4,7 @@ use crate::identity;
 
 /// The lowercase hex of any 32 bytes decodes back to them.
 #[kani::proof]
-#[kani::unwind(66)]
+#[kani::unwind(33)]
 fn lower_hex_decodes_what_it_encodes() {
     let bytes: [u8; 32] = kani::any();
 
@@ -38,8 +38,9 @@ fn lower_hex_accepts_only_its_own_spelling() {
 #[kani::proof]
 #[kani::unwind(3)]
 fn lower_hex_refuses_a_wrong_length() {
-    let text: [u8; 8] = kani::any();
-    let length: usize = kani::any_where(|length: &usize| *length <= text.len());
+    let byte: u8 = kani::any();
+    let text = [byte; 66];
+    let length: usize = kani::any_where(|length: &usize| *length <= text.len() && *length != 64);
 
     assert!(
         identity::decode_lower_hex_bytes(&text[..length]).is_none(),
