@@ -96,7 +96,7 @@ fn the_complete_coverage_holds_exactly_its_length() {
 /// refused, for any length.
 #[kani::proof]
 #[kani::unwind(12)]
-fn a_decoded_bitmap_is_canonical_and_a_short_one_is_refused() {
+fn a_decoded_bitmap_is_canonical_and_one_of_another_length_is_refused() {
     let len: usize = kani::any_where(|len: &usize| *len <= MOST_CHUNKS);
     let bytes: [u8; 2] = [kani::any(), kani::any()];
     let given: usize = kani::any_where(|given: &usize| *given <= 2);
@@ -106,8 +106,8 @@ fn a_decoded_bitmap_is_canonical_and_a_short_one_is_refused() {
     let needed = len.div_ceil(8);
     assert_eq!(
         decoded.is_some(),
-        given >= needed,
-        "only a bitmap that is too short is refused"
+        given == needed,
+        "only a bitmap of exactly the needed bytes decodes"
     );
     if let Some(bits) = &decoded {
         let mut rebuilt = Coverage::empty(len);
@@ -122,6 +122,7 @@ fn a_decoded_bitmap_is_canonical_and_a_short_one_is_refused() {
         );
     }
     kani::cover!(given < needed, "a short bitmap");
+    kani::cover!(given > needed, "a long bitmap");
     kani::cover!(
         len % 8 != 0 && given == needed && given > 0,
         "a padded last byte"

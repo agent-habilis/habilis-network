@@ -148,11 +148,11 @@ impl Coverage {
     /// Rebuild from [`Self::as_bits`] and a known chunk count. The bits past `len` are cleared.
     ///
     /// # Errors
-    /// [`ChunkError::Malformed`] when the bitmap is too short for the count it claims to cover.
+    /// [`ChunkError::Malformed`] when the bitmap is not exactly the bytes that the count covers.
     pub fn decode_bits(bits: &[u8], len: usize) -> Result<Self, ChunkError> {
         let Some(bits) = canonical_bits(bits, len) else {
             return Err(ChunkError::Malformed(format!(
-                "a coverage of {len} chunks needs {} bytes, got {}",
+                "a coverage of {len} chunks is exactly {} bytes, got {}",
                 len.div_ceil(8),
                 bits.len()
             )));
@@ -161,12 +161,15 @@ impl Coverage {
     }
 }
 
-/// The first `len.div_ceil(8)` bytes of `bits` with the bits past `len` cleared, or `None` when `bits`
-/// is shorter than that. The padding bits hold no chunk, and clearing them keeps one coverage one
+/// `bits` with the bits past `len` cleared, or `None` unless `bits` is exactly `len.div_ceil(8)` bytes:
+/// a byte short leaves chunks unknown, and a byte more covers chunks that the map does not have. The padding bits hold no chunk, and clearing them keeps one coverage one
 /// value for `Eq`.
 fn canonical_bits(bits: &[u8], len: usize) -> Option<Vec<u8>> {
     let needed = len.div_ceil(8);
-    let mut kept = bits.get(..needed)?.to_vec();
+    if bits.len() != needed {
+        return None;
+    }
+    let mut kept = bits.to_vec();
     if let Some(last) = kept.last_mut() {
         *last &= u8::MAX >> (needed * 8 - len);
     }
@@ -244,5 +247,15 @@ mod tests {
             "the bits past the length are not part of the coverage"
         );
         assert_eq!(decoded.as_bits(), [0b0000_0111], "the padding is cleared");
+    }
+
+    #[test]
+    fn a_bitmap_with_bytes_past_its_length_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(
+            Coverage::decode_bits(&[0xff, 0xff], 3).is_err(),
+            "a second byte covers chunks that the map does not have"
+        );
     }
 }
