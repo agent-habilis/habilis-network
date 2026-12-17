@@ -25,40 +25,48 @@ fn a_flags_byte_that_parses_is_the_byte_its_flag_encodes_to() {
     kani::cover!(parsed.is_err(), "a refused byte is reachable");
 }
 
-/// The signed bytes end with the flags byte, so a protected invite and a passwordless one never share
-/// them, and the fixed size fields behind the mesh hash tell where the hash ends: the hash, the root,
-/// the expiry and the flags are read back from their places.
-#[kani::proof]
-#[kani::unwind(70)]
-fn the_signed_bytes_read_back_into_their_fields() {
-    let hash: [u8; 2] = [kani::any(), kani::any()];
+/// Reads the signed bytes of an invite back into the invite from their two ends: the domain tag opens
+/// them, and the root, the expiry and the flags, all of fixed size, close them, so what lies between
+/// is the mesh hash, whatever its length. A left inverse of `signing_layout` is injective, so no two
+/// different invites share signed bytes, and a protected invite never shares them with a passwordless
+/// one.
+fn assert_reads_back(hash: &[u8]) {
     let root: [u8; 32] = [7; 32];
     let expiry: [u8; 8] = kani::any();
     let flags: u8 = kani::any();
 
-    let bytes = invite_ticket::signing_layout(&hash, &root, expiry, flags);
+    let bytes = invite_ticket::signing_layout(hash, &root, expiry, flags);
 
-    let domain = 22;
-    assert_eq!(bytes.len(), domain + hash.len() + 32 + 8 + 1, "no padding");
+    let domain = b"habilis-mesh/invite/v2";
+    let end = bytes.len();
     assert_eq!(
-        &bytes[domain..domain + 2],
-        &hash,
-        "the mesh hash is read back"
+        &bytes[..domain.len()],
+        domain,
+        "the domain tag opens the signed bytes"
     );
+    assert_eq!(bytes[end - 1], flags, "the flags close the signed bytes");
+    assert_eq!(&bytes[end - 9..end - 1], &expiry, "the expiry is read back");
+    assert_eq!(&bytes[end - 41..end - 9], &root, "the root is read back");
     assert_eq!(
-        &bytes[domain + 2..domain + 34],
-        &root,
-        "the root is read back"
+        &bytes[domain.len()..end - 41],
+        hash,
+        "what is left is the mesh hash"
     );
-    assert_eq!(
-        &bytes[domain + 34..domain + 42],
-        &expiry,
-        "the expiry is read back"
-    );
-    assert_eq!(
-        bytes[domain + 42],
-        flags,
-        "the flags close the signed bytes"
+}
+
+/// The signed bytes read back for a hash of none, one and two bytes: the ends do not move with the
+/// length of the hash.
+#[kani::proof]
+#[kani::unwind(70)]
+fn the_signed_bytes_read_back_into_the_invite() {
+    let hash: [u8; 2] = kani::any();
+
+    assert_reads_back(&hash[..0]);
+    assert_reads_back(&hash[..1]);
+    assert_reads_back(&hash);
+    kani::cover!(
+        hash[0] == hash[1],
+        "a hash of one repeated byte is reachable"
     );
 }
 
@@ -73,15 +81,11 @@ fn an_invite_is_spent_at_its_expiry_and_never_without_one() {
 
     let spent = invite_ticket::is_expired(expiry, now);
 
-    if expiry == UnixSecs::ZERO {
-        assert!(!spent, "no expiry never expires");
-    } else {
-        assert_eq!(
-            spent,
-            now >= expiry,
-            "the invite is spent from its expiry second"
-        );
-    }
+    assert_eq!(
+        spent,
+        expiry_secs != 0 && now_secs >= expiry_secs,
+        "the invite is spent from its expiry second, and never without one"
+    );
     kani::cover!(spent, "a spent invite is reachable");
     kani::cover!(
         expiry != UnixSecs::ZERO && !spent,
