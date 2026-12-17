@@ -1111,13 +1111,12 @@ fn try_lock(lock: &File, lock_path: &Path) -> Result<bool> {
 /// named by the mesh and the nickname alone, so two daemons of one pair, with two state files, would clear the files
 /// of each other; a lock on the state file does not keep them apart, as each has its own. The lock file stays in the
 /// locks folder when the run ends, and nothing removes it: a lock file that is removed leaves a race between a start
-/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process, and the [`DaemonLock`](super::daemon_lock::DaemonLock) unlocks
-/// when it drops, so a child of the daemon does not keep it. The
-/// try is one and does not wait: a start that meets a held lock fails at once and names the holder. A restart after a
-/// leave meets no holder, because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)).
-/// `state_file` is the state file of the run, or `None`
-/// for a run with no state file of its own: the record then names the default state path of the pair. No runtime
-/// base means no files to protect.
+/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process, and
+/// the [`DaemonLock`] unlocks when it drops, so a child of the daemon does not keep it. The try is one and does not
+/// wait: a start that meets a held lock fails at once and names the holder. A restart after a leave meets no holder,
+/// because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)). `state_file` is the state
+/// file of the run, or `None` for a run with no state file of its own: the record then names the default state path of
+/// the pair. No runtime base means no files to protect.
 /// # Errors
 /// The folder or the lock file cannot be used, the start of this process cannot be read, or another daemon holds
 /// the lock.
@@ -1139,8 +1138,8 @@ pub(crate) fn hold_daemon_lock(
     };
     let lock_path = registry::daemon_lock_path(base, mesh, author);
     util::ensure_parent_private(Some(base), &lock_path)?;
-    let mut lock = open_lock(&lock_path)?;
-    if !try_lock(&lock, &lock_path)? {
+    let file = open_lock(&lock_path)?;
+    if !try_lock(&file, &lock_path)? {
         // The first start takes the lock before it writes its record, so for a moment the file holds the
         // record of an earlier daemon: a pid that does not run now is not the holder, and the system may have
         // given it to another process.
@@ -1153,6 +1152,8 @@ pub(crate) fn hold_daemon_lock(
             "another daemon already runs as {author} on mesh {mesh} in this runtime folder (pid {pid}): use another nickname"
         );
     }
+    // Held from here, so that a start that fails below unlocks too.
+    let lock = DaemonLock::new(file);
     let pid = std_process::id();
     let ProcessStart::Live(start) = process::start_of(pid) else {
         anyhow::bail!("the start of this process (pid {pid}) could not be read");
@@ -1167,9 +1168,10 @@ pub(crate) fn hold_daemon_lock(
         path::absolute(state_path)?,
     );
     // One truncate and one write under the lock. The file is never replaced: a new file would not carry the lock.
-    lock.set_len(0)?;
-    lock.write_all(record.to_line()?.as_bytes())?;
-    Ok(Some(DaemonLock::new(lock)))
+    let mut record_file = lock.file();
+    record_file.set_len(0)?;
+    record_file.write_all(record.to_line()?.as_bytes())?;
+    Ok(Some(lock))
 }
 
 /// The lock is an OS lock of a file, and the host feature builds on a unix system only (the process

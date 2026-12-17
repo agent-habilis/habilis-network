@@ -19,8 +19,7 @@ impl DaemonLock {
         Self { file }
     }
 
-    /// The lock file, for a copy of its descriptor in a test.
-    #[cfg(test)]
+    /// The lock file, to write the record of the daemon under the lock, or for a copy of its descriptor in a test.
     pub(crate) fn file(&self) -> &File {
         &self.file
     }
