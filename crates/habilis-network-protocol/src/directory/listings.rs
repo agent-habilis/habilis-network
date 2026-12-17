@@ -18,38 +18,23 @@ use crate::meshes::LockedMesh;
 /// adversary-reachable collections.
 const MAX_LISTINGS: usize = 256;
 
-/// What an ad is to the listings that hold a mesh with `known_peers` peers (`None` for a mesh that
-/// they do not hold).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seen {
-    /// A new mesh.
-    Found,
-    /// A known mesh whose peer count changed.
-    Updated,
-    /// A known mesh that says what it said.
-    Unchanged,
-}
-
-/// How an ad of `peers` peers reads against what is known of its mesh. Every advertiser re-ads on a
-/// fixed interval, so a re-ad that changes nothing is no event.
-fn classify(known_peers: Option<usize>, peers: usize) -> Seen {
-    match known_peers {
-        None => Seen::Found,
-        Some(known) if known == peers => Seen::Unchanged,
-        Some(_) => Seen::Updated,
-    }
-}
-
-/// The id to evict: the one with the oldest stamp, and among equal stamps the least id, so the choice
-/// does not depend on the order that a hash map lists its entries in. `None` for no entry.
-fn stalest<'a, Name: Ord, Stamp: Ord + Copy>(
+/// The id to evict: the one with the smallest stamp. A stamp is the instant of the last ad and then
+/// the arrival number of the listing, which is unique, so a tie of instants goes to the listing that
+/// arrived first: the choice is fair (no id spelling decides it) and does not depend on the order that
+/// a hash map lists its entries in. `None` for no entry.
+fn stalest<'a, Name, Stamp: Ord + Copy>(
     entries: impl Iterator<Item = (&'a Name, Stamp)>,
 ) -> Option<&'a Name> {
     entries
-        .min_by(|(left_id, left), (right_id, right)| {
-            left.cmp(right).then_with(|| left_id.cmp(right_id))
-        })
-        .map(|(id, _)| id)
+        .min_by_key(|(_, stamp)| *stamp)
+        .map(|(name, _)| name)
+}
+
+/// One listing and the number of its arrival, the n-th mesh that this set has admitted.
+#[derive(Debug, Clone)]
+struct Entry {
+    listing: Listing,
+    arrived: u64,
 }
 
 /// The live directory: a set of [`Listing`]s keyed by mesh id, fed by
@@ -83,7 +68,8 @@ fn stalest<'a, Name: Ord, Stamp: Ord + Copy>(
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Listings {
-    entries: HashMap<MeshId, Listing>,
+    entries: HashMap<MeshId, Entry>,
+    arrivals: u64,
 }
 
 impl Listings {
@@ -109,12 +95,14 @@ impl Listings {
         let mesh: LockedMesh = ad.id.as_str().parse().ok()?;
         let mesh_id = ad.id;
 
-        let known_peers = self.entries.get(&mesh_id).map(|listing| listing.peers);
-        let seen = classify(known_peers, ad.peers);
-        if let Some(listing) = self.entries.get_mut(&mesh_id) {
+        if let Some(entry) = self.entries.get_mut(&mesh_id) {
+            let listing = &mut entry.listing;
             listing.last_seen = now;
+            if listing.peers == ad.peers {
+                return None;
+            }
             listing.peers = ad.peers;
-            return (seen == Seen::Updated).then_some(ListingChange::Updated(mesh_id));
+            return Some(ListingChange::Updated(mesh_id));
         }
 
         // New mesh. Bound the map by evicting the stalest entry.
@@ -122,7 +110,7 @@ impl Listings {
             let stalest = stalest(
                 self.entries
                     .iter()
-                    .map(|(id, listing)| (id, listing.last_seen)),
+                    .map(|(id, entry)| (id, (entry.listing.last_seen, entry.arrived))),
             )
             .cloned();
             if let Some(stalest) = stalest {
@@ -132,16 +120,20 @@ impl Listings {
         let public = !mesh.is_loopback();
         let password = mesh.requires_password();
         let name = mesh.name().clone();
+        self.arrivals += 1;
         self.entries.insert(
             mesh_id.clone(),
-            Listing {
-                mesh: mesh_id.clone(),
-                public,
-                password,
-                name,
-                peers: ad.peers,
-                last_seen: now,
-                first_seen_unix: UnixSecs::now(),
+            Entry {
+                listing: Listing {
+                    mesh: mesh_id.clone(),
+                    public,
+                    password,
+                    name,
+                    peers: ad.peers,
+                    last_seen: now,
+                    first_seen_unix: UnixSecs::now(),
+                },
+                arrived: self.arrivals,
             },
         );
         Some(ListingChange::Found(mesh_id))
@@ -151,8 +143,8 @@ impl Listings {
     /// the ids removed (so the caller can surface a `Lost` event each).
     pub fn expire(&mut self, ttl: Duration, now: Instant) -> impl Iterator<Item = MeshId> {
         let mut expired = Vec::new();
-        self.entries.retain(|id, listing| {
-            let alive = now.duration_since(listing.last_seen) <= ttl;
+        self.entries.retain(|id, entry| {
+            let alive = now.duration_since(entry.listing.last_seen) <= ttl;
             if !alive {
                 expired.push(id.clone());
             }
@@ -164,7 +156,11 @@ impl Listings {
     /// The current listings, sorted by mesh name then id — a stable
     /// order for the picker and for `snapshot()` callers.
     pub fn snapshot(&self) -> impl Iterator<Item = Listing> {
-        let mut listings: Vec<Listing> = self.entries.values().cloned().collect();
+        let mut listings: Vec<Listing> = self
+            .entries
+            .values()
+            .map(|entry| entry.listing.clone())
+            .collect();
         listings.sort_by(|left, right| {
             let by_name = left.name.as_str().cmp(right.name.as_str());
             by_name.then_with(|| left.mesh.as_str().cmp(right.mesh.as_str()))
@@ -175,7 +171,7 @@ impl Listings {
     /// Look up a single listing by id (used to attach data to an event).
     #[must_use]
     pub fn get(&self, id: &MeshId) -> Option<&Listing> {
-        self.entries.get(id)
+        self.entries.get(id).map(|entry| &entry.listing)
     }
 }
 

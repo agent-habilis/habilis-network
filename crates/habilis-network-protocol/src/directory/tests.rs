@@ -266,29 +266,24 @@ fn ad_body(number: u16) -> String {
     format!(r#"{{"id":"{mesh}","peers":1}}"#)
 }
 
-/// Which listing goes when the set is full must not depend on the order of a hash map: every ad
-/// here has the same last-seen instant, and two sets fed the same ads in the same order keep the
-/// same listings.
+/// Which listing goes when the set is full is the one that arrived first among equal last-seen
+/// instants, so it does not depend on the order of a hash map: every ad here has the same instant,
+/// and the 257th ad takes the place of the first.
 #[test]
-fn the_listing_that_goes_when_the_set_is_full_does_not_depend_on_hash_order() {
+fn the_listing_that_goes_when_the_set_is_full_is_the_first_to_arrive() {
     let _guard = ::habilis_network_test_tracing::init();
     let now = Instant::now();
     let bodies: Vec<String> = (0..257).map(ad_body).collect();
-    let mut kept: Vec<Vec<MeshId>> = Vec::new();
     for _ in 0..4 {
         let mut listings = Listings::new();
         for body in &bodies {
             let _ = listings.note(body, now);
         }
         let snapshot: Vec<_> = listings.snapshot().collect();
-        let ids: Vec<MeshId> = snapshot
-            .iter()
-            .map(|listing| listing.mesh.clone())
-            .collect();
-        kept.push(ids);
+        let first = Ad::parse(&bodies[0]).expect("the first ad parses").id;
+        let last = Ad::parse(&bodies[256]).expect("the last ad parses").id;
+        assert_eq!(snapshot.len(), 256, "the set holds its cap");
+        assert!(listings.get(&first).is_none(), "the first to arrive went");
+        assert!(listings.get(&last).is_some(), "the 257th ad is kept");
     }
-    assert!(
-        kept.iter().all(|ids| *ids == kept[0]),
-        "two sets fed the same ads kept different listings"
-    );
 }
