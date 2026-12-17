@@ -30,14 +30,15 @@ use tokio::sync::mpsc;
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, write_cell};
 use crate::link_estimate::{LinkEstimate, PathReading};
+use hop_state::HopState;
 use open_path::OpenPath;
 
 use n0_future::time as n0future_time;
-use std::mem;
 use tokio::sync;
 mod delivered;
 mod forward_acceptor;
 mod forwarder;
+mod hop_state;
 mod open_path;
 
 pub(crate) use delivered::Delivered;
@@ -253,30 +254,6 @@ impl RelayGate {
     }
 }
 
-/// How the gate of this node sees the connection to one next hop.
-///
-/// The hop is in one of three states, and only the third leaves the candidates of a cell:
-///
-/// - `Admit`: a selected path that is not the relay, and the gate may read it. Cells go out.
-/// - `Wait`: no such path now, whatever the history of the connection: a path came and was lost, or none
-///   came yet. The hop stays a candidate, behind every hop that admits. Its cells wait in the bounded queue of
-///   its writer, and the wait ends when a path is selected, when the connection closes, or at the deadline.
-/// - `Stuck`: the wait lasted the deadline. The hop is no candidate and is not advertised as a link, and the
-///   cells that waited are dropped and counted.
-#[derive(Debug, Clone, Copy)]
-enum HopState {
-    Admit,
-    Wait { since: Instant },
-    Stuck,
-}
-
-impl HopState {
-    /// Whether two states are the same state, the time of a wait aside.
-    fn same_kind(self, other: Self) -> bool {
-        mem::discriminant(&self) == mem::discriminant(&other)
-    }
-}
-
 /// How one next hop's underlay is doing under the relay rule.
 ///
 /// The entry lives as long as the hop's writer: a retiring writer calls
@@ -382,7 +359,7 @@ impl WriterPool {
                 state: HopState::Admit,
             },
         );
-        if replaced.is_some_and(|hop| !hop.state.same_kind(HopState::Admit)) {
+        if replaced.is_some_and(|hop| hop.state.is_off_the_gate()) {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -393,7 +370,7 @@ impl WriterPool {
             .lock()
             .expect("health mutex poisoned")
             .remove(&underlay);
-        if removed.is_some_and(|hop| !hop.state.same_kind(HopState::Admit)) {
+        if removed.is_some_and(|hop| hop.state.is_off_the_gate()) {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(feature = "test-hooks")]
@@ -412,27 +389,23 @@ impl WriterPool {
             // only when its entry was forgotten under it, which `retire` prevents.
             return HopState::Stuck;
         };
-        match hop.state {
-            HopState::Admit => {
-                hop.state = HopState::Wait {
-                    since: Instant::now(),
-                };
-                self.gate_generation.fetch_add(1, Ordering::Relaxed);
-                self.route_wake.notify_one();
-            }
-            HopState::Wait { since } if since.elapsed() >= stuck_after => {
-                hop.state = HopState::Stuck;
-                self.gate_generation.fetch_add(1, Ordering::Relaxed);
-                // A stuck hop leaves the link vector: the node advertises its links again now, not at the
-                // next link-state tick.
-                self.route_wake.notify_one();
+        let step = hop
+            .state
+            .not_admitted(Instant::now(), |since| since.elapsed() >= stuck_after);
+        let was_waiting = matches!(hop.state, HopState::Wait { .. });
+        hop.state = step.next;
+        if step.moved {
+            self.gate_generation.fetch_add(1, Ordering::Relaxed);
+            // A hop that went into wait, or into stuck, changes the candidates: the node advertises its links
+            // again now, not at the next link-state tick.
+            self.route_wake.notify_one();
+            if was_waiting {
                 tracing::warn!(
                     hop = %underlay.fmt_short(),
                     app_id = %hop.app_id.fmt_short(),
                     "multihop underlay stays on the relay: this hop is not advertised as a link"
                 );
             }
-            HopState::Wait { .. } | HopState::Stuck => {}
         }
         hop.state
     }
@@ -443,8 +416,10 @@ impl WriterPool {
         let Some(hop) = health.get_mut(&underlay) else {
             return;
         };
-        let before = mem::replace(&mut hop.state, HopState::Admit);
-        if !before.same_kind(HopState::Admit) {
+        let before = hop.state;
+        let step = before.admitted();
+        hop.state = step.next;
+        if step.moved {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
             self.route_wake.notify_one();
         }
