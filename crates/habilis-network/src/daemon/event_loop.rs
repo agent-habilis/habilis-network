@@ -74,7 +74,9 @@ use super::heal::{
 use super::node::SignalHandling;
 #[cfg(feature = "host")]
 use super::shutdown;
-use super::shutdown::{OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit};
+use super::shutdown::{
+    OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, ending, never_quit,
+};
 use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
 use super::timers;
 use crate::daemon::setup::LiveCount;
@@ -435,6 +437,10 @@ fn host_state_file<Driver: NodeDriver>(
             exit_on_quit.then(|| setup::default_state_path(base, &mesh.mesh, &mesh.author))
         })
         .map(|path| {
+            if exit_on_quit {
+                // A process runs 1 CLI daemon, so there is no second path to keep.
+                let _ = shutdown::STATE_FILE_OF_PROCESS.set(path.clone());
+            }
             let owner_pid = runtime.owner.map(shutdown::Owner::pid);
             let pubkey = mesh.keys.session.author_key();
             let file = StateFile::new(path, &mesh.mesh, &mesh.author, &mesh.name, &pubkey)
@@ -1048,6 +1054,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
     /// run asked for it. An error ends the run as it returns.
     async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+        ending("the beacon and the endpoints");
         release_rendezvous(
             &mut self.rendezvous,
             &mut self.rival_probe,
@@ -1058,7 +1065,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.owned,
         )
         .await;
+        ending("a shed beacon");
         super::cohost_arm::wait_for_shed_close(&mut self.state).await;
+        ending("the probe endpoints");
         super::cohost_arm::wait_for_prober_closes(self.prober_closes).await;
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
@@ -1778,7 +1787,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// A CLI quit. The result says whether the process exits once the beacon is released.
     async fn quit(&mut self) -> bool {
         let context = self.parts.handler_ctx(&self.sender);
-        announce_departure(
+        let exits = announce_departure(
             &mut self.state,
             &mut self.app,
             &context,
@@ -1788,7 +1797,12 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 exit_on_quit: self.exit_on_quit,
             },
         )
-        .await
+        .await;
+        #[cfg(feature = "host")]
+        if exits {
+            shutdown::limit_exit(self.owned_files.clone());
+        }
+        exits
     }
 }
 

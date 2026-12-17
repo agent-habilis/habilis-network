@@ -118,6 +118,8 @@ pub mod util {
     // `#[cfg(feature = "async-io")]` would be checking a feature *this* crate
     // does not have and silently never fire. `process` is gated on `host`,
     // which both crates do have, and this one forwards.
+    #[cfg(all(unix, feature = "host"))]
+    pub use habilis_network_util::end_signals;
     pub use habilis_network_util::line_read;
     #[cfg(feature = "host")]
     pub use habilis_network_util::process;

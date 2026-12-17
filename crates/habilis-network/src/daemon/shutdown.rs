@@ -4,9 +4,14 @@
 //! once, on the way out, and it was the largest block of the file that never
 //! touched a tick.
 
-#[cfg(feature = "host")]
-use std::io;
 use std::mem;
+#[cfg(feature = "host")]
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+#[cfg(feature = "host")]
+use std::thread;
+#[cfg(feature = "host")]
+use std::{fs, io, sync::OnceLock};
 #[cfg(all(feature = "host", not(unix)))]
 use tokio::signal;
 
@@ -18,7 +23,7 @@ mod owner;
 mod owner_pid_error;
 mod quit_params;
 
-#[cfg(all(unix, feature = "host"))]
+#[cfg(feature = "host")]
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -33,6 +38,8 @@ use crate::gossip::{MergeCtx, send_tombstones};
 use crate::protocol::Message;
 use crate::util::tuning;
 
+#[cfg(all(unix, feature = "host"))]
+use crate::util::end_signals::EndSignals;
 #[cfg(feature = "host")]
 use crate::util::process;
 #[cfg(feature = "host")]
@@ -40,9 +47,6 @@ use crate::util::process_start::ProcessStart;
 use n0_future::time as n0future_time;
 #[cfg(feature = "host")]
 use std::process as std_process;
-#[cfg(feature = "host")]
-#[cfg(unix)]
-use tokio::signal::unix;
 
 pub(super) use owned_endpoints::OwnedEndpoints;
 pub(super) use owned_files::OwnedFiles;
@@ -117,6 +121,54 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
     shutdown(state, app, context, &quit).await;
     quit.exit_on_quit && !cfg!(feature = "dhat-heap")
 }
+/// The state file of the CLI daemon of this process, for the exit that skips the leave.
+#[cfg(feature = "host")]
+pub(super) static STATE_FILE_OF_PROCESS: OnceLock<PathBuf> = OnceLock::new();
+
+/// Ends the process with no leave. The state file goes first, so that the statusline does not show
+/// a daemon that is gone.
+#[cfg(feature = "host")]
+fn exit_now(code: i32) -> ! {
+    if let Some(path) = STATE_FILE_OF_PROCESS.get() {
+        // A file that is already gone is what this wants, and there is no time for another try.
+        let _ = fs::remove_file(path);
+    }
+    std_process::exit(code)
+}
+
+/// A CLI daemon ends at most this long after its `Left`, whatever its closes do.
+#[cfg(feature = "host")]
+const EXIT_AFTER_LEFT: Duration = Duration::from_secs(5);
+
+/// What the end of the daemon waits for now, for the line of [`limit_exit`].
+static ENDING: Mutex<&str> = Mutex::new("the loop of the daemon");
+
+pub(super) fn ending(part: &'static str) {
+    *ENDING.lock().unwrap_or_else(PoisonError::into_inner) = part;
+}
+
+/// Starts the limit on the end of the CLI daemon. Call it when the `Left` is out and its propagation
+/// wait is over. A thread, so that a close that blocks a runtime thread cannot stop the limit.
+#[cfg(feature = "host")]
+pub(super) fn limit_exit(files: OwnedFiles) {
+    let rest = EXIT_AFTER_LEFT.saturating_sub(tuning::LEFT_PROPAGATION);
+    let limit = thread::Builder::new().name("habilis-exit-limit".to_owned());
+    let spawned = limit.spawn(move || {
+        thread::sleep(rest);
+        let waiting_for = *ENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        tracing::warn!(
+            target: "habilis_network::lifecycle",
+            waiting_for,
+            "the daemon did not end within 5 s of its Left; it ends now"
+        );
+        files.remove();
+        exit_now(0)
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(target: "habilis_network::lifecycle", %error, "the end of the daemon has no limit");
+    }
+}
+
 /// Spawn ctrl-c (all platforms) plus SIGTERM/SIGHUP/SIGQUIT (unix)
 /// listener tasks feeding a single internal quit channel.
 /// `tokio::signal::ctrl_c()` inside a `select!` branch doesn't reliably
@@ -129,6 +181,10 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
 /// daemon for a `/gossip-*` session) tends to send; without catching it
 /// the default action terminated the daemon without cleanup, stranding a
 /// ghost pill on the statusline. Only SIGKILL stays uncatchable.
+///
+/// A signal that the process ignores at start stays ignored, so `nohup` keeps its meaning.
+///
+/// In the CLI daemon a second signal other than SIGHUP ends the process at once, with 128 plus its number: the leave can wait on a peer or an app, and the user asked twice.
 ///
 /// On unix every handler is registered before this returns, not when its task first runs: a
 /// signal that comes before the registration takes the default action, which ends the process
@@ -146,22 +202,31 @@ pub(super) fn spawn_quit_signal_tasks(
     {
         let ctrl_c_tx = quit_tx.clone();
         tokio::spawn(async move {
-            let _ = signal::ctrl_c().await;
-            let _ = ctrl_c_tx.send(()).await;
+            let mut asked = false;
+            while signal::ctrl_c().await.is_ok() {
+                if asked && exit_on_quit {
+                    exit_now(130);
+                }
+                asked = true;
+                // Full when the loop already has a quit to take.
+                let _ = ctrl_c_tx.try_send(());
+            }
         });
     }
     #[cfg(unix)]
-    for kind in [
-        unix::SignalKind::interrupt(),
-        unix::SignalKind::terminate(),
-        unix::SignalKind::hangup(),
-        unix::SignalKind::quit(),
-    ] {
-        let mut signal = unix::signal(kind)?;
+    {
+        let mut signals = EndSignals::listen()?;
         let signal_tx = quit_tx.clone();
         tokio::spawn(async move {
-            signal.recv().await;
-            let _ = signal_tx.send(()).await;
+            signals.recv().await;
+            // Full when the loop already has a quit to take.
+            let _ = signal_tx.try_send(());
+            loop {
+                let second = signals.recv().await;
+                if exit_on_quit {
+                    exit_now(second.exit_code());
+                }
+            }
         });
     }
     // Only the CLI daemon owns a process to exit; the in-process driver runs
