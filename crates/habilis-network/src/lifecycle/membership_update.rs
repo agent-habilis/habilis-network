@@ -32,13 +32,6 @@ pub(crate) struct MembershipUpdate {
     pub stale: bool,
 }
 
-/// Whether `timestamp` is ahead of our clock by more than the quiet TTL. That is no clock skew of an
-/// honest peer: a signed frame like that would pass the lower bound of [`proves_presence`] for as
-/// long as its stamp stays above it, and it would freeze any watermark that it moves.
-pub(crate) fn is_far_ahead(timestamp: UnixSecs) -> bool {
-    FreshnessBounds::current().is_far_ahead(timestamp)
-}
-
 /// Our clock and the two spans that a frame stamp is read against, read once: a frame is judged against one
 /// moment, not two reads of the clock on either side of a stamp bound.
 #[derive(Debug, Clone, Copy)]
@@ -63,7 +56,9 @@ impl FreshnessBounds {
         }
     }
 
-    /// Whether `timestamp` is ahead of our clock by more than the quiet TTL.
+    /// Whether `timestamp` is ahead of our clock by more than the quiet TTL. That is no clock skew of an
+    /// honest peer: a signed frame like that would pass the lower bound of [`proves_presence`] for as
+    /// long as its stamp stays above it, and it would freeze any watermark that it moves.
     pub(crate) fn is_far_ahead(self, timestamp: UnixSecs) -> bool {
         timestamp > self.now + self.quiet_ttl
     }

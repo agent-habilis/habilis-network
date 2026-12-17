@@ -50,7 +50,8 @@ pub(crate) fn observe(
     let key = message.key();
     // The clock is read once for the frame: two reads on either side of a stamp bound could
     // disagree about it.
-    let proves = membership_update::proves_presence(&message.kind, message.timestamp);
+    let bounds = membership_update::FreshnessBounds::current();
+    let proves = bounds.proves_presence(&message.kind, message.timestamp);
     let update = membership_update::compute_observed_proving(message, proves, state);
     if !update.stale {
         // The roster is keyed by author key. The nickname is the label that the key uses now. A
@@ -72,7 +73,7 @@ pub(crate) fn observe(
             .name_stamp
             .get(&key)
             .is_none_or(|newest| message.timestamp > *newest);
-        let in_bounds = !membership_update::is_far_ahead(message.timestamp);
+        let in_bounds = !bounds.is_far_ahead(message.timestamp);
         if !goodbye && in_bounds && (unnamed || newer_than_name) {
             state
                 .clock_evidence
