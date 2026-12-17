@@ -256,7 +256,19 @@ pub fn sealed_to_body_len_bound(plain_len: usize) -> usize {
 /// multiplies by 138: that product passes `usize::MAX` above 31 MB on a 32-bit target, and a
 /// saturated product divided by 100 would fall below the count it bounds. The sum saturates, so a count
 /// that passes the width of the target gives the largest bound, not a wrapped one.
-fn base58_bound(bytes: usize) -> usize {
+///
+/// # Examples
+///
+/// A text of the bound's length holds the Base58 of any bytes of that count.
+///
+/// ```
+/// use habilis_network_protocol::seal_error::base58_bound;
+///
+/// assert_eq!(base58_bound(100), 139);
+/// assert!(base58_bound(usize::MAX) >= usize::MAX);
+/// ```
+#[must_use]
+pub fn base58_bound(bytes: usize) -> usize {
     let extra = bytes / 100 * 38 + bytes % 100 * 38 / 100;
     bytes.saturating_add(extra).saturating_add(1)
 }
