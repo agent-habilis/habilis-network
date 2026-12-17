@@ -11,6 +11,12 @@ pub(crate) const ANSWERS_PER_MINUTE: usize = 30;
 pub(crate) const ANSWERS_PER_MINUTE_MAX: usize = 1024;
 const ANSWER_WINDOW: Duration = Duration::from_secs(60);
 
+/// The answers per minute for a roster of `cap` peers: `cap`, kept between [`ANSWERS_PER_MINUTE`] and
+/// [`ANSWERS_PER_MINUTE_MAX`]. The list of askers answered holds as many, so it is never smaller than the floor.
+fn answer_cap(cap: usize) -> usize {
+    cap.clamp(ANSWERS_PER_MINUTE, ANSWERS_PER_MINUTE_MAX)
+}
+
 #[derive(Debug)]
 pub(crate) struct ProofBook<K, V> {
     cap: usize,
@@ -101,7 +107,7 @@ impl<K: Eq + Hash + Clone, V> ProofBook<K, V> {
     pub(crate) fn allow_answer(&mut self, now: Instant, cap: usize) -> bool {
         self.answers
             .retain(|sent| now.saturating_duration_since(*sent) < ANSWER_WINDOW);
-        if self.answers.len() < cap.clamp(ANSWERS_PER_MINUTE, ANSWERS_PER_MINUTE_MAX) {
+        if self.answers.len() < answer_cap(cap) {
             self.answers.push(now);
             true
         } else {
@@ -116,7 +122,7 @@ impl<K: Eq + Hash + Clone, V> ProofBook<K, V> {
     pub(crate) fn allow_answer_to(&mut self, asker: &K, now: Instant, cap: usize) -> bool {
         self.askers
             .retain(|_, sent| now.saturating_duration_since(*sent) < ANSWER_WINDOW);
-        if self.askers.contains_key(asker) || self.askers.len() >= self.cap {
+        if self.askers.contains_key(asker) || self.askers.len() >= answer_cap(cap) {
             self.answers_refused += 1;
             return false;
         }
@@ -137,6 +143,22 @@ mod tests {
     use super::ProofBook;
     use crate::util::clock::Instant;
     use std::time::Duration;
+
+    /// The node-wide cap of answers has a floor of 30 a minute, and the list of askers answered holds as many: a book
+    /// that was made small must not throttle the askers below that floor.
+    #[test]
+    fn a_small_book_still_answers_thirty_askers_a_minute() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut book: ProofBook<u8, u8> = ProofBook::with_cap(4);
+        let now = Instant::now();
+        let answered = (0..40u8)
+            .filter(|asker| book.allow_answer_to(asker, now, 30))
+            .count();
+        assert_eq!(
+            answered, 30,
+            "the floor of the node-wide cap, not the cap of the book"
+        );
+    }
 
     /// The book holds at most its cap of proofs: a proof past the cap is refused and counted, and a
     /// proof already held is never evicted.
@@ -236,3 +258,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;
