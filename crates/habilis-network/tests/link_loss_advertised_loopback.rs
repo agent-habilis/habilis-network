@@ -279,17 +279,17 @@ async fn advertised_after_stuck() -> [Duration; 2] {
 
     habilis_network_test_tracing::allow_warn(STUCK_TARGET, STUCK_TEXT);
     habilis_network_test_tracing::allow_relay_cell_refusal();
-    bob.deny_peer("carol").await;
-    carol.deny_peer("bob").await;
-    cut_ip_between(&bob, &carol).await;
-    let cut_at = Instant::now();
     // The log names the link of the pair as it formed: the reading below finds what it looks for.
     assert!(
         !neighbor_events_between("up", bob_id, carol_id).is_empty(),
         "the log shows no gossip neighbor up of bob and carol: the reading of the log is broken"
     );
-    // From here the log tells whether the gossip link of the pair ever went down.
+    // From here, before the deny and the cut, the log keeps every neighbor down of the pair.
     habilis_network_test_tracing::clear_captured_logs();
+    bob.deny_peer("carol").await;
+    carol.deny_peer("bob").await;
+    cut_ip_between(&bob, &carol).await;
+    let cut_at = Instant::now();
     // Traffic each way starts the writer of each end toward the other now, so both hops wait from
     // the cut and become stuck at the deadline.
     bob.send("carol", "after the cut").await;
