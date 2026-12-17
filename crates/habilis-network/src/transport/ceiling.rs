@@ -39,6 +39,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use crate::util::clock::Instant;
+use crate::util::jitter;
 
 /// How long an extra (a pinned connection, or a connection or a session that took no unit) stays
 /// open with no use. It is shorter than the idle timeout of a direct connection: the node holds it
@@ -72,7 +73,7 @@ impl EvictionBackoff {
     /// `peer` evicted us at `now`. `spread` is in `-1.0..=1.0` and scales the jitter.
     pub(crate) fn note(&mut self, peer: EndpointId, now: Instant, spread: f64) {
         self.until.retain(|_, until| now < *until);
-        let wait = EVICTED_BACKOFF.mul_f64(1.0 + EVICTED_JITTER * spread.clamp(-1.0, 1.0));
+        let wait = jitter::jittered(EVICTED_BACKOFF, EVICTED_JITTER, spread);
         self.until.insert(peer, now + wait);
     }
 
@@ -792,6 +793,21 @@ impl Ceiling {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_eviction_with_a_spread_that_is_not_a_number_does_not_panic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let peer = testing::endpoint_id(1);
+        for spread in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut backoff = EvictionBackoff::default();
+            backoff.note(peer, start, spread);
+            assert!(
+                backoff.holds(&peer, start),
+                "the peer is held for the base wait"
+            );
+        }
+    }
     use super::{
         Admission, Ceiling, DialPlan, Duration, EndpointId, EvictionBackoff, HashSet, Instant,
     };

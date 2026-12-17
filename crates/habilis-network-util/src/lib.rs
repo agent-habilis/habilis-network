@@ -12,6 +12,7 @@ pub mod bounded_queue;
 pub mod clock;
 pub mod consts;
 pub mod cooldown;
+pub mod jitter;
 #[cfg(feature = "async-io")]
 pub mod line_read;
 pub mod log_config;

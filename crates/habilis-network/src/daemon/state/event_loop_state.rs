@@ -40,6 +40,7 @@ use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::bounded_queue::BoundedQueue;
 use crate::util::clock::Instant;
 use crate::util::cooldown::Cooldown;
+use crate::util::jitter;
 use habilis_network_chunks::{Root, chunk_count};
 use habilis_network_doc::{ChunkPointer, SliceError, SliceIngest, SliceLimits, SliceStore};
 use habilis_network_protocol::ContentHash;
@@ -1531,8 +1532,7 @@ impl EventLoopState {
         {
             return false;
         }
-        let jitter = 1.0 + 0.3 * spread.clamp(-1.0, 1.0);
-        let after = REGRAFT_AFTER.mul_f64(jitter);
+        let after = jitter::jittered(REGRAFT_AFTER, 0.3, spread);
         self.regraft_at.insert(peer, now + after);
         true
     }

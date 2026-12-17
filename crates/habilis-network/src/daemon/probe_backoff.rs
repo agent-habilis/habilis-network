@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use crate::util::clock::Instant;
+use crate::util::jitter;
 use crate::util::tuning::{HEAL_PROBE_BACKOFF_MAX, heal_interval};
 
 /// The jitter on a wait, as a fraction either way, so that members that probed together do not
@@ -46,7 +47,7 @@ impl ProbeBackoff {
         if found_rival {
             let wait = self.wait();
             self.rivals_in_a_row = self.rivals_in_a_row.saturating_add(1);
-            self.next_at = Some(now + wait.mul_f64(1.0 + JITTER * spread.clamp(-1.0, 1.0)));
+            self.next_at = Some(now + jitter::jittered(wait, JITTER, spread));
         } else {
             self.reset();
         }
@@ -69,6 +70,19 @@ impl ProbeBackoff {
 
 #[cfg(test)]
 mod tests {
+
+    /// A spread that is not a number is no jitter: the wait stays the base wait, and nothing panics.
+    #[test]
+    fn a_spread_that_is_not_a_number_gives_the_base_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut backoff = ProbeBackoff::default();
+        let now = Instant::now();
+        for spread in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            backoff.reset();
+            backoff.note_verdict(true, now, spread);
+            assert!(!backoff.due(now), "a probe waits after it found the rival");
+        }
+    }
     use std::time::Duration;
 
     use super::ProbeBackoff;

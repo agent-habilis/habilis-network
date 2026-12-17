@@ -27,6 +27,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use crate::util::clock::Instant;
+use crate::util::jitter;
 use crate::util::tuning::{GRAFT_BACKOFF_FIRST, GRAFT_BACKOFF_MAX, GRAFT_REFUSED_AFTER, STARVED};
 
 /// The jitter on a wait, as a fraction either way, so that the nodes that were refused together
@@ -102,7 +103,7 @@ impl GraftBackoff {
             if is_linked(peer) {
                 entry.asked_at = None;
             } else if now.saturating_duration_since(asked_at) >= refused_after {
-                let wait = entry.step.mul_f64(1.0 + JITTER * spread.clamp(-1.0, 1.0));
+                let wait = jitter::jittered(entry.step, JITTER, spread);
                 entry.until = Some(now + wait);
                 entry.refused_at = Some(now);
                 entry.step = (entry.step * 2).min(longest);
@@ -149,6 +150,19 @@ impl GraftBackoff {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_refusal_with_a_spread_that_is_not_a_number_does_not_panic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let peer = testing::endpoint_id(1);
+        for spread in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut backoff = GraftBackoff::default();
+            backoff.asked(peer, start);
+            let refused = backoff.settle(at(start, 3_600), unlinked, spread);
+            assert_eq!(refused.len(), 1, "the unanswered ask reads as refused");
+        }
+    }
     use std::collections::HashSet;
 
     use super::{Duration, EndpointId, GRAFT_BACKOFF_MAX, GraftBackoff, Instant};
