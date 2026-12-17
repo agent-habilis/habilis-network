@@ -32,6 +32,19 @@ fn a_not_admitted_step_moves_exactly_when_the_state_changes() {
         step.moved, expected_move,
         "a hop moves when it goes into wait or into stuck, and in no other step"
     );
+    if let HopState::Admit = state {
+        assert!(
+            matches!(step.next, HopState::Wait { since } if since == now),
+            "a hop that goes into wait begins to wait now"
+        );
+    }
+    if let (HopState::Wait { since: before }, HopState::Wait { since: after }) = (state, step.next)
+    {
+        assert_eq!(
+            before, after,
+            "a wait that goes on keeps the time that it began, or it would never reach the deadline"
+        );
+    }
     if let HopState::Stuck = state {
         assert!(
             matches!(step.next, HopState::Stuck),
@@ -72,9 +85,12 @@ fn an_admitted_step_moves_exactly_from_wait_or_stuck() {
         matches!(step.next, HopState::Admit),
         "a hop that the gate admits is admitted"
     );
+    let was_off_the_gate = match state {
+        HopState::Admit => false,
+        HopState::Wait { .. } | HopState::Stuck => true,
+    };
     assert_eq!(
-        step.moved,
-        state.is_off_the_gate(),
+        step.moved, was_off_the_gate,
         "a hop that was in wait or stuck is a change of the candidates, and one that was admitted is not"
     );
     kani::cover!(step.moved, "a hop that comes back from wait or stuck");

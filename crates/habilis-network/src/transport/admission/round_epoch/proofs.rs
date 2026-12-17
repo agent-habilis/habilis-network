@@ -25,5 +25,12 @@ fn a_guard_of_an_older_round_never_holds_a_newer_one() {
         newer.holds(newer),
         "the guard of the round that holds the slot holds it"
     );
-    kani::cover!(!newer.holds(older), "a stale guard");
+    kani::cover!(
+        older == RoundEpoch::FIRST,
+        "the first round gives way to the second"
+    );
+    kani::cover!(
+        older != RoundEpoch::FIRST,
+        "a later round gives way to the next"
+    );
 }

@@ -390,17 +390,17 @@ impl WriterPool {
             // only when its entry was forgotten under it, which `retire` prevents.
             return HopState::Stuck;
         };
-        let step = hop
-            .state
-            .not_admitted(Instant::now(), |since| since.elapsed() >= stuck_after);
-        let was_waiting = matches!(hop.state, HopState::Wait { .. });
+        let now = Instant::now();
+        let step = hop.state.not_admitted(now, |since| {
+            now.saturating_duration_since(since) >= stuck_after
+        });
         hop.state = step.next;
         if step.moved {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
             // A hop that went into wait, or into stuck, changes the candidates: the node advertises its links
             // again now, not at the next link-state tick.
             self.route_wake.notify_one();
-            if was_waiting {
+            if matches!(step.next, HopState::Stuck) {
                 tracing::warn!(
                     hop = %underlay.fmt_short(),
                     app_id = %hop.app_id.fmt_short(),

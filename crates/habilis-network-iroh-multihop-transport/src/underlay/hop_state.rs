@@ -1,7 +1,5 @@
 //! How the gate of this node sees the connection to one next hop.
 
-use std::mem;
-
 use n0_future::time::Instant;
 
 /// How the gate of this node sees the connection to one next hop.
@@ -35,11 +33,6 @@ pub(super) struct HopStep<Stamp = Instant> {
 }
 
 impl<Stamp: Copy> HopState<Stamp> {
-    /// Whether two states are the same state, the time of a wait aside.
-    fn same_kind(self, other: Self) -> bool {
-        mem::discriminant(&self) == mem::discriminant(&other)
-    }
-
     /// Whether the hop is not admitted: a hop that leaves the table in this state, or is replaced in it, is a
     /// change of the candidates.
     pub(super) fn is_off_the_gate(self) -> bool {
@@ -73,7 +66,7 @@ impl<Stamp: Copy> HopState<Stamp> {
     pub(super) fn admitted(self) -> HopStep<Stamp> {
         HopStep {
             next: Self::Admit,
-            moved: !self.same_kind(Self::Admit),
+            moved: self.is_off_the_gate(),
         }
     }
 }
