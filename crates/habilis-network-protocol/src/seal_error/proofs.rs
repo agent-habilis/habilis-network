@@ -26,6 +26,7 @@ fn the_base58_bound_grows_with_the_count() {
         seal_error::base58_bound(small) <= seal_error::base58_bound(large),
         "a longer text never has a lower bound"
     );
+    kani::cover!(small < large, "a strictly longer count is reachable");
 }
 
 /// The bound equals the exact 138 percent formula up to 64 KiB, far past the wire cap of a message.
@@ -39,4 +40,5 @@ fn the_base58_bound_is_the_138_percent_formula_where_it_fits() {
         bytes * 138 / 100 + 1,
         "the summed form is the product form"
     );
+    kani::cover!(bytes > 100, "a count past one hundred is reachable");
 }

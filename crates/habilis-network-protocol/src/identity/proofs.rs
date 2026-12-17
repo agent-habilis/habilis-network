@@ -15,6 +15,7 @@ fn lower_hex_decodes_what_it_encodes() {
         Some(bytes),
         "encode then decode is the identity"
     );
+    kani::cover!(bytes == [0; 32], "the all zero key is reachable");
 }
 
 /// A 64 byte text that decodes is the lowercase hex of its bytes: the decoder accepts one spelling,
@@ -46,6 +47,8 @@ fn lower_hex_refuses_a_wrong_length() {
         identity::decode_lower_hex_bytes(&text[..length]).is_none(),
         "a text that is not 64 bytes is no key"
     );
+    kani::cover!(length == 0, "the empty text is reachable");
+    kani::cover!(length == 65, "a text one byte too long is reachable");
 }
 
 /// The decimal text of any run counter is at most 20 digits, so the wire text of a proof (64 hex
@@ -132,4 +135,5 @@ fn the_signed_bytes_read_back_for_one_byte_each() {
     let mesh: [u8; 1] = kani::any();
 
     assert_reads_back(&nickname, &mesh);
+    kani::cover!(nickname == mesh, "equal strings are reachable");
 }

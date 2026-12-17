@@ -37,4 +37,12 @@ fn a_policy_byte_is_accepted_exactly_when_it_has_a_direct_path() {
         refusal == Some(BitsRefusal::NoDirectPath),
         "the no direct path refusal is reachable"
     );
+    kani::cover!(
+        refusal == Some(BitsRefusal::MultihopAlone),
+        "the multihop alone refusal is reachable"
+    );
+    kani::cover!(
+        refusal == Some(BitsRefusal::Unknown),
+        "the unknown bits refusal is reachable"
+    );
 }

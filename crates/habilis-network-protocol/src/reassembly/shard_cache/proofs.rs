@@ -55,4 +55,5 @@ fn eviction_stops_as_soon_as_the_cache_fits() {
             "the last group evicted was needed to fit the budget"
         );
     }
+    kani::cover!(evicted == 1, "one eviction is reachable");
 }

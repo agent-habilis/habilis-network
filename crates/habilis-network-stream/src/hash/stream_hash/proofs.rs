@@ -49,4 +49,8 @@ fn every_transport_list_with_a_direct_path_round_trips() {
     let parsed = stream_hash::parse_flags(stream_hash::flags_byte(flags));
 
     assert_eq!(parsed.ok(), Some(flags), "the byte parses back to the list");
+    kani::cover!(
+        !udp && webrtc && relay_transport,
+        "a webrtc only list with the relay is reachable"
+    );
 }

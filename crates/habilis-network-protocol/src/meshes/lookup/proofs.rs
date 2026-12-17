@@ -29,3 +29,28 @@ fn a_flags_byte_that_parses_is_the_byte_its_lookups_encode_to() {
     }
     kani::cover!(parsed.is_err(), "a refused byte is reachable");
 }
+
+/// The lookups encode to a byte that parses back to them, for every choice of the two lookups and
+/// the relay.
+#[kani::proof]
+fn the_lookups_parse_back_from_the_byte_they_encode_to() {
+    let mdns: bool = kani::any();
+    let dht: bool = kani::any();
+    let relay = match kani::any_where(|choice: &u8| *choice < 3) {
+        0 => RelayBits::Off,
+        1 => RelayBits::Pinned,
+        _ => RelayBits::Custom,
+    };
+
+    let parsed = lookup::parse_flags(lookup::flags_byte(mdns, dht, relay));
+
+    assert_eq!(
+        parsed,
+        Ok((mdns, dht, relay)),
+        "the byte parses back to the lookups"
+    );
+    kani::cover!(
+        mdns && !dht && relay == RelayBits::Custom,
+        "a custom ladder with mdns is reachable"
+    );
+}

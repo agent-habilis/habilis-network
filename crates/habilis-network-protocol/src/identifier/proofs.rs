@@ -68,6 +68,11 @@ fn the_unsafe_scalars_are_forbidden_and_letters_are_not() {
         !identifier::is_forbidden('\u{200C}') && !identifier::is_forbidden('\u{200D}'),
         "ZWNJ and ZWJ are allowed, emoji sequences need them"
     );
+    kani::cover!(
+        scalar == '\u{202E}',
+        "the right to left override is reachable"
+    );
+    kani::cover!(scalar.is_ascii_alphanumeric(), "a letter is reachable");
 }
 
 /// The refusal of an identifier of up to 34 scalars, whose first and last are symbolic and whose

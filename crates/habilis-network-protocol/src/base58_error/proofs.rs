@@ -56,4 +56,5 @@ fn take_array_on_a_huge_cursor_is_none() {
 
     assert!(taken.is_none(), "no input is that long");
     assert_eq!(position, before, "a failed read keeps the cursor");
+    kani::cover!(taken.is_none(), "a read at a huge cursor fails");
 }
