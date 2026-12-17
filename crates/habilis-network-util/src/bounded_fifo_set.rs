@@ -115,7 +115,7 @@ trait Order<Item> {
     fn remove<Query>(&mut self, item: &Query)
     where
         Item: Borrow<Query>,
-        Query: Eq + Hash + ?Sized;
+        Query: Eq + ?Sized;
     fn front(&self) -> Option<&Item>;
     fn len(&self) -> usize;
 }
@@ -158,7 +158,7 @@ impl<Item> Order<Item> for VecDeque<Item> {
     fn remove<Query>(&mut self, item: &Query)
     where
         Item: Borrow<Query>,
-        Query: Eq + Hash + ?Sized,
+        Query: Eq + ?Sized,
     {
         self.retain(|queued| queued.borrow() != item);
     }

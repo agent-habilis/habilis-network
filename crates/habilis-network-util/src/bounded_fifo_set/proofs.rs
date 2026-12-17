@@ -37,7 +37,7 @@ impl Members<u8> for Flags {
         Query: Eq + Hash + ?Sized,
     {
         for key in 0..ITEMS {
-            let candidate = key as u8;
+            let candidate = u8::try_from(key).expect("an item index fits a byte");
             let borrowed: &Query = candidate.borrow();
             if borrowed == item {
                 let was = self.held[key];
@@ -54,7 +54,7 @@ impl Members<u8> for Flags {
         Query: Eq + Hash + ?Sized,
     {
         for key in 0..ITEMS {
-            let candidate = key as u8;
+            let candidate = u8::try_from(key).expect("an item index fits a byte");
             let borrowed: &Query = candidate.borrow();
             if borrowed == item {
                 return self.held[key];
@@ -111,7 +111,7 @@ impl Order<u8> for Line {
     fn remove<Query>(&mut self, item: &Query)
     where
         u8: Borrow<Query>,
-        Query: Eq + Hash + ?Sized,
+        Query: Eq + ?Sized,
     {
         let mut kept = 0;
         for slot in 0..=ITEMS {
@@ -220,7 +220,10 @@ fn the_members_and_the_age_order_stay_the_same_set_within_the_capacity() {
         );
         for key in 0..ITEMS {
             assert_eq!(
-                queued(&core.order, key as u8),
+                queued(
+                    &core.order,
+                    u8::try_from(key).expect("an item index fits a byte")
+                ),
                 usize::from(core.members.held[key]),
                 "an item is queued once when held, and not at all otherwise"
             );
