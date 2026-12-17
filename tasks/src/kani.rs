@@ -118,7 +118,7 @@ fn selected(packages: &[String]) -> Vec<&'static str> {
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::{PROOF_CRATES, selected};
     use crate::util::repo_root;
@@ -142,6 +142,56 @@ mod tests {
             }
         }
         false
+    }
+
+    /// Every `proofs.rs` file under `dir`.
+    fn proof_files(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                proof_files(&path, found);
+            } else if path.file_name().is_some_and(|name| name == "proofs.rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// A `proofs.rs` that no `mod proofs;` declares is never built, so its harnesses never run: the module file
+    /// beside its folder (`foo.rs`, `foo/mod.rs`, or `lib.rs` at the root of `src`) declares it.
+    #[test]
+    fn every_proofs_file_is_declared_by_its_module() {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(repo_root().join("crates"))
+            .expect("the crates folder")
+            .flatten()
+        {
+            proof_files(&entry.path().join("src"), &mut files);
+        }
+        assert!(
+            !files.is_empty(),
+            "the scan finds the proof files of the crates"
+        );
+        for file in files {
+            let folder = file.parent().expect("a file has a folder");
+            let name = folder.file_name().expect("a folder has a name");
+            let owner = if name == "src" {
+                ["lib.rs", "main.rs"].map(|root| folder.join(root)).to_vec()
+            } else {
+                vec![folder.with_extension("rs"), folder.join("mod.rs")]
+            };
+            let declared = owner.iter().any(|module| {
+                fs::read_to_string(module)
+                    .is_ok_and(|text| text.lines().any(|line| line.trim() == "mod proofs;"))
+            });
+            assert!(
+                declared,
+                "{} is declared by no `mod proofs;`",
+                file.display()
+            );
+        }
     }
 
     /// A crate with a proof module that is not in `PROOF_CRATES` is never proved in CI, and a crate in the list
