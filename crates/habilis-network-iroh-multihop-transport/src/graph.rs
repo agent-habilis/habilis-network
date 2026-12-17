@@ -104,7 +104,8 @@ where
                 continue;
             };
             let through = cost.add(rest);
-            if next.get(&from).is_none_or(|known| through < known) {
+            // A saturated sum is the unusable cost: no path, the same as a link that `insert_link` drops.
+            if through.is_usable() && next.get(&from).is_none_or(|known| through < known) {
                 next.insert(from, through);
                 changed = true;
             }
@@ -180,6 +181,36 @@ mod tests {
             distances.get(&na),
             Some(&LinkMetric::new(2)),
             "na takes the cheaper way through nc"
+        );
+    }
+
+    /// Two usable links whose costs add past `u32::MAX` give no distance: a sum that saturates is the unusable
+    /// cost, and a node that only the unusable cost reaches is absent, as with `insert_link`.
+    /// The counterexample that Kani found: costs `u32::MAX - 2` and 4.
+    #[test]
+    fn a_path_whose_cost_saturates_gives_no_distance() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb, nc) = (eid(1), eid(2), eid(3));
+        let mut graph = Graph::default();
+        // na -> nb -> nc.
+        for (from, to, cost) in [(na, nb, u32::MAX - 2), (nb, nc, 4)] {
+            graph.insert_link(Link {
+                from,
+                to,
+                cost: LinkMetric::new(cost),
+            });
+        }
+
+        let distances = graph.distances_within(nc, ANY);
+
+        assert_eq!(
+            distances.get(&nb),
+            Some(&LinkMetric::new(4)),
+            "nb reaches nc over one link"
+        );
+        assert!(
+            !distances.contains_key(&na),
+            "the sum of the two links saturates, so na has no usable path"
         );
     }
 
@@ -283,3 +314,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;
