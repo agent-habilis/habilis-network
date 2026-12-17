@@ -564,6 +564,9 @@ pub struct EventLoopState {
     /// Distinct from `peers` — links are asymmetric and node-id
     /// keyed; the roster is symmetric and nickname keyed.
     pub(crate) linked_endpoints: HashSet<EndpointId>,
+    /// Links, the rendezvous among them, that a new gossip subscription has not named yet. They
+    /// still count as linked. The next heal tick takes down those that stay.
+    pub(crate) unconfirmed_links: HashSet<EndpointId>,
     /// Endpoints whose dial hint the sweep pruned while they still had a link. The state of such
     /// an endpoint stays for the regraft that follows the link loss. A later sweep drops it once
     /// the link is gone and no nickname binds the endpoint. Bounded by `linked_endpoints`: an entry
@@ -1108,6 +1111,7 @@ impl EventLoopState {
             linked_endpoints: HashSet::new(),
             orphaned_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
             departed_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
+            unconfirmed_links: HashSet::new(),
             zero_links_since: None,
             direct: HashMap::new(),
             relay_transport: transport::PayloadPath::DirectOnly,
@@ -2166,6 +2170,15 @@ impl EventLoopState {
             .collect();
         for key in &strangers {
             self.docs.release(key);
+        }
+    }
+
+    /// A new gossip subscription replaced the old one, which can have dropped a `NeighborDown`.
+    /// The new one names each present neighbor with a `NeighborUp`.
+    pub(crate) fn await_link_confirmation(&mut self, rendezvous: EndpointId) {
+        self.unconfirmed_links.clone_from(&self.linked_endpoints);
+        if self.rendezvous_flags.contains(&RendezvousFlag::Linked) {
+            self.unconfirmed_links.insert(rendezvous);
         }
     }
 

@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::{Stream, StreamExt as _};
 use iroh::EndpointId;
-use iroh_gossip::{Error as ApiError, Event, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId};
+use iroh_gossip::{
+    Error as ApiError, Event, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::util::tuning::MESH_TOPIC_EVENTS_CAP;
@@ -79,7 +81,15 @@ where
     task::spawn(async move {
         let mut stream = stream;
         let mut dropped = 0u64;
-        while let Some(item) = stream.next().await {
+        loop {
+            // A quiet topic has no next item to show that the reader is gone.
+            let item = tokio::select! {
+                item = stream.next() => item,
+                () = control_tx.closed() => break,
+            };
+            let Some(item) = item else {
+                break;
+            };
             let delivered: bool = match route(&item) {
                 Route::Control => control_tx.send(item).is_ok(),
                 Route::Data => match data_tx.try_send(item) {
@@ -180,6 +190,20 @@ mod tests {
         time::timeout(Duration::from_secs(2), mesh.next())
             .await
             .expect("an event within 2 s")
+    }
+
+    /// A new subscription replaces the old one, and the old one must end at once.
+    #[test]
+    fn a_dropped_reader_ends_the_subscription_on_a_quiet_topic() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, events) = topic();
+
+            drop(spawn_split(events));
+
+            time::timeout(Duration::from_secs(2), tx.closed())
+                .await
+                .expect("the splitter drops the topic within 2 s");
+        });
     }
 
     /// `Lagged` is forwarded, so that the loop logs it.

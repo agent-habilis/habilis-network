@@ -7,6 +7,7 @@
 //! `lifecycle::observe` and dispatches by kind.
 
 use crate::daemon::state::{Arrival, FrameShape, RendezvousFlag, Standing};
+use std::mem;
 use std::ops::ControlFlow;
 
 use bytes::Bytes;
@@ -21,6 +22,7 @@ use crate::protocol::{
     AuthorKey, Channel, MeshId, Message, MessageKind, Nickname, PresenceSubtype,
 };
 use crate::util::clock::Instant;
+use crate::util::tuning::MESH_TOPIC_EVENTS_CAP;
 use crate::{chunk_fetch, lifecycle, lookup};
 use habilis_network_doc::SliceIngest;
 use n0_future::task as n0future_task;
@@ -76,6 +78,10 @@ pub(crate) async fn handle_gossip_event(
     match event {
         Some(Ok(Event::Received(received))) => {
             ingest(received.content, state, app, context).await;
+        }
+        // A link that a new subscription names again is not a new link.
+        Some(Ok(Event::NeighborUp(node_id))) if state.unconfirmed_links.remove(&node_id) => {
+            tracing::debug!(target: "habilis_network::gossip", endpoint_id = %node_id, "gossip link confirmed");
         }
         Some(Ok(Event::NeighborUp(node_id))) => {
             context.sender.resend_recent().await;
@@ -185,37 +191,15 @@ pub(crate) async fn handle_gossip_event(
             }
         }
         Some(Ok(Event::NeighborDown(node_id))) => {
-            let is_rendezvous = node_id == context.rendezvous_id;
-            tracing::info!(target: "habilis_network::gossip", local = %context.endpoint.id().fmt_short(), endpoint_id = %node_id, is_rendezvous, "gossip neighbor down");
-            if is_rendezvous {
-                rendezvous_neighbor_down(state, context, node_id);
-            } else {
-                peer_neighbor_down(state, context, node_id).await;
-            }
-            if arms_reclaim(
-                is_rendezvous && !state.rendezvous_flags.contains(&RendezvousFlag::Released),
-                state.linked_endpoints.len(),
-                !state.rendezvous_flags.contains(&RendezvousFlag::Linked)
-                    && state.rendezvous_wanted(),
-            ) {
-                state.arm_reclaim(Instant::now());
-                tracing::info!(target: "habilis_network::gossip",
-                    reason = if is_rendezvous {
-                        "rendezvous-loss"
-                    } else if state.linked_endpoints.is_empty() {
-                        "last-peer"
-                    } else {
-                        "beaconless"
-                    },
-                    "armed fast reclaim window"
-                );
-            }
+            state.unconfirmed_links.remove(&node_id);
+            neighbor_down(state, context, node_id).await;
         }
         Some(Ok(Event::Lagged)) => {
             // Upstream reports the lag and keeps the subscription open (it
             // does not close it, whatever its docs say): the split counts it
             // on the transport handle, and this arm only tells the user. A
             // terminal `None` is another event, handled below.
+            state.standing.insert(Standing::Lagged);
             context.sink.emit(NodeEvent::Info(
                 "Event stream lagged, some messages may have been missed".to_owned(),
             ));
@@ -245,6 +229,45 @@ pub(crate) async fn handle_gossip_event(
             tracing::warn!(target: "habilis_network::gossip", "gossip stream ended; heal arm will resubscribe");
         }
         Some(Ok(_)) => {}
+    }
+}
+
+async fn neighbor_down(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    node_id: iroh::EndpointId,
+) {
+    let is_rendezvous = node_id == context.rendezvous_id;
+    tracing::info!(target: "habilis_network::gossip", local = %context.endpoint.id().fmt_short(), endpoint_id = %node_id, is_rendezvous, "gossip neighbor down");
+    if is_rendezvous {
+        rendezvous_neighbor_down(state, context, node_id);
+    } else {
+        peer_neighbor_down(state, context, node_id).await;
+    }
+    if arms_reclaim(
+        is_rendezvous && !state.rendezvous_flags.contains(&RendezvousFlag::Released),
+        state.linked_endpoints.len(),
+        !state.rendezvous_flags.contains(&RendezvousFlag::Linked) && state.rendezvous_wanted(),
+    ) {
+        state.arm_reclaim(Instant::now());
+        tracing::info!(target: "habilis_network::gossip",
+            reason = if is_rendezvous {
+                "rendezvous-loss"
+            } else if state.linked_endpoints.is_empty() {
+                "last-peer"
+            } else {
+                "beaconless"
+            },
+            "armed fast reclaim window"
+        );
+    }
+}
+
+/// Take down the links that the new subscription did not name. A `NeighborUp` that comes later
+/// links the peer again, so a slow one costs work and changes no result.
+pub(crate) async fn drop_unconfirmed_links(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    for node_id in mem::take(&mut state.unconfirmed_links) {
+        neighbor_down(state, context, node_id).await;
     }
 }
 
@@ -394,7 +417,11 @@ pub(crate) async fn drain_queued<S>(
 ) {
     use futures_util::FutureExt as _;
     let mut recovered = 0usize;
-    while let Some(Some(item)) = receiver.next().now_or_never() {
+    // Bounded: after a lag the old subscription is still open, and can stay ready for ever.
+    for _ in 0..MESH_TOPIC_EVENTS_CAP {
+        let Some(Some(item)) = receiver.next().now_or_never() else {
+            break;
+        };
         if let Ok(Event::Received(incoming)) = item {
             ingest(incoming.content, state, app, context).await;
             recovered += 1;

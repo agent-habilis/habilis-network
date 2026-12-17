@@ -68,7 +68,9 @@ use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RuntimeConfig, TransportSet,
 };
 use super::handler_ctx::HandlerCtx;
-use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
+use super::heal::{
+    GossipLink, ResubscribeEnv, apply_rung_change, relink_after_lag, resubscribe_tick, run_heal,
+};
 use super::node::SignalHandling;
 #[cfg(feature = "host")]
 use super::shutdown;
@@ -1410,6 +1412,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.rendezvous,
                 &mut self.rival_probe,
                 &mut self.pending_bind,
+            )
+            .await;
+            // After `run_heal`, which takes down what the last new subscription did not name.
+            relink_after_lag(
+                &ResubscribeEnv {
+                    gossip: &self.gossip,
+                    params: &self.rendezvous_params,
+                    parts: &self.parts,
+                },
+                &mut self.state,
+                &mut self.app,
+                GossipLink {
+                    sender: &mut self.sender,
+                    receiver: &mut self.receiver,
+                    attempts: &mut self.resubscribe_attempts,
+                },
             )
             .await;
         } else {
