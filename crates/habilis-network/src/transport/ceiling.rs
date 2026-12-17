@@ -129,9 +129,10 @@ impl Entry {
             && (self.quic == Quic::Unit || self.session == Session::Unit || self.neighbor)
     }
 
-    /// Whether an admission may evict the peer: a gossip neighbor and a busy peer never go.
+    /// Whether an admission may evict the peer: a gossip neighbor, a busy peer and the rendezvous never go,
+    /// whether they hold a unit or an extra connection.
     fn evictable(&self) -> bool {
-        !self.neighbor && self.busy == 0
+        !self.neighbor && self.busy == 0 && !self.rendezvous
     }
 
     /// Whether the peer holds a connection or a session that took no unit.
@@ -1173,6 +1174,29 @@ mod tests {
             admission.evict,
             vec![cached],
             "the cached peer goes and the neighbor stays"
+        );
+    }
+
+    /// The rendezvous is held and no admission evicts it: not as a unit, and not as the least recently used extra
+    /// when the connections pass `2C`.
+    #[test]
+    fn no_admission_evicts_the_rendezvous_even_as_the_least_recently_used_extra() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(1);
+        let rendezvous = testing::endpoint_id(1);
+        ceiling.set_rendezvous(rendezvous);
+        ceiling.register_inbound(rendezvous, start);
+        ceiling.register_quic(testing::endpoint_id(2), at(start, 100));
+        let admission = ceiling.register_inbound(testing::endpoint_id(3), at(start, 200));
+        assert_eq!(
+            ceiling.connections(),
+            3,
+            "the rendezvous, a unit and an extra"
+        );
+        assert!(
+            !admission.evict.contains(&rendezvous),
+            "the rendezvous is held for ever, so no admission evicts it: {admission:?}"
         );
     }
 

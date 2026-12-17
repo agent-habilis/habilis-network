@@ -46,14 +46,15 @@ fn any_entry() -> Entry {
     }
 }
 
-/// An entry that counts as a direct unit and that an admission may evict is not a gossip neighbor, not busy,
-/// and not the rendezvous: the rendezvous never takes a unit, a neighbor is a unit that no admission takes
-/// back, and a busy peer is left to finish.
+/// An entry that an admission may evict, from the units or from the extras, is not a gossip neighbor, not a
+/// busy peer and not the rendezvous: a neighbor is a unit that no admission takes back, a busy peer is left to
+/// finish, and the rendezvous is held for ever, as a unit never and as an extra not either.
 #[kani::proof]
 fn an_admission_never_evicts_a_neighbor_a_busy_peer_or_the_rendezvous() {
     let entry = any_entry();
 
-    let candidate = entry.counted() && entry.evictable();
+    let in_a_pool = entry.counted() || entry.extra();
+    let candidate = in_a_pool && entry.evictable();
 
     if candidate {
         assert!(
@@ -61,10 +62,17 @@ fn an_admission_never_evicts_a_neighbor_a_busy_peer_or_the_rendezvous() {
             "a candidate of an admission is no neighbor, no busy peer and no rendezvous"
         );
     }
-    kani::cover!(candidate, "a unit that an admission may evict");
     kani::cover!(
-        entry.counted() && !entry.evictable(),
-        "a unit that no admission may evict"
+        candidate && entry.counted(),
+        "a unit that an admission may evict"
+    );
+    kani::cover!(
+        candidate && entry.extra(),
+        "an extra that an admission may evict"
+    );
+    kani::cover!(
+        entry.rendezvous && entry.extra() && !entry.evictable(),
+        "a held rendezvous that is an extra and that no admission may evict"
     );
 }
 
