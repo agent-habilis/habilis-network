@@ -14,6 +14,7 @@ use crate::util::output;
 /// brings its first proof.
 const PROOF_CRATES: &[&str] = &[
     "habilis-network-iroh-multihop-transport",
+    "habilis-network-iroh-transport-util",
     "habilis-network-protocol",
 ];
 

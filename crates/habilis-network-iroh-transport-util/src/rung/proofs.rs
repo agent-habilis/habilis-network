@@ -1,0 +1,174 @@
+//! Kani proofs of the rung ladder and of the segment split.
+
+use std::time::Duration;
+
+use crate::Rung;
+use crate::rung::{RTT_SWITCHING_MIN, expected_rung, lowest_measured, split_segments, stays_at};
+
+/// The current path stays exactly when no other path is faster by the switching margin, for every
+/// pair of RTTs, `Duration::MAX` included.
+#[kani::proof]
+fn a_path_stays_unless_the_best_beats_it_by_the_margin() {
+    let kept_secs: u64 = kani::any();
+    let kept_nanos: u32 = kani::any_where(|nanos: &u32| *nanos < 1_000_000_000);
+    let best_secs: u64 = kani::any();
+    let best_nanos: u32 = kani::any_where(|nanos: &u32| *nanos < 1_000_000_000);
+    let kept = Duration::new(kept_secs, kept_nanos);
+    let best = Duration::new(best_secs, best_nanos);
+
+    let stays = stays_at(kept, best);
+
+    // The exact `best + RTT_SWITCHING_MIN` as (seconds, nanoseconds), with the seconds widened so
+    // that the sum cannot wrap.
+    let margin_nanos = RTT_SWITCHING_MIN.subsec_nanos();
+    let raw_nanos = best_nanos + margin_nanos;
+    let carry = u128::from(raw_nanos >= 1_000_000_000);
+    let limit = (
+        u128::from(best_secs) + carry + u128::from(RTT_SWITCHING_MIN.as_secs()),
+        raw_nanos % 1_000_000_000,
+    );
+    assert_eq!(
+        stays,
+        (u128::from(kept_secs), kept_nanos) < limit,
+        "the comparison is the exact one, with no wrap-around at the top of the range"
+    );
+    kani::cover!(!stays, "a clearly faster path moves the selection");
+    kani::cover!(stays && best > kept, "a slightly faster path does not");
+}
+
+/// The lowest measured RTT wins, the first of equals, and an item with no RTT is picked only when
+/// no item has one.
+#[kani::proof]
+#[kani::unwind(5)]
+fn the_lowest_measured_rtt_wins_and_an_unmeasured_set_falls_back_to_the_first() {
+    let rtts: [Option<u8>; 3] = kani::any();
+    let items = [(0u8, rtts[0]), (1, rtts[1]), (2, rtts[2])];
+
+    let picked = lowest_measured(items.into_iter().map(|(item, rtt)| {
+        (
+            item,
+            rtt.map(|millis| Duration::from_millis(u64::from(millis))),
+        )
+    }));
+
+    let picked = picked.expect("a non-empty set always picks one");
+    let measured = rtts.iter().flatten().min().copied();
+    match measured {
+        Some(lowest) => {
+            assert_eq!(
+                rtts[usize::from(picked)],
+                Some(lowest),
+                "the pick has the lowest RTT"
+            );
+            let first = rtts.iter().position(|rtt| *rtt == Some(lowest));
+            assert_eq!(
+                Some(usize::from(picked)),
+                first,
+                "equal RTTs keep the first path"
+            );
+        }
+        None => assert_eq!(picked, 0, "with no stats the first path is the fallback"),
+    }
+    kani::cover!(
+        measured.is_some() && rtts[0].is_none(),
+        "an unmeasured path is skipped"
+    );
+    kani::cover!(measured.is_none(), "no path has stats");
+}
+
+/// An empty set picks nothing.
+#[kani::proof]
+fn an_empty_set_picks_nothing() {
+    let picked = lowest_measured(std::iter::empty::<(u8, Option<Duration>)>());
+
+    assert!(picked.is_none(), "no path, no pick");
+}
+
+/// The expected rung is the first of the ladder that is allowed and available, and none exists
+/// exactly when no rung is both.
+#[kani::proof]
+#[kani::unwind(7)]
+fn the_expected_rung_is_the_first_allowed_and_available_one() {
+    let allowed: [bool; 5] = kani::any();
+    let available: [bool; 5] = kani::any();
+    let slot = |rung: Rung| {
+        Rung::LADDER
+            .iter()
+            .position(|known| *known == rung)
+            .unwrap_or(0)
+    };
+
+    let expected = expected_rung(|rung| allowed[slot(rung)], |rung| available[slot(rung)]);
+
+    let first = (0..5).find(|&index| allowed[index] && available[index]);
+    assert_eq!(
+        expected.map(slot),
+        first,
+        "the ladder order decides, and only an allowed available rung counts"
+    );
+    kani::cover!(expected.is_some(), "a rung is found");
+    kani::cover!(expected.is_none(), "no rung is found");
+}
+
+/// A pinned connection admits the multihop rung only, and an unpinned one admits every rung.
+#[kani::proof]
+fn a_pinned_connection_admits_only_the_multihop_rung() {
+    let index: usize = kani::any_where(|index: &usize| *index < 5);
+    let rung = Rung::LADDER[index];
+    let pinned: bool = kani::any();
+
+    let allowed = crate::pin_allows(pinned, rung);
+
+    if pinned {
+        assert_eq!(
+            allowed,
+            rung == Rung::Multihop,
+            "a pinned connection takes multihop alone"
+        );
+    } else {
+        assert!(allowed, "an unpinned connection keeps every rung");
+    }
+}
+
+/// The split never panics, for any segment size. Its parts concatenate to the contents, none
+/// exceeds the segment size, and an empty buffer gives one empty keep-alive segment.
+#[kani::proof]
+#[kani::unwind(10)]
+fn the_split_concatenates_to_the_contents_in_bounded_segments() {
+    let bytes: [u8; 4] = kani::any();
+    let length: usize = kani::any_where(|length: &usize| *length <= 4);
+    let contents = &bytes[..length];
+    let segment_size: Option<usize> = kani::any();
+
+    let mut count = 0usize;
+    let mut rebuilt = 0usize;
+    for part in split_segments(contents, segment_size) {
+        count += 1;
+        assert!(
+            part.len() <= segment_size.unwrap_or(contents.len()).max(1),
+            "no segment exceeds the segment size"
+        );
+        assert_eq!(
+            part,
+            &contents[rebuilt..rebuilt + part.len()],
+            "the segments follow the contents in order"
+        );
+        rebuilt += part.len();
+    }
+
+    assert_eq!(
+        rebuilt,
+        contents.len(),
+        "the segments cover the whole buffer"
+    );
+    if contents.is_empty() {
+        assert_eq!(count, 1, "an empty buffer is one keep-alive segment");
+    } else {
+        assert!(count >= 1, "a buffer is at least one segment");
+    }
+    kani::cover!(
+        segment_size == Some(0) && !contents.is_empty(),
+        "a zero size is clamped"
+    );
+    kani::cover!(count > 1, "a buffer splits in several segments");
+}
