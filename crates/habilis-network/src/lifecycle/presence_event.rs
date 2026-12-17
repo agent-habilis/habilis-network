@@ -5,7 +5,7 @@ use crate::gossip::event::NodeEvent;
 use crate::logging::messages;
 use crate::protocol::messages::Verified;
 use crate::protocol::{AuthorKey, Message, Nickname, PresenceSubtype};
-use crate::transport;
+use crate::transport::{self, MeshSender};
 use iroh::EndpointId;
 
 use super::membership_update;
@@ -73,14 +73,15 @@ fn departure(
 async fn end_unbound_endpoints(
     state: &mut EventLoopState,
     endpoints: Vec<EndpointId>,
-    leave: Option<EndpointId>,
+    leave: Option<(&MeshSender, EndpointId)>,
 ) {
     let unbound: Vec<_> = endpoints
         .into_iter()
         .filter(|endpoint_id| !state.endpoint_is_bound(*endpoint_id))
         .collect();
+    let mut leave_list = Vec::new();
     for endpoint_id in unbound {
-        let confirmed = leave.is_some_and(|rendezvous_id| endpoint_id != rendezvous_id);
+        let confirmed = leave.is_some_and(|(_, rendezvous_id)| endpoint_id != rendezvous_id);
         if confirmed {
             state.clear_departed_reconnect_state(endpoint_id);
         }
@@ -100,9 +101,17 @@ async fn end_unbound_endpoints(
                 endpoint_id,
             ));
         }
-        if confirmed && let Some(handle) = state.webrtc.as_ref() {
-            let _ = handle.detach(&endpoint_id);
+        if confirmed {
+            if let Some(handle) = state.webrtc.as_ref() {
+                let _ = handle.detach(&endpoint_id);
+            }
+            leave_list.push(endpoint_id);
         }
+    }
+    if let Some((sender, _)) = leave
+        && !leave_list.is_empty()
+    {
+        let _ = sender.leave_peers(leave_list).await;
     }
 }
 
@@ -113,7 +122,12 @@ pub(crate) async fn end_departed_endpoint(
     context: &HandlerCtx<'_>,
     endpoint_id: EndpointId,
 ) {
-    end_unbound_endpoints(state, vec![endpoint_id], Some(context.rendezvous_id)).await;
+    end_unbound_endpoints(
+        state,
+        vec![endpoint_id],
+        Some((context.sender, context.rendezvous_id)),
+    )
+    .await;
 }
 
 /// Close the pool state of the endpoints that sync code released (the heartbeat prune, the capacity drop of the
@@ -167,7 +181,8 @@ pub(crate) async fn end_session(
     // the goodbye of a key that is not in the roster removes nothing. It is kept apart from
     // the goodbyes of peers, so a flood of them cannot evict those. A key that outlived the
     // quiet TTL is still in the roster: it keeps its name and its dial hint.
-    let leave = (!matches!(goodbye, Goodbye::Refused(_))).then_some(context.rendezvous_id);
+    let leave = (!matches!(goodbye, Goodbye::Refused(_)))
+        .then_some((context.sender, context.rendezvous_id));
     let was_peer = state.in_roster(&key);
     if !was_peer {
         state.note_stranger_left(key);

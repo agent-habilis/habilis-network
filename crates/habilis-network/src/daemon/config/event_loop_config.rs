@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use iroh::Endpoint;
 use iroh::protocol::Router;
-use iroh_gossip::GossipTopic;
+use iroh_gossip::{GossipReceiver, GossipSender};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::gossip::event::NodeSink;
@@ -141,7 +141,7 @@ pub(crate) struct TransportSet {
 /// The endpoint the loop runs on, the gossip topic on it, and the accept loop that serves it.
 #[derive(Debug)]
 pub(crate) struct Endpoints {
-    pub(crate) topic: GossipTopic,
+    pub(crate) topic: (GossipSender, GossipReceiver),
     /// The gossip frontend the topic was subscribed on. Held by the
     /// event loop so it can **re-subscribe** after the topic stream
     /// terminally ends (for example when the actor drops the
@@ -226,6 +226,9 @@ pub(crate) struct RuntimeConfig {
     /// [`set_owner_pid`](EventLoopConfig::set_owner_pid). `None` keeps the parent watch.
     #[cfg(feature = "host")]
     pub(crate) owner: Option<Owner>,
+    /// Set by [`set_exit_when_owner_lost`](EventLoopConfig::set_exit_when_owner_lost).
+    #[cfg(feature = "host")]
+    pub(crate) exit_when_owner_lost: bool,
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -254,6 +257,31 @@ impl EventLoopConfig {
         let keys = self.mesh.keys.clone();
         self.mesh.keys = super::super::setup::bind_keys_to_owner(keys, Some(owner.start()));
         Ok(self)
+    }
+
+    /// End the process when the owner of [`set_owner_pid`](Self::set_owner_pid) is gone and the
+    /// daemon still runs [`owner_exit_grace`](habilis_network_util::tuning::Tuning::owner_exit_grace)
+    /// later, for example because its runtime is stuck. The state file goes first, and no `Left` is
+    /// sent. Only a program that owns its process calls this: the CLI daemon. It does nothing
+    /// without an owner, and nothing for an in-process driver.
+    ///
+    /// # Examples
+    ///
+    /// The CLI daemon of an owner asks for it. The doc test compiles it but does not run it.
+    ///
+    /// ```no_run
+    /// use habilis_network::runtime::{EventLoopConfig, OwnerPidError};
+    ///
+    /// # fn demo(config: EventLoopConfig, owner: u32) -> Result<(), OwnerPidError> {
+    /// let _config = config.set_owner_pid(owner)?.set_exit_when_owner_lost();
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "host")]
+    #[must_use]
+    pub fn set_exit_when_owner_lost(mut self) -> Self {
+        self.runtime.exit_when_owner_lost = true;
+        self
     }
 
     /// The member key that this node shows on this mesh, before the loop starts: the key that its

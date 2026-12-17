@@ -12,6 +12,9 @@ pub mod bounded_queue;
 pub mod clock;
 pub mod consts;
 pub mod cooldown;
+/// The signals that ask a program to end, for each program with a graceful end.
+#[cfg(all(unix, feature = "host"))]
+pub mod end_signals;
 #[cfg(feature = "async-io")]
 pub mod line_read;
 pub mod log_config;

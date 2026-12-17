@@ -7,6 +7,7 @@ use crate::transport::{PathGate, PayloadPath};
 #[cfg(feature = "host")]
 use std::collections::HashSet;
 
+use crate::testing;
 use crate::transport::webrtc;
 #[cfg(feature = "host")]
 use iroh::address_lookup::memory;
@@ -827,9 +828,7 @@ fn a_holder_of_our_identity_that_serves_no_alpn_yet_is_not_a_foreign_mesh() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let holder = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),
@@ -892,9 +891,7 @@ fn a_refusal_from_a_listener_of_our_identity_is_not_a_foreign_mesh() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let listener = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),
@@ -952,9 +949,7 @@ fn a_router_that_carries_no_unicast_completes_a_nudge() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let beacon = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),

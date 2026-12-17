@@ -1,6 +1,7 @@
 //! The offer round: sends one offer and waits for its answer.
 
-use super::{dial_signal, nudge_acceptor};
+use super::dial_signal::offer_session;
+use super::nudge_acceptor;
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::transport::admission::AdmissionGuard;
 
@@ -67,7 +68,7 @@ pub(crate) fn spawn_offer_round(
         let _guard = guard;
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
-        if let Err(error) = Box::pin(dial_signal(&endpoint, &book, address, &handle, ice)).await {
+        if let Err(error) = Box::pin(offer_session(&endpoint, &book, address, &handle, ice)).await {
             if matches!(error, EndpointError::CapRefused { .. }) {
                 admission.note_refused(peer);
             }

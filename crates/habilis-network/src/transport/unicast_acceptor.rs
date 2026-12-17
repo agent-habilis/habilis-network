@@ -524,10 +524,14 @@ mod tests {
                 let connection = connection.clone();
                 task::spawn(async move { send_by_hand(&connection, b"frame").await })
             };
-            // Real I/O carries the frame to the acceptor: yield until it lands.
-            while frames.try_recv().is_err() {
-                task::yield_now().await;
-            }
+            // Real I/O carries the frame to the acceptor, on QUIC timers that a paused clock
+            // does not fire while a task is busy: wait for the frame in real time.
+            tokio_time::resume();
+            tokio_time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("the frame did not arrive")
+                .expect("the acceptor is gone");
+            tokio_time::pause();
 
             advance_secs(5).await;
             assert!(

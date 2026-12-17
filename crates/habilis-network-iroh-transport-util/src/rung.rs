@@ -11,6 +11,27 @@ use std::sync::atomic;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::Ordering;
 use std::{iter, net};
+
+/// What a selector reads of a path. iroh builds a [`PathSelectionData`] only inside itself, so the
+/// rules take this view, and a test gives its own paths.
+pub trait Candidate {
+    /// The network path of this candidate.
+    fn network_path(&self) -> &FourTuple;
+
+    /// The round-trip time, or `None` for a path with no stats yet.
+    fn rtt(&self) -> Option<Duration>;
+}
+
+impl Candidate for PathSelectionData<'_> {
+    fn network_path(&self) -> &FourTuple {
+        Self::network_path(self)
+    }
+
+    fn rtt(&self) -> Option<Duration> {
+        self.stats().map(|stats| stats.rtt)
+    }
+}
+
 /// The RTT that another path of a rung must beat the current path by before the selection moves to it. It is
 /// the value of `RTT_SWITCHING_MIN` in the default selector of iroh (`BiasedRttPathSelector`, in
 /// `iroh/src/socket/biased_rtt_path_selector.rs`), which keeps that constant private.
@@ -43,12 +64,10 @@ const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 /// # }
 /// ```
 #[must_use]
-pub fn best_of<'a, Paths>(
-    current: Option<&FourTuple>,
-    iter: Paths,
-) -> Option<&'a PathSelectionData<'a>>
+pub fn best_of<'a, Path, Paths>(current: Option<&FourTuple>, iter: Paths) -> Option<&'a Path>
 where
-    Paths: Iterator<Item = &'a PathSelectionData<'a>> + Clone,
+    Path: Candidate + 'a,
+    Paths: Iterator<Item = &'a Path> + Clone,
 {
     let best = lowest_rtt(iter.clone())?;
     // One network path can be listed more than once: the current path is read at its best instance.
@@ -61,20 +80,17 @@ where
 }
 
 /// The lowest-RTT path in `iter`, or its first path when none has stats.
-fn lowest_rtt<'a>(
-    iter: impl Iterator<Item = &'a PathSelectionData<'a>>,
-) -> Option<&'a PathSelectionData<'a>> {
-    let mut best: Option<(&PathSelectionData<'_>, Duration)> = None;
-    let mut fallback: Option<&PathSelectionData<'_>> = None;
+fn lowest_rtt<'a, Path: Candidate + 'a>(iter: impl Iterator<Item = &'a Path>) -> Option<&'a Path> {
+    let mut best: Option<(&Path, Duration)> = None;
+    let mut fallback: Option<&Path> = None;
     for path in iter {
         if fallback.is_none() {
             fallback = Some(path);
         }
-        if let Some(stats) = path.stats() {
-            let rtt = stats.rtt;
-            if best.is_none_or(|(_, known)| rtt < known) {
-                best = Some((path, rtt));
-            }
+        if let Some(rtt) = path.rtt()
+            && best.is_none_or(|(_, known)| rtt < known)
+        {
+            best = Some((path, rtt));
         }
     }
     best.map(|(path, _)| path).or(fallback)
@@ -82,11 +98,11 @@ fn lowest_rtt<'a>(
 
 /// Whether the current path `kept` stays selected against `best`: it has no stats yet, or `best` is not faster than it by
 /// `RTT_SWITCHING_MIN`.
-fn stays(kept: &PathSelectionData<'_>, best: &PathSelectionData<'_>) -> bool {
-    let (Some(kept_stats), Some(best_stats)) = (kept.stats(), best.stats()) else {
+fn stays<Path: Candidate>(kept: &Path, best: &Path) -> bool {
+    let (Some(kept_rtt), Some(best_rtt)) = (kept.rtt(), best.rtt()) else {
         return true;
     };
-    kept_stats.rtt < best_stats.rtt + RTT_SWITCHING_MIN
+    kept_rtt < best_rtt + RTT_SWITCHING_MIN
 }
 
 /// One rung of the path ladder, best first: a direct IP path, then `WebRTC`, then
@@ -148,7 +164,7 @@ impl Rung {
 /// # }
 /// ```
 #[must_use]
-pub fn rung_of(path: &PathSelectionData<'_>, custom: impl Fn(u64) -> Rung) -> Rung {
+pub fn rung_of<Path: Candidate>(path: &Path, custom: impl Fn(u64) -> Rung) -> Rung {
     match path.network_path().remote() {
         Addr::Ip(_) => Rung::Ip,
         Addr::Relay(..) => Rung::Relay,
@@ -230,15 +246,13 @@ pub fn expected_rung(
 /// # }
 /// ```
 #[must_use]
-pub fn climb<'a>(
+pub fn climb<'a, Path: Candidate>(
     current: Option<&FourTuple>,
-    paths: &'a [PathSelectionData<'a>],
+    paths: &'a [Path],
     custom: impl Fn(u64) -> Rung,
-    usable: impl Fn(Rung, &PathSelectionData<'_>) -> bool,
-) -> Option<&'a PathSelectionData<'a>> {
-    let usable_on = |rung: Rung, path: &PathSelectionData<'_>| {
-        rung_of(path, &custom) == rung && usable(rung, path)
-    };
+    usable: impl Fn(Rung, &Path) -> bool,
+) -> Option<&'a Path> {
+    let usable_on = |rung: Rung, path: &Path| rung_of(path, &custom) == rung && usable(rung, path);
     let rung = expected_rung(
         |_| true,
         |rung| paths.iter().any(|path| usable_on(rung, path)),
@@ -261,7 +275,7 @@ pub fn climb<'a>(
 /// # }
 /// ```
 #[must_use]
-pub fn ip_remote(path: &PathSelectionData<'_>) -> Option<net::SocketAddr> {
+pub fn ip_remote<Path: Candidate>(path: &Path) -> Option<net::SocketAddr> {
     match path.network_path().remote() {
         Addr::Ip(remote) => Some(remote),
         Addr::Relay(..) | Addr::Custom(_) => None,
@@ -313,7 +327,7 @@ pub fn remote_id_of(address: &Addr) -> Option<iroh::EndpointId> {
 /// # }
 /// ```
 #[must_use]
-pub fn remote_id(path: &PathSelectionData<'_>) -> Option<iroh::EndpointId> {
+pub fn remote_id<Path: Candidate>(path: &Path) -> Option<iroh::EndpointId> {
     remote_id_of(&path.network_path().remote())
 }
 
@@ -333,7 +347,7 @@ pub fn remote_id(path: &PathSelectionData<'_>) -> Option<iroh::EndpointId> {
 /// # }
 /// ```
 #[must_use]
-pub fn blocked(local: iroh::EndpointId, rung: Rung, path: &PathSelectionData<'_>) -> bool {
+pub fn blocked<Path: Candidate>(local: iroh::EndpointId, rung: Rung, path: &Path) -> bool {
     is_blocked_to(local, rung, ip_remote(path), remote_id(path))
 }
 
@@ -664,19 +678,13 @@ pub fn split_segments(contents: &[u8], segment_size: Option<usize>) -> impl Iter
 
 #[cfg(test)]
 mod tests {
-    // TODO(pure): the gated tests leave these helpers and imports unused.
-    #![allow(
-        dead_code,
-        unused_imports,
-        reason = "TODO(pure): the gated tests used them"
-    )]
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use iroh::endpoint::PathStats;
-    use iroh::endpoint::transports::{Addr, FourTuple, PathSelectionData};
+    use iroh::endpoint::transports::{Addr, FourTuple};
 
-    use super::{best_of, climb, custom_rung};
+    use super::{Candidate, best_of, climb, custom_rung};
+    use crate::test_path::TestPath;
 
     /// An IP path to `port` on the host.
     fn ip(port: u16) -> FourTuple {
@@ -684,29 +692,19 @@ mod tests {
         FourTuple::from_remote(Addr::Ip(remote))
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// The candidate for `tuple` with this RTT; `None` is a path with no stats yet.
-    fn candidate(tuple: &FourTuple, rtt_ms: Option<u64>) -> PathSelectionData<'_> {
-        let stats = rtt_ms.map(|rtt| {
-            // PathStats is non-exhaustive: build it from the default.
-            let mut stats = PathStats::default();
-            stats.rtt = Duration::from_millis(rtt);
-            stats
-        });
-        PathSelectionData::for_test(tuple, stats)
+    fn candidate(tuple: &FourTuple, rtt_ms: Option<u64>) -> TestPath<'_> {
+        TestPath {
+            tuple,
+            rtt: rtt_ms.map(Duration::from_millis),
+        }
     }
 
     /// The selected tuple of `paths`, given the current one.
-    fn chosen<'a>(
-        current: Option<&FourTuple>,
-        paths: &'a [PathSelectionData<'a>],
-    ) -> Option<&'a FourTuple> {
-        best_of(current, paths.iter()).map(PathSelectionData::network_path)
+    fn chosen<'a>(current: Option<&FourTuple>, paths: &'a [TestPath<'a>]) -> Option<&'a FourTuple> {
+        best_of(current, paths.iter()).map(Candidate::network_path)
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// The current path stays while no other path of its rung is faster by the threshold: 2 paths of one host
     /// differ by a millisecond of noise, and a flip closes the path that was just opened.
     #[test]
@@ -724,8 +722,6 @@ mod tests {
         );
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// One network path can appear twice in the list (two connections to the same peer, or two path ids). The
     /// current path is read at its best instance: the slow one that comes first does not make it lose.
     #[test]
@@ -747,8 +743,6 @@ mod tests {
         );
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// A path that is faster by more than the threshold takes the selection.
     #[test]
     fn a_path_that_is_much_faster_takes_the_selection() {
@@ -761,8 +755,6 @@ mod tests {
         assert_eq!(taken, Some(&fast), "20 ms of gain moves the selection");
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// With no current path in the list, the best path is taken, and the current path that is gone costs nothing.
     #[test]
     fn the_best_path_is_taken_when_the_current_path_is_gone() {
@@ -779,8 +771,6 @@ mod tests {
         );
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// A current path with no stats yet stays: it is the path in use, and it gets measured next.
     #[test]
     fn a_current_path_with_no_stats_stays() {
@@ -793,8 +783,6 @@ mod tests {
         assert_eq!(kept, Some(&fresh), "an unmeasured current path is kept");
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// The bug: 3 IP paths to one host, whose RTTs move by 1 ms from one event to the next, over 50 events. The
     /// selection is made once and changes 0 times after that. (The old rule changed it at almost each event.)
     #[test]
@@ -805,7 +793,7 @@ mod tests {
         let mut changes = 0_u32;
 
         for event in 0..50_u64 {
-            let paths: Vec<PathSelectionData<'_>> = tuples
+            let paths: Vec<TestPath<'_>> = tuples
                 .iter()
                 .zip(0_u64..)
                 .map(|(tuple, index)| candidate(tuple, Some(10 + (event + index) % 3)))
@@ -823,8 +811,6 @@ mod tests {
         );
     }
 
-    // TODO(pure): needs `PathSelectionData::for_test`, which pure iroh does not have.
-    #[cfg(any())]
     /// The hysteresis is inside a rung. A connection that is on the relay (a lower rung) climbs at once to a
     /// path of a higher rung: the current path is not in that rung, so it holds nothing.
     #[test]
@@ -841,7 +827,7 @@ mod tests {
         let climbed = climb(Some(&relay), &paths, custom_rung, |_, _| true);
 
         assert_eq!(
-            climbed.map(PathSelectionData::network_path),
+            climbed.map(Candidate::network_path),
             Some(&direct),
             "a direct path beats the relay whatever the RTT"
         );

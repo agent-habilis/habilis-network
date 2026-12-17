@@ -39,6 +39,7 @@ pub(crate) mod ice_profile;
 pub(crate) mod lane_needs;
 pub(crate) mod negotiate_session;
 pub(crate) mod nudge_acceptor;
+pub(crate) mod nudge_gate;
 pub(crate) mod offer;
 pub(crate) mod rendezvous;
 pub(crate) mod retry;
@@ -96,7 +97,7 @@ mod tests {
     use crate::util::tuning::MAX_CONNECTIONS;
     use habilis_network_iroh_webrtc_transport::{MAX_ENVELOPE_BYTES, WebRtcHandle};
     use iroh::address_lookup::memory::MemoryLookup;
-    use iroh::endpoint::Connection;
+    use iroh::endpoint::{BeforeConnectOutcome, Connection, EndpointHooks};
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh::{Endpoint, EndpointAddr, EndpointId};
 
@@ -114,8 +115,10 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use std::mem;
     use std::net::{Ipv4Addr, Ipv4Addr as std_Ipv4Addr, SocketAddr, UdpSocket};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant as std_Instant;
-    use tokio::sync::mpsc;
+    use tokio::sync::{Semaphore, mpsc};
     use tokio::time;
     fn relay_addr() -> iroh::TransportAddr {
         iroh::TransportAddr::Relay("https://relay.example".parse().expect("a relay url"))
@@ -1252,6 +1255,48 @@ mod tests {
         );
     }
 
+    /// The nudge of `dial_signal` runs in the background and holds the endpoint. A close that
+    /// comes at once must not wait for it, and the log guard rejects a warning from it.
+    #[test]
+    fn a_close_right_after_dial_signal_does_not_wait_for_the_nudge() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for peer_is_lost in [false, true] {
+                    let (server, server_hub) = endpoint_with_lookup().await;
+                    let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                    let router = serve(&server, &server_hub, &admission);
+                    let (client, client_hub) = endpoint_with_lookup().await;
+                    Box::pin(dial_signal(
+                        &client,
+                        &lookup::address_book(&client),
+                        server.addr(),
+                        &client_hub,
+                        IceProfile { host_only: true },
+                    ))
+                    .await
+                    .expect("the signal round must attach a session");
+                    if peer_is_lost {
+                        router.shutdown().await.expect("shutdown");
+                        server.close().await;
+                    }
+
+                    let start = time::Instant::now();
+                    client.close().await;
+                    let taken = start.elapsed();
+                    eprintln!("close after dial_signal, peer lost: {peer_is_lost}: {taken:?}");
+                    assert!(taken < Duration::from_secs(2), "close took {taken:?}");
+
+                    if !peer_is_lost {
+                        router.shutdown().await.expect("shutdown");
+                        server.close().await;
+                    }
+                }
+            },
+        );
+    }
+
     /// A relayed connection still open when the session attaches, which is
     /// what the beacon's accept gate does to a graft for up to its deadline:
     /// iroh then holds a selected relay path to the remote and consults no
@@ -1320,16 +1365,20 @@ mod tests {
                     .connect(relay_addr.clone(), HOLD_ALPN)
                     .await
                     .expect("a relayed connection before any session");
-                dial_signal::dial_signal_with(
+                // The public function: the caller dials no nudge of its own.
+                Box::pin(dial_signal(
                     &client,
                     &lookup::address_book(&client),
                     relay_addr,
                     &client_hub,
-                    quick(),
                     IceProfile { host_only: true },
-                )
+                ))
                 .await
                 .expect("the signal round must attach a session");
+                assert!(
+                    super::super::payload_path::wait_direct(&held, Duration::from_secs(10)).await,
+                    "the connection that was open before the session stays on the relay"
+                );
 
                 let connection: Connection = time::timeout(
                     Duration::from_secs(10),
@@ -2306,6 +2355,166 @@ mod tests {
                 Box::pin(dials_at_the_attach(super::offer::Offer::Lane)).await;
             },
         );
+    }
+
+    /// The offer pass runs for each `PeerInfo` of a peer, and a pair whose path does not open
+    /// reads as the relay each time. 1 dial runs for it, not 1 for each pass. A session that
+    /// attaches meanwhile still gets its own dial.
+    #[test]
+    fn the_offer_pass_runs_1_nudge_dial_to_a_peer_at_a_time() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async { Box::pin(one_nudge_dial_at_a_time()).await },
+        );
+    }
+
+    /// Counts the nudge dials of its endpoint, and holds them while `held` is set.
+    #[derive(Debug, Clone)]
+    struct HoldNudges {
+        dials: Arc<AtomicUsize>,
+        held: Arc<AtomicBool>,
+        release: Arc<Semaphore>,
+    }
+
+    impl EndpointHooks for HoldNudges {
+        async fn before_connect(
+            &self,
+            _remote_addr: &EndpointAddr,
+            alpn: &[u8],
+        ) -> BeforeConnectOutcome {
+            if alpn == NUDGE_ALPN {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                if self.held.load(Ordering::SeqCst) {
+                    drop(self.release.acquire().await.expect("never closed"));
+                }
+            }
+            BeforeConnectOutcome::Accept
+        }
+    }
+
+    async fn one_nudge_dial_at_a_time() {
+        use crate::daemon::state::DirectState;
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let (server, server_hub) = endpoint_with_lookup().await;
+        let signal = WebRtcSignalAcceptor::new(
+            server_hub.clone(),
+            server.clone(),
+            lookup::address_book(&server),
+            server.id(),
+            SignalAdmission::new(MAX_CONNECTIONS),
+            IceProfile { host_only: true },
+        );
+        let router = Router::builder(server.clone())
+            .accept(NUDGE_ALPN, NudgeAcceptor)
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
+            .spawn();
+
+        let hook = HoldNudges {
+            dials: Arc::new(AtomicUsize::new(0)),
+            held: Arc::new(AtomicBool::new(false)),
+            release: Arc::new(Semaphore::new(0)),
+        };
+        let key = SecretKey::generate();
+        let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
+        let endpoint: Endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::Disabled)
+            .add_custom_transport(handle.transport())
+            .hooks(hook.clone())
+            .bind()
+            .await
+            .expect("bind loopback endpoint");
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey: identity.author_key(),
+            max_connections: 16,
+            rendezvous_id: testing::endpoint_id(9),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle.clone());
+        state.local_udp_transport = UdpTransport::Present;
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        state
+            .peer_endpoints
+            .insert(testing::nick("bob"), server.addr());
+        let bob = server.id();
+
+        state.want_lane_session(bob, clock::Instant::now());
+        state.direct.insert(bob, DirectState::RelayOnly);
+        state.path_kinds.insert(bob, PathKind::Relay);
+        state.unicast_pool.note_dial_failure(bob).await;
+        retry::retry_sessions(&mut state, &context);
+        assert!(
+            until(|| handle.has_session(&bob) && hook.dials.load(Ordering::SeqCst) == 1).await,
+            "the session attaches and the side that offered dials"
+        );
+
+        // The session is up, and a connection still reads as the relay.
+        state.direct.insert(bob, DirectState::Direct);
+        state.path_kinds.insert(bob, PathKind::Relay);
+        hook.held.store(true, Ordering::SeqCst);
+        for _ in 0..5 {
+            negotiate_session::negotiate_session(&mut state, &context, bob, server.addr());
+        }
+        // A fixed wait can only be too short for a 2nd dial to show: it never fails wrongly.
+        time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            hook.dials.load(Ordering::SeqCst),
+            2,
+            "5 passes start 1 dial"
+        );
+
+        // A new session while that dial still runs.
+        assert!(handle.detach(&bob), "the offerer lets go");
+        assert!(server_hub.detach(&endpoint.id()), "the answerer lets go");
+        state.webrtc_admission.forget_pace(bob);
+        state.direct.insert(bob, DirectState::RelayOnly);
+        assert!(
+            until(|| {
+                negotiate_session::negotiate_session(&mut state, &context, bob, server.addr());
+                hook.dials.load(Ordering::SeqCst) == 3
+            })
+            .await,
+            "the attach of the new session dials, whatever still runs"
+        );
+
+        // The held dial ends, and the next pass dials again.
+        hook.held.store(false, Ordering::SeqCst);
+        hook.release.add_permits(16);
+        assert!(
+            until(|| {
+                state.direct.insert(bob, DirectState::Direct);
+                negotiate_session::negotiate_session(&mut state, &context, bob, server.addr());
+                hook.dials.load(Ordering::SeqCst) > 3
+            })
+            .await,
+            "the peer is free after its dial"
+        );
+
+        router.shutdown().await.expect("shutdown");
+        server.close().await;
+        endpoint.close().await;
     }
 
     async fn dials_at_the_attach(offer: super::offer::Offer) {

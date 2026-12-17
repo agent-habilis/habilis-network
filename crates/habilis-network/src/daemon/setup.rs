@@ -593,7 +593,7 @@ struct Assembled {
     endpoint: Endpoint,
     router: iroh_Router,
     gossip: net::Gossip,
-    topic: api::GossipTopic,
+    topic: (api::GossipSender, api::GossipReceiver),
     rdv: RendezvousParams,
     cohost: CoHostPolicy,
     /// The raw mesh password (passworded mesh) — retained so the daemon can
@@ -1794,6 +1794,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             driver: DriverMode::Cli,
             #[cfg(feature = "host")]
             owner: None,
+            #[cfg(feature = "host")]
+            exit_when_owner_lost: false,
         },
     })
 }

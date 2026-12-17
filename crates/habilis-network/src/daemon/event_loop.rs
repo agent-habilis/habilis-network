@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
-use iroh_gossip::{Error as ApiError, Event, GossipReceiver, GossipTopic};
+use iroh_gossip::{Error as ApiError, Event, GossipReceiver, GossipSender};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[cfg(feature = "host")]
@@ -68,13 +68,15 @@ use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RuntimeConfig, TransportSet,
 };
 use super::handler_ctx::HandlerCtx;
-use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
+use super::heal::{
+    GossipLink, ResubscribeEnv, apply_rung_change, relink_after_lag, resubscribe_tick, run_heal,
+};
 use super::node::SignalHandling;
-#[cfg(feature = "host")]
-use super::shutdown;
-use super::shutdown::{OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit};
+use super::shutdown::{
+    OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, ending, never_quit,
+};
 use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
-use super::timers;
+use super::{shutdown, timers};
 use crate::daemon::setup::LiveCount;
 use crate::protocol::Channel;
 use ctx_parts::CtxParts;
@@ -144,7 +146,7 @@ async fn run_checked<Driver: NodeDriver>(
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
     let (named_path, owned, _daemon_lock) = claim_host(&mut runtime, &mesh, owned).await?;
-    let (quit_rx, owned) = take_quit_channel(&runtime, exit_on_quit, owned).await?;
+    let (quit_rx, _run_guard, owned) = take_quit_channel(&runtime, exit_on_quit, owned).await?;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
     #[cfg(not(feature = "host"))]
@@ -351,13 +353,16 @@ fn control_socket<Ipc>(
 /// The run takes its quit channel before it writes the state file: a signal that came before the
 /// handlers would end the process with the default action and leave the file.
 #[cfg(feature = "host")]
-fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+fn quit_channel(
+    runtime: &RuntimeConfig,
+    exit_on_quit: bool,
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard)> {
     use anyhow::Context as _;
     if signal_handling(&runtime.driver) == SignalHandling::Handle {
-        shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner)
+        shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner, runtime.exit_when_owner_lost)
             .context("the termination signal handlers could not be registered")
     } else {
-        Ok(never_quit())
+        Ok((never_quit(), None))
     }
 }
 
@@ -366,9 +371,12 @@ fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Rec
     clippy::unnecessary_wraps,
     reason = "the same signature as the version for a target with signals, so the caller is one call"
 )]
-fn quit_channel(runtime: &RuntimeConfig, _exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+fn quit_channel(
+    runtime: &RuntimeConfig,
+    _exit_on_quit: bool,
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard)> {
     let _ = signal_handling(&runtime.driver);
-    Ok(never_quit())
+    Ok((never_quit(), None))
 }
 
 /// The quit channel of the run and the endpoints that it owns. A failed registration closes those
@@ -377,9 +385,9 @@ async fn take_quit_channel(
     runtime: &RuntimeConfig,
     exit_on_quit: bool,
     owned: OwnedEndpoints,
-) -> Result<(mpsc::Receiver<()>, OwnedEndpoints)> {
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard, OwnedEndpoints)> {
     match quit_channel(runtime, exit_on_quit) {
-        Ok(quit_rx) => Ok((quit_rx, owned)),
+        Ok((quit_rx, run_guard)) => Ok((quit_rx, run_guard, owned)),
         Err(error) => {
             owned.close().await;
             Err(error)
@@ -433,6 +441,10 @@ fn host_state_file<Driver: NodeDriver>(
             exit_on_quit.then(|| setup::default_state_path(base, &mesh.mesh, &mesh.author))
         })
         .map(|path| {
+            if exit_on_quit {
+                // A process runs 1 CLI daemon, so there is no second path to keep.
+                let _ = shutdown::STATE_FILE_OF_PROCESS.set(path.clone());
+            }
             let owner_pid = runtime.owner.map(shutdown::Owner::pid);
             let pubkey = mesh.keys.session.author_key();
             let file = StateFile::new(path, &mesh.mesh, &mesh.author, &mesh.name, &pubkey)
@@ -683,9 +695,9 @@ async fn start_rendezvous(
 /// the gossip actor.
 fn join_gossip(
     state: &mut EventLoopState,
-    topic: GossipTopic,
+    topic: (GossipSender, GossipReceiver),
 ) -> (MeshSender, gossip::split::MeshReceiver<GossipReceiver>) {
-    let (gossip_sender, receiver) = topic.split();
+    let (gossip_sender, receiver) = topic;
     let receiver = gossip::split::spawn_split(receiver);
 
     let sender = MeshSender::new(gossip_sender).counting(state.idle.wire_out.clone());
@@ -1046,6 +1058,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
     /// run asked for it. An error ends the run as it returns.
     async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+        ending("the beacon and the endpoints");
         release_rendezvous(
             &mut self.rendezvous,
             &mut self.rival_probe,
@@ -1056,7 +1069,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.owned,
         )
         .await;
+        ending("a shed beacon");
         super::cohost_arm::wait_for_shed_close(&mut self.state).await;
+        ending("the probe endpoints");
         super::cohost_arm::wait_for_prober_closes(self.prober_closes).await;
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
@@ -1412,6 +1427,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.pending_bind,
             )
             .await;
+            // After `run_heal`, which takes down what the last new subscription did not name.
+            relink_after_lag(
+                &ResubscribeEnv {
+                    gossip: &self.gossip,
+                    params: &self.rendezvous_params,
+                    parts: &self.parts,
+                },
+                &mut self.state,
+                &mut self.app,
+                GossipLink {
+                    sender: &mut self.sender,
+                    receiver: &mut self.receiver,
+                    attempts: &mut self.resubscribe_attempts,
+                },
+            )
+            .await;
         } else {
             // Stream ended: resubscribe instead of healing a dead topic
             // (see `resubscribe_tick`); the beacon keeps the mesh joinable.
@@ -1760,7 +1791,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// A CLI quit. The result says whether the process exits once the beacon is released.
     async fn quit(&mut self) -> bool {
         let context = self.parts.handler_ctx(&self.sender);
-        announce_departure(
+        let exits = announce_departure(
             &mut self.state,
             &mut self.app,
             &context,
@@ -1770,7 +1801,12 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 exit_on_quit: self.exit_on_quit,
             },
         )
-        .await
+        .await;
+        #[cfg(feature = "host")]
+        if exits {
+            shutdown::limit_exit(self.owned_files.clone());
+        }
+        exits
     }
 }
 

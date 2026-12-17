@@ -120,7 +120,9 @@ fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
         run_child(&PathBuf::from(dir));
         return;
     }
-    let dir = env::temp_dir().join(format!("habilis-signal-at-state-file-{}", process::id()));
+    // Not `temp_dir`: on macOS its path is so long that the IPC socket below it passes the 104 bytes
+    // of a socket name.
+    let dir = PathBuf::from("/tmp").join(format!("hn-signal-{}", process::id()));
     private_dir(&dir);
     let mut command = Command::new(env::current_exe().expect("the test binary"));
     command

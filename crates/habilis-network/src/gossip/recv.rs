@@ -7,6 +7,7 @@
 //! `lifecycle::observe` and dispatches by kind.
 
 use crate::daemon::state::{Arrival, FrameShape, RendezvousFlag, Standing};
+use std::mem;
 use std::ops::ControlFlow;
 
 use bytes::Bytes;
@@ -21,8 +22,10 @@ use crate::protocol::{
     AuthorKey, Channel, MeshId, Message, MessageKind, Nickname, PresenceSubtype,
 };
 use crate::util::clock::Instant;
+use crate::util::tuning::MESH_TOPIC_EVENTS_CAP;
 use crate::{chunk_fetch, lifecycle, lookup};
 use habilis_network_doc::SliceIngest;
+use n0_future::task as n0future_task;
 // The timer-driver clock the ping round's deadlines are kept in — distinct from
 // `clock::Instant` off wasm32. See `daemon::state`.
 use n0_future::time::Instant as TokioInstant;
@@ -75,6 +78,10 @@ pub(crate) async fn handle_gossip_event(
     match event {
         Some(Ok(Event::Received(received))) => {
             ingest(received.content, state, app, context).await;
+        }
+        // A link that a new subscription names again is not a new link.
+        Some(Ok(Event::NeighborUp(node_id))) if state.unconfirmed_links.remove(&node_id) => {
+            tracing::debug!(target: "habilis_network::gossip", endpoint_id = %node_id, "gossip link confirmed");
         }
         Some(Ok(Event::NeighborUp(node_id))) => {
             context.sender.resend_recent().await;
@@ -180,42 +187,19 @@ pub(crate) async fn handle_gossip_event(
                 // links that stayed on the relay.
                 #[cfg(feature = "multihop")]
                 event_loop::linkstate_now(state, context).await;
+                super::heal::release_rendezvous_if_due(state, context).await;
             }
         }
         Some(Ok(Event::NeighborDown(node_id))) => {
-            let is_rendezvous = node_id == context.rendezvous_id;
-            tracing::info!(target: "habilis_network::gossip", local = %context.endpoint.id().fmt_short(), endpoint_id = %node_id, is_rendezvous, "gossip neighbor down");
-            if is_rendezvous {
-                rendezvous_neighbor_down(state, context, node_id);
-            } else {
-                peer_neighbor_down(state, context, node_id).await;
-            }
-            if arms_reclaim(
-                is_rendezvous
-                    && !state.rendezvous_flags.contains(&RendezvousFlag::Released)
-                    && state.rendezvous_wanted(),
-                state.linked_endpoints.len(),
-                !state.rendezvous_flags.contains(&RendezvousFlag::Linked)
-                    && state.rendezvous_wanted(),
-            ) {
-                state.arm_reclaim(Instant::now());
-                tracing::info!(target: "habilis_network::gossip",
-                    reason = if is_rendezvous {
-                        "rendezvous-loss"
-                    } else if state.linked_endpoints.is_empty() {
-                        "last-peer"
-                    } else {
-                        "beaconless"
-                    },
-                    "armed fast reclaim window"
-                );
-            }
+            state.unconfirmed_links.remove(&node_id);
+            neighbor_down(state, context, node_id).await;
         }
         Some(Ok(Event::Lagged)) => {
             // Upstream reports the lag and keeps the subscription open (it
             // does not close it, whatever its docs say): the split counts it
             // on the transport handle, and this arm only tells the user. A
             // terminal `None` is another event, handled below.
+            state.standing.insert(Standing::Lagged);
             context.sink.emit(NodeEvent::Info(
                 "Event stream lagged, some messages may have been missed".to_owned(),
             ));
@@ -248,6 +232,45 @@ pub(crate) async fn handle_gossip_event(
     }
 }
 
+async fn neighbor_down(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    node_id: iroh::EndpointId,
+) {
+    let is_rendezvous = node_id == context.rendezvous_id;
+    tracing::info!(target: "habilis_network::gossip", local = %context.endpoint.id().fmt_short(), endpoint_id = %node_id, is_rendezvous, "gossip neighbor down");
+    if is_rendezvous {
+        rendezvous_neighbor_down(state, context, node_id);
+    } else {
+        peer_neighbor_down(state, context, node_id).await;
+    }
+    if arms_reclaim(
+        is_rendezvous && !state.rendezvous_flags.contains(&RendezvousFlag::Released),
+        state.linked_endpoints.len(),
+        !state.rendezvous_flags.contains(&RendezvousFlag::Linked) && state.rendezvous_wanted(),
+    ) {
+        state.arm_reclaim(Instant::now());
+        tracing::info!(target: "habilis_network::gossip",
+            reason = if is_rendezvous {
+                "rendezvous-loss"
+            } else if state.linked_endpoints.is_empty() {
+                "last-peer"
+            } else {
+                "beaconless"
+            },
+            "armed fast reclaim window"
+        );
+    }
+}
+
+/// Take down the links that the new subscription did not name. A `NeighborUp` that comes later
+/// links the peer again, so a slow one costs work and changes no result.
+pub(crate) async fn drop_unconfirmed_links(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    for node_id in mem::take(&mut state.unconfirmed_links) {
+        neighbor_down(state, context, node_id).await;
+    }
+}
+
 /// The rendezvous neighbour went down. A link we let go of on purpose is no
 /// loss: there is nothing to detach, to offer again, or to re-graft, and the
 /// rule that released it also says when to come back.
@@ -264,8 +287,7 @@ fn rendezvous_neighbor_down(
     // The holder is gone, so the identity is up for arbitration
     // again and any earlier reading of it is spent.
     state.forget_rendezvous_verdict();
-    // TODO(pure): with links enough, the beacon's view dropping this link is normal.
-    if state.rendezvous_flags.contains(&RendezvousFlag::Released) || !state.rendezvous_wanted() {
+    if state.rendezvous_flags.contains(&RendezvousFlag::Released) {
         return;
     }
     // The holder is gone, so a round that is still dialling it is moot, and its slot would refuse
@@ -395,7 +417,11 @@ pub(crate) async fn drain_queued<S>(
 ) {
     use futures_util::FutureExt as _;
     let mut recovered = 0usize;
-    while let Some(Some(item)) = receiver.next().now_or_never() {
+    // Bounded: after a lag the old subscription is still open, and can stay ready for ever.
+    for _ in 0..MESH_TOPIC_EVENTS_CAP {
+        let Some(Some(item)) = receiver.next().now_or_never() else {
+            break;
+        };
         if let Ok(Event::Received(incoming)) = item {
             ingest(incoming.content, state, app, context).await;
             recovered += 1;
@@ -2025,7 +2051,15 @@ async fn handle_peer_info(
     if first_sighting || changed {
         lookup::add_peer_addr(&state.address_book, peer_addr.clone());
         state.unicast_pool.note_addr(&peer_addr);
-        // TODO(pure): no `add_endpoint_addr`, only the address book above has the address.
+        if !peer_addr.addrs.is_empty() {
+            let endpoint = context.endpoint.clone();
+            let address = peer_addr.clone();
+            n0future_task::spawn(async move {
+                if let Err(error) = endpoint.add_endpoint_addr(address).await {
+                    tracing::debug!(target: "habilis_network::gossip", peer = %peer_id.fmt_short(), %error, "the endpoint did not take the peer address");
+                }
+            });
+        }
     }
     // The address of a session that is in the roster with no proof is the warm path that its proof
     // request was waiting for: ask now, and not at its next alive frame, 30 s or more away. The ask comes
@@ -2419,19 +2453,20 @@ mod first_contact_tests {
         dialed
     }
 
-    /// Upstream gossip can only join, and a join to a full view evicts a neighbor. So a node with
-    /// no link joins, and a node with a link leaves the view to gossip.
+    /// The gossip fork has a low priority ask, which evicts nobody: a peer with a full view refuses
+    /// it and keeps its neighbors. So a graft asks from any node, linked or not. A `Join`, which
+    /// evicts a neighbor of a full peer, only comes from a starved node or goes to the rendezvous.
     #[test]
-    fn a_graft_joins_only_from_a_node_with_no_link() {
+    fn a_graft_asks_from_a_linked_node_with_a_low_priority_neighbor() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             for site in [GraftSite::Probe, GraftSite::Lan] {
                 assert!(
                     Box::pin(graft_dials(site, false)).await,
-                    "{site:?}: a lone node joins"
+                    "{site:?}: a lone node asks"
                 );
                 assert!(
-                    !Box::pin(graft_dials(site, true)).await,
-                    "{site:?}: a linked node joins nobody"
+                    Box::pin(graft_dials(site, true)).await,
+                    "{site:?}: a linked node asks with a low priority Neighbor, which evicts nobody"
                 );
             }
         });
@@ -6238,6 +6273,96 @@ mod first_contact_tests {
             theirs.close().await;
             node.endpoint.close().await;
         });
+    }
+
+    /// The address in the first `PeerInfo` of a peer must reach the endpoint, not only
+    /// a lookup: the endpoint reads a lookup at a dial, and a connection that is live
+    /// gets a path only from the call that hands the address over.
+    #[test]
+    fn the_address_of_a_first_peer_info_reaches_the_endpoint() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let peer = iroh::SecretKey::generate().public();
+            let first = iroh::EndpointAddr::new(peer).with_ip_addr(test_ip());
+
+            super::handle_peer_info(&peer_info(&node, &first), &mut state, &context).await;
+
+            assert!(
+                eventually(|| async { node.endpoint.remote_info(peer).await.is_some() }).await,
+                "the first address reaches the endpoint"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A peer that is linked is not asked for its address again, so a change of it
+    /// (a home relay that came late, an interface that changed) reaches us only
+    /// through its `PeerInfo`. The endpoint already knows the peer here, so only the
+    /// change is under test: a relay that the peer gained must be handed over too.
+    #[test]
+    fn a_linked_peers_changed_address_is_applied() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let peer = iroh::SecretKey::generate().public();
+            state.link(peer);
+            let relay: iroh::RelayUrl = "https://relay.example".parse().expect("a relay url");
+            let knows_relay = || async {
+                let info = node.endpoint.remote_info(peer).await;
+                info.is_some_and(|info| {
+                    info.addrs().any(|known| matches!(known.addr(), iroh::TransportAddr::Relay(url) if *url == relay))
+                })
+            };
+            let first = iroh::EndpointAddr::new(peer).with_ip_addr(test_ip());
+            node.endpoint
+                .add_endpoint_addr(first.clone())
+                .await
+                .expect("the endpoint takes the first address");
+            let holder = Identity::generate();
+            super::handle_peer_info(
+                &peer_info_signed_by(&node, &first, &holder),
+                &mut state,
+                &context,
+            )
+            .await;
+            state.names.insert(holder.author_key(), nick("bob"));
+            state.peers.insert(holder.author_key());
+            assert!(!knows_relay().await, "no relay yet");
+
+            let later = first.with_relay_url(relay.clone());
+            super::handle_peer_info(
+                &peer_info_signed_by(&node, &later, &holder),
+                &mut state,
+                &context,
+            )
+            .await;
+
+            assert!(
+                eventually(knows_relay).await,
+                "the relay that a linked peer gained reaches the endpoint"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// Polls `check` until it holds or five seconds pass. The endpoint takes an address
+    /// from a task, so the test waits for the effect and not for a time.
+    async fn eventually<F, Fut>(mut check: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let deadline = std_Instant::now() + Duration::from_secs(5);
+        while std_Instant::now() < deadline {
+            if check().await {
+                return true;
+            }
+            tokio_time::sleep(Duration::from_millis(10)).await;
+        }
+        check().await
     }
 
     /// A dial of a peer reads the book, so the address in its first `PeerInfo` must be there.

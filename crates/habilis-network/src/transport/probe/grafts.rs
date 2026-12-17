@@ -147,12 +147,6 @@ pub(crate) async fn request_graft(
         paced,
         "graft request"
     );
-    // TODO(pure): upstream can only join, and a join to a full view evicts a neighbor, whose
-    // regraft evicts the next one. So only a node with no link asks. Gossip refills a view that
-    // is below half by itself.
-    if peer != context.rendezvous_id && !state.linked_endpoints.is_empty() {
-        return Ok(());
-    }
     match request {
         GraftRequest::Join => context.sender.join_peers(vec![peer]).await,
         GraftRequest::Neighbor => context.sender.neighbor_peers(vec![peer]).await,

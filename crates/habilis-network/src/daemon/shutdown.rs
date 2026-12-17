@@ -4,9 +4,16 @@
 //! once, on the way out, and it was the largest block of the file that never
 //! touched a tick.
 
-#[cfg(feature = "host")]
-use std::io;
 use std::mem;
+#[cfg(feature = "host")]
+use std::path::PathBuf;
+#[cfg(all(unix, feature = "host"))]
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Mutex, PoisonError, mpsc as std_mpsc};
+#[cfg(feature = "host")]
+use std::thread;
+#[cfg(feature = "host")]
+use std::{fs, io, sync::OnceLock};
 #[cfg(all(feature = "host", not(unix)))]
 use tokio::signal;
 
@@ -18,7 +25,7 @@ mod owner;
 mod owner_pid_error;
 mod quit_params;
 
-#[cfg(all(unix, feature = "host"))]
+#[cfg(feature = "host")]
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -33,6 +40,8 @@ use crate::gossip::{MergeCtx, send_tombstones};
 use crate::protocol::Message;
 use crate::util::tuning;
 
+#[cfg(all(unix, feature = "host"))]
+use crate::util::end_signals::EndSignals;
 #[cfg(feature = "host")]
 use crate::util::process;
 #[cfg(feature = "host")]
@@ -40,9 +49,6 @@ use crate::util::process_start::ProcessStart;
 use n0_future::time as n0future_time;
 #[cfg(feature = "host")]
 use std::process as std_process;
-#[cfg(feature = "host")]
-#[cfg(unix)]
-use tokio::signal::unix;
 
 pub(super) use owned_endpoints::OwnedEndpoints;
 pub(super) use owned_files::OwnedFiles;
@@ -117,6 +123,54 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
     shutdown(state, app, context, &quit).await;
     quit.exit_on_quit && !cfg!(feature = "dhat-heap")
 }
+/// The state file of the CLI daemon of this process, for the exit that skips the leave.
+#[cfg(feature = "host")]
+pub(super) static STATE_FILE_OF_PROCESS: OnceLock<PathBuf> = OnceLock::new();
+
+/// Ends the process with no leave. The state file goes first, so that the statusline does not show
+/// a daemon that is gone.
+#[cfg(feature = "host")]
+fn exit_now(code: i32) -> ! {
+    if let Some(path) = STATE_FILE_OF_PROCESS.get() {
+        // A file that is already gone is what this wants, and there is no time for another try.
+        let _ = fs::remove_file(path);
+    }
+    std_process::exit(code)
+}
+
+/// A CLI daemon ends at most this long after its `Left`, whatever its closes do.
+#[cfg(feature = "host")]
+const EXIT_AFTER_LEFT: Duration = Duration::from_secs(5);
+
+/// What the end of the daemon waits for now, for the line of [`limit_exit`].
+static ENDING: Mutex<&str> = Mutex::new("the loop of the daemon");
+
+pub(super) fn ending(part: &'static str) {
+    *ENDING.lock().unwrap_or_else(PoisonError::into_inner) = part;
+}
+
+/// Starts the limit on the end of the CLI daemon. Call it when the `Left` is out and its propagation
+/// wait is over. A thread, so that a close that blocks a runtime thread cannot stop the limit.
+#[cfg(feature = "host")]
+pub(super) fn limit_exit(files: OwnedFiles) {
+    let rest = EXIT_AFTER_LEFT.saturating_sub(tuning::LEFT_PROPAGATION);
+    let limit = thread::Builder::new().name("habilis-exit-limit".to_owned());
+    let spawned = limit.spawn(move || {
+        thread::sleep(rest);
+        let waiting_for = *ENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        tracing::warn!(
+            target: "habilis_network::lifecycle",
+            waiting_for,
+            "the daemon did not end within 5 s of its Left; it ends now"
+        );
+        files.remove();
+        exit_now(0)
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(target: "habilis_network::lifecycle", %error, "the end of the daemon has no limit");
+    }
+}
+
 /// Spawn ctrl-c (all platforms) plus SIGTERM/SIGHUP/SIGQUIT (unix)
 /// listener tasks feeding a single internal quit channel.
 /// `tokio::signal::ctrl_c()` inside a `select!` branch doesn't reliably
@@ -130,6 +184,10 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
 /// the default action terminated the daemon without cleanup, stranding a
 /// ghost pill on the statusline. Only SIGKILL stays uncatchable.
 ///
+/// A signal that the process ignores at start stays ignored, so `nohup` keeps its meaning.
+///
+/// In the CLI daemon a second signal other than SIGHUP ends the process at once, with 128 plus its number: the leave can wait on a peer or an app, and the user asked twice.
+///
 /// On unix every handler is registered before this returns, not when its task first runs: a
 /// signal that comes before the registration takes the default action, which ends the process
 /// and leaves the state file.
@@ -140,38 +198,55 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
 pub(super) fn spawn_quit_signal_tasks(
     exit_on_quit: bool,
     owner: Option<Owner>,
-) -> io::Result<mpsc::Receiver<()>> {
+    exit_when_owner_lost: bool,
+) -> io::Result<(mpsc::Receiver<()>, RunGuard)> {
     let (quit_tx, quit_rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel(1);
     #[cfg(not(unix))]
     {
         let ctrl_c_tx = quit_tx.clone();
         tokio::spawn(async move {
-            let _ = signal::ctrl_c().await;
-            let _ = ctrl_c_tx.send(()).await;
+            let mut asked = false;
+            while signal::ctrl_c().await.is_ok() {
+                if asked && exit_on_quit {
+                    exit_now(130);
+                }
+                asked = true;
+                // Full when the loop already has a quit to take.
+                let _ = ctrl_c_tx.try_send(());
+            }
         });
     }
     #[cfg(unix)]
-    for kind in [
-        unix::SignalKind::interrupt(),
-        unix::SignalKind::terminate(),
-        unix::SignalKind::hangup(),
-        unix::SignalKind::quit(),
-    ] {
-        let mut signal = unix::signal(kind)?;
+    {
+        let mut signals = EndSignals::listen()?;
         let signal_tx = quit_tx.clone();
         tokio::spawn(async move {
-            signal.recv().await;
-            let _ = signal_tx.send(()).await;
+            signals.recv().await;
+            // Full when the loop already has a quit to take.
+            let _ = signal_tx.try_send(());
+            loop {
+                let second = signals.recv().await;
+                if exit_on_quit {
+                    exit_now(second.exit_code());
+                }
+            }
         });
     }
     // Only the CLI daemon owns a process to exit; the in-process driver runs
     // in-process with no parent of its own to lose, so it must never self-quit
     // on a host reparent.
     #[cfg(unix)]
-    if exit_on_quit {
-        spawn_orphan_watch(quit_tx, owner);
-    }
-    Ok(quit_rx)
+    let run_guard = if exit_on_quit {
+        spawn_orphan_watch(quit_tx, owner, exit_when_owner_lost)?
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let run_guard = {
+        let _ = (owner, exit_when_owner_lost);
+        None
+    };
+    Ok((quit_rx, run_guard))
 }
 /// Whether `pid` can own a daemon, with the checks and messages of
 /// `EventLoopConfig::owner_pid`. For a launcher that must refuse a bad
@@ -221,15 +296,23 @@ fn owner_start(pid: u32) -> Result<u64, OwnerPidError> {
 /// the SIGTERM path that broadcasts `left` and exits cleanly.
 // `unix` alone is not enough: `rustix` arrives with the `host` feature.
 #[cfg(all(unix, feature = "host"))]
-fn spawn_orphan_watch(quit_tx: mpsc::Sender<()>, owner: Option<Owner>) {
+fn spawn_orphan_watch(
+    quit_tx: mpsc::Sender<()>,
+    owner: Option<Owner>,
+    exit_when_owner_lost: bool,
+) -> io::Result<RunGuard> {
     let interval = tuning::ppid_watch_interval();
     if let Some(owner) = owner {
-        tokio::spawn(watch_owner(owner, interval, quit_tx));
-        return;
+        let (run_guard, run_ended) = std_mpsc::channel();
+        let grace = exit_when_owner_lost.then(tuning::owner_exit_grace);
+        thread::Builder::new()
+            .name("habilis-owner-watch".to_owned())
+            .spawn(move || watch_owner(owner, interval, grace, &quit_tx, &run_ended))?;
+        return Ok(Some(run_guard));
     }
     let original_ppid = parent_pid();
     if !orphan_watch_warranted(original_ppid) {
-        return;
+        return Ok(None);
     }
     tokio::spawn(async move {
         loop {
@@ -242,19 +325,44 @@ fn spawn_orphan_watch(quit_tx: mpsc::Sender<()>, owner: Option<Owner>) {
             }
         }
     });
+    Ok(None)
 }
 /// The orphan watch of a daemon with an [`Owner`]: its parent is init, so the
-/// owner's exit is the one event that ends it.
+/// owner's exit is the one event that ends it. A thread, so that a runtime that is stuck cannot
+/// stop it.
+///
+/// It asks for the normal quit. With a `grace`, it ends the process when the run still goes on
+/// that long after the owner was lost. It returns as soon as the run ends.
 #[cfg(all(unix, feature = "host"))]
-async fn watch_owner(owner: Owner, interval: Duration, quit_tx: mpsc::Sender<()>) {
+fn watch_owner(
+    owner: Owner,
+    interval: Duration,
+    grace: Option<Duration>,
+    quit_tx: &mpsc::Sender<()>,
+    run_ended: &std_mpsc::Receiver<()>,
+) {
+    let ended_within =
+        |wait| !matches!(run_ended.recv_timeout(wait), Err(RecvTimeoutError::Timeout));
     loop {
-        n0future_time::sleep(interval).await;
-        super::state::note_ppid_wake();
-        if owner.lost() {
-            let _ = quit_tx.send(()).await;
+        if ended_within(interval) {
             return;
         }
+        super::state::note_ppid_wake();
+        if owner.lost() {
+            break;
+        }
     }
+    // Full when the loop already has a quit to take.
+    let _ = quit_tx.try_send(());
+    let Some(grace) = grace else { return };
+    if ended_within(grace) {
+        return;
+    }
+    tracing::warn!(
+        target: "habilis_network::lifecycle",
+        "the owner is gone and the daemon did not end; it ends now"
+    );
+    exit_now(0)
 }
 /// The parent pid, or 0 when the kernel reports none.
 #[cfg(all(unix, feature = "host"))]
@@ -280,6 +388,9 @@ pub(super) fn orphan_watch_warranted(original_ppid: i32) -> bool {
 pub(super) fn parent_lost(original_ppid: i32, current_ppid: i32) -> bool {
     original_ppid != current_ppid
 }
+/// What a run holds as long as it goes on. Its drop ends the watch of the owner.
+pub(super) type RunGuard = Option<std_mpsc::Sender<()>>;
+
 /// A quit channel whose sender is deliberately leaked, so the receiver parks
 /// forever. The loop's quit arm then only ever fires from `external_quit_rx`.
 pub(super) fn never_quit() -> mpsc::Receiver<()> {
@@ -292,6 +403,7 @@ pub(super) fn never_quit() -> mpsc::Receiver<()> {
 #[cfg(test)]
 mod tests {
     use std::process::{Child, Command, ExitStatus};
+    use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
 
     use tokio::sync::mpsc;
@@ -314,10 +426,39 @@ mod tests {
     /// Run the owner watch; `true` when it quit within `within`.
     async fn watch_quits(owner: Owner, within: Duration) -> bool {
         let (quit_tx, mut quit_rx) = mpsc::channel(1);
-        let watch = tokio::spawn(watch_owner(owner, TICK, quit_tx));
-        let quit = time::timeout(within, quit_rx.recv()).await.is_ok();
-        watch.abort();
+        let (run_guard, run_ended) = std_mpsc::channel();
+        let watch = thread::spawn(move || watch_owner(owner, TICK, None, &quit_tx, &run_ended));
+        let quit = matches!(time::timeout(within, quit_rx.recv()).await, Ok(Some(())));
+        drop(run_guard);
+        watch.join().expect("the watch ends with its run");
         quit
+    }
+
+    /// A normal leave drops the guard of the run. A watch that stayed would end a long-lived host
+    /// process when the owner goes later.
+    #[test]
+    fn owner_watch_ends_with_the_run_while_the_owner_lives() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut child = spawn_owner();
+            let owner = Owner::try_new(child.id()).expect("live owner accepted");
+            let (quit_tx, _quit_rx) = mpsc::channel(1);
+            let (run_guard, run_ended) = std_mpsc::channel();
+            let grace = Some(Duration::from_hours(1));
+            let watch =
+                thread::spawn(move || watch_owner(owner, TICK, grace, &quit_tx, &run_ended));
+            drop(run_guard);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !watch.is_finished() {
+                assert!(Instant::now() < deadline, "the watch outlives its run");
+                time::sleep(TICK).await;
+            }
+            child
+                .kill()
+                .expect("the spawned owner process can be killed");
+            child
+                .wait()
+                .expect("the killed owner process can be reaped");
+        });
     }
 
     #[test]
@@ -557,7 +698,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             if let Some(signal) = env::var_os(SIGNAL_CHILD) {
                 let signal = signal.to_string_lossy().into_owned();
-                let mut quit_rx = super::spawn_quit_signal_tasks(false, None)
+                let (mut quit_rx, _run_guard) = super::spawn_quit_signal_tasks(false, None, false)
                     .expect("the handlers can be registered");
                 let pid = process::id().to_string();
                 let sent: ExitStatus = Command::new("kill")

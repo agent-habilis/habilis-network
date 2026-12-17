@@ -369,9 +369,6 @@ pub(crate) async fn drive_session(
         SessionEnd::Closed(reason) => {
             tracing::debug!(%remote, reason, "webrtc session closed");
         }
-        SessionEnd::Failed(error) if closed_by_peer(&error) => {
-            tracing::debug!(%remote, "webrtc session closed by the peer: {error:#}");
-        }
         SessionEnd::Failed(error) => {
             tracing::warn!(%remote, "webrtc session failed: {error:#}");
         }
@@ -381,15 +378,6 @@ pub(crate) async fn drive_session(
         tracing::info!(%remote, dropped_total, "webrtc session dropped datagrams over its lifetime");
     }
     registry.remove_if_generation(&remote, generation);
-}
-
-/// Whether a session "failure" is the far side closing DTLS, which is how a
-/// detach there reaches us. str0m surfaces it as an error from its DTLS crate
-/// (dimpl's `ConnectionClosed`, rendered "connection closed"), which is not a
-/// dependency of ours to match on, hence the text. A str0m or dimpl bump that
-/// changes the text only turns this debug line back into a warning.
-fn closed_by_peer(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("connection closed")
 }
 
 /// Send everything str0m has queued, ignoring events: after a local close the
@@ -438,6 +426,11 @@ async fn pump_outputs(
             Output::Event(Event::ChannelClose(id)) if id == channel_id => {
                 return Err(SessionEnd::Closed("data channel closed"));
             }
+            Output::Event(Event::Closed) => {
+                // The far side closed DTLS or SCTP: answer its close_notify, then end the session.
+                flush_transmits(rtc, socket).await;
+                return Err(SessionEnd::Closed("closed by the far side"));
+            }
             Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected)) => {
                 return Err(SessionEnd::Closed("ICE disconnected"));
             }
@@ -460,7 +453,6 @@ async fn pump_outputs(
                 | Event::SenderFeedback(_)
                 | Event::RtpPacket(_)
                 | Event::AppSpecificFeedback(_)
-                | Event::Closed
                 | Event::RawPacket(_)
                 | _,
             ) => {}

@@ -14,6 +14,11 @@ use std::sync::atomic::Ordering;
 
 use std::io::ErrorKind;
 use std::{env, fs, process, thread, time};
+
+/// The longest one drain of the page socket reads.
+#[cfg(feature = "mesh")]
+const DRAIN_LIMIT: Duration = Duration::from_secs(20);
+
 /// A launched headless Chrome, killed when it goes out of scope.
 #[derive(Debug)]
 pub(crate) struct Browser {
@@ -179,14 +184,22 @@ impl Browser {
         None
     }
 
-    /// Read what is already waiting on the socket, keeping its events.
+    /// Read what waits on the socket, keeping its events. A page that logs without a pause never leaves
+    /// it quiet, so the read also ends at [`DRAIN_LIMIT`]; what is left stays for the next call.
     #[cfg(feature = "mesh")]
     fn drain(&self) {
+        self.drain_for(DRAIN_LIMIT);
+    }
+
+    /// The read of [`Self::drain`], for at most `limit`.
+    #[cfg(feature = "mesh")]
+    fn drain_for(&self, limit: Duration) {
         let mut page = self.page.borrow_mut();
         if let MaybeTlsStream::Plain(stream) = page.get_ref() {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
         }
-        loop {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
             match page.read() {
                 Ok(Message::Text(text)) => {
                     if let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -264,5 +277,64 @@ impl Browser {
             thread::sleep(Duration::from_millis(250));
         }
         false
+    }
+}
+
+#[cfg(all(test, feature = "mesh"))]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::{env, thread};
+
+    use tungstenite::Message;
+    use tungstenite::stream::MaybeTlsStream;
+
+    use super::Browser;
+
+    /// A browser whose page socket is served by a peer that logs without a pause.
+    fn chatty_browser() -> Browser {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let address = listener.local_addr().expect("its address");
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("the client connects");
+            let mut socket = tungstenite::accept(stream).expect("the server handshake");
+            let line =
+                r#"{"method":"Runtime.consoleAPICalled","params":{"args":[{"value":"tick"}]}}"#;
+            while socket.send(Message::text(line)).is_ok() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let stream = MaybeTlsStream::Plain(TcpStream::connect(address).expect("connect"));
+        let (page, _) =
+            tungstenite::client(format!("ws://{address}/"), stream).expect("the client handshake");
+        Browser {
+            chrome: Command::new("true")
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("a child"),
+            profile: env::temp_dir().join(format!("drain-test-{}", address.port())),
+            port: 0,
+            page: RefCell::new(page),
+            next_id: Cell::new(1),
+            events: RefCell::new(Vec::new()),
+            dead: RefCell::new(None),
+        }
+    }
+
+    #[test]
+    fn a_page_that_never_stops_logging_does_not_hold_the_drain() {
+        let browser = chatty_browser();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            browser.drain_for(Duration::from_millis(500));
+            let _ = done.send(browser.events.borrow().len());
+        });
+        let kept = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the drain returns while the page still logs");
+        assert!(kept > 0, "the drain kept no line");
     }
 }

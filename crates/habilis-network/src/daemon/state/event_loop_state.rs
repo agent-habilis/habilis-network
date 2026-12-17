@@ -564,6 +564,9 @@ pub struct EventLoopState {
     /// Distinct from `peers` — links are asymmetric and node-id
     /// keyed; the roster is symmetric and nickname keyed.
     pub(crate) linked_endpoints: HashSet<EndpointId>,
+    /// Links, the rendezvous among them, that a new gossip subscription has not named yet. They
+    /// still count as linked. The next heal tick takes down those that stay.
+    pub(crate) unconfirmed_links: HashSet<EndpointId>,
     /// Endpoints whose dial hint the sweep pruned while they still had a link. The state of such
     /// an endpoint stays for the regraft that follows the link loss. A later sweep drops it once
     /// the link is gone and no nickname binds the endpoint. Bounded by `linked_endpoints`: an entry
@@ -872,6 +875,8 @@ pub struct EventLoopState {
     /// so the direct-peer ceiling is one number for this node rather than one
     /// per role. See [`crate::transport::SignalAdmission`].
     pub(crate) webrtc_admission: transport::SignalAdmission,
+    /// The nudge dials of the offer pass that run now.
+    pub(crate) nudges: transport::webrtc::nudge_gate::NudgeGate,
     /// The address book of the member endpoint (`lookup::address_book`): where the addresses of the
     /// peers are registered with `lookup::add_peer_addr`.
     pub(crate) address_book: memory::MemoryLookup,
@@ -1108,6 +1113,7 @@ impl EventLoopState {
             linked_endpoints: HashSet::new(),
             orphaned_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
             departed_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
+            unconfirmed_links: HashSet::new(),
             zero_links_since: None,
             direct: HashMap::new(),
             relay_transport: transport::PayloadPath::DirectOnly,
@@ -1183,6 +1189,7 @@ impl EventLoopState {
             lan_grafts: lan::LanGrafts::default(),
             webrtc: None,
             webrtc_admission: init.webrtc_admission,
+            nudges: transport::webrtc::nudge_gate::NudgeGate::default(),
             address_book: init.address_book,
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
@@ -1856,6 +1863,7 @@ impl EventLoopState {
     fn drop_endpoint_state(&mut self, endpoint: EndpointId) {
         self.address_book.remove_endpoint_info(endpoint);
         self.webrtc_admission.forget_pace(endpoint);
+        self.nudges.forget(&endpoint);
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
@@ -2169,6 +2177,15 @@ impl EventLoopState {
         }
     }
 
+    /// A new gossip subscription replaced the old one, which can have dropped a `NeighborDown`.
+    /// The new one names each present neighbor with a `NeighborUp`.
+    pub(crate) fn await_link_confirmation(&mut self, rendezvous: EndpointId) {
+        self.unconfirmed_links.clone_from(&self.linked_endpoints);
+        if self.rendezvous_flags.contains(&RendezvousFlag::Linked) {
+            self.unconfirmed_links.insert(rendezvous);
+        }
+    }
+
     /// A `NeighborDown` for `peer`: the gossip link is gone, the path verdict
     /// stays. It describes the pooled unicast connection, which outlives the
     /// link; erasing it parked every directed frame on a link flap until the
@@ -2398,7 +2415,6 @@ impl EventLoopState {
     /// Checked wherever a link comes up and on the heal tick, because a node
     /// that came back to a mesh whose links are all up would otherwise wait for
     /// a link event that never comes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TODO(pure): no release"))]
     pub(crate) fn should_release_rendezvous(&self, now: Instant) -> bool {
         let flags = &self.rendezvous_flags;
         let linked_alone = flags.contains(&RendezvousFlag::Linked)
@@ -2415,7 +2431,6 @@ impl EventLoopState {
     /// reached the gossip actor. So this does not wait for a close to be seen:
     /// it marks the release at once, before the `NeighborDown` that follows is
     /// read, so that one reads as a choice.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TODO(pure): no release"))]
     pub(crate) fn mark_rendezvous_released(&mut self, local: EndpointId) {
         self.rendezvous_flags.insert(RendezvousFlag::Released);
         self.rendezvous_return_due = Some(Instant::now() + super::rendezvous_return_after(local));

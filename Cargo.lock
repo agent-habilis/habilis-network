@@ -2288,7 +2288,7 @@ checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
+source = "git+https://github.com/agent-habilis/iroh?rev=2b311ac136b1598f589cc19e49dbbb11decbb306#2b311ac136b1598f589cc19e49dbbb11decbb306"
 dependencies = [
  "axum",
  "backon",
@@ -2339,7 +2339,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
+source = "git+https://github.com/agent-habilis/iroh?rev=2b311ac136b1598f589cc19e49dbbb11decbb306#2b311ac136b1598f589cc19e49dbbb11decbb306"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2358,7 +2358,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
+source = "git+https://github.com/agent-habilis/iroh?rev=2b311ac136b1598f589cc19e49dbbb11decbb306#2b311ac136b1598f589cc19e49dbbb11decbb306"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -2380,7 +2380,7 @@ dependencies = [
 [[package]]
 name = "iroh-gossip"
 version = "0.103.0"
-source = "git+https://github.com/agent-habilis/iroh-gossip?rev=02ff6b093128101f67f7f3a2227883b955f90921#02ff6b093128101f67f7f3a2227883b955f90921"
+source = "git+https://github.com/agent-habilis/iroh-gossip?rev=4c748e5b9706f801c29feb5a94cf8cebd68eb797#4c748e5b9706f801c29feb5a94cf8cebd68eb797"
 dependencies = [
  "blake3",
  "bytes",
@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "iroh-mainline-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=d0ad87b2234307971a4b8279e1ae90a347de603d#d0ad87b2234307971a4b8279e1ae90a347de603d"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=4936c150ecb72ad726be017c7a7356453f890e06#4936c150ecb72ad726be017c7a7356453f890e06"
 dependencies = [
  "derive_more",
  "iroh",
@@ -2422,7 +2422,7 @@ dependencies = [
 [[package]]
 name = "iroh-mdns-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=d0ad87b2234307971a4b8279e1ae90a347de603d#d0ad87b2234307971a4b8279e1ae90a347de603d"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=4936c150ecb72ad726be017c7a7356453f890e06#4936c150ecb72ad726be017c7a7356453f890e06"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -2476,7 +2476,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=6b344c714e2478832db080a3487c8025f579808b#6b344c714e2478832db080a3487c8025f579808b"
+source = "git+https://github.com/agent-habilis/iroh?rev=2b311ac136b1598f589cc19e49dbbb11decbb306#2b311ac136b1598f589cc19e49dbbb11decbb306"
 dependencies = [
  "blake3",
  "bytes",

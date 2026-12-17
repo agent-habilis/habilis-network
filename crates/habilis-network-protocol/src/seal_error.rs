@@ -135,12 +135,12 @@ fn seal(recipient_pub: &PublicKey, plaintext: &[u8]) -> Sealed {
     let shared = ephemeral.diffie_hellman(recipient_pub);
 
     let key = derive_secret(shared.as_bytes(), SEAL_LABEL);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: plaintext,
                 aad: SEAL_LABEL,
@@ -163,10 +163,10 @@ fn seal(recipient_pub: &PublicKey, plaintext: &[u8]) -> Sealed {
 fn unseal(our_secret: &StaticSecret, sealed: &Sealed) -> Result<Vec<u8>, SealError> {
     let shared = our_secret.diffie_hellman(&PublicKey::from(sealed.epk));
     let key = derive_secret(shared.as_bytes(), SEAL_LABEL);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     cipher
         .decrypt(
-            Nonce::from_slice(&sealed.nonce),
+            &Nonce::from(sealed.nonce),
             Payload {
                 msg: &sealed.ct,
                 aad: SEAL_LABEL,
@@ -339,12 +339,12 @@ pub const SEAL_SYMMETRIC_OVERHEAD: usize = 12 + 16;
 /// assert_eq!(open_symmetric(&key, &blob).expect("open the blob"), b"state");
 /// ```
 pub fn seal_symmetric(key: &SymmetricKey, plaintext: &[u8]) -> Vec<u8> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key.as_bytes()));
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: plaintext,
                 aad: SYM_AAD,
@@ -379,10 +379,12 @@ pub fn open_symmetric(key: &SymmetricKey, blob: &[u8]) -> Result<Vec<u8>, SealEr
         return Err(SealError::Failed("symmetric blob too short for a nonce"));
     }
     let (nonce, ct) = blob.split_at(12);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
+    let nonce = Nonce::try_from(nonce)
+        .map_err(|_| SealError::Failed("symmetric blob too short for a nonce"))?;
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key.as_bytes()));
     cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: ct,
                 aad: SYM_AAD,
@@ -394,11 +396,41 @@ pub fn open_symmetric(key: &SymmetricKey, blob: &[u8]) -> Result<Vec<u8>, SealEr
 #[cfg(test)]
 mod tests {
     use super::{
-        ENVELOPE_VERSION, Envelope, SEAL_SYMMETRIC_OVERHEAD, open_symmetric, seal_symmetric,
-        seal_to_body, sealed_to_body_len_bound, unseal_from_body,
+        ENVELOPE_VERSION, Envelope, SEAL_SYMMETRIC_OVERHEAD, SYM_AAD, open_symmetric,
+        seal_symmetric, seal_to_body, sealed_to_body_len_bound, unseal_from_body,
     };
     use crate::crypto::SymmetricKey;
+    use chacha20poly1305::ChaCha20Poly1305;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use x25519_dalek::{PublicKey, StaticSecret};
+
+    /// The bytes of a fixed key, nonce and text, as chacha20poly1305 0.10 writes them. A peer of an
+    /// older build opens what this build seals, and this build opens what that peer sealed.
+    #[test]
+    fn the_sealed_bytes_do_not_change() {
+        let (key, nonce, text) = ([7u8; 32], [9u8; 12], b"habilis sealed bytes");
+        let cipher = ChaCha20Poly1305::new((&key).into());
+        let sealed = cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: text,
+                    aad: SYM_AAD,
+                },
+            )
+            .expect("seal");
+        assert_eq!(
+            sealed,
+            [
+                0x94, 0x18, 0x99, 0xbe, 0x88, 0x67, 0xf6, 0x85, 0xae, 0x0d, 0x6f, 0x54, 0xa5, 0x83,
+                0x84, 0xb3, 0x07, 0x7a, 0x2f, 0xfe, 0x3e, 0x6f, 0x18, 0xb2, 0x1d, 0xf1, 0xf8, 0x71,
+                0xf8, 0xdc, 0x4f, 0x2d, 0x6d, 0xa6, 0x8b, 0x77,
+            ]
+        );
+        let blob = [nonce.as_slice(), &sealed].concat();
+        let opened = open_symmetric(&SymmetricKey::from(key), &blob).expect("open");
+        assert_eq!(opened, text);
+    }
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
