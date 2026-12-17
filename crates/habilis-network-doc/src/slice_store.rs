@@ -82,10 +82,10 @@ pub fn page_frame_overhead(mesh: &MeshId, nickname: &Nickname) -> usize {
 }
 
 /// The length of a signed `SlicePage` frame of `rows` rows, at the worst shape of the page: index 997
-/// of 999 pages, so both numbers take 3 digits, and the page has an end key. It is a middle page: the
+/// of 999 pages (999 pages of `rows` rows, so the total is the page count the build requires), so both numbers take 3 digits, and the page has an end key. It is a middle page: the
 /// last page has no end key, and a frame that the wire refuses sizes nothing.
 fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
-    let entries: Vec<DigestEntry> = (0..2000u64)
+    let entries: Vec<DigestEntry> = (0..999 * rows as u64)
         .map(|index| {
             let mut bytes = [0u8; 32];
             bytes[..8].copy_from_slice(&index.to_be_bytes());
@@ -3483,18 +3483,18 @@ mod tests {
         let mesh = MeshId::from("test");
         let nickname = nickname_with_quotes(9, 0);
         let overhead = super::page_frame_overhead(&mesh, &nickname);
-        let sorted: Vec<DigestEntry> = (0..999u64 * 16 + 2)
-            .map(|index| {
-                let mut bytes = [0u8; 32];
-                bytes[..8].copy_from_slice(&index.to_be_bytes());
-                DigestEntry::new(
-                    AuthorKey::from(bytes),
-                    u64::MAX,
-                    ContentHash::of(&index.to_be_bytes()),
-                )
-            })
-            .collect();
         for rows in [1usize, 16] {
+            let sorted: Vec<DigestEntry> = (0..999 * rows as u64)
+                .map(|index| {
+                    let mut bytes = [0u8; 32];
+                    bytes[..8].copy_from_slice(&index.to_be_bytes());
+                    DigestEntry::new(
+                        AuthorKey::from(bytes),
+                        u64::MAX,
+                        ContentHash::of(&index.to_be_bytes()),
+                    )
+                })
+                .collect();
             let page =
                 DigestPage::build(&sorted, rows, 997, 999).expect("a page of the worst shape");
             let kind = habilis_network_protocol::MessageKind::SlicePage {
