@@ -12,7 +12,10 @@ use crate::util::output;
 
 /// The crates with a `#[cfg(kani)]` proof module. A crate joins the list in the commit that
 /// brings its first proof.
-const PROOF_CRATES: &[&str] = &["habilis-network-iroh-multihop-transport"];
+const PROOF_CRATES: &[&str] = &[
+    "habilis-network-iroh-multihop-transport",
+    "habilis-network-protocol",
+];
 
 /// How to get `cargo kani`, printed when the subcommand is missing.
 const INSTALL: &str = "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup";
