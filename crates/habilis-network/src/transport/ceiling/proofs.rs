@@ -1,6 +1,6 @@
 //! Kani proofs of the arithmetic of the ceiling, for every cap.
 
-use crate::transport::ceiling;
+use crate::transport::ceiling::{self, Entry, Quic, Session};
 
 /// The target of a batch is ninety percent of the cap rounded up, as the old product said it where that
 /// product fits, and it never passes the cap and never overflows.
@@ -28,5 +28,42 @@ fn the_batch_target_is_ninety_percent_rounded_up_and_never_overflows() {
     kani::cover!(
         cap % 10 != 0 && cap > 10,
         "a cap that is not a multiple of ten"
+    );
+}
+
+/// A symbolic entry with no time: the rules under proof read only its flags.
+fn any_entry() -> Entry {
+    let quic: Quic = kani::any();
+    let session: Session = kani::any();
+    Entry {
+        opened_at: None,
+        last_use: None,
+        quic,
+        session,
+        neighbor: kani::any(),
+        rendezvous: kani::any(),
+        busy: kani::any(),
+    }
+}
+
+/// An entry that counts as a direct unit and that an admission may evict is not a gossip neighbor, not busy,
+/// and not the rendezvous: the rendezvous never takes a unit, a neighbor is a unit that no admission takes
+/// back, and a busy peer is left to finish.
+#[kani::proof]
+fn an_admission_never_evicts_a_neighbor_a_busy_peer_or_the_rendezvous() {
+    let entry = any_entry();
+
+    let candidate = entry.counted() && entry.evictable();
+
+    if candidate {
+        assert!(
+            !entry.neighbor && entry.busy == 0 && !entry.rendezvous,
+            "a candidate of an admission is no neighbor, no busy peer and no rendezvous"
+        );
+    }
+    kani::cover!(candidate, "a unit that an admission may evict");
+    kani::cover!(
+        entry.counted() && !entry.evictable(),
+        "a unit that no admission may evict"
     );
 }

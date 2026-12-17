@@ -84,6 +84,7 @@ impl EvictionBackoff {
 
 /// The unicast QUIC connection of a peer.
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 enum Quic {
     #[default]
     Absent,
@@ -99,6 +100,7 @@ enum Quic {
 
 /// The `WebRTC` session of a peer.
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 enum Session {
     #[default]
     Absent,
@@ -125,6 +127,11 @@ impl Entry {
     fn counted(&self) -> bool {
         !self.rendezvous
             && (self.quic == Quic::Unit || self.session == Session::Unit || self.neighbor)
+    }
+
+    /// Whether an admission may evict the peer: a gossip neighbor and a busy peer never go.
+    fn evictable(&self) -> bool {
+        !self.neighbor && self.busy == 0
     }
 
     /// Whether the peer holds a connection or a session that took no unit.
@@ -719,9 +726,7 @@ impl Ceiling {
         let mut candidates: Vec<Candidate> = self
             .entries
             .iter()
-            .filter(|(id, entry)| {
-                **id != newcomer && pool(entry) && !entry.neighbor && entry.busy == 0
-            })
+            .filter(|(id, entry)| **id != newcomer && pool(entry) && entry.evictable())
             .map(|(id, entry)| {
                 let opened = entry.opened_at.unwrap_or(now);
                 let used = entry.last_use.unwrap_or(opened);
