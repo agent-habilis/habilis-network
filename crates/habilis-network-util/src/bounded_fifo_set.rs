@@ -10,15 +10,9 @@
 //! exactly that.
 
 use std::borrow::Borrow;
-#[cfg(not(kani))]
-use std::collections::HashSet;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
-
-/// A proof reads the set through a scan of a small vector, because `HashSet` seeds its hasher from
-/// the system and a proof has no system. The set and the order must hold the same items either way.
-#[cfg(kani)]
-use vec_set::VecSet as HashSet;
+use std::marker::PhantomData;
 
 /// A set that holds at most `capacity` items. When an insert goes past the limit, the oldest item
 /// is dropped.
@@ -39,9 +33,7 @@ use vec_set::VecSet as HashSet;
 /// ```
 #[derive(Debug, Clone)]
 pub struct BoundedFifoSet<T> {
-    capacity: usize,
-    set: HashSet<T>,
-    order: VecDeque<T>,
+    core: FifoCore<T, HashSet<T>, VecDeque<T>>,
 }
 
 impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
@@ -49,29 +41,14 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
-            // Clamp to >= 1 (mirrors `BoundedIdSet`): a 0 capacity would make
-            // every insert immediately evict itself, leaving the set
-            // permanently empty while reporting inserts as "new" — silently
-            // broken membership.
-            capacity: capacity.max(1),
-            set: HashSet::new(),
-            order: VecDeque::new(),
+            core: FifoCore::new(capacity, HashSet::new(), VecDeque::new()),
         }
     }
 
     /// Insert `item`; `true` if newly added, `false` if already present.
     /// Evicts the oldest entry when this pushes past `capacity`.
     pub fn insert(&mut self, item: T) -> bool {
-        if !self.set.insert(item.clone()) {
-            return false;
-        }
-        self.order.push_back(item);
-        if self.order.len() > self.capacity
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.set.remove(&oldest);
-        }
-        true
+        self.core.insert(item)
     }
 
     /// Remove `item`, keeping the eviction queue consistent. `true` if present.
@@ -80,12 +57,7 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
         T: Borrow<Query>,
         Query: Eq + Hash + ?Sized,
     {
-        if self.set.remove(item) {
-            self.order.retain(|queued| queued.borrow() != item);
-            true
-        } else {
-            false
-        }
+        self.core.remove(item)
     }
 
     /// Whether the set holds the item.
@@ -94,24 +66,24 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
         T: Borrow<Query>,
         Query: Eq + Hash + ?Sized,
     {
-        self.set.contains(item)
+        self.core.contains(item)
     }
 
     /// The items, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.set.iter()
+        self.core.members.iter()
     }
 
     /// The item that the next eviction drops: the oldest.
     #[must_use]
     pub fn oldest(&self) -> Option<&T> {
-        self.order.front()
+        self.core.oldest()
     }
 
     #[must_use]
     /// The number of items.
     pub fn len(&self) -> usize {
-        self.set.len()
+        self.core.len()
     }
 
     #[must_use]
@@ -121,10 +93,154 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
     }
 }
 
+/// The membership half of the set: what the core asks of a `HashSet`, so a proof can give it a small
+/// array in place of a hasher.
+trait Members<Item> {
+    fn insert(&mut self, item: Item) -> bool;
+    fn remove<Query>(&mut self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized;
+    fn contains<Query>(&self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized;
+    fn len(&self) -> usize;
+}
+
+/// The age half of the set: what the core asks of a `VecDeque`.
+trait Order<Item> {
+    fn push_back(&mut self, item: Item);
+    fn pop_front(&mut self) -> Option<Item>;
+    fn remove<Query>(&mut self, item: &Query)
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized;
+    fn front(&self) -> Option<&Item>;
+    fn len(&self) -> usize;
+}
+
+impl<Item: Eq + Hash> Members<Item> for HashSet<Item> {
+    fn insert(&mut self, item: Item) -> bool {
+        HashSet::insert(self, item)
+    }
+
+    fn remove<Query>(&mut self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        HashSet::remove(self, item)
+    }
+
+    fn contains<Query>(&self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        HashSet::contains(self, item)
+    }
+
+    fn len(&self) -> usize {
+        HashSet::len(self)
+    }
+}
+
+impl<Item> Order<Item> for VecDeque<Item> {
+    fn push_back(&mut self, item: Item) {
+        VecDeque::push_back(self, item);
+    }
+
+    fn pop_front(&mut self) -> Option<Item> {
+        VecDeque::pop_front(self)
+    }
+
+    fn remove<Query>(&mut self, item: &Query)
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        self.retain(|queued| queued.borrow() != item);
+    }
+
+    fn front(&self) -> Option<&Item> {
+        VecDeque::front(self)
+    }
+
+    fn len(&self) -> usize {
+        VecDeque::len(self)
+    }
+}
+
+/// The rules of the set, over any membership and age structure: the capacity clamp, the insert that
+/// evicts the oldest, and the remove that keeps both halves in step.
+#[derive(Debug, Clone)]
+struct FifoCore<Item, Set, Queue> {
+    capacity: usize,
+    members: Set,
+    order: Queue,
+    item: PhantomData<Item>,
+}
+
+impl<Item: Clone + Eq + Hash, Set: Members<Item>, Queue: Order<Item>> FifoCore<Item, Set, Queue> {
+    fn new(capacity: usize, members: Set, order: Queue) -> Self {
+        Self {
+            // Clamp to >= 1 (mirrors `BoundedIdSet`): a 0 capacity would make
+            // every insert immediately evict itself, leaving the set
+            // permanently empty while reporting inserts as "new" — silently
+            // broken membership.
+            capacity: capacity.max(1),
+            members,
+            order,
+            item: PhantomData,
+        }
+    }
+
+    fn insert(&mut self, item: Item) -> bool {
+        if !self.members.insert(item.clone()) {
+            return false;
+        }
+        self.order.push_back(item);
+        if self.order.len() > self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.members.remove(&oldest);
+        }
+        true
+    }
+
+    fn contains<Query>(&self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        Members::contains(&self.members, item)
+    }
+
+    fn oldest(&self) -> Option<&Item> {
+        self.order.front()
+    }
+
+    fn len(&self) -> usize {
+        Members::len(&self.members)
+    }
+
+    fn remove<Query>(&mut self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        if self.members.remove(item) {
+            self.order.remove(item);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(kani)]
 mod proofs;
-#[cfg(kani)]
-mod vec_set;
 
 #[cfg(test)]
 mod tests {
