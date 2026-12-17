@@ -24,17 +24,18 @@ impl VacuousCover {
     pub(crate) fn in_output(output: &str) -> Vec<Self> {
         let mut found = Vec::new();
         let mut harness = String::new();
-        let mut blocks = 0_usize;
-        let mut summary: Option<(usize, usize)> = None;
+        let mut harnesses = 0_usize;
+        let mut run_total: Option<usize> = None;
+        let mut blocks = Blocks::default();
         let mut in_cover = false;
         let mut cover_status: Option<&str> = None;
         for line in output.lines() {
             let line = line.trim();
             if let Some(name) = line.strip_prefix("Checking harness ") {
-                Self::close(&harness, blocks, summary, &mut found);
+                Self::close(&harness, &blocks, &mut found);
                 name.trim_end_matches("...").clone_into(&mut harness);
-                blocks = 0;
-                summary = None;
+                harnesses += 1;
+                blocks = Blocks::default();
                 in_cover = false;
                 cover_status = None;
             } else if let Some(check) = line
@@ -44,9 +45,10 @@ impl VacuousCover {
             {
                 in_cover = check.contains(".cover.");
                 cover_status = None;
-                blocks += usize::from(in_cover);
+                blocks.read += usize::from(in_cover);
             } else if let Some(status) = line.strip_prefix("- Status: ") {
                 cover_status = in_cover.then_some(status);
+                blocks.satisfied += usize::from(in_cover && status == "SATISFIED");
             } else if let Some(description) = line.strip_prefix("- Description: ")
                 && let Some(status) = cover_status
                 && status != "SATISFIED"
@@ -61,32 +63,78 @@ impl VacuousCover {
                 && let Some((total, "cover properties satisfied")) = rest.split_once(' ')
                 && let (Ok(satisfied), Ok(total)) = (satisfied.parse(), total.parse())
             {
-                summary = Some((satisfied, total));
+                blocks.summary = Some((satisfied, total));
+            } else if let Some(rest) = line.strip_prefix("Complete - ")
+                && let Some((_, tail)) = rest.rsplit_once(", ")
+                && let Some((count, "total.")) = tail.split_once(' ')
+                && let Ok(count) = count.parse()
+            {
+                run_total = Some(count);
             }
         }
-        Self::close(&harness, blocks, summary, &mut found);
+        Self::close(&harness, &blocks, &mut found);
+        let whole_run = |description: String, status: &str| Self {
+            harness: String::new(),
+            description,
+            status: status.to_owned(),
+        };
+        match run_total {
+            None => found.push(whole_run(
+                "the run printed no `Complete - ... total.` line".to_owned(),
+                "NO COMPLETE LINE",
+            )),
+            Some(total) if total != harnesses => found.push(whole_run(
+                format!("the run says {total} harness(es) and {harnesses} were read"),
+                "MISCOUNTED",
+            )),
+            Some(_) => {}
+        }
         found
     }
 
-    /// The end of a harness: its cover checks, and the summary that must agree with them.
-    fn close(harness: &str, blocks: usize, summary: Option<(usize, usize)>, found: &mut Vec<Self>) {
+    /// The end of a harness: it must have at least one cover, and its cover checks must agree with its
+    /// summary: as many read as it counts, and all of them satisfied.
+    fn close(harness: &str, blocks: &Blocks, found: &mut Vec<Self>) {
+        if harness.is_empty() {
+            return;
+        }
         let gap = |description: String, status: &str| Self {
             harness: harness.to_owned(),
             description,
             status: status.to_owned(),
         };
-        match summary {
-            None if blocks > 0 => found.push(gap(
-                format!("{blocks} cover check(s) were read and no summary line"),
+        match blocks.summary {
+            None if blocks.read == 0 => {}
+            None => found.push(gap(
+                format!(
+                    "{} cover check(s) were read and no summary line",
+                    blocks.read
+                ),
                 "NO SUMMARY",
             )),
-            Some((_, total)) if total != blocks => found.push(gap(
-                format!("the summary counts {total} cover(s) and {blocks} were read"),
-                "MISCOUNTED",
-            )),
-            Some(_) | None => {}
+            Some((satisfied, total)) if total != blocks.read || satisfied != blocks.satisfied => {
+                found.push(gap(
+                    format!(
+                        "the summary counts {satisfied} of {total} and {} of {} were read satisfied",
+                        blocks.satisfied, blocks.read
+                    ),
+                    "MISCOUNTED",
+                ));
+            }
+            Some(_) => {}
         }
     }
+}
+
+/// What one harness showed of its covers.
+#[derive(Debug, Default)]
+struct Blocks {
+    /// The cover checks read.
+    read: usize,
+    /// Those read with the status `SATISFIED`.
+    satisfied: usize,
+    /// The summary line, `(satisfied, total)`.
+    summary: Option<(usize, usize)>,
 }
 
 #[cfg(test)]
@@ -107,6 +155,7 @@ Check 2: demo::proofs::a_harness.cover.1
 
 SAT checker: instance is UNSATISFIABLE
 VERIFICATION:- SUCCESSFUL
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.
 "#;
 
     const UNSATISFIABLE: &str = r#"
@@ -120,6 +169,7 @@ Check 3: demo::proofs::a_harness.cover.2
 	 - Description: "a witness that no input gives"
 
  ** 1 of 2 cover properties satisfied
+Complete - 0 successfully verified harnesses, 1 failures, 1 total.
 "#;
 
     const UNREACHABLE: &str = r#"
@@ -133,6 +183,7 @@ Check 5: demo::proofs::other.cover.1
 	 - Description: "code that the assumptions cut off"
 
  ** 0 of 1 cover properties satisfied
+Complete - 0 successfully verified harnesses, 1 failures, 1 total.
 "#;
 
     #[test]
@@ -166,7 +217,7 @@ Check 5: demo::proofs::other.cover.1
                 .iter()
                 .map(|cover| cover.status.as_str())
                 .collect::<Vec<_>>(),
-            ["MISCOUNTED"],
+            ["MISCOUNTED", "NO COMPLETE LINE"],
             "a summary of two covers with none read is a change of format"
         );
         let no_summary = "Checking harness demo::proofs::a_harness...\nCheck 1: demo::proofs::a_harness.cover.1\n\t - Status: SATISFIED\n\t - Description: \"a witness\"\n";
@@ -175,18 +226,44 @@ Check 5: demo::proofs::other.cover.1
                 .iter()
                 .map(|cover| cover.status.as_str())
                 .collect::<Vec<_>>(),
-            ["NO SUMMARY"],
+            ["NO SUMMARY", "NO COMPLETE LINE"],
             "a cover read with no summary is a change of format"
         );
     }
 
-    /// A real run of two harnesses: the first has one cover, the second has none and no summary.
+    /// A real run of two harnesses: the first has one satisfied cover, the second has none.
     #[test]
     fn a_real_run_reads_clean() {
         assert_eq!(
             VacuousCover::in_output(include_str!("real_run.txt")),
             Vec::new(),
-            "a captured run of Kani 0.68 has one satisfied cover, and a harness with none is not read as one"
+            "a captured run of Kani 0.68 has one satisfied cover, and a harness with none is not read as a finding yet"
+        );
+    }
+
+    #[test]
+    fn a_cover_block_with_no_status_is_not_counted_satisfied() {
+        let run = "Checking harness demo::proofs::a_harness...\nCheck 1: demo::proofs::a_harness.cover.1\n\t - Status: SATISFIED\n\t - Description: \"one\"\nCheck 2: demo::proofs::a_harness.cover.2\n\t - Description: \"two\"\n ** 2 of 2 cover properties satisfied\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
+        assert_eq!(
+            VacuousCover::in_output(run)
+                .iter()
+                .map(|cover| cover.status.as_str())
+                .collect::<Vec<_>>(),
+            ["MISCOUNTED"],
+            "a summary of two satisfied covers with one read satisfied is a change of format"
+        );
+    }
+
+    #[test]
+    fn a_run_that_counts_more_harnesses_than_it_shows_fails() {
+        let run = "Checking harness demo::proofs::a_harness...\nCheck 1: demo::proofs::a_harness.cover.1\n\t - Status: SATISFIED\n\t - Description: \"one\"\n ** 1 of 1 cover properties satisfied\nComplete - 2 successfully verified harnesses, 0 failures, 2 total.\n";
+        assert_eq!(
+            VacuousCover::in_output(run)
+                .iter()
+                .map(|cover| cover.status.as_str())
+                .collect::<Vec<_>>(),
+            ["MISCOUNTED"],
+            "the run says two harnesses and one was read: the output has another format"
         );
     }
 
