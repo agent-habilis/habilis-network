@@ -28,6 +28,27 @@ pub(super) const MIN_CHARS: usize = 1;
 /// Maximum identifier length in Unicode scalar values.
 pub(super) const MAX_CHARS: usize = 32;
 
+/// Why an identifier is refused.
+pub(super) enum Refusal {
+    /// The length in scalar values is outside `MIN_CHARS..=MAX_CHARS`.
+    Length(usize),
+    /// A scalar is forbidden.
+    Charset,
+}
+
+/// The reason that an identifier of `chars` is refused: a length outside the bounds, else a scalar
+/// that `forbidden` names. `None` for a valid identifier. The length comes first.
+pub(super) fn refusal(
+    chars: impl Iterator<Item = char> + Clone,
+    forbidden: fn(char) -> bool,
+) -> Option<Refusal> {
+    let count = chars.clone().count();
+    if !(MIN_CHARS..=MAX_CHARS).contains(&count) {
+        return Some(Refusal::Length(count));
+    }
+    chars.into_iter().any(forbidden).then_some(Refusal::Charset)
+}
+
 /// Forbidden in a [`MeshName`](crate::meshes::MeshName): control,
 /// whitespace, bidi-control, and the display-reserved `< > #`. Unlike a
 /// nickname, a mesh name is never embedded in a filesystem path, so the path
