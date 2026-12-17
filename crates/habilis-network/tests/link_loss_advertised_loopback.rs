@@ -151,6 +151,15 @@ impl Member {
         })
     }
 
+    /// Whether this member holds `peer` as a gossip neighbor now.
+    async fn has_neighbor(&self, peer: &str) -> bool {
+        let snapshot: TopologySnapshot = self.snapshot().await;
+        snapshot
+            .peers
+            .iter()
+            .any(|link| link.neighbor && link.nickname.as_deref() == Some(peer))
+    }
+
     /// Whether this member holds its hop to `peer` stuck.
     async fn holds_stuck(&self, peer: EndpointId) -> bool {
         let peer = peer.to_string();
@@ -248,7 +257,10 @@ async fn advertised_after_stuck() -> [Duration; 2] {
     bob.send("carol", "after the cut").await;
     carol.send("bob", "after the cut").await;
 
-    let ends = [(&bob, bob_id, carol_id), (&carol, carol_id, bob_id)];
+    let ends = [
+        (&bob, "carol", bob_id, carol_id),
+        (&carol, "bob", carol_id, bob_id),
+    ];
     let mut directions = [Direction::default(), Direction::default()];
     while directions
         .iter()
@@ -259,7 +271,7 @@ async fn advertised_after_stuck() -> [Duration; 2] {
             "a direction of the link never went stuck and left the graph of alice: {directions:?}, {:?}",
             alice.snapshot().await.graph
         );
-        for (direction, (end, from, to)) in directions.iter_mut().zip(ends) {
+        for (direction, (end, peer, from, to)) in directions.iter_mut().zip(ends) {
             let now = Instant::now();
             let held = alice.holds_link(from, to).await;
             if direction.stuck_at.is_none() {
@@ -275,8 +287,14 @@ async fn advertised_after_stuck() -> [Duration; 2] {
                     direction.held_before_stuck = held;
                 }
             }
-            // Only a drop after the hop is stuck counts.
+            // Only a drop after the hop is stuck counts, and only while the end still holds the other as a
+            // gossip neighbor: a linked neighbor leaves the vector of its end only when its hop is stuck, so
+            // the drop cannot come from a neighbor down that fell between two polls.
             if direction.stuck_at.is_some() && direction.gone_at.is_none() && !held {
+                assert!(
+                    end.has_neighbor(peer).await,
+                    "the end lost its gossip link to {peer}: the drop may not come from the stuck hop"
+                );
                 direction.gone_at = Some(now);
             }
         }

@@ -739,11 +739,14 @@ impl MultihopHandle {
         let stuck: Vec<_> = self.stuck_hops().collect();
         links.retain(|(neighbour, _)| !stuck.contains(neighbour));
         let went_out: HashMap<AppId, u32> = links.iter().copied().collect();
-        *self
+        // Held through the allocation of `seq`: two clones that make vectors at once record their
+        // costs in the order of their `seq`, so the costs kept are those of the newest vector.
+        let mut advertised = self
             .inner
             .advertised
             .lock()
-            .expect("advertised mutex poisoned") = went_out;
+            .expect("advertised mutex poisoned");
+        *advertised = went_out;
         let now = topology::wall_clock_ms();
         let mut seq = now;
         // The closure can run again if another thread wins the exchange.
@@ -754,6 +757,7 @@ impl MultihopHandle {
                 seq = now.max(last.saturating_add(1));
                 Some(seq)
             });
+        drop(advertised);
         LinkVector::signed(&self.inner.secret, seq, self.underlay_addr(), links)
     }
 
