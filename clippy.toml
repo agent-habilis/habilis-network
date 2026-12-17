@@ -58,8 +58,6 @@ allowed-duplicate-crates = [
     "syn",
     # iroh-relay: tokio-rustls-acme takes pem 4 with base64 0.23; rcgen, reqwest and ureq stay on 0.22.
     "base64",
-    # iroh-relay: tokio-rustls-acme 0.11 is on pem 4, rcgen 0.14 on pem 3.
-    "pem",
     # upstream iroh 1.7.0: n0-dns-resolver 0.1.2 is on lru 0.18, iroh-relay on lru 0.19.
     "lru",
     # dimpl 0.7 via str0m 0.21 (habilis-network-iroh-webrtc-transport); str0m 0.24.1 pins the same
