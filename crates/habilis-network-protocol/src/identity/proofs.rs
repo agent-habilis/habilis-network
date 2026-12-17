@@ -64,31 +64,72 @@ fn the_run_of_a_proof_fits_its_wire_text_bound() {
     kani::cover!(digits == 20, "a run of 20 digits is reachable");
 }
 
-/// The nickname sits behind its 4 byte length, right after the label and the session key, so a
-/// boundary that moves between the nickname and the mesh changes the length field: the same joined
-/// text cut at two places is two claims.
-#[kani::proof]
-#[kani::unwind(40)]
-fn a_moved_boundary_between_nickname_and_mesh_changes_the_length_field() {
-    let session = AuthorKey::from([0; 32]);
-    let joined: [u8; 2] = [kani::any(), kani::any()];
+/// Reads the signed bytes of a claim back into the claim: a decoder that checks the label, takes the
+/// session key, then the nickname and the mesh each behind a big endian 4 byte length, then the run,
+/// and finds nothing after it. A left inverse of `claim_bytes` is injective: the same joined text cut
+/// at two places, strings with zero bytes or colons, and a dropped or zeroed field all give different
+/// bytes.
+fn assert_reads_back(nickname: &[u8], mesh: &[u8]) {
+    let session_bytes: [u8; 32] = [9; 32];
     let run: u64 = kani::any();
+    let session = AuthorKey::from(session_bytes);
 
-    let cut_at_zero = identity::claim_bytes(&session, &joined[..0], &joined[0..], run);
-    let cut_at_one = identity::claim_bytes(&session, &joined[..1], &joined[1..], run);
-    let cut_at_two = identity::claim_bytes(&session, &joined[..2], &joined[2..], run);
+    let bytes = identity::claim_bytes(&session, nickname, mesh, run);
 
-    let lengths = [
-        cut_at_zero[62..66].to_vec(),
-        cut_at_one[62..66].to_vec(),
-        cut_at_two[62..66].to_vec(),
-    ];
-    assert!(
-        lengths[0] != lengths[1] && lengths[1] != lengths[2] && lengths[0] != lengths[2],
-        "two cuts of one text have two nickname lengths"
+    let label = b"habilis-mesh/identity-proof/v2";
+    assert_eq!(&bytes[..label.len()], label, "the label opens the claim");
+    let at = label.len() + 32;
+    assert_eq!(
+        &bytes[label.len()..at],
+        &session_bytes,
+        "the session key is read back"
     );
-    assert!(
-        cut_at_zero.len() == cut_at_one.len() && cut_at_one.len() == cut_at_two.len(),
-        "the total length is the same, so the length fields alone tell the claims apart"
+    let read_len = |from: usize| {
+        let field = [
+            bytes[from],
+            bytes[from + 1],
+            bytes[from + 2],
+            bytes[from + 3],
+        ];
+        usize::try_from(u32::from_be_bytes(field)).unwrap_or(usize::MAX)
+    };
+    assert_eq!(
+        read_len(at),
+        nickname.len(),
+        "the nickname length is read back"
     );
+    let nickname_end = at + 4 + nickname.len();
+    assert_eq!(
+        &bytes[at + 4..nickname_end],
+        nickname,
+        "the nickname is read back"
+    );
+    assert_eq!(
+        read_len(nickname_end),
+        mesh.len(),
+        "the mesh length is read back"
+    );
+    let mesh_end = nickname_end + 4 + mesh.len();
+    assert_eq!(
+        &bytes[nickname_end + 4..mesh_end],
+        mesh,
+        "the mesh is read back"
+    );
+    let run_end = mesh_end + 8;
+    assert_eq!(
+        &bytes[mesh_end..run_end],
+        &run.to_be_bytes(),
+        "the run is read back"
+    );
+    assert_eq!(bytes.len(), run_end, "nothing follows the run");
+}
+
+/// The claim reads back for one byte of nickname and one of mesh.
+#[kani::proof]
+#[kani::unwind(90)]
+fn the_signed_bytes_read_back_for_one_byte_each() {
+    let nickname: [u8; 1] = kani::any();
+    let mesh: [u8; 1] = kani::any();
+
+    assert_reads_back(&nickname, &mesh);
 }

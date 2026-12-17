@@ -40,8 +40,8 @@ pub(super) enum SlotFill {
     Complete,
 }
 
-/// Fills slot `index` of a group of `total` shards with `body`; the first body of a slot stays. A group is complete when every index
-/// below `total` is filled: only a slot below `total` is ever filled, so the count of filled slots
+/// Fills slot `index` of a group of `total` shards with `body`; the first body of a slot stays. A
+/// group is complete when every index below `total` is filled: only a slot below `total` is ever filled, so the count of filled slots
 /// reaching `total` means that none is missing.
 pub(super) fn fill_slot<Slots: SlotMap>(
     slots: &mut Slots,
