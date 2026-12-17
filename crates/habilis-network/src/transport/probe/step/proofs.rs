@@ -1,5 +1,7 @@
 //! Kani proofs of one step of the probe: the race action and what to dial.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use iroh::TransportAddr;
 
 use crate::transport::probe::PathKind;
@@ -9,7 +11,7 @@ use crate::transport::probe::step::{StepInput, step};
 /// The route, when the topology has one: any address does, since the step only moves it.
 fn any_route() -> Option<TransportAddr> {
     let present: bool = kani::any();
-    present.then(|| TransportAddr::Ip("127.0.0.1:1".parse().expect("a socket address")))
+    present.then(|| TransportAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1)))
 }
 
 /// The step carries the action of `path_action`, and a nudge only to a pair that can still climb: a pair on
@@ -33,12 +35,15 @@ fn a_step_nudges_only_a_pair_that_can_climb_and_with_the_right_addresses() {
         path_action(kind, has_session),
         "the step answers with the action of the race"
     );
-    let climbing = matches!(kind, PathKind::Relay | PathKind::None | PathKind::Multihop);
-    let route_counts = matches!(kind, PathKind::Relay | PathKind::None) && has_route;
+    let (dialled, route_goes) = match kind {
+        PathKind::Ip | PathKind::WebRtc => (false, false),
+        PathKind::Relay | PathKind::None => (has_session || has_route, has_route),
+        PathKind::Multihop => (has_session, false),
+    };
     assert_eq!(
         answer.nudge.is_some(),
-        climbing && (has_session || route_counts),
-        "a pair that can climb is dialled when it has a session or a route that counts"
+        dialled,
+        "a pair on UDP or a session is not dialled, a pair on the relay or on no path is dialled with a session or a route, and a pair on multihop only with a session"
     );
     if let Some(nudge) = &answer.nudge {
         assert_eq!(
@@ -47,7 +52,7 @@ fn a_step_nudges_only_a_pair_that_can_climb_and_with_the_right_addresses() {
         );
         assert_eq!(
             nudge.route.is_some(),
-            route_counts,
+            route_goes,
             "the route goes only to a pair on the relay or on no path"
         );
     }

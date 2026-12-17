@@ -43,7 +43,9 @@ fn the_race_answers_each_selected_path_by_its_rank() {
     );
 }
 
-/// The race and the policy do not contradict each other. A pair on a path that ranks below a session
+/// The race and the policy do not contradict each other. `PathKind::None` is left out on purpose: a cold or
+/// idled-out pool reads as no path, `path_action` races again, and `wants_session` keeps a `proven` pair
+/// quiet so that the race does not start again on every alive tick. A pair on a path that ranks below a session
 /// (relay or multihop) that asks to race again wants a session, whatever the proof says, and a pair that
 /// went back to UDP, that does not need the lane, has its session detached and wants none.
 #[kani::proof]

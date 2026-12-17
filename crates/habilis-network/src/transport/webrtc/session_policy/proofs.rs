@@ -1,31 +1,35 @@
-//! Kani proofs of when a session is wanted, and who waits for the offer.
+//! Kani proofs of who waits for the offer of a session.
 
 use crate::transport::probe::PathKind;
 use crate::transport::webrtc::session_policy;
 
-/// Two nodes of one pair never both wait for the offer: only the higher id waits, so one of them always
-/// offers. Each node reads its own frame, path and proof, so the inputs of the two are independent.
+/// Only the higher id waits for the offer, and not when it holds a frame for the peer or when its proof of a
+/// direct path is stale (it was proven, and the selected path now reads as the relay or multihop). The policy
+/// of one end does not say that the other end offers: each end reads its own path, so the two can disagree,
+/// and no property of the pair follows from one end alone.
 #[kani::proof]
-fn two_nodes_of_a_pair_never_both_wait_for_the_offer() {
-    let higher_frame_held: bool = kani::any();
-    let higher_kind: Option<PathKind> = kani::any();
-    let higher_proven: bool = kani::any();
-    let lower_frame_held: bool = kani::any();
-    let lower_kind: Option<PathKind> = kani::any();
-    let lower_proven: bool = kani::any();
+fn only_the_higher_id_waits_and_not_with_a_held_frame_or_a_stale_proof() {
+    let local_is_higher: bool = kani::any();
+    let frame_held: bool = kani::any();
+    let kind: Option<PathKind> = kani::any();
+    let proven: bool = kani::any();
 
-    let higher_waits =
-        session_policy::waits_for_the_offer(true, higher_frame_held, higher_kind, higher_proven);
-    let lower_waits =
-        session_policy::waits_for_the_offer(false, lower_frame_held, lower_kind, lower_proven);
+    let waits = session_policy::waits_for_the_offer(local_is_higher, frame_held, kind, proven);
 
-    assert!(
-        !(higher_waits && lower_waits),
-        "a pair with both ends waiting for the other's offer would never get a session"
+    let proof_lost = proven && matches!(kind, Some(PathKind::Relay | PathKind::Multihop));
+    assert_eq!(
+        waits,
+        local_is_higher && !frame_held && !proof_lost,
+        "the higher id waits unless it holds a frame for the peer or its proof of a direct path is lost"
     );
-    kani::cover!(higher_waits, "the higher id waits");
+    kani::cover!(waits, "the higher id waits");
     kani::cover!(
-        !higher_waits && higher_frame_held,
+        local_is_higher && !waits && frame_held,
         "a held frame makes the higher id offer"
     );
+    kani::cover!(
+        local_is_higher && !waits && proof_lost,
+        "a lost proof makes the higher id offer"
+    );
+    kani::cover!(!local_is_higher && !waits, "the lower id never waits");
 }
