@@ -1252,6 +1252,48 @@ mod tests {
         );
     }
 
+    /// The nudge of `dial_signal` runs in the background and holds the endpoint. A close that
+    /// comes at once must not wait for it, and the log guard rejects a warning from it.
+    #[test]
+    fn a_close_right_after_dial_signal_does_not_wait_for_the_nudge() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for peer_is_lost in [false, true] {
+                    let (server, server_hub) = endpoint_with_lookup().await;
+                    let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                    let router = serve(&server, &server_hub, &admission);
+                    let (client, client_hub) = endpoint_with_lookup().await;
+                    Box::pin(dial_signal(
+                        &client,
+                        &lookup::address_book(&client),
+                        server.addr(),
+                        &client_hub,
+                        IceProfile { host_only: true },
+                    ))
+                    .await
+                    .expect("the signal round must attach a session");
+                    if peer_is_lost {
+                        router.shutdown().await.expect("shutdown");
+                        server.close().await;
+                    }
+
+                    let start = time::Instant::now();
+                    client.close().await;
+                    let taken = start.elapsed();
+                    eprintln!("close after dial_signal, peer lost: {peer_is_lost}: {taken:?}");
+                    assert!(taken < Duration::from_secs(2), "close took {taken:?}");
+
+                    if !peer_is_lost {
+                        router.shutdown().await.expect("shutdown");
+                        server.close().await;
+                    }
+                }
+            },
+        );
+    }
+
     /// A relayed connection still open when the session attaches, which is
     /// what the beacon's accept gate does to a graft for up to its deadline:
     /// iroh then holds a selected relay path to the remote and consults no
@@ -1320,16 +1362,20 @@ mod tests {
                     .connect(relay_addr.clone(), HOLD_ALPN)
                     .await
                     .expect("a relayed connection before any session");
-                dial_signal::dial_signal_with(
+                // The public function: the caller dials no nudge of its own.
+                Box::pin(dial_signal(
                     &client,
                     &lookup::address_book(&client),
                     relay_addr,
                     &client_hub,
-                    quick(),
                     IceProfile { host_only: true },
-                )
+                ))
                 .await
                 .expect("the signal round must attach a session");
+                assert!(
+                    super::super::payload_path::wait_direct(&held, Duration::from_secs(10)).await,
+                    "the connection that was open before the session stays on the relay"
+                );
 
                 let connection: Connection = time::timeout(
                     Duration::from_secs(10),

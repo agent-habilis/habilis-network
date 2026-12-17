@@ -3,7 +3,7 @@
 use super::consts::MESH_WEBRTC_SIGNAL_ALPN;
 use super::ice_profile::IceProfile;
 use super::signal_deadlines::SignalDeadlines;
-use super::web_rtc_signal_acceptor;
+use super::{nudge_acceptor, web_rtc_signal_acceptor};
 
 use anyhow::Result;
 use habilis_network_iroh_webrtc_transport::{SignalEnvelope, WebRtcHandle};
@@ -14,9 +14,12 @@ use crate::transport::LOG_TARGET;
 
 use crate::lookup::EndpointError;
 
-use n0_future::time;
+use n0_future::{task, time};
 /// Offer a session to `peer` and attach it. The caller decides *whether* to
 /// dial (see the role rule in `lifecycle`); this only performs the exchange.
+///
+/// After the attach it nudges the peer, so that a connection that the endpoint
+/// holds moves onto the session. The nudge runs in the background.
 ///
 /// # Errors
 /// The signalling dial fails, the peer refuses, or the negotiation does not
@@ -38,6 +41,22 @@ use n0_future::time;
 /// # }
 /// ```
 pub async fn dial_signal(
+    endpoint: &Endpoint,
+    book: &MemoryLookup,
+    peer: EndpointAddr,
+    handle: &WebRtcHandle,
+    ice: IceProfile,
+) -> Result<(), EndpointError> {
+    let remote = peer.id;
+    Box::pin(offer_session(endpoint, book, peer, handle, ice)).await?;
+    let endpoint = endpoint.clone();
+    task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, remote).await });
+    Ok(())
+}
+
+/// [`dial_signal`] without the nudge, for the mesh and the underlay: they nudge
+/// at their own point, after the graft.
+pub(crate) async fn offer_session(
     endpoint: &Endpoint,
     book: &MemoryLookup,
     peer: EndpointAddr,
