@@ -67,3 +67,31 @@ fn an_admission_never_evicts_a_neighbor_a_busy_peer_or_the_rendezvous() {
         "a unit that no admission may evict"
     );
 }
+
+/// An admission that evicted as many units as it was over the cap leaves none over it, and one that could
+/// evict fewer (every other peer was busy) reports exactly the units that it could not remove.
+#[kani::proof]
+fn an_admission_reports_exactly_the_units_it_could_not_remove() {
+    let units: usize = kani::any();
+    let cap: usize = kani::any();
+    let evicted: usize = kani::any();
+    kani::assume(evicted <= units);
+    let need = units.saturating_sub(cap);
+
+    let over = ceiling::over_after(units, evicted, cap);
+
+    if evicted >= need {
+        assert_eq!(over, 0, "enough evictions leave no unit over the ceiling");
+    } else {
+        assert_eq!(
+            over,
+            need - evicted,
+            "fewer evictions than needed leave exactly the difference over the ceiling"
+        );
+    }
+    kani::cover!(evicted >= need && need > 0, "an admission that makes room");
+    kani::cover!(
+        evicted < need,
+        "an admission that finds every other peer busy"
+    );
+}

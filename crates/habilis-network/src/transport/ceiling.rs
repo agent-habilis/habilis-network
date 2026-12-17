@@ -222,6 +222,12 @@ pub(crate) struct Ceiling {
     last_batch: Option<Instant>,
 }
 
+/// How many units stay over the ceiling after `evicted` of `units` were evicted: none when the evictions
+/// reached the units above `cap`, and the rest when every other peer was busy and fewer could go.
+fn over_after(units: usize, evicted: usize, cap: usize) -> usize {
+    units.saturating_sub(evicted).saturating_sub(cap)
+}
+
 /// Where a batch eviction stops: ninety percent of the ceiling, rounded up. `cap - cap / 10` is that number, and
 /// unlike `cap * 9 / 10` it cannot overflow for a ceiling near the top of `usize`.
 fn batch_target(cap: usize) -> usize {
@@ -795,7 +801,7 @@ impl Ceiling {
             tracing::info!(target: super::LOG_TARGET, victim = %young.fmt_short(), newcomer = %peer.fmt_short(), "evicting a peer younger than the minimum age: the ceiling holds");
         }
         Admission {
-            over_ceiling: units.saturating_sub(evict.len()).saturating_sub(self.cap),
+            over_ceiling: over_after(units, evict.len(), self.cap),
             evict,
             newcomers: vec![peer],
         }
