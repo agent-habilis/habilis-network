@@ -542,7 +542,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -1389,7 +1389,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7#5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7"
+source = "git+https://github.com/agent-habilis/iroh?rev=5420e97ef330df0de61fcfae4c2a8a1bb1199099#5420e97ef330df0de61fcfae4c2a8a1bb1199099"
 dependencies = [
  "backon",
  "blake3",
@@ -1438,7 +1438,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7#5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7"
+source = "git+https://github.com/agent-habilis/iroh?rev=5420e97ef330df0de61fcfae4c2a8a1bb1199099#5420e97ef330df0de61fcfae4c2a8a1bb1199099"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1456,7 +1456,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7#5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7"
+source = "git+https://github.com/agent-habilis/iroh?rev=5420e97ef330df0de61fcfae4c2a8a1bb1199099#5420e97ef330df0de61fcfae4c2a8a1bb1199099"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1506,7 +1506,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7#5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7"
+source = "git+https://github.com/agent-habilis/iroh?rev=5420e97ef330df0de61fcfae4c2a8a1bb1199099#5420e97ef330df0de61fcfae4c2a8a1bb1199099"
 dependencies = [
  "blake3",
  "bytes",
