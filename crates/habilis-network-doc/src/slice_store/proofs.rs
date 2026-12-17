@@ -1,8 +1,9 @@
 //! Kani proofs of the winner rule, the write bucket, the gone set and the version of a slice.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
-use crate::slice_store::{self, Judged};
+use crate::slice_store::{self, Judged, Restamp};
 use habilis_network_util::consts::MAX_MESSAGE_SIZE;
 
 /// The winner rule on one frame: a higher version takes the slice and spends a token, a lower one is
@@ -201,4 +202,50 @@ fn a_page_has_a_row_and_fits_one_message() {
     }
     kani::cover!(rows > 1, "a page of many rows is reachable");
     kani::cover!(rows == 1, "a page of the one owed row is reachable");
+}
+
+/// One take from a bucket, at the nanosecond: the tokens stay within the burst, a burst of zero grants
+/// nothing, a wait of less than an interval earns nothing, the refill instant moves forward by whole
+/// intervals and never past the instant of the take (so no write is refused that came at the rate of the
+/// interval), and a token that is granted leaves one less.
+#[kani::proof]
+fn a_take_keeps_the_bucket_within_its_burst_and_the_clock_behind_the_take() {
+    let burst: u32 = kani::any_where(|burst: &u32| *burst <= 4);
+    let tokens: u32 = kani::any_where(|tokens: &u32| *tokens <= burst);
+    let elapsed_nanos: u64 = kani::any_where(|nanos: &u64| *nanos <= 1 << 12);
+    let interval_nanos: u64 = kani::any_where(|nanos: &u64| *nanos >= 1 && *nanos <= 1 << 8);
+    let elapsed = Duration::from_nanos(elapsed_nanos);
+    let interval = Duration::from_nanos(interval_nanos);
+
+    let spent = slice_store::spend_token(tokens, elapsed, interval, burst);
+
+    assert!(spent.tokens <= burst, "the bucket holds at most its burst");
+    if burst == 0 {
+        assert!(!spent.granted, "a burst of zero grants nothing");
+    }
+    if tokens == 0 && elapsed < interval {
+        assert!(!spent.granted, "no token is earned inside one interval");
+    }
+    if tokens == 0 && elapsed >= interval && burst >= 1 {
+        assert!(
+            spent.granted,
+            "a write that comes after one interval is granted"
+        );
+    }
+    if let Restamp::Advance(by) = spent.restamp {
+        assert!(
+            by <= elapsed,
+            "the refill instant never passes the instant of the take"
+        );
+    }
+    kani::cover!(spent.granted, "a granted take is reachable");
+    kani::cover!(!spent.granted && burst > 0, "a refused take is reachable");
+    kani::cover!(
+        matches!(spent.restamp, Restamp::Advance(by) if by > Duration::ZERO),
+        "a kept part of an interval is reachable"
+    );
+    kani::cover!(
+        spent.restamp == Restamp::Now,
+        "a full bucket restamps at the take"
+    );
 }

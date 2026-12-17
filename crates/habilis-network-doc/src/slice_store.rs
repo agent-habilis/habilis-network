@@ -1385,19 +1385,61 @@ impl SliceStore {
             refilled: now,
         });
         let elapsed = now.saturating_duration_since(bucket.refilled);
-        let earned = elapsed.as_nanos() / interval.as_nanos().max(1);
-        let add = tokens_added(earned, burst);
-        bucket.tokens = bucket.tokens.saturating_add(add).min(burst);
-        bucket.refilled = if bucket.tokens == burst {
-            now
-        } else {
-            bucket.refilled + interval * add
+        let spent = spend_token(bucket.tokens, elapsed, interval, burst);
+        bucket.tokens = spent.tokens;
+        bucket.refilled = match spent.restamp {
+            Restamp::Now => now,
+            Restamp::Advance(by) => bucket.refilled + by,
         };
-        if bucket.tokens == 0 {
-            return false;
-        }
-        bucket.tokens -= 1;
-        true
+        spent.granted
+    }
+}
+
+/// Where a bucket moves its refill instant after a take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restamp {
+    /// To the instant of the take: the bucket is full, so there is no part of an interval to keep.
+    Now,
+    /// Forward by the intervals that were counted into tokens, so the rest of the wait is kept.
+    Advance(Duration),
+}
+
+/// What one take did to a bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spent {
+    /// The tokens that are left, after the one taken.
+    tokens: u32,
+    /// Whether a token was there to take.
+    granted: bool,
+    /// The new refill instant of the bucket.
+    restamp: Restamp,
+}
+
+/// One take from a bucket of `tokens`, `elapsed` after its refill instant. The bucket earns a token for each
+/// whole `interval` of that wait, and holds at most `burst`; then it gives one if it has one. The
+/// refill instant moves forward by the intervals that were counted, never past the instant of the take, so
+/// an author that writes at the rate of the interval is never refused, and one that waits for a part of an
+/// interval keeps that part.
+fn spend_token(tokens: u32, elapsed: Duration, interval: Duration, burst: u32) -> Spent {
+    let earned = elapsed.as_nanos() / interval.as_nanos().max(1);
+    let add = tokens_added(earned, burst);
+    let refilled = tokens.saturating_add(add).min(burst);
+    let restamp = if refilled == burst {
+        Restamp::Now
+    } else {
+        Restamp::Advance(interval * add)
+    };
+    match refilled.checked_sub(1) {
+        Some(left) => Spent {
+            tokens: left,
+            granted: true,
+            restamp,
+        },
+        None => Spent {
+            tokens: 0,
+            granted: false,
+            restamp,
+        },
     }
 }
 
