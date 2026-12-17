@@ -31,6 +31,29 @@ pub struct ShardCache {
 struct CachedGroup {
     group: ShardGroup,
     frames: Vec<WireFrame>,
+    /// The wire bytes of `frames`, as they were charged.
+    bytes: usize,
+}
+
+/// How many of the oldest groups to evict so that the cache is within `budget`, or holds one group.
+/// `group_bytes` lists the bytes of each of the `groups` groups, oldest first, and `total` is their
+/// sum.
+fn evicted_count(
+    group_bytes: impl Iterator<Item = usize>,
+    groups: usize,
+    total: usize,
+    budget: usize,
+) -> usize {
+    let mut remaining_bytes = total;
+    let mut evicted = 0;
+    for bytes in group_bytes {
+        if groups - evicted <= 1 || remaining_bytes <= budget {
+            break;
+        }
+        remaining_bytes = remaining_bytes.saturating_sub(bytes);
+        evicted += 1;
+    }
+    evicted
 }
 
 impl ShardCache {
@@ -45,12 +68,19 @@ impl ShardCache {
     pub fn insert(&mut self, group: ShardGroup, frames: Vec<WireFrame>) {
         let added: usize = frames.iter().map(WireFrame::len).sum();
         self.bytes += added;
-        self.groups.push_back(CachedGroup { group, frames });
-        while self.groups.len() > 1 && self.bytes > SHARD_CACHE_BUDGET_BYTES {
-            if let Some(evicted) = self.groups.pop_front() {
-                let freed: usize = evicted.frames.iter().map(WireFrame::len).sum();
-                self.bytes = self.bytes.saturating_sub(freed);
-            }
+        self.groups.push_back(CachedGroup {
+            group,
+            frames,
+            bytes: added,
+        });
+        let evicted = evicted_count(
+            self.groups.iter().map(|cached| cached.bytes),
+            self.groups.len(),
+            self.bytes,
+            SHARD_CACHE_BUDGET_BYTES,
+        );
+        for cached in self.groups.drain(..evicted) {
+            self.bytes = self.bytes.saturating_sub(cached.bytes);
         }
     }
 
@@ -71,3 +101,6 @@ impl ShardCache {
             })
     }
 }
+
+#[cfg(kani)]
+mod proofs;
