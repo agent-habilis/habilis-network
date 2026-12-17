@@ -3,7 +3,7 @@
  * which loads koffi in place of `bun:ffi`. Skipped unless the library is built
  * (`cargo build --release -p habilis-network-ffi`), `node` is on the PATH, and
  * koffi resolves from this package, as the smoke test is skipped without the
- * library.
+ * library. It needs Node 22.6 or later, for `--experimental-strip-types`.
  *
  * The run is a child process, because this test file runs on Bun and the
  * loader picks `bun:ffi` there.
@@ -33,12 +33,17 @@ describe.skipIf(library.path === null || node === null || !koffi)('the Node load
     // the process, and `--input-type` refuses any input but `--eval`.
     const dir = mkdtempSync(join(tmpdir(), 'habilis-node-loader-'))
     const file = join(dir, 'create.mjs')
-    writeFileSync(file, script)
-    const run = Bun.spawnSync([node ?? 'node', '--experimental-strip-types', file], {
-      env: { ...process.env, HABILIS_NETWORK_LIB: library.path ?? '' },
-      timeout: 30000,
-    })
-    rmSync(dir, { recursive: true, force: true })
+    const run = (() => {
+      try {
+        writeFileSync(file, script)
+        return Bun.spawnSync([node ?? 'node', '--experimental-strip-types', file], {
+          env: { ...process.env, HABILIS_NETWORK_LIB: library.path ?? '' },
+          timeout: 30000,
+        })
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })()
     const stderr = run.stderr.toString()
 
     expect({
