@@ -264,3 +264,6 @@ impl ChunkMapBuilder {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;
