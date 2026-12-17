@@ -13,7 +13,10 @@ mod lane_node;
 mod log_capture;
 mod wire_counter;
 
-use std::sync::Arc;
+use std::fs::{self, File, TryLockError};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::{env, io, process};
 
 use iroh::{EndpointId, SecretKey};
 use iroh_gossip::{DeliveryScope, Message};
@@ -166,6 +169,63 @@ pub(crate) fn longest_mesh_id() -> MeshId {
     best.expect("a long valid mesh id")
 }
 
+/// The ports that a test leases: above the ports that need a privilege (below 1024) and below the
+/// ephemeral ports of Linux (from 32768) and macOS (from 49152), which the system gives to each
+/// socket that asks for any port.
+const TEST_PORTS: Range<u16> = 20_000..32_000;
+
+/// Take `port` for this test process, or `None` when a test holds it. The lock of its file lasts as
+/// long as the file is open.
+fn lease(port: u16) -> Option<File> {
+    let folder = env::temp_dir().join("habilis-network-test-ports");
+    fs::create_dir_all(&folder).expect("the folder of the port leases");
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .open(folder.join(port.to_string()))
+        .expect("the lease file of a port");
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Error(error)) => panic!("the lease of port {port}: {error}"),
+    }
+}
+
+/// A loopback UDP port for a test that binds it later. No other test gets it while this test process
+/// lives, and no socket held it when it was chosen.
+pub(crate) fn free_udp_port() -> u16 {
+    static LEASES: Mutex<Vec<File>> = Mutex::new(Vec::new());
+    // Each test process starts at its own place, so that few leases are tried.
+    let count = TEST_PORTS.len();
+    let first = usize::try_from(process::id()).expect("a pid") * 16 % count;
+    for step in 0..count {
+        let place = u16::try_from((first + step) % count).expect("a place in the range");
+        let port = TEST_PORTS.start + place;
+        let Some(file) = lease(port) else { continue };
+        if bind_error(port).is_none() {
+            LEASES.lock().expect("the port leases").push(file);
+            return port;
+        }
+    }
+    panic!("no free port in {TEST_PORTS:?}");
+}
+
+/// Why `port` does not bind now, on the loopback address or on any address.
+fn bind_error(port: u16) -> Option<io::Error> {
+    [net::Ipv4Addr::LOCALHOST, net::Ipv4Addr::UNSPECIFIED]
+        .into_iter()
+        .find_map(|address| net::UdpSocket::bind((address, port)).err())
+}
+
+/// The state of each of `ports`, for the message of an assert that a busy port can fail.
+pub(crate) fn port_states(ports: &[u16]) -> String {
+    let states = ports.iter().map(|&port| match bind_error(port) {
+        None => format!("{port} free"),
+        Some(error) => format!("{port} {error}"),
+    });
+    states.collect::<Vec<_>>().join(", ")
+}
+
 /// A deterministic endpoint id from `seed`, so a test can name the same peer
 /// twice and assert on identity.
 pub(crate) fn endpoint_id(seed: u8) -> EndpointId {
@@ -278,5 +338,20 @@ mod test_key_tests {
             super::test_key("swift-cedar"),
             "the same text gave two keys"
         );
+    }
+}
+
+#[cfg(test)]
+mod free_port_tests {
+    use super::{TEST_PORTS, free_udp_port, lease};
+
+    /// Each test runs in its own process, beside others: a port that one of them chose must be
+    /// refused to the next, between the choice and the bind too.
+    #[test]
+    fn a_chosen_port_is_refused_to_a_second_taker() {
+        let port = free_udp_port();
+        assert!(lease(port).is_none(), "another test can take port {port}");
+        assert!(TEST_PORTS.contains(&port), "port {port}");
+        assert_ne!(free_udp_port(), port, "2 calls gave one port");
     }
 }

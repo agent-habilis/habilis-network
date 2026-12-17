@@ -1551,10 +1551,7 @@ mod tests {
             use crate::transport::MeshSender;
             use crate::util::clock::Instant;
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_udp_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
@@ -1649,10 +1646,7 @@ mod tests {
         use crate::transport::MeshSender;
         use crate::util::clock::Instant;
 
-        let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr())
-            .expect("a free loopback port")
-            .port();
+        let port = testing::free_udp_port();
         let secret = iroh::SecretKey::generate();
         let params = beacon::RendezvousParams {
             topic_id: proto::TopicId::from_bytes([6u8; 32]),
@@ -1838,10 +1832,7 @@ mod tests {
                 "no rendezvous port is free: other processes hold every port of this room",
             );
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_udp_port();
             let params_of = |seed: u8| {
                 let secret = iroh::SecretKey::generate();
                 beacon::RendezvousParams {
@@ -1963,12 +1954,7 @@ mod tests {
 
     impl HolderOnTheSecondRung {
         async fn new() -> Self {
-            let free_port = || {
-                let socket = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                    .expect("a free loopback port");
-                socket.local_addr().expect("a free loopback port").port()
-            };
-            let (first_port, second_port) = (free_port(), free_port());
+            let (first_port, second_port) = (testing::free_udp_port(), testing::free_udp_port());
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 topic_id: proto::TopicId::from_bytes([8u8; 32]),
@@ -2009,7 +1995,8 @@ mod tests {
                     &mut other_probe,
                 )
                 .await,
-                "the other mesh claims the first rung"
+                "the other mesh claims the first rung: {}",
+                testing::port_states(&other.bind_ports)
             );
 
             let endpoint = loopback_endpoint().await;
@@ -2026,7 +2013,8 @@ mod tests {
                     &mut probe
                 )
                 .await,
-                "the member walks past the foreign rung and binds the second"
+                "the member walks past the foreign rung and binds the second: {}",
+                testing::port_states(&params.bind_ports)
             );
             if let Some(held) = other_beacon.take() {
                 held.shed_and_wait().await;
@@ -2490,10 +2478,7 @@ mod tests {
             use crate::transport::MeshSender;
             use crate::util::clock::Instant;
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_udp_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
@@ -2597,10 +2582,7 @@ mod tests {
             use crate::testing::{fresh_state, nick};
             use crate::transport::MeshSender;
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_udp_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),

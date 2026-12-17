@@ -43,9 +43,7 @@ use tokio::{task as tokio_task, time as tokio_time};
 fn ladder_of_two() -> (net::UdpSocket, Vec<u16>) {
     let first = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
         .expect("a loopback socket for the first rung");
-    let bound =
-        net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
-    let second = bound.expect("a free loopback port").port();
+    let second = testing::free_udp_port();
     let ports = vec![first.local_addr().expect("its address").port(), second];
     (first, ports)
 }
@@ -113,7 +111,8 @@ fn a_walk_that_meets_another_meshs_beacon_binds_the_next_rung_at_once() {
                 &mut other_probe,
             )
             .await,
-            "the other mesh claims the first rung"
+            "the other mesh claims the first rung: {}",
+            testing::port_states(&other.bind_ports)
         );
 
         let mut params = public_params();
@@ -167,9 +166,7 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
 
         // TODO(pure): the dial meets another identity on purpose here.
         ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
-        let bound =
-            net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
         let holder = loopback_endpoint().await;
@@ -186,7 +183,8 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
                 &mut holder_probe,
             )
             .await,
-            "the beacon claims the rung"
+            "the beacon claims the rung: {}",
+            testing::port_states(&params.bind_ports)
         );
         let silent =
             net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a silent loopback socket");
@@ -813,9 +811,7 @@ fn a_walk_that_reads_a_holder_of_our_mesh_says_so() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use super::{Held, claim};
 
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
 
@@ -1634,15 +1630,7 @@ fn reading_a_ladder_with_no_busy_rung_leaves_no_endpoint_open_when_the_runtime_d
 #[test]
 fn a_claim_leaves_the_endpoint_knowing_only_the_rung_it_bound() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let sockets: Vec<_> = (0..3)
-            .map(|_| {
-                net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a free loopback port")
-            })
-            .collect();
-        let socket_refs = sockets.iter();
-        let addrs = socket_refs.map(|socket| socket.local_addr().expect("its address"));
-        let rungs: Vec<u16> = addrs.map(|address| address.port()).collect();
-        drop(sockets);
+        let rungs: Vec<u16> = (0..3).map(|_| testing::free_udp_port()).collect();
         let mut params = public_params();
         params.bind_ports = rungs.clone();
         let peer = loopback_endpoint().await;
@@ -1753,7 +1741,8 @@ async fn dial_of_the_rendezvous_after_the_bind(
                 &mut other_probe,
             )
             .await,
-            "the other mesh claims the first rung"
+            "the other mesh claims the first rung: {}",
+            testing::port_states(&other.bind_ports)
         );
     }
 
@@ -2056,15 +2045,7 @@ fn a_silent_rung_stays_out_of_the_book_and_is_asked_again() {
 #[test]
 fn a_member_that_knows_a_holder_finds_the_rung_it_moved_to() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let sockets: Vec<_> = (0..2)
-            .map(|_| {
-                net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a free loopback port")
-            })
-            .collect();
-        let socket_refs = sockets.iter();
-        let addrs = socket_refs.map(|socket| socket.local_addr().expect("its address"));
-        let rungs: Vec<u16> = addrs.map(|address| address.port()).collect();
-        drop(sockets);
+        let rungs: Vec<u16> = (0..2).map(|_| testing::free_udp_port()).collect();
         let mut params = public_params();
         params.bind_ports = rungs.clone();
         let holder_peer = loopback_endpoint().await;
@@ -2072,7 +2053,8 @@ fn a_member_that_knows_a_holder_finds_the_rung_it_moved_to() {
         let mut beacon = None;
         assert!(
             claim::claim(&params, &holder_peer, &holder_book, &mut beacon).await,
-            "a member that knows a holder finds the rung it moved to"
+            "a member that knows a holder finds the rung it moved to: {}",
+            testing::port_states(&params.bind_ports)
         );
         let held_rung = beacon.as_ref().and_then(|held| held.rung_in(&rungs));
         let on = held_rung.expect("the beacon is bound on a rung");
@@ -3401,9 +3383,7 @@ fn a_rendezvous_does_not_dial_its_own_peer() {
         use futures_util::StreamExt as _;
         use iroh_gossip::Event;
 
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
 
