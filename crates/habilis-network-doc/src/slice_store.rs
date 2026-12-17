@@ -15,6 +15,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::hash::Hash;
 use std::time::Duration;
 
 use habilis_network_util::clock::Instant;
@@ -1222,10 +1223,8 @@ impl SliceStore {
     /// page of keys: the first `page_rows` distinct keys of `keys` are looked up, and the rest are ignored, so
     /// the asker pulls again for them. A gone key is never held, so it is never served.
     pub fn serve<'a>(&'a self, keys: &'a [AuthorKey]) -> impl Iterator<Item = Verified> + 'a {
-        let mut asked = HashSet::new();
-        let distinct = keys.iter().filter(move |key| asked.insert(**key));
-        let first = distinct.take(self.page_rows());
-        let held = first.filter_map(move |key| self.slices.get(key));
+        let first = first_distinct(keys, HashSet::new(), self.page_rows());
+        let held = first.filter_map(move |key| self.slices.get(&key));
         held.map(|slice| slice.frame.clone())
     }
 
@@ -1441,6 +1440,30 @@ fn spend_token(tokens: u32, elapsed: Duration, interval: Duration, burst: u32) -
             restamp,
         },
     }
+}
+
+/// The set of keys that a pull has named so far: it says whether a key is new to it.
+trait Asked<Name> {
+    /// Notes `name`, and says whether it was not there before.
+    fn first_time(&mut self, name: Name) -> bool;
+}
+
+impl<Name: Eq + Hash> Asked<Name> for HashSet<Name> {
+    fn first_time(&mut self, name: Name) -> bool {
+        self.insert(name)
+    }
+}
+
+/// The first `limit` distinct names of `names`, in the order they come, so a pull that names a key twice or names
+/// more than a page holds is answered with at most one page.
+fn first_distinct<Name: Copy, Set: Asked<Name>>(
+    names: &[Name],
+    mut asked: Set,
+    limit: usize,
+) -> impl Iterator<Item = Name> {
+    let listed = names.iter().copied();
+    let fresh = listed.filter(move |name| asked.first_time(*name));
+    fresh.take(limit)
 }
 
 /// What the winner rule says of a frame against the slice that a store holds for its key.
