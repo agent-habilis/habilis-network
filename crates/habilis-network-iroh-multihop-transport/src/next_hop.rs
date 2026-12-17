@@ -8,18 +8,18 @@ use crate::link_metric::LinkMetric;
 
 /// What a node does with a cell that is not for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NextHop {
+pub(crate) enum NextHop<Node = AppId> {
     /// Send the cell to this neighbor.
-    Forward(AppId),
+    Forward(Node),
     /// No neighbor can reach the destination now: the cell is dropped.
     Unreachable,
     /// The best neighbor is the hop that the cell came from: the tables disagree, and the cell is dropped.
     TurnedBack,
 }
 
-impl NextHop {
+impl<Node: Copy + PartialEq> NextHop<Node> {
     /// This next hop for a cell that came from `from`: a cell never goes back to the hop that it came from.
-    pub(crate) fn unless_from(self, from: Option<AppId>) -> Self {
+    pub(crate) fn unless_from(self, from: Option<Node>) -> Self {
         if let Self::Forward(neighbor) = self
             && from == Some(neighbor)
         {
@@ -65,13 +65,28 @@ pub(crate) fn next_hop(
     gate: GateView<'_>,
     from: Option<AppId>,
 ) -> NextHop {
-    let best = best_neighbor(
+    choose_hop(
         neighbors,
         distances,
         |neighbor| gate.waiting.contains(neighbor),
         |neighbor| gate.stuck.contains(neighbor),
-    );
-    match best {
+        from,
+    )
+}
+
+/// The rule of [`next_hop`] over any node type, any distance map and any two sets, which are given as
+/// the two tests `waiting` and `stuck`.
+fn choose_hop<Node>(
+    neighbors: &[(Node, LinkMetric)],
+    distances: &impl DistanceMap<Node>,
+    waiting: impl Fn(&Node) -> bool,
+    stuck: impl Fn(&Node) -> bool,
+    from: Option<Node>,
+) -> NextHop<Node>
+where
+    Node: Copy + Ord,
+{
+    match best_neighbor(neighbors, distances, waiting, stuck) {
         None => NextHop::Unreachable,
         Some(neighbor) => NextHop::Forward(neighbor).unless_from(from),
     }
