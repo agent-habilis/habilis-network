@@ -21,8 +21,6 @@ const OTHER_TAGS: &str = "~other";
 const TOP_TAGS: usize = 6;
 /// How far from the start of a frame the kind, the tag and the start of the body lie.
 const HEAD_SCAN: usize = 600;
-/// How far from the end of a frame the end of the body and the shard header lie.
-const TAIL_SCAN: usize = 2048;
 
 /// The kinds of frame that the census tells apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,8 +108,65 @@ pub(crate) struct FrameShape<'frame> {
     pub(crate) tag: Option<&'frame str>,
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+// The reader of a frame takes the search that it needs as a parameter: `Fn(haystack, needle)` that gives
+// the index of the first `needle` in `haystack`. A proof passes a plain loop for it, and what it proves
+// is the logic of the reader for any finder that returns the first match.
+
+/// A plain search that returns the first match, for a proof and for the test that checks that the
+/// `memchr` search says the same.
+#[cfg(any(test, kani))]
+fn find_windows(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// The finder that a node runs: the `memchr` search.
+fn find_memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     memmem::find(haystack, needle)
+}
+
+/// The key that ends the body and starts the signature block, as the wire writes it.
+const PUBKEY_KEY: &[u8] = b"\",\"pubkey\":\"";
+const SIG_KEY: &[u8] = b",\"sig\":\"";
+const SHARD_KEY: &[u8] = b",\"shard\":{";
+
+/// Where the signature block starts: the first `","pubkey":"` at or after `body_start`.
+fn signature_at(
+    frame: &[u8],
+    body_start: usize,
+    find: impl Fn(&[u8], &[u8]) -> Option<usize>,
+) -> Option<usize> {
+    let rest = frame.get(body_start..)?;
+    find(rest, PUBKEY_KEY).map(|at| body_start + at)
+}
+
+/// The index of the closing quote of the string that starts at `from`, if there is one.
+fn quote_end(frame: &[u8], from: usize) -> Option<usize> {
+    let rest = frame.get(from..)?;
+    rest.iter()
+        .position(|&byte| byte == b'"')
+        .map(|at| from + at)
+}
+
+/// Whether the shard header follows the signature block that starts at `signed_at`: the wire writes
+/// `"pubkey":"..","sig":"..","shard":{`, in that order, so only a header right after the signature counts,
+/// and the same bytes in the `ext` that comes after it do not.
+fn shard_follows(frame: &[u8], signed_at: usize) -> bool {
+    let after_key = signed_at + PUBKEY_KEY.len();
+    let Some(key_end) = quote_end(frame, after_key) else {
+        return false;
+    };
+    let Some(after_quote) = frame.get(key_end + 1..) else {
+        return false;
+    };
+    if !after_quote.starts_with(SIG_KEY) {
+        return false;
+    }
+    let sig_from = key_end + 1 + SIG_KEY.len();
+    quote_end(frame, sig_from)
+        .and_then(|sig_end| frame.get(sig_end + 1..))
+        .is_some_and(|rest| rest.starts_with(SHARD_KEY))
 }
 
 /// The bytes after `key` up to the next quote, and where they start.
@@ -119,6 +174,7 @@ fn value_after<'frame>(
     frame: &'frame [u8],
     key: &[u8],
     from: usize,
+    find: impl Fn(&[u8], &[u8]) -> Option<usize>,
 ) -> Option<(&'frame [u8], usize)> {
     let head = frame.get(from..frame.len().min(from + HEAD_SCAN))?;
     let start = from + find(head, key)? + key.len();
@@ -131,43 +187,37 @@ impl<'frame> FrameShape<'frame> {
     /// Read the shape of `frame`. A frame that does not look like ours is `other`, with its wire
     /// bytes and no body.
     pub(crate) fn of(frame: &'frame [u8]) -> Self {
+        Self::of_with(frame, find_memmem)
+    }
+
+    /// [`of`](Self::of) with the search for a key as a parameter.
+    fn of_with(frame: &'frame [u8], find: impl Fn(&[u8], &[u8]) -> Option<usize>) -> Self {
         let other = Self {
             class: FrameClass::Other,
             wire: frame.len(),
             body: 0,
             tag: None,
         };
-        let Some((wire_type, type_at)) = value_after(frame, b"\"type\":\"", 0) else {
+        let Some((wire_type, type_at)) = value_after(frame, b"\"type\":\"", 0, &find) else {
             return other;
         };
         let mut class = FrameClass::of_wire_type(wire_type);
         let tag = if class == FrameClass::App {
-            value_after(frame, b"\"tag\":\"", type_at).and_then(|(tag, _)| str::from_utf8(tag).ok())
+            value_after(frame, b"\"tag\":\"", type_at, &find)
+                .and_then(|(tag, _)| str::from_utf8(tag).ok())
         } else {
             None
         };
-        let body_start = value_after(frame, b"\"body\":\"", type_at).map(|(_, start)| start);
-        let tail_from = frame.len().saturating_sub(TAIL_SCAN).max(type_at);
-        let tail = frame.get(tail_from..).unwrap_or_default();
-        // The end of the body is the first unescaped `","pubkey":"` after it: a quote in the body is
-        // escaped, so the body cannot hold it. It is near the end of a frame, so the tail is searched
-        // first; a large `ext` pushes it out of the tail, and then the frame is searched from the body.
-        let in_tail = find(tail, b"\",\"pubkey\":\"").map(|at| tail_from + at);
-        let beyond_tail = || {
-            let from = body_start?;
-            let rest = frame.get(from..)?;
-            find(rest, b"\",\"pubkey\":\"").map(|at| from + at)
-        };
-        let signed_at = in_tail.or_else(beyond_tail);
+        let body_start = value_after(frame, b"\"body\":\"", type_at, &find).map(|(_, start)| start);
+        // The end of the body is the first `","pubkey":"` after its start: a quote in the body is
+        // escaped, so the body cannot hold it. The `ext` after the signature is the sender's text and
+        // can hold the same bytes, so a search that starts anywhere past the body start can land in it.
+        let signed_at = body_start.and_then(|from| signature_at(frame, from, &find));
         let body = match (body_start, signed_at) {
-            (Some(start), Some(end)) if end >= start => end - start,
+            (Some(start), Some(end)) => end - start,
             _ => 0,
         };
-        if let Some(at) = signed_at
-            && frame
-                .get(at..)
-                .is_some_and(|rest| find(rest, b",\"shard\":{").is_some())
-        {
+        if signed_at.is_some_and(|at| shard_follows(frame, at)) {
             class = FrameClass::Shard;
         }
         Self {
@@ -415,6 +465,9 @@ pub(crate) fn app_frame_with_tag(tag: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::{CLASS_COUNT, FrameClass, FrameShape, TagBytes, WireOut, by_class};
@@ -438,6 +491,54 @@ mod tests {
             "the body is 13 bytes of the frame"
         );
         assert_eq!(shape.wire, frame.len(), "the wire size is the whole frame");
+    }
+
+    /// The `ext` of a frame is the sender's text. A key of it that reads like the end of the body, past a
+    /// window of a large `ext`, must not move the end of the body, and a key of it that reads like a shard
+    /// header must not make an app frame a shard.
+    #[test]
+    fn an_ext_that_imitates_the_envelope_changes_neither_the_body_nor_the_class() {
+        let pad = "x".repeat(3000);
+        let big = format!(
+            r#"{{"v":"18.0","id":"i","type":"app","tag":"t","mesh":"m","author":"a","ts":1,"body":"hello","pubkey":"ab","sig":"cd","ext":{{"pad":"{pad}","pubkey":"z"}}}}"#
+        );
+        let big_shape = FrameShape::of(big.as_bytes());
+        assert_eq!(
+            big_shape.body, 5,
+            "a pubkey key inside a large ext moved the end of the body"
+        );
+
+        let imitating = br#"{"v":"18.0","id":"i","type":"app","tag":"t","mesh":"m","author":"a","ts":1,"body":"hello","pubkey":"ab","sig":"cd","ext":{"x":1,"shard":{"idx":0}}}"#;
+        let imitating_shape = FrameShape::of(imitating);
+        assert_eq!(
+            imitating_shape.class,
+            FrameClass::App,
+            "a shard key inside ext made an app frame a shard"
+        );
+    }
+
+    /// The proofs read the frame with a plain search in place of the `memchr` one. They hold for any
+    /// finder that returns the first match, so the two must agree: on needles of the frame, at the start,
+    /// in the middle, at the end, twice, and absent.
+    #[test]
+    fn the_memchr_search_and_the_plain_search_return_the_same_first_match() {
+        let cases: [(&[u8], &[u8]); 8] = [
+            (b"", b"ab"),
+            (b"ab", b"ab"),
+            (b"xxab", b"ab"),
+            (b"abxx", b"ab"),
+            (b"xabxabx", b"ab"),
+            (b"xaxb", b"ab"),
+            (br#"x","pubkey":"y","pubkey":"z"#, br#"","pubkey":""#),
+            (b"aab", b"ab"),
+        ];
+        for (haystack, needle) in cases {
+            assert_eq!(
+                super::find_memmem(haystack, needle),
+                super::find_windows(haystack, needle),
+                "the searches disagree on {haystack:?} for {needle:?}"
+            );
+        }
     }
 
     #[test]
