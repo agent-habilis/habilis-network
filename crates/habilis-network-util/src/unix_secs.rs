@@ -59,6 +59,25 @@ impl UnixSecs {
         )
     }
 
+    /// A deadline at least `ttl` from now: the first whole second at or after the exact time
+    /// `now + ttl`. Rounding the start down instead (the whole second of now, plus `ttl` in whole
+    /// seconds) gives up to a second less: a deadline of one second set at `x.999` would pass one
+    /// millisecond later.
+    #[must_use]
+    pub fn deadline_after(ttl: Duration) -> Self {
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        Self::first_second_at_or_after(since_epoch.saturating_add(ttl))
+    }
+
+    /// The first whole second at or after `since_epoch`, the exact time since the epoch.
+    fn first_second_at_or_after(since_epoch: Duration) -> Self {
+        let whole = since_epoch.as_secs();
+        let up = u64::from(since_epoch.subsec_nanos() > 0);
+        Self::clamped(i128::from(whole) + i128::from(up))
+    }
+
     /// The time from `earlier` to this point. Zero when `earlier` is not earlier, so a clock that
     /// was set back is no negative span and no panic. The span is exact: an `i128` holds the
     /// difference of two counts, and a `u64` of seconds holds every span that is not negative.
@@ -292,5 +311,35 @@ mod unix_secs_tests {
         );
         // 2020-01-01: the "0 on failure" path is not the normal case.
         assert!(before > UnixSecs::from(1_577_836_800), "now is after 2020");
+    }
+
+    /// A deadline set at any point inside a second is never closer than its ttl: the edge that a
+    /// whole second of now plus the ttl got wrong, a start at `x.999`, is the first case.
+    #[test]
+    fn a_deadline_is_never_closer_than_its_ttl() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Duration::from_secs(1_700_000_000);
+        for offset_ms in [999, 0, 1, 500] {
+            for ttl in [
+                Duration::from_millis(1),
+                Duration::from_millis(999),
+                Duration::from_secs(1),
+                Duration::from_millis(1_500),
+            ] {
+                let now = start + Duration::from_millis(offset_ms);
+                let deadline = UnixSecs::first_second_at_or_after(now + ttl);
+                let deadline_at = Duration::from_secs(
+                    u64::try_from(deadline.as_secs()).expect("after the epoch"),
+                );
+                assert!(
+                    deadline_at >= now + ttl,
+                    "set at {offset_ms} ms into a second with ttl {ttl:?}: the deadline {deadline_at:?} is closer than the ttl"
+                );
+                assert!(
+                    deadline_at < now + ttl + Duration::from_secs(1),
+                    "the deadline is the first whole second at or after now + ttl"
+                );
+            }
+        }
     }
 }
