@@ -36,7 +36,7 @@ pub enum DigestError {
     /// An entry is outside the range of its page.
     OutsideRange,
     /// The range of the page breaks the contract of its place: the first page starts at the zero
-    /// key, and the last page has no end key.
+    /// key, only the last page has no end key, and an end key is past the first key.
     BadRange,
     /// The total is not the number of pages that the entries fill at the row count.
     BadTotal,
@@ -55,7 +55,7 @@ impl fmt::Display for DigestError {
             Self::OutsideRange => "an entry is outside the page range",
             Self::BadTotal => "the total is not the number of pages that the entries fill",
             Self::BadRange => {
-                "the page range breaks the contract of its place: the first page starts at the zero key, and the last page has no end key"
+                "the page range breaks the contract of its place: the first page starts at the zero key, only the last page has no end key, and an end key is past the first key"
             }
         };
         formatter.write_str(text)

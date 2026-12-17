@@ -93,7 +93,7 @@ fn an_identifier_is_refused_by_length_before_charset() {
 
     let forbidden = count >= 1
         && (identifier::is_forbidden(first) || (count >= 2 && identifier::is_forbidden(last)));
-    if count == 0 || count > identifier::MAX_CHARS {
+    if count == 0 || count > 32 {
         assert!(
             matches!(refused, Some(identifier::Refusal::Length(length)) if length == count),
             "a count outside 1..=32 is a length refusal, whatever the scalars"

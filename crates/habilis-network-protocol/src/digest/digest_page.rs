@@ -32,8 +32,9 @@ impl DigestPage {
     /// The refusals of the parser: no row, an index past the total, entries that are not sorted, and
     /// an entry outside the page range. A total that is not the number of pages the entries fill at
     /// `rows` to a page is refused too, so the last page never has an end key and no page is empty
-    /// past the first. The parser refuses a first page that does not start at the zero key and a
-    /// last page that has an end key, a page that this function never builds.
+    /// past the first. The parser refuses a first page that does not start at the zero key, a last
+    /// page that has an end key, a page before the last with no end key, and an empty range: pages
+    /// that this function never builds.
     ///
     /// # Examples
     ///
@@ -209,8 +210,9 @@ impl TryFrom<PageWire> for DigestPage {
         if wire.index >= wire.total {
             return Err(DigestError::IndexPastTotal);
         }
-        // The range has a contract by place: the first page starts at the zero key, and the last
-        // page runs to the end of the key space. A store builds no other page.
+        // The range has a contract by place: the first page starts at the zero key, only the last
+        // page runs to the end of the key space, and an end key is past the first key. A store
+        // builds no other page.
         let zero = AuthorKey::from([0; 32]);
         let first_starts_wrong = wire.index == 0 && first_key.as_bytes() != zero.as_bytes();
         let last_ends_wrong = wire.index + 1 == wire.total && end_key.is_some();

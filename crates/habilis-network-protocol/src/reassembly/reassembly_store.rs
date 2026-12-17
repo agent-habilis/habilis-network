@@ -1,6 +1,6 @@
 //! The dedicated buffer of partial multipart bodies, and its synthesis.
 
-use super::slot_map::{SlotFill, SlotMap, fill_slot};
+use super::slot_map::{self, SlotFill, SlotMap};
 use super::{RepairTicket, ShardIngest};
 
 use std::collections::{BTreeMap, HashMap};
@@ -152,7 +152,7 @@ impl ReassemblyStore {
                 });
         group.last_seen = now;
         group.bytes += charge;
-        let fill = fill_slot(
+        let fill = slot_map::fill_slot(
             &mut group.slots,
             group.total,
             shard.index,

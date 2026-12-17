@@ -32,13 +32,15 @@ impl SlotMap for BTreeMap<u32, String> {
 pub(super) enum SlotFill {
     /// The index is not below the total: no slot of the group, so nothing was filled.
     OutOfRange,
+    /// The slot was filled already: the first body stays, and the group is as it was.
+    Duplicate,
     /// A slot was filled, and the group still lacks one.
     Buffered,
     /// Every index below the total is filled.
     Complete,
 }
 
-/// Fills slot `index` of a group of `total` shards with `body`. A group is complete when every index
+/// Fills slot `index` of a group of `total` shards with `body`; the first body of a slot stays. A group is complete when every index
 /// below `total` is filled: only a slot below `total` is ever filled, so the count of filled slots
 /// reaching `total` means that none is missing.
 pub(super) fn fill_slot<Slots: SlotMap>(
@@ -49,6 +51,9 @@ pub(super) fn fill_slot<Slots: SlotMap>(
 ) -> SlotFill {
     if index >= total {
         return SlotFill::OutOfRange;
+    }
+    if slots.has(index) {
+        return SlotFill::Duplicate;
     }
     slots.put(index, body);
     if slots.filled() as u64 == u64::from(total) {

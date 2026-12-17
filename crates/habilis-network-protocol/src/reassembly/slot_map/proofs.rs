@@ -2,69 +2,78 @@
 
 use crate::reassembly::slot_map::{self, SlotFill, SlotMap};
 
-/// Four slots, as flags: the proof needs no heap and no map.
+/// Four slots, each empty or holding a one byte tag of the body it got: the proof needs no heap and
+/// no map.
 struct ArrayMap {
-    filled: [bool; 4],
+    held: [Option<u8>; 4],
 }
 
 impl SlotMap for ArrayMap {
     fn has(&self, index: u32) -> bool {
         let at = usize::try_from(index).unwrap_or(usize::MAX);
-        self.filled.get(at).copied().unwrap_or(false)
+        self.held.get(at).copied().flatten().is_some()
     }
 
-    fn put(&mut self, index: u32, _body: &str) {
+    fn put(&mut self, index: u32, body: &str) {
         let at = usize::try_from(index).unwrap_or(usize::MAX);
-        if let Some(slot) = self.filled.get_mut(at) {
-            *slot = true;
+        let tag = body.bytes().next().unwrap_or(0);
+        if let Some(slot) = self.held.get_mut(at) {
+            *slot = Some(tag);
         }
     }
 
     fn filled(&self) -> usize {
-        self.filled.iter().filter(|slot| **slot).count()
+        self.held.iter().filter(|slot| slot.is_some()).count()
     }
 }
 
-/// A group completes only when every index below its total is filled, whatever indexes arrive, the
-/// ones past the total and the repeats included. One step of an induction: the invariant holds
-/// before a fill and after it.
+/// A fill completes the group exactly when its index is below the total, its slot was empty, and
+/// every index below the total is filled afterwards. A re-delivery changes nothing and never fires
+/// the completion again, and no slot at or past the total is ever filled. One step of an induction:
+/// the invariant holds before a fill and after it.
 #[kani::proof]
 #[kani::unwind(6)]
-fn a_group_completes_only_when_every_index_below_the_total_is_filled() {
+fn a_group_completes_exactly_when_the_last_missing_index_arrives() {
     let total: u32 = kani::any_where(|total: &u32| (2..=4).contains(total));
     let mut slots = ArrayMap {
-        filled: [kani::any(), kani::any(), kani::any(), kani::any()],
+        held: [
+            if kani::any() { Some(kani::any()) } else { None },
+            if kani::any() { Some(kani::any()) } else { None },
+            if kani::any() { Some(kani::any()) } else { None },
+            if kani::any() { Some(kani::any()) } else { None },
+        ],
     };
     kani::assume(
         slots
-            .filled
+            .held
             .iter()
             .enumerate()
-            .all(|(at, slot)| !*slot || at < total as usize),
+            .all(|(at, slot)| slot.is_none() || at < total as usize),
     );
     let index: u32 = kani::any_where(|index: &u32| *index <= 5);
+    let before = slots.held;
+    let was_filled = slots.has(index);
 
-    let fill = slot_map::fill_slot(&mut slots, total, index, "");
+    let fill = slot_map::fill_slot(&mut slots, total, index, "z");
 
-    let below_total_all_filled = (0..total as usize).all(|at| slots.filled[at]);
-    if fill == SlotFill::Complete {
-        assert!(
-            below_total_all_filled,
-            "a complete group has no missing index"
-        );
-    }
-    if fill == SlotFill::OutOfRange {
-        assert!(
-            index >= total,
-            "only an index past the total is out of range"
+    let all_below_total_filled = (0..total as usize).all(|at| slots.held[at].is_some());
+    assert_eq!(
+        fill == SlotFill::Complete,
+        index < total && !was_filled && all_below_total_filled,
+        "the group completes when its last missing index arrives, and only then"
+    );
+    if was_filled {
+        assert_eq!(
+            slots.held, before,
+            "a re-delivery keeps the first body and changes nothing"
         );
     }
     assert!(
         slots
-            .filled
+            .held
             .iter()
             .enumerate()
-            .all(|(at, slot)| !*slot || at < total as usize),
+            .all(|(at, slot)| slot.is_none() || at < total as usize),
         "no slot at or past the total is ever filled"
     );
     kani::cover!(fill == SlotFill::Complete, "completion is reachable");
@@ -72,5 +81,6 @@ fn a_group_completes_only_when_every_index_below_the_total_is_filled() {
         fill == SlotFill::OutOfRange,
         "an index past the total is reachable"
     );
+    kani::cover!(fill == SlotFill::Duplicate, "a re-delivery is reachable");
     kani::cover!(fill == SlotFill::Buffered, "a partial group is reachable");
 }
