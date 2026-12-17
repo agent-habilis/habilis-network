@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn a_package_without_proofs_selects_nothing() {
-        let kept: Vec<&str> = selected(&["habilis-network-util".to_owned()]);
+        let kept: Vec<&str> = selected(&["habilis-network-wasm".to_owned()]);
         let none: Vec<&str> = Vec::new();
         assert_eq!(kept, none);
     }
@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn a_proof_crate_among_others_is_kept() {
         let packages = [
-            "habilis-network-util".to_owned(),
+            "habilis-network-wasm".to_owned(),
             PROOF_CRATES[0].to_owned(),
         ];
         assert_eq!(selected(&packages), [PROOF_CRATES[0]]);
