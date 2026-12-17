@@ -1,5 +1,6 @@
 //! The dedicated buffer of partial multipart bodies, and its synthesis.
 
+use super::slot_map::{SlotFill, SlotMap, fill_slot};
 use super::{RepairTicket, ShardIngest};
 
 use std::collections::{BTreeMap, HashMap};
@@ -60,7 +61,7 @@ pub(super) struct PartialGroup {
 
 impl PartialGroup {
     fn is_complete(&self) -> bool {
-        self.slots.len() as u64 == u64::from(self.total)
+        self.slots.filled() as u64 == u64::from(self.total)
     }
 }
 
@@ -115,7 +116,7 @@ impl ReassemblyStore {
             if group.total != shard.total || group.kind != shard_msg.kind {
                 return ShardIngest::Dropped;
             }
-            if group.slots.contains_key(&shard.index) {
+            if group.slots.has(shard.index) {
                 // First-seen wins per idx. Deliberately NO liveness refresh: a
                 // resent duplicate is not progress, and refreshing on it would
                 // let an attacker keepalive a dead group forever.
@@ -151,16 +152,19 @@ impl ReassemblyStore {
                 });
         group.last_seen = now;
         group.bytes += charge;
-        group
-            .slots
-            .insert(shard.index, shard_msg.body.as_str().to_owned());
+        let fill = fill_slot(
+            &mut group.slots,
+            group.total,
+            shard.index,
+            shard_msg.body.as_str(),
+        );
         if shard.index == 0 {
             group.header = Some(shard_msg.clone());
         }
         *self.author_bytes.entry(key.0).or_default() += charge;
         self.total_bytes += charge;
 
-        if !group.is_complete() {
+        if fill != SlotFill::Complete {
             return ShardIngest::Buffered;
         }
         let group_id = &key.1;
@@ -272,7 +276,7 @@ impl ReassemblyStore {
             }
             group.last_repair = Some(now);
             let missing: Vec<u32> = (0..group.total)
-                .filter(|index| !group.slots.contains_key(index))
+                .filter(|index| !group.slots.has(*index))
                 .take(REASSEMBLY_REPAIR_MAX_IDXS)
                 .collect();
             tickets.push(RepairTicket {

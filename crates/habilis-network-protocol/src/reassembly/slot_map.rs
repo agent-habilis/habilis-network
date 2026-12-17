@@ -1,0 +1,62 @@
+//! The slots of one partial multipart body, behind a seam so a proof can use a small map.
+
+use std::collections::BTreeMap;
+
+/// The slots of a group, by index. Production holds a `BTreeMap`, which never allocates by `total`;
+/// a proof holds a small array.
+pub(super) trait SlotMap {
+    /// Whether the slot `index` is filled.
+    fn has(&self, index: u32) -> bool;
+    /// Fills the slot `index` with `body`, replacing what it held.
+    fn put(&mut self, index: u32, body: &str);
+    /// How many slots are filled.
+    fn filled(&self) -> usize;
+}
+
+impl SlotMap for BTreeMap<u32, String> {
+    fn has(&self, index: u32) -> bool {
+        self.contains_key(&index)
+    }
+
+    fn put(&mut self, index: u32, body: &str) {
+        self.insert(index, body.to_owned());
+    }
+
+    fn filled(&self) -> usize {
+        self.len()
+    }
+}
+
+/// What filling a slot did to its group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlotFill {
+    /// The index is not below the total: no slot of the group, so nothing was filled.
+    OutOfRange,
+    /// A slot was filled, and the group still lacks one.
+    Buffered,
+    /// Every index below the total is filled.
+    Complete,
+}
+
+/// Fills slot `index` of a group of `total` shards with `body`. A group is complete when every index
+/// below `total` is filled: only a slot below `total` is ever filled, so the count of filled slots
+/// reaching `total` means that none is missing.
+pub(super) fn fill_slot<Slots: SlotMap>(
+    slots: &mut Slots,
+    total: u32,
+    index: u32,
+    body: &str,
+) -> SlotFill {
+    if index >= total {
+        return SlotFill::OutOfRange;
+    }
+    slots.put(index, body);
+    if slots.filled() as u64 == u64::from(total) {
+        SlotFill::Complete
+    } else {
+        SlotFill::Buffered
+    }
+}
+
+#[cfg(kani)]
+mod proofs;

@@ -9,6 +9,7 @@ pub use repair_ticket::RepairTicket;
 mod shard_cache;
 pub use shard_cache::ShardCache;
 mod shard_ingest;
+mod slot_map;
 pub use shard_ingest::ShardIngest;
 
 #[cfg(test)]
