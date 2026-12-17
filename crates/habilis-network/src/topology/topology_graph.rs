@@ -27,4 +27,7 @@ pub struct TopologyGraph {
     /// Cells that this node dropped because they had no forward left or claimed more than the limit: a loop of
     /// tables, or a node that sends more than it may.
     pub hop_limit: u64,
+    /// The multihop ids of the hops that this node holds stuck, in hex: their underlay stayed without a direct
+    /// path for the whole deadline, so this node does not advertise them as links.
+    pub stuck: Vec<String>,
 }

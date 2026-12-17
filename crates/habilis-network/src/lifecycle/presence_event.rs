@@ -80,6 +80,8 @@ async fn end_unbound_endpoints(
         .filter(|endpoint_id| !state.endpoint_is_bound(*endpoint_id))
         .collect();
     let mut leave_list = Vec::new();
+    #[cfg(feature = "multihop")]
+    let mut origins_removed = false;
     for endpoint_id in unbound {
         let confirmed = leave.is_some_and(|(_, rendezvous_id)| endpoint_id != rendezvous_id);
         if confirmed {
@@ -100,6 +102,7 @@ async fn end_unbound_endpoints(
             let _ = handle.remove_origin(habilis_network_iroh_multihop_transport::AppId::new(
                 endpoint_id,
             ));
+            origins_removed = true;
         }
         if confirmed {
             if let Some(handle) = state.webrtc.as_ref() {
@@ -112,6 +115,12 @@ async fn end_unbound_endpoints(
         && !leave_list.is_empty()
     {
         let _ = sender.leave_peers(leave_list).await;
+    }
+    // A member that left the roster needs no session on the underlay: the tick detaches it now,
+    // and the end of the session sends the vector without its edge (`underlay_session_ended_of`).
+    #[cfg(feature = "multihop")]
+    if origins_removed {
+        transport::underlay_webrtc::tick_now(state);
     }
 }
 

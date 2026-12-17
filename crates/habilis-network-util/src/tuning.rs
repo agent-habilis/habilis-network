@@ -68,9 +68,15 @@ pub fn backfill_interval() -> Duration {
 
 /// How often a node re-broadcasts its relay **link-state** vector (its own
 /// measured links) so every peer keeps a fresh routing graph. Steady-state cost
-/// is one small message per interval; churn triggers a fresh vector out-of-band
-/// is not yet wired, so this cadence bounds convergence time.
+/// is one small message per interval. A change of the links (a link that comes up
+/// or goes, a hop that becomes stuck) sends a vector between two ticks, paced by
+/// [`EARLY_VECTOR_GAP`].
 pub const LINKSTATE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The least time between two link vectors that a change of the links sends. Each is a
+/// broadcast to the whole mesh, and a gossip view that shuffles makes links flap: a change
+/// inside the gap goes out at its end, with the set as it stands then.
+pub const EARLY_VECTOR_GAP: Duration = Duration::from_secs(1);
 
 /// How long a peer's link-vector stays in the routing graph without a newer one,
 /// and how old a vector may be when it arrives. Three missed advertisements: a

@@ -13,6 +13,7 @@ use iroh::endpoint::transports::{CustomEndpoint, CustomTransport};
 use iroh_base::CustomAddr;
 use js_sys::Reflect;
 use n0_watcher::Watchable;
+use tokio::sync::Notify;
 use wasm_bindgen::prelude::{Closure, JsValue};
 use web_sys::{MessageEvent, RtcDataChannel, RtcPeerConnection, RtcPeerConnectionState};
 
@@ -279,6 +280,14 @@ impl BrowserHubTransport {
     /// Endpoint ids of every live session.
     pub fn live_peer_ids(&self) -> impl Iterator<Item = EndpointId> {
         self.sessions.live_ids().into_iter()
+    }
+
+    /// A wake that rings each time a live session ends: a detach, or the close of its data
+    /// channel. A holder that builds on [`live_peer_ids`](Self::live_peer_ids) reads it again then.
+    #[must_use]
+    // the registry and each holder that waits for a session end share the wake
+    pub fn session_ended(&self) -> Arc<Notify> {
+        self.sessions.ended()
     }
 
     /// Selected ICE remote candidate for `remote`, if a live session exists.

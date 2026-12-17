@@ -91,7 +91,8 @@ mod tests {
     #[test]
     fn the_ladder_of_a_node_gives_up_an_ip_port_that_a_test_blocked() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (local, other) = (node(21), node(22));
+        // Seeds no node of another test uses: the block tables are shared by the tests of the process.
+        let (local, other) = (node(151), node(152));
         let ladder = MultihopLadder::new(local);
         block_ip_to(local, [5000]);
         assert!(

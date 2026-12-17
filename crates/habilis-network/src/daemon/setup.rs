@@ -4199,7 +4199,11 @@ mod tests {
                     "{transports:?}"
                 );
                 if let Some(handle) = config.transports.multihop.as_ref() {
-                    assert_eq!(handle.link_cost(), 10, "{transports:?}");
+                    assert_eq!(
+                        handle.link_cost(),
+                        habilis_network_iroh_multihop_transport::NATIVE_LINK_FLOOR,
+                        "{transports:?}"
+                    );
                 }
                 // Leave closes what setup bound, the endpoint, the underlay and the leg.
                 leave_and_keep_handles(config).await;
@@ -4869,8 +4873,8 @@ mod browser_tests {
                     .as_ref()
                     .expect("a multihop handle")
                     .link_cost(),
-                100,
-                "a browser member's multihop handle carries the browser link cost"
+                habilis_network_iroh_multihop_transport::HandleConfig::for_browser().link_cost,
+                "a browser member's multihop handle carries the browser link floor"
             );
             // The router closes the endpoint that it serves on. The handle closes the underlay, the
             // WebRTC leg of the underlay has an endpoint of its own, and so has the startup rung probe.

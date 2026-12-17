@@ -18,6 +18,8 @@ mod beacon_note;
 mod direct_counts;
 mod direct_state;
 #[cfg(feature = "multihop")]
+mod early_vector;
+#[cfg(feature = "multihop")]
 mod parked_link_states;
 mod peer_info_flood;
 mod reach;
@@ -65,6 +67,8 @@ pub(crate) use wire_out_tally::{Arrival, FrameShape, WireOut, WireOutTally, by_a
 pub(crate) use beacon_note::BeaconNote;
 pub(crate) use direct_counts::DirectCounts;
 pub(crate) use direct_state::DirectState;
+#[cfg(feature = "multihop")]
+pub(crate) use early_vector::EarlyVector;
 pub use key_of_error::KeyOfError;
 #[cfg(feature = "multihop")]
 pub(crate) use parked_link_states::ParkedLinkStates;

@@ -130,12 +130,8 @@ pub fn mint(
     let expiry: UnixSecs = match ttl {
         None => UnixSecs::ZERO,
         Some(ttl) if ttl.is_zero() => UnixSecs::ZERO,
-        Some(ttl) => {
-            let whole_seconds = ttl
-                .as_secs()
-                .saturating_add(u64::from(ttl.subsec_nanos() > 0));
-            UnixSecs::now() + Duration::from_secs(whole_seconds)
-        }
+        // The first whole second at least `ttl` from now: an invite is never spent sooner than its ttl.
+        Some(ttl) => UnixSecs::deadline_after(ttl),
     };
     let signature = issuer_secret.sign(&signing_bytes(&mesh_hash, root, expiry));
     let root_field = match password {
@@ -327,6 +323,7 @@ mod tests {
     use super::{InviteTicket, mint, signing_bytes};
     use crate::crypto::{Password, Seed};
     use crate::meshes::{Mesh, MeshConfig, MeshName};
+    use habilis_network_util::clock::SystemTime;
     use habilis_network_util::unix_secs::UnixSecs;
     use iroh_base::SecretKey;
 
@@ -469,32 +466,41 @@ mod tests {
         );
     }
 
-    /// The expiry is a whole second. A ttl with a part of a second rounds up, so that a ttl
-    /// of one millisecond is no invite that is spent at once (`redeem` refuses `now >= expiry`).
+    /// The expiry is a whole second at least `ttl` after the mint, and less than a second more: the
+    /// end of the ttl rounds up, so a ttl of one millisecond is no invite that is spent at once, and an
+    /// invite minted late in a second keeps its whole ttl. A ttl of a second or more is redeemed at once.
     #[test]
-    fn a_sub_second_ttl_rounds_up_to_a_whole_second() {
+    fn the_expiry_is_the_first_whole_second_at_least_the_ttl_after_the_mint() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();
-        for (ttl, secs) in [
-            (Duration::from_millis(1), 1),
-            (Duration::from_millis(999), 1),
-            (Duration::from_secs(1), 1),
-            (Duration::from_millis(1_500), 2),
-            (Duration::from_mins(1) + Duration::from_nanos(1), 61),
+        let since_epoch = || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("after the epoch")
+        };
+        for ttl in [
+            Duration::from_millis(1),
+            Duration::from_millis(999),
+            Duration::from_secs(1),
+            Duration::from_millis(1_500),
+            Duration::from_mins(1) + Duration::from_nanos(1),
         ] {
-            let before = UnixSecs::now();
+            let before = since_epoch();
             let ticket = minted(&mesh, Some(ttl), None);
-            let after = UnixSecs::now();
-            assert!(
-                before + Duration::from_secs(secs) <= ticket.expiry
-                    && ticket.expiry <= after + Duration::from_secs(secs),
-                "ttl {ttl:?} must expire {secs} s from now, got {} (now {before}..{after})",
-                ticket.expiry
+            let after = since_epoch();
+            let expiry = Duration::from_secs(
+                u64::try_from(ticket.expiry.as_secs()).expect("after the epoch"),
             );
             assert!(
-                ticket.redeem(None).is_ok(),
-                "ttl {ttl:?} is not spent at once"
+                before + ttl <= expiry && expiry < after + ttl + Duration::from_secs(1),
+                "ttl {ttl:?}: the expiry {expiry:?} is not the first whole second at least the ttl after the mint ({before:?}..{after:?})"
             );
+            if ttl >= Duration::from_secs(1) {
+                assert!(
+                    ticket.redeem(None).is_ok(),
+                    "ttl {ttl:?} is not spent at once"
+                );
+            }
         }
     }
 

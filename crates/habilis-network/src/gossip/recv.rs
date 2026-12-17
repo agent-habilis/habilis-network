@@ -304,6 +304,11 @@ async fn peer_neighbor_down(
             webrtc::negotiate_session::negotiate_session(state, context, node_id, address);
         }
     }
+    // The lost link leaves the vector of this node now, after the departed peer left the routing
+    // graph: the others stop routing over it before the next tick. A session that the underlay
+    // still holds keeps the edge, and then the set did not change and nothing goes out.
+    #[cfg(feature = "multihop")]
+    event_loop::linkstate_now(state, context).await;
 }
 
 /// Whether a `NeighborDown` should arm the fast reclaim burst — the
