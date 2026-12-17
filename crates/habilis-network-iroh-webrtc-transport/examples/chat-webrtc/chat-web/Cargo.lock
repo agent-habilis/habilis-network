@@ -1796,7 +1796,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
+source = "git+https://github.com/agent-habilis/noq?rev=dd2eef29d04fff4cd0cec97e0ba91cec6fb5dee4#dd2eef29d04fff4cd0cec97e0ba91cec6fb5dee4"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -1817,7 +1817,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/noq?rev=b96bdff333e8c2ae34b449b4dc2421799f2effe6#b96bdff333e8c2ae34b449b4dc2421799f2effe6"
+source = "git+https://github.com/agent-habilis/noq?rev=dd2eef29d04fff4cd0cec97e0ba91cec6fb5dee4#dd2eef29d04fff4cd0cec97e0ba91cec6fb5dee4"
 dependencies = [
  "aes-gcm",
  "bytes",
