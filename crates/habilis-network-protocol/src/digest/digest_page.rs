@@ -240,10 +240,10 @@ impl TryFrom<PageWire> for DigestPage {
     }
 }
 
-/// The range of page `index` over the sorted `items`, whose keys `key_of` reads, `rows` to a page: from its first key (the
-/// `zero` key for the first page) up to the first key of the next page, not included, or to the end
-/// of the key space for the last page. The ranges of the pages of one digest are adjacent, so they
-/// partition the key space.
+/// The range of page `index` over the sorted `items`, whose keys `key_of` reads, `rows` to a
+/// page: from its first key (the `zero` key for the first page) up to the first key of the next
+/// page, not included, or to the end of the key space for the last page. The ranges of the pages
+/// of one digest are adjacent, so they partition the key space.
 fn page_range<Item, Key>(
     items: &[Item],
     key_of: impl Fn(&Item) -> Key,
