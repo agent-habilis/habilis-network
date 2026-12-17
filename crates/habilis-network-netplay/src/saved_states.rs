@@ -43,12 +43,10 @@ impl<S> SavedStates<S> {
     /// frame must *replace* its saved state, not leave a second cell
     /// claiming the same frame for [`Self::by_frame`] to pick between.
     pub(crate) fn push(&mut self, frame: Frame) -> StateCell<S> {
-        if let Some(existing) = self.by_frame(frame) {
-            return existing;
-        }
-        let cell = self.cells[self.head].clone();
-        self.head = (self.head + 1) % self.cells.len();
-        cell
+        let frames: Vec<Frame> = self.cells.iter().map(StateCell::frame).collect();
+        let (slot, head) = place(&frames, self.head, frame);
+        self.head = head;
+        self.cells[slot].clone()
     }
 
     /// The cell holding `frame`, if it is still inside the window.
@@ -62,3 +60,18 @@ impl<S> SavedStates<S> {
             .cloned()
     }
 }
+
+/// Where the state of `frame` goes in a ring whose cells hold `frames` and whose next free cell is
+/// `head`: the cell that already holds `frame`, with the ring where it was, or else the cell at `head`
+/// with the ring one further on.
+fn place(frames: &[Frame], head: usize, frame: Frame) -> (usize, usize) {
+    if frame != Frame::NULL
+        && let Some(held) = frames.iter().position(|held| *held == frame)
+    {
+        return (held, head);
+    }
+    (head, (head + 1) % frames.len())
+}
+
+#[cfg(kani)]
+mod proofs;
