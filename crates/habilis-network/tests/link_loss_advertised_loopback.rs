@@ -151,15 +151,6 @@ impl Member {
         })
     }
 
-    /// Whether this member holds `peer` as a gossip neighbor now.
-    async fn has_neighbor(&self, peer: &str) -> bool {
-        let snapshot: TopologySnapshot = self.snapshot().await;
-        snapshot
-            .peers
-            .iter()
-            .any(|link| link.neighbor && link.nickname.as_deref() == Some(peer))
-    }
-
     /// Whether this member holds its hop to `peer` stuck.
     async fn holds_stuck(&self, peer: EndpointId) -> bool {
         let peer = peer.to_string();
@@ -213,6 +204,46 @@ async fn rosters_hold(members: &[&Member], peers: usize) -> bool {
     }
 }
 
+/// `line` without its terminal colour codes (`ESC [ ... m`).
+fn plain(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(next) = chars.next() {
+        if next == '\u{1b}' {
+            for skipped in chars.by_ref() {
+                if skipped == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(next);
+        }
+    }
+    out
+}
+
+/// The `gossip neighbor <event>` lines since the log was cleared in which one of `first` and `second`
+/// gains or loses the other. The line names the local node by its short id and the other one in full.
+fn neighbor_events_between(event: &str, first: EndpointId, second: EndpointId) -> Vec<String> {
+    let (first, second) = (first.to_string(), second.to_string());
+    let log = habilis_network_test_tracing::captured_logs();
+    let mut downs = Vec::new();
+    for raw in log.lines() {
+        let line = plain(raw);
+        if !line.contains(&format!("gossip neighbor {event}")) {
+            continue;
+        }
+        let first_loses_second = line.contains(&format!("local={}", &first[..10]))
+            && line.contains(&format!("endpoint_id={second}"));
+        let second_loses_first = line.contains(&format!("local={}", &second[..10]))
+            && line.contains(&format!("endpoint_id={first}"));
+        if first_loses_second || second_loses_first {
+            downs.push(line);
+        }
+    }
+    downs
+}
+
 /// IP between the two, on the application endpoints and on the underlays, both ways.
 async fn cut_ip_between(first: &Member, second: &Member) {
     first.block_ip_to(second.ports()).await;
@@ -252,15 +283,19 @@ async fn advertised_after_stuck() -> [Duration; 2] {
     carol.deny_peer("bob").await;
     cut_ip_between(&bob, &carol).await;
     let cut_at = Instant::now();
+    // The log names the link of the pair as it formed: the reading below finds what it looks for.
+    assert!(
+        !neighbor_events_between("up", bob_id, carol_id).is_empty(),
+        "the log shows no gossip neighbor up of bob and carol: the reading of the log is broken"
+    );
+    // From here the log tells whether the gossip link of the pair ever went down.
+    habilis_network_test_tracing::clear_captured_logs();
     // Traffic each way starts the writer of each end toward the other now, so both hops wait from
     // the cut and become stuck at the deadline.
     bob.send("carol", "after the cut").await;
     carol.send("bob", "after the cut").await;
 
-    let ends = [
-        (&bob, "carol", bob_id, carol_id),
-        (&carol, "bob", carol_id, bob_id),
-    ];
+    let ends = [(&bob, bob_id, carol_id), (&carol, carol_id, bob_id)];
     let mut directions = [Direction::default(), Direction::default()];
     while directions
         .iter()
@@ -271,7 +306,7 @@ async fn advertised_after_stuck() -> [Duration; 2] {
             "a direction of the link never went stuck and left the graph of alice: {directions:?}, {:?}",
             alice.snapshot().await.graph
         );
-        for (direction, (end, peer, from, to)) in directions.iter_mut().zip(ends) {
+        for (direction, (end, from, to)) in directions.iter_mut().zip(ends) {
             let now = Instant::now();
             let held = alice.holds_link(from, to).await;
             if direction.stuck_at.is_none() {
@@ -287,14 +322,9 @@ async fn advertised_after_stuck() -> [Duration; 2] {
                     direction.held_before_stuck = held;
                 }
             }
-            // Only a drop after the hop is stuck counts, and only while the end still holds the other as a
-            // gossip neighbor: a linked neighbor leaves the vector of its end only when its hop is stuck, so
-            // the drop cannot come from a neighbor down that fell between two polls.
+            // Only a drop after the hop is stuck counts; the log shows below that the gossip link of the
+            // pair never went down, so the drop comes from the stuck hop.
             if direction.stuck_at.is_some() && direction.gone_at.is_none() && !held {
-                assert!(
-                    end.has_neighbor(peer).await,
-                    "the end lost its gossip link to {peer}: the drop may not come from the stuck hop"
-                );
                 direction.gone_at = Some(now);
             }
         }
@@ -318,6 +348,14 @@ async fn advertised_after_stuck() -> [Duration; 2] {
             advertised.as_millis()
         );
     }
+    // The gossip link of the pair stayed up for the whole measure: a linked neighbor leaves the vector of
+    // its end only when its hop is stuck, so every drop measured above came from the stuck hop, and not
+    // from a neighbor down that fell between two polls.
+    let downs = neighbor_events_between("down", bob_id, carol_id);
+    assert!(
+        downs.is_empty(),
+        "the gossip link of bob and carol went down during the measure, so a drop may not come from the stuck hop: {downs:?}"
+    );
     for member in [alice, bob, carol] {
         let _ = member.membership.node.leave().await;
     }
@@ -326,7 +364,8 @@ async fn advertised_after_stuck() -> [Duration; 2] {
 
 #[test]
 fn a_stuck_hop_leaves_the_graph_of_the_others_soon_after() {
-    let guard = habilis_network_test_tracing::init();
+    // The log of the gossip target is kept, to read every neighbor down of the pair.
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::gossip=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         for advertised in advertised_after_stuck().await {
             assert!(
