@@ -10,7 +10,7 @@ fn the_cache_never_holds_more_than_the_cap() {
     let has_entry: bool = kani::any();
     kani::assume(len <= MAX_ENTRIES);
 
-    let restarts = next_hop_cache::is_full_for_new(len, has_entry);
+    let restarts = next_hop_cache::is_full_for_new(len, || has_entry);
     let kept = if restarts { 0 } else { len };
     let has_entry_now = has_entry && !restarts;
     let after = kept + usize::from(!has_entry_now);
@@ -32,8 +32,23 @@ fn a_hit_at_the_cap_never_clears_the_map() {
     kani::assume(len <= MAX_ENTRIES);
 
     assert!(
-        !next_hop_cache::is_full_for_new(len, true),
+        !next_hop_cache::is_full_for_new(len, || true),
         "a held entry is read, whatever the length of the map"
     );
     kani::cover!(len == MAX_ENTRIES, "a hit at a full map");
+}
+
+/// A map below the cap never starts again, whether or not the entry is held: a miss alone is no reason to
+/// wipe it.
+#[kani::proof]
+fn a_map_below_the_cap_never_clears() {
+    let len: usize = kani::any();
+    let has_entry: bool = kani::any();
+    kani::assume(len < MAX_ENTRIES);
+
+    assert!(
+        !next_hop_cache::is_full_for_new(len, || has_entry),
+        "a miss below the cap adds an entry and keeps the rest"
+    );
+    kani::cover!(!has_entry, "a miss below the cap");
 }

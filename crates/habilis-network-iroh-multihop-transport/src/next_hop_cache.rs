@@ -20,8 +20,10 @@ const MAX_ENTRIES: usize = 4_096;
 
 /// Whether the map starts again before it takes an entry: it holds [`MAX_ENTRIES`] already, and the entry that
 /// comes is not one of them.
-fn is_full_for_new(len: usize, has_entry: bool) -> bool {
-    len >= MAX_ENTRIES && !has_entry
+///
+/// `has_entry` is asked only at the cap, so a map below it costs one lookup for a cell.
+fn is_full_for_new(len: usize, has_entry: impl FnOnce() -> bool) -> bool {
+    len >= MAX_ENTRIES && !has_entry()
 }
 
 /// One map from destination and hop budget to the next hop, valid for one [`CacheKey`]. A different key clears
@@ -47,7 +49,7 @@ impl NextHopCache {
             self.hops.clear();
             self.key = key;
         }
-        if is_full_for_new(self.hops.len(), self.hops.contains_key(&(dst, budget))) {
+        if is_full_for_new(self.hops.len(), || self.hops.contains_key(&(dst, budget))) {
             self.hops.clear();
         }
         *self.hops.entry((dst, budget)).or_insert_with(compute)
