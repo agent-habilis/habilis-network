@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::app_id::AppId;
+use crate::graph::DistanceMap;
 use crate::link_metric::LinkMetric;
 
 /// What a node does with a cell that is not for it.
@@ -63,27 +64,43 @@ pub(crate) fn next_hop(
     gate: GateView<'_>,
     from: Option<AppId>,
 ) -> NextHop {
-    let mut best: Option<(bool, LinkMetric, AppId)> = None;
+    let best = best_neighbor(
+        neighbors,
+        distances,
+        |neighbor| gate.waiting.contains(neighbor),
+        |neighbor| gate.stuck.contains(neighbor),
+    );
+    match best {
+        None => NextHop::Unreachable,
+        Some(neighbor) => NextHop::Forward(neighbor).unless_from(from),
+    }
+}
+
+/// The neighbor that rules 1 to 5 of [`next_hop`] choose, if any. The core knows nothing of `AppId` or the
+/// gate sets, so a proof runs it on small integers.
+fn best_neighbor<Node>(
+    neighbors: &[(Node, LinkMetric)],
+    distances: &impl DistanceMap<Node>,
+    waiting: impl Fn(&Node) -> bool,
+    stuck: impl Fn(&Node) -> bool,
+) -> Option<Node>
+where
+    Node: Copy + Ord,
+{
+    let mut best: Option<(bool, LinkMetric, Node)> = None;
     for (neighbor, link) in neighbors {
-        if gate.stuck.contains(neighbor) {
+        if stuck(neighbor) {
             continue;
         }
         let Some(distance) = distances.get(neighbor) else {
             continue;
         };
-        let key = (
-            gate.waiting.contains(neighbor),
-            link.add(*distance),
-            *neighbor,
-        );
+        let key = (waiting(neighbor), link.add(distance), *neighbor);
         if best.is_none_or(|known| key < known) {
             best = Some(key);
         }
     }
-    match best {
-        None => NextHop::Unreachable,
-        Some((_, _, neighbor)) => NextHop::Forward(neighbor).unless_from(from),
-    }
+    best.map(|(_, _, neighbor)| neighbor)
 }
 
 #[cfg(test)]

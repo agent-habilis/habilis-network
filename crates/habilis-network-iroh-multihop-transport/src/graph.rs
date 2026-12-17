@@ -63,7 +63,7 @@ impl Graph {
 }
 
 /// The distances found so far, by node: the one thing the search needs from its map.
-trait DistanceMap<Node> {
+pub(crate) trait DistanceMap<Node> {
     /// The distance of `node`, if it has one.
     fn get(&self, node: &Node) -> Option<LinkMetric>;
 
