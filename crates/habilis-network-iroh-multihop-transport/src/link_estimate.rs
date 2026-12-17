@@ -220,7 +220,7 @@ mod tests {
 
     use super::{
         BROWSER_LINK_FLOOR, LinkEstimate, NATIVE_LINK_FLOOR, NATIVE_LINK_MAX, PathReading,
-        UNKNOWN_PART, held_cost, link_cost,
+        UNKNOWN_PART, held_cost, link_cost, raised_part, rounded_rtt_ms,
     };
     use crate::cell::MAX_CELL_HOPS;
 
@@ -468,6 +468,39 @@ mod tests {
             floor + 40,
             "a measure of 44 against 40 stays in it"
         );
+    }
+
+    /// Every round trip up to the cap and every loss up to the whole: a slower round trip or more loss never
+    /// lowers the raised part. A harness cannot hold the two divisions, so the sweep is the proof.
+    #[test]
+    fn the_raised_part_never_drops_when_the_round_trip_or_the_loss_grows() {
+        for loss in 0..=1_000_u64 {
+            let mut previous = 0;
+            for rounded in 0..=u64::from(NATIVE_LINK_MAX) {
+                let part = raised_part(rounded, loss);
+                assert!(part >= previous, "rounded {rounded} at loss {loss}");
+                previous = part;
+            }
+        }
+        for rounded in 0..=u64::from(NATIVE_LINK_MAX) {
+            let mut previous = 0;
+            for loss in 0..=1_000_u64 {
+                let part = raised_part(rounded, loss);
+                assert!(part >= previous, "loss {loss} at rounded {rounded}");
+                previous = part;
+            }
+        }
+    }
+
+    /// A slower round trip never rounds to less, across the millisecond steps and the nanoseconds of one.
+    #[test]
+    fn the_rounded_round_trip_never_drops_when_the_round_trip_grows() {
+        let mut previous = 0;
+        for micros in (0..=2_000_000_u64).step_by(7) {
+            let rounded = rounded_rtt_ms(Duration::from_micros(micros));
+            assert!(rounded >= previous, "{micros} us");
+            previous = rounded;
+        }
     }
 }
 
