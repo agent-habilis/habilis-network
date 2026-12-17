@@ -52,10 +52,18 @@ pub(super) fn one_address_per_subnet(nics: &[Nic]) -> Option<Vec<Nic>> {
 }
 
 fn subnet_of(nic: &Nic) -> (u32, u8) {
+    subnet_key(u32::from(nic.address), nic.prefix_len)
+}
+
+/// The subnet of `address` at `prefix_len` bits: the network part of the address and the prefix. The OS
+/// gives the prefix as a `u8`, and a prefix past 32 bits is no prefix of an `IPv4` address: it is read as the
+/// host route, a /32.
+fn subnet_key(address: u32, prefix_len: u8) -> (u32, u8) {
+    let prefix_len = prefix_len.min(32);
     let mask = u32::MAX
-        .checked_shl(32 - u32::from(nic.prefix_len))
+        .checked_shl(32 - u32::from(prefix_len))
         .unwrap_or(0);
-    (u32::from(nic.address) & mask, nic.prefix_len)
+    (address & mask, prefix_len)
 }
 
 /// The prefix that routes to the peers of an interface. A point-to-point interface has a `/32`
@@ -140,6 +148,9 @@ fn bind_nics(builder: Builder, nics: &[Nic]) -> Result<Builder> {
         .context("failed to bind the IPv6 socket")
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -163,6 +174,24 @@ mod tests {
             prefix_len,
             on_default_route,
         }
+    }
+
+    /// A prefix longer than 32 bits is no prefix of an `IPv4` address: the OS gives a `u8`, and the
+    /// grouping must not panic on it. It is read as the host route, a /32, so two interfaces that say
+    /// `/40` with one address are two interfaces on one host route.
+    #[test]
+    fn a_prefix_past_32_bits_is_read_as_a_host_route_and_does_not_panic() {
+        let nics = vec![
+            nic("en0", 1, [10, 0, 0, 1], 33, true),
+            nic("en1", 2, [10, 0, 0, 1], 255, false),
+        ];
+        let chosen = one_address_per_subnet(&nics)
+            .expect("two interfaces with one address share the host route");
+        assert_eq!(chosen.len(), 1, "one address for the one subnet");
+        assert_eq!(
+            chosen[0].name, "en0",
+            "the interface of the default route wins"
+        );
     }
 
     /// The interface table of nyc-macmini1 with Ethernet and Wi-Fi on.
