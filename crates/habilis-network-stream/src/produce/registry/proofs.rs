@@ -1,60 +1,59 @@
 //! Kani proofs of the one consumer slot of a stream.
 
-use crate::produce::registry::{self, Claim};
+use crate::code;
+use crate::produce::registry;
 
-/// One claim: an id that is not open and a wrong secret get the same answer, whatever the slot holds
-/// and whether the stream is taken, so a stranger learns nothing about which streams exist; the right
-/// secret takes the free slot once and gets `Taken` afterwards, and `Admit` is only ever the answer
-/// to a claim that found the slot free.
+/// A wrong secret and an id that is not open get the same answer, `UNKNOWN`, and a wrong secret leaves
+/// the slot as it was, taken or free: a stranger learns nothing about which streams exist or which
+/// are taken, and cannot spend a slot.
 #[kani::proof]
-fn a_wrong_secret_learns_nothing_and_the_right_secret_takes_the_slot_once() {
-    let known: bool = kani::any();
-    let secret_ok: bool = kani::any();
-    let waiting: bool = kani::any();
+fn a_wrong_secret_learns_nothing_and_leaves_the_slot_alone() {
+    let mut slot: Option<u8> = if kani::any() { Some(kani::any()) } else { None };
+    let before = slot;
 
-    let (claim, waiting_after) = registry::claim_step(known, secret_ok, waiting);
+    let wrong = registry::claim_slot(Some((false, &mut slot)));
+    let no_entry: Option<(bool, &mut Option<u8>)> = None;
+    let unopened = registry::claim_slot(no_entry);
 
-    if !known || !secret_ok {
-        assert_eq!(claim, Claim::Unknown, "a stranger gets the unknown answer");
-        assert_eq!(waiting_after, waiting, "a stranger changes nothing");
-    }
-    if claim == Claim::Admit {
-        assert!(
-            known && secret_ok && waiting,
-            "only the right secret on a free slot is admitted"
-        );
-        assert!(!waiting_after, "the admitted consumer takes the slot");
-    }
-    if known && secret_ok && !waiting {
-        assert_eq!(
-            claim,
-            Claim::Taken,
-            "a taken stream says taken to its holder of the secret"
-        );
-    }
-    kani::cover!(claim == Claim::Admit, "an admit is reachable");
-    kani::cover!(claim == Claim::Taken, "a taken answer is reachable");
+    assert_eq!(
+        wrong,
+        Err(code::UNKNOWN),
+        "a wrong secret gets the unknown answer"
+    );
+    assert_eq!(
+        unopened,
+        Err(code::UNKNOWN),
+        "an id that is not open gets the same answer"
+    );
+    assert_eq!(slot, before, "a wrong secret leaves the slot as it was");
     kani::cover!(
-        known && !secret_ok && !waiting,
+        before.is_none(),
         "a wrong secret on a taken stream is reachable"
+    );
+    kani::cover!(
+        before.is_some(),
+        "a wrong secret on a free stream is reachable"
     );
 }
 
-/// Two consumers with the right secret in a row: only the first is admitted, since the slot is not
-/// free again after a claim.
+/// The right secret takes the slot once: the consumer gets what the slot held, the slot is empty
+/// afterwards, and the next claim, even with the right secret, is told `TAKEN`.
 #[kani::proof]
-fn two_consumers_never_both_take_the_slot() {
-    let waiting: bool = kani::any();
+fn the_right_secret_takes_the_slot_once() {
+    let held: u8 = kani::any();
+    let mut slot: Option<u8> = if kani::any() { Some(held) } else { None };
+    let was_free = slot.is_some();
 
-    let (first, after_first) = registry::claim_step(true, true, waiting);
-    let (second, _) = registry::claim_step(true, true, after_first);
+    let first = registry::claim_slot(Some((true, &mut slot)));
+    let second = registry::claim_slot(Some((true, &mut slot)));
 
-    assert!(
-        !(first == Claim::Admit && second == Claim::Admit),
-        "the slot has one consumer"
-    );
-    kani::cover!(
-        first == Claim::Admit && second == Claim::Taken,
-        "the first wins and the second is told taken"
-    );
+    if was_free {
+        assert_eq!(first, Ok(held), "the free slot goes to the consumer");
+    } else {
+        assert_eq!(first, Err(code::TAKEN), "a taken stream says taken");
+    }
+    assert_eq!(second, Err(code::TAKEN), "no second consumer gets the slot");
+    assert!(slot.is_none(), "the slot is empty after a claim");
+    kani::cover!(was_free, "a claim on a free slot is reachable");
+    kani::cover!(!was_free, "a claim on a taken slot is reachable");
 }

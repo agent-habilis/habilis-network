@@ -25,29 +25,15 @@ pub(super) struct Entry {
     pub(super) waiting: Option<oneshot::Sender<Link>>,
 }
 
-/// What a consumer that presents an id and a secret gets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Claim {
-    /// The consumer is admitted: it takes the one slot.
-    Admit,
-    /// The secret is right and the slot is taken.
-    Taken,
-    /// No such stream, or a wrong secret.
-    Unknown,
-}
-
-/// One claim, as a step over what the registry knows: whether the id is open, whether the secret
-/// matches, and whether the slot is still free. It returns the answer and whether the slot is free
-/// afterwards. A wrong secret gets the answer of an id that is not open, whatever the slot holds, so
-/// the answer tells a stranger nothing about which streams exist or which are taken; the right
-/// secret takes the slot once, and every claim after it is `Taken`.
-pub(super) fn claim_step(known: bool, secret_ok: bool, waiting: bool) -> (Claim, bool) {
-    if !known || !secret_ok {
-        (Claim::Unknown, waiting)
-    } else if waiting {
-        (Claim::Admit, false)
-    } else {
-        (Claim::Taken, false)
+/// One claim on the slot of a stream. `entry` is the open stream under the id, if any, as whether the
+/// consumer's secret matches and its consumer slot. The right secret takes the slot once: the slot
+/// that is there goes to the consumer, and the next claim finds it empty and is told `TAKEN`. A wrong
+/// secret gets the answer of an id that is not open (`UNKNOWN`) and leaves the slot as it was, whether
+/// or not the stream is taken, so the answer tells a stranger nothing about which streams exist.
+pub(super) fn claim_slot<Slot>(entry: Option<(bool, &mut Option<Slot>)>) -> Result<Slot, u32> {
+    match entry {
+        Some((true, waiting)) => waiting.take().ok_or(code::TAKEN),
+        Some((false, _)) | None => Err(code::UNKNOWN),
     }
 }
 
@@ -102,17 +88,12 @@ impl Registry {
         secret: &StreamSecret,
     ) -> Result<oneshot::Sender<Link>, u32> {
         let mut entries = self.entries();
-        let entry = entries.get_mut(id);
-        let secret_ok: bool = entry
-            .as_ref()
-            .is_some_and(|entry| protocol::ct_eq(secret.as_bytes(), entry.secret.as_bytes()));
-        let waiting = entry.as_ref().is_some_and(|entry| entry.waiting.is_some());
-        let (claim, _) = claim_step(entry.is_some(), secret_ok, waiting);
-        match (claim, entry) {
-            (Claim::Admit, Some(entry)) => entry.waiting.take().ok_or(code::TAKEN),
-            (Claim::Taken, _) => Err(code::TAKEN),
-            (Claim::Admit | Claim::Unknown, _) => Err(code::UNKNOWN),
-        }
+        let entry: Option<(bool, &mut Option<oneshot::Sender<Link>>)> =
+            entries.get_mut(id).map(|entry| {
+                let secret_ok = protocol::ct_eq(secret.as_bytes(), entry.secret.as_bytes());
+                (secret_ok, &mut entry.waiting)
+            });
+        claim_slot(entry)
     }
 }
 
