@@ -321,6 +321,8 @@ pub enum SliceError {
     },
     /// The value holds the reserved `$chunks` key, which only a chunk pointer may carry.
     Reserved,
+    /// The slice is at the last version, so it has no next one.
+    VersionExhausted,
 }
 
 impl fmt::Display for SliceError {
@@ -349,6 +351,7 @@ impl fmt::Display for SliceError {
                 tuning::SLICE_VALUE_MAX_BYTES
             ),
             Self::Reserved => write!(f, "the value holds the reserved \"$chunks\" key"),
+            Self::VersionExhausted => write!(f, "the slice is at its last version"),
         }
     }
 }
@@ -1000,7 +1003,7 @@ impl SliceStore {
         if channel != self.channel || frame.key() != key || frame.body.as_str() != body.as_str() {
             return Err(SliceError::DraftMismatch);
         }
-        if self.version(&key).unwrap_or(0) + 1 != version {
+        if next_version(self.version(&key)) != Some(version) {
             return Err(SliceError::StaleDraft);
         }
         match self.ingest(frame, false, now) {
@@ -1325,7 +1328,7 @@ impl SliceStore {
         own: &AuthorKey,
         value: Value,
     ) -> Result<(u64, MessageBody, usize), SliceError> {
-        let version = self.version(own).unwrap_or(0) + 1;
+        let version = next_version(self.version(own)).ok_or(SliceError::VersionExhausted)?;
         let mut body_json = json!({"version": version});
         body_json["value"] = value;
         let json = body_json.to_string();
@@ -1376,10 +1379,10 @@ impl SliceStore {
     /// quiet there, and only the gone set refuses a late old slice of it.
     fn keep_gone(&mut self, key: AuthorKey, now: Instant) {
         self.gone.retain(|(held, _)| *held != key);
-        if self.gone.len() >= self.limits.max_authors {
+        self.gone.push_back((key, now));
+        while self.gone.len() > self.limits.max_authors {
             self.gone.pop_front();
         }
-        self.gone.push_back((key, now));
     }
 
     /// Gives one token back to `own`, up to the burst.
@@ -1420,6 +1423,12 @@ impl SliceStore {
         bucket.tokens -= 1;
         true
     }
+}
+
+/// The version after `current`, the version of the slice that a store holds: the first one for no slice, and
+/// none past the last version, where `+ 1` would wrap.
+fn next_version(current: Option<u64>) -> Option<u64> {
+    current.unwrap_or(0).checked_add(1)
 }
 
 /// Builds page `index` of `total` from the sorted entries of a store. A store lists its entries sorted, and
@@ -1514,6 +1523,37 @@ mod tests {
     /// Applies `frame` on the resend path, which never spends a token. No caller yet.
     fn apply(store: &mut SliceStore, frame: &Verified) -> SliceIngest {
         store.ingest(frame, false, Instant::now())
+    }
+
+    /// A slice at the last version has no next one: a write is refused where `version + 1` would
+    /// panic in a debug build and wrap to zero in a release one.
+    #[test]
+    fn a_write_after_the_last_version_is_refused_and_spends_nothing() {
+        let mut store = store();
+        assert_eq!(
+            apply(&mut store, &frame(key(1), u64::MAX, json!({"a": 1}))),
+            SliceIngest::Applied,
+            "a slice at the last version applies"
+        );
+        let draft = store.prepare_local(&key(1), object(json!({"a": 2})), Instant::now());
+        assert!(
+            matches!(draft, Err(SliceError::VersionExhausted)),
+            "a write past the last version was not refused: {draft:?}"
+        );
+    }
+
+    /// The gone set holds a key for each author the store can hold: a store that holds none has
+    /// no place for a gone key either.
+    #[test]
+    fn a_store_with_no_author_place_keeps_no_gone_key() {
+        let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(2), 0, 4);
+        let mut store = small_store(limits);
+        store.forget(&key(1), Instant::now());
+        assert_eq!(
+            store.gone_count(),
+            0,
+            "a store of zero authors kept a gone key"
+        );
     }
 
     #[test]
