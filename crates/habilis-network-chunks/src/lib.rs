@@ -694,4 +694,24 @@ mod tests {
             "a poisoned error has no source"
         );
     }
+
+    #[test]
+    fn a_builder_fed_an_empty_read_equals_the_batch_map_of_the_same_bytes() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut builder = ChunkMapBuilder::new();
+        builder.push(&[]);
+
+        let streamed = builder.finish();
+
+        assert_eq!(
+            streamed,
+            ChunkMap::build(b""),
+            "an empty read adds no chunk, so the row still has one leaf per counted chunk"
+        );
+        assert_eq!(
+            streamed.len(),
+            chunk_count(streamed.size()),
+            "one leaf for each chunk"
+        );
+    }
 }
