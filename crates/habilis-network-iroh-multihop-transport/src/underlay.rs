@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, write_cell};
-use crate::link_cost::{LinkEstimate, PathReading};
+use crate::link_estimate::{LinkEstimate, PathReading};
 
 use n0_future::time as n0future_time;
 use std::mem;

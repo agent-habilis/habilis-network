@@ -877,7 +877,7 @@ The gate of the node puts each neighbor in one of three states. A neighbor that 
 The cells for a neighbor in wait stay in the bounded queue of its writer and go out when a direct path is selected. At the deadline they are dropped and counted. A queue that is full drops the cell and counts it, with a debug line.
 The address of a peer is its application id and nothing more: no route is stored in iroh, so none can go stale.
 
-The cost of a link is the floor of the node that advertises it plus a measured part (`MultihopHandle::link_costs`, `link_cost.rs`).
+The cost of a link is the floor of the node that advertises it plus a measured part (`MultihopHandle::link_costs`, `link_estimate.rs`).
 The floor is `HandleConfig::link_cost`: `NATIVE_LINK_FLOOR` (5) for a native node, and `BROWSER_LINK_FLOOR` (10 000) more for a browser (`HandleConfig::for_browser`), so a route avoids a browser as a hop.
 The measured part comes from the writer of the link: once a second it reads the selected direct path of its underlay connection, which must have carried a datagram back (before that the round trip is the initial guess of QUIC).
 It is the smoothed round trip in milliseconds, rounded up to 5 ms, raised by `1 / (1 - loss)²` as ETX does, with the loss averaged over samples of at least 16 datagrams and capped at 75 %.

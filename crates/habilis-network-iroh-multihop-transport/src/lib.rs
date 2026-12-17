@@ -60,7 +60,7 @@ mod cell;
 mod destination;
 mod graph;
 mod handle_error;
-mod link_cost;
+mod link_estimate;
 mod link_metric;
 mod multihop_ladder;
 mod multihop_lookup;
@@ -116,7 +116,7 @@ pub struct MultihopCounters {
 }
 pub use app_id::{AppId, UnderlayId};
 pub use habilis_network_iroh_transport_util::ProtocolSet;
-pub use link_cost::{BROWSER_LINK_FLOOR, NATIVE_LINK_FLOOR, NATIVE_LINK_MAX};
+pub use link_estimate::{BROWSER_LINK_FLOOR, NATIVE_LINK_FLOOR, NATIVE_LINK_MAX};
 pub use link_metric::LinkMetric;
 pub use topology::{LinkVector, Topology, TopologyEdge, TopologyView};
 
@@ -602,7 +602,7 @@ impl MultihopHandle {
                 cost
             } else {
                 let measured = self.inner.forwarder.measured_part(neighbor, max_age);
-                link_cost::held_cost(went_out, link_cost::link_cost(floor, measured))
+                link_estimate::held_cost(went_out, link_estimate::link_cost(floor, measured))
             };
             kept.insert(neighbor, cost);
             costs.push((neighbor, cost));
@@ -833,7 +833,7 @@ mod tests {
     };
     use crate::cell::Cell;
     use crate::destination::Destination;
-    use crate::link_cost::UNKNOWN_PART;
+    use crate::link_estimate::UNKNOWN_PART;
     use crate::next_hop::NextHop;
     use crate::test_support;
 
