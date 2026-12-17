@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::Rung;
-use crate::rung::{RTT_SWITCHING_MIN, expected_rung, lowest_measured, split_segments, stays_at};
+use crate::rung::{self, RTT_SWITCHING_MIN};
 
 /// The current path stays exactly when no other path is faster by the switching margin, for every
 /// pair of RTTs, `Duration::MAX` included.
@@ -16,7 +16,7 @@ fn a_path_stays_unless_the_best_beats_it_by_the_margin() {
     let kept = Duration::new(kept_secs, kept_nanos);
     let best = Duration::new(best_secs, best_nanos);
 
-    let stays = stays_at(kept, best);
+    let stays = rung::stays_at(kept, best);
 
     // The exact `best + RTT_SWITCHING_MIN` as (seconds, nanoseconds), with the seconds widened so
     // that the sum cannot wrap.
@@ -33,7 +33,7 @@ fn a_path_stays_unless_the_best_beats_it_by_the_margin() {
         "the comparison is the exact one, with no wrap-around at the top of the range"
     );
     kani::cover!(!stays, "a clearly faster path moves the selection");
-    kani::cover!(stays && best > kept, "a slightly faster path does not");
+    kani::cover!(stays && best < kept, "a slightly faster path does not");
 }
 
 /// The lowest measured RTT wins, the first of equals, and an item with no RTT is picked only when
@@ -44,7 +44,7 @@ fn the_lowest_measured_rtt_wins_and_an_unmeasured_set_falls_back_to_the_first() 
     let rtts: [Option<u8>; 3] = kani::any();
     let items = [(0u8, rtts[0]), (1, rtts[1]), (2, rtts[2])];
 
-    let picked = lowest_measured(items.into_iter().map(|(item, rtt)| {
+    let picked = rung::lowest_measured(items.into_iter().map(|(item, rtt)| {
         (
             item,
             rtt.map(|millis| Duration::from_millis(u64::from(millis))),
@@ -82,7 +82,7 @@ fn the_lowest_measured_rtt_wins_and_an_unmeasured_set_falls_back_to_the_first() 
 fn an_empty_set_picks_nothing() {
     let none: [(u8, Option<Duration>); 0] = [];
 
-    let picked = lowest_measured(none.into_iter());
+    let picked = rung::lowest_measured(none.into_iter());
 
     assert!(picked.is_none(), "no path, no pick");
 }
@@ -106,14 +106,16 @@ fn the_expected_rung_is_the_first_allowed_and_available_one() {
         kani::any(),
         kani::any(),
     ];
-    let slot = |rung: Rung| {
-        Rung::LADDER
-            .iter()
-            .position(|known| *known == rung)
-            .unwrap_or(0)
+    // The ladder as this proof reads it, so a reordered or incomplete `Rung::LADDER` is caught.
+    let slot = |rung: Rung| match rung {
+        Rung::Ip => 0,
+        Rung::WebRtc => 1,
+        Rung::Multihop => 2,
+        Rung::Relay => 3,
+        Rung::Other => 4,
     };
 
-    let expected = expected_rung(|rung| allowed[slot(rung)], |rung| available[slot(rung)]);
+    let expected = rung::expected_rung(|rung| allowed[slot(rung)], |rung| available[slot(rung)]);
 
     let first = (0..5).find(|&index| allowed[index] && available[index]);
     assert_eq!(
@@ -128,8 +130,15 @@ fn the_expected_rung_is_the_first_allowed_and_available_one() {
 /// A pinned connection admits the multihop rung only, and an unpinned one admits every rung.
 #[kani::proof]
 fn a_pinned_connection_admits_only_the_multihop_rung() {
+    let rungs = [
+        Rung::Ip,
+        Rung::WebRtc,
+        Rung::Multihop,
+        Rung::Relay,
+        Rung::Other,
+    ];
     let index: usize = kani::any_where(|index: &usize| *index < 5);
-    let rung = Rung::LADDER[index];
+    let rung = rungs[index];
     let pinned: bool = kani::any();
 
     let allowed = crate::pin_allows(pinned, rung);
@@ -145,30 +154,39 @@ fn a_pinned_connection_admits_only_the_multihop_rung() {
     }
 }
 
-/// The split never panics, for any segment size. Its parts concatenate to the contents, none
-/// exceeds the segment size, and an empty buffer gives one empty keep-alive segment.
+/// The split never panics, for any segment size. Its parts are never empty unless the buffer is, they
+/// concatenate to the contents, every part but the last has the full segment width, and an empty
+/// buffer gives one empty keep-alive segment.
 #[kani::proof]
 #[kani::unwind(10)]
-fn the_split_concatenates_to_the_contents_in_bounded_segments() {
+fn the_split_concatenates_to_the_contents_in_full_width_segments() {
     let bytes: [u8; 4] = kani::any();
     let length: usize = kani::any_where(|length: &usize| *length <= 4);
     let contents = &bytes[..length];
     let segment_size: Option<usize> = kani::any();
+    let width = match segment_size {
+        None => contents.len().max(1),
+        Some(0) => 1,
+        Some(size) => size,
+    };
 
     let mut count = 0usize;
     let mut rebuilt = 0usize;
-    for part in split_segments(contents, segment_size) {
+    for part in rung::split_segments(contents, segment_size) {
         count += 1;
-        assert!(
-            part.len() <= segment_size.unwrap_or(contents.len()).max(1),
-            "no segment exceeds the segment size"
-        );
+        assert!(part.len() <= width, "no segment exceeds the segment width");
+        if !contents.is_empty() {
+            assert!(!part.is_empty(), "a non-empty buffer has no empty segment");
+        }
         assert_eq!(
             part,
             &contents[rebuilt..rebuilt + part.len()],
             "the segments follow the contents in order"
         );
         rebuilt += part.len();
+        if rebuilt < contents.len() {
+            assert_eq!(part.len(), width, "every segment but the last is full");
+        }
     }
 
     assert_eq!(
@@ -178,12 +196,14 @@ fn the_split_concatenates_to_the_contents_in_bounded_segments() {
     );
     if contents.is_empty() {
         assert_eq!(count, 1, "an empty buffer is one keep-alive segment");
-    } else {
-        assert!(count >= 1, "a buffer is at least one segment");
     }
     kani::cover!(
         segment_size == Some(0) && !contents.is_empty(),
         "a zero size is clamped"
     );
     kani::cover!(count > 1, "a buffer splits in several segments");
+    kani::cover!(
+        count == 1 && !contents.is_empty(),
+        "a buffer fits one segment"
+    );
 }
