@@ -13,7 +13,6 @@ use crate::daemon::state::DirectState;
 use crate::transport::probe;
 use crate::util::clock;
 
-use n0_future::task;
 pub(crate) fn negotiate_session(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
@@ -84,8 +83,9 @@ pub(crate) fn negotiate_session(
     let reads_as_relay = session_policy::reads_below_a_session(kind, proven);
     let has_session = handle.has_session(&peer);
     if reads_as_relay && has_session {
-        let endpoint = context.endpoint.clone();
-        task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, peer).await });
+        state
+            .nudges
+            .nudge(context.endpoint, nudge_acceptor::session_address(peer));
     }
     let demoted = reads_as_relay && !has_session;
     if demoted {

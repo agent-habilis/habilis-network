@@ -875,6 +875,8 @@ pub struct EventLoopState {
     /// so the direct-peer ceiling is one number for this node rather than one
     /// per role. See [`crate::transport::SignalAdmission`].
     pub(crate) webrtc_admission: transport::SignalAdmission,
+    /// The nudge dials of the offer pass that run now.
+    pub(crate) nudges: transport::webrtc::nudge_gate::NudgeGate,
     /// The address book of the member endpoint (`lookup::address_book`): where the addresses of the
     /// peers are registered with `lookup::add_peer_addr`.
     pub(crate) address_book: memory::MemoryLookup,
@@ -1187,6 +1189,7 @@ impl EventLoopState {
             lan_grafts: lan::LanGrafts::default(),
             webrtc: None,
             webrtc_admission: init.webrtc_admission,
+            nudges: transport::webrtc::nudge_gate::NudgeGate::default(),
             address_book: init.address_book,
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
@@ -1860,6 +1863,7 @@ impl EventLoopState {
     fn drop_endpoint_state(&mut self, endpoint: EndpointId) {
         self.address_book.remove_endpoint_info(endpoint);
         self.webrtc_admission.forget_pace(endpoint);
+        self.nudges.forget(&endpoint);
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
