@@ -28,17 +28,14 @@ fn body_of(answer: &[u8], tag: u8) -> Result<&[u8], FetchError> {
     }
 }
 
-/// The map that an answer holds, checked against what the asker knows: the root it asked for, and the size that
-/// the pointer of the slice names.
+/// The leaf bytes of a map answer, checked against the size that the pointer of the slice names: the answer is a
+/// map, it declares that size, and it holds one hash for each chunk of it, no more and no fewer. Nothing is hashed
+/// here, so the check is cheap, and it holds for every size that a pointer can name.
 ///
 /// # Errors
 ///
-/// The answer is absent, is not a map, names another size, or hashes to another root.
-pub(crate) fn decode_map(
-    answer: &[u8],
-    root: Root,
-    expected_size: u64,
-) -> Result<ChunkMap, FetchError> {
+/// The answer is absent, is not a map, names another size, or has not the length of the leaves of that size.
+fn map_leaves(answer: &[u8], expected_size: u64) -> Result<&[u8], FetchError> {
     let body = body_of(answer, TAG_MAP)?;
     let (size_bytes, leaf_bytes) = body
         .split_at_checked(MAP_HEADER_BYTES - 1)
@@ -59,6 +56,21 @@ pub(crate) fn decode_map(
     if leaf_bytes.len() != leaves_len {
         return Err(FetchError::Malformed("a map answer of the wrong length"));
     }
+    Ok(leaf_bytes)
+}
+
+/// The map that an answer holds, checked against what the asker knows: the root it asked for, and the size that
+/// the pointer of the slice names.
+///
+/// # Errors
+///
+/// The answer is absent, is not a map, names another size, or hashes to another root.
+pub(crate) fn decode_map(
+    answer: &[u8],
+    root: Root,
+    expected_size: u64,
+) -> Result<ChunkMap, FetchError> {
+    let leaf_bytes = map_leaves(answer, expected_size)?;
     let (leaf_arrays, _): (&[[u8; HASH_BYTES]], &[u8]) = leaf_bytes.as_chunks();
     let leaves: Vec<ChunkHash> = leaf_arrays
         .iter()
@@ -104,6 +116,9 @@ pub(crate) fn decode_chunk(
         Err(FetchError::CorruptChunk { index })
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
