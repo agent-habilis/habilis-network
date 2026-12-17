@@ -60,6 +60,13 @@ impl SendVerdict {
         }
     }
 
+    /// Whether the end of a second send of one frame is [`Self::Unconfirmed`]: the first send committed the
+    /// frame, so the peer can have taken it, and the second did not deliver. A second send that delivered is
+    /// delivered, and a first send that did not commit lets the second stand as it is.
+    pub(crate) fn unconfirms(first_committed: bool, second_delivered: bool) -> bool {
+        first_committed && !second_delivered
+    }
+
     /// The verdict as the error of a send, for a caller that goes on with `?`. [`Self::of`] gives the
     /// verdict back.
     pub(crate) fn into_result(self) -> anyhow::Result<()> {
@@ -83,3 +90,6 @@ impl fmt::Display for SendVerdict {
 }
 
 impl error::Error for SendVerdict {}
+
+#[cfg(kani)]
+mod proofs;
