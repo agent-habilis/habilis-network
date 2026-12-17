@@ -108,7 +108,53 @@ fn selected(packages: &[String]) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
     use super::{PROOF_CRATES, selected};
+    use crate::util::repo_root;
+
+    /// Whether any `.rs` file under `dir` has a `#[cfg(kani)]` line.
+    fn holds_kani_proofs(dir: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let has_proofs = if path.is_dir() {
+                holds_kani_proofs(&path)
+            } else {
+                path.extension().is_some_and(|extension| extension == "rs")
+                    && fs::read_to_string(&path)
+                        .is_ok_and(|text| text.lines().any(|line| line.trim() == "#[cfg(kani)]"))
+            };
+            if has_proofs {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A crate with a proof module that is not in `PROOF_CRATES` is never proved in CI, and a crate in the list
+    /// that has none would make `cargo kani` fail: the two sets are the same.
+    #[test]
+    fn the_proof_crates_are_the_crates_that_declare_kani_proofs() {
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        for entry in fs::read_dir(repo_root().join("crates"))
+            .expect("the crates folder")
+            .flatten()
+        {
+            if holds_kani_proofs(&entry.path().join("src")) {
+                found.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        let listed: BTreeSet<String> = PROOF_CRATES.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(
+            found, listed,
+            "every crate with a #[cfg(kani)] module is in PROOF_CRATES, and no other"
+        );
+    }
 
     #[test]
     fn no_package_selects_every_proof_crate() {
