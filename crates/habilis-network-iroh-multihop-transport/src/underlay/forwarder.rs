@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, MAX_CELL_HOPS};
+use crate::cell_fate::CellFate;
 use crate::destination::Destination;
 use crate::hop_budget::HopBudget;
 use crate::next_hop::NextHop;
@@ -362,19 +363,22 @@ impl Forwarder {
     /// the forward protocol; the acceptor does not check membership. The work that a stranger can make is bounded
     /// by the limit of forwards, and by the drop of a cell that has no next hop.
     pub(crate) fn handle_cell(&self, cell: Cell, from: UnderlayId) {
-        if cell.hops_left > MAX_CELL_HOPS {
-            self.hop_limit.fetch_add(1, Ordering::Relaxed);
-            self.note_normal_drop("cell claims more forwards than the limit");
-            return;
-        }
-        if cell.dst == self.self_app_id {
-            self.deliver(cell);
-            return;
-        }
-        if cell.hops_left == 0 {
-            self.hop_limit.fetch_add(1, Ordering::Relaxed);
-            self.note_normal_drop("cell has no forward left");
-            return;
+        match CellFate::of(cell.hops_left, cell.dst == self.self_app_id) {
+            CellFate::OverLimit => {
+                self.hop_limit.fetch_add(1, Ordering::Relaxed);
+                self.note_normal_drop("cell claims more forwards than the limit");
+                return;
+            }
+            CellFate::Deliver => {
+                self.deliver(cell);
+                return;
+            }
+            CellFate::NoForwardLeft => {
+                self.hop_limit.fetch_add(1, Ordering::Relaxed);
+                self.note_normal_drop("cell has no forward left");
+                return;
+            }
+            CellFate::Relay => {}
         }
         let from_app = {
             let topology = self.topology.read().expect("topology lock poisoned");

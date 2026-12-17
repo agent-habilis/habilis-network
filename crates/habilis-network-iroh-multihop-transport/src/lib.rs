@@ -57,6 +57,7 @@ use iroh::protocol;
 use tokio::sync::mpsc;
 mod app_id;
 mod cell;
+mod cell_fate;
 mod destination;
 mod graph;
 mod handle_error;
