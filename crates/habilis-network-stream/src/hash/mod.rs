@@ -158,6 +158,22 @@ mod tests {
         assert!(error.to_string().contains("flag"), "{error}");
     }
 
+    /// A hash whose flags leave out both `udp` and `webrtc` names no direct path: the consumer would
+    /// bind an endpoint that can reach nothing, and the stream could never open.
+    #[test]
+    fn a_hash_with_no_direct_path_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut framed =
+            base58check::decode(&sample(TransportPolicy::default()).encode(), "stream hash")
+                .expect("decodes");
+        framed[2] |= 0b0000_0110;
+        let decoded = StreamHash::decode(&base58check::encode(&framed));
+        assert!(
+            decoded.is_err(),
+            "a hash with neither udp nor webrtc was accepted: {decoded:?}"
+        );
+    }
+
     #[test]
     fn a_flipped_character_fails_the_checksum() {
         let _guard = ::habilis_network_test_tracing::init();

@@ -25,6 +25,32 @@ pub(super) struct Entry {
     pub(super) waiting: Option<oneshot::Sender<Link>>,
 }
 
+/// What a consumer that presents an id and a secret gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Claim {
+    /// The consumer is admitted: it takes the one slot.
+    Admit,
+    /// The secret is right and the slot is taken.
+    Taken,
+    /// No such stream, or a wrong secret.
+    Unknown,
+}
+
+/// One claim, as a step over what the registry knows: whether the id is open, whether the secret
+/// matches, and whether the slot is still free. It returns the answer and whether the slot is free
+/// afterwards. A wrong secret gets the answer of an id that is not open, whatever the slot holds, so
+/// the answer tells a stranger nothing about which streams exist or which are taken; the right
+/// secret takes the slot once, and every claim after it is `Taken`.
+pub(super) fn claim_step(known: bool, secret_ok: bool, waiting: bool) -> (Claim, bool) {
+    if !known || !secret_ok {
+        (Claim::Unknown, waiting)
+    } else if waiting {
+        (Claim::Admit, false)
+    } else {
+        (Claim::Taken, false)
+    }
+}
+
 /// Every stream a node has open, by public id.
 #[derive(Default)]
 pub(crate) struct Registry(Mutex<HashMap<StreamId, Entry>>);
@@ -76,11 +102,16 @@ impl Registry {
         secret: &StreamSecret,
     ) -> Result<oneshot::Sender<Link>, u32> {
         let mut entries = self.entries();
-        match entries.get_mut(id) {
-            Some(entry) if protocol::ct_eq(secret.as_bytes(), entry.secret.as_bytes()) => {
-                entry.waiting.take().ok_or(code::TAKEN)
-            }
-            Some(_) | None => Err(code::UNKNOWN),
+        let entry = entries.get_mut(id);
+        let secret_ok: bool = entry
+            .as_ref()
+            .is_some_and(|entry| protocol::ct_eq(secret.as_bytes(), entry.secret.as_bytes()));
+        let waiting = entry.as_ref().is_some_and(|entry| entry.waiting.is_some());
+        let (claim, _) = claim_step(entry.is_some(), secret_ok, waiting);
+        match (claim, entry) {
+            (Claim::Admit, Some(entry)) => entry.waiting.take().ok_or(code::TAKEN),
+            (Claim::Taken, _) => Err(code::TAKEN),
+            (Claim::Admit | Claim::Unknown, _) => Err(code::UNKNOWN),
         }
     }
 }
@@ -103,3 +134,6 @@ impl fmt::Debug for Link {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(kani)]
+mod proofs;
