@@ -14,9 +14,9 @@ use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 
+use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
@@ -916,7 +916,7 @@ pub struct EventLoopState {
     /// holds it too (see [`state_file_holding_the_key_lock`]).
     #[expect(dead_code, reason = "held for the lock it carries, never read")]
     // shared with the loop state's state file, which holds the same lock
-    key_lock: Option<Arc<File>>,
+    key_lock: Option<Arc<KeyLock>>,
     /// When advertising (`create --advertise`), the directory's
     /// re-broadcast task reads the live peer count from here.
     /// Mirrors `peer_count` (`peers.len() + 1`), refreshed
@@ -1024,7 +1024,7 @@ pub struct EventLoopState {
 fn state_file_holding_the_key_lock(
     state_file: Option<StateFile>,
     // shared with the loop state, which holds the same lock for as long as this node runs
-    key_lock: Option<Arc<File>>,
+    key_lock: Option<Arc<KeyLock>>,
 ) -> Option<StateFile> {
     state_file.map(|file| file.key_lock(key_lock))
 }

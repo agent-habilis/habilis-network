@@ -23,6 +23,8 @@
 pub(crate) mod app;
 pub(crate) mod config;
 pub(crate) mod handler_ctx;
+/// The lock of the member key of a state file, which unlocks when it drops.
+pub(crate) mod key_lock;
 pub(crate) mod node;
 pub(crate) mod params;
 // A byte-budgeted buffer of its own for partial multipart bodies.

@@ -2739,7 +2739,9 @@ fn a_rival_probe_from_another_rung_finds_the_beacon() {
         )
         .await;
 
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
         peer.close().await;
         assert!(
             matches!(verdict, Ok(true)),
@@ -2788,7 +2790,9 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
         let old_closed = old.is_closed();
         let new_live = !new.is_closed();
         let moved = old.bound_sockets() != new.bound_sockets();
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
         peer.close().await;
         assert_eq!(result, Held::Claimed, "the claim again binds");
         assert!(old_closed, "the old endpoint closed");
@@ -2835,7 +2839,9 @@ fn a_beacon_names_the_member_that_serves_it() {
         })
         .await;
 
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
         prober.close().await;
         peer.close().await;
         assert_eq!(
@@ -2887,7 +2893,9 @@ fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
         .await;
         let took = started.elapsed();
 
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
         prober.close().await;
         peer.close().await;
         assert_eq!(
@@ -2962,7 +2970,9 @@ fn the_ask_names_who_serves_a_beacon_and_reads_silence_as_unknown() {
 
         let by_stranger = beacon_who::ask_who(&prober, address.clone(), stranger, budget).await;
         let by_member = beacon_who::ask_who(&prober, address, member, budget).await;
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
 
         // Nobody serves this id: the dial finds nothing in the budget.
         let nobody = SecretKey::generate().public();
