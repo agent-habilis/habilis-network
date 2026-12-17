@@ -52,6 +52,17 @@ impl DigestPage {
         index: usize,
         total: usize,
     ) -> Result<Self, DigestError> {
+        Self::build_hashed(sorted, rows, index, total, page_hash)
+    }
+
+    /// [`build`](Self::build) with the page hash as a parameter, so a proof can leave SHA-256 out.
+    fn build_hashed(
+        sorted: &[DigestEntry],
+        rows: usize,
+        index: usize,
+        total: usize,
+        hasher: fn(&[DigestEntry]) -> ContentHash,
+    ) -> Result<Self, DigestError> {
         if rows == 0 {
             return Err(DigestError::NoRows);
         }
@@ -70,15 +81,9 @@ impl DigestPage {
         let start = index.saturating_mul(rows);
         let window = sorted.iter().skip(start).take(rows);
         let entries: Vec<DigestEntry> = window.cloned().collect();
-        let first_key = if index == 0 {
-            AuthorKey::from([0; 32])
-        } else {
-            entries
-                .first()
-                .map_or(AuthorKey::from([0; 32]), DigestEntry::key)
-        };
-        let end_key = sorted.get(start.saturating_add(rows)).map(DigestEntry::key);
-        let hash = page_hash(&entries);
+        let keys: Vec<AuthorKey> = sorted.iter().map(DigestEntry::key).collect();
+        let (first_key, end_key) = page_range(&keys, rows, index, AuthorKey::from([0; 32]));
+        let hash = hasher(&entries);
         let page = Self {
             index,
             total,
@@ -96,11 +101,11 @@ impl DigestPage {
     /// Whether `key` is in the range of the page.
     #[must_use]
     pub fn covers(&self, key: &AuthorKey) -> bool {
-        let after_first = key.as_bytes() >= self.first_key.as_bytes();
-        let before_end = self
-            .end_key
-            .is_none_or(|end| key.as_bytes() < end.as_bytes());
-        after_first && before_end
+        in_range(
+            key.as_bytes(),
+            self.first_key.as_bytes(),
+            self.end_key.as_ref().map(AuthorKey::as_bytes),
+        )
     }
 
     /// The index of the page, from zero.
@@ -228,6 +233,26 @@ impl TryFrom<PageWire> for DigestPage {
     }
 }
 
+/// The range of page `index` over the sorted `keys`, `rows` to a page: from its first key (the
+/// `zero` key for the first page) up to the first key of the next page, not included, or to the end
+/// of the key space for the last page. The ranges of the pages of one digest are adjacent, so they
+/// partition the key space.
+fn page_range<Key: Copy>(keys: &[Key], rows: usize, index: usize, zero: Key) -> (Key, Option<Key>) {
+    let start = index.saturating_mul(rows);
+    let first_key = if index == 0 {
+        zero
+    } else {
+        keys.get(start).copied().unwrap_or(zero)
+    };
+    (first_key, keys.get(start.saturating_add(rows)).copied())
+}
+
+/// Whether `key` is in the range from `first` up to `end`, not included; no `end` runs to the end of
+/// the key space.
+fn in_range<Key: Ord>(key: &Key, first: &Key, end: Option<&Key>) -> bool {
+    key >= first && end.is_none_or(|end| key < end)
+}
+
 /// The number of pages that `len` entries fill at `rows` to a page: one page at least, so an empty
 /// store still has a first page.
 fn page_count(len: usize, rows: usize) -> usize {
@@ -245,6 +270,9 @@ pub fn page_hash(entries: &[DigestEntry]) -> ContentHash {
     }
     ContentHash::of(&bytes)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
