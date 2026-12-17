@@ -443,26 +443,26 @@ impl<T: Config> PeerProtocol<T> {
                 // packet legitimately starts above zero. That is not a hole:
                 // our own queue fills the same frames the same way through
                 // the same code path, so both sides agree on them.
-                if self.last_received_frame != Frame::NULL
-                    && packet.start_frame > self.last_received_frame + 1
-                {
-                    tracing::trace!(
-                        handle = self.handle.index(),
-                        start_frame = packet.start_frame.get(),
-                        last_received_frame = self.last_received_frame.get(),
-                        "dropped an input packet that would leave a hole"
-                    );
-                    return (inputs, events);
-                }
-                let indexed_inputs: Enumerate<slice::Iter<'_, T::Input>> =
-                    packet.inputs.iter().enumerate();
-                for (offset, input) in indexed_inputs {
-                    let frame = packet.start_frame + i32::try_from(offset).unwrap_or(i32::MAX);
-                    // Only what we have not already filed — resends are the
-                    // norm, not an anomaly.
-                    if frame > self.last_received_frame {
-                        inputs.push((frame, *input));
+                match take_up(self.last_received_frame, packet) {
+                    Err(Dropped::Hole) => {
+                        tracing::trace!(
+                            handle = self.handle.index(),
+                            start_frame = packet.start_frame.get(),
+                            last_received_frame = self.last_received_frame.get(),
+                            "dropped an input packet that would leave a hole"
+                        );
+                        return (inputs, events);
                     }
+                    Err(Dropped::PastLastFrame) => {
+                        tracing::trace!(
+                            handle = self.handle.index(),
+                            start_frame = packet.start_frame.get(),
+                            inputs = packet.inputs.len(),
+                            "dropped an input packet that runs past the last frame"
+                        );
+                        return (inputs, events);
+                    }
+                    Ok(taken) => inputs = taken,
                 }
                 if let Some((frame, _)) = inputs.last() {
                     self.last_received_frame = *frame;
@@ -499,6 +499,54 @@ impl<T: Config> PeerProtocol<T> {
         (inputs, events)
     }
 }
+
+/// Why an input packet is not taken up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    /// It starts past the next frame that is needed.
+    Hole,
+    /// Its run of inputs goes past the last frame number.
+    PastLastFrame,
+}
+
+/// The `(frame, input)` pairs of `packet` that are not received yet, when the last frame received
+/// is `last_received`, or why the packet is not taken up.
+///
+/// A run that starts past the next frame we need would leave a hole, and the rollback engine
+/// requires contiguity. It is dropped and we wait: the sender resends everything unacked, so the
+/// missing frames are already on their way. The *first* packet is exempt. A sender with input delay
+/// files its first real input at frame `delay`, having filled the frames below it with the default
+/// input, so its first packet legitimately starts above zero. That is not a hole: our own queue fills
+/// the same frames the same way through the same code path, so both sides agree on them.
+///
+/// A peer chooses the frame of its packet, so a run that would pass the last frame number is dropped
+/// too: its frames would repeat, and the engine takes them in order.
+fn take_up<Input: Copy>(
+    last_received: Frame,
+    packet: &InputPacket<Input>,
+) -> Result<Vec<(Frame, Input)>, Dropped> {
+    if last_received != Frame::NULL && packet.start_frame > last_received + 1 {
+        return Err(Dropped::Hole);
+    }
+    let count = i64::try_from(packet.inputs.len()).unwrap_or(i64::MAX);
+    let last = i64::from(packet.start_frame.get()).saturating_add(count) - 1;
+    if last > i64::from(i32::MAX) {
+        return Err(Dropped::PastLastFrame);
+    }
+    let mut taken = Vec::new();
+    let indexed_inputs: Enumerate<slice::Iter<'_, Input>> = packet.inputs.iter().enumerate();
+    for (offset, input) in indexed_inputs {
+        let frame = packet.start_frame + i32::try_from(offset).unwrap_or(i32::MAX);
+        // Only what we have not already filed — resends are the norm, not an anomaly.
+        if frame > last_received {
+            taken.push((frame, *input));
+        }
+    }
+    Ok(taken)
+}
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -733,6 +781,43 @@ mod tests {
         assert_eq!(
             peer.stale_token_drops, 1,
             "a stale reply before the latch is counted as a stale drop"
+        );
+    }
+
+    fn running_peer() -> PeerProtocol<TestGame> {
+        let mut peer = syncing_peer();
+        peer.remote_magic = Some(0x1111_2222);
+        peer.state = PeerState::Running;
+        peer
+    }
+
+    fn input_packet(start: i32, inputs: &[i32]) -> Message<test_game::TestInput> {
+        Message {
+            magic: 0x1111_2222,
+            body: Body::Input(transport::InputPacket {
+                start_frame: Frame::new(start),
+                ack_frame: None,
+                inputs: inputs.iter().copied().map(test_game::TestInput).collect(),
+            }),
+        }
+    }
+
+    /// A peer chooses the frame of its packet, so a run that would pass the last frame number is not
+    /// a run: its frames would repeat, and the rollback engine takes them in order.
+    #[test]
+    fn a_run_that_would_pass_the_last_frame_is_dropped_not_repeated() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        let mut replies = Vec::new();
+
+        let (inputs, _) = peer.on_message(&input_packet(i32::MAX, &[1, 2]), &mut replies);
+
+        let frames: Vec<i32> = inputs.iter().map(|(frame, _)| frame.get()).collect();
+        assert!(
+            frames
+                .windows(2)
+                .all(|pair| i64::from(pair[1]) == i64::from(pair[0]) + 1),
+            "the frames handed on are one after the other, got {frames:?}"
         );
     }
 }
