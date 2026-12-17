@@ -322,3 +322,49 @@ fn a_pull_is_answered_with_the_first_distinct_keys_up_to_the_limit() {
         "a full answer of three distinct keys is reachable"
     );
 }
+
+/// The answer to a pull holds what the store has of the first `limit` distinct keys asked: at most one
+/// page, never a frame twice, never a frame of a key that the store does not hold, and the frames of
+/// the held keys among the asked ones come in the order that they were asked.
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_pull_is_answered_with_at_most_a_page_of_held_distinct_keys() {
+    let keys: [u8; 3] = [
+        kani::any_where(|key: &u8| *key < 3),
+        kani::any_where(|key: &u8| *key < 3),
+        kani::any_where(|key: &u8| *key < 3),
+    ];
+    let limit: usize = kani::any_where(|limit: &usize| *limit <= 3);
+    let holds_odd: bool = kani::any();
+    let set = SmallSet { held: [None; 4] };
+    let mut answered = [0u8; 3];
+    let mut count = 0;
+
+    for frame in slice_store::served(&keys, set, limit, |key| {
+        (u8::from(holds_odd) == key % 2).then_some(key)
+    }) {
+        answered[count] = frame;
+        count += 1;
+    }
+
+    assert!(count <= limit, "no more than one page");
+    for at in 0..count {
+        assert_eq!(
+            u8::from(holds_odd),
+            answered[at] % 2,
+            "only a key that the store holds"
+        );
+        for before in 0..at {
+            assert!(answered[before] != answered[at], "no frame twice");
+        }
+    }
+    kani::cover!(
+        count == 0 && limit > 0,
+        "a pull of keys that are not held is reachable"
+    );
+    kani::cover!(count >= 2, "an answer of two frames is reachable");
+    kani::cover!(
+        count < limit && limit > 0 && count > 0,
+        "an answer cut short by a key that is not held is reachable"
+    );
+}

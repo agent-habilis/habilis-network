@@ -1213,9 +1213,9 @@ impl SliceStore {
     /// page of keys: the first `page_rows` distinct keys of `keys` are looked up, and the rest are ignored, so
     /// the asker pulls again for them. A gone key is never held, so it is never served.
     pub fn serve<'a>(&'a self, keys: &'a [AuthorKey]) -> impl Iterator<Item = Verified> + 'a {
-        let first = first_distinct(keys, HashSet::new(), self.page_rows());
-        let held = first.filter_map(move |key| self.slices.get(&key));
-        held.map(|slice| slice.frame.clone())
+        served(keys, HashSet::new(), self.page_rows(), move |key| {
+            self.slices.get(&key).map(|slice| slice.frame.clone())
+        })
     }
 
     /// The number of author buckets, for the tests that check a refused key keeps none.
@@ -1454,6 +1454,18 @@ fn first_distinct<Name: Copy, Set: Asked<Name>>(
     let listed = names.iter().copied();
     let fresh = listed.filter(move |name| asked.first_time(*name));
     fresh.take(limit)
+}
+
+/// The answer to a pull: for each of the first `limit` distinct names of `names`, what `held` has of it, and
+/// nothing for a name that it does not have. A name is asked once, so an answer holds no frame twice, and it holds
+/// at most one page.
+fn served<Name: Copy, Set: Asked<Name>, Held>(
+    names: &[Name],
+    asked: Set,
+    limit: usize,
+    held: impl Fn(Name) -> Option<Held>,
+) -> impl Iterator<Item = Held> {
+    first_distinct(names, asked, limit).filter_map(held)
 }
 
 /// What the winner rule says of a frame against the slice that a store holds for its key.
