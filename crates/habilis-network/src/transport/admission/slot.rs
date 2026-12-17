@@ -2,7 +2,7 @@
 
 use iroh::endpoint::WeakConnectionHandle;
 
-use super::Round;
+use super::{Round, RoundEpoch};
 
 /// Everything held under one peer.
 #[derive(Debug, Clone)]
@@ -12,7 +12,7 @@ pub(crate) struct Slot {
     /// Every QUIC connection to the peer, whatever its protocol or path.
     pub(crate) conns: Vec<WeakConnectionHandle>,
     /// Which round holds the slot: a guard releases the slot only if its round still does.
-    pub(crate) epoch: u64,
+    pub(crate) epoch: RoundEpoch,
     /// The round that holds the slot is an offer of this node, not an answer.
     pub(crate) outgoing: bool,
 }
@@ -22,7 +22,7 @@ impl Slot {
         Self {
             round: None,
             conns: Vec::new(),
-            epoch: 0,
+            epoch: RoundEpoch::FIRST,
             outgoing: false,
         }
     }

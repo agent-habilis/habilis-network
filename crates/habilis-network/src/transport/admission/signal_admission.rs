@@ -16,7 +16,7 @@ use crate::util::tuning;
 
 use super::{
     AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Refusal, RefusalBackoff, Round,
-    Sessions, sampler,
+    RoundEpoch, Sessions, sampler,
 };
 use tokio::sync::mpsc;
 
@@ -275,7 +275,7 @@ impl SignalAdmission {
         }
         let slot = inner.slot(peer);
         slot.round = Some(Round::Admitted);
-        slot.epoch += 1;
+        slot.epoch = slot.epoch.next();
         slot.outgoing = outgoing;
         let epoch = slot.epoch;
         drop(inner);
@@ -330,7 +330,7 @@ impl SignalAdmission {
         if let Some(Round::Running(abort)) = slot.round.take() {
             abort.abort();
         }
-        slot.epoch += 1;
+        slot.epoch = slot.epoch.next();
         slot.outgoing = false;
         true
     }
@@ -353,7 +353,7 @@ impl SignalAdmission {
         if let Some(Round::Running(abort)) = slot.round.take() {
             abort.abort();
         }
-        slot.epoch += 1;
+        slot.epoch = slot.epoch.next();
         slot.outgoing = false;
         drop(inner);
         tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "cancelled the signalling round of a peer whose holder changed");
@@ -369,12 +369,12 @@ impl SignalAdmission {
     ///
     /// `epoch` names the round, from [`AdmissionGuard::epoch`]. A round that was given up before
     /// its task was recorded has its task aborted here.
-    pub(crate) fn track(&self, peer: EndpointId, epoch: u64, abort: AbortHandle) {
+    pub(crate) fn track(&self, peer: EndpointId, epoch: RoundEpoch, abort: AbortHandle) {
         let mut inner = self.lock();
         let found = inner
             .slots
             .get_mut(&peer)
-            .filter(|slot| slot.epoch == epoch);
+            .filter(|slot| slot.epoch.holds(epoch));
         let round = found.and_then(|slot| slot.round.as_mut());
         match round {
             Some(round) => *round = Round::Running(abort),
@@ -474,15 +474,14 @@ impl SignalAdmission {
         Arc::clone(&self.freed)
     }
 
-    pub(crate) fn release(&self, peer: EndpointId, epoch: u64) {
+    pub(crate) fn release(&self, peer: EndpointId, epoch: RoundEpoch) {
         let ended: bool = {
             let mut inner = self.lock();
-            inner
+            let held = inner
                 .slots
                 .get_mut(&peer)
-                .filter(|slot| slot.epoch == epoch)
-                .map(|slot| slot.round = None)
-                .is_some()
+                .filter(|slot| slot.epoch.holds(epoch));
+            held.map(|slot| slot.round = None).is_some()
         };
         if ended {
             self.freed.notify_one();
