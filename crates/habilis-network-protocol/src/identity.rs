@@ -203,7 +203,10 @@ impl IdentityProof {
 /// # Panics
 /// If a string is longer than `u32::MAX` bytes: a nickname and a mesh id are far below it.
 fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: u64) -> Vec<u8> {
-    let mut bytes = b"habilis-mesh/identity-proof/v2".to_vec();
+    const LABEL: &[u8] = b"habilis-mesh/identity-proof/v2";
+    let capacity = LABEL.len() + 32 + 4 + nickname.len() + 4 + mesh.len() + 8;
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(LABEL);
     bytes.extend_from_slice(session.as_bytes());
     for text in [nickname, mesh] {
         let length = u32::try_from(text.len()).expect("a nickname and a mesh id are short");
@@ -369,6 +372,11 @@ pub fn write_hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Resul
 /// The 32 bytes of a 64-character lowercase hex string, the one spelling the wire carries for a
 /// key or a hash. `None` for any other length, an uppercase digit, or a non-hex character.
 pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
+    decode_lower_hex_bytes(hex.as_bytes())
+}
+
+/// [`decode_lower_hex_32`] on the bytes of the text.
+fn decode_lower_hex_bytes(hex: &[u8]) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
     }
@@ -378,7 +386,7 @@ pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut bytes = [0u8; 32];
-    let (pairs, _): (&[[u8; 2]], &[u8]) = hex.as_bytes().as_chunks();
+    let (pairs, _): (&[[u8; 2]], &[u8]) = hex.as_chunks();
     for (byte, pair) in bytes.iter_mut().zip(pairs) {
         *byte = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
@@ -450,6 +458,9 @@ fn hex_nibble(byte: u8) -> Result<u8> {
         _ => anyhow::bail!("invalid hex digit"),
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

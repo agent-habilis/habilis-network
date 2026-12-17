@@ -1,6 +1,6 @@
 //! Kani proofs of the digest pages.
 
-use crate::digest::digest_page::{in_range, page_count, page_range};
+use crate::digest::digest_page;
 
 /// The pages of a digest partition the key space: with the page count that `build` requires, the
 /// first page starts at the zero key, each page ends where the next one starts, the last page runs to
@@ -13,14 +13,14 @@ fn the_pages_of_a_digest_partition_the_key_space() {
     let rows: usize = kani::any_where(|rows: &usize| (1..=3).contains(rows));
     let sorted = &keys[..len];
     kani::assume(sorted.windows(2).all(|pair| pair[0] < pair[1]));
-    let total = page_count(len, rows);
+    let total = digest_page::page_count(len, rows);
     let probe: u8 = kani::any();
 
     let mut covering = 0usize;
     let mut expected_first = 0u8;
     let mut index = 0;
     while index < total {
-        let (first, end) = page_range(sorted, rows, index, 0u8);
+        let (first, end) = digest_page::page_range(sorted, rows, index, 0u8);
         if index == 0 {
             assert_eq!(first, 0, "the first page starts at the zero key");
         } else {
@@ -38,7 +38,7 @@ fn the_pages_of_a_digest_partition_the_key_space() {
             assert!(first < end_key, "a page with an end is not empty of range");
             expected_first = end_key;
         }
-        if in_range(&probe, &first, end.as_ref()) {
+        if digest_page::in_range(&probe, &first, end.as_ref()) {
             covering += 1;
         }
         index += 1;

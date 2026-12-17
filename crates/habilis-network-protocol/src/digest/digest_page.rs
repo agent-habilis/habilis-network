@@ -324,7 +324,8 @@ mod tests {
         let built = DigestPage::build(&rows, 1, 0, 1);
         let wire_form = built.map(|page| {
             let text = serde_json::to_string(&page).expect("a page serializes");
-            serde_json::from_str::<DigestPage>(&text)
+            let parsed: Result<DigestPage, _> = serde_json::from_str(&text);
+            parsed
         });
         assert!(
             !matches!(wire_form, Ok(Err(_))),

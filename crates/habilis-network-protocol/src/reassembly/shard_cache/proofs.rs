@@ -1,6 +1,6 @@
 //! Kani proofs of the byte budget of the shard cache.
 
-use crate::reassembly::shard_cache::evicted_count;
+use crate::reassembly::shard_cache;
 
 /// After an insert evicts the oldest groups, the cache is within its budget or holds one group, the
 /// newest group is never evicted, and the bytes that remain are the sum of the groups that remain.
@@ -17,7 +17,8 @@ fn eviction_leaves_the_cache_within_budget_or_with_one_group() {
         total = sum.unwrap_or(0);
     }
 
-    let evicted = evicted_count(sizes[..groups].iter().copied(), groups, total, budget);
+    let evicted =
+        shard_cache::evicted_count(sizes[..groups].iter().copied(), groups, total, budget);
 
     let remaining_groups = groups - evicted;
     let remaining_bytes: usize = sizes[evicted..groups].iter().sum();
@@ -45,7 +46,7 @@ fn eviction_stops_as_soon_as_the_cache_fits() {
         total = sum.unwrap_or(0);
     }
 
-    let evicted = evicted_count(sizes.iter().copied(), sizes.len(), total, budget);
+    let evicted = shard_cache::evicted_count(sizes.iter().copied(), sizes.len(), total, budget);
 
     if evicted > 0 {
         let before_last: usize = sizes[evicted - 1..].iter().sum();

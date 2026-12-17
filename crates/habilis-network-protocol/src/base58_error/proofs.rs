@@ -1,6 +1,6 @@
 //! Kani proofs of the cursor reader of the base58check wire vocabulary.
 
-use crate::base58_error::take_array;
+use crate::base58_error;
 
 /// `take_array` never panics, and it moves the cursor exactly when it returns bytes: by the
 /// width read, and never past the end of the input.
@@ -13,7 +13,7 @@ fn take_array_moves_the_cursor_only_by_the_bytes_it_returns() {
     let start: usize = kani::any();
     let mut position = start;
 
-    let taken: Option<[u8; 3]> = take_array(&bytes[..length], &mut position);
+    let taken: Option<[u8; 3]> = base58_error::take_array(&bytes[..length], &mut position);
 
     if let Some(array) = taken {
         assert_eq!(
@@ -52,7 +52,7 @@ fn take_array_on_a_huge_cursor_is_none() {
     let mut position = usize::MAX - kani::any_where(|gap: &usize| *gap < 3);
     let before = position;
 
-    let taken: Option<[u8; 3]> = take_array(&bytes, &mut position);
+    let taken: Option<[u8; 3]> = base58_error::take_array(&bytes, &mut position);
 
     assert!(taken.is_none(), "no input is that long");
     assert_eq!(position, before, "a failed read keeps the cursor");

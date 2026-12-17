@@ -7,7 +7,7 @@ use super::{ReassemblyStore, ShardIngest};
 use crate::messages::Verified;
 use crate::{AppFrameParams, AuthorKey, MeshId, Message, MessageBody, Nickname, Shard, ShardGroup};
 use habilis_network_util::consts::{
-    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE,
+    MAX_SHARD_TOTAL, REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE,
     REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
 
@@ -979,7 +979,7 @@ fn a_total_outside_the_bounds_is_dropped_at_ingest() {
     let _guard = ::habilis_network_test_tracing::init();
     let mut store = ReassemblyStore::default();
     let now = Instant::now();
-    for total in [0, 1, habilis_network_util::consts::MAX_SHARD_TOTAL + 1] {
+    for total in [0, 1, MAX_SHARD_TOTAL + 1] {
         let shard = shard_msg("a", "author", Shard::new(group_a(), total));
         let outcome = ingest(&mut store, &shard, now);
         assert!(
