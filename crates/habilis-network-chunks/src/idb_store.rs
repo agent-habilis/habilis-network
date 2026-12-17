@@ -587,7 +587,7 @@ impl ChunkStore for IdbStore {
         binds.push((file.clone(), root));
         let mut text = String::new();
         for (bound, bound_root) in &binds {
-            text.push_str(&bind_line(bound, *bound_root));
+            text.push_str(&bind_line(&bound.key, bound.size, bound.mtime, *bound_root));
             text.push('\n');
         }
         self.write(META, BINDS_KEY, text.as_bytes()).await

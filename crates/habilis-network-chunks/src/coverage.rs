@@ -162,16 +162,18 @@ impl Coverage {
 }
 
 /// `bits` with the bits past `len` cleared, or `None` unless `bits` is exactly `len.div_ceil(8)` bytes:
-/// a byte short leaves chunks unknown, and a byte more covers chunks that the map does not have. The padding bits hold no chunk, and clearing them keeps one coverage one
-/// value for `Eq`.
+/// a byte short leaves chunks unknown, and a byte more covers chunks that the map does not have. The padding bits hold no chunk, and clearing
+/// them keeps one coverage one value for `Eq`.
 fn canonical_bits(bits: &[u8], len: usize) -> Option<Vec<u8>> {
     let needed = len.div_ceil(8);
     if bits.len() != needed {
         return None;
     }
     let mut kept = bits.to_vec();
-    if let Some(last) = kept.last_mut() {
-        *last &= u8::MAX >> (needed * 8 - len);
+    if let Some(last) = kept.last_mut()
+        && !len.is_multiple_of(8)
+    {
+        *last &= u8::MAX >> (8 - len % 8);
     }
     Some(kept)
 }

@@ -1319,7 +1319,7 @@ fn fs_bindings_survive_reopening_the_store() {
 /// is refused rather than read past its end.
 ///
 /// Coupled to the private row format: the 12-byte header and 32-byte leaves
-/// must match `encode_map` and `decode_map` in `src/fs/disk_store.rs`.
+/// must match `encode_map` and `decode_map` in `src/row_codec.rs`.
 #[test]
 fn fs_a_truncated_map_row_is_refused() {
     let harness = FsHarness::new();

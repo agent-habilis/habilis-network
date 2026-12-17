@@ -63,8 +63,8 @@ pub(crate) fn decode_row(bytes: &[u8]) -> Option<(u64, Vec<ChunkHash>)> {
 
 /// The bytes of a row that names `count` leaves, or `None` when that does not fit in a `usize`.
 pub(crate) fn row_len(count: u32) -> Option<usize> {
-    let leaf_bytes = usize::try_from(count).ok()?.checked_mul(LEAF_BYTES)?;
-    HEADER_BYTES.checked_add(leaf_bytes)
+    // A `u64` holds the largest row (`u32::MAX` leaves), so only the narrowing to `usize` can fail.
+    usize::try_from(HEADER_BYTES as u64 + u64::from(count) * LEAF_BYTES as u64).ok()
 }
 
 #[cfg(kani)]

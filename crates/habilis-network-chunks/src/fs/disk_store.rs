@@ -139,7 +139,7 @@ impl DiskStore {
     fn flush_binds(&self, binds: &HashMap<String, (u64, i64, Root)>) -> Result<(), ChunkError> {
         let mut text = String::new();
         for (key, (size, mtime, root)) in binds {
-            text.push_str(&bind_line(&FileId::new(key.clone(), *size, *mtime), *root));
+            text.push_str(&bind_line(key, *size, *mtime, *root));
             text.push('\n');
         }
         write_atomic(&self.root.join("binds.tsv"), text.as_bytes())
