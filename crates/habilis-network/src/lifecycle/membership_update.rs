@@ -36,7 +36,66 @@ pub(crate) struct MembershipUpdate {
 /// honest peer: a signed frame like that would pass the lower bound of [`proves_presence`] for as
 /// long as its stamp stays above it, and it would freeze any watermark that it moves.
 pub(crate) fn is_far_ahead(timestamp: UnixSecs) -> bool {
-    timestamp > UnixSecs::now() + heartbeat::QUIET_TTL
+    FreshnessBounds::current().is_far_ahead(timestamp)
+}
+
+/// Our clock and the two spans that a frame stamp is read against, read once: a frame is judged against one
+/// moment, not two reads of the clock on either side of a stamp bound.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FreshnessBounds {
+    now: UnixSecs,
+    quiet_ttl: Duration,
+    alive_timeout: Duration,
+}
+
+impl FreshnessBounds {
+    /// Our clock now, with the quiet TTL and the alive timeout in force.
+    pub(crate) fn current() -> Self {
+        Self::at(UnixSecs::now(), tuning::alive_timeout())
+    }
+
+    /// The bounds at `now`, with the quiet TTL and the alive timeout `alive_timeout`.
+    pub(crate) fn at(now: UnixSecs, alive_timeout: Duration) -> Self {
+        Self {
+            now,
+            quiet_ttl: heartbeat::QUIET_TTL,
+            alive_timeout,
+        }
+    }
+
+    /// Whether `timestamp` is ahead of our clock by more than the quiet TTL.
+    pub(crate) fn is_far_ahead(self, timestamp: UnixSecs) -> bool {
+        timestamp > self.now + self.quiet_ttl
+    }
+
+    /// Whether a frame of `kind` stamped `timestamp` proves that its author is alive now (see
+    /// [`proves_presence`]).
+    pub(crate) fn proves_presence(self, kind: &MessageKind, timestamp: UnixSecs) -> bool {
+        if self.is_far_ahead(timestamp) {
+            return false;
+        }
+        match kind {
+            MessageKind::Presence {
+                subtype: PresenceSubtype::Left,
+            } => false,
+            MessageKind::App { .. }
+            | MessageKind::Presence {
+                subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
+            }
+            | MessageKind::Ping
+            | MessageKind::Pong { .. } => timestamp > self.now - self.quiet_ttl,
+            MessageKind::PeerInfo
+            | MessageKind::ProofRequest { .. }
+            | MessageKind::State
+            | MessageKind::Meta
+            | MessageKind::LinkState
+            | MessageKind::SliceRoot { .. }
+            | MessageKind::SlicePull { .. }
+            | MessageKind::SlicePageRequest { .. }
+            | MessageKind::SlicePage { .. }
+            | _ => timestamp > self.now - self.alive_timeout,
+        }
+    }
 }
 
 /// Whether a frame proves that its author is alive now. A `left` never does. A frame of a live
@@ -48,31 +107,7 @@ pub(crate) fn is_far_ahead(timestamp: UnixSecs) -> bool {
 /// stamped within the timeout says that its author was alive within the timeout, which is all
 /// that the timeout asks.
 pub(crate) fn proves_presence(kind: &MessageKind, timestamp: UnixSecs) -> bool {
-    let now = UnixSecs::now();
-    if is_far_ahead(timestamp) {
-        return false;
-    }
-    match kind {
-        MessageKind::Presence {
-            subtype: PresenceSubtype::Left,
-        } => false,
-        MessageKind::App { .. }
-        | MessageKind::Presence {
-            subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
-        }
-        | MessageKind::Ping
-        | MessageKind::Pong { .. } => timestamp > now - heartbeat::QUIET_TTL,
-        MessageKind::PeerInfo
-        | MessageKind::ProofRequest { .. }
-        | MessageKind::State
-        | MessageKind::Meta
-        | MessageKind::LinkState
-        | MessageKind::SliceRoot { .. }
-        | MessageKind::SlicePull { .. }
-        | MessageKind::SlicePageRequest { .. }
-        | MessageKind::SlicePage { .. }
-        | _ => timestamp > now - tuning::alive_timeout(),
-    }
+    FreshnessBounds::current().proves_presence(kind, timestamp)
 }
 
 /// Whether a frame is of a kind that a peer sends only while it runs: an app message, an
@@ -1138,3 +1173,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;
