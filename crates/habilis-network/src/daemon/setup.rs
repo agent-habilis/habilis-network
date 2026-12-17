@@ -19,6 +19,8 @@ use crate::transport::UdpTransport;
 
 use anyhow::Result;
 
+#[cfg(all(unix, feature = "host"))]
+use super::daemon_lock::DaemonLock;
 use super::key_lock::KeyLock;
 use super::setup_error::SetupError;
 use iroh::{Endpoint, RelayUrl};
@@ -1109,7 +1111,8 @@ fn try_lock(lock: &File, lock_path: &Path) -> Result<bool> {
 /// named by the mesh and the nickname alone, so two daemons of one pair, with two state files, would clear the files
 /// of each other; a lock on the state file does not keep them apart, as each has its own. The lock file stays in the
 /// locks folder when the run ends, and nothing removes it: a lock file that is removed leaves a race between a start
-/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process. The
+/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process, and the [`DaemonLock`](super::daemon_lock::DaemonLock) unlocks
+/// when it drops, so a child of the daemon does not keep it. The
 /// try is one and does not wait: a start that meets a held lock fails at once and names the holder. A restart after a
 /// leave meets no holder, because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)).
 /// `state_file` is the state file of the run, or `None`
@@ -1124,7 +1127,7 @@ pub(crate) fn hold_daemon_lock(
     mesh: &MeshId,
     author: &Nickname,
     state_file: Option<&Path>,
-) -> Result<Option<File>> {
+) -> Result<Option<DaemonLock>> {
     use super::registry::{self, DaemonRecord};
     use crate::util;
     use crate::util::process;
@@ -1166,7 +1169,7 @@ pub(crate) fn hold_daemon_lock(
     // One truncate and one write under the lock. The file is never replaced: a new file would not carry the lock.
     lock.set_len(0)?;
     lock.write_all(record.to_line()?.as_bytes())?;
-    Ok(Some(lock))
+    Ok(Some(DaemonLock::new(lock)))
 }
 
 /// The lock is an OS lock of a file, and the host feature builds on a unix system only (the process
@@ -2333,7 +2336,10 @@ mod tests {
             .expect("the first start")
             .expect("a runtime base has a daemon lock");
         // a copy of the descriptor, as the child of a fork holds it before its exec
-        let copy = held.try_clone().expect("a copy of the lock descriptor");
+        let copy = held
+            .file()
+            .try_clone()
+            .expect("a copy of the lock descriptor");
 
         drop(held);
 
