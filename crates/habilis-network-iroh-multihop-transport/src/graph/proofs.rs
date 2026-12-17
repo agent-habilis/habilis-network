@@ -7,9 +7,9 @@ use crate::link_metric::LinkMetric;
 const NODES: usize = 3;
 /// The most links of a proof graph.
 const LINKS: usize = 3;
-/// The largest bound of the search that a harness tries: one more than the longest simple path of
-/// the proof graph, so a bound past the useful one is covered too.
-const MAX_BOUND: u8 = 3;
+/// The largest bound of the search that a harness tries: the longest simple path of the proof graph.
+/// On three nodes round 2 is the fixpoint, and the one-round harness covers each later round.
+const MAX_BOUND: u8 = 2;
 
 /// The distances by node.
 #[derive(Clone, Copy)]
