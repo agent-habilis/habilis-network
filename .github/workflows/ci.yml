@@ -19,6 +19,8 @@ jobs:
   # half, `test-shard` runs the workspace tests in two shards, `test-blob` the `blob` row, and
   # `test-features` the other test rows that need a feature set the workspace run does not have.
   # `test` gates the shards and the blob row under one required name. Each has its own cache key.
+  # `kani` is a sixth job, outside of that split: the proofs of `cargo task kani`, which need CBMC and
+  # so stay out of `cargo task ci` (see its own comment below).
   #
   # A branch protection rule that names the old `Check` job as required must name these four.
   lint:
@@ -181,7 +183,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: kani
+          shared-key: kani-0.68.0
+          # The Kani binaries are in the next cache, keyed by version, so this one holds only the build.
+          cache-bin: false
 
       - name: Cache Kani
         id: kani-cache
@@ -191,7 +195,7 @@ jobs:
             ~/.kani
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
-          key: kani-0.68.0
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Install Kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
