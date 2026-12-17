@@ -155,3 +155,6 @@ pub(crate) fn node_graft_needs_session(
 ) -> bool {
     !relay_transport && lane_needs::local_needs_webrtc_lane(has_udp_transport)
 }
+
+#[cfg(kani)]
+mod proofs;
