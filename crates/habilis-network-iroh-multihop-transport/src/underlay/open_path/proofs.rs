@@ -33,6 +33,10 @@ fn a_path_that_a_writer_trusts_is_trusted_inbound_too() {
             "a selected direct path is an open direct path"
         );
     }
+    kani::cover!(
+        OpenPath::any_direct_for_writer(paths.iter().copied()),
+        "a writer trusts the paths"
+    );
 }
 
 /// The two rules differ exactly where iroh leaves the accepting end with no selected path: an open direct

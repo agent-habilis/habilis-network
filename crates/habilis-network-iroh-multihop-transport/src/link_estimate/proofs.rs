@@ -73,6 +73,7 @@ fn a_long_round_trip_is_at_the_cap() {
         cap_ms(),
         "a rounded round trip of the cap or more costs the cap whatever the loss"
     );
+    kani::cover!(loss > 750, "a loss past the loss cap");
 }
 
 /// The loss average stays within its cap, and moves toward the sample without passing it.
@@ -110,6 +111,8 @@ fn the_loss_average_moves_toward_the_sample_and_stays_capped() {
         link_estimate::decayed_loss(previous) <= previous,
         "a quiet link never gains loss"
     );
+    kani::cover!(sample > previous, "a sample above the average");
+    kani::cover!(sample < previous, "a sample below the average");
 }
 
 /// The cost of a link is never the unusable cost, so the graph keeps the link.
@@ -125,6 +128,7 @@ fn a_link_cost_is_never_the_infinite_cost() {
         LinkMetric::new(cost).is_usable(),
         "a finite floor and a measured part make a finite cost"
     );
+    kani::cover!(floor == u32::MAX, "a floor at the top of the range");
 }
 
 /// Decision D5: two links of a route through a browser cost more than the longest native route.
@@ -150,6 +154,8 @@ fn a_route_through_a_browser_costs_more_than_any_native_route() {
         u64::from(native_link) + u64::from(browser_link) > longest_native_route,
         "a native link and a browser link together outweigh a native route of every link it may cross"
     );
+    kani::cover!(first_has && second_has, "both links measured");
+    kani::cover!(!first_has && !second_has, "both links unmeasured");
 }
 
 /// The held cost is the advertised one or the fresh one, and a fresh cost outside the band is advertised.

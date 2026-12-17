@@ -67,4 +67,12 @@ fn only_a_different_or_first_vector_changes_the_routes() {
             "a renewal is a newer vector with the content already held"
         );
     }
+    kani::cover!(
+        admission == Admission::Change && held.seq.is_some(),
+        "a different vector replaces the held one"
+    );
+    kani::cover!(
+        admission == Admission::Renewal,
+        "a renewal changes no route"
+    );
 }

@@ -15,6 +15,7 @@ fn a_cell_over_the_limit_is_dropped_whoever_it_is_for() {
         CellFate::OverLimit,
         "a count above the limit is refused before the destination is read"
     );
+    kani::cover!(for_this_node, "an over-limit cell for this node");
 }
 
 /// A cell inside the limit that is for this node is delivered at any count, zero included. A cell for
