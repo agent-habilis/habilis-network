@@ -846,23 +846,7 @@ impl SliceStore {
         }
         let held = self.slices.get_mut(&key).map(|held| &mut held.value);
         // A version that names the root that this node holds whole keeps the value, so a sweep keeps its chunks.
-        let value = match (value, held) {
-            (
-                SliceValue::Pointer { pointer, .. },
-                Some(SliceValue::Chunked {
-                    pointer: held_pointer,
-                    value: held_value,
-                }),
-            ) if *held_pointer == pointer => SliceValue::Chunked {
-                pointer,
-                value: held_value.take(),
-            },
-            (SliceValue::Pointer { pointer, .. }, held) => SliceValue::Pointer {
-                pointer,
-                last: held.and_then(SliceValue::take_complete),
-            },
-            (value, _) => value,
-        };
+        let value = value.replacing(held);
         let incoming = Slice {
             frame: frame.clone(),
             version,
