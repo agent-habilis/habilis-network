@@ -35,6 +35,7 @@ use open_path::OpenPath;
 
 use n0_future::time as n0future_time;
 use tokio::sync;
+mod byte_budget;
 mod delivered;
 mod forward_acceptor;
 mod forwarder;
@@ -334,12 +335,12 @@ impl WriterPool {
     /// Charge `cell` to the byte budget. `None` when the budget is spent: the bytes are given back.
     fn charge(pool: &Arc<Self>, cell: Cell) -> Option<Charged> {
         let cost = cell.packet.len();
-        let total = pool.queued_bytes.fetch_add(cost, Ordering::Relaxed) + cost;
+        let queued = pool.queued_bytes.fetch_add(cost, Ordering::Relaxed);
         let charged = Charged {
             cell,
             pool: Arc::clone(pool),
         };
-        (total <= FORWARD_QUEUE_BYTES).then_some(charged)
+        byte_budget::fits(queued, cost, FORWARD_QUEUE_BYTES).then_some(charged)
     }
 
     /// The number of changes of state that the hops have had.
