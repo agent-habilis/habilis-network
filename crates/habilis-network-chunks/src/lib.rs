@@ -59,10 +59,12 @@ pub const CHUNK_BYTES: u64 = 64 * 1024;
 /// by construction; `chunk_bytes_agree` pins the two together.
 pub const CHUNK_BYTES_USIZE: usize = 64 * 1024;
 
+mod binds_codec;
 mod chunk_hash;
 mod chunk_map;
 mod chunk_store;
 mod coverage;
+mod row_codec;
 
 pub use chunk_hash::{ChunkHash, Root, chunk_hash};
 pub use chunk_map::{ChunkMap, ChunkMapBuilder, chunk_count};

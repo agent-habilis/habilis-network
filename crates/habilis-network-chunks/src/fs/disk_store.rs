@@ -7,6 +7,8 @@ use std::sync::Mutex;
 use std::{fs, future, slice};
 
 use crate::ChunkError;
+use crate::binds_codec::{bind_line, parse_bind_line};
+use crate::row_codec::{decode_map, encode_map};
 
 use crate::{ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Root, chunk_hash};
 
@@ -137,38 +139,11 @@ impl DiskStore {
     fn flush_binds(&self, binds: &HashMap<String, (u64, i64, Root)>) -> Result<(), ChunkError> {
         let mut text = String::new();
         for (key, (size, mtime, root)) in binds {
-            // A key with a tab or newline in it would corrupt the table; paths
-            // can contain both, so they are escaped rather than trusted.
-            use std::fmt::Write as _;
-            let escaped = key
-                .replace('\\', "\\\\")
-                .replace('\t', "\\t")
-                .replace('\n', "\\n");
-            let _ = writeln!(text, "{}\t{size}\t{mtime}\t{}", escaped, root.to_hex());
+            text.push_str(&bind_line(&FileId::new(key.clone(), *size, *mtime), *root));
+            text.push('\n');
         }
         write_atomic(&self.root.join("binds.tsv"), text.as_bytes())
     }
-}
-
-fn unescape(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    let mut chars = key.chars();
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            out.push(character);
-            continue;
-        }
-        match chars.next() {
-            Some('t') => out.push('\t'),
-            Some('n') => out.push('\n'),
-            // An unknown escape passes through as itself rather than being
-            // guessed at: this table is ours, so a sequence we did not write is
-            // corruption, and inventing a meaning for it would hide that.
-            Some(other) => out.push(other),
-            None => out.push('\\'),
-        }
-    }
-    out
 }
 
 fn load_binds(path: &Path) -> HashMap<String, (u64, i64, Root)> {
@@ -177,63 +152,14 @@ fn load_binds(path: &Path) -> HashMap<String, (u64, i64, Root)> {
         return binds;
     };
     for line in text.lines() {
-        let mut fields = line.split('\t');
-        let (Some(key), Some(size), Some(mtime), Some(root)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
         // A malformed row costs that row, not the whole table: losing one
         // binding means re-hashing one file, losing the table means re-hashing
         // the tree.
-        let parsed_size: Result<u64, _> = size.parse();
-        let parsed_mtime: Result<i64, _> = mtime.parse();
-        let (Ok(bytes), Ok(modified), Ok(root)) = (parsed_size, parsed_mtime, Root::try_from(root))
-        else {
-            continue;
-        };
-        binds.insert(unescape(key), (bytes, modified, root));
+        if let Some((file, root)) = parse_bind_line(line) {
+            binds.insert(file.key, (file.size, file.mtime, root));
+        }
     }
     binds
-}
-
-/// Serialize a leaf row: `size(u64 LE) ‖ count(u32 LE) ‖ leaves(32 × count)`.
-fn encode_map(map: &ChunkMap) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + map.len() * 32);
-    out.extend_from_slice(&map.size().to_le_bytes());
-    out.extend_from_slice(&u32::try_from(map.len()).unwrap_or(u32::MAX).to_le_bytes());
-    for leaf in map.leaves() {
-        out.extend_from_slice(leaf.as_bytes());
-    }
-    out
-}
-
-fn decode_map(bytes: &[u8]) -> Result<ChunkMap, ChunkError> {
-    if bytes.len() < 12 {
-        return Err(ChunkError::Malformed(format!(
-            "a stored chunk map is at least 12 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let size = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
-    let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
-    let expected = 12 + count * 32;
-    if bytes.len() < expected {
-        return Err(ChunkError::Malformed(format!(
-            "a {count}-leaf row needs {expected} bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let mut leaves = Vec::with_capacity(count);
-    for index in 0..count {
-        let start = 12 + index * 32;
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&bytes[start..start + 32]);
-        leaves.push(ChunkHash::from(digest));
-    }
-    // `build_tree` recomputes the root, so a row that was corrupted on disk
-    // simply names a different file rather than impersonating this one.
-    ChunkMap::build_tree(leaves, size)
 }
 
 impl DiskStore {

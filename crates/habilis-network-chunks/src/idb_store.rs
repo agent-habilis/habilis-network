@@ -29,6 +29,8 @@ use std::iter::Enumerate;
 use std::slice;
 
 use crate::ChunkError;
+use crate::binds_codec::{bind_line, parse_bind_line};
+use crate::row_codec::{decode_map, encode_map};
 use js_sys::Uint8Array;
 use num_traits::ToPrimitive;
 use wasm_bindgen::closure::Closure;
@@ -446,80 +448,19 @@ impl IdbStore {
         Ok(found)
     }
 
-    async fn load_binds(&self) -> Vec<(String, u64, i64, Root)> {
+    async fn load_binds(&self) -> Vec<(FileId, Root)> {
         let Ok(Some(bytes)) = self.read(META, BINDS_KEY).await else {
             return Vec::new();
         };
         let text = String::from_utf8_lossy(&bytes);
-        let mut binds = Vec::new();
-        for line in text.lines() {
-            let mut fields = line.split('\t');
-            let (Some(key), Some(size), Some(mtime), Some(root)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            // A malformed row costs that row, not the table: losing one binding
-            // re-hashes one file, losing the table re-hashes everything.
-            let parsed_size: Result<u64, _> = size.parse();
-            let parsed_mtime: Result<i64, _> = mtime.parse();
-            let (Ok(file_len), Ok(file_mtime), Ok(root)) =
-                (parsed_size, parsed_mtime, Root::try_from(root))
-            else {
-                continue;
-            };
-            binds.push((key.to_owned(), file_len, file_mtime, root));
-        }
-        binds
+        // A malformed row costs that row, not the table: losing one binding
+        // re-hashes one file, losing the table re-hashes everything.
+        text.lines().filter_map(parse_bind_line).collect()
     }
 }
 
 fn map_key(root: Root) -> String {
     format!("{MAP_PREFIX}{}", root.to_hex())
-}
-
-/// Serialize a leaf row: `size(u64 LE) ‖ count(u32 LE) ‖ leaves(32 × count)`.
-fn encode_map(map: &ChunkMap) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + map.len() * 32);
-    out.extend_from_slice(&map.size().to_le_bytes());
-    out.extend_from_slice(&u32::try_from(map.len()).unwrap_or(u32::MAX).to_le_bytes());
-    for leaf in map.leaves() {
-        out.extend_from_slice(leaf.as_bytes());
-    }
-    out
-}
-
-fn decode_map(bytes: &[u8]) -> Result<ChunkMap, ChunkError> {
-    if bytes.len() < 12 {
-        return Err(ChunkError::Malformed(format!(
-            "a stored chunk map is at least 12 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let size = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
-    let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
-    let row_bytes = count
-        .checked_mul(32)
-        .ok_or_else(|| ChunkError::Malformed("row length overflows".to_owned()))?;
-    let expected: usize = 12usize
-        .checked_add(row_bytes)
-        .ok_or_else(|| ChunkError::Malformed("row length overflows".to_owned()))?;
-    if bytes.len() < expected {
-        return Err(ChunkError::Malformed(format!(
-            "a {count}-leaf row needs {expected} bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let mut leaves = Vec::with_capacity(count);
-    for index in 0..count {
-        let start = 12 + index * 32;
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&bytes[start..start + 32]);
-        leaves.push(ChunkHash::from(digest));
-    }
-    // `build_tree` recomputes the root, so a row corrupted in storage simply
-    // names a different file rather than impersonating this one.
-    ChunkMap::build_tree(leaves, size)
 }
 
 impl ChunkSource for IdbStore {
@@ -611,12 +552,9 @@ impl ChunkSource for IdbStore {
     }
 
     async fn bind(&self, file: &FileId) -> Result<Option<Root>, ChunkError> {
-        for (key, size, mtime, root) in self.load_binds().await {
-            if key == file.key {
-                if size != file.size || mtime != file.mtime {
-                    return Ok(None);
-                }
-                return Ok(Some(root));
+        for (bound, root) in self.load_binds().await {
+            if bound.key == file.key {
+                return Ok(bound.same_version(file).then_some(root));
             }
         }
         Ok(None)
@@ -645,12 +583,12 @@ impl ChunkStore for IdbStore {
 
     async fn set_bind(&self, file: &FileId, root: Root) -> Result<(), ChunkError> {
         let mut binds = self.load_binds().await;
-        binds.retain(|(key, _, _, _)| key != &file.key);
-        binds.push((file.key.clone(), file.size, file.mtime, root));
+        binds.retain(|(bound, _)| bound.key != file.key);
+        binds.push((file.clone(), root));
         let mut text = String::new();
-        for (key, size, mtime, bound) in &binds {
-            use std::fmt::Write as _;
-            let _ = writeln!(text, "{key}\t{size}\t{mtime}\t{}", bound.to_hex());
+        for (bound, bound_root) in &binds {
+            text.push_str(&bind_line(bound, *bound_root));
+            text.push('\n');
         }
         self.write(META, BINDS_KEY, text.as_bytes()).await
     }
