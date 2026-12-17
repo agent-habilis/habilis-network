@@ -63,6 +63,8 @@ fn the_span_between_two_points_is_exact_or_zero() {
         0,
         "a span of whole seconds has no fraction"
     );
+    kani::cover!(later_count < earlier_count, "a clock set back");
+    kani::cover!(later_count > earlier_count, "a clock that moved on");
 }
 
 /// A deadline is the first whole second at or after the exact time, for every span since the epoch.
@@ -107,4 +109,6 @@ fn a_point_survives_its_bytes() {
         point,
         "the wire form loses nothing"
     );
+    kani::cover!(count < 0, "a point before the epoch");
+    kani::cover!(count > 0, "a point after the epoch");
 }

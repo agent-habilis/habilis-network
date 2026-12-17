@@ -50,6 +50,8 @@ fn the_leave_wait_covers_the_router_shutdown() {
         wait >= router.max(ROUTER_SHUTDOWN),
         "the leave wait covers the router bound"
     );
+    kani::cover!(router < ROUTER_SHUTDOWN, "a router bound under the default");
+    kani::cover!(router > ROUTER_SHUTDOWN, "a router bound over the default");
 }
 
 /// A symbolic span.

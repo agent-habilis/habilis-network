@@ -85,6 +85,7 @@ fn an_empty_set_picks_nothing() {
     let picked = rung::lowest_measured(none.into_iter());
 
     assert!(picked.is_none(), "no path, no pick");
+    kani::cover!(picked.is_none(), "the empty set is reached");
 }
 
 /// The expected rung is the first of the ladder that is allowed and available, and none exists
@@ -152,6 +153,12 @@ fn a_pinned_connection_admits_only_the_multihop_rung() {
     } else {
         assert!(allowed, "an unpinned connection keeps every rung");
     }
+    kani::cover!(pinned && rung == Rung::Multihop, "a pinned multihop path");
+    kani::cover!(
+        pinned && rung != Rung::Multihop,
+        "a pinned path of another rung"
+    );
+    kani::cover!(!pinned && rung == Rung::Ip, "an unpinned direct path");
 }
 
 /// The split never panics, for any segment size. Its parts are never empty unless the buffer is, they
