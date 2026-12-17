@@ -880,7 +880,8 @@ The address of a peer is its application id and nothing more: no route is stored
 The cost of a link is the floor of the node that advertises it plus a measured part (`MultihopHandle::link_costs`, `link_cost.rs`).
 The floor is `HandleConfig::link_cost`: `NATIVE_LINK_FLOOR` (5) for a native node, and `BROWSER_LINK_FLOOR` (10 000) more for a browser (`HandleConfig::for_browser`), so a route avoids a browser as a hop.
 The measured part comes from the writer of the link: once a second it reads the selected direct path of its underlay connection, which must have carried a datagram back (before that the round trip is the initial guess of QUIC).
-It is the smoothed round trip in milliseconds, rounded up to 5 ms, raised by `1 / (1 - loss)²` as ETX does, with the loss averaged over samples of at least 16 datagrams and capped at 75 %. Every number is an integer.
+It is the smoothed round trip in milliseconds, rounded up to 5 ms, raised by `1 / (1 - loss)²` as ETX does, with the loss averaged over samples of at least 16 datagrams and capped at 75 %.
+Every number is an integer.
 A link with no reading in twice the age of a vector costs an unknown part of 100; the estimate outlives its writer for that long, so a slow link that went idle keeps its cost and traffic does not come back to it.
 A native link costs at most `NATIVE_LINK_MAX` (1 000).
 The tick measures the links again (`CostRefresh::Measure`), and a cost moves only when the measure leaves a band of 5, or of a fifth of the cost that went out; a vector between two ticks keeps the costs that went out (`CostRefresh::Keep`), so a measure that moves sends no broadcast of its own.
