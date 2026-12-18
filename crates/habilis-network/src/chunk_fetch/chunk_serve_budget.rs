@@ -8,40 +8,30 @@ use habilis_network_util::tuning::{
 };
 use iroh::EndpointId;
 
+use crate::gossip::serve_budget::{ServeBudget, ServeLimits};
+
 /// The chunk answers that this node gives in one window. A map and a chunk both count. The count is per endpoint,
 /// the connection that the answer goes to: the endpoint is proven by TLS, and a signing key costs nothing to make.
 /// A request over the budget gets the absent answer, and the asker takes the next source.
+///
+/// The window rule is the one of the digest answers ([`ServeBudget`]), with the slot of a count an endpoint alone.
 #[derive(Debug, Default)]
 pub(crate) struct ChunkServeBudget {
-    /// When the current window began. `None` before the first answer.
-    window_start: Option<Instant>,
-    /// The answers in this window, in all.
-    global: usize,
-    /// The answers in this window, per endpoint.
-    per_endpoint: HashMap<EndpointId, usize>,
+    window: ServeBudget<EndpointId, Instant, HashMap<EndpointId, usize>>,
 }
 
 impl ChunkServeBudget {
     /// Spends one answer for `endpoint` at `now`, if the window has room for it.
     pub(crate) fn admit(&mut self, endpoint: EndpointId, now: Instant) -> bool {
-        let window_over = self
-            .window_start
-            .is_none_or(|start| now.duration_since(start) >= CHUNK_SERVE_WINDOW);
-        if window_over {
-            self.window_start = Some(now);
-            self.global = 0;
-            self.per_endpoint.clear();
-        }
-        if self.global >= CHUNK_SERVES_GLOBAL {
-            return false;
-        }
-        let spent = self.per_endpoint.entry(endpoint).or_insert(0);
-        if *spent >= CHUNK_SERVES_PER_WINDOW {
-            return false;
-        }
-        *spent += 1;
-        self.global += 1;
-        true
+        self.window.admit_with(
+            endpoint,
+            now,
+            ServeLimits {
+                per_slot: CHUNK_SERVES_PER_WINDOW,
+                in_all: CHUNK_SERVES_GLOBAL,
+            },
+            |start| now.duration_since(start) >= CHUNK_SERVE_WINDOW,
+        )
     }
 }
 
