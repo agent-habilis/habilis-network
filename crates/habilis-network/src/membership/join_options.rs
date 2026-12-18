@@ -479,23 +479,6 @@ pub fn resolve_kind(
 
 #[cfg(test)]
 mod tests {
-    /// A browser hands the cap as a number: above the largest integer that `JavaScript` holds exactly it is no number the page
-    /// could have meant, and it is refused.
-    #[test]
-    fn a_cap_above_the_largest_javascript_integer_is_refused() {
-        let at_bound: serde_json::Result<JoinOptions> =
-            serde_json::from_str(r#"{"maxConnections":9007199254740991}"#);
-        let past: serde_json::Result<JoinOptions> =
-            serde_json::from_str(r#"{"maxConnections":9007199254740992}"#);
-
-        assert!(at_bound.is_ok(), "the bound itself is a number");
-        let refusal = past.expect_err("past the bound is refused");
-        assert!(
-            refusal.to_string().contains("9007199254740991"),
-            "the message names the bound: {refusal}"
-        );
-    }
-
     use crate::protocol::{LookupOpts, RelayChoice};
     use crate::runtime;
     use crate::util::tuning;
@@ -517,6 +500,23 @@ mod tests {
                 panic!("no selector must resolve to SetupKind::Create")
             }
         }
+    }
+
+    /// A browser hands the cap as a number: above the largest integer that `JavaScript` holds exactly it is no number the page
+    /// could have meant, and it is refused.
+    #[test]
+    fn a_cap_above_the_largest_javascript_integer_is_refused() {
+        let at_bound: serde_json::Result<JoinOptions> =
+            serde_json::from_str(r#"{"maxConnections":9007199254740991}"#);
+        let past: serde_json::Result<JoinOptions> =
+            serde_json::from_str(r#"{"maxConnections":9007199254740992}"#);
+
+        assert!(at_bound.is_ok(), "the bound itself is a number");
+        let refusal = past.expect_err("past the bound is refused");
+        assert!(
+            refusal.to_string().contains("9007199254740991"),
+            "the message names the bound: {refusal}"
+        );
     }
 
     /// The JSON a browser tab hands over is this struct verbatim, so its

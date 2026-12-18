@@ -234,7 +234,20 @@ pub fn json_sink() -> (Arc<impl NodeSink>, mpsc::UnboundedReceiver<String>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::embed::{NodeEvent, NodeSink};
+    use crate::membership;
+    use crate::protocol::js_int::MAX_SAFE_INTEGER;
+    use crate::protocol::{Identity, MeshId, Message, Nickname};
     use crate::util::js_number::JsUint;
+
+    /// The JSON that the sink queues for `event`.
+    fn emitted(event: NodeEvent) -> serde_json::Value {
+        let (sink, mut queue) = membership::json_sink();
+        sink.emit(event);
+        let json = queue.try_recv().expect("the sink queued the event");
+        serde_json::from_str(&json).expect("the event is JSON")
+    }
+
     /// The age of a quiet member goes to `JavaScript` as a plain number: above the largest exact integer it reads as it.
     #[test]
     fn the_age_of_a_quiet_member_above_the_largest_javascript_integer_serializes_as_the_bound() {
@@ -251,19 +264,6 @@ mod tests {
             serde_json::json!(MAX_SAFE_INTEGER),
             "the age saturates at the bound"
         );
-    }
-
-    use crate::embed::{NodeEvent, NodeSink};
-    use crate::membership;
-    use crate::protocol::js_int::MAX_SAFE_INTEGER;
-    use crate::protocol::{Identity, MeshId, Message, Nickname};
-
-    /// The JSON that the sink queues for `event`.
-    fn emitted(event: NodeEvent) -> serde_json::Value {
-        let (sink, mut queue) = membership::json_sink();
-        sink.emit(event);
-        let json = queue.try_recv().expect("the sink queued the event");
-        serde_json::from_str(&json).expect("the event is JSON")
     }
 
     /// A nickname is a label that two live peers can share, so an event that names a peer by its

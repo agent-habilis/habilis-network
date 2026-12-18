@@ -1,7 +1,8 @@
 //! The wire forms of the session, pinned by the files in `wire-vectors/` (AGENTS.md > Newtypes > Wire format).
 //!
-//! Netplay JSON is Rust-to-Rust: the `checksum` of a state is a `u128` written as a JSON number, which a peer that reads numbers as
-//! doubles (a browser) cannot read exactly. A row names a fixture, holds its text, and builds the value from fixed inputs. A row that fails
+//! Every integer of the netplay JSON is at most 2^53 - 1, so a peer that reads numbers as doubles (a browser) reads it exactly: the `checksum`
+//! of the wire is the 53 bits that the session folds a game's checksum to, and the epoch, the session id and the two clocks of a quality
+//! report are bounded the same way. A row names a fixture, holds its text, and builds the value from fixed inputs. A row that fails
 //! prints the text it got, to paste into the fixture, with a line in `WIRE-CHANGES.md`.
 
 use habilis_network::protocol::js_int;
