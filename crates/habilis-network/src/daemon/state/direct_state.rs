@@ -4,6 +4,7 @@ use crate::gossip;
 /// so a value taken at `NeighborUp` is a first reading, refreshed by the
 /// census.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(crate) enum DirectState {
     /// A probe (or a `WebRTC` negotiation) is in flight; the peer is held off
     /// the overlay until it reports.
