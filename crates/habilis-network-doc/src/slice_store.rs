@@ -1937,6 +1937,20 @@ mod tests {
     }
 
     #[test]
+    fn held_keys_lists_the_authors_that_hold_a_slice_and_drops_a_released_one() {
+        let mut store = store();
+        assert_eq!(store.held_keys().count(), 0, "a new store holds no key");
+        apply(&mut store, &frame(key(1), 1, json!({})));
+        apply(&mut store, &frame(key(2), 1, json!({})));
+        let mut keys: Vec<AuthorKey> = store.held_keys().collect();
+        keys.sort_by_key(AuthorKey::hex);
+        assert_eq!(keys, [key(1), key(2)], "both authors are listed");
+        store.release(&key(1));
+        let left: Vec<AuthorKey> = store.held_keys().collect();
+        assert_eq!(left, [key(2)], "a released author is not listed");
+    }
+
+    #[test]
     fn pointers_lists_the_pointers_that_the_store_holds() {
         let mut store = store();
         let (pointer, value) = pointer_value();
