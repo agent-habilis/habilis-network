@@ -40,6 +40,8 @@ impl KindClass {
             | MessageKind::SlicePage { .. }
             | MessageKind::State
             | MessageKind::Meta
+            // A kind that is added later is data until a rule above names it: it is relayed and it
+            // changes no roster entry.
             | _ => Self::Data,
         }
     }
@@ -78,9 +80,9 @@ pub(super) enum Refused {
 impl Refused {
     /// The step of a refused frame. A goodbye of a key that the roster holds ends its session, whatever
     /// nickname the frame names. Data and address cards pass with the mark of a refusal, and a card also
-    /// keeps its address. A frame that changes the roster or the routes yields nothing. A claimant of
-    /// our nickname is asked for its proof on every frame but a goodbye, and an `alive` beat of any
-    /// session is.
+    /// keeps its address. A frame that changes the roster or the routes yields nothing. The session is
+    /// asked for its proof on an `alive` beat, whoever sends it, and on a card or a data frame when its
+    /// author claims our nickname. No other frame asks.
     pub(super) fn of(facts: RefusedFacts) -> Self {
         match facts.class {
             KindClass::Goodbye if facts.key_known => Self::EndSession,

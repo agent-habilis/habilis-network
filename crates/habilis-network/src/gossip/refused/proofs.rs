@@ -43,11 +43,26 @@ fn a_refused_frame_never_changes_the_roster_and_a_goodbye_of_a_known_key_ends_it
             "a goodbye of a known key ends that key's session"
         );
     }
-    if let Refused::Relay { retain_address, .. } = step {
+    if let Refused::Relay {
+        retain_address,
+        ask_proof,
+    } = step
+    {
         assert_eq!(
             retain_address,
             facts.class == KindClass::PeerInfo,
             "only an address card retains an address"
+        );
+        assert_eq!(
+            ask_proof, facts.claims_our_nickname,
+            "a card or a data frame asks for the proof exactly when its author claims our nickname"
+        );
+    }
+    if let Refused::Drop { ask_proof } = step {
+        assert_eq!(
+            ask_proof,
+            facts.class == KindClass::Alive,
+            "a dropped frame asks for the proof exactly when it is an alive beat"
         );
     }
     kani::cover!(step == Refused::EndSession, "a goodbye that ends a session");
