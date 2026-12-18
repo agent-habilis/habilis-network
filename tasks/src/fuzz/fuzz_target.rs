@@ -66,4 +66,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "proof-text",
+        package: "habilis-network-protocol",
+        source: "crates/habilis-network-protocol/src/identity.rs",
+        test: "identity::fuzz::proof_text_holds_for_any_bytes",
+        max_len: 256,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];

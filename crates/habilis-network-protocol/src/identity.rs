@@ -477,6 +477,67 @@ mod proofs;
 #[cfg(test)]
 mod wire_vectors;
 
+/// The text of an identity proof as a fuzz target.
+#[cfg(test)]
+mod fuzz {
+    use std::path::Path;
+    use std::{fs, str};
+
+    use super::{AuthorKey, IdentityProof, verify_proof};
+
+    /// The property of a proof text, for any bytes: it decodes, or is refused; a text that decodes is the one text of its proof (a run with a sign or a
+    /// leading zero, or a key in capitals, is refused), is within the cap, and a decoded proof is verified against a fixed claim without a panic.
+    fn check_proof_text(bytes: &[u8]) {
+        let Ok(text) = str::from_utf8(bytes) else {
+            return;
+        };
+        if let Some(proof) = IdentityProof::decode(text) {
+            assert_eq!(
+                proof.encode(),
+                text,
+                "a text that decodes is the text of its proof"
+            );
+            assert!(text.len() <= IdentityProof::MAX_TEXT_LEN, "within the cap");
+            let session = AuthorKey::from([7u8; 32]);
+            let _ = verify_proof(&proof, &session, "alice", "mesh");
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn proof_text_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_proof_text(bytes));
+    }
+
+    /// The golden vector is the seed, with the canonicity gaps of the text as the cases around it: a sign, a leading zero and capitals.
+    #[test]
+    fn proof_text_holds_for_the_golden_vector_and_its_neighbours() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/identity-proof-v2-text.txt");
+        let text = fs::read_to_string(path).expect("the fixture reads");
+        let text = text.trim_end();
+        check_proof_text(text.as_bytes());
+        assert!(
+            IdentityProof::decode(text).is_some(),
+            "the fixture is a proof"
+        );
+        let parts: Vec<&str> = text.split(':').collect();
+        let signed = format!("{}:+{}:{}", parts[0], parts[1], parts[2]);
+        let padded = format!("{}:0{}:{}", parts[0], parts[1], parts[2]);
+        let capitals = format!("{}:{}:{}", parts[0].to_uppercase(), parts[1], parts[2]);
+        for other in [signed, padded, capitals] {
+            check_proof_text(other.as_bytes());
+            assert!(
+                IdentityProof::decode(&other).is_none(),
+                "{other}: a second text of the same proof is refused (F1)"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A proof goes to the wire text and back, and bad text is refused.
