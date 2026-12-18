@@ -1,7 +1,8 @@
 //! `cargo task kani` — run the Kani proofs of the crates that carry them.
 //!
-//! One `cargo kani` call with a `-p` per proof-bearing crate, so the harnesses share one
-//! build and are verified on every core (`--jobs`). The task is not part of `cargo task ci`: the
+//! A `cargo kani` call with a `-p` per proof-bearing crate that needs no feature, so their harnesses share one
+//! build, and a call of its own for each crate whose proofs sit behind a feature. Each call verifies its harnesses
+//! on every core (`--jobs`), and its output is read by the vacuity guard. The task is not part of `cargo task ci`: the
 //! gate must keep working on a machine with no CBMC, and the CI workflow has its own `kani` job.
 
 use std::io::{BufRead as _, BufReader};
@@ -65,7 +66,7 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
     let mut failed = None;
     for call in kani_calls(&crates) {
         let run = stream_kani(sh, &call, extra)?;
-        if filtered && !run.status.success() && run.stdout.contains(NO_HARNESS_MATCHED) {
+        if filtered && !run.status.success() && matched_nothing(&run.stdout) {
             output::caution(
                 "Skipping",
                 &format!("{}: no harness matches the filter", call.join(" ")),
@@ -77,8 +78,8 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
             failed = Some(run.status);
         }
     }
-    if filtered && outputs.is_empty() {
-        return Err("no harness of any call matches the filter".into());
+    if filtered && verified_total(&outputs) == 0 {
+        return Err("the filter matched no harness: nothing was verified".into());
     }
     let mut vacuous = vacuous_in_calls(&outputs);
     if !filtered {
@@ -115,6 +116,20 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
 
 /// What `cargo kani` prints on stdout when no harness has the name that `--harness` asks for.
 const NO_HARNESS_MATCHED: &str = "Failed to match the following harness(es)";
+
+/// Whether a call that Kani refused matched nothing: it says so and it verified no harness. A call that verified a
+/// harness and then failed matched, and it is guarded like any other.
+fn matched_nothing(stdout: &str) -> bool {
+    stdout.contains(NO_HARNESS_MATCHED) && !stdout.contains("Checking harness ")
+}
+
+/// The harnesses that the calls verified, by their `Complete` lines.
+fn verified_total(outputs: &[(String, String)]) -> usize {
+    outputs
+        .iter()
+        .map(|(_, output)| harness_total(output).unwrap_or(0))
+        .sum()
+}
 
 /// Whether the caller's own flags ask for some harnesses only.
 fn names_a_harness(extra: &[String]) -> bool {
@@ -162,10 +177,7 @@ fn proofs_under(dir: &Path) -> usize {
 /// proof that no call built (a `mod proofs;` that went missing, a feature that is not passed) never runs, and
 /// every guard that reads the output would pass without it.
 fn count_finding(expected: usize, outputs: &[(String, String)]) -> Option<VacuousCover> {
-    let ran: usize = outputs
-        .iter()
-        .map(|(_, output)| harness_total(output).unwrap_or(0))
-        .sum();
+    let ran = verified_total(outputs);
     (ran != expected).then(|| VacuousCover {
         harness: String::new(),
         description: format!(
@@ -286,7 +298,8 @@ mod tests {
 
     use super::{
         NO_HARNESS_MATCHED, PROOF_CRATES, PROOF_FEATURES, count_finding, expected_harnesses,
-        kani_calls, names_a_harness, parallel, selected, vacuous_in_calls,
+        kani_calls, matched_nothing, names_a_harness, parallel, selected, vacuous_in_calls,
+        verified_total,
     };
     use crate::util::repo_root;
 
@@ -553,6 +566,78 @@ mod tests {
             count_finding(1, &[("-p demo".to_owned(), String::new())]).map(|cover| cover.status),
             Some("NOT ALL RUN".to_owned()),
             "a call with no total counts none"
+        );
+    }
+
+    /// A call that verified a harness and failed it matched: it is guarded, and never skipped.
+    #[test]
+    fn a_call_that_checked_a_harness_matched_even_if_it_says_failed_to_match() {
+        let nothing = include_str!("kani/real_no_match.txt");
+        assert!(matched_nothing(nothing), "the real no-match output");
+        let failed_one = format!("Checking harness demo::proofs::a...\n{nothing}");
+        assert!(
+            !matched_nothing(&failed_one),
+            "a call that checked a harness is not skipped"
+        );
+    }
+
+    #[test]
+    fn a_filtered_run_needs_at_least_one_verified_harness() {
+        let call = |text: &str| ("-p demo".to_owned(), text.to_owned());
+        assert_eq!(verified_total(&[]), 0, "no call, nothing verified");
+        assert_eq!(
+            verified_total(&[call(
+                "Complete - 0 successfully verified harnesses, 0 failures, 0 total.\n"
+            )]),
+            0,
+            "a call with zero harnesses is nothing"
+        );
+        assert_eq!(
+            verified_total(&[call(
+                "Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n"
+            )]),
+            1,
+            "one harness is the floor"
+        );
+    }
+
+    /// The count of the sources reads the exact line `#[kani::proof]`: a proof that is spelled any other way (a
+    /// trailing comment, a `cfg_attr`, a path) is counted by no one and no run would notice it missing.
+    #[test]
+    fn every_proof_attribute_of_the_proof_crates_is_the_exact_line() {
+        fn offenders(dir: &Path, found: &mut Vec<String>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    offenders(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs")
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if line.contains("kani::proof")
+                            && line != "#[kani::proof]"
+                            && !line.starts_with("//")
+                        {
+                            found.push(format!("{}: {line}", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found: Vec<String> = Vec::new();
+        for name in PROOF_CRATES {
+            offenders(
+                &repo_root().join("crates").join(name).join("src"),
+                &mut found,
+            );
+        }
+        assert!(
+            found.is_empty(),
+            "a proof attribute that the count cannot see: {found:#?}"
         );
     }
 }

@@ -14,7 +14,8 @@ pub(crate) struct VacuousCover {
     pub(crate) harness: String,
     /// What the cover says it witnesses.
     pub(crate) description: String,
-    /// `UNSATISFIABLE` or `UNREACHABLE`.
+    /// What failed: `UNSATISFIABLE`, `UNREACHABLE`, `UNSATISFIED`, `NO COVER`, `NO SUMMARY`, `MISCOUNTED`, `NO COMPLETE LINE`,
+    /// `UNKNOWN LINE`, `RESTARTED`, `NOT FINISHED` or `NOT ALL RUN`.
     pub(crate) status: String,
 }
 
