@@ -106,10 +106,7 @@ pub(crate) fn confirm_suspend(state: &mut EventLoopState, stamp: UnixSecs) {
 /// clock did not, so a long sleep does not hold a quiet peer, or its endpoint binding, past one
 /// hour of real silence.
 fn age_quiet_peers(state: &mut EventLoopState, missed: Duration) {
-    for key in state.quiet_since.keys() {
-        let aged = state.clock_evidence.quiet_aged.entry(*key).or_default();
-        *aged = aged.saturating_add(missed);
-    }
+    state.quiet_since.age_all(missed);
 }
 
 /// A peer that was active when a suspend began is not in `quiet_since`, so the suspend did not age
@@ -121,8 +118,7 @@ fn age_by_suspends_since(state: &mut EventLoopState, key: AuthorKey, heard: Inst
     if missed.is_zero() {
         return;
     }
-    let aged = state.clock_evidence.quiet_aged.entry(key).or_default();
-    *aged = aged.saturating_add(missed);
+    state.quiet_since.age(&key, missed);
 }
 
 /// Sweep `last_seen` for peers we've not heard from past the
@@ -171,7 +167,7 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
                 // re-broadcast — dropping the binding here would leave a
                 // returned peer undeliverable for directed frames until its
                 // gossip link happens to bounce.
-                state.quiet_since.insert(key, seen);
+                state.quiet_since.begin(key, seen);
                 age_by_suspends_since(state, key, seen);
                 if let Some(nickname) = nick {
                     tracing::debug!(nickname = %nickname, age_secs = age, "peer evicted (silence timeout)");
@@ -197,15 +193,14 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
         }
     }
     // A quiet peer that did not come back within the TTL is gone for good.
-    let too_old = state
-        .quiet_since
-        .keys()
-        .filter(|key| state.quiet_silence(key, now) > Some(QUIET_TTL));
-    let gone: Vec<AuthorKey> = too_old.copied().collect();
+    let quiet_keys: Vec<AuthorKey> = state.quiet_since.keys();
+    let gone: Vec<AuthorKey> = quiet_keys
+        .into_iter()
+        .filter(|key| state.quiet_silence(key, now) > Some(QUIET_TTL))
+        .collect();
     for key in gone {
         state.quiet.remove(&key);
-        state.quiet_since.remove(&key);
-        state.clock_evidence.quiet_aged.remove(&key);
+        state.quiet_since.end(&key);
         // The set is a FIFO and `insert` keeps the place of a key it holds, so a key that lapses
         // again leaves first: it is the newest lapse, and the cap must drop an older one before it.
         state.clock_evidence.lapsed_quiet.remove(&key);
@@ -218,11 +213,7 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
     // returned (drained from `quiet`) or fell off the bounded `quiet` FIFO
     // drop their stale recency here.
     let quiet = &state.quiet;
-    state.quiet_since.retain(|key, _| quiet.contains(key));
-    state
-        .clock_evidence
-        .quiet_aged
-        .retain(|key, _| quiet.contains(key));
+    state.quiet_since.retain(|key| quiet.contains(key));
     state.clock_evidence.suspends.prune(now, QUIET_TTL);
     // A holder that went quiet ends a nickname clash: the live key that it shadowed binds now.
     state.rebind_refused_endpoints();

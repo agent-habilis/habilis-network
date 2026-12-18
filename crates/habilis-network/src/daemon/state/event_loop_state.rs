@@ -7,8 +7,9 @@ use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
     BeaconNote, DirectCounts, DirectState, Exposure, HeardBook, IdleCounters, JoinAsk, KeyOfError,
-    Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag,
-    RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
+    Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, QuietBook, Reach,
+    RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit, Syncing,
+    key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -486,10 +487,6 @@ pub(crate) struct ClockEvidence {
     /// in one frame. A run of frames of one key, each a time after the one before on both clocks
     /// and at the pace of our clock, shows that the peer sends now.
     pub(crate) live_run: HashMap<AuthorKey, LiveRun>,
-    /// The silence that the wall clock counted and the monotonic clock did not (a suspend), added
-    /// to each quiet peer. A span, not a moved `Instant`: an `Instant` cannot go back past the
-    /// origin of its clock, and a browser clock starts at the page load.
-    pub(crate) quiet_aged: HashMap<AuthorKey, Duration>,
     /// The stretches that the wall clock counted and the monotonic clock did not. See `SuspendLedger`.
     pub(crate) suspends: SuspendLedger<Instant>,
     /// The peers that left `quiet` after the quiet TTL. Their dial hint stays, because a peer that
@@ -508,7 +505,6 @@ impl Default for ClockEvidence {
         Self {
             step_back: HashMap::new(),
             live_run: HashMap::new(),
-            quiet_aged: HashMap::new(),
             suspends: SuspendLedger::default(),
             lapsed_quiet: BoundedFifoSet::new(QUIET_CAP),
             name_stamp: HashMap::new(),
@@ -736,7 +732,7 @@ pub struct EventLoopState {
     /// `last_seen` entry). Pruned to `quiet`'s membership on every sweep, so
     /// it stays bounded by `QUIET_CAP`; `roster_snapshot` only reads it for
     /// peers currently in `quiet`, so a stale entry never surfaces.
-    pub(crate) quiet_since: HashMap<AuthorKey, Instant>,
+    pub(crate) quiet_since: QuietBook,
     /// The keys that said goodbye. A key is minted per run, so a key that left never speaks again:
     /// anything it signs afterwards is a replay, whatever its timestamp says. Keyed on the key
     /// and not on the nickname, which another run may take.
@@ -1137,7 +1133,7 @@ impl EventLoopState {
             rendezvous_id: None,
             owed_backfill: HashMap::new(),
             quiet: BoundedFifoSet::new(QUIET_CAP),
-            quiet_since: HashMap::new(),
+            quiet_since: QuietBook::default(),
             names: HashMap::new(),
             hint_owner: HashMap::new(),
             refused_endpoints: HashMap::new(),
@@ -1865,8 +1861,7 @@ impl EventLoopState {
         self.heard.remove(&key);
         self.peer_stamp.remove(&key);
         self.quiet.remove(&key);
-        self.quiet_since.remove(&key);
-        self.clock_evidence.quiet_aged.remove(&key);
+        self.quiet_since.end(&key);
         self.exposure.forget(&key);
         self.clock_evidence.step_back.remove(&key);
         self.clock_evidence.live_run.remove(&key);
@@ -2028,14 +2023,7 @@ impl EventLoopState {
 
     /// How long the quiet peer `key` has been silent at `now`, suspends included.
     pub(crate) fn quiet_silence(&self, key: &AuthorKey, now: Instant) -> Option<Duration> {
-        let since = self.quiet_since.get(key)?;
-        let aged = self
-            .clock_evidence
-            .quiet_aged
-            .get(key)
-            .copied()
-            .unwrap_or_default();
-        Some(now.duration_since(*since).saturating_add(aged))
+        self.quiet_since.silence(key, now)
     }
 
     /// The live keys that use `nickname`.

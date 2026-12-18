@@ -16,6 +16,7 @@ mod ping_round;
 mod placement;
 mod proof_book;
 mod proof_exchange;
+mod quiet_book;
 mod screen;
 mod socket_bytes;
 mod state_init;
@@ -71,6 +72,7 @@ pub(crate) use link_loss_plan::LinkLossPlan;
 pub(crate) use mesh_chunks::MeshChunks;
 pub(crate) use mesh_secrets::MeshSecrets;
 pub(crate) use ping_round::PingRound;
+pub(crate) use quiet_book::QuietBook;
 pub(crate) use socket_bytes::{SocketBytes, socket_delta};
 pub(crate) use state_init::{FrameOverheads, RunKeys, StateInit};
 #[cfg(test)]

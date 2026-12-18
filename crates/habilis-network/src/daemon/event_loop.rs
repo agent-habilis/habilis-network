@@ -2718,7 +2718,8 @@ mod tests {
         lifecycle::heartbeat::confirm_suspend(&mut state, UnixSecs::now());
         lifecycle::heartbeat::tick_sweep(&mut state, &SilentSink);
 
-        let kept: Vec<&AuthorKey> = state.quiet_since.keys().collect();
+        let kept_keys: Vec<AuthorKey> = state.quiet_since.keys();
+        let kept: Vec<&AuthorKey> = kept_keys.iter().collect();
         assert!(
             state.quiet.is_empty() && kept.is_empty(),
             "a quiet peer survived 70 min of real silence: {kept:?}"
