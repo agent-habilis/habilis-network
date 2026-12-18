@@ -639,10 +639,7 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Epoch, Lobby, LobbyError, LobbyMessage, PlayerHandle, SessionId, Tick, TickSpan,
-        session_id_for,
-    };
+    use super::{Epoch, Lobby, LobbyError, LobbyMessage, PlayerHandle, SessionId, Tick, TickSpan};
     use habilis_network::protocol::{AuthorKey, Nickname};
 
     fn key(byte: u8) -> AuthorKey {
