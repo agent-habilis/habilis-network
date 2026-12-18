@@ -1233,10 +1233,6 @@ mod tests {
         use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Another endpoint connected with the same endpoint id",
-            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
@@ -1324,10 +1320,6 @@ mod tests {
         use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Another endpoint connected with the same endpoint id",
-            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
@@ -1373,10 +1365,6 @@ mod tests {
         use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Another endpoint connected with the same endpoint id",
-            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
@@ -2811,10 +2799,6 @@ mod tests {
         use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Another endpoint connected with the same endpoint id",
-            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));

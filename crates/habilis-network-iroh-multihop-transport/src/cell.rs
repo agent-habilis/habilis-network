@@ -20,7 +20,7 @@ use crate::app_id::AppId;
 /// A cell exceeding this many bytes is refused — a corrupt/hostile length prefix
 /// must never drive an unbounded allocation. A QUIC datagram is a few kilobytes
 /// and the header of a cell is under a hundred bytes, so this is still ample headroom.
-const MAX_CELL_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CELL_BYTES: usize = 64 * 1024;
 
 /// How many times a cell may be forwarded: the bound on a loop between nodes whose tables disagree, and on the
 /// work that one cell can make. A cell made here starts with this value, and a node that gets a cell with a
@@ -42,10 +42,10 @@ pub(crate) struct Cell {
 /// Write `cell` as a 4-byte big-endian length followed by its postcard body.
 pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()> {
     let bytes = postcard::to_allocvec(cell).context("serialize cell")?;
-    let len = u32::try_from(bytes.len()).context("cell too large to frame")?;
-    send.write_all(&len.to_be_bytes())
-        .await
-        .context("write cell length")?;
+    let Ok(prefix) = frame_prefix(bytes.len()) else {
+        bail!("cell of {} bytes is too large to frame", bytes.len());
+    };
+    send.write_all(&prefix).await.context("write cell length")?;
     send.write_all(&bytes).await.context("write cell body")?;
     Ok(())
 }
@@ -53,7 +53,7 @@ pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()>
 /// A length prefix that announces more than [`MAX_CELL_BYTES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-pub(crate) struct FrameTooLong(u32);
+pub(crate) struct FrameTooLong(pub(crate) u32);
 
 /// The length that a 4-byte big-endian prefix announces, refused when it passes [`MAX_CELL_BYTES`]: no cast, and no allocation
 /// before the check. A length that does not fit a `usize` passes the bound too.
@@ -63,6 +63,17 @@ pub(crate) fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameTooLong> {
         .ok()
         .filter(|len| *len <= MAX_CELL_BYTES)
         .ok_or(FrameTooLong(announced))
+}
+
+/// The 4-byte big-endian prefix that announces a body of `len` bytes, refused when `len` passes [`MAX_CELL_BYTES`]: the inverse of
+/// [`frame_len`].
+/// A length that does not fit a `u32` is far past the bound too, and is refused as `u32::MAX`.
+pub(crate) fn frame_prefix(len: usize) -> Result<[u8; 4], FrameTooLong> {
+    match u32::try_from(len) {
+        Ok(announced) if len <= MAX_CELL_BYTES => Ok(announced.to_be_bytes()),
+        Ok(announced) => Err(FrameTooLong(announced)),
+        Err(_) => Err(FrameTooLong(u32::MAX)),
+    }
 }
 
 /// Read one framed cell. A length above [`MAX_CELL_BYTES`] is refused before any allocation. The value of
@@ -83,58 +94,6 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
         .await
         .context("read cell body")?;
     postcard::from_bytes(&buffer).context("deserialize cell")
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fmt::Write as _;
-
-    use iroh::SecretKey;
-
-    use super::{Cell, MAX_CELL_HOPS};
-    use crate::app_id::AppId;
-
-    fn app(seed: u8) -> AppId {
-        AppId::new(SecretKey::from_bytes(&[seed; 32]).public())
-    }
-
-    fn cell(hops_left: u8) -> Cell {
-        Cell {
-            dst: app(1),
-            src: app(2),
-            hops_left,
-            packet: vec![7, 8, 9],
-        }
-    }
-
-    /// A cell survives its wire form, and the wire form is fixed: the destination, the source, the forwards left
-    /// and the packet. A change of it is a wire break, and it is named as one.
-    #[test]
-    fn a_cell_has_a_fixed_wire_form() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let bytes = postcard::to_allocvec(&cell(MAX_CELL_HOPS)).expect("a cell serializes");
-        let mut hex = String::new();
-        for byte in &bytes {
-            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-        }
-
-        assert_eq!(
-            hex,
-            concat!(
-                "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-                "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-                "08",
-                "03070809"
-            ),
-            "dst, src, hops_left, then the packet with its length"
-        );
-        let decoded: Cell = postcard::from_bytes(&bytes).expect("a cell deserializes");
-        assert_eq!(
-            decoded,
-            cell(MAX_CELL_HOPS),
-            "the cell survives its wire form"
-        );
-    }
 }
 
 #[cfg(kani)]

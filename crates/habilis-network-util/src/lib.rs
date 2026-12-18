@@ -17,6 +17,7 @@ pub mod cooldown;
 #[cfg(all(unix, feature = "host"))]
 pub mod end_signals;
 pub mod jitter;
+pub mod js_number;
 #[cfg(feature = "async-io")]
 pub mod line_read;
 pub mod log_config;
@@ -54,6 +55,9 @@ pub use runtime_dir::{
     ensure_mesh_runtime_dir, ensure_parent_private, ensure_runtime_base, is_under_runtime_base,
     mesh_runtime_dir, runtime_base, runtime_base_env_var,
 };
+
+#[cfg(test)]
+mod wire_vectors;
 
 #[cfg(test)]
 mod tests {

@@ -21,6 +21,8 @@ mod lookup;
 mod name_error;
 use name_error as name;
 mod transport;
+#[cfg(test)]
+mod wire_vectors;
 
 pub use error::ConfigError;
 pub use id::{MeshId, MeshIdError};

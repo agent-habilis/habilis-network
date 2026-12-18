@@ -32,6 +32,7 @@ use crate::util::jitter::Spread;
 use crate::util::tuning::MESH_TOPIC_EVENTS_CAP;
 use crate::{chunk_fetch, lifecycle, lookup};
 use habilis_network_doc::SliceIngest;
+use habilis_network_util::js_number::JsUint;
 use n0_future::task as n0future_task;
 // The timer-driver clock the ping round's deadlines are kept in — distinct from
 // `clock::Instant` off wasm32. See `daemon::state`.
@@ -920,7 +921,7 @@ async fn answer_slice_pull(
 async fn answer_page_request(
     message: &Verified,
     channel: Channel,
-    index: usize,
+    index: JsUint,
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
@@ -935,7 +936,7 @@ async fn answer_page_request(
     let answer = page_request_answer(
         asker,
         channel,
-        index,
+        index.to_usize().unwrap_or(usize::MAX),
         context.mesh,
         context.author,
         state,
@@ -2219,6 +2220,7 @@ mod first_contact_tests {
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
     use crate::testing::gossip_message;
     use crate::transport::UdpTransport;
+    use habilis_network_util::js_number::JsUint;
     use iroh::EndpointId;
     use iroh::endpoint::presets;
     use iroh_gossip::{Event, Gossip};
@@ -3695,7 +3697,12 @@ mod first_contact_tests {
             for run in [5u64, 5, 6, 0] {
                 let session = Identity::generate();
                 let key = session.author_key();
-                let proof = member.prove(&key, node.author.as_ref(), node.mesh.as_ref(), run);
+                let proof = member.prove(
+                    &key,
+                    node.author.as_ref(),
+                    node.mesh.as_ref(),
+                    JsUint::saturating(run),
+                );
                 let joined =
                     Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&session);
                 let bytes = joined.serialize().expect("serialize").into_bytes();
@@ -3762,7 +3769,7 @@ mod first_contact_tests {
                 "the claimant of our nickname was not asked for its proof: the held event waits for one frame"
             );
             let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
-            let proof = other_member.prove(&key, name, mesh_text, 1);
+            let proof = other_member.prove(&key, name, mesh_text, JsUint::from(1));
             let answer: Verified =
                 Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&claimant);
             ingest(
@@ -4357,7 +4364,7 @@ mod first_contact_tests {
                 MessageKind::SlicePageRequest {
                     to: state.identity.author_key(),
                     channel: Channel::State,
-                    index: 99,
+                    index: JsUint::from(99),
                 },
                 MessageBody::from("{}"),
             )
@@ -4441,7 +4448,7 @@ mod first_contact_tests {
                 MessageKind::SlicePageRequest {
                     to: state.identity.author_key(),
                     channel: Channel::State,
-                    index: 0,
+                    index: JsUint::from(0),
                 },
                 MessageBody::from("{}"),
             )
@@ -4484,7 +4491,7 @@ mod first_contact_tests {
                 MessageKind::SlicePageRequest {
                     to: Identity::generate().author_key(),
                     channel: Channel::State,
-                    index: 0,
+                    index: JsUint::from(0),
                 },
                 MessageBody::from("{}"),
             )
@@ -4697,7 +4704,7 @@ mod first_contact_tests {
                 MessageKind::SlicePageRequest {
                     to: us,
                     channel: Channel::Meta,
-                    index: 0,
+                    index: JsUint::from(0),
                 },
                 MessageKind::SlicePage {
                     to: us,
@@ -4755,7 +4762,7 @@ mod first_contact_tests {
                     MessageKind::SlicePageRequest {
                         to,
                         channel: Channel::Meta,
-                        index: 0,
+                        index: JsUint::from(0),
                     },
                     MessageKind::SlicePage {
                         to,
@@ -7417,7 +7424,8 @@ mod first_contact_tests {
             let mut app = Inert;
             let (claimant, other_member) = (Identity::generate(), Identity::generate());
             let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
-            let proof = other_member.prove(&claimant.author_key(), name, mesh_text, 1);
+            let proof =
+                other_member.prove(&claimant.author_key(), name, mesh_text, JsUint::from(1));
             let joined: Verified =
                 Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&claimant);
 
@@ -9206,6 +9214,7 @@ mod repeat_tests {
 
 #[cfg(test)]
 mod dedup_counter_tests {
+    use habilis_network_util::js_number::JsUint;
     use iroh::endpoint::presets;
     use iroh_gossip as proto;
     use iroh_gossip::Gossip;
@@ -9436,8 +9445,12 @@ mod dedup_counter_tests {
     fn state_with_bound_nickname(bound: &Identity, nickname: &str) -> EventLoopState {
         let mut state = fresh_state();
         let session = bound.author_key();
-        let proof =
-            Identity::generate().prove(&session, nickname, MeshId::from("test").as_ref(), 1);
+        let proof = Identity::generate().prove(
+            &session,
+            nickname,
+            MeshId::from("test").as_ref(),
+            JsUint::from(1),
+        );
         state.peers.insert(session);
         let held = state.proofs.accept(
             &session,
@@ -9561,7 +9574,7 @@ mod dedup_counter_tests {
             &session.author_key(),
             nickname,
             MeshId::from("test").as_ref(),
-            run,
+            JsUint::saturating(run),
         );
         let frame = Message::new_joined_with_proof(&MeshId::from("test"), &nick(nickname), &proof)
             .sign(session);
@@ -9579,7 +9592,7 @@ mod dedup_counter_tests {
         let mut initial = fresh_state();
         initial.peers.insert(old.author_key());
         initial.names.insert(old.author_key(), nick("alice"));
-        let first = member.prove(&old.author_key(), "alice", mesh.as_ref(), 1);
+        let first = member.prove(&old.author_key(), "alice", mesh.as_ref(), JsUint::from(1));
         let held = initial
             .proofs
             .accept(&old.author_key(), &nick("alice"), &mesh, first, |_| true);
@@ -9731,7 +9744,7 @@ mod dedup_counter_tests {
             &session.author_key(),
             nickname,
             MeshId::from("test").as_ref(),
-            1,
+            JsUint::from(1),
         );
         let mut message =
             Message::new_joined_with_proof(&MeshId::from("test"), &nick(nickname), &proof);
@@ -9747,7 +9760,7 @@ mod dedup_counter_tests {
             &session.author_key(),
             "alice",
             MeshId::from("test").as_ref(),
-            run,
+            JsUint::saturating(run),
         );
         let mut message =
             Message::new_joined_with_proof(&MeshId::from("test"), &nick("alice"), &proof);
@@ -9882,7 +9895,12 @@ mod dedup_counter_tests {
             .expect("a test state has a member key");
         let newer = Identity::generate();
         let mesh = MeshId::from("test");
-        let proof = member.prove(&newer.author_key(), "reader", mesh.as_ref(), 6);
+        let proof = member.prove(
+            &newer.author_key(),
+            "reader",
+            mesh.as_ref(),
+            JsUint::from(6),
+        );
         let mut old = Message::new_joined_with_proof(&mesh, &nick("reader"), &proof);
         old.timestamp = UnixSecs::from(UnixSecs::now().as_secs() - 3 * 86_400);
         let signed: Verified = old.sign(&newer);
@@ -10995,10 +11013,15 @@ mod dedup_counter_tests {
     /// A `joined` frame whose proof is refused for a held nickname, as the verified frame and its bytes.
     fn proof_frame_of(session: &Identity, member: &Identity, forged: bool) -> (Verified, Bytes) {
         let mesh = MeshId::from("test");
-        let mut proof = member.prove(&session.author_key(), "alice", mesh.as_ref(), 1);
+        let mut proof = member.prove(
+            &session.author_key(),
+            "alice",
+            mesh.as_ref(),
+            JsUint::from(1),
+        );
         if forged {
             // a run that the member did not sign: the signature of the proof no longer verifies
-            proof.run += 1;
+            proof.run = proof.run.saturating_add(1);
         }
         let frame = Message::new_joined_with_proof(&mesh, &nick("alice"), &proof).sign(session);
         let bytes = frame.serialize().expect("serialize").into_bytes();
@@ -11048,7 +11071,7 @@ mod dedup_counter_tests {
         initial.peers.insert(old.author_key());
         initial.exposure.surface(old.author_key());
         initial.names.insert(old.author_key(), nick("alice"));
-        let first = alice.prove(&old.author_key(), "alice", mesh.as_ref(), 1);
+        let first = alice.prove(&old.author_key(), "alice", mesh.as_ref(), JsUint::from(1));
         assert!(
             initial
                 .proofs

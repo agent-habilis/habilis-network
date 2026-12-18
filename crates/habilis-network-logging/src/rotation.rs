@@ -37,3 +37,59 @@ impl PendingStep {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::{PendingStep, is_due, written_after_failure};
+
+    /// A cap of 0 turns rotation off whatever was written, and below the cap nothing rotates; at the cap it does.
+    #[test]
+    fn a_file_rotates_at_its_cap_and_never_with_no_cap() {
+        assert!(!is_due(5, 0), "a cap of 0 disables rotation");
+        assert!(!is_due(0, 10), "an empty file is not due");
+        assert!(!is_due(9, 10), "one byte under the cap is not due");
+        assert!(is_due(10, 10), "the cap itself is due");
+        assert!(is_due(11, 10), "past the cap is due");
+    }
+
+    /// The wait after a failed rotation is an eighth of the cap, at least one byte.
+    #[test]
+    fn a_failed_rotation_waits_an_eighth_of_the_cap_and_at_least_one_byte() {
+        assert_eq!(written_after_failure(80), 70, "an eighth of 80 is 10");
+        assert_eq!(
+            written_after_failure(81),
+            70,
+            "an eighth rounds up: 11 of 81"
+        );
+        assert_eq!(
+            written_after_failure(1),
+            0,
+            "a cap of one byte waits one byte"
+        );
+    }
+
+    /// The buffer spills when the bytes pass the cap, not when they reach it, and a sum that overflows spills.
+    #[test]
+    fn the_pending_buffer_spills_only_past_its_cap() {
+        assert_eq!(
+            PendingStep::of(4, 6, 10),
+            PendingStep::Keep,
+            "the cap itself fits"
+        );
+        assert_eq!(
+            PendingStep::of(4, 7, 10),
+            PendingStep::Spill,
+            "one byte past the cap spills"
+        );
+        assert_eq!(
+            PendingStep::of(0, 0, 0),
+            PendingStep::Keep,
+            "nothing under a cap of 0 fits"
+        );
+        assert_eq!(
+            PendingStep::of(usize::MAX, 1, usize::MAX),
+            PendingStep::Spill,
+            "an overflow spills"
+        );
+    }
+}

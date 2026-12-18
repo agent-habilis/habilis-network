@@ -132,6 +132,7 @@ mod tests {
         endpoint_id, fresh_state, fresh_state_with_book, fresh_state_without_member_key, nick,
         test_key,
     };
+    use habilis_network_util::js_number::JsUint;
 
     /// The seal key of a key is kept only for a key that is a peer, quiet or named, so the roster
     /// bounds the map. The accessor reads it, and the key leaves with the roster entry.
@@ -429,8 +430,12 @@ mod tests {
             let member = protocol::identity::Identity::generate();
             let session = protocol::identity::Identity::generate();
             let name = nick(&format!("peer-{index}"));
-            let proof: protocol::identity::IdentityProof =
-                member.prove(&session.author_key(), name.as_ref(), mesh.as_ref(), 1);
+            let proof: protocol::identity::IdentityProof = member.prove(
+                &session.author_key(),
+                name.as_ref(),
+                mesh.as_ref(),
+                JsUint::from(1),
+            );
             let joined = Message::new_joined_with_proof(&mesh, &name, &proof).sign(&session);
             receiver.note_joined_proof(&joined, &mesh, &nick("reader"), true);
             newest = Some(session.author_key());
@@ -483,7 +488,7 @@ mod tests {
             &bound.identity.author_key(),
             "alice",
             mesh.as_ref(),
-            1,
+            JsUint::from(1),
         );
         assert!(
             receiver.proofs.accept(
@@ -527,7 +532,12 @@ mod tests {
         let (old, new) = (first.identity.author_key(), second.identity.author_key());
         for (sender, run) in [(&first, 1), (&second, 2)] {
             receiver.peers.insert(sender.identity.author_key());
-            let proof = member.prove(&sender.identity.author_key(), "alice", mesh.as_ref(), run);
+            let proof = member.prove(
+                &sender.identity.author_key(),
+                "alice",
+                mesh.as_ref(),
+                JsUint::saturating(run),
+            );
             let joined =
                 Message::new_joined_with_proof(&mesh, &shared, &proof).sign(&sender.identity);
             receiver.note_joined_proof(&joined, &mesh, &nick("reader"), true);
@@ -652,7 +662,7 @@ mod tests {
             .expect("a test state has a member key");
         let mesh = MeshId::from("💬test");
         let (mine, other_name) = (nick("alice"), nick("bob"));
-        let proof = member.prove(&session.author_key(), "bob", mesh.as_ref(), 6);
+        let proof = member.prove(&session.author_key(), "bob", mesh.as_ref(), JsUint::from(6));
         let for_bob: messages::Verified =
             Message::new_joined_with_proof(&mesh, &other_name, &proof).sign(&session);
         assert!(
@@ -4552,7 +4562,7 @@ mod tests {
         let mesh = MeshId::from("💬test");
         let session = protocol::identity::Identity::generate();
         let key = session.author_key();
-        let proof = member.prove(&key, proved, mesh.as_ref(), 1);
+        let proof = member.prove(&key, proved, mesh.as_ref(), JsUint::from(1));
         let joined = Message::new_joined_with_proof(&mesh, &nick(proved), &proof).sign(&session);
         receiver.note_joined_proof(&joined, &mesh, &nick("reader"), claimant_enters);
         receiver.peers.insert(key);
@@ -4762,3 +4772,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

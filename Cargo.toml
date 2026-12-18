@@ -25,7 +25,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.8.6"
+version = "0.9.0"
 
 # Deps shared by the crates here, pinned once so versions stay in lockstep.
 #
@@ -172,7 +172,6 @@ libc = "0.2"
 rustix = { version = "1.1", features = ["process", "param", "fs"] }
 # Shared dev-deps (unit and integration tests).
 proptest = "1.6"
-insta = "1"
 
 # Note: there is NO `rust_2021_idioms` group. `rust_2018_idioms` is the only
 # idioms group and is still correct on edition 2021 (it bundles

@@ -14,6 +14,7 @@ use habilis_network_protocol::{
     AuthorKey, Channel, ContentHash, Message, MessageBody, MessageKind,
 };
 use habilis_network_util::clock::Instant;
+use habilis_network_util::js_number::JsUint;
 use habilis_network_util::tuning::{
     DIGEST_PULL_TTL, DIGEST_SERVE_WINDOW, DIGEST_SERVES_PER_WINDOW, DIGEST_SETTLE,
     DIGEST_SETTLE_JITTER,
@@ -337,7 +338,7 @@ pub(crate) async fn advance(state: &mut EventLoopState, context: &HandlerCtx<'_>
         let page = MessageKind::SlicePageRequest {
             to: request.holder,
             channel: request.channel,
-            index: request.index,
+            index: JsUint::saturating_usize(request.index),
         };
         send_kind(state, context, request.endpoint, page).await;
     }

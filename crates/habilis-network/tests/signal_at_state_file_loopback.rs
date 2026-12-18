@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use std::{env, fs, process, thread};
+use std::{env, fs, io, process, thread};
 
 use habilis_network::embed::{
     AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, SilentSink,
@@ -120,9 +120,25 @@ fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
         run_child(&PathBuf::from(dir));
         return;
     }
-    // Not `temp_dir`: on macOS its path is so long that the IPC socket below it passes the 104 bytes
-    // of a socket name.
-    let dir = PathBuf::from("/tmp").join(format!("hn-signal-{}", process::id()));
+    // A short base: the IPC socket of the child lives under this directory, and a unix socket path is capped at 104 bytes
+    // (`sun_path`) on macOS. Under `env::temp_dir()` (`/var/folders/..../T/`) with the long name that was 118 bytes: the bind failed
+    // and the child exited with 101.
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        env::temp_dir()
+    };
+    // Created here, exclusively: `create_dir` refuses a path that exists, a symlink that another local user planted in the
+    // shared `/tmp` included, and a random suffix makes the name unguessable. On a clash, another name.
+    let dir = loop {
+        let suffix: u32 = rand::random();
+        let candidate = base.join(format!("habilis-sigsf-{}-{suffix:08x}", process::id()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("a private temp dir {}: {error}", candidate.display()),
+        }
+    };
     private_dir(&dir);
     let mut command = Command::new(env::current_exe().expect("the test binary"));
     command

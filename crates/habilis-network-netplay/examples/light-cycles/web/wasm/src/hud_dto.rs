@@ -1,13 +1,14 @@
 use crate::outcome_dto::OutcomeDto;
 use crate::roster_entry_dto::RosterEntryDto;
+use habilis_network::protocol::js_number::JsUint;
 use serde::Serialize;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct HudDto {
     /// Which match this is, counting from 1; `0` before the first.
-    pub(crate) match_number: u64,
+    pub(crate) match_number: JsUint,
     /// Peers in the lobby, us included.
-    pub(crate) present: usize,
+    pub(crate) present: JsUint,
     /// No match in progress — waiting for someone to play against.
     pub(crate) waiting: bool,
     /// A peer's state checksum disagreed with ours. Should never happen;

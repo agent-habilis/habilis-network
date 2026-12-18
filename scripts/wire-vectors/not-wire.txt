@@ -1,0 +1,19 @@
+# G3 of the wire vectors: a wire constant that no wire_vectors.rs table names. One line each: crate, key, reason, tab between.
+# The reason is `not wire: <why>` or `pinned by <fixture>` (a fixture of the crate, or `crate/fixture` of another).
+habilis-network-chunks	habilis-network-chunks/root/v1	pinned by root-three-chunks.hex
+habilis-network-protocol	habilis-mesh/seal/v1	pinned by seal-envelope-v1-directed.json
+habilis-network-protocol	habilis-mesh/sym/v1	pinned by seal-symmetric-v1-blob.hex
+habilis-network-protocol	habilis-mesh/v2	pinned by crypto-derive-secret-v2-topic.hex
+habilis-network-protocol	habilis-mesh/topic-seed/v1	pinned by crypto-topic-seed-v1-plain.hex
+habilis-network-protocol	habilis-mesh/msg	pinned by message-canonical-v18-signed-app.hex
+habilis-network-protocol	habilis-mesh/directory/domain/v1	pinned by directory-mesh-v1-id.txt
+habilis-network-protocol	habilis-mesh/identity-proof/v2	pinned by identity-proof-v2-signed-bytes.hex
+habilis-network-protocol	habilis-mesh/member-key/v1	pinned by identity-member-key-v1-public.hex
+habilis-network-protocol	habilis-mesh/x25519-enc/v1	pinned by identity-x25519-enc-v1-public.hex
+habilis-network-protocol	habilis-mesh/invite/v2	pinned by invite-v2-signed-plain.txt
+habilis-network-iroh-multihop-transport	habilis-network-iroh-multihop-transport link-vector v1\0	pinned by link-vector-signing-bytes.hex
+habilis-network-util	PASSWORD_KDF_M_COST_KIB	pinned by habilis-network-protocol/crypto-password-v2-stretch.hex
+habilis-network-util	PASSWORD_KDF_T_COST	pinned by habilis-network-protocol/crypto-password-v2-stretch.hex
+habilis-network-util	PASSWORD_KDF_P_COST	pinned by habilis-network-protocol/crypto-password-v2-stretch.hex
+habilis-network	habilis-network/lan-member/1	pinned by lan-member-tag.txt
+habilis-network-iroh-webrtc-transport	BENCH_ALPN	not wire: the ALPN of the bench protocol, which the design leaves out

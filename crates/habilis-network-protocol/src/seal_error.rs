@@ -418,14 +418,18 @@ pub fn open_symmetric(key: &SymmetricKey, blob: &[u8]) -> Result<Vec<u8>, SealEr
 mod proofs;
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        ENVELOPE_VERSION, Envelope, SEAL_SYMMETRIC_OVERHEAD, SYM_AAD, open_symmetric,
+        ENVELOPE_VERSION, Envelope, SEAL_SYMMETRIC_OVERHEAD, SYM_AAD, SealError, open_symmetric,
         seal_symmetric, seal_to_body, sealed_to_body_len_bound, unseal_from_body,
     };
     use crate::crypto::SymmetricKey;
     use chacha20poly1305::ChaCha20Poly1305;
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use std::error::Error;
     use x25519_dalek::{PublicKey, StaticSecret};
 
     /// The bytes of a fixed key, nonce and text, as chacha20poly1305 0.10 writes them. A peer of an
@@ -454,6 +458,42 @@ mod tests {
         let blob = [nonce.as_slice(), &sealed].concat();
         let opened = open_symmetric(&SymmetricKey::from(key), &blob).expect("open");
         assert_eq!(opened, text);
+    }
+    use crate::crypto::SymmetricKey;
+    use std::error::Error;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    /// An error with a failing step names its cause through `source`, and one without a cause names none.
+    #[test]
+    fn a_seal_error_names_its_cause_when_it_has_one() {
+        let caused = SealError::Source {
+            step: "bad nonce",
+            source: "short nonce".into(),
+        };
+        let cause = Error::source(&caused).expect("a cause");
+        assert_eq!(cause.to_string(), "short nonce", "the cause of the step");
+
+        let plain = SealError::Invalid("not an envelope".to_owned());
+        assert!(Error::source(&plain).is_none(), "no cause to name");
+    }
+
+    /// A blob of 11 bytes is too short for a nonce and says so, and one of exactly 12 has a nonce and no
+    /// ciphertext, so it fails to authenticate and says that instead.
+    #[test]
+    fn a_blob_of_the_length_of_a_nonce_has_a_nonce() {
+        let eleven = open_symmetric(&key(1), &[0u8; 11]).expect_err("too short");
+        let twelve = open_symmetric(&key(1), &[0u8; 12]).expect_err("no ciphertext");
+
+        assert_eq!(
+            eleven.to_string(),
+            "symmetric blob too short for a nonce",
+            "11 bytes"
+        );
+        assert_eq!(
+            twelve.to_string(),
+            "symmetric open failed: wrong key or tampered ciphertext",
+            "12 bytes"
+        );
     }
 
     fn key(byte: u8) -> SymmetricKey {

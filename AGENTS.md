@@ -267,6 +267,7 @@ Issue #29 records each decision.
 - `pub_const_fn` in `scripts/style-check/style-check.ts`: a public `const fn` needs a reason that says why it stays const (a const context, a newtype accessor, or a trivial accessor).
 - `scripts/style-check/style-check.ts` rule `anyhow_pub`: a public function of a library file returns a typed error, not `anyhow`. It counts each public fn whose return type names `anyhow::Result` or `anyhow::Error` (also through a `use anyhow::Result as X` or a `pub type` alias, and a `pub trait` method), and it skips binaries, CLIs and `bin/` targets.
 - `scripts/script-language/script-language.ts` refuses a `.sh`, `.bash` or `.py` file, and a file with a shell or Python shebang. See the Scripts section.
+- JS-safe integers: `scripts/js-int-check/js-int-check.ts` refuses a field of type `u64`, `i64`, `u128`, `i128`, `usize` or `isize` (also inside an `Option`, a `Vec`, a tuple or an array) in a struct or enum that derives `Serialize` or `Deserialize`, because `JSON.parse` loses the low bits of an integer above 2^53 - 1. Use `JsUint` or `JsInt` (`habilis_network_util::js_number`), whose constructors say what happens at the bound. A field that never becomes JSON carries `// js-int: <reason>` on the line above it; an empty reason, or the comment on a field with no raw integer, is refused too. A field with `#[serde(skip)]` needs nothing. Types with a hand-written `impl Serialize` are not scanned. CI runs it with `--strict`, so a field that breaks the rule fails the check.
 - `typecheck:scripts` in `package.json` runs `tsc --noEmit -p tsconfig.scripts.json`. The `typecheck` script runs it too.
 - No glob import, with no exemption: not `use super::*` in a test module, not a `pub use ...::*` facade, not a third-party prelude. The `glob` rule of `scripts/style-check/style-check.ts` refuses every `::*` import. `warn-on-all-wildcard-imports` in `clippy.toml` stays as a second check. Do not define a prelude of our own.
 - `clippy::doc_paragraphs_missing_punctuation` is on by name: a doc paragraph must end with punctuation. It had 0 hits when it was turned on (2026-10-28). Capital letters at the start of a doc sentence are checked by `scripts/doc-sentence/doc-sentence.ts` (D5): a sentence that starts with a lowercase word fails the gate, except the brand and crate names it lists (`iroh`, `macOS`, ...). It is in CI with its tests.
@@ -326,7 +327,7 @@ Issue #29 records each decision.
 
 ### Remaining `#[expect]` attributes
 
-Twenty `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C ABI of the ffi crate and its test, libc calls that have no safe wrapper, and a test hook between a fork and its exec), one that suppresses `deprecated`, nine that suppress a `clippy` lint, and one that suppresses `dead_code`. Each one names the lint it suppresses and the reason it cannot go. A new `#[expect]` needs a row here. The iroh trait impls that do no async work return a ready future, so they need no `clippy::unused_async_trait_impl` expect.
+Twenty-one `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C ABI of the ffi crate and its test, libc calls that have no safe wrapper, and a test hook between a fork and its exec), one that suppresses `deprecated`, nine that suppress a `clippy` lint, and two that suppress `dead_code`. Each one names the lint it suppresses and the reason it cannot go. A new `#[expect]` needs a row here. The iroh trait impls that do no async work return a ready future, so they need no `clippy::unused_async_trait_impl` expect.
 
 | File | Lint | Reason |
 | --- | --- | --- |
@@ -350,6 +351,7 @@ Twenty `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C
 | `habilis-network/src/daemon/event_loop.rs` (`quit_channel`, no `host`) | `clippy::unnecessary_wraps` | the same signature as the version for a target with signals, so the caller is one call |
 | `habilis-network/src/daemon/setup.rs` (`setup_mesh_inner`) | `clippy::too_many_lines` | the setup is one assembly of the mesh, in the order that its parts need |
 | `habilis-network/src/daemon/state/event_loop_state.rs` (field `key_lock`) | `dead_code` | the field is held for the lock it carries, and it is never read |
+| `tasks/src/mutants/mutant_crate.rs` (`Stage::Gate`, outside tests) | `dead_code` | no crate is at the gate yet; a clean baseline moves a crate there by one line |
 
 ### Rules of the guide that do not apply
 
@@ -405,6 +407,31 @@ The style scripts read proof files even though clippy never compiles them.
 ### A counterexample
 
 A counterexample becomes a hand-written `#[test]`. Get the concrete values with `cargo kani --concrete-playback=print`, and write the test from them. Never commit the generated test.
+
+## Mutants
+
+A mutant is a small change to the code: `>` becomes `>=`, a function body becomes a default. A test suite that stays green under one does not pin that behavior. cargo-mutants builds and tests the mutated package once per mutant, and `cargo task mutants` runs it over the crates of `MUTANT_CRATES` (`tasks/src/mutants/mutant_crate.rs`) with the hermetic tests of each crate: `--lib`, and the named binaries that need no network. It runs no Kani harness and no integration test of the engine.
+
+Install once: `cargo install --locked cargo-mutants --version 27.1.0`. CI installs the same version.
+
+### Run
+
+- `cargo task mutants` runs every listed crate, one at a time, with two jobs. `-p <crate>` narrows it, `--list` lists the mutants and runs none, `--shard k/n` runs one slice (zero-based `k`), and `-- <args>` goes to `cargo mutants`.
+- `cargo task mutants --changed` runs only the mutants of the lines that the diff against the merge base with `origin/main` touches. The pull request job runs this, with `--budget 9`: the budget is a deadline from the start of the run. Each crate runs the slice of its mutants that fits the time left divided by the crates left, less a baseline allowance of two minutes for its unmutated build and test, by `seconds_per_mutant` of the table, and says so. A crate that starts after the deadline is skipped, and the summary says `skipped: budget spent`.
+- The job is report only (stage `Report`): a missed mutant never fails the pull request. The job summary has the counts of each crate, and `target/mutants/<crate>/mutants.out` is uploaded. A crate whose baseline is clean moves to stage `Gate` by one line in the table, and then a missed mutant fails its run. A timeout is reported and never fails.
+- The `Mutants` workflow runs every mutant in 8 shards by `workflow_dispatch`. It has no schedule.
+- Not part of `cargo task ci`: the gate must work without the tool.
+
+### Rules
+
+- A crate joins `MUTANT_CRATES` in the commit that brings its baseline (mutants, seconds per mutant, caught and missed). Its `src/` joins the paths of the `mutants` job in `ci.yml`; a unit test of `tasks` refuses a listed crate that is missing there. The table lists a crate once, and every listed crate exists.
+- A missed mutant is killed by a plain `#[test]` that asserts the value, the boundary or the error variant that the mutant changes. A test that asserts only `is_err()` or only that a call does not panic lets a different error, or a reordered check, survive.
+- A proof of Kani is not a test for cargo-mutants: `proofs.rs` is excluded, and its harnesses never run per mutant. A core that only a harness checks gets two or three boundary `#[test]`s, or its file is excluded with the harness named in the reason.
+- No `#[mutants::skip]`: it makes the `mutants` crate a regular dependency of each crate that uses it, and it scatters the list.
+
+### Record an equivalent mutant
+
+`.cargo/mutants.toml` is the only place. One `exclude_re` (or `exclude_globs`) entry for each mutant or family, with a `# reason:` line right above it: equivalent (why no test can tell), log-only, or proved exhaustively by Kani (which harness). A unit test of `tasks/src/mutants.rs` refuses an entry without a reason line. Exclude I/O by an explicit file list for the crate, never by a name glob: `**/*event_loop*` would drop `event_loop_state.rs`, which holds the roster.
 
 ## Scripts
 
@@ -481,6 +508,13 @@ A newtype is a struct with one field that gives a primitive a domain meaning. Th
 - Make a newtype serialize as the value it wraps, with `#[serde(transparent)]` or by hand, so the bytes do not change.
 - Treat a wire change as a named decision. Name it in the commit message.
 - Pin each wire form with a golden test. Before 1.0, update a golden in place when the wire form changes on purpose. Do not keep the old literal, and do not add code or tests for an older version.
+- A golden is a plain fixture file, one per encoding, in the crate's `wire-vectors/` folder: text forms as they go on the wire, binary forms as one line of lowercase hex. The name carries the version marker where the form has one (`message-v18-presence-left.json`).
+- A `wire_vectors.rs` test module of the crate, beside the family of encodings it pins, holds one row per fixture: the value built from fixed inputs, `encode(value) == fixture` and `decode(fixture) == value`. A form with fresh randomness inside, such as a seal, gets a decode-only row: the fixture must still open to a fixed value with a fixed secret.
+- A struct row destructures every field, so a new field fails to compile until its vector has it.
+- A registry enum that crosses the wire has a test fn with a full match from each variant to its fixture, so a new variant fails to compile until it has one.
+- There is no bless switch. A failing row prints the bytes it got, and the author pastes them in.
+- No `.json` fixture holds an integer above 2^53 - 1 (the largest integer that a JavaScript reader holds exactly), unless its name says that it is refused: `above-bound` or `refused` in the name. `scripts/wire-vectors/` fails CI otherwise.
+- A pull request that edits or deletes a fixture adds a line to `WIRE-CHANGES.md` naming the file and saying why. `scripts/wire-vectors/` fails CI otherwise. A new fixture needs no line.
 
 ### Where a bare primitive stays
 

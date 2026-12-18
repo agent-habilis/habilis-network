@@ -39,8 +39,7 @@ impl ProtocolHandler for BeaconWho {
         let Ok(mut send) = connection.open_uni().await else {
             return Ok(());
         };
-        let id = self.holder.as_bytes();
-        let written = send.write_all(id).await;
+        let written = send.write_all(frame_of(&self.holder)).await;
         if written.is_ok() && send.finish().is_ok() {
             // The asker closes the connection once it has read the id; a drop here would cut the
             // stream before it is delivered. The wait ends at the budget of a probe.
@@ -177,6 +176,12 @@ pub(crate) async fn ask_who(
         Ok(Err(cause)) => return somebody(cause),
         Err(_) => return somebody(Cause::NoFrame),
     };
+    answer_of(frame, own)
+}
+
+/// The answer that a frame gives to the member `own`: the frame is the 32 bytes of the id of the member that serves the
+/// beacon, and nothing else.
+pub(super) fn answer_of(frame: Vec<u8>, own: EndpointId) -> WhoAnswer {
     let Ok(bytes) = <[u8; 32]>::try_from(frame) else {
         return somebody(Cause::FrameNot32Bytes);
     };
@@ -185,6 +190,11 @@ pub(crate) async fn ask_who(
         Ok(holder) => WhoAnswer::Rival(holder),
         Err(_) => somebody(Cause::FrameNotAnId),
     }
+}
+
+/// The frame that a beacon sends: the 32 bytes of the id of the member that serves it.
+pub(super) fn frame_of(holder: &EndpointId) -> &[u8; 32] {
+    holder.as_bytes()
 }
 
 /// The frame that the beacon on `connection` sends, or why there is none.

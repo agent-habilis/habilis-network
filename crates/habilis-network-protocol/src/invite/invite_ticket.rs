@@ -357,6 +357,9 @@ impl InviteTicket {
 mod proofs;
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -443,42 +446,6 @@ mod tests {
                 .expect("the fixture mesh is invite-only, so minting a ticket succeeds"),
         )
         .expect("decode")
-    }
-
-    /// A ticket with fixed fields: the signature and root are bytes, not the
-    /// output of a mint, so the encoding needs no key and no clock.
-    fn fixed_ticket() -> InviteTicket {
-        InviteTicket {
-            mesh_hash: "fixed-mesh-hash".to_owned(),
-            expiry: UnixSecs::from(1_700_000_000),
-            password: true,
-            signature: [5u8; 64],
-            root_field: vec![6u8; 32],
-        }
-    }
-
-    /// The encoding of `fixed_ticket()`, a ticket built by hand from fixed fields, not minted.
-    /// A change here is a wire change: tokens of this shape exist outside the code.
-    const GOLDEN: &str = "CwX3aUAD9kjLm3ckGQZRSWa7jgHDTkggEgknyFUdHA9jDSm9M2YETdX3eachwWSHUkki6oZu2rStxtuJy3ZQM51fCh8Le1a7Suh3cuhtAYt67jN72d11tJPQ72hSp1mvLAwaSUkKQpL8eYxewU9y6ANjDBqTn6gHv7XwMWcJSSgM6s";
-
-    #[test]
-    fn encode_matches_the_golden_string() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            fixed_ticket().encode(),
-            GOLDEN,
-            "the invite encodes to the golden string"
-        );
-    }
-
-    #[test]
-    fn decode_of_the_golden_string_gives_the_same_fields() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            InviteTicket::decode(GOLDEN).expect("decode"),
-            fixed_ticket(),
-            "the golden string decodes to the same fields"
-        );
     }
 
     // ── happy path ────────────────────────────────────────────────────────
@@ -751,10 +718,13 @@ mod tests {
     fn a_plain_invite_rejects_a_stray_password() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();
+        let plain = minted(&mesh, Some(Duration::from_hours(1)), None);
         assert!(
-            minted(&mesh, Some(Duration::from_hours(1)), None)
-                .redeem(Some(&pw("x")))
-                .is_err(),
+            !plain.requires_password(),
+            "a plain invite asks for no password"
+        );
+        assert!(
+            plain.redeem(Some(&pw("x"))).is_err(),
             "a plain invite refuses a stray password"
         );
     }

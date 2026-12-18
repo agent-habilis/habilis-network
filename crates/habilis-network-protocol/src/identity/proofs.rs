@@ -1,5 +1,6 @@
 //! Kani proofs of the hex codec and the identity proof framing.
 
+use crate::js_number::MAX_SAFE_INTEGER;
 use crate::{AuthorKey, identity};
 
 /// The lowercase hex of any 32 bytes decodes back to them.
@@ -51,12 +52,12 @@ fn lower_hex_refuses_a_wrong_length() {
     kani::cover!(length == 65, "a text one byte too long is reachable");
 }
 
-/// The decimal text of any run counter is at most 20 digits, so the wire text of a proof (64 hex
+/// A run is at most 2^53 - 1, whose decimal text is 16 digits, so the wire text of a proof (64 hex
 /// digits of key, the run, 128 of signature, and 2 separators) never passes `MAX_TEXT_LEN`.
 #[kani::proof]
 #[kani::unwind(23)]
 fn the_run_of_a_proof_fits_its_wire_text_bound() {
-    let run: u64 = kani::any();
+    let run: u64 = kani::any_where(|run: &u64| *run <= MAX_SAFE_INTEGER);
 
     let digits = run.to_string().len();
 
@@ -64,7 +65,10 @@ fn the_run_of_a_proof_fits_its_wire_text_bound() {
         64 + digits + 128 + 2 <= identity::IdentityProof::MAX_TEXT_LEN,
         "a proof with any run fits the bound that decode enforces"
     );
-    kani::cover!(digits == 20, "a run of 20 digits is reachable");
+    kani::cover!(
+        digits == 16,
+        "a run of 16 digits, the longest, is reachable"
+    );
 }
 
 /// Injectivity over every string length is a manual argument: the lengths are written ahead of

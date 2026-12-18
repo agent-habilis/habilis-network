@@ -69,6 +69,8 @@ mod sync;
 mod sync_test_session;
 mod time_sync;
 mod transport;
+#[cfg(test)]
+mod wire_vectors;
 
 pub use config::Config;
 pub use event::Event;

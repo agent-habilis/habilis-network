@@ -215,25 +215,11 @@ async fn leave_together(members: Vec<Member>) {
     .await;
 }
 
-/// The relay can report that another endpoint connected with the same endpoint id. Measured
-/// cause: 2 or more members re-claim the rendezvous within a few ms after its holder left, the
-/// rival check sheds all but the lowest id in 0.36 to 0.39 s (4 of 5 double claims, 16 members),
-/// and this WARN is the trace of that overlap. A claim race at formation (a holder that is bound
-/// and not serving yet answers the probe with a refusal) is by the code, and not seen in the
-/// 20 runs of the ten-member test.
-fn allow_double_claim_warn() {
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Another endpoint connected with the same endpoint id",
-    );
-}
-
 #[test]
 fn a_mesh_of_ten_links_every_member_to_every_other() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
-        allow_double_claim_warn();
         let (members, keep) = mesh(10, 32).await;
 
         let result = until_every_view_holds(&members, 9, FILL_DEADLINE).await;
@@ -330,7 +316,6 @@ fn a_mesh_of_fifteen_with_g_eight_has_a_bounded_churn_after_formation() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
-        allow_double_claim_warn();
         let (members, keep) = mesh(CHURN_MEMBERS, VIEW_CAP).await;
 
         let started = Instant::now();
@@ -407,7 +392,6 @@ fn a_mesh_larger_than_g_plus_one_reaches_g_everywhere_and_the_churn_is_reported(
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
-        allow_double_claim_warn();
         let (members, keep) = mesh(STABLE_MEMBERS, VIEW_CAP).await;
 
         let mut reached = vec![false; members.len()];

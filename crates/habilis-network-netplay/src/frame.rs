@@ -195,4 +195,27 @@ mod tests {
             "the null frame does not serialize"
         );
     }
+
+    /// The zero frame is a real frame: it comes back from the wire, and only a negative number is refused.
+    #[test]
+    fn a_number_on_the_wire_is_a_frame_from_zero_up_and_a_negative_one_is_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let zero: Frame = serde_json::from_str("0").expect("zero is a frame");
+        let seven: Frame = serde_json::from_str("7").expect("seven is a frame");
+        let negative: Result<Frame, _> = serde_json::from_str("-1");
+
+        assert_eq!(zero, Frame::ZERO, "zero is the first frame");
+        assert_eq!(seven, Frame::new(7), "a positive number is that frame");
+        assert!(negative.is_err(), "a negative number is not a frame");
+    }
+
+    /// A negative number is not a frame, so a reader refuses it; it does not
+    /// read it as [`Frame::NULL`].
+    #[test]
+    fn a_negative_number_does_not_deserialize_as_a_frame() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let parsed: Result<Frame, serde_json::Error> = serde_json::from_str("-1");
+        let error = parsed.expect_err("a negative frame is refused");
+        assert!(error.to_string().contains("negative"), "{error}");
+    }
 }

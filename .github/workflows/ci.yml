@@ -28,7 +28,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # The whole history: the wire-vectors step diffs the pull request against its base.
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       # The style scripts under scripts/ are TypeScript.
       - uses: oven-sh/setup-bun@v2
@@ -103,6 +106,13 @@ jobs:
           bun test scripts/derive-check/derive-check.test.ts
           bun scripts/derive-check/derive-check.ts
 
+      # A type that derives Serialize or Deserialize holds JsUint or JsInt, not a raw u64, i64, u128, i128, usize or
+      # isize, unless `// js-int: <reason>` stands on the line above. `--strict` makes a field that breaks the rule fail the step.
+      - name: JS-safe integers
+        run: |
+          bun test scripts/js-int-check/js-int-check.test.ts
+          bun scripts/js-int-check/js-int-check.ts --strict
+
       # A leaf file is named for its primary public type (O9).
       - name: Module layout
         run: |
@@ -115,6 +125,14 @@ jobs:
           bun test scripts/naming/naming.test.ts
           bun scripts/naming/naming.ts
 
+      # A fixture under wire-vectors/ is named by its crate's table, and a pull request that edits or deletes one
+      # adds a line to WIRE-CHANGES.md that names it.
+      - name: Wire vectors
+        env:
+          WIRE_VECTORS_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: |
+          bun test scripts/wire-vectors/wire-vectors.test.ts
+          bun scripts/wire-vectors/wire-vectors.ts
       # A doc paragraph starts each sentence with a capital, a digit or a code span (D5).
       - name: Doc sentence case
         run: |
@@ -212,6 +230,79 @@ jobs:
       - name: Proofs
         if: github.event_name != 'pull_request'
         run: cargo task kani
+
+  # The mutants of the lines that a pull request changes: a test suite that stays green under one does not pin that line.
+  # Report only: it never fails the pull request, and `cargo task mutants` says what it found in the job summary. It runs
+  # when the diff touches the `src/` of a crate in `MUTANT_CRATES` (tasks/src/mutants/mutant_crate.rs; a unit test of
+  # that file refuses a crate that is missing from the paths below), and its first step ends the job in seconds when it
+  # does not. The budget is a deadline from the start of the run (9 of the 15 minutes: the rest is the checkout, the toolchain,
+  # the cache and the build of `tasks`): a crate that starts after it is skipped, and each crate runs the slice of its mutants that
+  # fits what is left, less its baseline build and test.
+  mutants:
+    name: Mutants (report only)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Does the diff touch a crate under mutation?
+        id: touched
+        run: |
+          base=$(git merge-base HEAD "origin/${{ github.base_ref }}")
+          if git diff --name-only "$base" -- \
+            crates/habilis-network-protocol/src/ \
+            crates/habilis-network-doc/src/ \
+            crates/habilis-network-iroh-transport-util/src/ \
+            crates/habilis-network-util/src/ \
+            crates/habilis-network-chunks/src/ \
+            crates/habilis-network-netplay/src/ \
+            crates/habilis-network-iroh-multihop-transport/src/ \
+            crates/habilis-network-iroh-webrtc-transport/src/ \
+            crates/habilis-network-logging/src/ \
+            .cargo/mutants.toml | grep -q .; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.touched.outputs.run == 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - if: steps.touched.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mutants
+
+      - name: Cache cargo-mutants
+        if: steps.touched.outputs.run == 'true'
+        id: mutants-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-mutants
+          key: cargo-mutants-27.1.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-mutants
+        if: steps.touched.outputs.run == 'true' && steps.mutants-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutants of the changed lines
+        if: steps.touched.outputs.run == 'true'
+        run: cargo task mutants --changed --budget 9
+
+      - name: Keep the mutants.out directories
+        if: always() && steps.touched.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: target/mutants/
+          if-no-files-found: ignore
 
   wasm:
     name: Wasm

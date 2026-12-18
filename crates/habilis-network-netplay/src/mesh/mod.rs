@@ -42,6 +42,8 @@ mod mesh_transport;
 mod outbound;
 mod pending_transport;
 mod rollback_driver;
+#[cfg(test)]
+mod wire_vectors;
 
 pub use lobby::{Epoch, Lobby, LobbyError, SessionId, StartedMatch, Tick, TickSpan};
 pub use mesh_transport::MeshTransport;

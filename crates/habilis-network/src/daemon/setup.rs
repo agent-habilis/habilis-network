@@ -23,6 +23,8 @@ use anyhow::Result;
 
 #[cfg(all(unix, feature = "host"))]
 use super::daemon_lock::DaemonLock;
+#[cfg(all(unix, feature = "host"))]
+use super::key_file::{KeyFile, RUN_AT};
 use super::key_lock::KeyLock;
 use super::setup_error::SetupError;
 use iroh::{Endpoint, RelayUrl};
@@ -36,6 +38,8 @@ use crate::lookup;
 use crate::protocol::crypto::Password;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport};
 use crate::protocol::{MeshId, Nickname};
+#[cfg(all(unix, feature = "host"))]
+use crate::util::js_number::JsUint;
 use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 use lookup::{
     ProbeAnswer, StoppableTask, add_peer_addr, build_mesh, relay_ladder, select_bootstrap_rung,
@@ -797,11 +801,12 @@ fn write_key_file(key_path: &Path, seed: &[u8], owner_start: u64) -> Result<()> 
     options.write(true).create(true).truncate(false).mode(0o600);
     let mut file = open_trusted_key_file(key_path, &mut options)?;
     file.set_len(0)?;
-    file.write_all(seed)?;
-    file.write_all(&owner_start.to_le_bytes())?;
-    if let Some(last_run) = last_run {
-        file.write_all(&last_run.to_le_bytes())?;
-    }
+    let contents = KeyFile {
+        seed,
+        owner_start,
+        last_run,
+    };
+    file.write_all(&contents.encode())?;
     Ok(())
 }
 
@@ -823,7 +828,7 @@ fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Re
     let run_lock = lock_run_counter(state, cancel)?;
     let run = match read_run_file(&run_path) {
         Ok(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-            Ok(last) => u64::from_le_bytes(last).saturating_add(1),
+            Ok(last) => JsUint::saturating(u64::from_le_bytes(last).saturating_add(1)).get(),
             Err(_) => counter_lost(state),
         },
         // No counter, but a member key from an earlier start: the counter was deleted. Peers hold
@@ -878,7 +883,7 @@ fn record_last_run(state: &Path, run: u64) {
             return;
         }
     };
-    if let Err(error) = file.write_all_at(&run.to_le_bytes(), 40) {
+    if let Err(error) = file.write_all_at(&run.to_le_bytes(), u64::try_from(RUN_AT).unwrap_or(40)) {
         tracing::warn!(target: "habilis_network::lifecycle", %error, "the last run could not be recorded in the key file");
     }
 }
@@ -899,7 +904,8 @@ fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
     // Only the 8 bytes of the counter are read: the seed in the first 32 bytes never enters this process's
     // heap through a buffer that is not wiped.
     let mut counter = [0u8; 8];
-    file.read_exact_at(&mut counter, 40).ok()?;
+    file.read_exact_at(&mut counter, u64::try_from(RUN_AT).ok()?)
+        .ok()?;
     Some(u64::from_le_bytes(counter))
 }
 
@@ -1160,6 +1166,11 @@ pub(crate) fn hold_daemon_lock(
     let ProcessStart::Live(start) = process::start_of(pid) else {
         anyhow::bail!("the start of this process (pid {pid}) could not be read");
     };
+    let Some(start) = JsUint::new(start) else {
+        anyhow::bail!(
+            "the start of this process (pid {pid}) is above 2^53 - 1, which the record cannot hold"
+        );
+    };
     let state_path =
         state_file.map_or_else(|| default_state_path(base, mesh, author), Path::to_path_buf);
     let record = DaemonRecord::new(
@@ -1336,6 +1347,7 @@ fn counter_lost(state: &Path) -> u64 {
     use crate::protocol::UnixSecs;
     let clock = u64::try_from(UnixSecs::now().as_secs()).unwrap_or(1).max(1);
     let run = last_recorded_run(state).map_or(clock, |last| clock.max(last.saturating_add(1)));
+    let run = JsUint::saturating(run).get();
     tracing::warn!(target: "habilis_network::lifecycle", new_run = run, "run counter file is unreadable, so its old run is unknown; the count restarts from the clock");
     run
 }
@@ -1399,10 +1411,7 @@ pub(crate) fn bind_to_owner(
     let key_path = state.with_extension("key");
     // The read takes the seed as well as the owner start, so the buffer wipes itself.
     let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(fs::read(&key_path).unwrap_or_default());
-    let tail = bytes
-        .get(32..40)
-        .and_then(|tail| <[u8; 8]>::try_from(tail).ok());
-    let held = tail.map(u64::from_le_bytes);
+    let held = KeyFile::parse(&bytes).map(|file| file.owner_start);
     match (owner_start, held) {
         (Some(start), Some(held)) if held == start => keys,
         (Some(start), _) if keys.member_new => {
@@ -2165,6 +2174,8 @@ mod tests {
     use crate::daemon::state::RunKeys;
     #[cfg(all(unix, feature = "host"))]
     use crate::protocol::AuthorKey;
+    use crate::util::js_number::{JsUint, MAX_SAFE_INTEGER};
+    #[cfg(all(unix, feature = "host"))]
     use std::path::{Path, PathBuf};
     #[cfg(all(unix, feature = "host"))]
     use std::thread;
@@ -2249,7 +2260,13 @@ mod tests {
         child.kill().expect("the child is stopped");
         child.wait().expect("the child is reaped");
         let state = dir.path().join("state.json");
-        let record = DaemonRecord::new(pid, start, id.clone(), author.clone(), state);
+        let record = DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            id.clone(),
+            author.clone(),
+            state,
+        );
         let lock_path = registry::daemon_lock_path(dir.path(), &id, &author);
         util::ensure_parent_private(Some(dir.path()), &lock_path).expect("a private folder");
         let mut first = super::open_lock(&lock_path).expect("a lock file");
@@ -2299,7 +2316,13 @@ mod tests {
             panic!("the start of this process (pid {pid}) could not be read");
         };
         let state = dir.path().join("state.json");
-        let record = DaemonRecord::new(pid, start, id.clone(), author.clone(), state);
+        let record = DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            id.clone(),
+            author.clone(),
+            state,
+        );
         let lock_path = registry::daemon_lock_path(dir.path(), &id, &author);
         util::ensure_parent_private(Some(dir.path()), &lock_path).expect("a private folder");
         let mut first = super::open_lock(&lock_path).expect("a lock file");
@@ -2755,6 +2778,23 @@ mod tests {
             1,
             "no file means run 1"
         );
+    }
+
+    /// The run number is a JSON integer in `JavaScript` too, so the counter stops at 2^53 - 1: a counter at the bound, or past it (a file
+    /// that holds the end of a `u64`), gives the bound again, never a run that a reader refuses.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_run_number_stops_at_the_bound_of_a_json_integer() {
+        let dir = TempDir::new("habilis-run-bound");
+        let state = dir.path().join("session.json");
+        for held in [MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER, u64::MAX] {
+            fs::write(state.with_extension("run"), held.to_le_bytes()).expect("a counter file");
+
+            let run = super::next_run(Some(&state), false, &super::NEVER_CANCELLED)
+                .expect("a run number");
+
+            assert_eq!(run, MAX_SAFE_INTEGER, "a counter at {held} gives the bound");
+        }
     }
 
     /// A key file that another user could have planted or read is not loaded: its seed would become the

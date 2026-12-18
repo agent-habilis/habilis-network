@@ -26,6 +26,7 @@ use habilis_network::net;
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::topology::TopologySnapshot;
+use habilis_network::util::js_number::JsUint;
 use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
 use habilis_network_iroh_multihop_transport::MultihopCounters;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -268,7 +269,8 @@ fn is_held_within_the_cap(snapshot: &TopologySnapshot, nick: &str) -> bool {
         .iter()
         .find(|link| link.nickname.as_deref() == wanted);
     let held = found.is_some_and(|link| link.neighbor || link.pinned);
-    held && snapshot.direct_units == CAP && snapshot.over_ceiling == 0
+    held && snapshot.direct_units == JsUint::saturating_usize(CAP)
+        && snapshot.over_ceiling.get() == 0
 }
 
 /// How long the ledger may take to settle after the first frame of a send.
@@ -348,9 +350,12 @@ fn loose_nicks(snapshot: &TopologySnapshot) -> Vec<&str> {
 /// pins its peer. A dial for the new member that takes a unit shows as a ninth unit, or as an
 /// eviction in the log, and both fail the run.
 fn took_a_unit(snapshot: &TopologySnapshot) -> Option<String> {
-    let held = (snapshot.direct_units, snapshot.over_ceiling);
+    let held = (
+        snapshot.direct_units.to_usize(),
+        snapshot.over_ceiling.to_usize(),
+    );
     let within = snapshot.connected_peers <= snapshot.connected_cap;
-    if held == (CAP, 0) && within {
+    if held == (Some(CAP), Some(0)) && within {
         None
     } else {
         Some(format!(

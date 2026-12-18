@@ -93,6 +93,7 @@ mod tests {
     use crate::protocol::identity::Identity;
     use crate::testing::{self, fresh_state, nick, test_key};
     use crate::util::clock::Instant;
+    use habilis_network_util::js_number::JsUint;
 
     /// A count that passes the width of the target saturates. A 0 would read as a node that
     /// refused nothing, and the count says the opposite.
@@ -167,7 +168,7 @@ mod tests {
         let mut state = fresh_state();
         let mesh = MeshId::from("💬test");
         let session = Identity::generate().author_key();
-        let proof = Identity::generate().prove(&session, "ant", mesh.as_ref(), 1);
+        let proof = Identity::generate().prove(&session, "ant", mesh.as_ref(), JsUint::from(1));
         let held = state
             .proofs
             .accept(&session, &nick("ant"), &mesh, proof, |_| true);
@@ -185,8 +186,8 @@ mod tests {
         let mesh = MeshId::from("💬test");
         let session = Identity::generate().author_key();
         let member = Identity::generate();
-        let held = member.prove(&session, "ant", mesh.as_ref(), 2);
-        let tie = Identity::generate().prove(&session, "ant", mesh.as_ref(), 2);
+        let held = member.prove(&session, "ant", mesh.as_ref(), JsUint::from(2));
+        let tie = Identity::generate().prove(&session, "ant", mesh.as_ref(), JsUint::from(2));
         assert!(
             state
                 .proofs

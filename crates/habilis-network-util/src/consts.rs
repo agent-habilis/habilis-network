@@ -237,3 +237,96 @@ pub const PASSWORD_KDF_P_COST: u32 = 1;
 // idle) fought iroh's QUIC-multipath tuning and drove connection-churn — a
 // per-connection memory leak. The sleep-wake reliability tests therefore freeze
 // a peer past iroh's 15s direct-path idle to force a link death.
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_BLOB_BYTES, MAX_LOGICAL_BODY_BYTES, MAX_MESSAGE_SIZE, MAX_SEALED_BODY_BYTES,
+        REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_TOTAL_BUDGET_BYTES,
+    };
+
+    /// The body ceiling is `64 MiB`, the documented limit that every other size scales from.
+    #[test]
+    fn the_logical_body_ceiling_is_64_mib() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            MAX_LOGICAL_BODY_BYTES,
+            64 * 1024 * 1024,
+            "the limit is 64 MiB"
+        );
+    }
+
+    /// A sealed body gets one and a half times the ceiling: sealing inflates a body by about 1.37, and 1.5 keeps the limit that a caller sees.
+    #[test]
+    fn a_sealed_body_has_one_and_a_half_times_the_ceiling() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            MAX_SEALED_BODY_BYTES * 2,
+            MAX_LOGICAL_BODY_BYTES * 3,
+            "the sealed ceiling is 1.5 times the logical one"
+        );
+    }
+
+    /// The reassembly budgets are multiples of the ceiling, in the order that makes each bound the next: a group, an author, and the
+    /// whole store, at two, three and six times.
+    #[test]
+    fn the_reassembly_budgets_are_two_three_and_six_ceilings() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            REASSEMBLY_GROUP_MAX_BYTES,
+            2 * MAX_LOGICAL_BODY_BYTES,
+            "one group"
+        );
+        assert_eq!(
+            REASSEMBLY_AUTHOR_BUDGET_BYTES,
+            3 * MAX_LOGICAL_BODY_BYTES,
+            "one author"
+        );
+        assert_eq!(
+            REASSEMBLY_TOTAL_BUDGET_BYTES,
+            6 * MAX_LOGICAL_BODY_BYTES,
+            "the whole store"
+        );
+    }
+
+    /// The ceiling of one blob: a ticket that claims more is refused, and the value is part of what a producer promises.
+    #[test]
+    fn a_blob_is_at_most_2_gib() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            MAX_BLOB_BYTES,
+            2 * 1024 * 1024 * 1024,
+            "the blob ceiling is 2 GiB"
+        );
+    }
+
+    /// The store of blobs on disk is `4 GiB` at most.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_blob_store_is_at_most_4_gib() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            super::MAX_BLOB_STORE_BYTES,
+            4 * 1024 * 1024 * 1024,
+            "the blob store ceiling is 4 GiB"
+        );
+    }
+
+    /// An IPC command holds a whole body escaped (twice the ceiling) and its envelope, and a response holds five ceilings: an event carries the
+    /// body twice, each escaped.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_ipc_lines_have_room_for_an_escaped_body_and_for_an_event() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            super::MAX_IPC_COMMAND_BYTES,
+            2 * MAX_LOGICAL_BODY_BYTES + 2 * MAX_MESSAGE_SIZE,
+            "a command is twice the ceiling and two frames"
+        );
+        assert_eq!(
+            super::MAX_IPC_RESPONSE_BYTES,
+            5 * MAX_LOGICAL_BODY_BYTES,
+            "a response is five ceilings"
+        );
+    }
+}
