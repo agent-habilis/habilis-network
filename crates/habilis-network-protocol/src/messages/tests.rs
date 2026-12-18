@@ -3,7 +3,7 @@ use super::{
     MessageId, MessageKind, Nickname, PresenceSubtype, build_msg_bytes,
 };
 use crate::AuthorKey;
-use crate::messages::{MessageError, sole_addressee};
+use crate::messages::{MessageError, sole_addressee, wire_vectors};
 
 use crate::identity;
 fn nick(name: &str) -> Nickname {
@@ -723,10 +723,14 @@ mod prop {
 /// The wire form of a signed message, captured from the code at the base commit with a fixed key
 /// (`SecretKey::from_bytes(&[7; 32])`). A change that moves one byte of it is a wire change.
 // The verified.rs doctests repeat this literal, so a change to it touches both files.
-const SIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"6f65d6bd27ae8cc52b7c8c4466b36ee8313d9cb1dca0408cb12e843391586457d96d4ec301a204e602af1c7c1caa3e5918522df3ad847150e2818da6d67dc105","ext":{}}"#;
+const SIGNED_WIRE: &str = wire_vectors::without_newline(include_str!(
+    "../../wire-vectors/message-v18-signed-app.json"
+));
 
 /// The same message with no `pubkey` and no `sig` key: the canonical pre-signing form.
-const UNSIGNED_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","ext":{}}"#;
+const UNSIGNED_WIRE: &str = wire_vectors::without_newline(include_str!(
+    "../../wire-vectors/message-v18-unsigned-app.json"
+));
 
 /// [`UNSIGNED_WIRE`] with both keys present and empty.
 const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
@@ -735,36 +739,6 @@ const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-00000
 const KEY_ONLY_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
 
 const SIGNED_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
-/// The canonical bytes of [`SIGNED_WIRE`], hex, one line per piece: a 4-byte little-endian length,
-/// then the field.
-const SIGNED_CANONICAL_HEX: &str = concat!(
-    "10000000686162696c69732d6d6573682f6d7367",
-    "0400000031382e30",
-    "2400000030303030303030302d303030302d303030302d303030302d303030303030303030303031",
-    "1e0000007b2274797065223a22617070222c22746167223a226170705f6d7367227d",
-    "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a367779373250397776416473734b6352374239",
-    "09000000616c6963652d626f74",
-    "0800000000f1536500000000",
-    "0d00000068656c6c6f2c20676f6c64656e",
-    "4000000065613461366336336532396335323061626566353530376231333265633566393935343737366165626562653762393234323165656136393134343664323263",
-    "040000006e756c6c",
-    "020000007b7d",
-);
-/// The canonical bytes of [`UNSIGNED_WIRE`]. The `pubkey` field is the empty `00000000`.
-const UNSIGNED_CANONICAL_HEX: &str = concat!(
-    "10000000686162696c69732d6d6573682f6d7367",
-    "0400000031382e30",
-    "2400000030303030303030302d303030302d303030302d303030302d303030303030303030303031",
-    "1e0000007b2274797065223a22617070222c22746167223a226170705f6d7367227d",
-    "3e0000004835473869554a66783555707258466d7053474c544c706a4b55354147686a5164347041616359334e535a367779373250397776416473734b6352374239",
-    "09000000616c6963652d626f74",
-    "0800000000f1536500000000",
-    "0d00000068656c6c6f2c20676f6c64656e",
-    "00000000",
-    "040000006e756c6c",
-    "020000007b7d",
-);
-
 fn hex(bytes: &[u8]) -> String {
     identity::encode_hex(bytes)
 }
@@ -812,16 +786,6 @@ fn a_signed_message_keeps_its_wire_form() {
         "the signed message keeps its wire form"
     );
     assert_eq!(
-        hex(&parsed.canonical_bytes()),
-        SIGNED_CANONICAL_HEX,
-        "the canonical bytes keep their hex form"
-    );
-    assert_eq!(
-        parsed.content_hash().to_string(),
-        "d1f382faf2013c0423de1f53c4511cbbdb7e34c7463398e1bde94c30d3d4a13f",
-        "the content hash keeps its hex form"
-    );
-    assert_eq!(
         hex(parsed.dedup_key().as_bytes()),
         "c7ba26a2ed0d21f0e8913dd8b4456086",
         "the dedup key keeps its hex form"
@@ -848,16 +812,6 @@ fn a_message_with_no_key_fields_parses_as_unsigned() {
         UNSIGNED_WIRE,
         "the unsigned message keeps its wire form"
     );
-    assert_eq!(
-        hex(&parsed.canonical_bytes()),
-        UNSIGNED_CANONICAL_HEX,
-        "the unsigned canonical bytes keep their hex form"
-    );
-    assert_eq!(
-        parsed.content_hash().to_string(),
-        "50e41a4c2af6e577dec747586dd9821af1816d0994e04608b9b1604fd23848e5",
-        "the unsigned content hash keeps its hex form"
-    );
 }
 
 /// Golden: `"pubkey": ""` and `"sig": ""` parse as the unsigned form. The keys do not come back on
@@ -881,8 +835,10 @@ fn empty_key_fields_parse_as_unsigned_and_serialize_without_the_keys() {
         "empty key fields are left out of the wire form"
     );
     assert_eq!(
-        hex(&parsed.canonical_bytes()),
-        UNSIGNED_CANONICAL_HEX,
+        parsed.canonical_bytes(),
+        Message::parse(UNSIGNED_WIRE.as_bytes())
+            .expect("the unsigned literal parses")
+            .canonical_bytes(),
         "empty key fields keep the unsigned canonical form"
     );
 }

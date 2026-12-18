@@ -5,10 +5,13 @@
 //! form fails a row, which prints the text it got, and the author edits the file and names the change in
 //! `WIRE-CHANGES.md`.
 
-use std::{fs, mem};
+use std::{fs, mem, str};
 
-use super::{Channel, Message, MessageId, MessageKind, PresenceSubtype};
+use serde_json::json;
+
+use super::{Channel, Message, MessageId, MessageKind, PresenceSubtype, Shard, ShardGroup};
 use crate::digest::{DigestEntry, DigestPage, DigestRoot};
+use crate::identity::{self, Identity};
 use crate::messages::CorrId;
 use crate::{AuthorKey, ContentHash};
 
@@ -29,6 +32,47 @@ fn key_of_seed(seed: u8) -> AuthorKey {
 
 fn zero_hash() -> ContentHash {
     ContentHash::decode_hex(&"0".repeat(64)).expect("a hash of 64 zeros")
+}
+
+/// The file less its one closing newline, at compile time: the tests that read a fixture as a literal use it.
+pub(super) const fn without_newline(text: &'static str) -> &'static str {
+    let (head, newline) = text.as_bytes().split_at(text.len() - 1);
+    assert!(newline[0] == b'\n', "a fixture ends with one newline");
+    match str::from_utf8(head) {
+        Ok(stripped) => stripped,
+        Err(_) => panic!("a fixture is UTF-8"),
+    }
+}
+
+/// `message` signed with the key of the fixtures, `[7; 32]`: the signature is deterministic.
+fn signed(message: Message) -> Message {
+    message
+        .sign(&Identity::fixed_secret([7; 32]))
+        .into_message()
+}
+
+/// The group of the shards of the fixtures.
+fn group() -> ShardGroup {
+    ShardGroup::parse_uuid("6c0d4f2e-2b1a-4c3d-9e8f-7a6b5c4d3e2f").expect("a canonical UUID")
+}
+
+/// An app frame that is the second of three shards of a body.
+fn shard_frame() -> Message {
+    let mut message = Message::fixture(MessageKind::app_broadcast("app_msg"), "part two");
+    message.shard = Some(Shard::new(group(), 3).index(1));
+    message
+}
+
+/// An app frame whose `ext` has several keys, nested, out of order: the wire and the signed bytes sort them.
+fn ext_frame() -> Message {
+    let mut message = Message::fixture(MessageKind::app_broadcast("app_msg"), "with ext");
+    message.ext = json!({"zeta": 1, "alpha": {"b": 2, "a": [true, null]}, "mid": "x"});
+    message
+}
+
+/// The message that the golden signed fixture holds.
+fn golden_app() -> Message {
+    Message::fixture(MessageKind::app_broadcast("app_msg"), "hello, golden")
 }
 
 /// A presence message of `subtype`.
@@ -221,6 +265,70 @@ const ROWS: &[Row] = &[
         // The body of a link state is a link vector, a string to this layer.
         value: || Message::fixture(MessageKind::LinkState, r#"{"seq":1}"#),
     },
+    Row {
+        file: "message-v18-unsigned-app.json",
+        text: include_str!("../../wire-vectors/message-v18-unsigned-app.json"),
+        value: golden_app,
+    },
+    Row {
+        file: "message-v18-signed-app.json",
+        text: include_str!("../../wire-vectors/message-v18-signed-app.json"),
+        value: || signed(golden_app()),
+    },
+    Row {
+        file: "message-v18-signed-presence.json",
+        text: include_str!("../../wire-vectors/message-v18-signed-presence.json"),
+        value: || signed(presence(PresenceSubtype::Joined)),
+    },
+    Row {
+        file: "message-v18-signed-pong.json",
+        text: include_str!("../../wire-vectors/message-v18-signed-pong.json"),
+        value: || {
+            let probe = MessageId::from("00000000-0000-0000-0000-0000000000bb");
+            let kind = MessageKind::Pong {
+                to: key_of_seed(4),
+                probe,
+            };
+            signed(Message::fixture(kind, ""))
+        },
+    },
+    Row {
+        file: "message-v18-signed-slice-pull.json",
+        text: include_str!("../../wire-vectors/message-v18-signed-slice-pull.json"),
+        value: || {
+            let kind = MessageKind::SlicePull {
+                to: key_of_seed(4),
+                channel: Channel::State,
+                keys: vec![key_of_seed(1), key_of_seed(2)],
+            };
+            signed(Message::fixture(kind, "{}"))
+        },
+    },
+    Row {
+        file: "message-v18-signed-state.json",
+        text: include_str!("../../wire-vectors/message-v18-signed-state.json"),
+        value: || {
+            signed(Message::fixture(
+                MessageKind::State,
+                r#"{"version":2,"value":{"turn":"b"}}"#,
+            ))
+        },
+    },
+    Row {
+        file: "message-v18-shard.json",
+        text: include_str!("../../wire-vectors/message-v18-shard.json"),
+        value: shard_frame,
+    },
+    Row {
+        file: "message-v18-signed-shard.json",
+        text: include_str!("../../wire-vectors/message-v18-signed-shard.json"),
+        value: || signed(shard_frame()),
+    },
+    Row {
+        file: "message-v18-signed-ext.json",
+        text: include_str!("../../wire-vectors/message-v18-signed-ext.json"),
+        value: || signed(ext_frame()),
+    },
 ];
 
 /// The text of a fixture: the file less its one closing newline.
@@ -290,10 +398,155 @@ fn the_folder_and_the_table_name_the_same_files() {
         }
     }
     files.sort();
-    let named = ROWS.iter().map(|row| row.file.to_owned());
-    let mut rows: Vec<String> = named.collect();
+    let mut rows: Vec<String> = Vec::new();
+    for row in ROWS {
+        rows.push(row.file.to_owned());
+    }
+    for canonical in CANONICAL {
+        rows.push(canonical.file.to_owned());
+    }
+    for hash in HASHES {
+        rows.push(hash.file.to_owned());
+    }
     rows.sort();
     assert_eq!(files, rows, "the message fixtures and the rows differ");
+}
+
+/// The signed bytes of a message, as hex: the bytes that a signature and a content hash cover. One for each class of
+/// kind, one with a shard and one with a multi-key `ext`.
+struct Canonical {
+    /// The file of the hex text.
+    file: &'static str,
+    /// The text of the file, with its one closing newline.
+    text: &'static str,
+    /// The file of the row whose message the bytes are of.
+    of: &'static str,
+}
+
+const CANONICAL: &[Canonical] = &[
+    Canonical {
+        file: "message-canonical-v18-unsigned-app.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v18-unsigned-app.hex"),
+        of: "message-v18-unsigned-app.json",
+    },
+    Canonical {
+        file: "message-canonical-v18-signed-app.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v18-signed-app.hex"),
+        of: "message-v18-signed-app.json",
+    },
+    Canonical {
+        file: "message-canonical-v18-signed-presence.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v18-signed-presence.hex"),
+        of: "message-v18-signed-presence.json",
+    },
+    Canonical {
+        file: "message-canonical-v18-signed-pong.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v18-signed-pong.hex"),
+        of: "message-v18-signed-pong.json",
+    },
+    Canonical {
+        file: "message-canonical-v18-signed-slice-pull.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v18-signed-slice-pull.hex"),
+        of: "message-v18-signed-slice-pull.json",
+    },
+    Canonical {
+        file: "message-canonical-v18-signed-state.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v18-signed-state.hex"),
+        of: "message-v18-signed-state.json",
+    },
+    Canonical {
+        file: "message-canonical-v18-signed-shard.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v18-signed-shard.hex"),
+        of: "message-v18-signed-shard.json",
+    },
+    Canonical {
+        file: "message-canonical-v18-signed-ext.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v18-signed-ext.hex"),
+        of: "message-v18-signed-ext.json",
+    },
+];
+
+/// The content hash of a message: the SHA-256 of its signed bytes, as hex.
+struct Hash {
+    file: &'static str,
+    text: &'static str,
+    of: &'static str,
+}
+
+const HASHES: &[Hash] = &[
+    Hash {
+        file: "message-content-hash-v18-unsigned-app.txt",
+        text: include_str!("../../wire-vectors/message-content-hash-v18-unsigned-app.txt"),
+        of: "message-v18-unsigned-app.json",
+    },
+    Hash {
+        file: "message-content-hash-v18-signed-app.txt",
+        text: include_str!("../../wire-vectors/message-content-hash-v18-signed-app.txt"),
+        of: "message-v18-signed-app.json",
+    },
+    Hash {
+        file: "message-content-hash-v18-signed-shard.txt",
+        text: include_str!("../../wire-vectors/message-content-hash-v18-signed-shard.txt"),
+        of: "message-v18-signed-shard.json",
+    },
+    Hash {
+        file: "message-content-hash-v18-signed-ext.txt",
+        text: include_str!("../../wire-vectors/message-content-hash-v18-signed-ext.txt"),
+        of: "message-v18-signed-ext.json",
+    },
+];
+
+/// The row named `file`.
+fn row_of(file: &str) -> &'static Row {
+    ROWS.iter()
+        .find(|row| row.file == file)
+        .unwrap_or_else(|| panic!("{file} names no row"))
+}
+
+/// The message of the row named `file`.
+fn message_of(file: &str) -> Message {
+    (row_of(file).value)()
+}
+
+/// The signed bytes of each message are the hex of its fixture, and the bytes of the parsed wire fixture are the
+/// same: what a relay recomputes from the frame is what the author signed.
+#[test]
+fn the_signed_bytes_of_each_message_are_pinned() {
+    let _guard = ::habilis_network_test_tracing::init();
+    for canonical in CANONICAL {
+        let bytes = message_of(canonical.of).canonical_bytes();
+        let expected = canonical
+            .text
+            .strip_suffix('\n')
+            .unwrap_or_else(|| panic!("{} ends with a newline", canonical.file));
+        assert_eq!(identity::encode_hex(&bytes), expected, "{}", canonical.file);
+        let wire = text_of(row_of(canonical.of));
+        let parsed = Message::parse(wire.as_bytes()).expect("the wire fixture parses");
+        assert_eq!(
+            parsed.canonical_bytes(),
+            bytes,
+            "{}: parsed bytes",
+            canonical.file
+        );
+    }
+}
+
+/// The content hash of each message is the text of its fixture.
+#[test]
+fn the_content_hash_of_each_message_is_pinned() {
+    let _guard = ::habilis_network_test_tracing::init();
+    for hash in HASHES {
+        let expected = hash
+            .text
+            .strip_suffix('\n')
+            .unwrap_or_else(|| panic!("{} ends with a newline", hash.file));
+        assert_eq!(
+            message_of(hash.of).content_hash().to_string(),
+            expected,
+            "{}",
+            hash.file
+        );
+    }
 }
 
 /// The fixture that stands for a kind. A match with no wildcard: a new kind fails to compile until it names its
@@ -341,11 +594,7 @@ fn each_kind_subtype_and_channel_has_its_fixture() {
     for row in ROWS {
         let kind = (row.value)().kind;
         let named = vector_of(&kind);
-        let held = ROWS
-            .iter()
-            .find(|candidate| candidate.file == named)
-            .unwrap_or_else(|| panic!("{named} names no row"));
-        let held_kind = (held.value)().kind;
+        let held_kind = message_of(named).kind;
         assert_eq!(
             mem::discriminant(&held_kind),
             mem::discriminant(&kind),
@@ -365,11 +614,7 @@ fn each_kind_subtype_and_channel_has_its_fixture() {
     }
     for channel in [Channel::State, Channel::Meta] {
         let named = channel_vector_of(channel);
-        let held = ROWS
-            .iter()
-            .find(|candidate| candidate.file == named)
-            .unwrap_or_else(|| panic!("{named} names no row"));
-        let text = text_of(held);
+        let text = text_of(row_of(named));
         assert!(
             text.contains(&format!("\"channel\":\"{}\"", channel.label())),
             "{named} does not name the {} channel",
