@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::iter::Enumerate;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::{fs, future, slice};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{fs, future, process, slice};
 
 use crate::ChunkError;
 use crate::binds_codec::{bind_line, parse_bind_line};
@@ -30,6 +31,9 @@ where
     }
 }
 
+/// The count of writes so far, which names the temp file of each.
+static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
+
 /// Write `bytes` to `path` so a reader sees all of it or none of it.
 ///
 /// Temp file, flush, rename. Rename is atomic within a filesystem, so a crash
@@ -45,15 +49,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("chunk");
-    let temp: PathBuf = parent.join(format!(".{stem}.tmp"));
-    {
+    // A name of its own for each write: two writes of one path must not share a temp file, or one truncates what the
+    // other is writing and renames it short, or finds its temp file renamed away.
+    let write = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
+    let temp: PathBuf = parent.join(format!(".{stem}.{}.{write}.tmp", process::id()));
+    let written = (|| {
         let mut handle =
             fs::File::create(&temp).map_err(store(|| format!("creating {}", temp.display())))?;
         handle.write_all(bytes).map_err(store(|| "write a chunk"))?;
         handle.sync_all().map_err(store(|| "sync a chunk"))?;
+        fs::rename(&temp, path).map_err(store(|| format!("renaming into {}", path.display())))
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    fs::rename(&temp, path).map_err(store(|| format!("renaming into {}", path.display())))?;
-    Ok(())
+    written
 }
 
 /// A store that keeps chunks under one directory.
@@ -240,15 +250,14 @@ impl DiskStore {
     }
 
     fn set_bind_now(&self, file: &FileId, root: Root) -> Result<(), ChunkError> {
-        let snapshot = {
-            let mut binds = self
-                .binds
-                .lock()
-                .map_err(|_| ChunkError::Poisoned("bind"))?;
-            binds.insert(file.key.clone(), (file.size, file.mtime, root));
-            binds.clone()
-        };
-        self.flush_binds(&snapshot)
+        // The flush is under the lock: two binds flush in the order that they were made, so the file never goes back to
+        // an older table.
+        let mut binds = self
+            .binds
+            .lock()
+            .map_err(|_| ChunkError::Poisoned("bind"))?;
+        binds.insert(file.key.clone(), (file.size, file.mtime, root));
+        self.flush_binds(&binds)
     }
 
     fn sweep_except_now(&self, live: &Live) -> u64 {
@@ -327,5 +336,121 @@ impl ChunkStore for DiskStore {
     fn clear(&self, hashes: &[ChunkHash]) -> impl Future<Output = Result<(), ChunkError>> {
         self.clear_now(hashes);
         future::ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::{env, fs, process, thread};
+
+    use super::{DiskStore, load_binds};
+    use crate::{FileId, Root, chunk_hash};
+
+    /// A directory of its own for one test.
+    fn scratch(tag: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "habilis-network-chunks-{tag}-{}-{number}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A chunk whose bytes depend on `seed`, long enough that a write is several system calls.
+    fn chunk(seed: u8) -> Vec<u8> {
+        (0..(1u32 << 17))
+            .map(|at| u8::try_from(at % 251).unwrap_or(0).wrapping_mul(seed | 1))
+            .collect()
+    }
+
+    /// Several threads put one chunk while another reads it: a reader sees the whole chunk or none, never a short file
+    /// under the name that claims to address it.
+    #[test]
+    fn concurrent_puts_of_one_chunk_never_leave_a_torn_file_under_its_hash() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = scratch("torn");
+        let store = DiskStore::open(&dir).expect("a store opens");
+        let bytes = chunk(3);
+        let hash = chunk_hash(&bytes);
+        let done = AtomicBool::new(false);
+        let torn = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+
+        thread::scope(|scope| {
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !done.load(Ordering::Relaxed) {
+                            let read = store.get_now(hash).expect("a read");
+                            if read.is_some_and(|read| chunk_hash(&read) != hash) {
+                                torn.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..12 {
+                            if store.put_now(hash, &bytes).is_err() {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("a writer ends");
+            }
+            done.store(true, Ordering::Relaxed);
+            for reader in readers {
+                reader.join().expect("a reader ends");
+            }
+        });
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            failed.load(Ordering::Relaxed),
+            0,
+            "a put of a chunk that is stored already failed"
+        );
+        assert_eq!(
+            torn.load(Ordering::Relaxed),
+            0,
+            "a reader saw bytes under a hash that they do not address"
+        );
+    }
+
+    /// Several threads bind one file each: every bind is on disk when they are done, whatever the order of their flushes.
+    #[test]
+    fn concurrent_binds_are_all_on_disk_when_they_are_done() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = Root::from_bytes([9; 32]);
+        for round in 0..60 {
+            let dir = scratch("binds");
+            let store = DiskStore::open(&dir).expect("a store opens");
+            thread::scope(|scope| {
+                for number in 0..8 {
+                    let store = &store;
+                    scope.spawn(move || {
+                        let file = FileId::new(format!("file-{number}"), 10, 20);
+                        store.set_bind_now(&file, root).expect("a bind");
+                    });
+                }
+            });
+            let on_disk = load_binds(&dir.join("binds.tsv"));
+            let _ = fs::remove_dir_all(&dir);
+            assert_eq!(
+                on_disk.len(),
+                8,
+                "round {round}: a bind was lost from binds.tsv: {} of 8",
+                on_disk.len()
+            );
+        }
     }
 }
