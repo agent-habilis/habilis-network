@@ -114,3 +114,6 @@ impl fmt::Display for SendFault {
 }
 
 impl error::Error for SendFault {}
+
+#[cfg(kani)]
+mod proofs;
