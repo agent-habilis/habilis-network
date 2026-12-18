@@ -197,10 +197,10 @@ impl<T: Config> PeerProtocol<T> {
         (self.last_received_frame != Frame::NULL).then_some(self.last_received_frame)
     }
 
-    /// How many frames to skip so this peer can catch up; `0` to keep going.
-    pub(crate) fn recommend_skip(&self) -> u32 {
+    /// The skip to take, once: see [`TimeSync::take_skip`].
+    pub(crate) fn take_skip(&mut self) -> u32 {
         if self.state == PeerState::Running {
-            self.time_sync.recommend_skip()
+            self.time_sync.take_skip()
         } else {
             0
         }

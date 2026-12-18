@@ -246,7 +246,6 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
         }
 
         let mut outgoing: Vec<(T::Address, Message<T::Input>)> = Vec::new();
-        let mut skip = 0;
         // Events are collected rather than recorded inline: `record_events`
         // takes `&mut self`, which cannot coexist with the `&mut self.peers`
         // this loop holds.
@@ -259,13 +258,18 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
                     .into_iter()
                     .map(|message| (address.clone(), message)),
             );
-            skip = skip.max(peer.recommend_skip());
             peer_events.push((address, events));
         }
         for (address, events) in peer_events {
             self.record_events(&address, events);
         }
-        self.skip_frames = skip;
+        // A skip is a debt of frames: a recommendation is taken when none is owed, and then it is paid
+        // frame by frame, not set again at the next poll.
+        if self.skip_frames == 0 {
+            for peer in &mut self.peers {
+                self.skip_frames = self.skip_frames.max(peer.take_skip());
+            }
+        }
         for (address, message) in &outgoing {
             self.transport.send_to(message, address);
         }
