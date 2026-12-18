@@ -15,8 +15,8 @@ use crate::util::jitter::Spread;
 use crate::util::tuning;
 
 use super::{
-    AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Refusal, RefusalBackoff, Round,
-    RoundEpoch, Sessions, sampler,
+    AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Preempted, Refusal,
+    RefusalBackoff, RoundEpoch, Sessions, Slot, sampler,
 };
 use tokio::sync::mpsc;
 
@@ -241,7 +241,7 @@ impl SignalAdmission {
         if inner
             .slots
             .get(&peer)
-            .is_some_and(|slot| slot.round.is_some())
+            .is_some_and(|slot| slot.state.is_held())
         {
             return Err(Refusal::InFlight);
         }
@@ -316,14 +316,14 @@ impl SignalAdmission {
     /// the answer that took its place, so that a third round could start beside the answer.
     pub(crate) fn preempt_offer(&self, peer: EndpointId) -> bool {
         let mut inner = self.lock();
-        let Some(slot) = inner
+        let preempted = inner
             .slots
             .get_mut(&peer)
-            .filter(|slot| slot.outgoing && slot.round.is_some())
-        else {
+            .map_or(Preempted::Kept, Slot::preempt_offer);
+        let Preempted::GivenUp(task) = preempted else {
             return false;
         };
-        if let Some(abort) = slot.end_round() {
+        if let Some(abort) = task {
             abort.abort();
         }
         true
@@ -340,7 +340,7 @@ impl SignalAdmission {
         let Some(slot) = inner
             .slots
             .get_mut(&peer)
-            .filter(|slot| slot.round.is_some())
+            .filter(|slot| slot.state.is_held())
         else {
             return false;
         };
@@ -436,7 +436,7 @@ impl SignalAdmission {
         inner.closed = true;
         inner.release_pins();
         for slot in inner.slots.values() {
-            if let Some(Round::Running(abort)) = &slot.round {
+            if let Some(abort) = slot.state.running() {
                 abort.abort();
             }
         }
@@ -447,7 +447,7 @@ impl SignalAdmission {
         self.lock()
             .slots
             .get(&peer)
-            .is_some_and(|slot| slot.round.is_some())
+            .is_some_and(|slot| slot.state.is_held())
     }
 
     /// Whether `peer` is currently on the `WebRTC` refusal cooldown.

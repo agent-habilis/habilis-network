@@ -1,52 +1,77 @@
 //! One slot of the admission table.
 
 use iroh::endpoint::WeakConnectionHandle;
+use std::mem;
+
 use n0_future::task::AbortHandle;
 
-use super::{Round, RoundEpoch};
+use super::{Round, RoundEpoch, RoundState};
 
 /// Everything held under one peer. `Abort` is the handle that cancels the task of a round, and `Conn` is the weak
 /// handle of a connection; each is a parameter so that a proof can build a slot without the handles of the network.
 #[derive(Debug, Clone)]
 pub(crate) struct Slot<Abort = AbortHandle, Conn = WeakConnectionHandle> {
-    /// The signalling round that holds the negotiation slot.
-    pub(crate) round: Option<Round<Abort>>,
+    /// The signalling round that holds the negotiation slot, and the role of this node in it.
+    pub(crate) state: RoundState<Abort>,
     /// Every QUIC connection to the peer, whatever its protocol or path.
     pub(crate) conns: Vec<Conn>,
     /// Which round holds the slot: a guard releases the slot only if its round still does.
     pub(crate) epoch: RoundEpoch,
-    /// The round that holds the slot is an offer of this node, not an answer.
-    pub(crate) outgoing: bool,
+}
+
+/// What an offer of the peer did to the slot.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Preempted<Abort> {
+    /// No offer of this node held the slot: nothing changed.
+    Kept,
+    /// The offer of this node was given up, and the handle of its task if it ran.
+    GivenUp(Option<Abort>),
 }
 
 impl<Abort, Conn> Slot<Abort, Conn> {
     pub(crate) fn new() -> Self {
         Self {
-            round: None,
+            state: RoundState::Free,
             conns: Vec::new(),
             epoch: RoundEpoch::FIRST,
-            outgoing: false,
         }
     }
 
     /// A round takes the slot: it is admitted, and its epoch is the one that its guard names.
     pub(crate) fn begin(&mut self, outgoing: bool) -> RoundEpoch {
-        self.round = Some(Round::Admitted);
+        self.state = if outgoing {
+            RoundState::Offering(Round::Admitted)
+        } else {
+            RoundState::Answering(Round::Admitted)
+        };
         self.epoch = self.epoch.next();
-        self.outgoing = outgoing;
         self.epoch
     }
 
     /// The round is given up: the slot has no round, and the next epoch, so that the guard of the round that
     /// went holds nothing. Gives the handle of its task if it was running, for the caller to cancel.
     pub(crate) fn end_round(&mut self) -> Option<Abort> {
-        let running = match self.round.take() {
-            Some(Round::Running(abort)) => Some(abort),
-            Some(Round::Admitted) | None => None,
+        let running = match mem::replace(&mut self.state, RoundState::Free) {
+            RoundState::Offering(Round::Running(abort))
+            | RoundState::Answering(Round::Running(abort)) => Some(abort),
+            RoundState::Offering(Round::Admitted)
+            | RoundState::Answering(Round::Admitted)
+            | RoundState::Free => None,
         };
         self.epoch = self.epoch.next();
-        self.outgoing = false;
         running
+    }
+
+    /// The peer offers while an offer of this node holds the slot: the offer is given up, so that the
+    /// offer of the peer is answered. Changes nothing when no offer of this node holds the slot (an answer is
+    /// never given up); otherwise it gives the handle of the task of the offer if it ran, for the caller to
+    /// cancel.
+    pub(crate) fn preempt_offer(&mut self) -> Preempted<Abort> {
+        if self.state.is_offering() {
+            Preempted::GivenUp(self.end_round())
+        } else {
+            Preempted::Kept
+        }
     }
 
     /// The guard of the round `epoch` lets go: the slot has no round, only if that round still holds it. Gives
@@ -54,7 +79,7 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     pub(crate) fn release(&mut self, epoch: RoundEpoch) -> bool {
         let holds = self.epoch.holds(epoch);
         if holds {
-            self.round = None;
+            self.state = RoundState::Free;
         }
         holds
     }
@@ -62,12 +87,11 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     /// The task of the round `epoch` is spawned: record it, only if that round still holds a slot that is
     /// claimed. Gives the handle back when it was not recorded, for the caller to cancel.
     pub(crate) fn track(&mut self, epoch: RoundEpoch, abort: Abort) -> Option<Abort> {
-        match self.round.as_mut() {
-            Some(round) if self.epoch.holds(epoch) => {
-                *round = Round::Running(abort);
-                None
-            }
-            Some(_) | None => Some(abort),
+        if self.state.is_held() && self.epoch.holds(epoch) {
+            self.state = mem::replace(&mut self.state, RoundState::Free).with_task(abort);
+            None
+        } else {
+            Some(abort)
         }
     }
 }

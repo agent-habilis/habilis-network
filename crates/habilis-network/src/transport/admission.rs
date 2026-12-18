@@ -65,6 +65,7 @@ mod refusal;
 mod refusal_backoff;
 mod round;
 mod round_epoch;
+mod round_state;
 mod sampler;
 mod sessions;
 mod signal_admission;
@@ -79,9 +80,10 @@ pub(crate) use refusal::Refusal;
 pub(crate) use refusal_backoff::RefusalBackoff;
 pub(crate) use round::Round;
 pub(crate) use round_epoch::RoundEpoch;
+pub(crate) use round_state::RoundState;
 pub(crate) use sessions::Sessions;
 pub use signal_admission::SignalAdmission;
-pub(crate) use slot::Slot;
+pub(crate) use slot::{Preempted, Slot};
 pub(crate) use victims::Victims;
 
 // Host-only: the browser hub is a different type, and these need a tokio
