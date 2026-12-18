@@ -96,7 +96,7 @@ fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
             bytes[..8].copy_from_slice(&index.to_be_bytes());
             DigestEntry::new(
                 AuthorKey::from(bytes),
-                u64::MAX,
+                MAX_SAFE_INTEGER,
                 ContentHash::from([0xaa; 32]),
             )
         })
@@ -3868,8 +3868,8 @@ mod tests {
         Nickname::try_new(&text).expect("a nickname of 1 to 32 characters")
     }
 
-    /// One row of a page with its comma: `["<64 hex>",18446744073709551615,"<64 hex>"],`, 157 bytes.
-    const ROW_WITH_COMMA: usize = 157;
+    /// One row of a page with its comma: `["<64 hex>",9007199254740991,"<64 hex>"],`, 153 bytes.
+    const ROW_WITH_COMMA: usize = 153;
 
     /// A signed `SlicePage` of the worst shape (index 997 of 999, an end key, `state`) is the page probe
     /// plus exactly one row for each row. The frame is built here, independently of the probe, so a probe
@@ -3886,7 +3886,7 @@ mod tests {
                     bytes[..8].copy_from_slice(&index.to_be_bytes());
                     DigestEntry::new(
                         AuthorKey::from(bytes),
-                        u64::MAX,
+                        MAX_SAFE_INTEGER,
                         ContentHash::from([0xaa; 32]),
                     )
                 })
