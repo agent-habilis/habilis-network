@@ -14,14 +14,14 @@ use iroh_base::Signature;
 use n0_future::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
-use crate::admission::{Admission, Standing};
+use crate::admission::Admission;
 use crate::app_id::{AppId, UnderlayId};
 use crate::graph::{Graph, Link};
 use crate::hop_budget::HopBudget;
 use crate::link_metric::LinkMetric;
 use crate::next_hop;
 use crate::next_hop::NextHop;
-use crate::staleness::Staleness;
+use crate::origin_state::{Expiry, OriginState, Sequenced};
 /// How long a vector stays without a newer one, unless the handle says otherwise.
 pub(crate) const DEFAULT_VECTOR_MAX_AGE: Duration = Duration::from_secs(45);
 
@@ -147,12 +147,10 @@ impl LinkVector {
 /// ```
 #[derive(Debug)]
 pub struct Topology {
-    vectors: HashMap<AppId, Held>,
-    /// Origins removed or expired, with the highest `seq` held for each. A vector
-    /// at or below it is refused for one max age, so the last vector of a peer
-    /// that left cannot come back as if new (a late joiner gets it again at its
-    /// next advertisement).
-    tombstones: HashMap<AppId, Tombstone>,
+    /// Every origin that is held or gone. A removed or expired origin is remembered with the highest `seq` held
+    /// for it: a vector at or below it is refused for one max age, so the last vector of a peer that left
+    /// cannot come back as if new (a late joiner gets it again at its next advertisement).
+    origins: HashMap<AppId, OriginState<LinkVector, Instant>>,
     max_age: Duration,
     /// When a vector last refused for its age was reported in the log.
     last_skew_report: Option<Instant>,
@@ -167,18 +165,10 @@ impl Default for Topology {
     }
 }
 
-/// A removed origin's highest `seq`, and when it was removed.
-#[derive(Debug)]
-struct Tombstone {
-    seq: u64,
-    at: Instant,
-}
-
-/// A held vector and when a newer one last arrived for its origin.
-#[derive(Debug)]
-struct Held {
-    vector: LinkVector,
-    received: Instant,
+impl Sequenced for LinkVector {
+    fn seq(&self) -> u64 {
+        self.seq
+    }
 }
 
 impl Topology {
@@ -192,8 +182,7 @@ impl Topology {
     #[must_use]
     pub fn with_max_age(max_age: Duration) -> Self {
         Self {
-            vectors: HashMap::new(),
-            tombstones: HashMap::new(),
+            origins: HashMap::new(),
             max_age,
             last_skew_report: None,
             generation: 0,
@@ -238,15 +227,9 @@ impl Topology {
             return false;
         }
         let behind_ms = wall_ms.saturating_sub(vector.seq);
-        let existing = self.vectors.get(&vector.origin);
-        let gone = self.tombstones.get(&vector.origin);
-        let standing = Standing {
-            seq: existing.map(|held| held.vector.seq),
-            same_content: existing.is_some_and(|held| {
-                held.vector.underlay == vector.underlay && held.vector.links == vector.links
-            }),
-            gone_seq: gone.map(|tombstone| tombstone.seq),
-        };
+        let standing = OriginState::standing(self.origins.get(&vector.origin), |held| {
+            held.underlay == vector.underlay && held.links == vector.links
+        });
         let admission = Admission::of(vector.seq, behind_ms, self.max_age.as_millis(), standing);
         if admission == Admission::TooOld && self.should_report_skew(now) {
             tracing::warn!(
@@ -263,13 +246,12 @@ impl Topology {
         }
         // A vector that only renews the one held (the same address and links, a newer seq) keeps its age
         // fresh and changes no route: the generation stays, and the next hops cached for it stay.
-        self.tombstones.remove(&vector.origin);
         if admission == Admission::Change {
             self.generation += 1;
         }
-        self.vectors.insert(
+        self.origins.insert(
             vector.origin,
-            Held {
+            OriginState::Held {
                 vector,
                 received: now,
             },
@@ -284,17 +266,15 @@ impl Topology {
     }
 
     fn remove_at(&mut self, origin: AppId, now: Instant) -> bool {
-        let Some(held) = self.vectors.remove(&origin) else {
+        let Some(gone) = self
+            .origins
+            .get(&origin)
+            .and_then(|state| state.removed(now))
+        else {
             return false;
         };
         self.generation += 1;
-        self.tombstones.insert(
-            origin,
-            Tombstone {
-                seq: held.vector.seq,
-                at: now,
-            },
-        );
+        self.origins.insert(origin, gone);
         true
     }
 
@@ -304,41 +284,57 @@ impl Topology {
     /// Returns how many vectors were dropped.
     pub fn expire_older_than(&mut self, now: Instant) -> usize {
         let max_age = self.max_age;
-        let stale = self.vectors.iter().filter(|(_, held)| {
-            Staleness::of(now.saturating_duration_since(held.received), max_age) == Staleness::Stale
-        });
-        let expired: Vec<AppId> = stale.map(|(origin, _)| *origin).collect();
-        for origin in &expired {
-            self.remove_at(*origin, now);
+        let mut expired = 0;
+        let mut forgotten: Vec<AppId> = Vec::new();
+        let mut removed: Vec<AppId> = Vec::new();
+        for (origin, state) in &self.origins {
+            let age = now.saturating_duration_since(*state.since());
+            match state.expiry(age, max_age) {
+                Expiry::Keep => {}
+                Expiry::Remove => removed.push(*origin),
+                Expiry::Forget => forgotten.push(*origin),
+            }
         }
-        self.tombstones.retain(|_, gone| {
-            Staleness::of(now.saturating_duration_since(gone.at), max_age) == Staleness::Fresh
-        });
-        expired.len()
+        for origin in &removed {
+            self.remove_at(*origin, now);
+            expired += 1;
+        }
+        for origin in &forgotten {
+            self.origins.remove(origin);
+        }
+        expired
     }
 
     /// Whether a vector of `origin` was held and removed inside the last max age: the peer
     /// left, or its vector expired.
     #[must_use]
     pub fn is_gone(&self, origin: AppId) -> bool {
-        self.tombstones.contains_key(&origin)
+        matches!(self.origins.get(&origin), Some(OriginState::Gone { .. }))
+    }
+
+    /// The vector held for `origin`, if it is held.
+    fn vector_of(&self, origin: &AppId) -> Option<&LinkVector> {
+        self.origins.get(origin).and_then(OriginState::vector)
+    }
+
+    /// Every vector held.
+    fn held(&self) -> impl Iterator<Item = &LinkVector> {
+        self.origins.values().filter_map(OriginState::vector)
     }
 
     /// The underlay address an origin advertised, for dialing a hop through it.
     pub(crate) fn underlay_of(&self, origin: AppId) -> Option<EndpointAddr> {
-        self.vectors
-            .get(&origin)
-            .map(|held| held.vector.underlay.clone())
+        self.vector_of(&origin)
+            .map(|vector| vector.underlay.clone())
     }
 
     /// The application id of the origin whose advertised underlay endpoint is
     /// `underlay_id`, if we hold a vector from it.
     #[must_use]
     pub fn app_id_of(&self, underlay_id: UnderlayId) -> Option<AppId> {
-        self.vectors
-            .iter()
-            .find(|(_, held)| UnderlayId::new(held.vector.underlay.id) == underlay_id)
-            .map(|(origin, _)| *origin)
+        let mut held = self.held();
+        let vector = held.find(|vector| UnderlayId::new(vector.underlay.id) == underlay_id)?;
+        Some(vector.origin)
     }
 
     /// The next hop of a cell at `node` for `dst`, from the vectors that we hold, with the hops that are stuck
@@ -360,7 +356,7 @@ impl Topology {
         // A neighbor with no vector has no underlay address: this node cannot dial it, so it is no candidate
         // until its vector is here.
         let links = graph.links_of(node).iter();
-        let known = links.filter(|(neighbor, _)| self.vectors.contains_key(neighbor));
+        let known = links.filter(|(neighbor, _)| self.vector_of(neighbor).is_some());
         let dialable: Vec<(AppId, LinkMetric)> = known.copied().collect();
         next_hop::next_hop(
             &dialable,
@@ -376,9 +372,7 @@ impl Topology {
     #[must_use]
     pub fn view(&self, self_id: AppId) -> TopologyView {
         let edges: Vec<TopologyEdge> = self
-            .vectors
-            .values()
-            .map(|held| &held.vector)
+            .held()
             .flat_map(|vector| {
                 vector.links.iter().map(move |(to, metric)| TopologyEdge {
                     from: vector.origin.to_string(),
@@ -396,8 +390,7 @@ impl Topology {
     /// The directed, metric-weighted graph assembled from every held vector.
     fn graph(&self) -> Graph {
         let mut graph = Graph::default();
-        for held in self.vectors.values() {
-            let vector = &held.vector;
+        for vector in self.held() {
             for (neighbor, metric) in &vector.links {
                 graph.insert_link(Link {
                     from: vector.origin,
