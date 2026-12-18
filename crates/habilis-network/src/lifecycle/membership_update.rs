@@ -400,6 +400,11 @@ pub(crate) fn apply(update: &MembershipUpdate, key: AuthorKey, state: &mut Event
     }
     if update.returned || update.joined_new {
         state.promote_stored_proof(key);
+        // A key that lapsed lost its known endpoint in the sweep, and keeps its dial hint. Back in
+        // the roster with no new `PeerInfo`, it is re-bridged again (habilis-network#69).
+        if let Some(address) = state.address_of(&key) {
+            state.known_endpoints.insert(address.id);
+        }
         state.apply_pending_seal_key(key, Instant::now());
         state.write_peer_count();
         tracing::debug!(

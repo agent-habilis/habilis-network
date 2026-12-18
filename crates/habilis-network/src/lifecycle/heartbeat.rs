@@ -962,6 +962,42 @@ mod tests {
         );
     }
 
+    /// A key that lapsed loses its known endpoint in the sweep. When it comes back with no new
+    /// `PeerInfo` (its links did not change), the arrival puts its endpoint back, from the dial
+    /// hint that it kept, so `rebridge_known` and the resubscribe dial it again.
+    #[test]
+    fn a_lapsed_key_that_comes_back_is_re_bridged_again() {
+        use crate::lifecycle::membership_update::{MembershipUpdate, apply};
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let long_gone = Instant::now()
+            .checked_sub(QUIET_TTL + Duration::from_secs(60))
+            .expect("the monotonic clock has run past the quiet TTL since boot");
+        let endpoint = iroh::SecretKey::from_bytes(&[15; 32]).public();
+        let key = test_key("swift-cedar");
+        state.quiet_for_test("swift-cedar");
+        state.quiet_since.insert(key, long_gone);
+        state.bind_peer_endpoint(key, nick("swift-cedar"), iroh::EndpointAddr::new(endpoint));
+        state.known_endpoints.insert(endpoint);
+
+        tick_sweep(&mut state, &SilentSink);
+        assert!(
+            !state.known_endpoints.contains(&endpoint),
+            "the sweep drops the endpoint of the lapsed key"
+        );
+
+        let arrival = MembershipUpdate {
+            returned: false,
+            joined_new: true,
+            stale: false,
+        };
+        apply(&arrival, key, &mut state);
+        assert!(
+            state.known_endpoints.contains(&endpoint),
+            "the key that came back is re-bridged again"
+        );
+    }
+
     /// A peer that is silent for more than the quiet TTL and then sends again comes back as an
     /// arrival, and no `PeerInfo` of its own may follow: its links did not change. Its dial hint
     /// must be there when it returns, or a directed frame to it fails until a `PeerInfo` comes.
