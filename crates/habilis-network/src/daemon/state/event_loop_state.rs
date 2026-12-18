@@ -6,10 +6,10 @@ use super::key_of_error::KeysNamed;
 use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
-    BeaconNote, DirectCounts, DirectState, Exposure, HeardBook, IdleCounters, JoinAsk, KeyOfError,
-    Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, QuietBook, Reach,
-    RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit, Syncing,
-    key_of_error, watchdog,
+    BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, IdleCounters,
+    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound,
+    QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit,
+    Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -140,6 +140,14 @@ pub(crate) struct ChannelDocs {
 }
 
 impl ChannelDocs {
+    /// The store of `channel` for this session: its frame overhead, and the page overheads of the session and of the worst session
+    /// of the mesh.
+    fn store(channel: protocol::Channel, frame: usize, overheads: &FrameOverheads) -> SliceStore {
+        SliceStore::new(channel, SliceLimits::default(), frame)
+            .with_page_overhead(overheads.page)
+            .with_worst_page_overhead(overheads.worst_page)
+    }
+
     fn get(&self, channel: protocol::Channel) -> &SliceStore {
         match channel {
             protocol::Channel::State => &self.state,
@@ -392,15 +400,11 @@ impl ChannelDocs {
         self.get(channel).wanted_from(page).collect()
     }
 
-    /// The most pages that a digest of `channel` can have: a store has at most its author cap of keys, and a page lists
-    /// `page_rows` of them, so the digest has `ceil(cap / rows)` pages at most, and one page when it is empty.
+    /// The most pages that a digest of `channel` can have, from any member: a store has at most its author cap of keys, and the
+    /// fewest rows that any session has are those of the longest nickname (the rows of a page depend on the nickname of its
+    /// session), so a digest has `ceil(cap / fewest rows)` pages at most.
     pub(crate) fn max_pages(&self, channel: protocol::Channel) -> usize {
-        let store = self.get(channel);
-        store
-            .limits()
-            .max_authors
-            .div_ceil(store.page_rows())
-            .max(1)
+        self.get(channel).most_pages()
     }
 
     /// The number of keys that one pull of `channel` carries.
@@ -1215,19 +1219,17 @@ impl EventLoopState {
             shard_cache: ShardCache::default(),
             chunks: init.chunks.key(chunk_key),
             docs: ChannelDocs {
-                state: SliceStore::new(
+                state: ChannelDocs::store(
                     protocol::Channel::State,
-                    SliceLimits::default(),
                     init.overheads.state,
+                    &init.overheads,
                 )
-                .with_page_overhead(init.overheads.page)
                 .with_key(state_key),
-                meta: SliceStore::new(
+                meta: ChannelDocs::store(
                     protocol::Channel::Meta,
-                    SliceLimits::default(),
                     init.overheads.meta,
+                    &init.overheads,
                 )
-                .with_page_overhead(init.overheads.page)
                 .with_key(meta_key),
             },
             identity: init.keys.session,
@@ -3483,46 +3485,65 @@ mod slice_surface_tests {
         .with_key(Some(SymmetricKey::from([3u8; 32])))
     }
 
-    /// A digest has at most `ceil(author cap / rows of a page)` pages, which is far under the author cap: a root that claims one page
-    /// more is not one that a store of these limits can make.
+    /// The rows of a page depend on the nickname of its session, so the most pages that a digest has are counted with the
+    /// fewest rows, those of the longest nickname, and not with the rows of this session: an honest holder with a longer nickname
+    /// than ours, at the author cap, makes more pages than our own rows allow, and its root is not impossible.
     #[test]
-    fn the_most_pages_of_a_digest_is_the_author_cap_over_the_rows_of_a_page() {
-        let docs = ChannelDocs {
-            state: keyed_store(Channel::State),
-            meta: keyed_store(Channel::Meta),
-        };
+    fn a_holder_with_a_longer_nickname_at_the_author_cap_is_not_impossible() {
+        let mesh = MeshId::from("test");
+        let ours = Nickname::from("a");
+        let longest = Nickname::from("😀".repeat(32).as_str());
         let cap = SliceLimits::default().max_authors;
+        let store = |nickname: &Nickname| {
+            let limits = SliceLimits::default();
+            let overhead = habilis_network_doc::frame_overhead(Channel::State, &mesh, nickname);
+            let page = habilis_network_doc::page_frame_overhead(&mesh, nickname);
+            SliceStore::new(Channel::State, limits, overhead).with_page_overhead(page)
+        };
+        let holder_rows = store(&longest).page_rows();
+        let our_rows = store(&ours).page_rows();
+        let worst = habilis_network_doc::page_frame_overhead(&mesh, &longest);
+        let docs = ChannelDocs {
+            state: store(&ours).with_worst_page_overhead(worst),
+            meta: store(&ours).with_worst_page_overhead(worst),
+        };
+        let holder_pages = cap.div_ceil(holder_rows);
 
-        for channel in [Channel::State, Channel::Meta] {
-            let rows = docs.pull_rows(channel);
-            let most = docs.max_pages(channel);
-
-            assert_eq!(
-                most,
-                cap.div_ceil(rows),
-                "{channel:?}: the cap over the rows, rounded up"
-            );
-            assert!(
-                most < cap,
-                "{channel:?}: a page lists more than one key, so the bound is under the author cap"
-            );
-            assert_eq!(
-                RootVerdict::of(false, Pages { total: most, most }),
-                RootVerdict::Differs,
-                "{channel:?}: the most pages is a digest that a store can have"
-            );
-            assert_eq!(
-                RootVerdict::of(
-                    false,
-                    Pages {
-                        total: most + 1,
-                        most
-                    }
-                ),
-                RootVerdict::Impossible,
-                "{channel:?}: one page more is not"
-            );
-        }
+        assert!(
+            holder_rows < our_rows,
+            "the longer nickname leaves fewer rows: {holder_rows} against {our_rows}"
+        );
+        assert!(
+            holder_pages > cap.div_ceil(our_rows),
+            "the premise: the holder has more pages than our own rows allow"
+        );
+        let most = docs.max_pages(Channel::State);
+        assert_eq!(
+            RootVerdict::of(
+                false,
+                Pages {
+                    total: holder_pages,
+                    most
+                }
+            ),
+            RootVerdict::Differs,
+            "an honest holder at the cap, with the longest nickname, is read"
+        );
+        assert_eq!(
+            RootVerdict::of(
+                false,
+                Pages {
+                    total: most + 1,
+                    most
+                }
+            ),
+            RootVerdict::Impossible,
+            "one page more than any session can have is not"
+        );
+        assert!(
+            most < cap,
+            "a page lists more than one key, so the bound is under the author cap"
+        );
     }
 
     /// A sealed meta write is stored sealed, and its plain body is the value that was written.

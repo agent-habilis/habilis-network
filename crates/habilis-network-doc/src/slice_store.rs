@@ -446,6 +446,9 @@ pub struct SliceStore {
     frame_overhead: usize,
     /// The bytes of a `SlicePage` frame that its rows do not fill, as `page_frame_overhead` measures them.
     page_overhead: usize,
+    /// The page overhead of the worst session of the mesh: its longest nickname. Another member's rows depend on its own
+    /// nickname, so the most pages that an honest digest has is counted with these rows, the fewest that any session has.
+    worst_page_overhead: usize,
     slices: HashMap<AuthorKey, Slice>,
     buckets: HashMap<AuthorKey, Bucket>,
     /// The gone keys, oldest first, with the time each one left.
@@ -494,6 +497,7 @@ impl SliceStore {
             limits,
             frame_overhead,
             page_overhead: frame_overhead + PAGE_OVERHEAD_UNPROBED,
+            worst_page_overhead: WORST_FRAME_OVERHEAD + PAGE_OVERHEAD_UNPROBED,
             slices: HashMap::new(),
             buckets: HashMap::new(),
             gone: VecDeque::new(),
@@ -507,6 +511,25 @@ impl SliceStore {
     pub fn with_page_overhead(mut self, page_overhead: usize) -> Self {
         self.page_overhead = page_overhead;
         self
+    }
+
+    /// Sets the page overhead of the worst session of the mesh, the one with the longest nickname, as `page_frame_overhead`
+    /// measures it. It bounds the pages of a digest that another member makes.
+    #[must_use]
+    pub fn with_worst_page_overhead(mut self, worst_page_overhead: usize) -> Self {
+        self.worst_page_overhead = worst_page_overhead;
+        self
+    }
+
+    /// The most pages that a digest of this store can have, whoever makes it: a store has at most `max_authors` keys, and the
+    /// rows of a page are the fewest that any session of the mesh has (the rows of the worst page overhead), and at least one
+    /// page, so that a digest of an empty store has one.
+    #[must_use]
+    pub fn most_pages(&self) -> usize {
+        self.limits
+            .max_authors
+            .div_ceil(rows_for(self.worst_page_overhead))
+            .max(1)
     }
 
     /// Sets the channel key of a passworded mesh. `None` keeps the bodies in plain JSON.
