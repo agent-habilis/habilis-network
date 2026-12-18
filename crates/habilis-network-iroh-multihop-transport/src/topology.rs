@@ -67,10 +67,11 @@ pub(crate) const LINK_VECTOR_DOMAIN: &[u8] =
 ///
 /// ```
 /// use habilis_network_iroh_multihop_transport::{AppId, LinkVector};
+/// use habilis_network_util::js_number::JsUint;
 /// use iroh_base::{EndpointAddr, SecretKey};
 ///
 /// let secret = SecretKey::from_bytes(&[1u8; 32]);
-/// let vector = LinkVector::signed(&secret, 1, EndpointAddr::new(secret.public()), Vec::new());
+/// let vector = LinkVector::signed(&secret, JsUint::from(1_u32), EndpointAddr::new(secret.public()), Vec::new());
 /// assert_eq!(vector.origin(), AppId::new(secret.public()));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,10 +160,11 @@ impl LinkVector {
 /// use std::time::Duration;
 ///
 /// use habilis_network_iroh_multihop_transport::{LinkVector, Topology};
+/// use habilis_network_util::js_number::JsUint;
 /// use iroh_base::{EndpointAddr, SecretKey};
 ///
 /// let secret = SecretKey::from_bytes(&[1u8; 32]);
-/// let vector = LinkVector::signed(&secret, 1, EndpointAddr::new(secret.public()), Vec::new());
+/// let vector = LinkVector::signed(&secret, JsUint::from(1_u32), EndpointAddr::new(secret.public()), Vec::new());
 /// let mut topology = Topology::with_max_age(Duration::from_secs(60));
 /// assert!(topology.ingest_at(vector, tokio::time::Instant::now(), 1));
 /// ```
