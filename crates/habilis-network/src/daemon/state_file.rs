@@ -236,15 +236,15 @@ impl StateFile {
         }
     }
 
-    fn try_write(&self, peer_count: usize, ready: bool) -> io::Result<()> {
-        // The state file carries the full mesh id, and whatever the application
-        // published as discovery fields (possibly a bearer token).
-        // It is born 0o600 below, but the enclosing directory must
-        // also be private. `ensure_parent_private` validates the base and fails
-        // closed when the target is under it (the default path, and the plugin's
-        // `--state-file <base>/sessions/...`), and just creates
-        // the parent for an override that points elsewhere.
-        util::ensure_parent_private(self.base.as_deref(), &self.path)?;
+    /// The bytes of the state file: the document with its closing newline, for a daemon with process id `pid`, at `now`. The pid and the
+    /// clock come in, so the bytes are a function of the file and its arguments, and a vector can pin them.
+    fn document(
+        &self,
+        peer_count: usize,
+        ready: bool,
+        pid: u32,
+        now: unix_secs::UnixSecs,
+    ) -> io::Result<Vec<u8>> {
         // The fields of the application go in first, and the fields of the daemon replace them:
         // a discovery key can shadow no key of the daemon, and a key that the daemon does not
         // write (no topic, no owner) is not the application's to write either.
@@ -263,18 +263,28 @@ impl StateFile {
         if let Some(topic) = &self.topic {
             obj.insert("topic".into(), topic.clone().into());
         }
-        obj.insert("pid".into(), process::id().into());
+        obj.insert("pid".into(), pid.into());
         if let Some(owner_pid) = self.owner_pid {
             obj.insert("owner_pid".into(), owner_pid.into());
         }
         obj.insert("ready".into(), ready.into());
         obj.insert("peer_count".into(), peer_count.into());
-        obj.insert(
-            "last_updated".into(),
-            unix_secs::UnixSecs::now().as_secs().into(),
-        );
+        obj.insert("last_updated".into(), now.as_secs().into());
         let mut json = serde_json::to_vec(&obj).map_err(io::Error::other)?;
         json.push(b'\n');
+        Ok(json)
+    }
+
+    fn try_write(&self, peer_count: usize, ready: bool) -> io::Result<()> {
+        // The state file carries the full mesh id, and whatever the application
+        // published as discovery fields (possibly a bearer token).
+        // It is born 0o600 below, but the enclosing directory must
+        // also be private. `ensure_parent_private` validates the base and fails
+        // closed when the target is under it (the default path, and the plugin's
+        // `--state-file <base>/sessions/...`), and just creates
+        // the parent for an override that points elsewhere.
+        util::ensure_parent_private(self.base.as_deref(), &self.path)?;
+        let json = self.document(peer_count, ready, process::id(), unix_secs::UnixSecs::now())?;
 
         // No fsync: statusline is best-effort; kernel buffer-writeback
         // is plenty. Atomic rename still gives readers a consistent view.
@@ -567,6 +577,9 @@ fn tmp_sibling(path: &Path) -> PathBuf {
     file_name.push(format!(".tmp.{}", process::id()));
     path.with_file_name(file_name)
 }
+
+#[cfg(test)]
+mod wire_vectors;
 
 #[cfg(test)]
 mod tests {

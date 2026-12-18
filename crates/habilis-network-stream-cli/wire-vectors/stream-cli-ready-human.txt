@@ -1,0 +1,3 @@
+hash habilis-stream-fixture
+read it with: habilis-network-stream habilis-stream-fixture
+* waiting for a reader
