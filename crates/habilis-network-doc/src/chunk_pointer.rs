@@ -1,6 +1,7 @@
 //! The pointer that stands for a value too large for one slice.
 
 use habilis_network_chunks::Root;
+use habilis_network_util::js_number::JsUint;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,8 +29,8 @@ pub(crate) const CHUNKS_KEY: &str = "$chunks";
 #[must_use]
 pub struct ChunkPointer {
     root: Root,
-    size: u64,
-    units: u64,
+    size: JsUint,
+    units: JsUint,
 }
 
 /// The inner object of the wire form. An unknown key is an error.
@@ -37,14 +38,21 @@ pub struct ChunkPointer {
 #[serde(deny_unknown_fields)]
 struct PointerWire {
     root: String,
-    size: u64,
-    units: u64,
+    size: JsUint,
+    units: JsUint,
 }
 
 impl ChunkPointer {
     /// Makes a pointer to the chunked value with `root`, `size` bytes long and `units` structure units.
+    ///
+    /// The size and the units are at most [`MAX_SAFE_INTEGER`](habilis_network_util::js_number::MAX_SAFE_INTEGER), the largest integer that a JS number holds, so the value of a
+    /// pointer always parses back: a larger number is clamped here, at the writer.
     pub fn new(root: Root, size: u64, units: u64) -> Self {
-        Self { root, size, units }
+        Self {
+            root,
+            size: JsUint::saturating(size),
+            units: JsUint::saturating(units),
+        }
     }
 
     /// Makes a pointer to the chunked value of `bytes` with `root`. The size and the units come from the same bytes,
@@ -64,13 +72,13 @@ impl ChunkPointer {
     /// The size of the value in bytes.
     #[must_use]
     pub fn size(&self) -> u64 {
-        self.size
+        self.size.get()
     }
 
     /// The count of structure units of the value.
     #[must_use]
     pub fn units(&self) -> u64 {
-        self.units
+        self.units.get()
     }
 
     /// The pointer that `value` is, or `None` when `value` is not exactly one pointer.
@@ -82,7 +90,11 @@ impl ChunkPointer {
         }
         let wire: PointerWire = serde_json::from_value(object.get(CHUNKS_KEY)?.clone()).ok()?;
         let root = Root::try_from(wire.root.as_str()).ok()?;
-        Some(Self::new(root, wire.size, wire.units))
+        Some(Self {
+            root,
+            size: wire.size,
+            units: wire.units,
+        })
     }
 
     /// The slice value of the pointer.
@@ -98,6 +110,50 @@ mod tests {
     use serde_json::json;
 
     use super::ChunkPointer;
+
+    /// A size or a count of units above the largest integer that a JS number holds is no pointer, so a peer reads the value of a pointer as a
+    /// number it can name.
+    #[test]
+    fn a_pointer_with_a_size_or_units_above_the_javascript_bound_is_no_pointer() {
+        let hex = Root::from_bytes([9; 32]).to_hex();
+        for (size, units) in [
+            (9_007_199_254_740_992_u64, 1_u64),
+            (1, 9_007_199_254_740_992),
+        ] {
+            let value = json!({"$chunks": {"root": hex, "size": size, "units": units}});
+            assert_eq!(
+                ChunkPointer::parse(&value),
+                None,
+                "a pointer of size {size} and units {units} must not parse"
+            );
+        }
+        let at_bound = json!({"$chunks": {"root": hex, "size": 9_007_199_254_740_991_u64, "units": 9_007_199_254_740_991_u64}});
+        assert!(
+            ChunkPointer::parse(&at_bound).is_some(),
+            "a pointer at the bound parses"
+        );
+    }
+
+    /// A writer never writes above the bound: the constructor clamps, so the value of any pointer parses back.
+    #[test]
+    fn a_pointer_made_above_the_bound_is_clamped_and_its_value_parses_back() {
+        let pointer = ChunkPointer::new(Root::from_bytes([9; 32]), u64::MAX, 9_007_199_254_740_992);
+        assert_eq!(
+            pointer.size(),
+            9_007_199_254_740_991,
+            "the size is the bound"
+        );
+        assert_eq!(
+            pointer.units(),
+            9_007_199_254_740_991,
+            "the units are the bound"
+        );
+        assert_eq!(
+            ChunkPointer::parse(&pointer.to_value()),
+            Some(pointer),
+            "the value of a clamped pointer parses"
+        );
+    }
 
     #[test]
     fn a_pointer_round_trips_through_its_value() {

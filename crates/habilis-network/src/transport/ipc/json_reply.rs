@@ -28,7 +28,8 @@ pub fn json_ok_msg(id: &MessageId, message: &messages::Verified) -> String {
     serde_json::json!({
         "ok": true,
         "id": id,
-        "message": serde_json::to_value(message).expect("Message serialize is infallible"),
+        "message": serde_json::to_value(message)
+            .expect("a verified message has a timestamp that a JSON integer holds exactly: the reader and the writer of a message both refuse one above the bound"),
     })
     .to_string()
 }

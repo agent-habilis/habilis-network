@@ -46,6 +46,7 @@ use crate::util::bounded_queue::BoundedQueue;
 use crate::util::clock::Instant;
 use crate::util::cooldown::Cooldown;
 use crate::util::jitter::{self, JitterFraction, Spread};
+use crate::util::js_number::JsUint;
 use habilis_network_chunks::{Root, chunk_count};
 use habilis_network_doc::{ChunkPointer, SliceError, SliceIngest, SliceLimits, SliceStore};
 use habilis_network_protocol::ContentHash;
@@ -1343,7 +1344,8 @@ impl EventLoopState {
                     member: member_of(key, nick),
                     // Active peers: when they were really heard. A stall forgiveness moves
                     // `last_seen`, not `heard`.
-                    last_seen_secs_ago: heard_at(key).map(secs_since),
+                    last_seen_secs_ago: heard_at(key)
+                        .map(|heard| JsUint::saturating(secs_since(heard))),
                     quiet: false,
                     reach: self.reach_of(key),
                     transport: lane(key),
@@ -1360,7 +1362,7 @@ impl EventLoopState {
                     // peer has no live link, so it is always `Gossip`.
                     last_seen_secs_ago: self
                         .quiet_silence(key, now)
-                        .map(|silence| silence.as_secs()),
+                        .map(|silence| JsUint::saturating(silence.as_secs())),
                     quiet: true,
                     reach: Reach::Gossip,
                     transport: lane(key),
@@ -1368,12 +1370,12 @@ impl EventLoopState {
             }))
             .collect();
         // Most-recently-seen first; unknown recency (no heartbeat yet) sorts last.
-        peers.sort_by_key(|entry| entry.last_seen_secs_ago.unwrap_or(u64::MAX));
+        peers.sort_by_key(|entry| entry.last_seen_secs_ago.map_or(u64::MAX, JsUint::get));
         let own: Option<&Identity> = self.member_identity.as_deref();
         let own_member: Option<AuthorKey> = own.map(Identity::author_key);
         RosterSnapshot {
             peers,
-            count: self.member_count(),
+            count: JsUint::saturating_usize(self.member_count()),
             own_member,
             live: self.live_nicknames().cloned().collect(),
         }
@@ -1981,9 +1983,11 @@ impl EventLoopState {
             .then_some(address)
     }
 
-    /// The dial address of each member of the roster: one for each key that is a peer, quiet or
-    /// lapsed, as [`address_of`](Self::address_of) gives it, and the hint of a nickname that no key
-    /// of the roster uses yet. A nickname is a label that two live keys can share, so a list
+    /// The dial address of each member of the roster: one for each key that is a peer or quiet,
+    /// as [`address_of`](Self::address_of) gives it, and the hint of a nickname that no key of the
+    /// roster uses yet. A lapsed key (quiet past the quiet TTL) keeps its hint for its return, but
+    /// it is not dialed: a peer that is gone for good would be dialed for ever, at an address that
+    /// another program can own by then (habilis-network#69). A nickname is a label that two live keys can share, so a list
     /// by nickname holds one row where the roster holds two members. Two members never share an
     /// endpoint here: a row appears once for each endpoint.
     pub(crate) fn member_addresses(&self) -> Vec<EndpointAddr> {
@@ -1991,6 +1995,18 @@ impl EventLoopState {
         let mut addresses: Vec<EndpointAddr> = self.member_address_stream().collect();
         addresses.retain(|address| seen.insert(address.id));
         addresses
+    }
+
+    /// Whether `endpoint` is the address of a key that lapsed (quiet past the quiet TTL) and is
+    /// neither a peer nor quiet again: a peer that is gone for good, which no path dials.
+    pub(crate) fn lapsed_endpoint(&self, endpoint: EndpointId) -> bool {
+        self.clock_evidence.lapsed_quiet.iter().any(|key| {
+            !self.peers.contains(key)
+                && !self.quiet.contains(key)
+                && self
+                    .address_of(key)
+                    .is_some_and(|address| address.id == endpoint)
+        })
     }
 
     /// The dial address of the member whose endpoint is `endpoint`, if the roster has one. It
@@ -2001,9 +2017,16 @@ impl EventLoopState {
     }
 
     /// The rows of [`Self::member_addresses`] before the removal of repeats: the address of each
-    /// key of the roster, then the hint of each nickname that no key owns yet.
+    /// key that is not lapsed, then the hint of each nickname that no key owns yet.
     fn member_address_stream(&self) -> impl Iterator<Item = EndpointAddr> + '_ {
-        let by_key = self.names.keys().filter_map(|key| self.address_of(key));
+        // A lapsed key that came back is a peer again, and it is dialed.
+        let gone_for_good = |key: &AuthorKey| {
+            self.clock_evidence.lapsed_quiet.contains(key)
+                && !self.peers.contains(key)
+                && !self.quiet.contains(key)
+        };
+        let dialed = self.names.keys().filter(move |key| !gone_for_good(key));
+        let by_key = dialed.filter_map(|key| self.address_of(key));
         let unowned = self
             .peer_endpoints
             .iter()
@@ -3130,7 +3153,7 @@ impl EventLoopState {
             &self.identity.author_key(),
             nickname.as_ref(),
             mesh.as_ref(),
-            run,
+            JsUint::saturating(run),
         ))
     }
 
@@ -3417,7 +3440,7 @@ impl EventLoopState {
             .proofs
             .proof_for(&key, own)
             .filter(|proof| proof.identity == ours)
-            .map(|proof| proof.run);
+            .map(|proof| proof.run.get());
         if let OwnRunGate::Superseded(run) =
             own_run_gate(self.run, self.newest_own_run_seen, proved)
         {
@@ -3435,7 +3458,7 @@ impl EventLoopState {
             .proofs
             .proof_for_admission(key, own)
             .filter(|proof| Some(proof.identity) == ours)
-            .map(|proof| proof.run);
+            .map(|proof| proof.run.get());
         own_run_gate(self.run, self.newest_own_run_seen, proved_run) != OwnRunGate::Refuse
     }
 

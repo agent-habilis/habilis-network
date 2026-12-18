@@ -1801,10 +1801,11 @@ mod peer_count_tests {
         let live_rows = roster.peers.iter().filter(|entry| !entry.quiet).count();
         let quiet_rows = roster.peers.iter().filter(|entry| entry.quiet).count();
         assert_eq!(quiet_rows, 1, "the quiet peer is a row with quiet: true");
+        let roster_count: usize = roster.count.to_usize().unwrap_or(usize::MAX);
         let counts = [
             ("member_count", state.member_count()),
             ("Inspect::PeerCount", peer_count_of(&mut state)),
-            ("roster count", roster.count),
+            ("roster count", roster_count),
             ("non-quiet rows plus this node", live_rows + 1),
             ("live counter", live.load(Ordering::Relaxed)),
         ];

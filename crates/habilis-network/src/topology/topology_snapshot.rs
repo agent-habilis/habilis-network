@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use iroh::EndpointId;
 use serde::Serialize;
 
+use crate::util::js_number::JsUint;
+
 #[cfg(feature = "multihop")]
 use habilis_network_iroh_multihop_transport::{AppId, TopologyView};
 
@@ -19,8 +21,8 @@ use crate::transport::probe::PathKind;
 /// ```no_run
 /// use habilis_network::embed::EventLoopState;
 ///
-/// # fn demo(state: &EventLoopState) -> usize {
-/// state.topology_snapshot().direct_units
+/// # fn demo(state: &EventLoopState) -> u64 {
+/// state.topology_snapshot().direct_units.get()
 /// # }
 /// ```
 #[derive(Debug, Clone, Serialize)]
@@ -29,17 +31,17 @@ pub struct TopologySnapshot {
     /// The endpoint id of this node, in hex, or `None` while the admission table does not know it.
     pub self_id: Option<String>,
     /// The cap on the direct connections of the node.
-    pub max_connections: usize,
+    pub max_connections: JsUint,
     /// The units of the ceiling now: a gossip neighbor, a session and a connection to one peer
     /// are one unit.
-    pub direct_units: usize,
+    pub direct_units: JsUint,
     /// How many units the count is over the ceiling by.
-    pub over_ceiling: usize,
+    pub over_ceiling: JsUint,
     /// The peers that the node holds a connection, a session or a gossip link to, units and extras
     /// together.
-    pub connected_peers: usize,
+    pub connected_peers: JsUint,
     /// The cap on the connected peers in all.
-    pub connected_cap: usize,
+    pub connected_cap: JsUint,
     /// Every peer that the node holds a connection, a session or a gossip link to.
     pub peers: Vec<PeerLink>,
     /// The multihop link-state graph, or `None` when multihop is off.
@@ -77,11 +79,11 @@ impl EventLoopState {
         let self_id: Option<String> = ledger.local.map(|id| id.to_string());
         TopologySnapshot {
             self_id,
-            max_connections: ledger.cap,
-            direct_units: ledger.units,
-            over_ceiling: ledger.over_ceiling,
-            connected_peers: ledger.connections,
-            connected_cap: ledger.total_cap,
+            max_connections: JsUint::saturating_usize(ledger.cap),
+            direct_units: JsUint::saturating_usize(ledger.units),
+            over_ceiling: JsUint::saturating_usize(ledger.over_ceiling),
+            connected_peers: JsUint::saturating_usize(ledger.connections),
+            connected_cap: JsUint::saturating_usize(ledger.total_cap),
             peers,
             graph: self.graph(),
         }
@@ -160,9 +162,9 @@ impl EventLoopState {
             Some(TopologyGraph {
                 self_id: view.self_id,
                 edges,
-                turned_back: counters.turned_back,
-                no_next_hop: counters.no_next_hop,
-                hop_limit: counters.hop_limit,
+                turned_back: JsUint::saturating(counters.turned_back),
+                no_next_hop: JsUint::saturating(counters.no_next_hop),
+                hop_limit: JsUint::saturating(counters.hop_limit),
                 stuck: handle.stuck_hops().map(|hop| hop.to_string()).collect(),
             })
         }
@@ -181,6 +183,7 @@ mod tests {
     use crate::testing::{endpoint_id, fresh_state, nick};
     use crate::topology::{PathLabel, PeerLink};
     use crate::transport::probe::PathKind;
+    use crate::util::js_number::JsUint;
     use crate::util::tuning::MAX_CONNECTIONS;
     #[cfg(feature = "multihop")]
     use habilis_network_iroh_multihop_transport::{
@@ -190,6 +193,55 @@ mod tests {
     use iroh::endpoint::presets;
     #[cfg(feature = "multihop")]
     use iroh::{Endpoint, SecretKey};
+
+    /// The counts of the snapshot and the counters of its graph go to `JavaScript` as plain numbers: above the largest exact
+    /// integer they read as it.
+    #[test]
+    fn the_counts_above_the_largest_javascript_integer_serialize_as_the_bound() {
+        use crate::protocol::js_number::MAX_SAFE_INTEGER;
+        use crate::topology::{TopologyGraph, TopologySnapshot};
+
+        let snapshot = TopologySnapshot {
+            self_id: None,
+            max_connections: JsUint::saturating_usize(usize::MAX),
+            direct_units: JsUint::saturating_usize(usize::MAX),
+            over_ceiling: JsUint::saturating_usize(usize::MAX),
+            connected_peers: JsUint::saturating_usize(usize::MAX),
+            connected_cap: JsUint::saturating_usize(usize::MAX),
+            peers: Vec::new(),
+            graph: Some(TopologyGraph {
+                self_id: "aa".to_owned(),
+                edges: Vec::new(),
+                turned_back: JsUint::saturating(u64::MAX),
+                no_next_hop: JsUint::saturating(u64::MAX),
+                hop_limit: JsUint::saturating(u64::MAX),
+                stuck: Vec::new(),
+            }),
+        };
+
+        let json = serde_json::to_value(&snapshot).expect("a snapshot serializes");
+
+        for field in [
+            "max_connections",
+            "direct_units",
+            "over_ceiling",
+            "connected_peers",
+            "connected_cap",
+        ] {
+            assert_eq!(
+                json[field],
+                serde_json::json!(MAX_SAFE_INTEGER),
+                "{field} saturates at the bound"
+            );
+        }
+        for field in ["turned_back", "no_next_hop", "hop_limit"] {
+            assert_eq!(
+                json["graph"][field],
+                serde_json::json!(MAX_SAFE_INTEGER),
+                "{field} saturates at the bound"
+            );
+        }
+    }
 
     /// The graph of the snapshot carries the three counters of the cells that the node dropped because its table
     /// and the tables around it do not agree, so that an operator reads them where the graph is read.
@@ -213,7 +265,11 @@ mod tests {
             let json: serde_json::Value = serde_json::to_value(&graph).expect("serializes");
 
             assert_eq!(
-                (graph.turned_back, graph.no_next_hop, graph.hop_limit),
+                (
+                    graph.turned_back.get(),
+                    graph.no_next_hop.get(),
+                    graph.hop_limit.get()
+                ),
                 (0, 0, 0),
                 "a node that dropped nothing"
             );
@@ -224,7 +280,11 @@ mod tests {
             );
             let moved = state.topology_snapshot().graph.expect("multihop is on");
             assert_eq!(
-                (moved.turned_back, moved.no_next_hop, moved.hop_limit),
+                (
+                    moved.turned_back.get(),
+                    moved.no_next_hop.get(),
+                    moved.hop_limit.get()
+                ),
                 (0, 1, 0),
                 "the one cell with no next hop is counted as no_next_hop in the snapshot"
             );
@@ -254,14 +314,19 @@ mod tests {
         let snapshot = state.topology_snapshot();
 
         assert_eq!(snapshot.peers.len(), 2, "two peers: {snapshot:?}");
-        assert_eq!(snapshot.direct_units, 2, "two units: {snapshot:?}");
         assert_eq!(
-            snapshot.max_connections, MAX_CONNECTIONS,
+            snapshot.direct_units,
+            JsUint::from(2),
+            "two units: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.max_connections,
+            JsUint::saturating_usize(MAX_CONNECTIONS),
             "the cap is the default"
         );
         assert_eq!(
             snapshot.connected_cap,
-            2 * MAX_CONNECTIONS,
+            JsUint::saturating_usize(2 * MAX_CONNECTIONS),
             "the total cap is twice the cap"
         );
         assert!(snapshot.graph.is_none(), "multihop is off in this state");
@@ -301,12 +366,13 @@ mod tests {
         let snapshot = state.topology_snapshot();
 
         assert_eq!(
-            snapshot.direct_units, MAX_CONNECTIONS,
+            snapshot.direct_units,
+            JsUint::saturating_usize(MAX_CONNECTIONS),
             "the neighbors fill the ceiling: {snapshot:?}"
         );
         assert_eq!(
             snapshot.connected_peers,
-            MAX_CONNECTIONS + 1,
+            JsUint::saturating_usize(MAX_CONNECTIONS + 1),
             "the extra counts toward the total cap: {snapshot:?}"
         );
         let extras = snapshot.peers.iter().filter(|peer| peer.extra);

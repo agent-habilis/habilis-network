@@ -49,6 +49,7 @@ use anyhow::Result;
 use crate::daemon::key_lock::KeyLock;
 use crate::protocol::meshes::MeshName;
 use crate::protocol::{AuthorKey, MeshId, Nickname};
+use crate::util::js_number::JsUint;
 use crate::util::unix_secs;
 
 use crate::util;
@@ -268,8 +269,14 @@ impl StateFile {
             obj.insert("owner_pid".into(), owner_pid.into());
         }
         obj.insert("ready".into(), ready.into());
-        obj.insert("peer_count".into(), peer_count.into());
-        obj.insert("last_updated".into(), now.as_secs().into());
+        // A count that a status line reads as a JSON number: above the largest exact integer it reads as that integer.
+        obj.insert(
+            "peer_count".into(),
+            serde_json::json!(JsUint::saturating_usize(peer_count)),
+        );
+        // A clock past the bound (a date 285 000 years out) reads as the bound: a reader in JavaScript holds the integer exactly.
+        let updated = JsUint::saturating(u64::try_from(now.as_secs()).unwrap_or(0));
+        obj.insert("last_updated".into(), serde_json::json!(updated));
         let mut json = serde_json::to_vec(&obj).map_err(io::Error::other)?;
         json.push(b'\n');
         Ok(json)
@@ -521,7 +528,7 @@ pub fn read_session_entry(path: &Path) -> Option<SessionEntry> {
 ///
 /// # Errors
 /// The file exists but is not valid JSON, or is missing the `ready` /
-/// `last_updated` fields.
+/// `last_updated` fields, or its `last_updated` is above 2^53 - 1 (a count that a script cannot hold exactly).
 ///
 /// # Examples
 ///
@@ -556,13 +563,13 @@ pub fn read_snapshot(path: &Path) -> Result<Option<ReadySnapshot>, StateFileErro
             path: path.to_path_buf(),
             what: "bool field `ready`",
         })?;
-    let last_updated =
-        value["last_updated"]
-            .as_u64()
-            .ok_or_else(|| StateFileError::MissingField {
-                path: path.to_path_buf(),
-                what: "integer field `last_updated`",
-            })?;
+    let seconds: Option<JsUint> = value["last_updated"].as_u64().and_then(JsUint::new);
+    let last_updated = seconds
+        .map(JsUint::get)
+        .ok_or_else(|| StateFileError::MissingField {
+            path: path.to_path_buf(),
+            what: "integer field `last_updated` of at most 2^53 - 1",
+        })?;
     Ok(Some(ReadySnapshot {
         ready,
         last_updated,
@@ -620,6 +627,8 @@ mod tests {
 
     use super::{MeshId, MeshName, Nickname, StateFile};
     use crate::protocol::AuthorKey;
+    use crate::util::js_number::MAX_SAFE_INTEGER;
+    use crate::util::unix_secs::UnixSecs;
 
     fn author() -> AuthorKey {
         AuthorKey::from([0xab; 32])
@@ -1364,6 +1373,55 @@ mod tests {
             identity.nickname.is_none(),
             "a missing file gives an identity with no nickname"
         );
+    }
+
+    /// `last_updated` is a JSON integer that a script holds exactly: the writer stops at 2^53 - 1 for a clock past it, and the reader refuses a
+    /// file whose value is above it, as the daemon record does.
+    #[test]
+    fn last_updated_stops_at_the_bound_when_written_and_is_refused_above_it_when_read() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = unique_path("bound");
+        fs::create_dir_all(path.parent().expect("the test path has a parent"))
+            .expect("the test directory can be created");
+        let state_file = StateFile::new(
+            path.clone(),
+            &MeshId::from("bound"),
+            &Nickname::from("treat-empire"),
+            &name("cool-team"),
+            &author(),
+        );
+        let bound = i64::try_from(MAX_SAFE_INTEGER).expect("the bound is an i64");
+
+        for (secs, written) in [
+            (1_776_720_604, 1_776_720_604),
+            (bound, bound),
+            (bound + 1, bound),
+            (i64::MAX, bound),
+        ] {
+            let document = state_file
+                .document(1, true, 7, UnixSecs::from(secs))
+                .expect("the document is built");
+            let value: serde_json::Value =
+                serde_json::from_slice(&document).expect("the document is JSON");
+            assert_eq!(
+                value["last_updated"].as_i64(),
+                Some(written),
+                "a clock of {secs} is written as {written}"
+            );
+        }
+
+        for (text, accepted) in [
+            (r#"{"ready":true,"last_updated":9007199254740991}"#, true),
+            (r#"{"ready":true,"last_updated":9007199254740992}"#, false),
+        ] {
+            fs::write(&path, text).expect("the state file can be written");
+            assert_eq!(
+                super::read_snapshot(&path).is_ok(),
+                accepted,
+                "{text}: read or refused"
+            );
+        }
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

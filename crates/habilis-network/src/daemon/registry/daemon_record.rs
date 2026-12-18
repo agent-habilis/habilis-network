@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::util::js_number::JsUint;
+
 use super::DaemonState;
 use crate::protocol::{MeshId, Nickname};
 use crate::util::process;
@@ -33,7 +35,7 @@ pub struct DaemonRecord {
     /// The pid of the daemon.
     pub pid: u32,
     /// The start of the daemon process, as [`process::start_of`] gave it.
-    pub start: u64,
+    pub start: JsUint,
     /// The mesh of the daemon.
     pub mesh: MeshId,
     /// The nickname of the daemon on the mesh.
@@ -46,7 +48,7 @@ pub struct DaemonRecord {
 #[derive(Serialize)]
 struct LineOut<'record> {
     pid: u32,
-    start: u64,
+    start: JsUint,
     mesh: &'record str,
     nickname: &'record str,
     state_file: &'record Path,
@@ -56,7 +58,7 @@ struct LineOut<'record> {
 #[derive(Deserialize)]
 struct LineIn {
     pid: u32,
-    start: u64,
+    start: JsUint,
     mesh: String,
     nickname: String,
     state_file: PathBuf,
@@ -65,7 +67,7 @@ struct LineIn {
 impl DaemonRecord {
     pub(in crate::daemon) fn new(
         pid: u32,
-        start: u64,
+        start: JsUint,
         mesh: MeshId,
         nickname: Nickname,
         state_file: PathBuf,
@@ -112,7 +114,7 @@ impl DaemonRecord {
     /// The state of the daemon of this record, given what the system says of its pid.
     fn state_given(&self, now: &ProcessStart) -> DaemonState {
         match now {
-            ProcessStart::Live(start) if *start == self.start => DaemonState::Live,
+            ProcessStart::Live(start) if *start == self.start.get() => DaemonState::Live,
             ProcessStart::Live(_) | ProcessStart::Gone => DaemonState::Gone,
             ProcessStart::Unknown(_) => DaemonState::Unknown,
         }
@@ -129,7 +131,9 @@ mod tests {
     use std::process::{self, Command};
 
     use super::{DaemonRecord, DaemonState};
+    use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+    use crate::util::js_number::JsUint;
     use crate::util::process as system;
     use crate::util::process_start::ProcessStart;
 
@@ -140,6 +144,7 @@ mod tests {
         let mesh = Mesh::try_new(Seed::new([4u8; 32]), name, config).expect("a mesh");
         let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
         let nickname = Nickname::try_new("swift-cedar").expect("a nickname");
+        let start = JsUint::new(start).expect("a start below the bound");
         DaemonRecord::new(pid, start, id, nickname, PathBuf::from("/tmp/state.json"))
     }
 
@@ -189,5 +194,26 @@ mod tests {
         assert_eq!(own, DaemonState::Live, "this process with its own start");
         assert_eq!(reused, DaemonState::Gone, "this pid with another start");
         assert_eq!(reaped, DaemonState::Gone, "the pid of a reaped child");
+    }
+
+    /// The start of a process is an identity, not a counter: a start above the largest integer that `JavaScript` holds exactly can
+    /// not be held (`JsUint`), is read as no record, and is never saturated into the start of another process.
+    #[test]
+    fn a_start_above_the_largest_javascript_integer_reads_as_no_record() {
+        let at_bound = record(7, MAX_SAFE_INTEGER);
+
+        let line = at_bound.to_line().expect("a start at the bound is written");
+        let past = line.replace("9007199254740991", "9007199254740992");
+
+        assert_eq!(
+            DaemonRecord::parse(&line),
+            Some(at_bound),
+            "a start at the bound reads back"
+        );
+        assert_eq!(
+            DaemonRecord::parse(&past),
+            None,
+            "a start above the bound reads as no record"
+        );
     }
 }

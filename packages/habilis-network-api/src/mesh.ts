@@ -10,6 +10,7 @@
 import './dispose.ts'
 import type { BackendSink, MeshBackend, Opener } from './backend.ts'
 import { Fanout } from './fanout.ts'
+import { assertSendablePatch } from './json.ts'
 import { parseRoster, rosterPresence } from './roster.ts'
 import type { Mesh, MeshEvent, Message, Peer, StateDoc } from './types.ts'
 
@@ -123,6 +124,7 @@ export async function openMesh(open: Opener): Promise<Mesh> {
     },
     merge: async (patch) => {
       refuseIfClosed()
+      assertSendablePatch(patch)
       applyState(await backend.stateMerge(JSON.stringify(patch)))
     },
     changes: (signal) => changes.iterate(signal),

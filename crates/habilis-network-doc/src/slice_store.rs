@@ -4,7 +4,7 @@
 //! raises the version of its own slice. The store knows keys and never nicknames.
 //!
 //! A slice is the signed frame of its author. Its body is the JSON object
-//! `{"version": <u64>, "value": <JSON object or null>}`. A `null` value is a tombstone: the
+//! `{"version": <integer up to 2^53 - 1>, "value": <JSON object or null>}`. A `null` value is a tombstone: the
 //! author is gone, and its version is kept until the tombstone TTL ends. Then the key moves to
 //! the gone set, and a slice of that key is refused until the gone TTL ends. On a passworded
 //! mesh the body is sealed with the channel key, and the store opens it before it reads the
@@ -28,6 +28,7 @@ use habilis_network_protocol::{
     SymmetricKey,
 };
 use habilis_network_util::consts::MAX_MESSAGE_SIZE;
+use habilis_network_util::js_number::{JsUint, MAX_SAFE_INTEGER};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -35,7 +36,7 @@ use crate::chunk_pointer::{CHUNKS_KEY, ChunkPointer};
 use crate::pending_slices::{Held, NodePending};
 use crate::slice_value::SliceValue;
 use crate::value_caps::{ValueCaps, ValueSize};
-use crate::{structure, wire};
+use crate::{js_safe, structure, wire};
 use habilis_network_util::moment::Moment;
 
 /// The default time a key stays gone, after a signed goodbye or a replaced run. It must cover
@@ -95,7 +96,7 @@ fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
             bytes[..8].copy_from_slice(&index.to_be_bytes());
             DigestEntry::new(
                 AuthorKey::from(bytes),
-                u64::MAX,
+                MAX_SAFE_INTEGER,
                 ContentHash::from([0xaa; 32]),
             )
         })
@@ -326,6 +327,8 @@ pub enum SliceError {
     Reserved,
     /// The slice is at the last version, so it has no next one.
     VersionExhausted,
+    /// The value holds an integer beyond 2^53 - 1 in magnitude, which a JS number does not hold exactly. Write it as a float or as a string.
+    UnsafeInteger,
 }
 
 impl fmt::Display for SliceError {
@@ -355,6 +358,10 @@ impl fmt::Display for SliceError {
             ),
             Self::Reserved => write!(f, "the value holds the reserved \"$chunks\" key"),
             Self::VersionExhausted => write!(f, "the slice is at its last version"),
+            Self::UnsafeInteger => write!(
+                f,
+                "the value holds an integer beyond 2^53 - 1 in magnitude, which a JS number does not hold exactly: write it as a float or as a string"
+            ),
         }
     }
 }
@@ -479,7 +486,7 @@ struct Bucket {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SliceBody {
-    version: u64,
+    version: JsUint,
     value: Value,
 }
 
@@ -645,8 +652,8 @@ impl SliceStore {
     ///
     /// # Errors
     ///
-    /// [`SliceError::Malformed`] when `value` is not an object, and [`SliceError::Reserved`] when it holds the
-    /// `$chunks` key. The slice keeps its pointer and its last complete value.
+    /// [`SliceError::Malformed`] when `value` is not an object, [`SliceError::UnsafeInteger`] when it holds an integer that a JS number does not hold
+    /// exactly, and [`SliceError::Reserved`] when it holds the `$chunks` key. The slice keeps its pointer and its last complete value.
     pub fn resolve_pointer(
         &mut self,
         key: &AuthorKey,
@@ -658,6 +665,9 @@ impl SliceStore {
         }
         if value.get(CHUNKS_KEY).is_some() {
             return Err(SliceError::Reserved);
+        }
+        if !js_safe::value_is_js_safe(&value) {
+            return Err(SliceError::UnsafeInteger);
         }
         let Some(slice) = self.slices.get_mut(key) else {
             return Ok(false);
@@ -734,6 +744,9 @@ impl SliceStore {
         if !(body.value.is_object() || body.value.is_null()) {
             return Err(SliceError::Malformed);
         }
+        if !js_safe::value_is_js_safe(&body.value) {
+            return Err(SliceError::Malformed);
+        }
         if body.value.get(CHUNKS_KEY).is_none() {
             // A frame fits MAX_MESSAGE_SIZE bytes, which hold fewer units than the unit cap (`MESSAGE_UNITS_BELOW_CAP`),
             // so an inline value is checked by its bytes alone.
@@ -741,7 +754,7 @@ impl SliceStore {
                 bytes: body.value.to_string().len(),
                 units: 0,
             })?;
-            return Ok((body.version, SliceValue::Inline(body.value)));
+            return Ok((body.version.get(), SliceValue::Inline(body.value)));
         }
         if body
             .value
@@ -753,7 +766,7 @@ impl SliceStore {
         let pointer = ChunkPointer::parse(&body.value).ok_or(SliceError::Malformed)?;
         self.check_pointer(pointer)?;
         Ok((
-            body.version,
+            body.version.get(),
             SliceValue::Pointer {
                 pointer,
                 last: None,
@@ -930,6 +943,10 @@ impl SliceStore {
         if value.contains_key(CHUNKS_KEY) {
             return Err(SliceError::Reserved);
         }
+        let value = Value::Object(value);
+        if !js_safe::value_is_js_safe(&value) {
+            return Err(SliceError::UnsafeInteger);
+        }
         let (version, body, _) = self.seal_body(own, pointer.to_value())?;
         if !self.take_token(own, now, self.limits.burst) {
             return Err(SliceError::RateLimited);
@@ -939,7 +956,7 @@ impl SliceStore {
             key: *own,
             version,
             body,
-            resolved: Some(Value::Object(value)),
+            resolved: Some(value),
             paid: true,
         })
     }
@@ -1355,6 +1372,9 @@ impl SliceStore {
         if value.get(CHUNKS_KEY).is_some() {
             return Err(SliceError::Reserved);
         }
+        if !js_safe::value_is_js_safe(&value) {
+            return Err(SliceError::UnsafeInteger);
+        }
         self.seal_body(own, value)
     }
 
@@ -1662,9 +1682,11 @@ fn rows_for(overhead: usize) -> usize {
 }
 
 /// The version after `current`, the version of the slice that a store holds: the first one for no slice, and
-/// none past the last version, where `+ 1` would wrap.
+/// none past the last version, which is the largest [`JsUint`]: a JS number holds no version above it.
 fn next_version(current: Option<u64>) -> Option<u64> {
-    current.unwrap_or(0).checked_add(1)
+    JsUint::saturating(current.unwrap_or(0))
+        .checked_add(1)
+        .map(JsUint::get)
 }
 
 /// Builds page `index` of `total` from the sorted entries of a store. A store lists its entries sorted, and
@@ -1695,6 +1717,7 @@ mod tests {
         Message, MessageBody, Nickname, RelayLadder, Seed, SymmetricKey,
     };
     use habilis_network_util::consts::MAX_MESSAGE_SIZE;
+    use habilis_network_util::js_number::MAX_SAFE_INTEGER;
     use habilis_network_util::tuning;
     use serde_json::{Map, Value, json};
     use std::time::{Duration, Instant};
@@ -1767,13 +1790,44 @@ mod tests {
         store.ingest(frame, false, Instant::now())
     }
 
+    /// The last version is the largest integer that a JS number holds, so a frame above it is malformed and a frame at it applies.
+    #[test]
+    fn a_version_above_the_javascript_bound_is_malformed() {
+        let mut store = store();
+        assert_eq!(
+            apply(
+                &mut store,
+                &frame(key(1), MAX_SAFE_INTEGER + 1, json!({"a": 1}))
+            ),
+            SliceIngest::Refused(SliceError::Malformed),
+            "a version past 2^53 - 1 is refused"
+        );
+        assert_eq!(store.authors(), 0, "and leaves no slice");
+        assert_eq!(
+            apply(&mut store, &frame(key(1), u64::MAX, json!({"a": 1}))),
+            SliceIngest::Refused(SliceError::Malformed),
+            "the end of u64 is refused"
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                &frame(key(1), MAX_SAFE_INTEGER, json!({"a": 1}))
+            ),
+            SliceIngest::Applied,
+            "the bound itself applies"
+        );
+    }
+
     /// A slice at the last version has no next one: a write is refused where `version + 1` would
     /// panic in a debug build and wrap to zero in a release one.
     #[test]
     fn a_write_after_the_last_version_is_refused_and_spends_nothing() {
         let mut store = store();
         assert_eq!(
-            apply(&mut store, &frame(key(1), u64::MAX, json!({"a": 1}))),
+            apply(
+                &mut store,
+                &frame(key(1), MAX_SAFE_INTEGER, json!({"a": 1}))
+            ),
             SliceIngest::Applied,
             "a slice at the last version applies"
         );
@@ -2262,6 +2316,89 @@ mod tests {
             Ok(false),
             "an author with no slice has nothing to resolve"
         );
+    }
+
+    /// A value that holds an integer a JS number does not hold exactly is refused where it is read and where it is written, and a float passes.
+    #[test]
+    fn a_value_with_an_unsafe_integer_is_malformed_at_ingest_and_a_float_applies() {
+        let mut store = store();
+        for text in [
+            r#"{"n":9007199254740992}"#,
+            r#"{"a":[{"n":-9007199254740992}]}"#,
+        ] {
+            let value: Value = serde_json::from_str(text).expect("a JSON object");
+            assert_eq!(
+                apply(&mut store, &frame(key(1), 1, value)),
+                SliceIngest::Refused(SliceError::Malformed),
+                "{text} is malformed"
+            );
+        }
+        assert_eq!(store.authors(), 0, "and nothing is kept");
+        let safe: Value = serde_json::from_str(
+            r#"{"big":1e300,"edge":9007199254740992.0,"max":9007199254740991,"min":-9007199254740991}"#,
+        )
+        .expect("a JSON object");
+        assert_eq!(
+            apply(&mut store, &frame(key(1), 1, safe)),
+            SliceIngest::Applied,
+            "floats of any magnitude and the integers at the bound apply"
+        );
+    }
+
+    #[test]
+    fn a_write_with_an_unsafe_integer_is_refused_and_spends_no_token() {
+        let mut store = small_store(SliceLimits {
+            burst: 1,
+            ..SliceLimits::default()
+        });
+        for text in [
+            r#"{"n":9007199254740992}"#,
+            r#"{"n":18446744073709551615}"#,
+            r#"{"n":-9007199254740992}"#,
+        ] {
+            let value: Value = serde_json::from_str(text).expect("a JSON object");
+            assert_eq!(
+                store
+                    .prepare_local(&key(1), object(value), Instant::now())
+                    .map(|_| ()),
+                Err(SliceError::UnsafeInteger),
+                "{text} is refused to the app"
+            );
+        }
+        assert!(
+            store
+                .prepare_local(
+                    &key(1),
+                    object(json!({"n": 9_007_199_254_740_991_u64})),
+                    Instant::now()
+                )
+                .is_ok(),
+            "the refused writes left the one token, and the bound itself is written"
+        );
+    }
+
+    #[test]
+    fn a_pointer_write_and_a_fetched_value_with_an_unsafe_integer_are_refused() {
+        let mut store = small_store(SliceLimits {
+            burst: 1,
+            ..SliceLimits::default()
+        });
+        let (pointer, value) = pointer_value();
+        let wide = object(json!({"n": 9_007_199_254_740_992_u64}));
+        assert_eq!(
+            store
+                .prepare_pointer(&key(1), pointer, wide, Instant::now())
+                .map(|_| ()),
+            Err(SliceError::UnsafeInteger),
+            "the whole value of a pointer write is checked too"
+        );
+        apply(&mut store, &frame(key(2), 1, value));
+        assert_eq!(
+            store.resolve_pointer(&key(2), pointer, json!({"n": 9_007_199_254_740_992_u64})),
+            Err(SliceError::UnsafeInteger),
+            "a fetched value is checked before it is kept"
+        );
+        assert_eq!(store.unresolved().count(), 1, "the pointer still waits");
     }
 
     #[test]
@@ -3892,7 +4029,7 @@ mod tests {
             )
             .with_page_overhead(page_overhead);
             for index in 0..256 {
-                let body = json!({"version": u64::MAX, "value": {"n": index}});
+                let body = json!({"version": MAX_SAFE_INTEGER, "value": {"n": index}});
                 apply(
                     &mut store,
                     &frame_on(many_key(index), &body.to_string(), channel),
@@ -3918,8 +4055,8 @@ mod tests {
         Nickname::try_new(&text).expect("a nickname of 1 to 32 characters")
     }
 
-    /// One row of a page with its comma: `["<64 hex>",18446744073709551615,"<64 hex>"],`, 157 bytes.
-    const ROW_WITH_COMMA: usize = 157;
+    /// One row of a page with its comma: `["<64 hex>",9007199254740991,"<64 hex>"],`, 153 bytes.
+    const ROW_WITH_COMMA: usize = 153;
 
     /// A signed `SlicePage` of the worst shape (index 997 of 999, an end key, `state`) is the page probe
     /// plus exactly one row for each row. The frame is built here, independently of the probe, so a probe
@@ -3936,7 +4073,7 @@ mod tests {
                     bytes[..8].copy_from_slice(&index.to_be_bytes());
                     DigestEntry::new(
                         AuthorKey::from(bytes),
-                        u64::MAX,
+                        MAX_SAFE_INTEGER,
                         ContentHash::from([0xaa; 32]),
                     )
                 })
@@ -4026,7 +4163,7 @@ mod tests {
                     )
                     .with_page_overhead(page_overhead);
                     for index in 0..256 {
-                        let body = json!({"version": u64::MAX, "value": {"n": index}});
+                        let body = json!({"version": MAX_SAFE_INTEGER, "value": {"n": index}});
                         apply(
                             &mut store,
                             &frame_on(many_key(index), &body.to_string(), channel),
@@ -4116,7 +4253,7 @@ mod tests {
                     )
                     .with_page_overhead(page_overhead);
                     for index in 0..256 {
-                        let body = json!({"version": u64::MAX, "value": {"n": index}});
+                        let body = json!({"version": MAX_SAFE_INTEGER, "value": {"n": index}});
                         let frame = frame_on(many_key(index), &body.to_string(), channel);
                         apply(&mut store, &frame);
                     }

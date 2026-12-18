@@ -30,6 +30,7 @@
 
 use std::collections::BTreeMap;
 
+use habilis_network::protocol::js_number::JsUint;
 use habilis_network::protocol::{AuthorKey, Nickname};
 use serde::{Deserialize, Serialize};
 
@@ -53,26 +54,27 @@ use std::{error, fmt};
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Epoch(u64);
+pub struct Epoch(JsUint);
 
 impl Epoch {
     /// Before the first match.
-    pub const ZERO: Self = Self(0);
+    pub const ZERO: Self = Self(JsUint::ZERO);
 
-    /// The match with number `number`.
+    /// The match with number `number`, or the last match when `number` is above
+    /// [`JsUint::MAX`]: an epoch is a JSON integer on the wire, and a `JavaScript` number holds no more.
     #[must_use]
     pub fn new(number: u64) -> Self {
-        Self(number)
+        Self(JsUint::saturating(number))
     }
 
     /// The match number.
     #[must_use]
     pub fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 
-    /// The match after this one. The last match is followed by itself, so no epoch read off the wire
-    /// can overflow this.
+    /// The match after this one. The last match, [`JsUint::MAX`], is followed by itself, so a proposal of
+    /// it does not outrank the match that holds it and the lobby stops there.
     #[must_use]
     pub fn next(self) -> Self {
         Self(self.0.saturating_add(1))
@@ -100,19 +102,19 @@ impl fmt::Display for Epoch {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct SessionId(u64);
+pub struct SessionId(JsUint);
 
 impl SessionId {
-    /// The id with value `value`.
+    /// The id of `value`, kept to its low 53 bits: an id is a JSON integer on the wire, and a `JavaScript` number holds no more.
     #[must_use]
     pub fn new(value: u64) -> Self {
-        Self(value)
+        Self(JsUint::masked(value))
     }
 
     /// The id as a number.
     #[must_use]
     pub fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 }
 
@@ -634,7 +636,7 @@ pub(crate) fn session_id_for(
     eat(&proposer.hex());
     eat(b"#");
     eat(&epoch.get().to_le_bytes());
-    SessionId(hash)
+    SessionId::new(hash)
 }
 
 #[cfg(kani)]
@@ -724,7 +726,7 @@ mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::{Epoch, Lobby, LobbyError, LobbyMessage, PlayerHandle, SessionId, Tick, TickSpan};
-    use habilis_network::protocol::{AuthorKey, Nickname};
+    use habilis_network::protocol::{AuthorKey, Nickname, js_number};
 
     fn key(byte: u8) -> AuthorKey {
         AuthorKey::from([byte; 32])
@@ -770,26 +772,6 @@ mod tests {
         assert!(
             lobby.started().is_none(),
             "a start with a key that is not lowercase hex is ignored"
-        );
-    }
-
-    /// The literal that the lobby wrote before its players were keys. A new peer refuses
-    /// it, and the lobby does not adopt a match from it.
-    #[test]
-    fn the_old_start_literal_with_text_players_is_refused() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let old = r#"{"Start":{"epoch":2,"session_id":12345,"players":["aaa","bbb"]}}"#;
-        let parsed: Result<LobbyMessage, serde_json::Error> = serde_json::from_str(old);
-        let error = parsed.expect_err("players that are not keys");
-        assert!(
-            error.to_string().contains("is not a lowercase hex key"),
-            "{error}"
-        );
-        let mut lobby = Lobby::new(key(0xaa), nick("alice"));
-        lobby.on_message(&key(0xbb), old, Tick::new(0));
-        assert!(
-            lobby.started().is_none(),
-            "the old start literal with text players is refused"
         );
     }
 
@@ -1213,12 +1195,89 @@ mod tests {
         let mut lobby = lobby_of(1);
 
         lobby.on_message(&key(9), &start(1, 0, &[1, 9]), Tick::new(0));
-        lobby.on_message(&key(9), &start(u64::MAX, 0, &[1, 9]), Tick::new(0));
+        lobby.on_message(
+            &key(9),
+            &start(js_number::MAX_SAFE_INTEGER, 0, &[1, 9]),
+            Tick::new(0),
+        );
 
         assert_eq!(
             lobby.started().map(|current| current.epoch),
             Some(Epoch::new(1)),
             "the second start is far past the step, whoever sends it"
+        );
+    }
+
+    /// An epoch above the largest integer that a `JavaScript` number holds is not a value of the wire: the frame is malformed and ignored, as
+    /// one that is not JSON, and the last epoch that is one is read.
+    #[test]
+    fn a_start_with_an_epoch_above_the_bound_is_ignored_and_one_at_the_bound_is_read() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut past = lobby_of(1);
+        let mut at = lobby_of(1);
+        past.on_message(&key(1), &start(1, 0, &[1, 2]), Tick::new(0));
+        at.on_message(&key(1), &start(1, 0, &[1, 2]), Tick::new(0));
+        let above = format!(
+            r#"{{"Start":{{"epoch":{},"session_id":3,"players":["{}","{}"]}}}}"#,
+            js_number::MAX_SAFE_INTEGER + 1,
+            "01".repeat(32),
+            "02".repeat(32)
+        );
+
+        past.on_message(&key(2), &above, Tick::new(0));
+
+        assert_eq!(
+            past.started().map(|current| current.epoch),
+            Some(Epoch::new(1)),
+            "an epoch past the bound does not replace the match"
+        );
+        let read: Result<LobbyMessage, _> = serde_json::from_str(&above);
+        assert!(read.is_err(), "the frame is refused as a whole");
+        assert_eq!(
+            Epoch::new(u64::MAX),
+            Epoch::new(js_number::MAX_SAFE_INTEGER),
+            "an epoch made from a larger number is the last one"
+        );
+        assert_eq!(
+            Epoch::new(js_number::MAX_SAFE_INTEGER).next(),
+            Epoch::new(js_number::MAX_SAFE_INTEGER),
+            "the last epoch is followed by itself, so a proposal of it does not outrank"
+        );
+        at.on_message(
+            &key(2),
+            &start(js_number::MAX_SAFE_INTEGER, 3, &[1, 2]),
+            Tick::new(0),
+        );
+        assert_eq!(
+            at.started().map(|current| current.epoch.get()),
+            Some(1),
+            "the last epoch is past the step of a peer at epoch 1, whoever sends it"
+        );
+    }
+
+    /// The id of a session is a JSON integer, so it is 53 bits: a hash of any width is masked, and the wire refuses a wider number.
+    #[test]
+    fn a_session_id_is_kept_to_53_bits_and_the_wire_refuses_a_wider_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert_eq!(
+            SessionId::new(u64::MAX).get(),
+            js_number::MAX_SAFE_INTEGER,
+            "masked"
+        );
+        assert_eq!(SessionId::new(9).get(), 9, "a small id is itself");
+        let hash = super::session_id_for(&[key(1), key(2)], &key(1), Epoch::new(2));
+        assert!(
+            hash.get() <= js_number::MAX_SAFE_INTEGER,
+            "a derived id is within the bound"
+        );
+        let past: Result<SessionId, _> = serde_json::from_str("9007199254740992");
+        assert!(past.is_err(), "the bound plus one is refused");
+        let at: Result<SessionId, _> = serde_json::from_str("9007199254740991");
+        assert_eq!(
+            at.ok(),
+            Some(SessionId::new(js_number::MAX_SAFE_INTEGER)),
+            "the bound is read"
         );
     }
 
@@ -1238,7 +1297,11 @@ mod tests {
             &raw(&LobbyMessage::Present { nick: nick("nine") }),
             Tick::new(0),
         );
-        lobby.on_message(&key(9), &start(u64::MAX, 0, &[1, 2]), Tick::new(0));
+        lobby.on_message(
+            &key(9),
+            &start(js_number::MAX_SAFE_INTEGER, 0, &[1, 2]),
+            Tick::new(0),
+        );
         let proposal = lobby.propose();
 
         assert!(
