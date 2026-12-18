@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::rotation::{self, PendingStep};
 use habilis_network_util::log_config;
@@ -24,16 +25,22 @@ use std::fmt::Debug;
 /// to stderr write-through — bounded memory, no file.
 const LOG_BUF_CAP: usize = 1 << 20;
 
+/// The least time between two checks that the path still names the open file. A cleaner of the temp folder deletes a
+/// log whose times are all old, and the sink then writes to a file that no path names. The check costs two `stat`
+/// calls, so it runs once a second at most and not on each line.
+const PATH_CHECK_EVERY: Duration = Duration::from_secs(1);
+
 enum State {
     Pending(Vec<u8>),
     /// Writing to the per-member file. `written`/`max` bound its size:
     /// at the cap the file rotates to `<path>.1` (see [`rotate`]). `max
-    /// == 0` disables rotation.
+    /// == 0` disables rotation. `checked` is the time of the last check that `path` names `file`.
     Attached {
         file: fs::File,
         path: PathBuf,
         written: u64,
         max: u64,
+        checked: Instant,
     },
     Stderr,
 }
@@ -55,6 +62,37 @@ fn rotate(path: &Path, reopen: impl FnOnce(&Path) -> io::Result<fs::File>) -> io
             let _ = fs::rename(&backup, path);
         }
     })
+}
+
+/// Open the log at `path` in its private folder, and make the folder if it is gone. If a squatted or symlinked base is
+/// found, `ensure_parent_private` fails, and the caller does not follow the symlink. A `--log-dir` override outside the
+/// base is not checked. The log is 0600, but a hijacked folder could still swap the file for one that an attacker owns
+/// under a create with truncate.
+fn open_private(path: &Path) -> io::Result<fs::File> {
+    let base = log_config::configured_base();
+    habilis_network_util::ensure_parent_private(base.as_deref(), path)?;
+    open_truncated(path)
+}
+
+/// If `path` no longer names the open file (a cleaner deleted it, or another file took the path), open the log at
+/// `path` again, so that the next lines are on disk. If the open fails, keep the old handle and check again later.
+fn reopen_if_moved(file: &mut fs::File, path: &Path, written: &mut u64) {
+    if names_file(path, file) {
+        return;
+    }
+    if let Ok(reopened) = open_private(path) {
+        *file = reopened;
+        *written = 0;
+    }
+}
+
+fn names_file(path: &Path, file: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    match (fs::metadata(path), file.metadata()) {
+        (Ok(at_path), Ok(open)) => at_path.dev() == open.dev() && at_path.ino() == open.ino(),
+        _ => false,
+    }
 }
 
 fn open_truncated(path: &Path) -> io::Result<fs::File> {
@@ -130,21 +168,8 @@ impl LogSink {
         if !matches!(*state, State::Pending(_)) {
             return;
         }
-        // Validate the private base and create the log dir, failing closed: if a
-        // squatted/symlinked base is detected, `ensure_parent_private` errors and
-        // we fall through to the stderr path below rather than following the
-        // symlink. A `--log-dir` override outside the base is not gated. (The log
-        // is 0600, but a hijacked dir could still swap the file for an
-        // attacker-owned one under create-truncate.)
-        let base = log_config::configured_base();
-        let opened =
-            habilis_network_util::ensure_parent_private(base.as_deref(), &path).and_then(|()| {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let mut options = fs::OpenOptions::new();
-                options.create(true).write(true).truncate(true);
-                options.mode(0o600).open(&path)
-            });
-        match opened {
+        // A failed open falls through to the stderr path below.
+        match open_private(&path) {
             Ok(mut file) => {
                 let mut written = 0u64;
                 if let State::Pending(buffer) = &*state {
@@ -157,6 +182,7 @@ impl LogSink {
                     path,
                     written,
                     max: log_config::log_max_bytes(),
+                    checked: Instant::now(),
                 };
             }
             Err(error) => {
@@ -216,7 +242,12 @@ impl Write for LogSink {
                 path,
                 written,
                 max,
+                checked,
             } => {
+                if checked.elapsed() >= PATH_CHECK_EVERY {
+                    *checked = Instant::now();
+                    reopen_if_moved(file, path, written);
+                }
                 file.write_all(bytes)?;
                 *written += bytes.len() as u64;
                 maybe_rotate(file, path, written, *max);
@@ -251,8 +282,9 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
-    use super::{LogSink, State};
+    use super::{LogSink, PATH_CHECK_EVERY, State};
 
     use std::{env, io, path, process};
     fn failing_reopen(_: &path::Path) -> io::Result<fs::File> {
@@ -346,6 +378,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The macOS cleaner of the temp folder deletes a log whose times are all old. The next check must open the log at its
+    /// path again, or every later line goes to a file that no path names.
+    #[test]
+    fn a_line_after_a_cleaner_deleted_the_log_is_written_to_the_path() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir =
+            env::temp_dir().join(format!("habilis-network-logsink-deleted-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("deleted.log");
+        let file = fs::File::create(&path).expect("open test log");
+        let long_ago = Instant::now()
+            .checked_sub(PATH_CHECK_EVERY)
+            .expect("an instant one check ago");
+        // the sink clones share its state, as in production
+        let state = Arc::new(Mutex::new(State::Attached {
+            file,
+            path: path.clone(),
+            written: 0,
+            max: 0,
+            checked: long_ago,
+        }));
+        let mut sink = LogSink(Arc::clone(&state));
+        sink.write_all(b"before the cleaner\n").expect("write");
+        fs::remove_file(&path).expect("delete the log as the cleaner does");
+        if let State::Attached { checked, .. } = &mut *state.lock().expect("lock the sink state") {
+            *checked = long_ago;
+        }
+
+        sink.write_all(b"after the cleaner\n").expect("write");
+        sink.flush().expect("flush");
+
+        let on_disk = fs::read(&path);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            on_disk.expect("the log is at its path again"),
+            b"after the cleaner\n",
+            "the line after the delete is on disk at the path of the log"
+        );
+    }
+
     #[test]
     fn attached_file_rotates_at_cap() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -362,6 +434,7 @@ mod tests {
             path: path.clone(),
             written: 0,
             max,
+            checked: Instant::now(),
         })));
 
         // Write well past the cap so at least one rotation fires.
