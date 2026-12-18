@@ -1,12 +1,11 @@
-//! A start that fails leaves the termination signals as it found them. A handler that a failed start
-//! registered stays for the rest of the process (tokio does not restore the default action), so an
-//! embedder that goes on after the failure would no longer end on SIGTERM. The chunk store is the
-//! step that can fail after the handlers: it opens before them. The node runs in a child process,
+//! A start that fails on its chunk store leaves the termination signals as it found them. A handler
+//! that a start registered stays for the rest of the process (tokio does not restore the default
+//! action), so an embedder that goes on after the failure would no longer end on SIGTERM. The chunk
+//! store opens before the handlers, so its failure registers none. The node runs in a child process,
 //! because the default action of the signal ends the process.
 
 #![cfg(all(unix, feature = "host"))]
 
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -18,7 +17,7 @@ use habilis_network::embed::{
 use habilis_network::protocol::messages::Authored;
 use habilis_network::protocol::{MeshConfig, MeshName, Nickname};
 use habilis_network::runtime::{SetupKind, SetupParams, run, setup_mesh};
-use habilis_network::util::mesh_runtime_dir;
+use habilis_network::util;
 
 /// The test binary runs this test again, in a process of its own, with the state folder in this
 /// variable.
@@ -94,7 +93,7 @@ fn run_child(dir: &Path) {
             let config = setup_mesh(kind, params)
                 .await
                 .expect("the setup of the mesh");
-            let mesh_dir = mesh_runtime_dir(&base, config.mesh_id().as_str());
+            let mesh_dir = util::mesh_runtime_dir(&base, config.mesh_id().as_str());
             private_dir(&mesh_dir);
             fs::write(mesh_dir.join(format!("{nickname}.chunks")), b"not a folder")
                 .expect("a file in the place of the chunk folder");
@@ -119,6 +118,8 @@ fn run_child(dir: &Path) {
 fn a_start_whose_chunk_store_does_not_open_leaves_sigterm_to_its_default() {
     // For `read_to_string` on the pipe of the child.
     use std::io::Read as _;
+    // For `ExitStatus::signal`, the signal that ended the child.
+    use std::os::unix::process::ExitStatusExt as _;
     if let Some(dir) = env::var_os(CHILD) {
         run_child(&PathBuf::from(dir));
         return;
