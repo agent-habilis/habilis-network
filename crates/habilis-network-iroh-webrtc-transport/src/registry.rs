@@ -387,7 +387,9 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use super::{EndpointId, Registry};
+    use std::collections::HashMap;
+
+    use super::{EndpointId, Registry, Slot, SlotTable};
     fn peer(byte: u8) -> EndpointId {
         iroh_base::SecretKey::from_bytes(&[byte; 32]).public()
     }
@@ -453,6 +455,62 @@ mod tests {
             assert!(rang(&ended).await, "a clear of a live session");
             assert!(!rang(&ended).await, "nothing more left");
         });
+    }
+
+    /// The ids of the live sessions are the ones that were filled: a reservation is not listed, and a detached session leaves the list.
+    #[test]
+    fn the_live_ids_are_the_filled_slots_only() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let registry = probe_registry();
+        let reservation = registry.reserve(peer(1)).expect("reserve");
+        let live = registry.reserve(peer(2)).expect("reserve");
+        live.fulfil(probe().0).expect("slot is ours").commit();
+
+        assert_eq!(
+            registry.live_ids(),
+            [peer(2)],
+            "only the filled slot is listed"
+        );
+
+        assert!(registry.remove(&peer(2)), "the live session is detached");
+        assert!(
+            registry.live_ids().is_empty(),
+            "a detached session is not listed"
+        );
+        drop(reservation);
+    }
+
+    /// A slot is filled by the generation that reserved it and only once: another generation does not fill it, whether it is empty or
+    /// not, and a second fill of the right generation is refused.
+    #[test]
+    fn a_slot_is_filled_only_by_its_generation_and_only_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut table: SlotTable<u8, HashMap<EndpointId, Slot<u8>>> =
+            SlotTable::new(HashMap::new());
+        let key = peer(1);
+        let generation = table.reserve(key).expect("reserve");
+
+        assert!(
+            !table.fulfil(&key, generation + 1, 9),
+            "another generation, empty slot"
+        );
+        assert!(!table.is_live(&key), "the refused fill left the slot empty");
+        assert!(
+            table.fulfil(&key, generation, 1),
+            "the generation that reserved it"
+        );
+        assert!(
+            !table.fulfil(&key, generation, 2),
+            "a second fill of the same generation"
+        );
+        assert!(
+            !table.fulfil(&key, generation + 1, 3),
+            "another generation, filled slot"
+        );
+        assert!(
+            !table.fulfil(&peer(2), generation, 4),
+            "a peer with no slot"
+        );
     }
 
     #[test]

@@ -2030,6 +2030,91 @@ mod tests {
         (pointer, value)
     }
 
+    /// A bucket earns a token for each whole interval that has passed, no token for a part of one, and keeps the part that it has waited: the
+    /// refill instant moves forward by the intervals that were counted.
+    #[test]
+    fn a_bucket_earns_a_token_per_whole_interval_and_keeps_the_part_of_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let limits = SliceLimits::new(3072, Duration::from_secs(10), 256, 3);
+        let mut store = SliceStore::new(Channel::Meta, limits, 0);
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let takes = |held: &mut SliceStore, secs: u64| {
+            held.prepare_local(&key(1), Map::new(), at(secs)).is_ok()
+        };
+        assert!(takes(&mut store, 0), "the first of three tokens");
+        assert!(takes(&mut store, 0), "the second");
+        assert!(takes(&mut store, 0), "the third");
+        assert!(!takes(&mut store, 0), "no fourth token at the same instant");
+        assert!(!takes(&mut store, 5), "half an interval earns no token");
+        assert!(
+            takes(&mut store, 25),
+            "two whole intervals earned two tokens"
+        );
+        assert!(
+            takes(&mut store, 30),
+            "the part of an interval that was waited counts: 5 s more make one"
+        );
+        assert!(takes(&mut store, 30), "one token of the two earned is left");
+        assert!(!takes(&mut store, 30), "and no more");
+    }
+
+    #[test]
+    fn held_keys_lists_the_authors_that_hold_a_slice_and_drops_a_released_one() {
+        let mut store = store();
+        assert_eq!(store.held_keys().count(), 0, "a new store holds no key");
+        apply(&mut store, &frame(key(1), 1, json!({})));
+        apply(&mut store, &frame(key(2), 1, json!({})));
+        let mut keys: Vec<AuthorKey> = store.held_keys().collect();
+        keys.sort_by_key(AuthorKey::hex);
+        assert_eq!(keys, [key(1), key(2)], "both authors are listed");
+        store.release(&key(1));
+        let left: Vec<AuthorKey> = store.held_keys().collect();
+        assert_eq!(left, [key(2)], "a released author is not listed");
+    }
+
+    #[test]
+    fn pointers_lists_the_pointers_that_the_store_holds() {
+        let mut store = store();
+        let (pointer, value) = pointer_value();
+        assert_eq!(store.pointers().count(), 0, "a new store holds no pointer");
+        apply(&mut store, &frame(key(1), 1, value));
+        apply(&mut store, &frame(key(2), 1, json!({"inline": true})));
+        let listed: Vec<ChunkPointer> = store.pointers().copied().collect();
+        assert_eq!(listed, [pointer], "only the pointer slice is listed");
+    }
+
+    /// A frame of exactly the slice cap is taken, and one byte more is refused: the cap is a size that fits, not one that is reached.
+    #[test]
+    fn a_frame_of_exactly_the_slice_cap_is_taken_and_one_byte_more_is_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let sample = frame(key(1), 1, json!({"a": 1}));
+        let size = sample.serialize().expect("a frame serializes").len();
+        let at_cap = SliceLimits {
+            slice_bytes: size,
+            ..SliceLimits::default()
+        };
+        let mut store = small_store(at_cap);
+        assert_eq!(
+            apply(&mut store, &sample),
+            SliceIngest::Applied,
+            "a frame of exactly the cap is taken"
+        );
+        let under_cap = SliceLimits {
+            slice_bytes: size - 1,
+            ..SliceLimits::default()
+        };
+        let mut tight = small_store(under_cap);
+        assert_eq!(
+            apply(&mut tight, &sample),
+            SliceIngest::Refused(SliceError::TooLarge {
+                bytes: size,
+                limit: size - 1
+            }),
+            "a frame one byte over the cap is refused"
+        );
+    }
+
     #[test]
     fn ingest_applies_a_pointer_slice_and_keeps_the_pointer() {
         let mut store = store();

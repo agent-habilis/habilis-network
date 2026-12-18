@@ -105,3 +105,55 @@ where
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::Bijection;
+
+    /// Pairing a pair that already holds changes nothing, and the right keys are those that have a partner.
+    #[test]
+    fn pairing_the_same_pair_again_keeps_both_sides() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut pairs: Bijection<u8, u8> = Bijection::default();
+        pairs.pair(1, 10);
+        pairs.pair(1, 10);
+        assert_eq!(
+            pairs.right_of(&1),
+            Some(10),
+            "the left key keeps its partner"
+        );
+        assert_eq!(
+            pairs.left_of(&10),
+            Some(1),
+            "the right key keeps its partner"
+        );
+        let rights: Vec<u8> = pairs.rights().collect();
+        assert_eq!(rights, [10], "the right keys are those that have a partner");
+    }
+
+    /// A new pair displaces the old pair of either key, on both sides.
+    #[test]
+    fn a_new_pair_displaces_the_old_pair_of_either_key() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut pairs: Bijection<u8, u8> = Bijection::default();
+        pairs.pair(1, 10);
+        pairs.pair(2, 10);
+        assert_eq!(
+            pairs.right_of(&1),
+            None,
+            "the left key that held 10 loses it"
+        );
+        assert_eq!(
+            pairs.left_of(&10),
+            Some(2),
+            "10 belongs to the new left key"
+        );
+        pairs.pair(2, 20);
+        assert_eq!(
+            pairs.left_of(&10),
+            None,
+            "the right key that 2 held loses its partner"
+        );
+        assert_eq!(pairs.right_of(&2), Some(20), "2 holds its new partner");
+    }
+}

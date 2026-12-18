@@ -63,6 +63,12 @@ impl PassLedger {
         }
     }
 
+    /// The passes that are open.
+    #[cfg(test)]
+    pub(crate) fn open_passes(&self) -> usize {
+        self.open.lock().expect("the ledger lock").taken.len()
+    }
+
     /// The pass ends: the ledger stops noting for it.
     pub(crate) fn finish(&self, id: u64) {
         let mut passes = self.open.lock().expect("the ledger lock");

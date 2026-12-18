@@ -38,3 +38,42 @@ impl IntoIterator for ProtocolSet {
         self.0.into_iter()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future;
+
+    use iroh::endpoint::Connection;
+    use iroh::protocol::{AcceptError, ProtocolHandler};
+
+    use super::ProtocolSet;
+
+    /// A handler that accepts nothing, for a set to hold.
+    #[derive(Debug)]
+    struct Idle;
+
+    impl ProtocolHandler for Idle {
+        fn accept(
+            &self,
+            _connection: Connection,
+        ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+            future::ready(Ok(()))
+        }
+    }
+
+    /// A set iterates the protocols that were added to it, each with its ALPN, in the order they were added.
+    #[test]
+    fn a_set_iterates_the_protocols_it_was_given_in_order() {
+        let first = ProtocolSet::default().protocol(b"a/1".to_vec(), Idle);
+        let set = first.protocol(b"b/1".to_vec(), Idle);
+        let mut alpns: Vec<Vec<u8>> = Vec::new();
+        for (alpn, _handler) in set {
+            alpns.push(alpn);
+        }
+        assert_eq!(
+            alpns,
+            [b"a/1".to_vec(), b"b/1".to_vec()],
+            "the set lost or reordered a protocol"
+        );
+    }
+}

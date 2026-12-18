@@ -243,3 +243,33 @@ impl ChunkStore for InMemoryStore {
         future::ready(self.clear_now(hashes))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use super::InMemoryStore;
+    use crate::{ChunkStore, chunk_hash};
+
+    #[test]
+    fn two_chunks_with_the_same_content_count_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let store = InMemoryStore::default();
+        assert_eq!(store.stored_chunks(), 0, "an empty store holds no chunk");
+
+        for bytes in [b"one".as_slice(), b"two".as_slice(), b"one".as_slice()] {
+            let mut put = Box::pin(store.put(chunk_hash(bytes), bytes));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(put.as_mut().poll(&mut context), Poll::Ready(Ok(()))),
+                "the in-memory put is ready"
+            );
+        }
+
+        assert_eq!(
+            store.stored_chunks(),
+            2,
+            "distinct contents count, a repeat does not"
+        );
+    }
+}

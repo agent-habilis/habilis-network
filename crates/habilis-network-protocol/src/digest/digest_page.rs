@@ -371,6 +371,38 @@ mod tests {
         );
     }
 
+    /// A page says where it is in the digest: its place and the number of pages, which a page of the middle tells from
+    /// the first and the last.
+    #[test]
+    fn a_page_reports_its_place_and_the_number_of_pages() {
+        let rows = vec![entry(1), entry(2), entry(3), entry(4)];
+        for index in 0..4 {
+            let page = DigestPage::build(&rows, 1, index, 4).expect("a page of one row");
+            assert_eq!(page.index(), index, "the place of page {index}");
+            assert_eq!(page.total(), 4, "four pages of one row");
+            assert_eq!(
+                page.entries(),
+                &rows[index..=index],
+                "the one row of page {index}"
+            );
+        }
+    }
+
+    /// A page covers its first key and not its end key, nothing before the first and nothing from the end on; the last
+    /// page runs to the end of the key space.
+    #[test]
+    fn a_page_covers_from_its_first_key_up_to_its_end_key() {
+        let rows = vec![entry(1), entry(2), entry(3)];
+        let middle = DigestPage::build(&rows, 1, 1, 3).expect("the middle page");
+        assert!(!middle.covers(&key(1)), "before the first key");
+        assert!(middle.covers(&key(2)), "the first key");
+        assert!(!middle.covers(&key(3)), "the end key is the next page's");
+
+        let last = DigestPage::build(&rows, 1, 2, 3).expect("the last page");
+        assert!(last.covers(&key(3)), "the first key of the last page");
+        assert!(last.covers(&key(255)), "the last page has no end");
+    }
+
     /// A page that `build` returns is a page its own wire parser accepts.
     #[test]
     fn a_built_page_survives_the_wire_round_trip() {

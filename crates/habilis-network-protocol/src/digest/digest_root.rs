@@ -98,6 +98,14 @@ mod tests {
     }
 
     #[test]
+    fn a_digest_root_keeps_its_hash_and_its_number_of_pages() {
+        let hash = ContentHash::of(b"root");
+        let root = DigestRoot::new(hash, 5).expect("a root with five pages");
+        assert_eq!(root.root(), hash, "the hash");
+        assert_eq!(root.total(), 5, "the number of pages");
+    }
+
+    #[test]
     fn a_digest_root_with_zero_pages_is_refused() {
         let refused = DigestRoot::new(ContentHash::of(b"root"), 0);
         assert!(

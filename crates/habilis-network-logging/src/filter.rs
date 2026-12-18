@@ -53,6 +53,7 @@ fn default_directives(release: bool, consumer_pins: &str) -> String {
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use std::cell::RefCell;
+    use std::env;
 
     use tracing::{Event, Subscriber, subscriber};
     use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -100,6 +101,46 @@ mod tests {
             seen,
             ["n0_mainline::actor::socket", "habilis_network::lookup"],
             "the release default must drop the bootstrap error of n0_mainline::core, and only it"
+        );
+    }
+
+    /// The consumer pins come last, after a comma, and an empty list adds no comma: a trailing comma would be an empty directive.
+    #[test]
+    fn the_consumer_pins_follow_the_subsystems_after_one_comma() {
+        let without = super::default_directives(false, "");
+        let with = super::default_directives(false, "x=debug");
+
+        assert!(
+            !without.ends_with(','),
+            "no pins, no trailing comma: {without}"
+        );
+        assert_eq!(
+            with,
+            format!("{without},x=debug"),
+            "the pins follow after one comma"
+        );
+    }
+
+    /// With no `RUST_LOG`, a debug build logs the info of a target that is not pinned, as the directives of a debug profile say,
+    /// and not at the `error` of a release. The pins raise their own targets in both, so only a target of nobody's shows the base.
+    #[test]
+    fn a_debug_build_filters_at_info_unless_the_environment_says_otherwise() {
+        if env::var_os("RUST_LOG").is_some() {
+            return;
+        }
+        SEEN.with_borrow_mut(Vec::clear);
+        let stack = tracing_subscriber::registry()
+            .with(super::log_filter(""))
+            .with(Targets);
+
+        subscriber::with_default(stack, || {
+            tracing::info!(target: "some::other::crate", "an info of a target that no pin names");
+        });
+
+        assert_eq!(
+            SEEN.take(),
+            ["some::other::crate"],
+            "a debug build must not take the release base"
         );
     }
 
