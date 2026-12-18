@@ -67,4 +67,8 @@ exclude_re = [
     "replace configured_base -> Option<PathBuf> with",
     # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
     "replace log_raw -> bool with",
+    # reason: equivalent: the nibbles are shifted apart, so their bits are disjoint and `|` and `^` combine them the same (chunk_hash.rs decode_hex).
+    "chunk_hash.rs:\\d+:\\d+: replace \\| with \\^ in decode_hex",
+    # reason: equivalent: the flag constants are distinct single bits, so `|` and `^` build the same mask (stream hash/mod.rs KNOWN_FLAGS).
+    "habilis-network-stream/src/hash/mod.rs:\\d+:\\d+: replace \\| with \\^",
 ]
