@@ -4,7 +4,7 @@
 //! raises the version of its own slice. The store knows keys and never nicknames.
 //!
 //! A slice is the signed frame of its author. Its body is the JSON object
-//! `{"version": <u64>, "value": <JSON object or null>}`. A `null` value is a tombstone: the
+//! `{"version": <integer up to 2^53 - 1>, "value": <JSON object or null>}`. A `null` value is a tombstone: the
 //! author is gone, and its version is kept until the tombstone TTL ends. Then the key moves to
 //! the gone set, and a slice of that key is refused until the gone TTL ends. On a passworded
 //! mesh the body is sealed with the channel key, and the store opens it before it reads the
@@ -22,6 +22,7 @@ use habilis_network_util::clock::Instant;
 use habilis_network_util::tuning;
 
 use habilis_network_protocol::digest::{DigestEntry, DigestPage, DigestRoot, PAGE_ROW, page_hash};
+use habilis_network_protocol::js_int::{self, MAX_SAFE_INTEGER};
 use habilis_network_protocol::messages::Verified;
 use habilis_network_protocol::{
     AuthorKey, Channel, ContentHash, Identity, MeshId, Message, MessageBody, MessageKind, Nickname,
@@ -479,6 +480,7 @@ struct Bucket {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SliceBody {
+    #[serde(with = "js_int::bounded_u64")]
     version: u64,
     value: Value,
 }
@@ -1662,9 +1664,10 @@ fn rows_for(overhead: usize) -> usize {
 }
 
 /// The version after `current`, the version of the slice that a store holds: the first one for no slice, and
-/// none past the last version, where `+ 1` would wrap.
+/// none past the last version, which is [`MAX_SAFE_INTEGER`]: a JS number holds no version above it.
 fn next_version(current: Option<u64>) -> Option<u64> {
-    current.unwrap_or(0).checked_add(1)
+    let next = current.unwrap_or(0).checked_add(1)?;
+    (next <= MAX_SAFE_INTEGER).then_some(next)
 }
 
 /// Builds page `index` of `total` from the sorted entries of a store. A store lists its entries sorted, and
@@ -1689,6 +1692,7 @@ mod tests {
     use crate::ChunkPointer;
     use habilis_network_chunks::Root;
     use habilis_network_protocol::digest::{DigestEntry, DigestPage};
+    use habilis_network_protocol::js_int::MAX_SAFE_INTEGER;
     use habilis_network_protocol::messages::{MessageError, Verified};
     use habilis_network_protocol::{
         AuthorKey, Channel, ContentHash, Identity, Lookup, Mesh, MeshConfig, MeshId, MeshName,
@@ -1767,13 +1771,44 @@ mod tests {
         store.ingest(frame, false, Instant::now())
     }
 
+    /// The last version is the largest integer that a JS number holds, so a frame above it is malformed and a frame at it applies.
+    #[test]
+    fn a_version_above_the_javascript_bound_is_malformed() {
+        let mut store = store();
+        assert_eq!(
+            apply(
+                &mut store,
+                &frame(key(1), MAX_SAFE_INTEGER + 1, json!({"a": 1}))
+            ),
+            SliceIngest::Refused(SliceError::Malformed),
+            "a version past 2^53 - 1 is refused"
+        );
+        assert_eq!(store.authors(), 0, "and leaves no slice");
+        assert_eq!(
+            apply(&mut store, &frame(key(1), u64::MAX, json!({"a": 1}))),
+            SliceIngest::Refused(SliceError::Malformed),
+            "the end of u64 is refused"
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                &frame(key(1), MAX_SAFE_INTEGER, json!({"a": 1}))
+            ),
+            SliceIngest::Applied,
+            "the bound itself applies"
+        );
+    }
+
     /// A slice at the last version has no next one: a write is refused where `version + 1` would
     /// panic in a debug build and wrap to zero in a release one.
     #[test]
     fn a_write_after_the_last_version_is_refused_and_spends_nothing() {
         let mut store = store();
         assert_eq!(
-            apply(&mut store, &frame(key(1), u64::MAX, json!({"a": 1}))),
+            apply(
+                &mut store,
+                &frame(key(1), MAX_SAFE_INTEGER, json!({"a": 1}))
+            ),
             SliceIngest::Applied,
             "a slice at the last version applies"
         );
@@ -3807,7 +3842,7 @@ mod tests {
             )
             .with_page_overhead(page_overhead);
             for index in 0..256 {
-                let body = json!({"version": u64::MAX, "value": {"n": index}});
+                let body = json!({"version": MAX_SAFE_INTEGER, "value": {"n": index}});
                 apply(
                     &mut store,
                     &frame_on(many_key(index), &body.to_string(), channel),
@@ -3941,7 +3976,7 @@ mod tests {
                     )
                     .with_page_overhead(page_overhead);
                     for index in 0..256 {
-                        let body = json!({"version": u64::MAX, "value": {"n": index}});
+                        let body = json!({"version": MAX_SAFE_INTEGER, "value": {"n": index}});
                         apply(
                             &mut store,
                             &frame_on(many_key(index), &body.to_string(), channel),
@@ -4031,7 +4066,7 @@ mod tests {
                     )
                     .with_page_overhead(page_overhead);
                     for index in 0..256 {
-                        let body = json!({"version": u64::MAX, "value": {"n": index}});
+                        let body = json!({"version": MAX_SAFE_INTEGER, "value": {"n": index}});
                         let frame = frame_on(many_key(index), &body.to_string(), channel);
                         apply(&mut store, &frame);
                     }
