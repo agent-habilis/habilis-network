@@ -106,3 +106,84 @@ mod tests {
         assert_eq!(super::structure_units(b""), 0, "no byte can hold a unit");
     }
 }
+
+/// The unit counter as a fuzz target: the cap that bounds the memory of a value, for any bytes.
+#[cfg(test)]
+mod fuzz {
+    use serde_json::Value;
+
+    use super as structure;
+
+    /// The units of a parsed value, by a walk of the tree and not a scan of the text: a container is one unit, and each entry after the first is one
+    /// more (the comma that separates it).
+    fn walked(value: &Value) -> usize {
+        match value {
+            Value::Array(items) => {
+                let mut units = 1 + items.len().saturating_sub(1);
+                for item in items {
+                    units += walked(item);
+                }
+                units
+            }
+            Value::Object(entries) => {
+                let mut units = 1 + entries.len().saturating_sub(1);
+                for entry in entries.values() {
+                    units += walked(entry);
+                }
+                units
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 0,
+        }
+    }
+
+    /// The property of the unit counter, for any bytes.
+    ///
+    /// - It never counts more units than bytes, and it counts the same twice.
+    /// - It is the scan of a text that a parser accepts: for any bytes that `serde_json` reads as a value, the units are those of a walk of that
+    ///   value. This is the differential that the proofs could not make, since a harness reached strings of a few bytes only: a backslash, an
+    ///   escaped quote and a quote in a key all have to leave the scan where the parser leaves it.
+    fn check_structure_units(bytes: &[u8]) {
+        let units = structure::structure_units(bytes);
+        assert!(units <= bytes.len(), "a unit takes a byte");
+        assert_eq!(
+            units,
+            structure::structure_units(bytes),
+            "the count is the same twice"
+        );
+        let parsed: serde_json::Result<Value> = serde_json::from_slice(bytes);
+        if let Ok(value) = parsed {
+            assert_eq!(
+                units,
+                walked(&value),
+                "the scan of a text that parses is the walk of its value"
+            );
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn units_hold_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_structure_units(bytes));
+    }
+
+    /// Texts that a parser accepts and that carry what the scan is likeliest to get wrong, as the first inputs of the target.
+    #[test]
+    fn units_hold_for_texts_that_stress_the_scan() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for text in [
+            r#"{"a":[1,2],"b":{"c":3}}"#,
+            r#"{"a":"x", {[,"}"#,
+            r#"{"a":"x\","b":1}"#,
+            r#"["\",",",""",[],{}]"#,
+            r#"{ "k" : [ 1 , 2 , 3 ] , "e" : { } }"#,
+            "[]",
+            "{}",
+            "null",
+            r#""a,b,[c""#,
+        ] {
+            check_structure_units(text.as_bytes());
+        }
+    }
+}

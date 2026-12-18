@@ -121,3 +121,57 @@ mod tests {
         );
     }
 }
+
+/// The leaf row as a fuzz target: what a store reads back from disk or from a browser, for any bytes.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fuzz {
+    use std::iter;
+
+    use super::{decode_map, decode_row, encode_map, encode_row};
+
+    /// The property of a row, for any bytes.
+    ///
+    /// - A row decodes only at the exact length that its count names, and a row that decodes encodes back to the same bytes (one row, one text).
+    /// - A map that decodes (the root is recomputed from the leaves, so a row cannot name a root of its own) encodes back to the same bytes.
+    fn check_row(bytes: &[u8]) {
+        if let Some((size, leaves)) = decode_row(bytes) {
+            assert_eq!(
+                encode_row(size, &leaves),
+                bytes,
+                "a row that decodes is the row of its size and leaves"
+            );
+        }
+        if let Ok(map) = decode_map(bytes) {
+            assert_eq!(
+                encode_map(&map),
+                bytes,
+                "a map that decodes is the map of its row"
+            );
+            assert_eq!(map.leaves().len(), map.len(), "the leaves are the length");
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn row_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_row(bytes));
+    }
+
+    /// Rows of none, one and two leaves, and rows that are one byte short or long, as the first inputs of the target.
+    #[test]
+    fn row_holds_for_rows_of_a_few_leaves() {
+        for leaves in 0..3_u8 {
+            let mut row = vec![0; 8];
+            row.extend_from_slice(&u32::from(leaves).to_le_bytes());
+            row.extend(iter::repeat_n(7_u8, usize::from(leaves) * 32));
+            check_row(&row);
+            row.push(0);
+            check_row(&row);
+            row.pop();
+            row.pop();
+            check_row(&row);
+        }
+    }
+}

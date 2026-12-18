@@ -261,3 +261,75 @@ mod tests {
         );
     }
 }
+
+/// The coverage bitmap as a fuzz target: what a peer says it holds, for any bytes.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fuzz {
+    use super::Coverage;
+
+    /// The property of a coverage, for any bytes: the first two bytes name a count of chunks, and the rest is the bitmap.
+    ///
+    /// - A bitmap of exactly the bytes that the count covers decodes, and any other length is refused.
+    /// - A coverage that decodes writes the bits that it was given, less the padding bits past the count, which are cleared, so one coverage is one value.
+    /// - It holds no more chunks than the count, its held and missing chunks tell it apart exactly, and it decodes again from its own bits to itself.
+    fn check_coverage(bytes: &[u8]) {
+        let Some((count, bits)) = bytes.split_first_chunk() else {
+            return;
+        };
+        let len = usize::from(u16::from_le_bytes(*count));
+        match Coverage::decode_bits(bits, len) {
+            Ok(coverage) => {
+                assert_eq!(bits.len(), len.div_ceil(8), "only the exact length decodes");
+                assert_eq!(coverage.len(), len, "the count is kept");
+                assert!(
+                    coverage.count() <= len,
+                    "no more chunks held than the count"
+                );
+                assert_eq!(
+                    coverage.held().count() + coverage.missing().count(),
+                    len,
+                    "every chunk is held or missing"
+                );
+                assert_eq!(
+                    coverage.held().count(),
+                    coverage.count(),
+                    "held says what count says"
+                );
+                for index in coverage.held() {
+                    assert!(coverage.contains(index), "a held chunk is contained");
+                }
+                let again = Coverage::decode_bits(coverage.as_bits(), len)
+                    .expect("the bits of a coverage decode");
+                assert_eq!(again, coverage, "a coverage decodes again to itself");
+                let mut union = coverage.clone();
+                union.union(&coverage);
+                assert_eq!(union, coverage, "a union with itself changes nothing");
+            }
+            Err(_) => assert_ne!(bits.len(), len.div_ceil(8), "an exact bitmap is refused"),
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn coverage_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_coverage(bytes));
+    }
+
+    /// Bitmaps with a count that leaves padding, a count of zero and a count that no bitmap fits, as the first inputs of the target.
+    #[test]
+    fn coverage_holds_for_counts_with_padding() {
+        for input in [
+            vec![0, 0],
+            vec![3, 0, 0b0000_0111],
+            vec![3, 0, 0b1111_1111],
+            vec![8, 0, 0xff],
+            vec![9, 0, 0xff, 0x01],
+            vec![9, 0, 0xff],
+            vec![0xff, 0xff],
+        ] {
+            check_coverage(&input);
+        }
+    }
+}
