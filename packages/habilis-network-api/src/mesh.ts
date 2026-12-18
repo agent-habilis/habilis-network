@@ -10,6 +10,7 @@
 import './dispose.ts'
 import type { BackendSink, MeshBackend, Opener } from './backend.ts'
 import { Fanout } from './fanout.ts'
+import { parseSafeJson } from './json.ts'
 import { parseRoster, rosterPresence } from './roster.ts'
 import type { Mesh, MeshEvent, Message, Peer, StateDoc } from './types.ts'
 
@@ -71,7 +72,7 @@ export async function openMesh(open: Opener): Promise<Mesh> {
     }
     let next: unknown
     try {
-      next = JSON.parse(json)
+      next = parseSafeJson(json)
     } catch (error) {
       events.push({ kind: 'error', message: `unreadable state document: ${String(error)}` })
       return
