@@ -62,10 +62,35 @@ mod tests {
 
     use iroh::SecretKey;
 
-    use super::{CacheKey, NextHopCache};
+    use super::{CacheKey, MAX_ENTRIES, NextHopCache, is_full_for_new};
     use crate::app_id::AppId;
     use crate::hop_budget::HopBudget;
     use crate::next_hop::NextHop;
+
+    /// The map starts again only at the cap and for an entry that it does not hold; below the cap it never asks.
+    #[test]
+    fn the_map_starts_again_only_at_the_cap_for_a_new_entry() {
+        assert!(
+            is_full_for_new(MAX_ENTRIES, || false),
+            "at the cap, a new entry"
+        );
+        assert!(
+            is_full_for_new(MAX_ENTRIES + 1, || false),
+            "past the cap, a new entry"
+        );
+        assert!(
+            !is_full_for_new(MAX_ENTRIES, || true),
+            "at the cap, an entry that is held"
+        );
+        assert!(
+            !is_full_for_new(MAX_ENTRIES - 1, || false),
+            "one under the cap, a new entry"
+        );
+        assert!(
+            !is_full_for_new(0, || panic!("below the cap the map is not asked")),
+            "an empty map"
+        );
+    }
 
     fn id(seed: u8) -> AppId {
         AppId::new(SecretKey::from_bytes(&[seed; 32]).public())
@@ -171,14 +196,14 @@ mod tests {
             gate: 1,
         };
         let mut cache = NextHopCache::default();
-        for index in 0..=super::MAX_ENTRIES {
+        for index in 0..=MAX_ENTRIES {
             let mut bytes = [7_u8; 32];
             bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
             let dst = AppId::new(SecretKey::from_bytes(&bytes).public());
             let _ = cache.get_or_compute(key, dst, HopBudget::ORIGIN, || NextHop::Unreachable);
         }
         assert!(
-            cache.hops.len() <= super::MAX_ENTRIES,
+            cache.hops.len() <= MAX_ENTRIES,
             "the cache holds {} entries, more than its cap",
             cache.hops.len()
         );
