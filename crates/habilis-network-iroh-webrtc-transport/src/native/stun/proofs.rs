@@ -162,15 +162,28 @@ fn the_attribute_walk_over_any_body_stays_inside_it_and_ends_at_a_truncated_attr
 
     let mut walk = stun::attributes(body);
     let mut seen = 0usize;
+    let mut position = 0usize;
     let mut ended_on_error = false;
     while let Some(item) = walk.next() {
         assert!(!ended_on_error, "nothing follows a truncated attribute");
         seen += 1;
         match item {
-            Ok(attribute) => assert!(
-                attribute.value.len() <= body.len(),
-                "an attribute's value lies inside the body"
-            ),
+            Ok(attribute) => {
+                // Read the header at the position that the padding rule gives: the walk finds the same type and the
+                // same value there, so an attribute that starts anywhere else (a dropped padding) is caught.
+                let length =
+                    usize::from(u16::from_be_bytes([body[position + 2], body[position + 3]]));
+                assert_eq!(
+                    attribute.kind,
+                    u16::from_be_bytes([body[position], body[position + 1]]),
+                    "an attribute starts at the end of the one before, padded to four"
+                );
+                assert!(
+                    attribute.value == &body[position + 4..position + 4 + length],
+                    "its value is the bytes after its header"
+                );
+                position += 4 + length.next_multiple_of(4);
+            }
             Err(reason) => {
                 assert_eq!(
                     reason,

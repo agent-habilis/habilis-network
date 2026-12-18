@@ -36,7 +36,6 @@ mod structure;
 mod value_caps;
 
 pub use structure::structure_units;
-pub use value_caps::ValueCaps;
 
 pub use slice_store::{
     LocalDraft, SliceError, SliceIngest, SliceLimits, SliceStore, frame_overhead,

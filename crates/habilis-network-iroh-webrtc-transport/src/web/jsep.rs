@@ -40,7 +40,7 @@ const CHANNEL_OPEN_DEADLINE_MS: f64 = 60_000.0;
 pub(super) const CHANNEL_OPEN_DEADLINE_MS_I32: i32 = 60_000;
 /// How long to let gathering run before settling for the candidates in hand.
 /// This is the ceiling for the no-candidate case only: with a usable set in
-/// hand, [`wait_ice_complete`] exits after [`ICE_QUIET_MS`](crate::gather::ICE_QUIET_MS) instead. Chromium
+/// hand, [`wait_ice_complete`] exits after `ICE_QUIET_MS` instead. Chromium
 /// reports `complete` only once *every* configured STUN server answered or
 /// exhausted its ~9.5 s retransmission ladder, so a single blocked server used
 /// to cost this whole deadline on every connect.
@@ -306,7 +306,7 @@ pub(super) fn any_err(context: &str, error: impl fmt::Display) -> JsValue {
 ///
 /// Vanilla ICE, deliberately: candidates ride inside the SDP, so gathering
 /// must finish before the envelope is written. Early exit — not trickle — is
-/// how that stays fast: once a usable set is quiet for [`ICE_QUIET_MS`](crate::gather::ICE_QUIET_MS), the
+/// how that stays fast: once a usable set is quiet for `ICE_QUIET_MS`, the
 /// SDP ships with the candidates in hand, which is exactly what the browser
 /// itself falls back to when a STUN server never answers. Trickle would only
 /// shave the quiet period, at the price of a wire-format change plus

@@ -43,10 +43,11 @@ impl RefusalBackoff {
         // Entries whose wait ended more than a longest wait ago are forgotten, so
         // that the map stays bounded by the peers refused lately.
         self.by_peer.retain(|_, backoff| {
-            !backoff_ladder::is_forgotten(now.saturating_duration_since(backoff.until), max)
+            !backoff_ladder::Ladder::new(max)
+                .is_forgotten(now.saturating_duration_since(backoff.until))
         });
         let window = self.by_peer.get(&peer).map_or(first, |previous| {
-            backoff_ladder::doubled(previous.window, max)
+            backoff_ladder::Ladder::new(max).doubled(previous.window)
         });
         self.by_peer.insert(
             peer,

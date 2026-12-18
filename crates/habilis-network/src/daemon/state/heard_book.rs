@@ -22,6 +22,16 @@ impl<Time: Copy + Ord> Heard<Time> {
         Self { mark: at, real: at }
     }
 
+    /// The record after a frame of the peer at `now`. A peer that is new to the book gets its first record from any frame, or
+    /// the sweep could never evict it. A peer that is in it moves only when `refresh` says that the frame vouches for it.
+    #[must_use]
+    pub(crate) fn after_frame(held: Option<Self>, now: Time, refresh: bool) -> Self {
+        match held {
+            Some(heard) if !refresh => heard,
+            Some(_) | None => Self::at(now),
+        }
+    }
+
     /// The forgiveness of a stall at `now`: the mark moves to the present and the real instant stays.
     #[must_use]
     pub(crate) fn forgiven_at(self, now: Time) -> Self {
@@ -56,13 +66,9 @@ impl HeardBook {
     /// A frame of `key` reached us at `now`. A peer that is new to the book gets its first entry from any frame, or
     /// the sweep could never evict it. A peer that is in it moves only when `refresh` says the frame vouches for it.
     pub(crate) fn note(&mut self, key: AuthorKey, now: Instant, refresh: bool) {
-        match self.entries.get_mut(&key) {
-            Some(heard) if refresh => *heard = Heard::at(now),
-            Some(_) => {}
-            None => {
-                self.entries.insert(key, Heard::at(now));
-            }
-        }
+        let held = self.entries.get(&key).copied();
+        self.entries
+            .insert(key, Heard::after_frame(held, now, refresh));
     }
 
     /// The eviction mark of `key`.

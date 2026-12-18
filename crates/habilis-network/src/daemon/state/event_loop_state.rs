@@ -106,6 +106,9 @@ impl Goodbyes {
 /// follow the live roster, which can reach `QUIET_CAP` (1024). At the cap the oldest key goes and its endpoint
 /// state with it.
 pub(crate) const REFUSED_ENDPOINTS_CAP: usize = 256;
+
+/// How many newcomers flood our `PeerInfo` on their own in one `RELINK_COOLDOWN` window.
+const NEWCOMER_FLOODS_PER_WINDOW: u8 = 4;
 /// The seal keys of unknown signers that wait for a join: 64 at most, and the oldest goes. A member
 /// mints keys for free, so the number is small: a real join follows its `PeerInfo` within a second.
 /// The cap does not follow `max_authors` on purpose. A mass join of more than 64 keys before their
@@ -389,6 +392,11 @@ impl ChannelDocs {
         self.get(channel).wanted_from(page).collect()
     }
 
+    /// The most pages that a digest of `channel` can have: a page lists a key at least, and a store has at most its author cap.
+    pub(crate) fn max_pages(&self, channel: protocol::Channel) -> usize {
+        self.get(channel).limits().max_authors
+    }
+
     /// The number of keys that one pull of `channel` carries.
     pub(crate) fn pull_rows(&self, channel: protocol::Channel) -> usize {
         self.get(channel).page_rows()
@@ -622,6 +630,10 @@ pub struct EventLoopState {
     /// `broadcast_peer_info`; read by the `joined` and `NeighborUp` re-flood gates and by the
     /// periodic refresh.
     pub(crate) peerinfo_flood: Option<PeerInfoFlood>,
+    /// The floods that newcomers made in the current window, and when the window began. A newcomer is owed our
+    /// address at once, but a member that mints keys would make every member flood once for each key, so a window
+    /// holds a few of them (`NEWCOMER_FLOODS_PER_WINDOW`) and the rest are paid together at its end.
+    newcomer_floods: Option<(Instant, u8)>,
     /// The latches that this member has set and not yet cleared, see [`Latch`].
     pub(crate) latches: BTreeSet<Latch>,
     /// The address our last `PeerInfo` carried. `None` until the first flood.
@@ -1112,6 +1124,7 @@ impl EventLoopState {
             peer_info_proof: None,
             relink: Cooldown::new(RELINK_COOLDOWN),
             peerinfo_flood: None,
+            newcomer_floods: None,
             latches: BTreeSet::new(),
             last_flooded_addr: None,
             below_target_since: None,
@@ -1436,7 +1449,8 @@ impl EventLoopState {
     /// let every new link flood again, and every flood is answered by a graft
     /// from each peer that hears it. A flapping link floods once per window too.
     pub(crate) fn neighbor_up_refloods_peerinfo(&self, now: Instant) -> bool {
-        self.joined_refloods_peerinfo(false, now)
+        self.peerinfo_flood
+            .is_none_or(|flood| now.duration_since(flood.at) >= RELINK_COOLDOWN)
     }
 
     /// Record how many peers this node holds out of `max_connections` (G). Below G starts the
@@ -1700,17 +1714,30 @@ impl EventLoopState {
         now.duration_since(flood.at) >= period
     }
 
-    /// Whether a `joined` received at `now` re-floods our `PeerInfo`. A first
-    /// sighting (`joined_new`) always does: the newcomer linked to the
-    /// rendezvous, so no `NeighborUp` on this loop will send it our address.
-    /// A re-announce does only once per window since any flood: one newcomer
-    /// makes every member re-announce, and a per-trigger key would let each
-    /// member flood once per re-announce it hears (N²).
-    pub(crate) fn joined_refloods_peerinfo(&self, joined_new: bool, now: Instant) -> bool {
-        joined_new
-            || self
-                .peerinfo_flood
-                .is_none_or(|flood| now.duration_since(flood.at) >= RELINK_COOLDOWN)
+    /// Whether a `joined` received at `now` re-floods our `PeerInfo`. A first sighting (`enters_roster`) does while
+    /// the burst of its window lasts (`NEWCOMER_FLOODS_PER_WINDOW`): the newcomer linked to the rendezvous, so no
+    /// `NeighborUp` on this loop will send it our address. The newcomers beyond the burst wait for the end of the
+    /// window, when one flood serves them all (the caller defers it). A re-announce floods only once per window
+    /// since any flood: one newcomer makes every member re-announce, and a per-trigger key would let each member
+    /// flood once per re-announce it hears (N²).
+    pub(crate) fn joined_refloods_peerinfo(&mut self, enters_roster: bool, now: Instant) -> bool {
+        if enters_roster {
+            return self.newcomer_may_flood(now);
+        }
+        self.peerinfo_flood
+            .is_none_or(|flood| now.duration_since(flood.at) >= RELINK_COOLDOWN)
+    }
+
+    /// Whether a newcomer seen at `now` has a flood of its own: the window of the newcomers holds at most
+    /// `NEWCOMER_FLOODS_PER_WINDOW`, and a window that is `RELINK_COOLDOWN` old is a new one. A `true` takes a place.
+    pub(crate) fn newcomer_may_flood(&mut self, now: Instant) -> bool {
+        let (start, floods) = match self.newcomer_floods {
+            Some((start, floods)) if now.duration_since(start) < RELINK_COOLDOWN => (start, floods),
+            Some(_) | None => (now, 0),
+        };
+        let has_place = floods < NEWCOMER_FLOODS_PER_WINDOW;
+        self.newcomer_floods = Some((start, floods + u8::from(has_place)));
+        has_place
     }
 
     /// Drop `nick`'s dial hint and, with it, the path verdict keyed on that
@@ -3388,24 +3415,30 @@ impl EventLoopState {
         None
     }
 
+    /// Whether the run of the session `key`, which speaks as our own nickname, passes the gate. The pending proof counts: the
+    /// session of a newer run of our member shows it.
+    fn admits_own_run(&self, key: &AuthorKey, own: &Nickname) -> bool {
+        let ours = self.member_identity.as_ref().map(|member| member.public());
+        let proved_run: Option<u64> = self
+            .proofs
+            .proof_for_admission(key, own)
+            .filter(|proof| Some(proof.identity) == ours)
+            .map(|proof| proof.run);
+        own_run_gate(self.run, self.newest_own_run_seen, proved_run) != OwnRunGate::Refuse
+    }
+
     /// Whether the frames of this session reach the roster. A session that claims a nickname that
     /// another member holds, with no proof of that member, does not. Our own nickname is held by
     /// our member key. A refusal is counted.
     pub(crate) fn admits_session(&mut self, message: &Verified, own: &Nickname) -> bool {
         let key = message.key();
         if message.author == *own {
-            let ours = self.member_identity.as_ref().map(|member| member.public());
             // A session of our member is a peer only when its run is not older than the run live here: a
             // replay of an older run must not enter the roster beside it.
             let ours_here = key == self.identity.author_key();
-            // the pending proof counts here too: the session of a newer run of our member shows it
-            let proved_run: Option<u64> = self
-                .proofs
-                .proof_for_admission(&key, own)
-                .filter(|proof| Some(proof.identity) == ours)
-                .map(|proof| proof.run);
-            let gate = own_run_gate(self.run, self.newest_own_run_seen, proved_run);
-            let admitted = ours_here || ours.is_none() || gate != OwnRunGate::Refuse;
+            // The proofs are read only for a session that is not ours here and has a member key to be judged by.
+            let admitted =
+                ours_here || self.member_identity.is_none() || self.admits_own_run(&key, own);
             if !admitted {
                 self.proofs.note_gate_refused();
             }

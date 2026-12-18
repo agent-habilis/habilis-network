@@ -538,25 +538,28 @@ impl ProofExchange {
         } else {
             Claimant::Quiet
         };
-        let held_proof = self.book.get(session).map(|(_, held)| HeldProof {
-            run: held.run,
-            is_copy: held.identity == proof.identity && held.signature == proof.signature,
-        });
         let screen_facts = ScreenFacts {
             claimant,
-            pending_run: self.pending_entry(session).map(|(_, kept)| kept.run),
-            held: held_proof,
             proof_run: proof.run,
         };
         let mut member: Option<PublicKey> = None;
-        let screened = Screen::of(screen_facts, || {
+        let pending_run = || self.pending_entry(session).map(|(_, kept)| kept.run);
+        let held_proof = || {
+            let held = self.book.get(session);
+            held.map(|(_, held)| HeldProof {
+                run: held.run,
+                is_copy: held.identity == proof.identity && held.signature == proof.signature,
+            })
+        };
+        let binding = || {
             member = self.bound_to(nickname, &is_held);
             match member {
                 None => Binding::Free,
                 Some(holder) if holder == proof.identity => Binding::OwnMember,
                 Some(_) => Binding::OtherMember,
             }
-        });
+        };
+        let screened = Screen::of(screen_facts, pending_run, held_proof, binding);
         match screened {
             Screen::Copy => return false,
             Screen::Tie => {
@@ -593,14 +596,9 @@ impl ProofExchange {
             .iter()
             .filter(|(_, _, live)| *live)
             .map(|(_, run, _)| *run);
-        let binding = if member.is_some() {
-            Binding::OwnMember
-        } else {
-            Binding::Free
-        };
         let placement_facts = PlacementFacts {
             claimant,
-            binding,
+            member_holds_name: member.is_some(),
             proof_run: proof.run,
             live_rival_run: live_runs.max(),
         };

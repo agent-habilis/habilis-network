@@ -1,6 +1,6 @@
 //! Kani proofs of the claim of the public rendezvous, for every sequence of two probes.
 
-use crate::daemon::claim_gate::ClaimGate;
+use crate::daemon::claim_gate::{ClaimGate, Probe, Reading};
 
 /// A claim needs two free readings in a row: it is the verdict of a free probe that follows a free reading and
 /// of nothing else, a rival never lets a claim go on, and the free reading is kept after the first free probe
@@ -9,8 +9,18 @@ use crate::daemon::claim_gate::ClaimGate;
 fn a_claim_needs_two_free_readings_in_a_row() {
     let found_rival: bool = kani::any();
     let previous_read_free: bool = kani::any();
+    let probe = if found_rival {
+        Probe::FoundRival
+    } else {
+        Probe::ReadFree
+    };
+    let before = if previous_read_free {
+        Reading::Free
+    } else {
+        Reading::NoneKept
+    };
 
-    let gate = ClaimGate::after(found_rival, previous_read_free);
+    let gate = ClaimGate::after(probe, before);
 
     assert_eq!(
         gate == ClaimGate::Claim,
@@ -23,7 +33,7 @@ fn a_claim_needs_two_free_readings_in_a_row() {
         "a probe that finds a rival stays a peer, whatever came before it"
     );
     assert_eq!(
-        gate.keeps_free_reading(),
+        gate.reading_after() == Reading::Free,
         !found_rival && !previous_read_free,
         "the free reading is kept after the first free probe, and a claim or a rival starts the count again"
     );
@@ -42,8 +52,8 @@ fn a_claim_needs_two_free_readings_in_a_row() {
 /// the second claims, and it never claims at the first.
 #[kani::proof]
 fn the_second_free_probe_claims_and_the_first_does_not() {
-    let first = ClaimGate::after(false, false);
-    let second = ClaimGate::after(false, first.keeps_free_reading());
+    let first = ClaimGate::after(Probe::ReadFree, Reading::NoneKept);
+    let second = ClaimGate::after(Probe::ReadFree, first.reading_after());
 
     assert_eq!(
         first,

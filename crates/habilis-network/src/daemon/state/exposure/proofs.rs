@@ -22,52 +22,54 @@ fn any_move() -> Move {
     }
 }
 
-/// Each step reports exactly what it names: a surface leaves the key shown and reports a key that was not
-/// shown, a hold-back holds the return back, and an unsurface takes only a shown peer and leaves a held-back
-/// return.
+/// What each step leaves, for every entry: a surface shows the key whatever it was; an unsurface clears a shown peer and
+/// leaves a held-back return; a hold-back holds a key back that is not shown, and leaves a shown peer shown.
 #[kani::proof]
-fn each_step_reports_what_it_names_and_an_unsurface_leaves_a_held_back_return() {
+fn each_step_leaves_what_it_names_and_a_shown_peer_is_never_held_back() {
     let entry = any_entry();
     let step = any_move();
 
-    let (next, done) = step.on(entry);
+    let next = step.on(entry);
 
     match step {
-        Move::Surface => {
-            assert_eq!(
-                next,
-                Some(Shown::Surfaced),
-                "a surface leaves the key shown"
-            );
-            assert_eq!(
-                done,
-                entry != Some(Shown::Surfaced),
-                "a surface reports a key that was not shown"
-            );
-        }
-        Move::HoldBack => assert_eq!(
+        Move::Surface => assert_eq!(
             next,
-            Some(Shown::HeldBack),
-            "a hold-back holds the return back"
+            Some(Shown::Surfaced),
+            "a surface leaves the key shown"
         ),
-        Move::Unsurface => {
-            assert_eq!(
-                done,
-                entry == Some(Shown::Surfaced),
-                "an unsurface reports exactly a shown key"
-            );
-            if entry == Some(Shown::HeldBack) {
-                assert_eq!(next, entry, "an unsurface leaves a held-back return");
+        Move::Unsurface => match entry {
+            Some(Shown::Surfaced) => {
+                assert_eq!(next, None, "a peer that leaves is no longer shown")
             }
-        }
+            _ => assert_eq!(
+                next, entry,
+                "an unsurface leaves a held-back return and an unknown key"
+            ),
+        },
+        Move::HoldBack => match entry {
+            Some(Shown::Surfaced) => {
+                assert_eq!(
+                    next, entry,
+                    "a shown peer stays shown when a return is held back"
+                );
+            }
+            _ => assert_eq!(
+                next,
+                Some(Shown::HeldBack),
+                "a key that is not shown is held back"
+            ),
+        },
     }
     kani::cover!(
-        step == Move::Surface && entry == Some(Shown::HeldBack) && done,
+        step == Move::Surface && entry == Some(Shown::HeldBack),
         "a held-back return that is shown"
     );
-    kani::cover!(step == Move::Unsurface && done, "a shown peer that leaves");
     kani::cover!(
-        step == Move::Unsurface && entry == Some(Shown::HeldBack) && !done,
-        "an unsurface that finds only a held-back return"
+        step == Move::Unsurface && entry == Some(Shown::Surfaced),
+        "a shown peer that leaves"
+    );
+    kani::cover!(
+        step == Move::HoldBack && entry == Some(Shown::Surfaced),
+        "a hold-back of a shown peer"
     );
 }

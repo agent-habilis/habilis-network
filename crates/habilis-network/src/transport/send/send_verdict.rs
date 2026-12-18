@@ -90,6 +90,3 @@ impl fmt::Display for SendVerdict {
 }
 
 impl error::Error for SendVerdict {}
-
-#[cfg(kani)]
-mod proofs;

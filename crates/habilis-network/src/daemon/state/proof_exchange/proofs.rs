@@ -18,6 +18,13 @@ fn the_wait_between_two_asks_never_falls_and_ends_at_the_slow_wait() {
         wait >= FIRST_RETRY_WAIT,
         "no wait is shorter than the first"
     );
+    if tries < RETRIES - 1 {
+        assert_eq!(
+            proof_exchange::retry_wait(tries + 1),
+            wait * 2,
+            "each fast retry waits twice as long as the one before"
+        );
+    }
     if tries >= RETRIES {
         assert_eq!(
             wait, SLOW_RETRY_WAIT,

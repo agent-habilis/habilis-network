@@ -123,3 +123,50 @@ fn a_confirmation_moves_forward_and_stops_at_the_current_frame() {
     kani::cover!(Frame::new(reported) < confirmed, "an old report");
     kani::cover!(after > confirmed, "the confirmation advances");
 }
+
+/// The gate keeps the ring able to roll back: when a frame may be simulated, every frame after the confirmed one and up to
+/// the current one has its state in a ring of `max_prediction + 2` cells. A miss can only be at such a frame, since a peer's
+/// input through the confirmed frame is all in.
+#[kani::proof]
+fn a_frame_that_may_be_simulated_leaves_every_unconfirmed_frame_in_the_ring() {
+    let (current, confirmed) = any_position();
+    let max_prediction: usize = kani::any_where(|window: &usize| *window <= 8);
+    kani::assume(sync::may_simulate(current, confirmed, max_prediction));
+    let seek_to: i32 =
+        kani::any_where(|number: &i32| *number > confirmed.get() && *number <= current.get());
+
+    let saved = sync::target_is_saved(current, Frame::new(seek_to), max_prediction + 2);
+
+    assert!(
+        saved,
+        "a frame after the confirmed one is saved when the current one may be simulated"
+    );
+    kani::cover!(
+        confirmed == Frame::NULL && current.get() > 0,
+        "nothing confirmed"
+    );
+    kani::cover!(
+        confirmed != Frame::NULL && seek_to < current.get(),
+        "a miss before the current frame"
+    );
+}
+
+/// A frame past the window, or one after the current frame, or no frame, has no state to load.
+#[kani::proof]
+fn a_target_older_than_the_ring_or_after_the_current_frame_is_not_saved() {
+    let current: i32 = kani::any_where(|number: &i32| *number >= 0);
+    let seek_to: i32 = kani::any();
+    let cells: usize = kani::any_where(|cells: &usize| *cells >= 2 && *cells <= 10);
+
+    let saved = sync::target_is_saved(Frame::new(current), Frame::new(seek_to), cells);
+
+    let back = i64::from(current) - i64::from(seek_to);
+    assert_eq!(
+        saved,
+        seek_to != -1 && back >= 0 && back < i64::try_from(cells).expect("small"),
+        "saved exactly within the last cells frames, and never the null frame"
+    );
+    kani::cover!(saved, "a saved target");
+    kani::cover!(!saved && back >= 0, "a target older than the ring");
+    kani::cover!(!saved && back < 0, "a target after the current frame");
+}
