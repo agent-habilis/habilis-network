@@ -33,7 +33,7 @@ use web_sys::{MessageEvent, RtcDataChannel, RtcPeerConnection, RtcPeerConnection
 use super::jsep::{now_ms, sleep_ms};
 use crate::connection_phase::ConnectionPhase;
 use crate::registry::Registry;
-use crate::verdict::{DISCONNECT_GRACE_MS, Verdict, judge_state};
+use crate::verdict::{DISCONNECT_GRACE_MS, Verdict, WatchStep, judge_state, watch_step};
 
 pub use browser_hub_transport::BrowserHubTransport;
 pub use browser_rtc_transport::BrowserRtcTransport;
@@ -134,18 +134,20 @@ fn watch_connection_state(
                     let since = now_ms();
                     // The state is re-read after each grace until it is `Keep` or `Remove`: a
                     // timer that fires early leaves the session waiting, and nothing else would
-                    // look at it again, since `connectionstatechange` fires on a change only.
+                    // look at it again, since `connectionstatechange` fires on a change only. A timer that
+                    // fires early sleeps what is left of the grace, not a whole one.
+                    let mut wait = DISCONNECT_GRACE_MS_I32;
                     loop {
-                        sleep_ms(DISCONNECT_GRACE_MS_I32).await;
+                        sleep_ms(wait).await;
                         let after = watched.connection_state();
                         let elapsed = now_ms() - since;
-                        match judge_state(phase_of(after), Some(elapsed)) {
-                            Verdict::Keep => return,
-                            Verdict::Remove => {
+                        match watch_step(phase_of(after), elapsed) {
+                            WatchStep::Keep => return,
+                            WatchStep::Remove => {
                                 evict_if_generation(&sessions, remote, generation, after, elapsed);
                                 return;
                             }
-                            Verdict::Wait => {}
+                            WatchStep::SleepAgain(rest) => wait = rest,
                         }
                     }
                 });

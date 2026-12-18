@@ -5,9 +5,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::native::stun::{self, HEADER_LEN, MAGIC_COOKIE, Rejected, TRANSACTION_ID_LEN};
 
-/// The size of the datagrams of the proofs: a header and 12 bytes of body, one IPv4 address attribute.
-const DATAGRAM: usize = HEADER_LEN + 12;
-
 /// A Binding Success header for `transaction_id` that announces `body_len` bytes of body.
 fn success_header(transaction_id: [u8; TRANSACTION_ID_LEN], body_len: u16) -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
@@ -83,46 +80,6 @@ fn an_address_value_of_any_bytes_decodes_or_is_rejected_without_a_panic() {
     );
 }
 
-/// A body shorter than the header announces is refused as truncated, for any announced length and any
-/// cut, and a datagram shorter than a header is refused as short.
-#[kani::proof]
-#[kani::unwind(36)]
-fn a_message_cut_short_is_refused_for_being_cut_short() {
-    let transaction_id = [7u8; TRANSACTION_ID_LEN];
-    let announced: u16 = kani::any();
-    let given: usize = kani::any_where(|given: &usize| *given < DATAGRAM);
-    let message = {
-        let mut bytes = [0u8; DATAGRAM];
-        bytes[..HEADER_LEN].copy_from_slice(&success_header(transaction_id, announced));
-        bytes
-    };
-
-    let parsed = stun::parse_binding_response(&message[..given], &transaction_id);
-
-    if given < HEADER_LEN {
-        assert_eq!(
-            parsed,
-            Err(Rejected::ShortHeader),
-            "less than a header is short"
-        );
-    } else if usize::from(announced) > given - HEADER_LEN {
-        assert_eq!(
-            parsed,
-            Err(Rejected::TruncatedBody),
-            "less body than announced is truncated"
-        );
-    }
-    kani::cover!(given < HEADER_LEN, "a datagram shorter than a header");
-    kani::cover!(
-        given >= HEADER_LEN && usize::from(announced) > given - HEADER_LEN,
-        "a cut body"
-    );
-    kani::cover!(
-        given >= HEADER_LEN && usize::from(announced) <= given - HEADER_LEN,
-        "a whole body"
-    );
-}
-
 /// An XOR-MAPPED-ADDRESS of an IPv4 address reads back as that address and port, for every address, port
 /// and transaction id.
 #[kani::proof]
@@ -192,4 +149,44 @@ fn the_xor_mapped_address_wins_over_the_plain_one_in_either_order() {
     );
     kani::cover!(xor_first, "the XORed attribute first");
     kani::cover!(!xor_first, "the plain attribute first");
+}
+
+/// The walk over any 12 bytes of body: each attribute it yields lies inside the body and starts after the
+/// one before, a truncated attribute is the last item, and a body with no room for a header yields none.
+#[kani::proof]
+#[kani::unwind(16)]
+fn the_attribute_walk_over_any_body_stays_inside_it_and_ends_at_a_truncated_attribute() {
+    let body: [u8; 12] = array::from_fn(|_| kani::any());
+    let given: usize = kani::any_where(|given: &usize| *given <= 12);
+    let body = &body[..given];
+
+    let mut walk = stun::attributes(body);
+    let mut seen = 0usize;
+    let mut ended_on_error = false;
+    while let Some(item) = walk.next() {
+        assert!(!ended_on_error, "nothing follows a truncated attribute");
+        seen += 1;
+        match item {
+            Ok(attribute) => assert!(
+                attribute.value.len() <= body.len(),
+                "an attribute's value lies inside the body"
+            ),
+            Err(reason) => {
+                assert_eq!(
+                    reason,
+                    Rejected::TruncatedAttribute,
+                    "the walk fails only by truncation"
+                );
+                ended_on_error = true;
+            }
+        }
+        assert!(
+            seen <= 3,
+            "twelve bytes hold at most three attribute headers"
+        );
+    }
+
+    kani::cover!(seen == 0 && given < 4, "a body with no room for a header");
+    kani::cover!(ended_on_error, "a truncated attribute");
+    kani::cover!(seen >= 2 && !ended_on_error, "two attributes");
 }

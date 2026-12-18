@@ -49,3 +49,44 @@ fn only_a_disconnect_inside_the_grace_waits_and_a_figure_that_is_no_number_does_
     );
     kani::cover!(verdict == Verdict::Wait, "a wait");
 }
+
+/// Whatever the reading and the figure, a wait is a sleep of at least a millisecond and no more than the
+/// grace, and a step is a wait exactly when the verdict is.
+#[kani::proof]
+fn a_sleep_is_never_longer_than_the_grace_and_never_zero() {
+    let elapsed: f64 = kani::any();
+    let kind: u8 = kani::any_where(|kind: &u8| *kind < 3);
+    let phase = match kind {
+        0 => ConnectionPhase::Healthy,
+        1 => ConnectionPhase::Dead,
+        _ => ConnectionPhase::Disconnected,
+    };
+
+    let step = verdict::watch_step(phase, elapsed);
+
+    if let verdict::WatchStep::SleepAgain(rest) = step {
+        assert!(rest >= 1, "a sleep lasts at least a millisecond");
+        assert!(
+            f64::from(rest) <= verdict::DISCONNECT_GRACE_MS,
+            "a sleep is no longer than the grace"
+        );
+        assert_eq!(
+            verdict::judge_state(phase, Some(elapsed)),
+            Verdict::Wait,
+            "a step is a sleep exactly when the verdict is a wait"
+        );
+    }
+    kani::cover!(
+        matches!(step, verdict::WatchStep::SleepAgain(1)),
+        "the last millisecond"
+    );
+    kani::cover!(
+        matches!(step, verdict::WatchStep::SleepAgain(10_000)),
+        "the whole grace"
+    );
+    kani::cover!(
+        matches!(step, verdict::WatchStep::SleepAgain(rest) if rest > 1 && rest < 10_000),
+        "part of the grace"
+    );
+    kani::cover!(step == verdict::WatchStep::Remove, "a removal");
+}

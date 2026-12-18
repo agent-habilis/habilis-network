@@ -35,12 +35,49 @@ pub(crate) fn judge_state(phase: ConnectionPhase, disconnected_for_ms: Option<f6
     }
 }
 
+/// What the watchdog does after it re-reads a session that it is waiting on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchStep {
+    /// The connection is fine: stop watching.
+    Keep,
+    /// Evict the session.
+    Remove,
+    /// Still inside the grace: sleep this many milliseconds, the rest of it, and read again.
+    SleepAgain(i32),
+}
+
+/// The step after a reading, `elapsed_ms` after the disconnect began. A timer that fires early leaves the
+/// rest of the grace, not a whole new one.
+pub(crate) fn watch_step(phase: ConnectionPhase, elapsed_ms: f64) -> WatchStep {
+    match judge_state(phase, Some(elapsed_ms)) {
+        Verdict::Keep => WatchStep::Keep,
+        Verdict::Remove => WatchStep::Remove,
+        Verdict::Wait => WatchStep::SleepAgain(remaining_grace_ms(elapsed_ms)),
+    }
+}
+
+/// The milliseconds of the grace that are left after `elapsed_ms`, rounded up, and at least one so the
+/// sleep is a sleep. A figure below zero (a clock that went back) leaves the whole grace.
+fn remaining_grace_ms(elapsed_ms: f64) -> i32 {
+    use num_traits::ToPrimitive as _;
+
+    let spent = if elapsed_ms > 0.0 {
+        elapsed_ms.min(DISCONNECT_GRACE_MS)
+    } else {
+        0.0
+    };
+    (DISCONNECT_GRACE_MS - spent)
+        .ceil()
+        .to_i32()
+        .map_or(i32::MAX, |remaining| remaining.max(1))
+}
+
 #[cfg(kani)]
 mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{DISCONNECT_GRACE_MS, Verdict, judge_state};
+    use super::{DISCONNECT_GRACE_MS, Verdict, WatchStep, judge_state, watch_step};
     use crate::connection_phase::ConnectionPhase;
 
     #[test]
@@ -119,6 +156,53 @@ mod tests {
             judge_state(ConnectionPhase::Disconnected, Some(f64::NAN)),
             Verdict::Remove,
             "an elapsed time that is not a number cannot show the peer is still inside the grace"
+        );
+    }
+
+    #[test]
+    fn a_timer_that_fires_early_sleeps_the_rest_of_the_grace_not_a_whole_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert_eq!(
+            watch_step(ConnectionPhase::Disconnected, 3_000.0),
+            WatchStep::SleepAgain(7_000),
+            "three seconds in, seven are left"
+        );
+        assert_eq!(
+            watch_step(ConnectionPhase::Disconnected, 9_999.5),
+            WatchStep::SleepAgain(1),
+            "a fraction of a millisecond left is one"
+        );
+        assert_eq!(
+            watch_step(ConnectionPhase::Disconnected, -5.0),
+            WatchStep::SleepAgain(10_000),
+            "a clock that went back leaves the whole grace"
+        );
+    }
+
+    #[test]
+    fn the_watchdog_removes_keeps_or_waits_on_each_reading() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert_eq!(
+            watch_step(ConnectionPhase::Disconnected, DISCONNECT_GRACE_MS),
+            WatchStep::Remove,
+            "the grace is up"
+        );
+        assert_eq!(
+            watch_step(ConnectionPhase::Disconnected, f64::NAN),
+            WatchStep::Remove,
+            "a figure that is no number is time up"
+        );
+        assert_eq!(
+            watch_step(ConnectionPhase::Healthy, 1.0),
+            WatchStep::Keep,
+            "a connection that recovered is kept"
+        );
+        assert_eq!(
+            watch_step(ConnectionPhase::Dead, 1.0),
+            WatchStep::Remove,
+            "a dead connection is removed"
         );
     }
 }
