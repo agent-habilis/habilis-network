@@ -481,6 +481,12 @@ A newtype is a struct with one field that gives a primitive a domain meaning. Th
 - Make a newtype serialize as the value it wraps, with `#[serde(transparent)]` or by hand, so the bytes do not change.
 - Treat a wire change as a named decision. Name it in the commit message.
 - Pin each wire form with a golden test. Before 1.0, update a golden in place when the wire form changes on purpose. Do not keep the old literal, and do not add code or tests for an older version.
+- A golden is a plain fixture file, one per encoding, in the crate's `wire-vectors/` folder: text forms as they go on the wire, binary forms as one line of lowercase hex. The name carries the version marker where the form has one (`message-v18-presence-left.json`).
+- The crate's `wire_vectors` test module holds one row per fixture: the value built from fixed inputs, `encode(value) == fixture` and `decode(fixture) == value`. A form with fresh randomness inside, such as a seal, gets a decode-only row: the fixture must still open to a fixed value with a fixed secret.
+- A struct row destructures every field, so a new field fails to compile until its vector has it.
+- A registry enum that crosses the wire has a test fn with a full match from each variant to its fixture, so a new variant fails to compile until it has one.
+- There is no bless switch. A failing row prints the bytes it got, and the author pastes them in.
+- A pull request that edits or deletes a fixture adds a line to `WIRE-CHANGES.md` naming the file and saying why. `scripts/wire-vectors/` fails CI otherwise. A new fixture needs no line.
 
 ### Where a bare primitive stays
 
