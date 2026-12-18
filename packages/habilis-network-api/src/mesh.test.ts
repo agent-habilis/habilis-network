@@ -217,9 +217,31 @@ describe('presence', () => {
     expect(second?.kind).toBe('error')
     expect(mesh.peers.map((peer) => peer.nick)).toEqual(['ana'])
   })
+
+  test('a roster with an integer above 2^53 - 1 is an error and the old one survives', async () => {
+    const { mesh, sink } = await fake({ peers: ['ana'] })
+    const events = drain(mesh.events(), 2)
+    sink.roster(
+      `{"peers":[{"nickname":"bo","key":"${keyFor('bo')}","last_seen_secs_ago":9007199254740992,"quiet":true,"reach":"direct","transport":"udp"}]}`,
+    )
+
+    const [, second] = await events
+    expect(second?.kind).toBe('error')
+    expect(mesh.peers.map((peer) => peer.nick)).toEqual(['ana'])
+  })
 })
 
 describe('state', () => {
+  test('a state document with an integer above 2^53 - 1 is an error and the old one survives', async () => {
+    const { mesh, sink } = await fake({ state: `{"${ANA}":{"a":1}}` })
+    const events = drain(mesh.events(), 2)
+    sink.state(`{"${ANA}":{"a":18446744073709551615}}`)
+
+    const [, second] = await events
+    expect(second?.kind).toBe('error')
+    expect(mesh.state.value).toEqual({ [ANA]: { a: 1 } })
+  })
+
   test('merge resolves before the value is readable back', async () => {
     const handle = await fake({ state: '{}' })
     handle.nextState = `{"${ANA}":{"topic":"lunch"}}`

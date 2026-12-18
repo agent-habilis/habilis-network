@@ -3,6 +3,7 @@
  * about them has to derive.
  */
 
+import { parseSafeJson } from './json.ts'
 import type { Lane, MeshEvent, Peer, Reach } from './types.ts'
 
 /**
@@ -33,7 +34,7 @@ interface RawEntry {
  * @throws if `json` is not a roster document.
  */
 export function parseRoster(json: string): Peer[] {
-  const parsed: unknown = JSON.parse(json)
+  const parsed = parseSafeJson(json)
   const peers = (parsed as { peers?: unknown }).peers
   if (!Array.isArray(peers)) {
     throw new TypeError('a roster document must have a `peers` array')
