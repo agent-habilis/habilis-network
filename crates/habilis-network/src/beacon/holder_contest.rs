@@ -243,6 +243,45 @@ mod tests {
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::testing::LogCapture;
 
+    /// After the two holders have yielded, nobody holds the rendezvous and both start clean: the
+    /// higher id yields at once, the lower id claims again `CLAIMS_BEFORE_YIELD` times against a relay that
+    /// still serves the higher id's claim and then yields too, and each holder is at the start state, so
+    /// the first member that reads the rendezvous free claims it with no memory of the contest.
+    #[test]
+    fn after_both_holders_yield_each_starts_clean_and_the_contest_has_no_memory() {
+        let (low, high) = (1_u8, 2_u8);
+        let mut lower: HolderContest<u8> = HolderContest::default();
+        let mut higher: HolderContest<u8> = HolderContest::default();
+
+        assert_eq!(
+            higher.on_answer(high, WhoAnswer::Rival(low)),
+            ContestAction::YieldTo(low),
+            "the higher id yields at once"
+        );
+        for _ in 0..super::CLAIMS_BEFORE_YIELD {
+            assert_eq!(
+                lower.on_answer(low, WhoAnswer::Rival(high)),
+                ContestAction::ClaimAgain,
+                "the lower id claims again while the relay serves the higher id"
+            );
+        }
+        assert_eq!(
+            lower.on_answer(low, WhoAnswer::Rival(high)),
+            ContestAction::YieldTo(high),
+            "the lower id yields when its claims are not served"
+        );
+
+        for (own, state) in [(low, &mut lower), (high, &mut higher)] {
+            for _ in 0..super::UNKNOWN_BEFORE_CLAIM - 1 {
+                assert_eq!(
+                    state.on_answer(own, WhoAnswer::Unknown(Cause::NoFrame)),
+                    ContestAction::Stay,
+                    "a holder that yielded starts with no memory of the contest"
+                );
+            }
+        }
+    }
+
     /// The rule by which a relay picks the claim of an id that it serves. The weak assumption of the
     /// design: it serves at most 1 claim, and it changes it only when a session registers or leaves.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

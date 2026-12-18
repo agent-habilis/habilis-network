@@ -21,7 +21,9 @@ impl<Rung, Time> Default for ReturnWatch<Rung, Time> {
     }
 }
 
-/// A point of time that the watch compares: the time that a round ended at.
+/// A point of time that the watch compares: the time that a round ended at. The node runs one clock
+/// (`Instant`), and a proof runs another (a count of seconds), because Kani cannot hold an `Instant`: the
+/// trait is the seam between the two, and the watch is the same code on both.
 pub(super) trait Moment: Copy {
     /// The time from `earlier` to `self`, nothing if `earlier` is later.
     fn elapsed_since(self, earlier: Self) -> Duration;

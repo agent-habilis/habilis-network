@@ -3,11 +3,12 @@
 use crate::beacon::WhoAnswer;
 use crate::beacon::holder_contest::{CLAIMS_BEFORE_YIELD, ContestAction, HolderContest};
 
-/// Two holders of one beacon that each read the other as the rival: the one with the higher id yields at
-/// once, the other claims again. They never yield to each other at the same time, and they never both
-/// stay, so the contest has one loser, whatever the two ids are.
+/// Two holders of one beacon that each read the other as the rival, for the first time: the one with the
+/// higher id yields at once, the other claims again. In this first round exactly one of them yields, whatever
+/// the two ids are. What follows the round (the lower id claims again, and yields after
+/// `CLAIMS_BEFORE_YIELD` claims if the relay serves the higher id still) is the next proof.
 #[kani::proof]
-fn two_holders_that_read_each_other_never_yield_to_each_other() {
+fn two_holders_that_read_each_other_have_one_loser_in_the_first_round() {
     let first: u8 = kani::any();
     let second: u8 = kani::any();
     kani::assume(first != second);

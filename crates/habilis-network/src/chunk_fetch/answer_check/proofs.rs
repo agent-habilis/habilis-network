@@ -1,6 +1,6 @@
 //! Kani proofs of the check of a map answer, for every size that a pointer can name.
 
-use crate::chunk_fetch::{FetchError, answer_check};
+use crate::chunk_fetch::{FetchError, answer_check, chunk_answer};
 
 /// The check of a map answer never panics or overflows, whatever size the pointer names (the whole
 /// range of a `u64`) and whatever bytes the answer holds. An answer that passes declares that size,
@@ -21,7 +21,7 @@ fn a_map_answer_is_checked_against_any_size_without_overflow() {
     ];
     let leaf: u8 = kani::any();
     let hashes: usize = kani::any_where(|count: &usize| *count <= 2);
-    let mut answer = vec![answer_check_tag()];
+    let mut answer = vec![chunk_answer::TAG_MAP];
     answer.extend_from_slice(&size);
     answer.extend_from_slice(&[leaf; 64][..32 * hashes]);
 
@@ -55,9 +55,4 @@ fn a_map_answer_is_checked_against_any_size_without_overflow() {
         matches!(checked, Err(FetchError::Malformed(_))),
         "a malformed map answer is reachable"
     );
-}
-
-/// The tag of a map answer.
-fn answer_check_tag() -> u8 {
-    crate::chunk_fetch::chunk_answer::TAG_MAP
 }
