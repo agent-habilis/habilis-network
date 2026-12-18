@@ -2,6 +2,8 @@
 //!
 //! Folded in from its own crate for the same reason as [`crate::directory`].
 
+mod budget_plan;
+mod byte_ledger;
 mod reassembly_store;
 pub use reassembly_store::{ReassemblyStore, slot_charge, synthesize_from};
 mod repair_ticket;

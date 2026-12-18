@@ -325,7 +325,7 @@ fn group_budget_breach_drops_the_group() {
         ),
         "a group over the budget is dropped"
     );
-    assert_eq!(store.total_bytes, 0, "dropped group released its budget");
+    assert_eq!(store.ledger.total, 0, "dropped group released its budget");
     assert!(
         store.groups.is_empty(),
         "a dropped group leaves no groups behind"
@@ -407,6 +407,72 @@ fn author_budget_evicts_the_stalest_group() {
     );
 }
 
+/// A shard that the total budget refuses changes nothing: the author's stalest group, which the author budget
+/// would have evicted to make room, stays. Sized so that evicting the one small stale group makes the newcomer
+/// fit the author budget, and the total budget is still short by a little.
+#[test]
+fn a_shard_the_total_budget_refuses_evicts_no_group() {
+    let _guard = ::habilis_network_test_tracing::init();
+    ::habilis_network_test_tracing::expect_warn(
+        "habilis_network::gossip",
+        "global reassembly budget breached; incoming shard group dropped",
+    );
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let big = REASSEMBLY_GROUP_MAX_BYTES / 2;
+    let uuid = |last: u32| group(&format!("00000000-0000-4000-8000-{last:012}"));
+    let one_shard = |name: &str, body: &str, group: ShardGroup| {
+        shard_msg(
+            body,
+            name,
+            Shard {
+                group,
+                index: 0,
+                total: 2,
+            },
+        )
+    };
+    let stale = uuid(1);
+    let held = [
+        ("a", 1, stale.clone()),
+        ("a", big, uuid(2)),
+        ("a", big - 2048, uuid(3)),
+        ("b", big, uuid(4)),
+        ("c", big, uuid(5)),
+        ("d", big, uuid(6)),
+    ];
+    let mut second = 0;
+    for (name, length, group) in held {
+        let step = Duration::from_secs(second);
+        second += 1;
+        let body = "x".repeat(length);
+        assert!(
+            matches!(
+                ingest(&mut store, &one_shard(name, &body, group), start + step),
+                ShardIngest::Buffered
+            ),
+            "the setup shard at second {second} fits every budget"
+        );
+    }
+    let before = store.size();
+
+    let refused = ingest(
+        &mut store,
+        &one_shard("a", &"x".repeat(big), uuid(7)),
+        start + Duration::from_secs(10),
+    );
+
+    assert!(
+        matches!(refused, ShardIngest::Dropped),
+        "the total budget refuses the newcomer"
+    );
+    assert!(
+        store.groups.contains_key(&(author_of("a"), stale)),
+        "a refused shard evicted the stalest group of its author"
+    );
+    assert_eq!(store.size(), before, "a refused shard changes nothing");
+}
+
 #[test]
 fn global_budget_refuses_the_newcomer() {
     let _guard = ::habilis_network_test_tracing::init();
@@ -446,7 +512,7 @@ fn global_budget_refuses_the_newcomer() {
         "global backstop caps buffered bytes across Sybil authors"
     );
     assert!(
-        store.total_bytes <= REASSEMBLY_TOTAL_BUDGET_BYTES,
+        store.ledger.total <= REASSEMBLY_TOTAL_BUDGET_BYTES,
         "the global budget refuses the newcomer"
     );
 }
@@ -595,11 +661,11 @@ fn stale_groups_are_swept_and_release_budget() {
         "a group with no new slots is reaped at the idle TTL (the dup did not refresh)"
     );
     assert_eq!(
-        store.total_bytes, 0,
+        store.ledger.total, 0,
         "a sweep returns the total budget to zero"
     );
     assert!(
-        store.author_bytes.is_empty(),
+        store.ledger.authors.is_empty(),
         "a sweep leaves no author bytes"
     );
 }
@@ -639,7 +705,7 @@ fn a_trickling_group_is_reaped_at_the_lifetime_ceiling() {
         "the lifetime ceiling reaps it regardless of progress"
     );
     assert_eq!(
-        store.total_bytes, 0,
+        store.ledger.total, 0,
         "a reaped trickling group releases its bytes"
     );
 }
@@ -663,7 +729,7 @@ fn completion_releases_the_budget() {
         now,
     );
     assert!(
-        store.total_bytes > 0,
+        store.ledger.total > 0,
         "a partial group holds budget before completion"
     );
     assert!(
@@ -685,9 +751,12 @@ fn completion_releases_the_budget() {
         ),
         "the completing shard is accepted"
     );
-    assert_eq!(store.total_bytes, 0, "completion releases the total budget");
+    assert_eq!(
+        store.ledger.total, 0,
+        "completion releases the total budget"
+    );
     assert!(
-        store.author_bytes.is_empty(),
+        store.ledger.authors.is_empty(),
         "completion releases the author budget"
     );
     assert!(
@@ -893,12 +962,12 @@ fn author_budget_never_exceeded_under_random_streams() {
             now,
         );
         assert!(
-            store.total_bytes <= REASSEMBLY_TOTAL_BUDGET_BYTES,
+            store.ledger.total <= REASSEMBLY_TOTAL_BUDGET_BYTES,
             "the total budget is never exceeded under random streams"
         );
+        let authors = &store.ledger.authors;
         assert!(
-            store
-                .author_bytes
+            authors
                 .values()
                 .all(|bytes| *bytes <= REASSEMBLY_AUTHOR_BUDGET_BYTES),
             "the author budget is never exceeded under random streams"

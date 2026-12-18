@@ -1,5 +1,7 @@
 //! The dedicated buffer of partial multipart bodies, and its synthesis.
 
+use super::budget_plan::{self, BudgetPlan, Budgets, Held};
+use super::byte_ledger::ByteLedger;
 use super::slot_map::{self, SlotFill, SlotMap};
 use super::{RepairTicket, ShardIngest};
 
@@ -70,6 +72,12 @@ impl PartialGroup {
 /// never-completing set and can't inject a slice into the victim's body.
 type GroupKey = (AuthorKey, ShardGroup);
 
+/// The two byte limits that a shard is admitted under.
+const BUDGETS: Budgets = Budgets {
+    author: REASSEMBLY_AUTHOR_BUDGET_BYTES,
+    total: REASSEMBLY_TOTAL_BUDGET_BYTES,
+};
+
 /// The dedicated buffer partial multipart bodies reassemble in — decoupled
 /// from the seen set so its eviction can never break reassembly, and
 /// bounded by **byte budgets** (per group, per author, global) plus a
@@ -91,8 +99,7 @@ type GroupKey = (AuthorKey, ShardGroup);
 #[derive(Debug, Default, Clone)]
 pub struct ReassemblyStore {
     pub(super) groups: HashMap<GroupKey, PartialGroup>,
-    pub(super) author_bytes: HashMap<AuthorKey, usize>,
-    pub(super) total_bytes: usize,
+    pub(super) ledger: ByteLedger<HashMap<AuthorKey, usize>>,
 }
 
 impl ReassemblyStore {
@@ -133,7 +140,7 @@ impl ReassemblyStore {
             }
         }
 
-        if !self.admit(&key, charge, now) {
+        if !self.admit(&key, charge) {
             return ShardIngest::Dropped;
         }
 
@@ -161,8 +168,7 @@ impl ReassemblyStore {
         if shard.index == 0 {
             group.header = Some(shard_msg.clone());
         }
-        *self.author_bytes.entry(key.0).or_default() += charge;
-        self.total_bytes += charge;
+        self.ledger.charge(key.0, charge);
 
         if fill != SlotFill::Complete {
             return ShardIngest::Buffered;
@@ -193,56 +199,64 @@ impl ReassemblyStore {
         stale.len()
     }
 
-    /// Make room for `charge` under the author and global budgets. The author
-    /// budget evicts *that author's* stalest incomplete group (a hostile peer
-    /// exhausts only itself); a global breach refuses the newcomer outright —
-    /// evicting across authors would let a Sybil stream push out honest
-    /// transfers.
-    fn admit(&mut self, key: &GroupKey, charge: usize, _now: Instant) -> bool {
-        while self.author_bytes.get(&key.0).copied().unwrap_or(0) + charge
-            > REASSEMBLY_AUTHOR_BUDGET_BYTES
-        {
-            let Some(victim) = self.stalest_group_of(&key.0, key) else {
+    /// Make room for `charge` under the author and global budgets, by the plan of [`budget_plan::plan`]. The
+    /// author budget evicts *that author's* stalest incomplete groups (a hostile peer exhausts only itself); a
+    /// breach that no eviction of the author's fixes refuses the newcomer, and evicts nothing.
+    fn admit(&mut self, key: &GroupKey, charge: usize) -> bool {
+        let held = Held {
+            author: self.ledger.held_by(&key.0),
+            total: self.ledger.total,
+        };
+        let plan = budget_plan::plan(BUDGETS, held, charge, || self.stalest_first(&key.0, key));
+        match plan {
+            BudgetPlan::Admit { evict } => {
+                for victim in &evict {
+                    self.evict(victim);
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        group = %victim.1,
+                        "author reassembly budget breached; stalest partial group evicted"
+                    );
+                }
+                true
+            }
+            BudgetPlan::RefuseAuthor => {
                 tracing::warn!(
                     target: LOG_TARGET,
                     group = %key.1,
                     "author reassembly budget exhausted by one group; dropped"
                 );
-                return false;
-            };
-            self.evict(&victim);
-            tracing::warn!(
-                target: LOG_TARGET,
-                group = %victim.1,
-                "author reassembly budget breached; stalest partial group evicted"
-            );
+                false
+            }
+            BudgetPlan::RefuseTotal => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    group = %key.1,
+                    "global reassembly budget breached; incoming shard group dropped"
+                );
+                false
+            }
         }
-        if self.total_bytes + charge > REASSEMBLY_TOTAL_BUDGET_BYTES {
-            tracing::warn!(
-                target: LOG_TARGET,
-                group = %key.1,
-                "global reassembly budget breached; incoming shard group dropped"
-            );
-            return false;
-        }
-        true
     }
 
-    /// The author's least-recently-touched group other than `except`.
-    fn stalest_group_of(&self, author: &AuthorKey, except: &GroupKey) -> Option<GroupKey> {
-        let candidates = self
+    /// The groups of `author` other than `except` with the bytes each is charged, the least recently touched first.
+    fn stalest_first(&self, author: &AuthorKey, except: &GroupKey) -> Vec<(GroupKey, usize)> {
+        let mut groups: Vec<(&GroupKey, &PartialGroup)> = self
             .groups
             .iter()
-            .filter(|(key, _)| key.0 == *author && *key != except);
-        candidates
-            .min_by_key(|(_, group)| group.last_seen)
-            .map(|(key, _)| key.clone())
+            .filter(|(key, _)| key.0 == *author && *key != except)
+            .collect();
+        groups.sort_by_key(|(_, group)| group.last_seen);
+        groups
+            .into_iter()
+            .map(|(key, group)| (key.clone(), group.bytes))
+            .collect()
     }
 
     /// The partial groups that the store holds, and the bytes that they are charged.
     #[must_use]
     pub fn size(&self) -> (usize, usize) {
-        (self.groups.len(), self.total_bytes)
+        (self.groups.len(), self.ledger.total)
     }
 
     /// Accounting snapshot `(groups, total_bytes, max_author_bytes)` for the
@@ -253,8 +267,8 @@ impl ReassemblyStore {
         let groups = self.groups.len();
         (
             groups,
-            self.total_bytes,
-            self.author_bytes.values().copied().max().unwrap_or(0),
+            self.ledger.total,
+            self.ledger.authors.values().copied().max().unwrap_or(0),
         )
     }
 
@@ -296,13 +310,7 @@ impl ReassemblyStore {
     }
 
     fn release(&mut self, author: AuthorKey, group: &PartialGroup) {
-        self.total_bytes = self.total_bytes.saturating_sub(group.bytes);
-        if let Some(bytes) = self.author_bytes.get_mut(&author) {
-            *bytes = bytes.saturating_sub(group.bytes);
-            if *bytes == 0 {
-                self.author_bytes.remove(&author);
-            }
-        }
+        self.ledger.release(author, group.bytes);
     }
 }
 
