@@ -935,3 +935,6 @@ mod resolve_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;
