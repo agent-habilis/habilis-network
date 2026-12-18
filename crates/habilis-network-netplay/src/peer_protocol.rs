@@ -16,7 +16,7 @@ use crate::time_sync::{TimeSync, frame_advantage};
 use crate::transport::{Body, InputPacket, Message};
 
 use std::iter::Enumerate;
-use std::{fmt, slice};
+use std::{fmt, mem, slice};
 /// Handshake round-trips before a peer is considered reachable. More than
 /// one because a single reply only proves the path worked once.
 const SYNC_ROUNDTRIPS: u32 = 5;
@@ -124,6 +124,10 @@ pub(crate) struct PeerProtocol<T: Config> {
     time_sync: TimeSync,
     /// Checksums we have advertised, so a mismatch can be attributed.
     local_checksums: Vec<(Frame, u128)>,
+    /// Checksums of the peer for frames that we had not published yet, kept until we do.
+    remote_checksums: Vec<(Frame, u128)>,
+    /// Desyncs found when our own checksum came after the peer's, until the next tick reports them.
+    deferred: Vec<PeerEvent>,
     /// Packets discarded for carrying a foreign session nonce, sync replies
     /// discarded for echoing a spent token, and other packets discarded
     /// before the peer's nonce is latched. All are silent drops that leave a
@@ -176,6 +180,8 @@ impl<T: Config> PeerProtocol<T> {
             remote_advantage: 0,
             time_sync: TimeSync::default(),
             local_checksums: Vec::new(),
+            remote_checksums: Vec::new(),
+            deferred: Vec::new(),
             foreign_magic_drops: 0,
             stale_token_drops: 0,
             unlatched_drops: 0,
@@ -213,8 +219,24 @@ impl<T: Config> PeerProtocol<T> {
     pub(crate) fn checksum_message(&mut self, frame: Frame, checksum: u128) -> Message<T::Input> {
         self.local_checksums.push((frame, checksum));
         // Only recent frames can still be contested.
-        if self.local_checksums.len() > 64 {
+        if self.local_checksums.len() > CHECKSUMS_KEPT {
             self.local_checksums.remove(0);
+        }
+        // The peer's checksum can have come first: compare now.
+        let theirs = self
+            .remote_checksums
+            .iter()
+            .find(|(seen, _)| *seen == frame)
+            .map(|(_, value)| *value);
+        if let Some(remote) = theirs {
+            self.remote_checksums.retain(|(seen, _)| *seen != frame);
+            if compare(Some(checksum), remote) == Compare::Desync {
+                self.deferred.push(PeerEvent::Desync {
+                    frame,
+                    local: checksum,
+                    remote,
+                });
+            }
         }
         self.wrap(Body::Checksum { frame, checksum })
     }
@@ -225,7 +247,7 @@ impl<T: Config> PeerProtocol<T> {
         current_frame: Frame,
     ) -> (Vec<Message<T::Input>>, Vec<PeerEvent>) {
         let mut out = Vec::new();
-        let mut events = Vec::new();
+        let mut events = mem::take(&mut self.deferred);
 
         self.silent_ticks = self.silent_ticks.saturating_add(1);
         if self.state != PeerState::Disconnected && self.silent_ticks > DISCONNECT_TIMEOUT_TICKS {
@@ -510,14 +532,25 @@ impl<T: Config> PeerProtocol<T> {
             }
             Body::QualityReply { .. } | Body::KeepAlive => {}
             Body::Checksum { frame, checksum } => {
-                if let Some((_, ours)) = self.local_checksums.iter().find(|(seen, _)| seen == frame)
-                    && ours != checksum
-                {
-                    events.push(PeerEvent::Desync {
+                let ours = self
+                    .local_checksums
+                    .iter()
+                    .find(|(seen, _)| seen == frame)
+                    .map(|(_, value)| *value);
+                match compare(ours, *checksum) {
+                    Compare::Match => {}
+                    Compare::Desync => events.push(PeerEvent::Desync {
                         frame: *frame,
-                        local: *ours,
+                        local: ours.unwrap_or_default(),
                         remote: *checksum,
-                    });
+                    }),
+                    Compare::NotYet => {
+                        self.remote_checksums.retain(|(seen, _)| seen != frame);
+                        self.remote_checksums.push((*frame, *checksum));
+                        if self.remote_checksums.len() > CHECKSUMS_KEPT {
+                            self.remote_checksums.remove(0);
+                        }
+                    }
                 }
             }
         }
@@ -535,6 +568,29 @@ enum Dropped {
     /// A first packet that starts past the input delay: a sender files its first real input at frame
     /// `delay`, so frames below the start would never arrive.
     PastDelay,
+}
+
+/// How many checksums of each side are kept for a comparison: only recent frames can still be contested.
+const CHECKSUMS_KEPT: usize = 64;
+
+/// The outcome of comparing the two checksums of one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compare {
+    /// Both ends computed the same state.
+    Match,
+    /// They computed different states.
+    Desync,
+    /// Ours is not published yet: the peer's is kept, and compared when it is.
+    NotYet,
+}
+
+/// Compare our checksum of a frame, if we have published it, with the peer's.
+fn compare(ours: Option<u128>, theirs: u128) -> Compare {
+    match ours {
+        Some(value) if value == theirs => Compare::Match,
+        Some(_) => Compare::Desync,
+        None => Compare::NotYet,
+    }
 }
 
 /// What a packet is, as far as admitting it goes.
@@ -645,7 +701,7 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{Body, PeerProtocol, PeerState, SYNC_RESEND_EVERY_TICKS};
+    use super::{Body, PeerEvent, PeerProtocol, PeerState, SYNC_RESEND_EVERY_TICKS};
     use crate::frame::Frame;
     use crate::player_handle::PlayerHandle;
     use crate::test_game::TestGame;
@@ -968,6 +1024,63 @@ mod tests {
             peer.received_through(),
             None,
             "and no frame counts as received"
+        );
+    }
+
+    /// Both ends report a differing checksum in either arrival order: when the peer's arrives before ours is published it
+    /// is kept, and compared when ours is.
+    #[test]
+    fn a_checksum_that_arrives_before_ours_is_kept_and_a_difference_is_reported() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        let mut replies = Vec::new();
+        let theirs: Message<test_game::TestInput> = Message {
+            magic: 0x1111_2222,
+            body: Body::Checksum {
+                frame: Frame::new(8),
+                checksum: 5,
+            },
+        };
+
+        let (_, at_arrival) = peer.on_message(&theirs, &mut replies);
+        let _ = peer.checksum_message(Frame::new(8), 6);
+        let (_, at_tick) = peer.tick(Frame::new(9));
+
+        assert!(at_arrival.is_empty(), "nothing to compare with yet");
+        assert_eq!(
+            at_tick,
+            vec![PeerEvent::Desync {
+                frame: Frame::new(8),
+                local: 6,
+                remote: 5
+            }],
+            "the difference is reported when ours is published"
+        );
+    }
+
+    #[test]
+    fn a_checksum_that_matches_is_not_reported_in_either_order() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut first = running_peer();
+        let mut second = running_peer();
+        let mut replies = Vec::new();
+        let theirs: Message<test_game::TestInput> = Message {
+            magic: 0x1111_2222,
+            body: Body::Checksum {
+                frame: Frame::new(8),
+                checksum: 5,
+            },
+        };
+
+        let _ = first.checksum_message(Frame::new(8), 5);
+        let (_, ours_first) = first.on_message(&theirs, &mut replies);
+        let (_, theirs_first) = second.on_message(&theirs, &mut replies);
+        let _ = second.checksum_message(Frame::new(8), 5);
+        let (_, after) = second.tick(Frame::new(9));
+
+        assert!(
+            ours_first.is_empty() && theirs_first.is_empty() && after.is_empty(),
+            "no desync"
         );
     }
 }

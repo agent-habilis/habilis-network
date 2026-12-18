@@ -411,10 +411,13 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     /// optional, and purely diagnostic — but it is the *only* thing that
     /// turns a silent divergence into a reported one.
     pub fn publish_checksum(&mut self) {
-        let frame = self.sync.last_confirmed_frame();
-        if frame == Frame::NULL || frame == self.last_checksum_frame {
+        let Some(frame) = checksum_due(
+            self.sync.last_confirmed_frame(),
+            self.last_checksum_frame,
+            CHECKSUM_EVERY,
+        ) else {
             return;
-        }
+        };
         let Some(cell) = self.sync.saved_state(frame) else {
             return;
         };
@@ -428,6 +431,22 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             self.transport.send_to(&message, &peer.address);
         }
     }
+}
+
+/// A checksum is published for the frames that are a multiple of this, so two peers whose confirmed frames
+/// are never the same still name the same frames: 10, 12 and 14 on one side, 11, 13 and 15 on the other,
+/// share 8 and 12.
+const CHECKSUM_EVERY: i32 = 4;
+
+/// The frame to publish a checksum for, when the last frame confirmed is `confirmed` and the last one
+/// published is `published`: the highest multiple of `every` at or below `confirmed`, when it is past what
+/// was published.
+fn checksum_due(confirmed: Frame, published: Frame, every: i32) -> Option<Frame> {
+    if confirmed == Frame::NULL || every <= 0 {
+        return None;
+    }
+    let due = Frame::new(confirmed.get() - confirmed.get() % every);
+    (due > published).then_some(due)
 }
 
 /// What the live peers' input confirms.
@@ -459,7 +478,8 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::P2PSession;
+    use super::{P2PSession, checksum_due};
+    use crate::frame::Frame;
     use crate::player_handle::PlayerHandle;
     use crate::rollback_error::RollbackError;
     use crate::test_game::{TestGame, TestInput};
@@ -503,6 +523,40 @@ mod tests {
         assert!(
             session(1_000, 0).is_err(),
             "a window past the ring would roll back to frames that are gone"
+        );
+    }
+
+    #[test]
+    fn two_ends_that_confirm_different_frames_publish_a_frame_in_common() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut left = Frame::NULL;
+        let mut right = Frame::NULL;
+        let mut published_left = Vec::new();
+        let mut published_right = Vec::new();
+
+        for confirmed in [10, 12, 14] {
+            if let Some(due) = checksum_due(Frame::new(confirmed), left, 4) {
+                left = due;
+                published_left.push(due);
+            }
+        }
+        for confirmed in [11, 13, 15] {
+            if let Some(due) = checksum_due(Frame::new(confirmed), right, 4) {
+                right = due;
+                published_right.push(due);
+            }
+        }
+
+        assert_eq!(published_left, [Frame::new(8), Frame::new(12)], "one end");
+        assert_eq!(
+            published_right,
+            [Frame::new(8), Frame::new(12)],
+            "the other end names the same frames"
+        );
+        assert_eq!(
+            checksum_due(Frame::NULL, Frame::NULL, 4),
+            None,
+            "nothing confirmed, nothing due"
         );
     }
 }
