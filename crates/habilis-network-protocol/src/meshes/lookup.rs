@@ -1803,6 +1803,62 @@ mod directory_selection_tests;
 #[cfg(kani)]
 mod proofs;
 
+/// The config region of a mesh id, and the relay ladder inside it, as a fuzz target.
+#[cfg(test)]
+mod fuzz {
+    use std::fs;
+    use std::path::Path;
+    use std::str::FromStr as _;
+
+    use super::MeshConfig;
+    use crate::meshes::LockedMesh;
+
+    /// The property of a config region, for any bytes: it decodes, or is refused; and a region that decodes is the one that its config
+    /// encodes to, so a lookup list, a relay ladder (whose URLs go through a parser of the `iroh` crate), a transport byte or a feature
+    /// flag cannot be written two ways.
+    fn check_mesh_config(bytes: &[u8]) {
+        if let Ok(config) = MeshConfig::try_from(bytes) {
+            assert_eq!(
+                config.to_bytes(),
+                bytes,
+                "a region that decodes is the region of its config"
+            );
+            assert!(config.validate().is_ok(), "a decoded config is a valid one");
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn mesh_config_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_mesh_config(bytes));
+    }
+
+    /// The golden vectors are the seeds: the config region of every mesh id fixture goes through the property.
+    #[test]
+    fn mesh_config_holds_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("mesh-id-") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("a fixture reads");
+            let mesh = LockedMesh::from_str(text.trim_end()).expect("a fixture is an id");
+            check_mesh_config(&mesh.config().to_bytes());
+            seen += 1;
+        }
+        assert!(seen >= 8, "the mesh id fixtures were found: {seen}");
+    }
+}
+
 #[cfg(test)]
 mod choice_tests {
     use super::{

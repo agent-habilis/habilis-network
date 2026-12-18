@@ -48,4 +48,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "mesh-config",
+        package: "habilis-network-protocol",
+        source: "crates/habilis-network-protocol/src/meshes/lookup.rs",
+        test: "meshes::lookup::fuzz::mesh_config_holds_for_any_bytes",
+        max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
