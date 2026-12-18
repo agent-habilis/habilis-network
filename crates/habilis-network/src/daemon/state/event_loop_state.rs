@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use iroh::{EndpointAddr, EndpointId};
 
+use super::own_run_gate::{OwnRunGate, own_run_gate};
 use super::proof_exchange::ProofExchange;
 use crate::chunk_fetch::{ChunkServeBudget, Fetches};
 #[cfg(feature = "host")]
@@ -3407,16 +3408,18 @@ impl EventLoopState {
         if message.author != *own || key == self.identity.author_key() {
             return None;
         }
-        let run = self
+        let proved: Option<u64> = self
             .proofs
             .proof_for(&key, own)
             .filter(|proof| proof.identity == ours)
-            .map(|proof| proof.run)?;
-        let newer = run > self.run && run > self.newest_own_run_seen;
-        newer.then(|| {
+            .map(|proof| proof.run);
+        if let OwnRunGate::Superseded(run) =
+            own_run_gate(self.run, self.newest_own_run_seen, proved)
+        {
             self.newest_own_run_seen = run;
-            run
-        })
+            return Some(run);
+        }
+        None
     }
 
     /// Whether the frames of this session reach the roster. A session that claims a nickname that
@@ -3428,18 +3431,15 @@ impl EventLoopState {
             let ours = self.member_identity.as_ref().map(|member| member.public());
             // A session of our member is a peer only when its run is not older than the run live here: a
             // replay of an older run must not enter the roster beside it.
-            let run = self.run;
-            let proved = |proof: &IdentityProof| {
-                ours.is_none_or(|ours| proof.identity == ours && proof.run >= run)
-            };
             let ours_here = key == self.identity.author_key();
             // the pending proof counts here too: the session of a newer run of our member shows it
-            let admitted = ours_here
-                || ours.is_none()
-                || self
-                    .proofs
-                    .proof_for_admission(&key, own)
-                    .is_some_and(proved);
+            let proved_run: Option<u64> = self
+                .proofs
+                .proof_for_admission(&key, own)
+                .filter(|proof| Some(proof.identity) == ours)
+                .map(|proof| proof.run);
+            let gate = own_run_gate(self.run, self.newest_own_run_seen, proved_run);
+            let admitted = ours_here || ours.is_none() || gate != OwnRunGate::Refuse;
             if !admitted {
                 self.proofs.note_gate_refused();
             }
