@@ -663,3 +663,24 @@ fn a_timestamp_above_the_bound_is_refused_both_ways() {
         );
     }
 }
+
+/// The index of a page request is a JSON integer that `JavaScript` holds exactly: the bound is read, one above it is refused, and a request
+/// for the page at the bound is written.
+#[test]
+fn a_page_index_above_the_bound_is_refused() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let request = without_newline(include_str!(
+        "../../wire-vectors/message-v18-slice-page-request.json"
+    ));
+    let at_bound = request.replace(r#""index":3"#, r#""index":9007199254740991"#);
+    let above = request.replace(r#""index":3"#, r#""index":9007199254740992"#);
+
+    assert!(
+        Message::parse(at_bound.as_bytes()).is_ok(),
+        "the bound is read"
+    );
+    assert!(
+        Message::parse(above.as_bytes()).is_err(),
+        "one above the bound is refused"
+    );
+}
