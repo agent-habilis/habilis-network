@@ -304,9 +304,11 @@ impl<T: Config> PeerProtocol<T> {
         // layer below and never arrives, and since the peer then never acks, the same packet would be
         // built again for the rest of the match. What does not fit goes in the next one, once these are acked.
         let mut count = self.pending.len();
-        // A short run is sent whole and not measured: the measure is a serialization of the whole message, and a peer that is up to date has a run of a
-        // few inputs on every tick. An input of a game that is up to `INPUT_PACKET_BUDGET / UNMEASURED_RUN` bytes of JSON (about 250) still fits.
-        if count <= UNMEASURED_RUN {
+        // A short run of small inputs is sent whole and not measured: the measure is a serialization of the whole message, and a peer that is up
+        // to date has a run of a few inputs on every tick. "Small" is read off each input of the run, which costs a few bytes of
+        // serialization each and not a message: the run fits when the sum of their sizes, and the envelope, fit the budget. Inputs of a larger
+        // type take the measured path below.
+        if count <= UNMEASURED_RUN && self.run_fits_unmeasured(count) {
             return Some(self.input_packet(start_frame, count));
         }
         loop {
@@ -317,6 +319,21 @@ impl<T: Config> PeerProtocol<T> {
             }
             count = (count * INPUT_PACKET_BUDGET / size).clamp(1, count - 1);
         }
+    }
+
+    /// Whether the oldest `count` unacked inputs fit [`INPUT_PACKET_BUDGET`] without the message being measured: the sum of the sizes of their encodings, a comma
+    /// for each, and the room that [`ENVELOPE_ALLOWANCE`] keeps for the rest of the message. Each input is encoded on its own (at most
+    /// [`UNMEASURED_RUN`] of them, a few bytes each), because the size of an input can vary with its value: a small one first does not say that a later one is small.
+    fn run_fits_unmeasured(&self, count: usize) -> bool {
+        let mut total = ENVELOPE_ALLOWANCE;
+        let run = self.pending.iter().take(count);
+        for (_, input) in run {
+            let Ok(text) = serde_json::to_string(input) else {
+                return false;
+            };
+            total = total.saturating_add(text.len()).saturating_add(1);
+        }
+        total <= INPUT_PACKET_BUDGET
     }
 
     /// The input packet of the oldest `count` unacked inputs, which start at `start_frame`.
@@ -597,8 +614,11 @@ enum Dropped {
 /// the wire limit of one gossip message (3840 bytes), with its envelope, and a sealed body grows by a third.
 const INPUT_PACKET_BUDGET: usize = 2048;
 
-/// A run of this many unacked inputs or fewer is sent without being measured against [`INPUT_PACKET_BUDGET`].
+/// A run of this many unacked inputs or fewer is sent without being measured against [`INPUT_PACKET_BUDGET`], when its inputs are small.
 const UNMEASURED_RUN: usize = 8;
+
+/// The bytes of an input packet that are not its inputs: the magic, the body tag, the start frame and the ack, with room to spare.
+const ENVELOPE_ALLOWANCE: usize = 256;
 
 /// How many checksums of each side are kept for a comparison: only recent frames can still be contested.
 const CHECKSUMS_KEPT: usize = 64;
@@ -731,6 +751,7 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::{Body, PeerEvent, PeerProtocol, PeerState, QUEUE_LEN, SYNC_RESEND_EVERY_TICKS};
+    use crate::config::Config;
     use crate::frame::Frame;
     use crate::player_handle::PlayerHandle;
     use crate::test_game::TestGame;
@@ -1216,6 +1237,78 @@ mod tests {
             packet.inputs.len(),
             super::UNMEASURED_RUN,
             "all of the short run"
+        );
+    }
+
+    /// A game whose input is large: 32 numbers, about 650 bytes of JSON each at the largest.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+    struct BigInput([u64; 32]);
+
+    #[derive(Clone)]
+    struct BigGame;
+
+    impl Config for BigGame {
+        type Input = BigInput;
+        type State = test_game::TestState;
+        type Address = String;
+    }
+
+    /// A short run is sent unmeasured only when the inputs are small: a run of eight inputs of 650 bytes is past the wire limit, and a packet past it is dropped for
+    /// ever, since the peer then never acks.
+    #[test]
+    fn a_short_run_of_large_inputs_is_still_cut_to_fit_the_wire() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer: PeerProtocol<BigGame> =
+            PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234);
+        peer.remote_magic = Some(0x1111_2222);
+        peer.state = PeerState::Running;
+        for frame in 0..super::UNMEASURED_RUN {
+            peer.send_input(
+                Frame::new(i32::try_from(frame).expect("small")),
+                BigInput([u64::MAX; 32]),
+            );
+        }
+
+        let message = peer.input_message().expect("something is unacked");
+
+        let size = serde_json::to_string(&message).expect("serializes").len();
+        assert!(
+            size <= super::INPUT_PACKET_BUDGET,
+            "the packet fits the budget: {size} bytes"
+        );
+        let Body::Input(packet) = &message.body else {
+            panic!("an input packet");
+        };
+        assert!(
+            !packet.inputs.is_empty() && packet.inputs.len() < super::UNMEASURED_RUN,
+            "some of the run, not all of it: {}",
+            packet.inputs.len()
+        );
+    }
+
+    /// An input type whose values vary in size: a run whose first input is small and a later one is large is cut to fit, so the size of the
+    /// run is the sum of the sizes of its inputs and not the size of the first one times the count.
+    #[test]
+    fn a_short_run_with_a_small_first_input_and_large_later_ones_is_cut_to_fit_the_wire() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer: PeerProtocol<BigGame> =
+            PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234);
+        peer.remote_magic = Some(0x1111_2222);
+        peer.state = PeerState::Running;
+        peer.send_input(Frame::new(0), BigInput([0; 32]));
+        for frame in 1..super::UNMEASURED_RUN {
+            peer.send_input(
+                Frame::new(i32::try_from(frame).expect("small")),
+                BigInput([u64::MAX; 32]),
+            );
+        }
+
+        let message = peer.input_message().expect("something is unacked");
+
+        let size = serde_json::to_string(&message).expect("serializes").len();
+        assert!(
+            size <= super::INPUT_PACKET_BUDGET,
+            "the packet fits the budget: {size} bytes"
         );
     }
 }
