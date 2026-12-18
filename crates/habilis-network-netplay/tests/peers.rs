@@ -14,12 +14,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use habilis_network_netplay::{
-    Config, Event, Message, P2PSession, PlayerHandle, Request, RollbackError, SessionState,
+    Body, Config, Event, Message, P2PSession, PlayerHandle, Request, RollbackError, SessionState,
     Transport,
 };
 use serde::{Deserialize, Serialize};
 
-use std::{cell, mem};
+use std::iter::Enumerate;
+use std::{cell, mem, slice};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct Input(i32);
 
@@ -79,10 +80,17 @@ struct Network {
     delayed: Vec<(usize, usize, Message<Input>)>,
     impairment: Impairment,
     rng_state: u64,
+    /// The frames of every input packet that a peer sent, by sender: what went on the wire, before loss.
+    sent_frames: HashMap<usize, Vec<i32>>,
 }
 
 impl Network {
     fn deliver(&mut self, from: usize, to: usize, message: Message<Input>) {
+        if let Body::Input(packet) = &message.body {
+            let first = packet.start_frame.get();
+            let frames = self.sent_frames.entry(from).or_default();
+            frames.extend((first..).zip(&packet.inputs).map(|(frame, _)| frame));
+        }
         let mut generator = Rng(self.rng_state);
         let dropped = generator.chance(self.impairment.drop);
         let duplicated = generator.chance(self.impairment.duplicate);
@@ -166,6 +174,15 @@ impl Peer {
 
 /// Build `count` peers on one network, with the given impairment.
 fn build(count: usize, impairment: Impairment) -> (Rc<cell::RefCell<Network>>, Vec<Peer>) {
+    build_with_window(count, impairment, 8)
+}
+
+/// [`build`] with a prediction window of `max_prediction` frames.
+fn build_with_window(
+    count: usize,
+    impairment: Impairment,
+    max_prediction: usize,
+) -> (Rc<cell::RefCell<Network>>, Vec<Peer>) {
     let net = Rc::new(cell::RefCell::new(Network {
         impairment,
         rng_state: 0x1234_5678,
@@ -184,7 +201,7 @@ fn build(count: usize, impairment: Impairment) -> (Rc<cell::RefCell<Network>>, V
                     addrs.clone(),
                     PlayerHandle::new(handle),
                     wire,
-                    8,
+                    max_prediction,
                     0,
                     // A distinct nonce per peer, as a real session would.
                     0xa000 + u32::try_from(handle).expect("handle fits"),
@@ -338,4 +355,48 @@ fn assert_converged(peers: &[Peer]) {
         highest - lowest <= 16,
         "peers drifted apart instead of pacing together: {frames:?}"
     );
+}
+
+/// With no prediction a frame runs only when every player's input for it is in, so each peer must file
+/// and send its own input for a frame before it can have the others': two real sessions that wait for
+/// each other's first input before sending their own never leave frame 0.
+#[test]
+fn two_peers_with_no_prediction_run_in_lockstep() {
+    let (net, mut peers) = build_with_window(2, Impairment::default(), 0);
+
+    run(&net, &mut peers, 200);
+
+    let frames: Vec<i32> = peers.iter().map(|peer| peer.state.frame).collect();
+    assert!(
+        frames.iter().all(|frame| *frame > 20),
+        "both peers get past frame 20 with a window of 0, got {frames:?}"
+    );
+    assert_converged(&peers);
+}
+
+/// Sending the local input before the prediction gate must not move the frame it is sent at: with a
+/// window, each peer's input for frame N goes out once, as frame N, and the frames sent are the frames
+/// simulated, in order.
+#[test]
+fn the_frames_a_peer_sends_are_the_frames_it_simulates_in_order() {
+    let (net, mut peers) = build(2, Impairment::default());
+
+    run(&net, &mut peers, 120);
+
+    let indexed_peers: Enumerate<slice::Iter<'_, Peer>> = peers.iter().enumerate();
+    for (handle, peer) in indexed_peers {
+        let network = net.borrow();
+        let sent: &[i32] = network.sent_frames.get(&handle).map_or(&[], Vec::as_slice);
+        let mut once: Vec<i32> = sent.to_vec();
+        once.dedup();
+        let highest: i32 = once.iter().copied().max().unwrap_or(-1);
+        assert!(
+            highest >= peer.state.frame - 2,
+            "peer {handle} sent the frames it simulated, bar the one that waits for the next poll"
+        );
+        assert!(
+            once.windows(2).all(|pair| pair[1] >= pair[0]),
+            "peer {handle} sent its frames in order"
+        );
+    }
 }

@@ -85,6 +85,8 @@ pub struct P2PSession<T: Config, Link: Transport<T>> {
     /// input for the *same* frame again next tick. Filing on receipt would
     /// add that frame twice.
     local_input: Option<T::Input>,
+    /// The frame whose local input is filed and sent already, so a retried frame files it once.
+    filed_at: Option<Frame>,
     /// Packets received for an address this match has no peer for. A session
     /// that never leaves `Synchronizing` while the transport is busy is
     /// either this or a nonce mismatch, and the two look identical from
@@ -166,6 +168,7 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             skip_frames: 0,
             last_checksum_frame: Frame::NULL,
             local_input: None,
+            filed_at: None,
             unaddressed_drops: 0,
         })
     }
@@ -343,6 +346,14 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     /// Advance one frame, rolling back first if a prediction turned out
     /// wrong. Fulfil the returned requests in order.
     ///
+    /// One call advances at most one frame, however far behind the session is: a catch-up is one
+    /// frame for each call, so call it once for each poll of the remote peers.
+    ///
+    /// The local input is filed and sent the first time a frame is tried, before the prediction
+    /// check: with a window of zero every peer waits for the others' input to a frame, and one that
+    /// sent only after the check would be waited for in turn. A retry of the same frame keeps the input
+    /// that was filed.
+    ///
     /// # Errors
     /// [`RollbackError::PredictionLimit`] if the session is too far ahead of
     /// confirmation, or is deliberately yielding so a peer can catch up. Not
@@ -361,16 +372,24 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
         let Some(input) = self.local_input else {
             return Err(RollbackError::MissingLocalInput);
         };
-        // File it only now that the frame is definitely advancing, and only
-        // if the prediction window allows — on `Err` the buffered input is
-        // left in place for the retry.
-        let frame = self.sync.add_local_input(self.local_handle, input)?;
-        self.local_input = None;
-        if frame != Frame::NULL {
-            for peer in &mut self.peers {
-                peer.send_input(frame, input);
+        // File and send the input before the prediction gate, once a frame: the gate limits the
+        // simulation, and with a window of zero every peer waits for the others' input to this frame,
+        // so a peer that sent only after the gate would be waited for in turn. A retry of a frame that
+        // is gated again finds its input filed.
+        let current = self.sync.current_frame();
+        if self.filed_at != Some(current) {
+            let frame = self.sync.file_local_input(self.local_handle, input)?;
+            self.filed_at = Some(current);
+            if frame != Frame::NULL {
+                for peer in &mut self.peers {
+                    peer.send_input(frame, input);
+                }
             }
         }
+        if !self.sync.may_simulate_current() {
+            return Err(RollbackError::PredictionLimit);
+        }
+        self.local_input = None;
 
         let mut requests = Vec::new();
         // Undo any frame a late input has invalidated before adding more.

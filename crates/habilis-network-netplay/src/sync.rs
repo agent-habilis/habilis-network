@@ -105,7 +105,7 @@ impl<T: Config> Sync<T> {
     /// Whether the current frame may be simulated: it adds at most `max_prediction` unconfirmed
     /// frames. A current frame whose inputs are all confirmed adds none, so with a `max_prediction`
     /// of zero (lockstep) a frame runs exactly when every player's input for it is in.
-    fn may_simulate_current(&self) -> bool {
+    pub(crate) fn may_simulate_current(&self) -> bool {
         may_simulate(
             self.current_frame,
             self.last_confirmed_frame,
@@ -113,13 +113,28 @@ impl<T: Config> Sync<T> {
         )
     }
 
-    /// Record this peer's own input for the current frame.
+    /// Record this peer's own input for the current frame, and return the frame it is filed under.
+    ///
+    /// Filing is not gated: the prediction window limits the simulation ([`Self::may_simulate_current`]),
+    /// and a peer that waits for the others' input before filing its own would be waited for in turn.
     ///
     /// # Errors
-    /// [`RollbackError::PredictionLimit`] if simulating the current frame would put us more than
-    /// `max_prediction` frames ahead of confirmation — the caller must stop advancing and let
-    /// remote inputs catch up.
-    pub(crate) fn add_local_input(
+    /// [`RollbackError::InvalidPlayer`] if `player` is out of range.
+    pub(crate) fn file_local_input(
+        &mut self,
+        player: PlayerHandle,
+        input: T::Input,
+    ) -> Result<Frame, RollbackError> {
+        let queue = self
+            .input_queues
+            .get_mut(player.index())
+            .ok_or(RollbackError::InvalidPlayer(player))?;
+        Ok(queue.add_input(self.current_frame, input))
+    }
+
+    /// [`Self::file_local_input`] when the window allows the frame, as the sync tests drive it.
+    #[cfg(test)]
+    fn add_local_input(
         &mut self,
         player: PlayerHandle,
         input: T::Input,
@@ -127,11 +142,7 @@ impl<T: Config> Sync<T> {
         if !self.may_simulate_current() {
             return Err(RollbackError::PredictionLimit);
         }
-        let queue = self
-            .input_queues
-            .get_mut(player.index())
-            .ok_or(RollbackError::InvalidPlayer(player))?;
-        Ok(queue.add_input(self.current_frame, input))
+        self.file_local_input(player, input)
     }
 
     /// Record a remote peer's real input for a specific frame.
