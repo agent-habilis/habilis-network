@@ -53,7 +53,9 @@ fn default_directives(release: bool, consumer_pins: &str) -> String {
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use std::cell::RefCell;
+    use std::env;
 
+    use tracing::level_filters::LevelFilter;
     use tracing::{Event, Subscriber, subscriber};
     use tracing_subscriber::layer::{Context, SubscriberExt};
     use tracing_subscriber::{EnvFilter, Layer};
@@ -100,6 +102,39 @@ mod tests {
             seen,
             ["n0_mainline::actor::socket", "habilis_network::lookup"],
             "the release default must drop the bootstrap error of n0_mainline::core, and only it"
+        );
+    }
+
+    /// The consumer pins come last, after a comma, and an empty list adds no comma: a trailing comma would be an empty directive.
+    #[test]
+    fn the_consumer_pins_follow_the_subsystems_after_one_comma() {
+        let without = super::default_directives(false, "");
+        let with = super::default_directives(false, "x=debug");
+
+        assert!(
+            !without.ends_with(','),
+            "no pins, no trailing comma: {without}"
+        );
+        assert_eq!(
+            with,
+            format!("{without},x=debug"),
+            "the pins follow after one comma"
+        );
+    }
+
+    /// With no `RUST_LOG`, a debug build logs at `info`, as the directives of a debug profile say, and not at the `error` of a release.
+    #[test]
+    fn a_debug_build_filters_at_info_unless_the_environment_says_otherwise() {
+        if env::var_os("RUST_LOG").is_some() {
+            return;
+        }
+
+        let hint = super::log_filter("").max_level_hint();
+
+        assert_eq!(
+            hint,
+            Some(LevelFilter::INFO),
+            "a debug build must not take the release base"
         );
     }
 
