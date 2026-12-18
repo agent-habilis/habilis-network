@@ -86,4 +86,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "structure-units",
+        package: "habilis-network-doc",
+        source: "crates/habilis-network-doc/src/structure.rs",
+        test: "structure::fuzz::units_hold_for_any_bytes",
+        max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];

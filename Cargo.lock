@@ -1704,6 +1704,7 @@ dependencies = [
 name = "habilis-network-doc"
 version = "0.8.4"
 dependencies = [
+ "bolero",
  "bs58",
  "habilis-network-chunks",
  "habilis-network-protocol",
