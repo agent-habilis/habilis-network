@@ -1,3 +1,4 @@
+use std::ops::Add;
 use std::time::Duration;
 
 use n0_future::time::Instant;
@@ -12,25 +13,28 @@ use n0_future::time::Instant;
 /// on any other node [`due`](Self::due) stays `None`, and the loop arms no timer.
 #[cfg(feature = "multihop")]
 #[derive(Debug, Clone)]
-pub(crate) struct EarlyVector {
+pub(crate) struct EarlyVector<Stamp = Instant> {
     gap: Duration,
-    pace: Pace,
+    pace: Pace<Stamp>,
 }
 
 /// Where the pace stands.
 #[cfg(feature = "multihop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pace {
+enum Pace<Stamp = Instant> {
     /// No vector went out in the last gap: a change goes out at once.
     Ready,
     /// A vector went out, and the gap ends `until`. No change waits.
-    Cooling { until: Instant },
+    Cooling { until: Stamp },
     /// A change came inside the gap, and goes out `at` its end.
-    Due { at: Instant },
+    Due { at: Stamp },
 }
 
 #[cfg(feature = "multihop")]
-impl EarlyVector {
+impl<Stamp> EarlyVector<Stamp>
+where
+    Stamp: Copy + PartialOrd + Add<Duration, Output = Stamp>,
+{
     pub(crate) fn new(gap: Duration) -> Self {
         Self {
             gap,
@@ -40,7 +44,7 @@ impl EarlyVector {
 
     /// Whether a vector for a change may go out at `now`. When the gap since the last one has not
     /// passed, the change is due at its end and the answer is no.
-    pub(crate) fn admit(&mut self, now: Instant) -> bool {
+    pub(crate) fn admit(&mut self, now: Stamp) -> bool {
         match self.pace {
             Pace::Ready => true,
             Pace::Cooling { until } | Pace::Due { at: until } if now >= until => true,
@@ -54,14 +58,14 @@ impl EarlyVector {
 
     /// A vector went out at `now`, from a change or from the tick: the gap starts again, and the
     /// change that was due is in it.
-    pub(crate) fn sent(&mut self, now: Instant) {
+    pub(crate) fn sent(&mut self, now: Stamp) {
         self.pace = Pace::Cooling {
             until: now + self.gap,
         };
     }
 
     /// When a change that the gap held back is due, if one is.
-    pub(crate) fn due(&self) -> Option<Instant> {
+    pub(crate) fn due(&self) -> Option<Stamp> {
         match self.pace {
             Pace::Due { at } => Some(at),
             Pace::Ready | Pace::Cooling { .. } => None,
@@ -75,6 +79,9 @@ impl EarlyVector {
         }
     }
 }
+
+#[cfg(all(kani, feature = "multihop"))]
+mod proofs;
 
 #[cfg(all(test, feature = "multihop"))]
 mod tests {
