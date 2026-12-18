@@ -1502,6 +1502,7 @@ dependencies = [
  "blake3",
  "bytes",
  "habilis-network-iroh-transport-util",
+ "habilis-network-util",
  "iroh",
  "iroh-base",
  "n0-future",
