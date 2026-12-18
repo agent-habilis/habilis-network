@@ -91,17 +91,7 @@ pub(crate) fn observe(
         // eviction. A peer that is new to us gets its first entry from any frame, or the sweep
         // could never evict it.
         let heard_now = Instant::now();
-        match state.last_seen.get_mut(&key) {
-            Some(seen) if proves || known_and_live => {
-                *seen = heard_now;
-                state.clock_evidence.heard.insert(key, heard_now);
-            }
-            Some(_) => {}
-            None => {
-                state.last_seen.insert(key, heard_now);
-                state.clock_evidence.heard.insert(key, heard_now);
-            }
-        }
+        state.heard.note(key, heard_now, proves || known_and_live);
         if proves {
             // The newest stamp of the key, on its own clock: the test of a return compares two
             // stamps of one clock, so a skew between that clock and ours cancels.
@@ -854,8 +844,8 @@ mod churn_red {
                     "the frame is new to the seen set"
                 );
             }
-            let age =
-                Instant::now().duration_since(state.last_seen[&state.key_named(who.as_str())]);
+            let who_key = state.key_named(who.as_str());
+            let age = Instant::now().duration_since(state.heard.mark(&who_key));
             assert!(
                 age >= Duration::from_secs(59),
                 "a replay moved the last-heard mark to {age:?} ago"
@@ -899,8 +889,8 @@ mod churn_red {
                 receive(&info, &mut state, &context),
                 "the frame is new to the seen set"
             );
-            let age =
-                Instant::now().duration_since(state.last_seen[&state.key_named(who.as_str())]);
+            let who_key = state.key_named(who.as_str());
+            let age = Instant::now().duration_since(state.heard.mark(&who_key));
             assert!(
                 age < Duration::from_secs(5),
                 "a fresh peer info did not count as a sign of life: {age:?} ago"
@@ -1226,8 +1216,8 @@ mod churn_red {
                 receive(&slow, &mut state, &context),
                 "the frame is new to the seen set"
             );
-            let age =
-                Instant::now().duration_since(state.last_seen[&state.key_named(who.as_str())]);
+            let who_key = state.key_named(who.as_str());
+            let age = Instant::now().duration_since(state.heard.mark(&who_key));
             assert!(
                 age < Duration::from_secs(5),
                 "a live frame of a shown peer did not refresh it: heard {age:?} ago"
@@ -2029,7 +2019,7 @@ mod churn_red {
             state.clock_evidence.live_run.insert(kept_key, record);
             state.clock_evidence.live_run.insert(gone_key, record);
             for key in [kept_key, gone_key] {
-                state.clock_evidence.heard.insert(key, Instant::now());
+                state.heard.insert(key, Instant::now());
                 state.exposure.hold_back(key);
             }
 
@@ -2041,8 +2031,8 @@ mod churn_red {
                 "the pre-join record does not follow the roster: {pre_join_keys:?}"
             );
             assert!(
-                state.clock_evidence.heard.contains_key(&kept_key)
-                    && !state.clock_evidence.heard.contains_key(&gone_key)
+                state.heard.contains_key(&kept_key)
+                    && !state.heard.contains_key(&gone_key)
                     && state.exposure.is_held_back(&kept_key)
                     && !state.exposure.is_held_back(&gone_key),
                 "the heard marks and the unshown returns do not follow the roster"
@@ -2346,7 +2336,7 @@ mod churn_red {
             let silent = Instant::now()
                 .checked_sub(alive_timeout() + Duration::from_secs(10))
                 .expect("the monotonic clock has run past the alive timeout since boot");
-            state.last_seen.insert(key, silent);
+            state.heard.insert(key, silent);
             tick_sweep(&mut state, &rig.sink);
 
             let back = alive(&rig.mesh, &who, &peer, UnixSecs::now());
@@ -2484,7 +2474,7 @@ mod churn_red {
             let heard = Instant::now()
                 .checked_sub(Duration::from_secs(60))
                 .expect("the monotonic clock has run past 60 s since boot");
-            state.last_seen.insert(live_run.author_key(), heard);
+            state.heard.insert(live_run.author_key(), heard);
 
             let relayed = alive(
                 &rig.mesh,
@@ -2497,7 +2487,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             assert_eq!(
-                state.last_seen.get(&live_run.author_key()),
+                state.heard.get(&live_run.author_key()),
                 Some(&heard),
                 "a replayed frame of the killed run moved the last-heard mark of the live run"
             );
@@ -2509,7 +2499,7 @@ mod churn_red {
             );
             assert!(
                 state
-                    .last_seen
+                    .heard
                     .get(&live_run.author_key())
                     .is_some_and(|seen| *seen > heard),
                 "a frame of the live run did not move its last-heard mark"
@@ -2991,7 +2981,7 @@ mod churn_red {
             let silent = Instant::now()
                 .checked_sub(alive_timeout() + Duration::from_secs(10))
                 .expect("the monotonic clock has run past the alive timeout since boot");
-            state.last_seen.insert(old_run.author_key(), silent);
+            state.heard.insert(old_run.author_key(), silent);
             tick_sweep(&mut state, &rig.sink);
 
             assert_eq!(

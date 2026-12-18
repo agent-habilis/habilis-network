@@ -4,9 +4,9 @@ use super::TestDrop;
 use super::TestHold;
 use super::peer_info_flood::PeerInfoFlood;
 use super::{
-    BeaconNote, DirectCounts, DirectState, Exposure, IdleCounters, JoinAsk, KeyOfError, Latch,
-    LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag, RivalFlag,
-    RosterEntry, RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
+    BeaconNote, DirectCounts, DirectState, Exposure, HeardBook, IdleCounters, JoinAsk, KeyOfError,
+    Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag,
+    RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -484,9 +484,6 @@ pub(crate) struct ClockEvidence {
     /// in one frame. A run of frames of one key, each a time after the one before on both clocks
     /// and at the pace of our clock, shows that the peer sends now.
     pub(crate) live_run: HashMap<AuthorKey, LiveRun>,
-    /// The real last-heard instant of each peer. The stall forgiveness moves the eviction mark
-    /// (`last_seen`) and leaves this one, which the roster reports.
-    pub(crate) heard: HashMap<AuthorKey, Instant>,
     /// The silence that the wall clock counted and the monotonic clock did not (a suspend), added
     /// to each quiet peer. A span, not a moved `Instant`: an `Instant` cannot go back past the
     /// origin of its clock, and a browser clock starts at the page load.
@@ -509,7 +506,6 @@ impl Default for ClockEvidence {
         Self {
             step_back: HashMap::new(),
             live_run: HashMap::new(),
-            heard: HashMap::new(),
             quiet_aged: HashMap::new(),
             suspends: SuspendLedger::default(),
             lapsed_quiet: BoundedFifoSet::new(QUIET_CAP),
@@ -672,7 +668,7 @@ pub struct EventLoopState {
     pub(crate) peers: HashSet<AuthorKey>,
     /// Implicit-heartbeat tracker: author key -> last time we heard
     /// anything from that peer. Drives sweep-based eviction.
-    pub(crate) last_seen: HashMap<AuthorKey, Instant>,
+    pub(crate) heard: HeardBook,
     /// The nickname that each key of the roster last used. The roster is keyed by author key: a
     /// nickname is a label, and two live keys can hold one, so each key is a peer of its own. A key
     /// that is neither a peer, quiet nor lapsed drops its entry in the sweep.
@@ -1134,7 +1130,7 @@ impl EventLoopState {
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drops_fired: 0,
             peers: HashSet::new(),
-            last_seen: HashMap::new(),
+            heard: HeardBook::default(),
             peer_endpoints: HashMap::new(),
             rendezvous_id: None,
             owed_backfill: HashMap::new(),
@@ -1311,10 +1307,7 @@ impl EventLoopState {
     pub fn roster_snapshot(&self) -> RosterSnapshot {
         let now = Instant::now();
         let secs_since = |seen: &Instant| now.duration_since(*seen).as_secs();
-        let heard_at = |key: &AuthorKey| -> Option<&Instant> {
-            let heard = self.clock_evidence.heard.get(key);
-            heard.or_else(|| self.last_seen.get(key))
-        };
+        let heard_at = |key: &AuthorKey| -> Option<&Instant> { self.heard.real(key) };
         let lane = |key: &AuthorKey| transport::lane_for(key, self);
         let member_of = |key: &AuthorKey, nick: &Nickname| self.proofs.member_of(key, nick);
         let shown = self
@@ -1867,7 +1860,7 @@ impl EventLoopState {
     pub(crate) fn forget_key(&mut self, key: AuthorKey) -> Vec<EndpointAddr> {
         self.peers.remove(&key);
         self.proofs.forget(&key);
-        self.last_seen.remove(&key);
+        self.heard.remove(&key);
         self.peer_stamp.remove(&key);
         self.quiet.remove(&key);
         self.quiet_since.remove(&key);
@@ -1875,7 +1868,6 @@ impl EventLoopState {
         self.exposure.forget(&key);
         self.clock_evidence.step_back.remove(&key);
         self.clock_evidence.live_run.remove(&key);
-        self.clock_evidence.heard.remove(&key);
         self.clock_evidence.lapsed_quiet.remove(&key);
         self.proven_endpoints.forget_trust(&key);
         self.seal_keys.remove(&key);
@@ -3072,7 +3064,7 @@ impl EventLoopState {
 
     pub(crate) fn last_seen_for_test(&mut self, nickname: &str, at: Instant) {
         let key = self.name_key(nickname);
-        self.last_seen.insert(key, at);
+        self.heard.insert(key, at);
     }
 
     pub(crate) fn quiet_since_for_test(&mut self, nickname: &str, at: Instant) {

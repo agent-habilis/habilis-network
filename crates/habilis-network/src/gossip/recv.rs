@@ -5637,7 +5637,7 @@ mod first_contact_tests {
             let silent = clock::Instant::now()
                 .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
                 .expect("a past instant");
-            state.last_seen.insert(test_key("far-side"), silent);
+            state.heard.insert(test_key("far-side"), silent);
             state.peer_for_test("far-side");
             state.surfaced_for_test("far-side");
             heartbeat::tick_sweep(&mut state, &SilentSink);
@@ -7009,13 +7009,13 @@ mod first_contact_tests {
             ingest(wire(&first), &mut state, &mut app, &context).await;
             ingest(wire(&shard(1, "world")), &mut state, &mut app, &context).await;
             let surfaced = clock::Instant::now();
-            state.last_seen.insert(key, surfaced);
+            state.heard.insert(key, surfaced);
             tokio_time::sleep(Duration::from_millis(5)).await;
 
             ingest(wire(&first), &mut state, &mut app, &context).await;
 
             assert_eq!(
-                state.last_seen.get(&key),
+                state.heard.get(&key),
                 Some(&surfaced),
                 "a repeat of a surfaced shard refreshed the sighting of its author"
             );

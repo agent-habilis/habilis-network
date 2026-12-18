@@ -50,16 +50,14 @@ pub(crate) async fn tick_alive(
 /// that time stays in the roster up to one alive timeout (90 s) longer. A step back of the wall
 /// clock does not trigger it. Only a gap above one alive timeout acts.
 ///
-/// The roster keeps reporting the real last-heard time of a peer, which `clock_evidence.heard`
+/// The roster keeps reporting the real last-heard time of a peer, which `heard`
 /// holds: the forgiveness moves the eviction mark only.
 pub(crate) fn forgive_stall(state: &mut EventLoopState, gap: Duration) {
     if gap <= alive_timeout() {
         return;
     }
     let now = Instant::now();
-    for seen in state.last_seen.values_mut() {
-        *seen = now;
-    }
+    state.heard.forgive_stall(now);
     tracing::debug!(
         target: "habilis_network::lifecycle",
         gap_secs = gap.as_secs(),
@@ -137,16 +135,13 @@ fn age_by_suspends_since(state: &mut EventLoopState, key: AuthorKey, heard: Inst
 pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
     let now = Instant::now();
     let timeout = alive_timeout();
-    let silent = state
-        .last_seen
-        .iter()
-        .filter(|(_, seen)| now.duration_since(**seen) > timeout);
-    let expired: Vec<(AuthorKey, Instant)> = silent.map(|(key, seen)| (*key, *seen)).collect();
-    for (key, forgiven) in expired {
-        state.last_seen.remove(&key);
+    for key in state.heard.silent(now, timeout) {
         // The eviction mark may be a stall forgiveness. The roster and the event report when the
         // peer was really heard.
-        let seen = state.clock_evidence.heard.remove(&key).unwrap_or(forgiven);
+        let Some(heard) = state.heard.remove(&key) else {
+            continue;
+        };
+        let seen = heard.real;
         let age = now.duration_since(seen).as_secs();
         let silence = Silence::of(standing_of(&key, state));
         if silence != Silence::Absent {
@@ -253,7 +248,7 @@ fn prune_per_key_state(state: &mut EventLoopState) {
         .clock_evidence
         .live_run
         .retain(|key, _| is_peer(key) || is_quiet(key));
-    state.clock_evidence.heard.retain(|key, _| is_peer(key));
+    state.heard.retain(is_peer);
     state.exposure.retain_held_back(is_peer);
     let lapsed = &state.clock_evidence.lapsed_quiet;
     let in_roster = |key: &AuthorKey| is_peer(key) || is_quiet(key) || lapsed.contains(key);
@@ -506,7 +501,7 @@ mod tests {
             state.names.insert(key, twin.clone());
             state.peers.insert(key);
             state.exposure.surface(key);
-            state.last_seen.insert(key, Instant::now());
+            state.heard.insert(key, Instant::now());
         }
         state.unicast_pool.note_addr(&held);
         state.unicast_pool.note_addr(&retained);
@@ -516,7 +511,7 @@ mod tests {
         let heard = Instant::now()
             .checked_sub(silent_for)
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(older, heard);
+        state.heard.insert(older, heard);
 
         tick_sweep(&mut state, &SilentSink);
 
@@ -554,7 +549,7 @@ mod tests {
             let seen = Instant::now()
                 .checked_sub(silent_for)
                 .expect("the monotonic clock has run past the alive timeout since boot");
-            state.last_seen.insert(test_key(name), seen);
+            state.heard.insert(test_key(name), seen);
             state.peer_for_test(name);
             state.surfaced_for_test(name);
         }
@@ -574,7 +569,7 @@ mod tests {
         let seen = Instant::now()
             .checked_sub(silent_for)
             .expect("the monotonic clock has run past the alive timeout since boot");
-        punctual.last_seen.insert(test_key("swift-cedar"), seen);
+        punctual.heard.insert(test_key("swift-cedar"), seen);
         punctual.peer_for_test("swift-cedar");
         punctual.surfaced_for_test("swift-cedar");
         forgive_stall(&mut punctual, tuning::sweep_interval());
@@ -594,7 +589,7 @@ mod tests {
             .checked_sub(timeout * 3)
             .expect("the monotonic clock has run past three alive timeouts since boot");
         for name in ["swift-cedar", "lost-heron"] {
-            state.last_seen.insert(test_key(name), long_ago);
+            state.heard.insert(test_key(name), long_ago);
             state.peer_for_test(name);
             state.surfaced_for_test(name);
         }
@@ -610,8 +605,8 @@ mod tests {
         let silent = Instant::now()
             .checked_sub(timeout + Duration::from_secs(1))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("swift-cedar"), spoke);
-        state.last_seen.insert(test_key("lost-heron"), silent);
+        state.heard.insert(test_key("swift-cedar"), spoke);
+        state.heard.insert(test_key("lost-heron"), silent);
         tick_sweep(&mut state, &SilentSink);
         assert!(
             state.peers.contains(&test_key("swift-cedar"))
@@ -636,7 +631,7 @@ mod tests {
                 .expect("the monotonic clock has run past the span since boot")
         };
         for name in ["swift-cedar", "lost-heron"] {
-            state.last_seen.insert(test_key(name), ago(timeout * 3));
+            state.heard.insert(test_key(name), ago(timeout * 3));
             state.peer_for_test(name);
             state.surfaced_for_test(name);
         }
@@ -648,10 +643,10 @@ mod tests {
 
         // The loop runs for 100 s, then stalls again. Only swift-cedar spoke in between.
         state
-            .last_seen
+            .heard
             .insert(test_key("swift-cedar"), ago(Duration::from_secs(5)));
         state
-            .last_seen
+            .heard
             .insert(test_key("lost-heron"), ago(Duration::from_secs(100)));
         forgive_stall(&mut state, timeout * 2);
         tick_sweep(&mut state, &SilentSink);
@@ -663,9 +658,9 @@ mod tests {
 
         // One timeout after the last stall the dead peer goes and the live one stays.
         state
-            .last_seen
+            .heard
             .insert(test_key("swift-cedar"), ago(Duration::from_secs(5)));
-        state.last_seen.insert(
+        state.heard.insert(
             test_key("lost-heron"),
             ago(timeout + Duration::from_secs(1)),
         );
@@ -1073,9 +1068,7 @@ mod tests {
             iroh::EndpointAddr::new(endpoint),
         );
         state.peer_for_test("kept-fern");
-        state
-            .last_seen
-            .insert(test_key("kept-fern"), Instant::now());
+        state.heard.insert(test_key("kept-fern"), Instant::now());
         state.path_kinds.insert(endpoint, PathKind::WebRtc);
         state.path_watchers.insert(endpoint, None);
         state.direct.insert(endpoint, DirectState::Direct);
@@ -1106,7 +1099,7 @@ mod tests {
         let first = iroh::SecretKey::from_bytes(&[8; 32]).public();
         let second = iroh::SecretKey::from_bytes(&[9; 32]).public();
         state.peers.insert(key);
-        state.last_seen.insert(key, Instant::now());
+        state.heard.insert(key, Instant::now());
         state.names.insert(key, nick("old-name"));
         state.bind_peer_endpoint(key, nick("old-name"), iroh::EndpointAddr::new(first));
         state.names.insert(key, nick("new-name"));
@@ -1279,9 +1272,7 @@ mod tests {
             iroh::EndpointAddr::new(endpoint),
         );
         state.peer_for_test("back-fern");
-        state
-            .last_seen
-            .insert(test_key("back-fern"), Instant::now());
+        state.heard.insert(test_key("back-fern"), Instant::now());
 
         tick_sweep(&mut state, &SilentSink);
 
@@ -1328,7 +1319,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("swift-cedar"), expired_at);
+        state.heard.insert(test_key("swift-cedar"), expired_at);
         state.peer_for_test("swift-cedar");
         // Arrival was surfaced => departure must be too.
         state.surfaced_for_test("swift-cedar");
@@ -1336,7 +1327,7 @@ mod tests {
         tick_sweep(&mut state, &SilentSink);
 
         assert!(
-            !state.last_seen.contains_key(&test_key("swift-cedar")),
+            !state.heard.contains_key(&test_key("swift-cedar")),
             "a swept surfaced peer leaves the last-seen map"
         );
         assert!(
@@ -1366,7 +1357,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("lost-heron"), expired_at);
+        state.heard.insert(test_key("lost-heron"), expired_at);
         state.peer_for_test("lost-heron");
         state.surfaced_for_test("lost-heron");
 
@@ -1387,7 +1378,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("lost-heron"), expired_at);
+        state.heard.insert(test_key("lost-heron"), expired_at);
         state.peer_for_test("lost-heron");
         state.surfaced_for_test("lost-heron");
 
@@ -1416,7 +1407,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("lost-heron"), expired_at);
+        state.heard.insert(test_key("lost-heron"), expired_at);
         state.peer_for_test("lost-heron");
         state.surfaced_for_test("lost-heron");
         state.peer_for_test("live-heron");
@@ -1454,7 +1445,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("lost-heron"), expired_at);
+        state.heard.insert(test_key("lost-heron"), expired_at);
         state.peer_for_test("lost-heron");
         state.surfaced_for_test("lost-heron");
 
@@ -1480,7 +1471,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("ghost-oak"), expired_at);
+        state.heard.insert(test_key("ghost-oak"), expired_at);
         state.peer_for_test("ghost-oak");
 
         tick_sweep(&mut state, &SilentSink);
@@ -1546,8 +1537,8 @@ mod tests {
         let seen = Instant::now()
             .checked_sub(ago)
             .expect("the monotonic clock has run past the span since boot");
-        state.last_seen.insert(test_key(who), seen);
-        state.clock_evidence.heard.insert(test_key(who), seen);
+        state.heard.insert(test_key(who), seen);
+        state.heard.insert(test_key(who), seen);
     }
 
     /// A late sweep forgives the silence that it caused, and the roster still reports how long ago
@@ -1590,7 +1581,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("calm-otter"), expired_at);
+        state.heard.insert(test_key("calm-otter"), expired_at);
         state.peer_for_test("calm-otter");
         state.surfaced_for_test("calm-otter");
 
@@ -1619,7 +1610,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("swift-cedar"), expired_at);
+        state.heard.insert(test_key("swift-cedar"), expired_at);
         state.peer_for_test("swift-cedar");
         state.surfaced_for_test("swift-cedar");
         let endpoint = iroh::SecretKey::from_bytes(&[7; 32]).public();
@@ -1670,7 +1661,7 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("ghost-elm"), expired_at);
+        state.heard.insert(test_key("ghost-elm"), expired_at);
         state.peer_for_test("ghost-elm");
         // Never in `surfaced`: known only via pre-join backlog.
 
@@ -1678,7 +1669,7 @@ mod tests {
 
         // Still evicted from the roster (hygiene preserved)...
         assert!(
-            !state.last_seen.contains_key(&test_key("ghost-elm")),
+            !state.heard.contains_key(&test_key("ghost-elm")),
             "a sweep evicts an unsurfaced peer from last-seen"
         );
         assert!(
@@ -1696,15 +1687,13 @@ mod tests {
     fn sweep_keeps_recent_peer() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state
-            .last_seen
-            .insert(test_key("swift-cedar"), Instant::now());
+        state.heard.insert(test_key("swift-cedar"), Instant::now());
         state.peer_for_test("swift-cedar");
 
         tick_sweep(&mut state, &SilentSink);
 
         assert!(
-            state.last_seen.contains_key(&test_key("swift-cedar")),
+            state.heard.contains_key(&test_key("swift-cedar")),
             "a recent peer stays in last-seen"
         );
         assert!(
@@ -1739,11 +1728,9 @@ mod tests {
         let expired_at = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("stale-nick"), expired_at);
+        state.heard.insert(test_key("stale-nick"), expired_at);
         state.peer_for_test("stale-nick");
-        state
-            .last_seen
-            .insert(test_key("fresh-nick"), Instant::now());
+        state.heard.insert(test_key("fresh-nick"), Instant::now());
         state.peer_for_test("fresh-nick");
 
         tick_sweep(&mut state, &SilentSink);

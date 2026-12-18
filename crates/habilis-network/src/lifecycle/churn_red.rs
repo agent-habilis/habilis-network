@@ -77,7 +77,7 @@ fn h6_a_peer_that_left_leaves_the_roster_after_an_hour() {
     let silent = Instant::now()
         .checked_sub(alive_timeout() + Duration::from_secs(10))
         .expect("the monotonic clock has run past the alive timeout since boot");
-    state.last_seen.insert(key, silent);
+    state.heard.insert(key, silent);
     state.peers.insert(key);
     state.exposure.surface(key);
     heartbeat::tick_sweep(&mut state, &SilentSink);
@@ -128,7 +128,7 @@ fn a_link_gap_has_no_270_second_cycle() {
     state.exposure.surface(key);
 
     // t0 + 95 s: the first sweep after the alive timeout evicts the peer.
-    state.last_seen.insert(
+    state.heard.insert(
         key,
         Instant::now()
             .checked_sub(timeout + Duration::from_secs(5))

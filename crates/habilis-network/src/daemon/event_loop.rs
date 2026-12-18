@@ -2567,7 +2567,7 @@ mod tests {
         let silent = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("swift-cedar"), silent);
+        state.heard.insert(test_key("swift-cedar"), silent);
         state
     }
 

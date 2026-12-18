@@ -71,7 +71,7 @@ impl CollectionSizes {
         sizes.reassembled_groups = state.receive_memory.reassembled_groups.len();
         sizes.pending_outbound = state.pending_outbound.len();
         sizes.peers = state.peers.len();
-        sizes.last_seen = state.last_seen.len();
+        sizes.last_seen = state.heard.len();
         sizes.peer_endpoints = state.peer_endpoints.len();
         sizes.quiet_since = state.quiet_since.len();
         sizes.surfaced = state.exposure.surfaced_len();

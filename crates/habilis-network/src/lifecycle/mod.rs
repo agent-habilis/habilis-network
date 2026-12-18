@@ -991,8 +991,8 @@ mod departed_tests {
                 "a replayed goodbye of the first run took the second run out of quiet"
             );
             assert!(
-                !state.last_seen.contains_key(&second_key)
-                    && !state.last_seen.contains_key(&first_run.author_key()),
+                !state.heard.contains_key(&second_key)
+                    && !state.heard.contains_key(&first_run.author_key()),
                 "a replayed goodbye refreshed the liveness of a key"
             );
             endpoint.close().await;
@@ -1032,7 +1032,7 @@ mod departed_tests {
                 "a stale frame of a departed key is stale"
             );
             assert!(
-                !state.last_seen.contains_key(&departed.author_key()),
+                !state.heard.contains_key(&departed.author_key()),
                 "a stale frame refreshed the liveness of the departed key"
             );
             endpoint.close().await;
