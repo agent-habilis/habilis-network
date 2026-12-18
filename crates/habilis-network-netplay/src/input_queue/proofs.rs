@@ -4,7 +4,7 @@ use std::iter::Enumerate;
 use std::slice;
 
 use crate::config::Config;
-use crate::frame::Frame;
+use crate::frame::{Frame, InputStatus};
 use crate::input_queue::InputQueue;
 
 /// A game whose input is a byte, so a proof has little to carry.
@@ -131,4 +131,88 @@ fn consecutive_inputs_are_confirmed_as_added_until_they_age_out_of_the_ring() {
         queue.confirmed(Frame::new(first)).is_none(),
         "the first frame has aged out"
     );
+}
+
+/// Any interleaving of asks for an input and real inputs, with a reset after a misprediction: a real input
+/// that differs from the value that was handed out as `Predicted` for its frame leaves the first incorrect
+/// frame at or before that frame; a real input that equals it changes nothing; and after a reset no
+/// prediction stands and no misprediction is outstanding.
+#[kani::proof]
+#[kani::unwind(8)]
+fn a_real_input_against_a_handed_out_guess_marks_a_miss_exactly_when_it_differs() {
+    let mut queue = Queue::new();
+    let mut handed: [Option<u8>; 5] = [None; 5];
+    let mut next: i32 = 0;
+    let mut checked_a_miss = false;
+    let mut checked_a_hit = false;
+    let mut reset = false;
+
+    for _ in 0..4 {
+        let step: u8 = kani::any_where(|step: &u8| *step < 3);
+        match step {
+            0 => {
+                // The caller asks only while no misprediction is outstanding: it rolls back first.
+                kani::assume(queue.first_incorrect_frame() == Frame::NULL);
+                let frame: i32 = kani::any_where(|frame: &i32| *frame >= 0 && *frame < 5);
+                let (value, status) = queue.input(Frame::new(frame));
+                if status == InputStatus::Predicted {
+                    handed[usize::try_from(frame).expect("a frame is small")] = Some(value);
+                }
+            }
+            1 => {
+                kani::assume(next < 5);
+                let value: u8 = kani::any();
+                let before = queue.first_incorrect_frame();
+
+                let filed = queue.add_input(Frame::new(next), value);
+
+                assert_eq!(
+                    filed,
+                    Frame::new(next),
+                    "an input in order, with no delay, is filed at its frame"
+                );
+                let guess = handed[usize::try_from(next).expect("a frame is small")];
+                if let Some(guess) = guess {
+                    if guess != value {
+                        assert!(
+                            queue.first_incorrect_frame() != Frame::NULL
+                                && queue.first_incorrect_frame() <= filed,
+                            "a real input that differs from the guess marks a miss at or before its frame"
+                        );
+                        checked_a_miss = true;
+                    } else if before == Frame::NULL {
+                        assert_eq!(
+                            queue.first_incorrect_frame(),
+                            Frame::NULL,
+                            "a right guess marks nothing"
+                        );
+                        checked_a_hit = true;
+                    }
+                }
+                next += 1;
+            }
+            _ => {
+                kani::assume(queue.first_incorrect_frame() != Frame::NULL);
+                let miss = queue.first_incorrect_frame();
+
+                queue.reset_prediction(miss);
+
+                assert_eq!(
+                    queue.first_incorrect_frame(),
+                    Frame::NULL,
+                    "a reset clears the miss"
+                );
+                assert_eq!(
+                    queue.prediction.frame,
+                    Frame::NULL,
+                    "after a reset no prediction stands"
+                );
+                handed = [None; 5];
+                reset = true;
+            }
+        }
+    }
+    kani::cover!(checked_a_miss, "a guess that was wrong");
+    kani::cover!(checked_a_hit, "a guess that was right");
+    kani::cover!(reset, "a reset after a miss");
 }
