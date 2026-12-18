@@ -147,7 +147,11 @@ pub struct DiskStore {
 impl DiskStore {
     /// Open or create a store under `root`.
     ///
-    /// # Errors
+    /// A root has one owner at a time: the temp files of a crashed write are removed here, so a second store on the same root
+    /// would remove the temp file of a write in flight (an error at its rename, never a torn chunk). The engine gives that owner:
+    /// the root is the folder of one node (mesh and nickname), whose daemon lock admits one live run, and the run clears the
+    /// folder before it opens the store.
+    ///
     /// # Errors
     /// [`ChunkError::Store`] when the directories cannot be created or the binds file
     /// cannot be read.
