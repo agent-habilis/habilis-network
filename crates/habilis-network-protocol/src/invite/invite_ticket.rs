@@ -789,10 +789,13 @@ mod tests {
     fn a_plain_invite_rejects_a_stray_password() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();
+        let plain = minted(&mesh, Some(Duration::from_hours(1)), None);
         assert!(
-            minted(&mesh, Some(Duration::from_hours(1)), None)
-                .redeem(Some(&pw("x")))
-                .is_err(),
+            !plain.requires_password(),
+            "a plain invite asks for no password"
+        );
+        assert!(
+            plain.redeem(Some(&pw("x"))).is_err(),
             "a plain invite refuses a stray password"
         );
     }

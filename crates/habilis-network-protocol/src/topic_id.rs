@@ -75,3 +75,21 @@ impl From<TopicId> for [u8; 32] {
         topic.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TopicId;
+
+    /// The bytes of a topic come back unchanged, owned and borrowed, whatever they are.
+    #[test]
+    fn a_topic_keeps_its_bytes() {
+        let mut bytes = [0u8; 32];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::try_from(at).expect("32 fits a byte") + 2;
+        }
+        let topic = TopicId::from_bytes(bytes);
+
+        assert_eq!(topic.to_bytes(), bytes, "owned bytes");
+        assert_eq!(topic.as_bytes(), &bytes, "borrowed bytes");
+    }
+}

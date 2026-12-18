@@ -194,3 +194,30 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod overflow_tests {
+    use super as line_read;
+
+    /// A piece that fills the room exactly fits and is kept, and a piece one byte over does not and leaves the buffer as it was.
+    #[test]
+    fn a_piece_of_exactly_the_room_fits_and_one_byte_more_does_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut buffer = vec![1_u8, 2];
+        assert!(
+            !line_read::would_overflow(&mut buffer, &[3, 4], 4),
+            "two bytes fit the room of two"
+        );
+        assert_eq!(buffer, [1, 2, 3, 4], "the piece is kept");
+        let mut full = vec![1_u8, 2];
+        assert!(
+            line_read::would_overflow(&mut full, &[3, 4, 5], 4),
+            "three bytes do not fit the room of two"
+        );
+        assert_eq!(
+            full,
+            [1, 2],
+            "a piece that does not fit leaves the buffer as it was"
+        );
+    }
+}
