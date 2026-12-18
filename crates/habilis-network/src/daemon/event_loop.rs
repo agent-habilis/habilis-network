@@ -60,7 +60,7 @@ use n0_future::time::Instant as TokioInstant;
 use crate::{beacon, gossip, lifecycle};
 
 use super::app::NodeDriver;
-use super::claim_gate::ClaimGate;
+use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::cohost_arm::{
     CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
     arm_holder_probe, claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
@@ -1642,12 +1642,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // second copy of the id. Two frees in a row (the next reclaim tick
         // re-probes) cut those odds; a genuinely dead beacon costs one
         // extra probe round. This reason is read, not measured.
-        let previous_read_free = self
+        let before = if self
             .state
             .rendezvous_flags
-            .contains(&RendezvousFlag::ProbeReadFree);
-        let gate = ClaimGate::after(found_rival, previous_read_free);
-        if gate.keeps_free_reading() {
+            .contains(&RendezvousFlag::ProbeReadFree)
+        {
+            Reading::Free
+        } else {
+            Reading::NoneKept
+        };
+        let probe = if found_rival {
+            Probe::FoundRival
+        } else {
+            Probe::ReadFree
+        };
+        let gate = ClaimGate::after(probe, before);
+        if gate.reading_after() == Reading::Free {
             self.state
                 .rendezvous_flags
                 .insert(RendezvousFlag::ProbeReadFree);

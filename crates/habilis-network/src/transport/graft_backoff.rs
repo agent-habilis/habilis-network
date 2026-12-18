@@ -72,7 +72,7 @@ impl GraftBackoff {
             return;
         }
         if entry.until.is_some_and(|until| {
-            backoff_ladder::is_forgotten(now.saturating_duration_since(until), longest)
+            backoff_ladder::Ladder::new(longest).is_forgotten(now.saturating_duration_since(until))
         }) {
             entry.step = first;
             entry.until = None;
@@ -106,7 +106,7 @@ impl GraftBackoff {
                 let wait = jitter::jittered(entry.step, JITTER, spread);
                 entry.until = Some(now + wait);
                 entry.refused_at = Some(now);
-                entry.step = backoff_ladder::doubled(entry.step, longest);
+                entry.step = backoff_ladder::Ladder::new(longest).doubled(entry.step);
                 entry.asked_at = None;
                 refused.push((*peer, wait));
             }

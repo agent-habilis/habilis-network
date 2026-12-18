@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::transport::backoff_ladder::{doubled, is_forgotten};
+use crate::transport::backoff_ladder::Ladder;
 
 /// A span in whole milliseconds, up to 2^20, or the largest span there is.
 fn span() -> Duration {
@@ -20,7 +20,7 @@ fn a_step_grows_to_the_longest_step_and_stays_there() {
     let step = span();
     let longest = span();
 
-    let next = doubled(step, longest);
+    let next = Ladder::new(longest).doubled(step);
 
     assert!(next <= longest, "a step never passes the longest");
     if step <= longest {
@@ -40,7 +40,7 @@ fn a_record_is_forgotten_exactly_after_a_quiet_of_the_longest_step() {
     let quiet = span();
     let longest = span();
 
-    let forgotten = is_forgotten(quiet, longest);
+    let forgotten = Ladder::new(longest).is_forgotten(quiet);
 
     assert_eq!(
         forgotten,
