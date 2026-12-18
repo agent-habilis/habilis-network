@@ -98,16 +98,6 @@ fn a_joiner_after_every_member_released_the_rendezvous_meets_all_members() {
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
 
-        // The relay can report that another endpoint connected with the same endpoint id. Measured
-        // cause: 2 or more members re-claim the rendezvous within a few ms after its holder
-        // left, the rival check sheds all but the lowest id in 0.36 to 0.39 s (4 of 5 double
-        // claims, 16 members), and this WARN is the trace of that overlap. A claim race at
-        // formation (a holder that is bound and not serving yet answers the probe with a refusal)
-        // is by the code, and not seen in this test.
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Another endpoint connected with the same endpoint id",
-        );
         let creator_options: membership::JoinOptions = membership::JoinOptions::default()
             .bind(Bind::Loopback)
             .lookup(vec![Lookup::Relay])
