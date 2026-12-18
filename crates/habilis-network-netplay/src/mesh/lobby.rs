@@ -30,7 +30,8 @@
 
 use std::collections::BTreeMap;
 
-use habilis_network::protocol::{AuthorKey, Nickname, js_int};
+use habilis_network::protocol::js_number::JsUint;
+use habilis_network::protocol::{AuthorKey, Nickname};
 use serde::{Deserialize, Serialize};
 
 use crate::player_handle::PlayerHandle;
@@ -53,30 +54,30 @@ use std::{error, fmt};
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Epoch(#[serde(with = "js_int::bounded_u64")] u64);
+pub struct Epoch(JsUint);
 
 impl Epoch {
     /// Before the first match.
-    pub const ZERO: Self = Self(0);
+    pub const ZERO: Self = Self(JsUint::ZERO);
 
     /// The match with number `number`, or the last match when `number` is above
-    /// [`js_int::MAX_SAFE_INTEGER`]: an epoch is a JSON integer on the wire, and a `JavaScript` number holds no more.
+    /// [`JsUint::MAX`]: an epoch is a JSON integer on the wire, and a `JavaScript` number holds no more.
     #[must_use]
     pub fn new(number: u64) -> Self {
-        Self(js_int::saturating(number))
+        Self(JsUint::saturating(number))
     }
 
     /// The match number.
     #[must_use]
     pub fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 
-    /// The match after this one. The last match, [`js_int::MAX_SAFE_INTEGER`], is followed by itself, so a proposal of
+    /// The match after this one. The last match, [`JsUint::MAX`], is followed by itself, so a proposal of
     /// it does not outrank the match that holds it and the lobby stops there.
     #[must_use]
     pub fn next(self) -> Self {
-        Self::new(self.0.saturating_add(1))
+        Self(self.0.saturating_add(1))
     }
 }
 
@@ -101,19 +102,19 @@ impl fmt::Display for Epoch {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct SessionId(#[serde(with = "js_int::bounded_u64")] u64);
+pub struct SessionId(JsUint);
 
 impl SessionId {
     /// The id of `value`, kept to its low 53 bits: an id is a JSON integer on the wire, and a `JavaScript` number holds no more.
     #[must_use]
     pub fn new(value: u64) -> Self {
-        Self(value & js_int::MAX_SAFE_INTEGER)
+        Self(JsUint::masked(value))
     }
 
     /// The id as a number.
     #[must_use]
     pub fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 }
 
@@ -644,7 +645,7 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::{Epoch, Lobby, LobbyError, LobbyMessage, PlayerHandle, SessionId, Tick, TickSpan};
-    use habilis_network::protocol::{AuthorKey, Nickname, js_int};
+    use habilis_network::protocol::{AuthorKey, Nickname, js_number};
 
     fn key(byte: u8) -> AuthorKey {
         AuthorKey::from([byte; 32])
@@ -1115,7 +1116,7 @@ mod tests {
         lobby.on_message(&key(9), &start(1, 0, &[1, 9]), Tick::new(0));
         lobby.on_message(
             &key(9),
-            &start(js_int::MAX_SAFE_INTEGER, 0, &[1, 9]),
+            &start(js_number::MAX_SAFE_INTEGER, 0, &[1, 9]),
             Tick::new(0),
         );
 
@@ -1137,7 +1138,7 @@ mod tests {
         at.on_message(&key(1), &start(1, 0, &[1, 2]), Tick::new(0));
         let above = format!(
             r#"{{"Start":{{"epoch":{},"session_id":3,"players":["{}","{}"]}}}}"#,
-            js_int::MAX_SAFE_INTEGER + 1,
+            js_number::MAX_SAFE_INTEGER + 1,
             "01".repeat(32),
             "02".repeat(32)
         );
@@ -1153,17 +1154,17 @@ mod tests {
         assert!(read.is_err(), "the frame is refused as a whole");
         assert_eq!(
             Epoch::new(u64::MAX),
-            Epoch::new(js_int::MAX_SAFE_INTEGER),
+            Epoch::new(js_number::MAX_SAFE_INTEGER),
             "an epoch made from a larger number is the last one"
         );
         assert_eq!(
-            Epoch::new(js_int::MAX_SAFE_INTEGER).next(),
-            Epoch::new(js_int::MAX_SAFE_INTEGER),
+            Epoch::new(js_number::MAX_SAFE_INTEGER).next(),
+            Epoch::new(js_number::MAX_SAFE_INTEGER),
             "the last epoch is followed by itself, so a proposal of it does not outrank"
         );
         at.on_message(
             &key(2),
-            &start(js_int::MAX_SAFE_INTEGER, 3, &[1, 2]),
+            &start(js_number::MAX_SAFE_INTEGER, 3, &[1, 2]),
             Tick::new(0),
         );
         assert_eq!(
@@ -1180,13 +1181,13 @@ mod tests {
 
         assert_eq!(
             SessionId::new(u64::MAX).get(),
-            js_int::MAX_SAFE_INTEGER,
+            js_number::MAX_SAFE_INTEGER,
             "masked"
         );
         assert_eq!(SessionId::new(9).get(), 9, "a small id is itself");
         let hash = super::session_id_for(&[key(1), key(2)], &key(1), Epoch::new(2));
         assert!(
-            hash.get() <= js_int::MAX_SAFE_INTEGER,
+            hash.get() <= js_number::MAX_SAFE_INTEGER,
             "a derived id is within the bound"
         );
         let past: Result<SessionId, _> = serde_json::from_str("9007199254740992");
@@ -1194,7 +1195,7 @@ mod tests {
         let at: Result<SessionId, _> = serde_json::from_str("9007199254740991");
         assert_eq!(
             at.ok(),
-            Some(SessionId::new(js_int::MAX_SAFE_INTEGER)),
+            Some(SessionId::new(js_number::MAX_SAFE_INTEGER)),
             "the bound is read"
         );
     }
@@ -1217,7 +1218,7 @@ mod tests {
         );
         lobby.on_message(
             &key(9),
-            &start(js_int::MAX_SAFE_INTEGER, 0, &[1, 2]),
+            &start(js_number::MAX_SAFE_INTEGER, 0, &[1, 2]),
             Tick::new(0),
         );
         let proposal = lobby.propose();

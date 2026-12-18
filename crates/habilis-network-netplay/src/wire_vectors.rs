@@ -5,7 +5,8 @@
 //! report are bounded the same way. A row names a fixture, holds its text, and builds the value from fixed inputs. A row that fails
 //! prints the text it got, to paste into the fixture, with a line in `WIRE-CHANGES.md`.
 
-use habilis_network::protocol::js_int;
+use habilis_network::protocol::js_number;
+use habilis_network::protocol::js_number::JsUint;
 
 use crate::frame::Frame;
 use crate::test_game::TestInput;
@@ -84,14 +85,18 @@ const MESSAGES: &[Row<Message<TestInput>>] = &[
         value: || {
             message(Body::QualityReport {
                 frame_advantage: -3,
-                ping: 1_234_567,
+                ping: JsUint::from(1_234_567),
             })
         },
     },
     Row {
         file: "message-quality-reply.json",
         text: include_str!("../wire-vectors/message-quality-reply.json"),
-        value: || message(Body::QualityReply { pong: 1_234_567 }),
+        value: || {
+            message(Body::QualityReply {
+                pong: JsUint::from(1_234_567),
+            })
+        },
     },
     Row {
         file: "message-checksum-at-the-bound.json",
@@ -99,7 +104,7 @@ const MESSAGES: &[Row<Message<TestInput>>] = &[
         value: || {
             message(Body::Checksum {
                 frame: Frame::new(8),
-                checksum: js_int::MAX_SAFE_INTEGER,
+                checksum: JsUint::MAX,
             })
         },
     },
@@ -164,11 +169,11 @@ fn every_kind_of_body_has_a_row() {
 }
 
 /// A number above the largest integer that a `JavaScript` number holds is not a value of the wire, for the checksum and for the two clocks of a
-/// quality report: it is refused as it is read, and a writer cannot write it.
+/// quality report: it is refused as it is read, and the field type holds no larger value.
 #[test]
 fn a_number_past_the_bound_is_refused_on_the_wire() {
     let _guard = ::habilis_network_test_tracing::init();
-    let past = js_int::MAX_SAFE_INTEGER + 1;
+    let past = js_number::MAX_SAFE_INTEGER + 1;
     let texts = [
         format!(r#"{{"magic":1,"body":{{"Checksum":{{"frame":8,"checksum":{past}}}}}}}"#),
         format!(
@@ -180,21 +185,8 @@ fn a_number_past_the_bound_is_refused_on_the_wire() {
         let read: Result<Message<TestInput>, _> = serde_json::from_str(text);
         assert!(read.is_err(), "read: {text}");
     }
-    let bodies = [
-        Body::Checksum {
-            frame: Frame::new(8),
-            checksum: past,
-        },
-        Body::QualityReport {
-            frame_advantage: 0,
-            ping: past,
-        },
-        Body::QualityReply { pong: past },
-    ];
-    for body in bodies {
-        assert!(
-            serde_json::to_string(&message(body)).is_err(),
-            "a writer cannot write a number past the bound"
-        );
-    }
+    assert!(
+        JsUint::new(past).is_none(),
+        "a writer cannot build a number past the bound"
+    );
 }
