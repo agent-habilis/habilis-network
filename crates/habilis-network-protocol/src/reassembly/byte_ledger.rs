@@ -102,6 +102,26 @@ mod tests {
         assert!(!ledger.authors.contains_key(&1), "and has no entry");
     }
 
+    /// A release of more than was charged stops at zero, for the author and in total, and wraps nowhere: this is the release build.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_release_of_more_than_was_charged_stops_at_zero_in_a_release_build() {
+        let mut ledger: ByteLedger<HashMap<u8, usize>> = ByteLedger::default();
+        ledger.charge(1, 10);
+        ledger.charge(2, 5);
+
+        ledger.release(1, 11);
+
+        assert_eq!(ledger.held_by(&1), 0, "the author stops at zero");
+        assert_eq!(
+            ledger.total, 4,
+            "the total loses the 11 bytes, and no more than it held"
+        );
+        ledger.release(2, 100);
+        assert_eq!(ledger.total, 0, "the total stops at zero");
+        assert_eq!(ledger.held_by(&2), 0, "the other author stops at zero");
+    }
+
     /// A release of more than was charged is a bug of the caller: a debug build says so.
     #[cfg(debug_assertions)]
     #[test]
