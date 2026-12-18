@@ -72,6 +72,9 @@ pub fn unix_millis() -> u64 {
     since_epoch.map_or(0, millis_saturating)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod millis_saturating_tests {
     use std::time::Duration;

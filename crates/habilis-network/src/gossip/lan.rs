@@ -61,6 +61,7 @@ async fn ask(address: EndpointAddr, state: &mut EventLoopState, context: &Handle
 mod tests {
     #[cfg(feature = "host")]
     use crate::daemon::state::RendezvousFlag;
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     use iroh::{EndpointAddr, SecretKey};
@@ -103,6 +104,27 @@ mod tests {
         assert!(
             grafts.plan(&moved, false, now),
             "a moved record is asked for again"
+        );
+    }
+
+    /// A member whose record alternates between two addresses is a changed record on every sighting. It must
+    /// not take every request of the minute: another member of the LAN is still asked.
+    #[test]
+    fn a_member_whose_record_alternates_does_not_starve_the_others() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut grafts = LanGrafts::default();
+        let now = Instant::now();
+        let flapper = member(1);
+        let other_port: SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+        let moved = flapper.clone().with_ip_addr(other_port);
+        for sighting in 0..MAX_LAN_GRAFTS_PER_MINUTE {
+            let record = if sighting % 2 == 0 { &flapper } else { &moved };
+            grafts.plan(record, false, now);
+        }
+
+        assert!(
+            grafts.plan(&member(2), false, now),
+            "the alternating record took every request of the minute"
         );
     }
 

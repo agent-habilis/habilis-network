@@ -25,6 +25,7 @@ mod dev;
 mod e2e;
 mod ffi;
 mod gate;
+mod kani;
 mod matrix;
 mod scope;
 mod selection;
@@ -86,6 +87,17 @@ enum Task {
         #[command(flatten)]
         scope: Scope,
     },
+    /// Run the Kani proofs of the crates that carry them.
+    ///
+    /// Not part of `ci`, which must work without CBMC. Arguments after `--` go to
+    /// `cargo kani`, for example `-- --harness <name>`.
+    Kani {
+        #[command(flatten)]
+        scope: Scope,
+        /// Extra arguments for `cargo kani`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Build the C ABI staticlib and diff its exports against `habilis_network.h`.
     Ffi,
     /// Build habilis-network-wasm and emit its JS glue into packages/habilis-network-wasm/wasm.
@@ -146,6 +158,12 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
         Task::Doc { scope } => scoped(sh, &scope, dev::doc),
         Task::Test { scope } => scoped(sh, &scope, dev::test),
         Task::Wasm { scope } => scoped(sh, &scope, wasm::run),
+        Task::Kani { scope, args } => {
+            let Some(scope) = scope.resolve(sh)? else {
+                return Ok(());
+            };
+            kani::run(sh, &scope, &args)
+        }
         Task::Ffi => ffi::run(sh),
         Task::BuildWasm => wasm::build_peer(sh),
         Task::E2e(args) => e2e::run(&args),

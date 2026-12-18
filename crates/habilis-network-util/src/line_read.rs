@@ -66,23 +66,40 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             }
             return Ok(finish(&buffer));
         }
-        if let Some(position) = chunk.iter().position(|&byte| byte == b'\n') {
-            if !overflow && would_overflow(&mut buffer, &chunk[..position], max) {
-                overflow = true;
-            }
-            reader.consume(position + 1);
+        let step = absorb(&mut buffer, &mut overflow, chunk, max);
+        reader.consume(step.consumed);
+        if step.line_ended {
             return Ok(if overflow {
                 LineRead::TooLong
             } else {
                 finish(&buffer)
             });
         }
-        // No newline in this chunk: accumulate up to the cap, consume all.
-        let len = chunk.len();
-        if !overflow && would_overflow(&mut buffer, chunk, max) {
-            overflow = true;
-        }
-        reader.consume(len);
+    }
+}
+
+/// What [`absorb`] took from a chunk.
+struct Absorbed {
+    /// The bytes to consume from the reader: through the newline, or the whole chunk.
+    consumed: usize,
+    /// Whether the chunk held the newline that ends the line.
+    line_ended: bool,
+}
+
+/// Take the part of `chunk` that belongs to the current line: up to and through the first newline,
+/// or all of it. The bytes join `buffer` while the line fits in `max`, and a line that does not
+/// fit sets `overflow` and leaves `buffer` as it was, so the rest of the line is only consumed.
+fn absorb(buffer: &mut Vec<u8>, overflow: &mut bool, chunk: &[u8], max: usize) -> Absorbed {
+    let (piece, consumed, line_ended) = match chunk.iter().position(|&byte| byte == b'\n') {
+        Some(position) => (&chunk[..position], position + 1, true),
+        None => (chunk, chunk.len(), false),
+    };
+    if !*overflow && would_overflow(buffer, piece, max) {
+        *overflow = true;
+    }
+    Absorbed {
+        consumed,
+        line_ended,
     }
 }
 
@@ -102,6 +119,9 @@ fn finish(buffer: &[u8]) -> LineRead {
     // Callers `.trim()`; lossy keeps us robust to non-UTF-8 input.
     LineRead::Line(String::from_utf8_lossy(buffer).into_owned())
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

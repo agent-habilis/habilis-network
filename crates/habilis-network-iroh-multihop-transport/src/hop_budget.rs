@@ -24,9 +24,17 @@ impl HopBudget {
     }
 
     /// The links that the cell may still cross.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn links(self) -> u8 {
         self.0
+    }
+
+    /// The links that the cell may cross after the first one, or `None` when it may cross none: a node with no
+    /// link left to cross has no next hop.
+    #[must_use]
+    pub(crate) fn after_first_link(self) -> Option<u8> {
+        self.0.checked_sub(1)
     }
 }
 
@@ -50,3 +58,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

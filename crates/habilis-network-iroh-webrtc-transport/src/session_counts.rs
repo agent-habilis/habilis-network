@@ -29,6 +29,32 @@ impl SessionCounts {
     /// Total datagrams discarded on this lane, by any of the three routes.
     #[must_use]
     pub fn dropped(&self) -> u64 {
-        self.dropped_queue_full + self.dropped_congested + self.dropped_refused
+        self.dropped_queue_full
+            .saturating_add(self.dropped_congested)
+            .saturating_add(self.dropped_refused)
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::SessionCounts;
+
+    #[test]
+    fn the_dropped_total_saturates_instead_of_overflowing() {
+        let counts = SessionCounts {
+            sent: 0,
+            dropped_queue_full: u64::MAX,
+            dropped_congested: 1,
+            dropped_refused: 1,
+        };
+
+        assert_eq!(
+            counts.dropped(),
+            u64::MAX,
+            "a total past the range stops at the top of it"
+        );
     }
 }

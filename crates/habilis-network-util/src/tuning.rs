@@ -86,8 +86,9 @@ pub const EARLY_VECTOR_GAP: Duration = Duration::from_secs(1);
 /// dropped by every peer and its routes go until its next vector (it comes back
 /// with that vector). That costs a backup path for up to one interval. A longer
 /// age keeps a crashed peer's routes longer instead. A peer's clock more than
-/// this behind ours has its vectors refused, because a vector's `seq` is the
-/// sender's wall-clock time in milliseconds.
+/// this behind ours, or more than ten minutes ahead of it (`MAX_CLOCK_AHEAD` of the multihop
+/// transport), has its vectors refused, because a vector's `seq` is the sender's wall-clock time in
+/// milliseconds.
 pub const LINKSTATE_MAX_AGE: Duration = LINKSTATE_INTERVAL.saturating_mul(3);
 
 /// How long a next hop's underlay may stay on the relay, refused by the relay
@@ -316,9 +317,14 @@ pub fn router_shutdown() -> Duration {
 /// ```
 #[must_use]
 pub fn node_leave() -> Duration {
+    node_leave_for(router_shutdown())
+}
+
+/// [`node_leave`] for a given router bound, so that the rule has no global state to read.
+fn node_leave_for(router: Duration) -> Duration {
     NODE_LEAVE
         .saturating_sub(ROUTER_SHUTDOWN)
-        .saturating_add(router_shutdown().max(ROUTER_SHUTDOWN))
+        .saturating_add(router.max(ROUTER_SHUTDOWN))
 }
 
 /// The live value of the longest wait between two probe rounds that found no lower rung, after any override in the process tuning.
@@ -627,6 +633,9 @@ pub fn init(tuning: Tuning) {
 fn current() -> Tuning {
     TUNING.get().copied().unwrap_or(Tuning::DEFAULTS)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 /// The 5 times of the relay rung follower, as the getters read them.
 struct RelayTimes {

@@ -15,6 +15,10 @@ use std::path;
 use rustix::process::geteuid;
 
 #[cfg(all(unix, feature = "host"))]
+use crate::base_verdict::{
+    BaseVerdict, CLIENT_FORBIDDEN_MODE, Caller, DAEMON_FORBIDDEN_MODE, Inode, base_verdict,
+};
+#[cfg(all(unix, feature = "host"))]
 use crate::runtime_base_check::RuntimeBaseCheck;
 /// The per-mesh folder name — the first 16 characters of the mesh
 /// identifier. The stem of every per-mesh file (socket / log / state), so it
@@ -220,18 +224,24 @@ pub fn ensure_runtime_base(base: &path::Path) -> io::Result<()> {
     // `symlink_metadata` does not follow a link, so a base swapped for a symlink
     // into a world-readable dir is rejected rather than trusted.
     let meta = fs::symlink_metadata(base)?;
-    if !meta.file_type().is_dir() {
-        return Err(not_a_directory(base));
-    }
-    if meta.uid() != current_uid() {
+    let mode = meta.permissions().mode();
+    let inode = Inode {
+        is_dir: meta.file_type().is_dir(),
+        owner: meta.uid(),
+        mode,
+    };
+    let daemon = Caller {
+        uid: current_uid(),
+        forbidden: DAEMON_FORBIDDEN_MODE,
+    };
+    match base_verdict(inode, daemon) {
+        BaseVerdict::NotADirectory => Err(not_a_directory(base)),
         // A local user squatted our predictable /tmp path. We refuse to write
         // secrets into a dir we do not own; the operator must clear it.
-        return Err(squatted(base));
+        BaseVerdict::Squatted => Err(squatted(base)),
+        BaseVerdict::BadMode => fs::set_permissions(base, fs::Permissions::from_mode(0o700)),
+        BaseVerdict::Private => Ok(()),
     }
-    if meta.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 /// The refusal of a base that is not a directory, a link included. One text for
@@ -322,23 +332,30 @@ fn check_runtime_base_owned_by(base: &path::Path, uid: u32) -> io::Result<Runtim
         }
         Err(error) => return Err(error),
     };
-    if !meta.file_type().is_dir() {
-        return Ok(RuntimeBaseCheck::Refused(not_a_directory(base)));
-    }
-    if meta.uid() != uid {
-        return Ok(RuntimeBaseCheck::Refused(squatted(base)));
-    }
-    if meta.permissions().mode() & 0o022 != 0 {
-        return Ok(RuntimeBaseCheck::Refused(io::Error::new(
+    let mode = meta.permissions().mode();
+    let inode = Inode {
+        is_dir: meta.file_type().is_dir(),
+        owner: meta.uid(),
+        mode,
+    };
+    let client = Caller {
+        uid,
+        forbidden: CLIENT_FORBIDDEN_MODE,
+    };
+    let verdict = base_verdict(inode, client);
+    Ok(match verdict {
+        BaseVerdict::NotADirectory => RuntimeBaseCheck::Refused(not_a_directory(base)),
+        BaseVerdict::Squatted => RuntimeBaseCheck::Refused(squatted(base)),
+        BaseVerdict::BadMode => RuntimeBaseCheck::Refused(io::Error::new(
             ErrorKind::PermissionDenied,
             format!(
                 "runtime dir {} can be written by other users (mode {:o}) — run `chmod go-w`, or remove it",
                 base.display(),
-                meta.permissions().mode() & 0o777
+                mode & 0o777
             ),
-        )));
-    }
-    Ok(RuntimeBaseCheck::Private)
+        )),
+        BaseVerdict::Private => RuntimeBaseCheck::Private,
+    })
 }
 
 /// Whether `path` is inside `base`. A `--state-file` / `--log-dir` override can

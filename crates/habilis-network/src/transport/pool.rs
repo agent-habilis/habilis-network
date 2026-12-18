@@ -5,6 +5,7 @@
 //! rather than stalling the event loop.
 
 mod committed;
+mod hold;
 mod in_flight_dial;
 mod outgoing_frame;
 mod plan_release;
@@ -44,7 +45,7 @@ mod tests {
     #[test]
     fn a_fresh_failure_puts_the_endpoint_on_cooldown() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut failures = Cooldown::new(DIAL_FAILURE_COOLDOWN);
+        let mut failures: Cooldown<iroh::EndpointId> = Cooldown::new(DIAL_FAILURE_COOLDOWN);
         let bob = testing::endpoint_id(1);
         let now = Instant::now();
         failures.note(bob, now);
@@ -62,7 +63,7 @@ mod tests {
     #[test]
     fn an_expired_failure_allows_the_dial_and_is_pruned() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut failures = Cooldown::new(DIAL_FAILURE_COOLDOWN);
+        let mut failures: Cooldown<iroh::EndpointId> = Cooldown::new(DIAL_FAILURE_COOLDOWN);
         let bob = testing::endpoint_id(1);
         let failed_at = Instant::now();
         failures.note(bob, failed_at);
@@ -1047,7 +1048,7 @@ mod tests {
                 .get(&server)
                 .map(|pooled| pooled.hold);
             assert!(
-                matches!(hold, Some(super::unicast_pool::Hold::Used)),
+                matches!(hold, Some(super::hold::Hold::Used)),
                 "the connection of a send stays used, not {hold:?}"
             );
             assert_eq!(pool.dials_to(server), 1, "one dial");
@@ -1990,7 +1991,7 @@ mod tests {
                 use iroh::protocol::Router;
 
                 use super::super::unicast_acceptor::UnicastAcceptor;
-                use super::unicast_pool::Hold;
+                use super::hold::Hold;
 
                 let (tx, _frames) = mpsc::channel(8);
                 let server = iroh::Endpoint::builder(presets::Minimal)
@@ -2214,7 +2215,7 @@ mod tests {
                     .lock()
                     .await
                     .get(&server.id())
-                    .is_some_and(|pooled| matches!(pooled.hold, super::unicast_pool::Hold::Used));
+                    .is_some_and(|pooled| matches!(pooled.hold, super::hold::Hold::Used));
                 assert!(
                     used,
                     "a send that used the probe's connection holds it as used"

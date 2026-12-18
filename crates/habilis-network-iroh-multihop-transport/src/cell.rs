@@ -39,16 +39,6 @@ pub(crate) struct Cell {
     pub(crate) packet: Vec<u8>,
 }
 
-impl Cell {
-    /// The cell as it leaves a node that forwards it: one forward fewer left.
-    pub(crate) fn forwarded(self) -> Self {
-        Self {
-            hops_left: self.hops_left.saturating_sub(1),
-            ..self
-        }
-    }
-}
-
 /// Write `cell` as a 4-byte big-endian length followed by its postcard body.
 pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()> {
     let bytes = postcard::to_allocvec(cell).context("serialize cell")?;
@@ -60,6 +50,21 @@ pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()>
     Ok(())
 }
 
+/// A length prefix that announces more than [`MAX_CELL_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) struct FrameTooLong(u32);
+
+/// The length that a 4-byte big-endian prefix announces, refused when it passes [`MAX_CELL_BYTES`]: no cast, and no allocation
+/// before the check. A length that does not fit a `usize` passes the bound too.
+pub(crate) fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameTooLong> {
+    let announced = u32::from_be_bytes(prefix);
+    usize::try_from(announced)
+        .ok()
+        .filter(|len| *len <= MAX_CELL_BYTES)
+        .ok_or(FrameTooLong(announced))
+}
+
 /// Read one framed cell. A length above [`MAX_CELL_BYTES`] is refused before any allocation. The value of
 /// `hops_left` is not judged here: a node counts a cell above the limit and drops it, and keeps the connection.
 pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
@@ -67,10 +72,12 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
     recv.read_exact(&mut len_buf)
         .await
         .context("read cell length")?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_CELL_BYTES {
-        bail!("cell length {len} exceeds bound {MAX_CELL_BYTES}");
-    }
+    let len = match frame_len(len_buf) {
+        Ok(len) => len,
+        Err(FrameTooLong(announced)) => {
+            bail!("cell length {announced} exceeds bound {MAX_CELL_BYTES}")
+        }
+    };
     let mut buffer = vec![0u8; len];
     recv.read_exact(&mut buffer)
         .await
@@ -128,18 +135,7 @@ mod tests {
             "the cell survives its wire form"
         );
     }
-
-    /// A node that forwards a cell leaves one forward fewer, and the count stops at zero.
-    #[test]
-    fn a_forwarded_cell_has_one_forward_fewer_and_the_count_stops_at_zero() {
-        let _guard = ::habilis_network_test_tracing::init();
-
-        assert_eq!(cell(5).forwarded().hops_left, 4, "one fewer");
-        assert_eq!(cell(0).forwarded().hops_left, 0, "the count stops at zero");
-        assert_eq!(
-            cell(5).forwarded().packet,
-            vec![7, 8, 9],
-            "the packet is not touched"
-        );
-    }
 }
+
+#[cfg(kani)]
+mod proofs;

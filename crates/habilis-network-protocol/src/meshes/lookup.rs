@@ -11,7 +11,7 @@ use std::str::FromStr;
 use iroh_base::RelayUrl;
 use serde::Deserialize;
 
-use super::transport::{Transport, TransportPolicy};
+use super::transport::{Transport, TransportPolicy, refuse_bits};
 use super::{ChoiceError, ConfigError, MeshName};
 use crate::crypto::PASSWORD_VERIFIER_LEN;
 
@@ -201,18 +201,12 @@ impl LookupOpts {
     /// rejects both, and every mint runs it, so this is a broken invariant
     /// rather than bad input.
     pub fn encode_into(&self, buffer: &mut Vec<u8>) {
-        let mut flags: u8 = 0;
-        if self.mdns {
-            flags |= 0b0001;
-        }
-        if self.dht {
-            flags |= 0b0010;
-        }
-        match &self.relay_lookup {
-            RelayChoice::Disabled => {}
-            RelayChoice::Pinned => flags |= 0b0100,
-            RelayChoice::Custom(_) => flags |= 0b0100 | 0b1000,
-        }
+        let relay = match &self.relay_lookup {
+            RelayChoice::Disabled => RelayBits::Off,
+            RelayChoice::Pinned => RelayBits::Pinned,
+            RelayChoice::Custom(_) => RelayBits::Custom,
+        };
+        let flags = flags_byte(self.mdns, self.dht, relay);
         buffer.push(flags);
         if let RelayChoice::Custom(ladder) = &self.relay_lookup {
             // The ladder is created locally and bounded by the CLI / library API,
@@ -242,36 +236,29 @@ impl LookupOpts {
             .get(*position)
             .ok_or(ConfigError::Truncated("truncated lookup flags"))?;
         *position += 1;
-        let mdns = flags & 0b0001 != 0;
-        let dht = flags & 0b0010 != 0;
-        let relay_enabled = flags & 0b0100 != 0;
-        let relay_custom = flags & 0b1000 != 0;
-        if relay_custom && !relay_enabled {
-            return Err(ConfigError::Invalid(
-                "custom-relay bit set without relay-enabled bit".to_owned(),
-            ));
-        }
-        let relay_lookup = if !relay_enabled {
-            RelayChoice::Disabled
-        } else if !relay_custom {
-            RelayChoice::Pinned
-        } else {
-            let count = *bytes
-                .get(*position)
-                .ok_or(ConfigError::Truncated("truncated relay ladder count"))?
-                as usize;
-            *position += 1;
-            if count == 0 {
-                return Err(ConfigError::Invalid(
-                    "custom relay ladder is empty".to_owned(),
-                ));
+        let (mdns, dht, relay) =
+            parse_flags(flags).map_err(|reason| ConfigError::Invalid(reason.to_owned()))?;
+        let relay_lookup = match relay {
+            RelayBits::Off => RelayChoice::Disabled,
+            RelayBits::Pinned => RelayChoice::Pinned,
+            RelayBits::Custom => {
+                let count = *bytes
+                    .get(*position)
+                    .ok_or(ConfigError::Truncated("truncated relay ladder count"))?
+                    as usize;
+                *position += 1;
+                if count == 0 {
+                    return Err(ConfigError::Invalid(
+                        "custom relay ladder is empty".to_owned(),
+                    ));
+                }
+                if count > MAX_RELAY_LADDER {
+                    return Err(ConfigError::Invalid(format!(
+                        "relay ladder too long: {count}"
+                    )));
+                }
+                RelayChoice::Custom(decode_relay_ladder(bytes, position, count)?)
             }
-            if count > MAX_RELAY_LADDER {
-                return Err(ConfigError::Invalid(format!(
-                    "relay ladder too long: {count}"
-                )));
-            }
-            RelayChoice::Custom(decode_relay_ladder(bytes, position, count)?)
         };
         Ok(LookupOpts {
             mdns,
@@ -279,6 +266,44 @@ impl LookupOpts {
             relay_lookup,
         })
     }
+}
+
+/// How the flags byte spells the relay lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelayBits {
+    /// No relay lookup.
+    Off,
+    /// The pinned relay.
+    Pinned,
+    /// A custom ladder follows the flags byte.
+    Custom,
+}
+
+/// The flags byte of the lookups: `mdns` is bit 0, `dht` bit 1, the relay bit 2, and the custom
+/// ladder bit 3, which comes with the relay bit.
+pub(super) fn flags_byte(mdns: bool, dht: bool, relay: RelayBits) -> u8 {
+    let relay_bits = match relay {
+        RelayBits::Off => 0,
+        RelayBits::Pinned => 0b0100,
+        RelayBits::Custom => 0b1100,
+    };
+    u8::from(mdns) | (u8::from(dht) << 1) | relay_bits
+}
+
+/// The lookups that a flags byte names. A bit that no lookup owns, and the custom ladder bit
+/// without the relay bit, are refused: such a byte would decode to a config that encodes to another
+/// byte, so one mesh would have two ids.
+pub(super) fn parse_flags(flags: u8) -> Result<(bool, bool, RelayBits), &'static str> {
+    if flags & !KNOWN_LOOKUP_FLAGS != 0 {
+        return Err("unsupported lookup flag bits: one config has one encoding");
+    }
+    let relay = match (flags & 0b0100 != 0, flags & 0b1000 != 0) {
+        (false, false) => RelayBits::Off,
+        (true, false) => RelayBits::Pinned,
+        (true, true) => RelayBits::Custom,
+        (false, true) => return Err("custom-relay bit set without relay-enabled bit"),
+    };
+    Ok((flags & 0b0001 != 0, flags & 0b0010 != 0, relay))
 }
 
 /// Decode `count` length-prefixed relay URLs from the cursor, advancing `pos`.
@@ -326,11 +351,10 @@ pub(super) fn read_u16(bytes: &[u8], position: &mut usize) -> Result<u16, Config
 }
 
 /// Feature byte appended after the lookups when a mesh carries a password
-/// and/or is invite-only. Appended — not a spare lookup-flags bit — because
-/// old binaries ignore unknown flag bits (they would silently decode a
-/// featured id and sit in an empty topic) but hard-error on trailing config
-/// bytes. One feature byte gates both features; their fields follow in a fixed
-/// order (password verifier, then issuer pubkey).
+/// and/or is invite-only. One feature byte gates both features; their fields
+/// follow in a fixed order (password verifier, then issuer pubkey). A decode
+/// refuses a lookup flag with a bit that no lookup owns, so the feature byte is
+/// not a spare lookup-flags bit.
 const FEATURE_PASSWORD: u8 = 0b0001;
 
 /// Feature bit marking an invite-only mesh: joining needs a creator-minted
@@ -351,6 +375,11 @@ pub(super) const TRANSPORT_MULTIHOP: u8 = 0b0100;
 pub(super) const TRANSPORT_RELAY: u8 = 0b1000;
 pub(super) const KNOWN_TRANSPORT_BITS: u8 =
     TRANSPORT_UDP | TRANSPORT_WEBRTC | TRANSPORT_MULTIHOP | TRANSPORT_RELAY;
+
+/// The lookup flags that a byte may carry: `mdns`, `dht`, the relay, and the custom ladder. A byte
+/// with another bit would decode to a config that encodes to a different byte, so one mesh would
+/// have two ids.
+const KNOWN_LOOKUP_FLAGS: u8 = 0b1111;
 
 const KNOWN_FEATURES: u8 = FEATURE_PASSWORD | FEATURE_INVITE_ONLY;
 
@@ -466,15 +495,9 @@ impl MeshConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.lookups.validate()?;
         let transport = &self.transport;
-        if transport.multihop_has_no_direct_path() {
-            return Err(ConfigError::Invalid(
-                super::transport::MULTIHOP_ALONE.to_owned(),
-            ));
-        }
-        if !transport.allows(Transport::Udp) && !transport.allows(Transport::WebRtc) {
-            return Err(ConfigError::Invalid(
-                "a mesh needs a direct path: transport `udp`, `webrtc`, or both".to_owned(),
-            ));
+        let byte = transport.to_byte();
+        if let Some(refusal) = refuse_bits(byte) {
+            return Err(refusal.into_error(byte));
         }
         let no_relay = self.lookups.relay_lookup == RelayChoice::Disabled;
         if transport.allows(Transport::Relay) && no_relay {
@@ -635,6 +658,15 @@ impl TryFrom<&[u8]> for MeshConfig {
             transport,
         };
         config.validate()?;
+        // One config has one id: bytes that decode to a config which encodes to other bytes (a
+        // relay URL spelled in another way than its canonical text, say) are another spelling of it.
+        // This check covers every case that the flag and feature checks above refuse; those stay for
+        // the message that says what is wrong.
+        if config.to_bytes() != bytes {
+            return Err(ConfigError::Invalid(
+                "non-canonical mesh config: another spelling of one config".to_owned(),
+            ));
+        }
         Ok(config)
     }
 }
@@ -1552,7 +1584,7 @@ mod lookup_tests {
     }
 
     const NEEDS_A_DIRECT_PATH: &str =
-        "a transport list needs a direct path: name `udp`, `webrtc`, or both";
+        "a transport policy needs a direct path: name `udp`, `webrtc`, or both";
     const MULTIHOP_ALONE: &str = "transport `multihop` cannot be the only transport: it forwards over a direct path, name `udp` or `webrtc`";
 
     /// Every subset of the four transports, each with its result: `Ok`, or the
@@ -1767,6 +1799,9 @@ mod lookup_tests {
 #[cfg(test)]
 #[path = "lookup_tests.rs"]
 mod directory_selection_tests;
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod choice_tests {

@@ -17,13 +17,28 @@ pub(crate) fn plan_lane_offers(
     in_flight: usize,
     pick: usize,
 ) -> Vec<iroh::EndpointAddr> {
-    let budget = tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(in_flight);
-    let (mut browsers, mut natives): (Vec<_>, Vec<_>) = lane
-        .into_iter()
-        .partition(webrtc::lane_needs::needs_webrtc_lane);
+    order_offers(
+        lane,
+        webrtc::lane_needs::needs_webrtc_lane,
+        |address| address.id,
+        tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(in_flight),
+        pick,
+    )
+}
+
+/// The first `budget` members of `lane` in the order of an offer: the members that are not `is_browser` first, then
+/// the browsers, each group ordered by `id_of` and rotated by `pick`.
+fn order_offers<Member, Rank: Ord>(
+    lane: Vec<Member>,
+    is_browser: impl Fn(&Member) -> bool,
+    id_of: impl Fn(&Member) -> Rank,
+    budget: usize,
+    pick: usize,
+) -> Vec<Member> {
+    let (mut browsers, mut natives): (Vec<_>, Vec<_>) = lane.into_iter().partition(is_browser);
     let mut ordered = Vec::new();
     for group in [&mut natives, &mut browsers] {
-        group.sort_unstable_by_key(|address| address.id);
+        group.sort_unstable_by_key(|member| id_of(member));
         if let Some(start) = pick.checked_rem(group.len()) {
             group.rotate_left(start);
         }
@@ -36,7 +51,7 @@ pub(crate) fn plan_lane_offers(
 /// The random start of a pass over the lane members.
 pub(crate) fn lane_pick() -> usize {
     let start: u32 = rand::random();
-    start as usize
+    usize::try_from(start).unwrap_or_default()
 }
 
 /// The candidates of a retry pass that need an offered session: a lane pair, and no session yet.
@@ -85,5 +100,46 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
     let pick = lane_pick();
     for address in plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick) {
         retry_one(state, context, address, false).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super as lanes;
+
+    /// A member of a test lane: its id and whether it is a browser.
+    type Member = (u8, bool);
+
+    fn order(lane: &[Member], budget: usize, pick: usize) -> Vec<Member> {
+        lanes::order_offers(
+            lane.to_vec(),
+            |member| member.1,
+            |member| member.0,
+            budget,
+            pick,
+        )
+    }
+
+    /// No offer goes to a browser while a native is left out, and the offers are no more than the budget.
+    #[test]
+    fn the_natives_come_first_and_the_budget_cuts_the_browsers() {
+        let lane = [(5, true), (1, false), (4, true), (2, false), (3, true)];
+        for budget in 0..=lane.len() + 1 {
+            for pick in 0..7 {
+                let offered = order(&lane, budget, pick);
+                assert!(offered.len() <= budget, "no more offers than the budget");
+                let natives_in_lane = lane.iter().filter(|member| !member.1).count();
+                let natives_offered = offered.iter().filter(|member| !member.1).count();
+                assert_eq!(
+                    natives_offered,
+                    natives_in_lane.min(budget),
+                    "a browser is offered only when every native is"
+                );
+                assert!(
+                    offered.windows(2).all(|pair| !pair[0].1 || pair[1].1),
+                    "a browser is never followed by a native"
+                );
+            }
+        }
     }
 }

@@ -10,7 +10,7 @@ name = "light-cycles-web"
 description = "the web light-cycles client's wasm half: game logic, the habilis-network + habilis-network-netplay embedding, and the wasm-bindgen JS API"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 publish = false
 
 [lib]

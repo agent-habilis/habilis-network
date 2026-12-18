@@ -270,11 +270,11 @@ async fn sweep_except(
     kept: &HashSet<Root>,
     stale: &[Root],
 ) -> Result<(), ChunkError> {
-    store.start_marking().await?;
+    let mut pass = store.start_marking();
     for root in kept {
-        store.mark(*root).await?;
+        pass.mark(*root).await?;
     }
-    store.sweep().await?;
+    pass.sweep().await?;
     for root in stale {
         store.drop_map(*root).await?;
     }

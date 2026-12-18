@@ -4,6 +4,7 @@
 //! destination. A node uses them to pick the next hop of a cell from its own table.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::mem;
 
 use crate::app_id::AppId;
@@ -22,6 +23,12 @@ pub(crate) struct Link {
     pub(crate) from: AppId,
     pub(crate) to: AppId,
     pub(crate) cost: LinkMetric,
+}
+
+/// Whether the link between two members is an edge: both ends name it, and the end that is asked about has a
+/// usable cost. A claim of one end alone adds nothing.
+pub(crate) fn usable_link(a_names_b: bool, b_names_a: bool) -> bool {
+    a_names_b && b_names_a
 }
 
 impl Graph {
@@ -49,32 +56,72 @@ impl Graph {
     /// shorter path exists. Bellman-Ford in `links` rounds: round `k` holds the cheapest path of at
     /// most `k` links, for a cost of `links` times the number of links of the graph.
     pub(crate) fn distances_within(&self, dst: AppId, links: u8) -> HashMap<AppId, LinkMetric> {
-        let mut best: HashMap<AppId, LinkMetric> = HashMap::from([(dst, LinkMetric::ZERO)]);
-        // Round `k` reads only round `k - 1` (`best`) and writes `next`, so it does not depend on the
-        // order of the map; a round that changes nothing ends the search, as no later round can.
-        let mut next: HashMap<AppId, LinkMetric> = HashMap::new();
-        for _ in 0..links {
-            next.clone_from(&best);
-            let mut changed = false;
-            for (from, edges) in &self.adj {
-                for (to, cost) in edges {
-                    let Some(rest) = best.get(to) else {
-                        continue;
-                    };
-                    let through = cost.add(*rest);
-                    if next.get(from).is_none_or(|known| through < *known) {
-                        next.insert(*from, through);
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-            mem::swap(&mut best, &mut next);
-        }
-        best
+        bounded_distances(
+            links,
+            &self
+                .adj
+                .iter()
+                .flat_map(|(from, edges)| edges.iter().map(move |(to, cost)| (*from, *to, *cost))),
+            HashMap::from([(dst, LinkMetric::ZERO)]),
+            HashMap::new(),
+        )
     }
+}
+
+/// The distances found so far, by node: the one thing the search needs from its map.
+pub(crate) trait DistanceMap<Node> {
+    /// The distance of `node`, if it has one.
+    fn get(&self, node: &Node) -> Option<LinkMetric>;
+
+    /// Set the distance of `node`.
+    fn insert(&mut self, node: Node, distance: LinkMetric);
+}
+
+impl<Node: Eq + Hash> DistanceMap<Node> for HashMap<Node, LinkMetric> {
+    fn get(&self, node: &Node) -> Option<LinkMetric> {
+        HashMap::get(self, node).copied()
+    }
+
+    fn insert(&mut self, node: Node, distance: LinkMetric) {
+        HashMap::insert(self, node, distance);
+    }
+}
+
+/// The rounds of the bounded search over `edges` as `(from, to, cost)`. `best` holds the destination at
+/// zero when the search starts and `next` is an empty map of the same kind. The core knows nothing of
+/// `AppId` or `HashMap`, so a proof runs it on small integers and an array.
+fn bounded_distances<Node, Map>(
+    links: u8,
+    edges: &(impl Iterator<Item = (Node, Node, LinkMetric)> + Clone),
+    mut best: Map,
+    mut next: Map,
+) -> Map
+where
+    Node: Copy,
+    Map: DistanceMap<Node> + Clone,
+{
+    // Round `k` reads only round `k - 1` (`best`) and writes `next`, so it does not depend on the
+    // order of the edges; a round that changes nothing ends the search, as no later round can.
+    for _ in 0..links {
+        next.clone_from(&best);
+        let mut changed = false;
+        for (from, to, cost) in edges.clone() {
+            let Some(rest) = best.get(&to) else {
+                continue;
+            };
+            let through = cost.add(rest);
+            // A saturated sum is the unusable cost: no path, the same as a link that `insert_link` drops.
+            if through.is_usable() && next.get(&from).is_none_or(|known| through < known) {
+                next.insert(from, through);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        mem::swap(&mut best, &mut next);
+    }
+    best
 }
 
 #[cfg(test)]
@@ -140,6 +187,36 @@ mod tests {
             distances.get(&na),
             Some(&LinkMetric::new(2)),
             "na takes the cheaper way through nc"
+        );
+    }
+
+    /// Two usable links whose costs reach `u32::MAX` give no distance: a sum that saturates is the unusable
+    /// cost, and a node that only the unusable cost reaches is absent, as with `insert_link`.
+    /// The counterexample that Kani found: costs `u32::MAX - 2` and 4.
+    #[test]
+    fn a_path_whose_cost_saturates_gives_no_distance() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb, nc) = (eid(1), eid(2), eid(3));
+        let mut graph = Graph::default();
+        // na -> nb -> nc.
+        for (from, to, cost) in [(na, nb, u32::MAX - 2), (nb, nc, 4)] {
+            graph.insert_link(Link {
+                from,
+                to,
+                cost: LinkMetric::new(cost),
+            });
+        }
+
+        let distances = graph.distances_within(nc, ANY);
+
+        assert_eq!(
+            distances.get(&nb),
+            Some(&LinkMetric::new(4)),
+            "nb reaches nc over one link"
+        );
+        assert!(
+            !distances.contains_key(&na),
+            "the sum of the two links saturates, so na has no usable path"
         );
     }
 
@@ -243,3 +320,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

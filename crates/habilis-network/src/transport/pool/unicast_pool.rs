@@ -4,7 +4,7 @@ use super::in_flight_dial::InFlightDial;
 use super::outgoing_frame::OutgoingFrame;
 use super::plan_release::PlanRelease;
 use super::registration::Registration;
-use super::send_fault::SendFault;
+use super::send_fault::{AfterCause, BeforeCommit, SendCause, SendFault};
 use super::timeouts::{
     AT_CEILING, COOLDOWN_REFUSED, DIAL_FAILURE_COOLDOWN, DIAL_TIMEOUT, PATH_SELECT_TIMEOUT,
     PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
@@ -24,6 +24,8 @@ use bytes::Bytes;
 use iroh::endpoint::{Connection, ReadError, ReadExactError};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::time::Instant as PoolInstant;
+
+use super::hold::{Hold, Stamps};
 use tokio::sync::{Mutex, watch};
 
 #[cfg(test)]
@@ -62,18 +64,6 @@ impl fmt::Debug for UnicastPool {
 /// that lets it go on.
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 type OutcomeHold = (EndpointId, oneshot::Sender<()>, oneshot::Receiver<()>);
-
-/// Why a pooled connection is held, which decides when it closes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::transport::pool) enum Hold {
-    /// A send opened or used it: it closes after the idle timeout.
-    Used,
-    /// A direct-path probe opened it and is still running.
-    Probing,
-    /// The probe ended at this time and no send has taken the connection since:
-    /// it closes after the probe hold.
-    Probed(PoolInstant),
-}
 
 /// A pooled connection and when a send last used it.
 #[derive(Debug, Clone)]
@@ -632,23 +622,24 @@ impl UnicastPool {
                 };
                 let now = PoolInstant::now();
                 inner.conns.lock().await.retain(|eid, pooled| {
-                    let idle = match pooled.hold {
-                        Hold::Probed(ended) => {
-                            now.saturating_duration_since(ended) >= inner.probe_hold
-                        }
-                        Hold::Used | Hold::Probing => {
-                            let table = inner.admission.get();
-                            let extra: bool = table.is_some_and(|admission| {
-                                admission.is_pinned(*eid) || admission.is_extra(*eid)
-                            });
-                            let idle = if extra {
-                                inner.idle.min(inner.pinned_idle)
-                            } else {
-                                inner.idle
-                            };
-                            now.saturating_duration_since(pooled.last_used) >= idle
+                    let table = inner.admission.get();
+                    let window = || {
+                        let extra: bool = table.is_some_and(|admission| {
+                            admission.is_pinned(*eid) || admission.is_extra(*eid)
+                        });
+                        if extra {
+                            inner.idle.min(inner.pinned_idle)
+                        } else {
+                            inner.idle
                         }
                     };
+                    let stamps = Stamps {
+                        now,
+                        last_used: pooled.last_used,
+                    };
+                    let idle = pooled
+                        .hold
+                        .is_idle(stamps, inner.probe_hold, window);
                     if idle {
                         let local: String = inner.endpoint.as_ref().map_or_else(String::new, |endpoint| {
                             endpoint.id().fmt_short().to_string()
@@ -1090,7 +1081,7 @@ impl UnicastPool {
         if let Some(pooled) = self.inner.conns.lock().await.get_mut(&eid)
             && pooled.hold == Hold::Probing
         {
-            pooled.hold = Hold::Probed(PoolInstant::now());
+            pooled.hold = pooled.hold.probe_ended(PoolInstant::now());
         }
     }
 
@@ -1355,12 +1346,14 @@ pub(super) async fn send_one(
     // this node.
     let deadline = PoolInstant::now() + SEND_TIMEOUT;
     let (stream, held) = match time::timeout(SEND_TIMEOUT, connection.open_bi()).await {
-        Ok(opened) => opened.map_err(|error| SendFault::LostBeforeCommit(error.to_string()))?,
+        Ok(opened) => opened.map_err(|error| {
+            SendFault::before(BeforeCommit::Opening, SendCause::Lost(error.to_string()))
+        })?,
         Err(_) => {
-            return Err(SendFault::TimedOutBeforeCommit {
-                step: "no stream was opened",
-                after: SEND_TIMEOUT,
-            });
+            return Err(SendFault::before(
+                BeforeCommit::Opening,
+                SendCause::TimedOut(SEND_TIMEOUT),
+            ));
         }
     };
     let mut frame = OutgoingFrame::new(stream, held);
@@ -1368,10 +1361,10 @@ pub(super) async fn send_one(
     match time::timeout(left_to_write, frame.write(bytes)).await {
         Ok(written) => written?,
         Err(_) => {
-            return Err(SendFault::TimedOutBeforeCommit {
-                step: "the peer read nothing",
-                after: SEND_TIMEOUT,
-            });
+            return Err(SendFault::before(
+                BeforeCommit::Writing,
+                SendCause::TimedOut(SEND_TIMEOUT),
+            ));
         }
     }
     if let Some(tally) = tally {
@@ -1381,19 +1374,19 @@ pub(super) async fn send_one(
         Ok(Ok(())) => {}
         Ok(Err(error)) => return Err(fault_of_held(&error)),
         Err(_) => {
-            return Err(SendFault::TimedOutBeforeCommit {
-                step: "the peer did not hold the frame",
-                after: SEND_ANSWER_TIMEOUT,
-            });
+            return Err(SendFault::before(
+                BeforeCommit::AwaitingHeld,
+                SendCause::TimedOut(SEND_ANSWER_TIMEOUT),
+            ));
         }
     }
     let mut committed = frame.commit()?;
     match time::timeout(SEND_ANSWER_TIMEOUT, committed.delivered()).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(SendFault::LostAfterCommit(error.to_string())),
+        Ok(Err(error)) => Err(committed.fault(AfterCause::Lost(error.to_string()))),
         Err(_) => {
             committed.stop();
-            Err(SendFault::TimedOutAfterCommit(SEND_ANSWER_TIMEOUT))
+            Err(committed.fault(AfterCause::TimedOut(SEND_ANSWER_TIMEOUT)))
         }
     }
 }
@@ -1405,11 +1398,12 @@ fn fault_of_held(error: &ReadExactError) -> SendFault {
         error,
         ReadExactError::ReadError(ReadError::Reset(code)) if code.into_inner() == u64::from(NOT_TAKEN)
     );
-    if said_no {
-        SendFault::NotTaken
+    let cause = if said_no {
+        SendCause::SaidNo
     } else {
-        SendFault::LostBeforeCommit(error.to_string())
-    }
+        SendCause::Lost(error.to_string())
+    };
+    SendFault::before(BeforeCommit::AwaitingHeld, cause)
 }
 
 /// Whether the connection is the cause of a failed send, the only cause that a second send on a

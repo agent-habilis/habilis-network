@@ -1,4 +1,6 @@
 use serde::de;
+
+use crate::identifier::{self, Refusal};
 use std::borrow::Borrow;
 use std::fmt;
 use std::str::FromStr;
@@ -119,8 +121,8 @@ impl fmt::Display for NicknameError {
                 write!(
                     formatter,
                     "nickname must be {}..={} characters, got {len}",
-                    super::identifier::MIN_CHARS,
-                    super::identifier::MAX_CHARS
+                    identifier::MIN_CHARS,
+                    identifier::MAX_CHARS
                 )
             }
             NicknameError::Charset(value) => {
@@ -143,15 +145,11 @@ impl Nickname {
     /// characters, or contains a forbidden scalar (see
     /// `is_forbidden`).
     pub fn try_new(value: &str) -> Result<Self, NicknameError> {
-        let value: String = value.to_owned();
-        let count = value.chars().count();
-        if !(super::identifier::MIN_CHARS..=super::identifier::MAX_CHARS).contains(&count) {
-            return Err(NicknameError::Length(count));
+        match identifier::refusal(value.chars(), identifier::is_forbidden) {
+            None => Ok(Self(value.to_owned())),
+            Some(Refusal::Length(count)) => Err(NicknameError::Length(count)),
+            Some(Refusal::Charset) => Err(NicknameError::Charset(value.to_owned())),
         }
-        if value.chars().any(super::identifier::is_forbidden) {
-            return Err(NicknameError::Charset(value));
-        }
-        Ok(Self(value))
     }
 
     /// Generate a random `word-word` nickname from the curated wordlist.

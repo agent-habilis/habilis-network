@@ -42,6 +42,7 @@ pub(crate) mod state;
 pub(crate) mod state_file;
 pub(crate) mod timers;
 
+mod claim_gate;
 /// Beacon policy: the co-host decision, split out of `event_loop`.
 mod cohost_arm;
 pub(crate) mod event_loop;

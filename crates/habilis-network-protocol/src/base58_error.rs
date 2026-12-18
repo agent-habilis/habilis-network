@@ -147,6 +147,9 @@ pub fn take_array<const N: usize>(bytes: &[u8], position: &mut usize) -> Option<
     Some(out)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::{decode, encode, take_array};

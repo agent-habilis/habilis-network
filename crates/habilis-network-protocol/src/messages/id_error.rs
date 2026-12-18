@@ -112,15 +112,23 @@ impl fmt::Display for IdError {
 
 impl error::Error for IdError {}
 
+/// Whether `raw` is a UUID in its one canonical spelling: lowercase and hyphenated. Another form of the
+/// same UUID (uppercase, simple, braced, urn) would be a second id for one dedup key.
+pub(crate) fn is_canonical_uuid(raw: &str) -> bool {
+    Uuid::parse_str(raw).is_ok_and(|uuid| {
+        let mut spelling = [0u8; 36];
+        uuid.hyphenated().encode_lower(&mut spelling).as_bytes() == raw.as_bytes()
+    })
+}
+
 impl MessageId {
     /// # Errors
-    /// The value is not a valid UUID.
+    /// The value is not a UUID in its canonical form: lowercase and hyphenated.
     pub fn try_new(value: &str) -> Result<Self, IdError> {
-        let value: String = value.to_owned();
-        if Uuid::parse_str(&value).is_err() {
-            return Err(IdError(value));
+        if !is_canonical_uuid(value) {
+            return Err(IdError(value.to_owned()));
         }
-        Ok(Self(value))
+        Ok(Self(value.to_owned()))
     }
 
     /// A new random id, a version 4 UUID.
@@ -143,6 +151,25 @@ impl MessageId {
 #[cfg(test)]
 mod id_tests {
     use super::MessageId;
+
+    /// One id has one spelling: another form of the same UUID would be a second id for one dedup key.
+    #[test]
+    fn an_id_in_a_non_canonical_uuid_form_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for form in [
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400e29b41d4a716446655440000",
+            "{550e8400-e29b-41d4-a716-446655440000}",
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert!(
+                MessageId::try_new(form).is_err(),
+                "try_new must refuse the form {form}"
+            );
+            let parsed: Result<MessageId, _> = serde_json::from_str(&format!("\"{form}\""));
+            assert!(parsed.is_err(), "deserialize must refuse the form {form}");
+        }
+    }
 
     #[test]
     fn accepts_uuid_v4() {

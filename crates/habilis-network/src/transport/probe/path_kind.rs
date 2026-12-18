@@ -2,6 +2,7 @@
 
 /// Which kind of path iroh has selected to a peer, as the race sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(crate) enum PathKind {
     Ip,
     WebRtc,

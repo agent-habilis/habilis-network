@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::rotation::{self, PendingStep};
 use habilis_network_util::log_config;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -80,7 +81,7 @@ fn maybe_rotate_with(
     max: u64,
     reopen: impl FnOnce(&Path) -> io::Result<fs::File>,
 ) {
-    if max == 0 || *written < max {
+    if !rotation::is_due(*written, max) {
         return;
     }
     match rotate(path, reopen) {
@@ -88,9 +89,8 @@ fn maybe_rotate_with(
             *file = rotated;
             *written = 0;
         }
-        // Retry after another max / 8 bytes, not on every line: a full disk
-        // fails each attempt, and each costs two renames and an open.
-        Err(_) => *written = max - max / 8,
+        // Retry after another eighth of the cap, not on every line: see `rotation`.
+        Err(_) => *written = rotation::written_after_failure(max),
     }
 }
 
@@ -200,14 +200,15 @@ impl Write for LogSink {
         let mut state = self.0.lock().expect("log sink poisoned");
         match &mut *state {
             State::Pending(buffer) => {
-                if buffer.len() + bytes.len() > LOG_BUF_CAP {
-                    let mut err = io::stderr();
-                    let _ = err.write_all(buffer);
-                    let _ = err.write_all(bytes);
-                    let _ = err.flush();
-                    *state = State::Stderr;
-                } else {
-                    buffer.extend_from_slice(bytes);
+                match PendingStep::of(buffer.len(), bytes.len(), LOG_BUF_CAP) {
+                    PendingStep::Spill => {
+                        let mut err = io::stderr();
+                        let _ = err.write_all(buffer);
+                        let _ = err.write_all(bytes);
+                        let _ = err.flush();
+                        *state = State::Stderr;
+                    }
+                    PendingStep::Keep => buffer.extend_from_slice(bytes),
                 }
             }
             State::Attached {
@@ -323,6 +324,26 @@ mod tests {
             written < max,
             "a failed rotation must not retry on the next line, written = {written}"
         );
+    }
+
+    /// A cap under 8 bytes has no eighth to wait for: the wait after a failed rotation must still be some bytes, or the
+    /// next line retries at once.
+    #[test]
+    fn a_failed_rotation_of_a_tiny_cap_still_defers_the_next_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = env::temp_dir().join(format!("habilis-network-logsink-tiny-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("rot.log");
+        let mut file = fs::File::create(&path).expect("open test log");
+        for max in 1..8u64 {
+            let mut written = max;
+            super::maybe_rotate_with(&mut file, &path, &mut written, max, failing_reopen);
+            assert!(
+                written < max,
+                "a failed rotation must not retry on the next line, max = {max}, written = {written}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
