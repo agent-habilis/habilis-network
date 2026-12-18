@@ -71,4 +71,6 @@ exclude_re = [
     "chunk_hash.rs:\\d+:\\d+: replace \\| with \\^ in decode_hex",
     # reason: equivalent: the flag constants are distinct single bits, so `|` and `^` build the same mask (stream hash/mod.rs KNOWN_FLAGS).
     "habilis-network-stream/src/hash/mod.rs:\\d+:\\d+: replace \\| with \\^",
+    # reason: equivalent: the bounds frame < tail_frame and frame > last_added_frame are checked again by the offset (try_from and offset >= length), so `||` and `&&` return the same value (input_queue.rs InputQueue::confirmed).
+    "input_queue.rs:\\d+:\\d+: replace \\|\\| with && in InputQueue<T, LEN>::confirmed",
 ]
