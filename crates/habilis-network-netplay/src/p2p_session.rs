@@ -156,7 +156,7 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             .map(|(index, address)| (PlayerHandle::new(index), address));
         let peers: Vec<PeerProtocol<T>> = handles
             .filter(|(handle, _)| *handle != local_handle)
-            .map(|(handle, address)| PeerProtocol::new(address, handle, magic, input_delay))
+            .map(|(handle, address)| PeerProtocol::new(address, handle, magic))
             .collect();
         Ok(Self {
             sync: Sync::new(num_players, max_prediction, input_delay, local_handle),
