@@ -47,13 +47,12 @@ dhat-heap = []
 # A dev-dependency feature on the consumer's side, so resolver 3 keeps it out of
 # any shipped build.
 #
-# Also pulls `iroh-relay` (same rev as `iroh`, host only) for
+# Also turns on the relay server of `iroh-relay` for
 # `net::test_relay::spawn_plain` — a plain-HTTP local relay that a browser can
 # reach too (a tab's WebSocket refuses a self-signed https cert with no
 # override, so the https `run_relay_server` is native-only).
 iroh-test-utils = [
     "iroh/test-utils",
-    "dep:iroh-relay",
     "iroh-relay/server",
     "habilis-network-iroh-webrtc-transport/test-hooks",
     "habilis-network-iroh-multihop-transport?/test-hooks",
@@ -152,6 +151,9 @@ rand.workspace = true
 # block in the root manifest.
 iroh-mdns-address-lookup = { workspace = true, optional = true }
 iroh-mainline-address-lookup = { workspace = true, optional = true }
+# `ClientIdentity`, the identity that the engine sends to its own relays. Pinned to `iroh`'s rev, so
+# it is the copy already in the graph, not a second one. `iroh` does not re-export the type.
+iroh-relay.workspace = true
 futures-util = "0.3"
 # The type of the seal key of a peer: `Identity::seal_public` (in
 # `habilis-network-protocol`, which seals directed frames) returns an
@@ -195,9 +197,6 @@ iroh-gossip.workspace = true
 # The interface table, for one bind address per subnet (`lookup::subnet_binds`). The version of
 # the copy that `iroh` already pulls in through `netwatch`, so the graph has no second one.
 netdev = "0.45.0"
-# Only for `iroh-test-utils` (see the feature); pinned to `iroh`'s rev so it is
-# the copy already in the graph, not a second one.
-iroh-relay = { workspace = true, optional = true }
 
 # The browser needs the endpoint and the relay transport and nothing else:
 # iroh's defaults (portmapper, fast-apple-datapath, metrics) are host-only and

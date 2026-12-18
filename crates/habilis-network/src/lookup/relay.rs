@@ -13,6 +13,7 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
+mod client_identity;
 mod default_rung;
 mod return_watch;
 mod rung_decision;
@@ -30,10 +31,12 @@ use std::time::Duration;
 use futures_util::future as future_util;
 use futures_util::stream::FuturesUnordered;
 use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
-use iroh::endpoint::{RelayStatus, presets};
+use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
+pub(crate) use client_identity::endpoint_builder;
+pub use client_identity::{ClientIdentity, set_client_identity};
 pub use default_rung::DefaultRung;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
@@ -84,11 +87,11 @@ pub const RENDEZVOUS_RELAY_LADDER: &[DefaultRung] = &[
         path: DIRECT,
     },
     DefaultRung {
-        url: "https://nyc-relay2.habilis.network/",
+        url: "https://nyc-relay2.agent-habilis.com/",
         path: RungPath::Tunnel,
     },
     DefaultRung {
-        url: "https://slz-relay1.habilis.network/",
+        url: "https://slz-relay1.agent-habilis.com/",
         path: RungPath::Tunnel,
     },
     DefaultRung {
@@ -911,7 +914,7 @@ async fn relay_rung_reachable(
     if stop.as_ref().is_some_and(is_stopped) {
         return false;
     }
-    let Ok(endpoint) = Endpoint::builder(presets::Minimal)
+    let Ok(endpoint) = endpoint_builder()
         .relay_mode(probe_relay_mode(rung))
         .bind()
         .await
@@ -1171,8 +1174,8 @@ mod tests {
         let direct = Some(DEFAULT_RELAY_QUIC_PORT);
         let expected = [
             ("https://nyc-relay1.agent-habilis.com/", direct),
-            ("https://nyc-relay2.habilis.network/", None),
-            ("https://slz-relay1.habilis.network/", None),
+            ("https://nyc-relay2.agent-habilis.com/", None),
+            ("https://slz-relay1.agent-habilis.com/", None),
             ("https://use1-1.relay.n0.iroh.link/", direct),
             ("https://usw1-1.relay.n0.iroh.link/", direct),
             ("https://euc1-1.relay.n0.iroh.link/", direct),
@@ -1210,7 +1213,7 @@ mod tests {
             "a beacon on a direct rung asks for QUIC address discovery"
         );
         assert_eq!(
-            beacon_qad("https://nyc-relay2.habilis.network/"),
+            beacon_qad("https://nyc-relay2.agent-habilis.com/"),
             None,
             "a beacon on a tunnel rung asks for no QUIC address discovery"
         );
