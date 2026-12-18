@@ -12,7 +12,7 @@ use crate::util::clock::Instant;
 
 use crate::{lookup, transport};
 /// Graft again the proven peers whose link went down about a second ago (see
-/// [`EventLoopState::plan_regraft_on_link_loss`]). The reclaim ticker calls this, because
+/// [`EventLoopState::on_link_loss`]). The reclaim ticker calls this, because
 /// the heal tick would leave the pair apart for 10 to 15 s.
 pub(crate) async fn regraft_due(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     for peer in state.take_regrafts_due(Instant::now()) {
@@ -591,7 +591,7 @@ mod tests {
     /// The `Join` of a node that lost every link goes out within one reclaim tick of the end of the
     /// wait that reads its first request as refused, whatever the phase of the reclaim tick (400 ms)
     /// and of the heal tick (15 s), and whichever member the tick picks. The next `Join` waits for
-    /// `STARVED` (`join_fallback_at`, read by `starved_join_ready`), so the reclaim ticks that go
+    /// `STARVED` (`join_ask`, read by `starved_join_ready`), so the reclaim ticks that go
     /// on for 40 s after the `Join` send none.
     ///
     /// The run of 2026-11-24 asked first at 27:48.94 and asked with the `Join` at 28:16.34, 27.4 s
