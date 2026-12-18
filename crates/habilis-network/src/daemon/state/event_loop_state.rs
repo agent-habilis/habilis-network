@@ -51,7 +51,6 @@ use habilis_network_chunks::{Root, chunk_count};
 use habilis_network_doc::{ChunkPointer, SliceError, SliceIngest, SliceLimits, SliceStore};
 use habilis_network_protocol::ContentHash;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
-use habilis_network_util::js_number::JsUint;
 
 use crate::util::tuning::{
     KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,

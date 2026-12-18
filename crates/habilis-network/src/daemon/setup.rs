@@ -36,7 +36,6 @@ use crate::lookup;
 use crate::protocol::crypto::Password;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport};
 use crate::protocol::{MeshId, Nickname};
-use crate::util::js_number::JsUint;
 use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 #[cfg(all(unix, feature = "host"))]
 use habilis_network_util::js_number::JsUint;
