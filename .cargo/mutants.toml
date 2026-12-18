@@ -71,4 +71,8 @@ exclude_re = [
     "replace log_raw -> bool with",
     # reason: equivalent: the high and the low nibble of a hex byte share no bit, so `|` and `^` give the same byte.
     "replace \\| with \\^ in (decode_lower_hex_bytes|parse_hex)",
+    # reason: equivalent: the nibbles are shifted apart, so their bits are disjoint and `|` and `^` combine them the same (chunk_hash.rs decode_hex).
+    "chunk_hash.rs:\\d+:\\d+: replace \\| with \\^ in decode_hex",
+    # reason: equivalent: the flag constants are distinct single bits, so `|` and `^` build the same mask (stream hash/mod.rs KNOWN_FLAGS).
+    "habilis-network-stream/src/hash/mod.rs:\\d+:\\d+: replace \\| with \\^",
 ]
