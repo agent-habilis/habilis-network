@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::DaemonRecord;
+use crate::protocol::js_int::MAX_SAFE_INTEGER;
 use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
 
 /// A fixture file and the record that it holds.
@@ -48,7 +49,7 @@ const ROWS: &[Row] = &[
         value: || {
             DaemonRecord::new(
                 1,
-                u64::MAX,
+                MAX_SAFE_INTEGER,
                 mesh_id(),
                 Nickname::try_new("a-b").expect("a nickname"),
                 PathBuf::from("/tmp/a \"quoted\" dir/state\\n.json"),
