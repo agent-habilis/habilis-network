@@ -219,15 +219,13 @@ impl RelayGate {
     /// `admits`, with the paths of the connection read by `read_paths`, which runs only when
     /// the last reading is old.
     fn admits_paths(&mut self, read_paths: impl FnOnce() -> Vec<(TransportAddr, bool)>) -> bool {
-        let age = self
-            .reading
-            .as_ref()
-            .map(|(at, _)| Instant::now().duration_since(*at));
+        let now = Instant::now();
+        let age = self.reading.as_ref().map(|(at, _)| now.duration_since(*at));
         let step = Reading::of(self.allow_relay, age, PATH_RECHECK);
         match step {
             Reading::NotNeeded => return true,
             Reading::Reuse => {}
-            Reading::Reread => self.reading = Some((Instant::now(), read_paths())),
+            Reading::Reread => self.reading = Some((now, read_paths())),
         }
         let paths = self
             .reading
