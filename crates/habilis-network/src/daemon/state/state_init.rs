@@ -71,6 +71,8 @@ pub(crate) struct FrameOverheads {
     pub(crate) state: usize,
     pub(crate) meta: usize,
     pub(crate) page: usize,
+    /// The rows of a digest page of the longest nickname: the fewest that any member of the mesh has.
+    pub(crate) worst_page: usize,
 }
 
 #[derive(Debug)]

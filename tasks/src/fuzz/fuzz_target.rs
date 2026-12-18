@@ -24,7 +24,7 @@ pub(crate) struct FuzzTarget {
 /// `cargo bolero reduce` has minimized is a few hundred inputs of a few dozen bytes, and replays in a fraction of a second (the largest of the
 /// first targets, 837 inputs, takes 240 ms).
 #[cfg(test)]
-pub(crate) const CORPUS_MAX_FILES: usize = 1000;
+pub(crate) const CORPUS_MAX_FILES: usize = 2000;
 
 /// The most bytes that the checked-in corpus of one target holds.
 #[cfg(test)]
@@ -92,6 +92,11 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         source: "crates/habilis-network-doc/src/structure.rs",
         test: "structure::fuzz::units_hold_for_any_bytes",
         max_len: 512,
+        name: "message",
+        package: "habilis-network-protocol",
+        source: "crates/habilis-network-protocol/src/messages/message.rs",
+        test: "messages::message::fuzz::message_holds_for_any_bytes",
+        max_len: 4096,
         rss_mb: 1024,
         malloc_mb: 128,
     },
@@ -101,6 +106,11 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         source: "crates/habilis-network-doc/src/chunk_pointer.rs",
         test: "chunk_pointer::fuzz::chunk_pointer_holds_for_any_bytes",
         max_len: 512,
+        name: "census-bytes",
+        package: "habilis-network",
+        source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
+        test: "daemon::state::wire_out_tally::fuzz::census_reads_any_bytes_without_a_panic",
+        max_len: 4096,
         rss_mb: 1024,
         malloc_mb: 128,
     },
@@ -109,6 +119,10 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         package: "habilis-network-doc",
         source: "crates/habilis-network-doc/src/slice_store.rs",
         test: "slice_store::fuzz::slice_frame_holds_for_any_bytes",
+        name: "census-frame",
+        package: "habilis-network",
+        source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
+        test: "daemon::state::wire_out_tally::fuzz::census_reads_a_frame_from_its_parts",
         max_len: 1024,
         rss_mb: 1024,
         malloc_mb: 128,

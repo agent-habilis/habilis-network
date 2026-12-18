@@ -37,13 +37,23 @@ pub(crate) enum RootVerdict {
     Impossible,
 }
 
+/// The pages that a root claims, and the most that a store of this node's limits can have. Two counts in one value, because
+/// swapped they would turn every real root into an impossible one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pages {
+    /// The pages that the root claims.
+    pub(crate) total: usize,
+    /// The most pages that a digest of the channel can have.
+    pub(crate) most: usize,
+}
+
 impl RootVerdict {
-    /// The verdict on a root of `total` pages, which is the digest of this node when `matches`, under a store that has
-    /// at most `max_pages` pages.
-    pub(crate) fn of(matches: bool, total: usize, max_pages: usize) -> Self {
+    /// The verdict on a root of `pages.total` pages, which is the digest of this node when `matches`, under a store that
+    /// has at most `pages.most` pages.
+    pub(crate) fn of(matches: bool, pages: Pages) -> Self {
         if matches {
             Self::Agrees
-        } else if total > max_pages {
+        } else if pages.total > pages.most {
             Self::Impossible
         } else {
             Self::Differs
@@ -206,6 +216,14 @@ impl DigestRound {
         })
     }
 
+    /// Whether the reading of `channel` is of a digest of `total` pages: a page that counts another total is not a page of the root
+    /// that was noted, so a holder cannot name a short digest in its root and a long one in its pages.
+    pub(crate) fn has_total(&self, channel: Channel, total: usize) -> bool {
+        self.reading
+            .get(&channel)
+            .is_some_and(|reading| reading.total == total)
+    }
+
     /// Notes that the page of `channel` that was asked for has been read. The next page may be asked for after a
     /// quarter of [`DIGEST_SERVE_WINDOW`]: a page costs the holder two answers, so four pages fill one window's
     /// budget. After the last page the reading ends.
@@ -341,7 +359,11 @@ pub(crate) fn on_root(
     let due = now + DIGEST_SETTLE + jitter;
     for (channel, root) in roots {
         let matches = state.docs.matches(channel, &root.root());
-        let verdict = RootVerdict::of(matches, root.total(), state.docs.max_pages(channel));
+        let pages = Pages {
+            total: root.total(),
+            most: state.docs.max_pages(channel),
+        };
+        let verdict = RootVerdict::of(matches, pages);
         state
             .digest_round
             .note_root(holder, endpoint, channel, root, verdict, due);
@@ -363,6 +385,7 @@ pub(crate) async fn on_page(
     if !state
         .digest_round
         .accepts(holder, endpoint, channel, page.index(), now)
+        || !state.digest_round.has_total(channel, page.total())
     {
         return;
     }
@@ -392,7 +415,7 @@ pub(crate) async fn on_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{DigestRound, RootVerdict};
+    use super::{DigestRound, Pages, RootVerdict};
     use crate::protocol::MeshId;
     use crate::testing::{self, longest_mesh_id};
     use habilis_network_protocol::digest::{DigestEntry, DigestPage, DigestRoot};
@@ -432,7 +455,13 @@ mod tests {
             endpoint,
             channel,
             &digest,
-            RootVerdict::of(false, total, MAX_PAGES),
+            RootVerdict::of(
+                false,
+                Pages {
+                    total,
+                    most: MAX_PAGES,
+                },
+            ),
             now + DIGEST_SETTLE,
         );
     }
@@ -493,6 +522,23 @@ mod tests {
         note(&mut round, holder(1), 82, Channel::State, late, 1);
         let retry = round.advance(late + DIGEST_SETTLE, |_| true, |_, _| false);
         assert_eq!(retry.len(), 1, "a new difference is read again");
+    }
+
+    /// A page that counts another total than the root that was noted is not a page of that digest.
+    #[test]
+    fn a_page_counts_the_total_of_the_root_that_was_noted() {
+        let now = Instant::now();
+        let mut round = DigestRound::default();
+        note(&mut round, holder(1), 81, Channel::State, now, 3);
+        round.advance(now + DIGEST_SETTLE, |_| true, |_, _| false);
+
+        assert!(round.has_total(Channel::State, 3), "the total of the root");
+        assert!(!round.has_total(Channel::State, 2), "a shorter digest");
+        assert!(!round.has_total(Channel::State, 4), "a longer digest");
+        assert!(
+            !round.has_total(Channel::Meta, 3),
+            "a channel with no reading"
+        );
     }
 
     /// A holder whose root claims more pages than any store can have must not keep its reading for ever: it answers

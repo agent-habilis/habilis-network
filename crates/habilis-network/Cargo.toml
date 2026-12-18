@@ -217,6 +217,7 @@ habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 # with no `iroh-test-utils`: a test must not reach the real relay and its DNS.
 iroh-relay = { workspace = true, features = ["server"] }
 proptest.workspace = true
+bolero.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # The local DHT that the test of the DHT lookup publishes to and resolves from, in place of the mainline network.
 # The same version as the one that `iroh-mainline-address-lookup` uses, so the graph holds one copy.

@@ -446,6 +446,9 @@ pub struct SliceStore {
     frame_overhead: usize,
     /// The bytes of a `SlicePage` frame that its rows do not fill, as `page_frame_overhead` measures them.
     page_overhead: usize,
+    /// The page overhead of the worst session of the mesh: its longest nickname. Another member's rows depend on its own
+    /// nickname, so the most pages that an honest digest has is counted with these rows, the fewest that any session has.
+    worst_page_overhead: usize,
     slices: HashMap<AuthorKey, Slice>,
     buckets: HashMap<AuthorKey, Bucket>,
     /// The gone keys, oldest first, with the time each one left.
@@ -494,6 +497,7 @@ impl SliceStore {
             limits,
             frame_overhead,
             page_overhead: frame_overhead + PAGE_OVERHEAD_UNPROBED,
+            worst_page_overhead: WORST_FRAME_OVERHEAD + PAGE_OVERHEAD_UNPROBED,
             slices: HashMap::new(),
             buckets: HashMap::new(),
             gone: VecDeque::new(),
@@ -507,6 +511,25 @@ impl SliceStore {
     pub fn with_page_overhead(mut self, page_overhead: usize) -> Self {
         self.page_overhead = page_overhead;
         self
+    }
+
+    /// Sets the page overhead of the worst session of the mesh, the one with the longest nickname, as `page_frame_overhead`
+    /// measures it. It bounds the pages of a digest that another member makes.
+    #[must_use]
+    pub fn with_worst_page_overhead(mut self, worst_page_overhead: usize) -> Self {
+        self.worst_page_overhead = worst_page_overhead;
+        self
+    }
+
+    /// The most pages that a digest of this store can have, whoever makes it: a store has at most `max_authors` keys, and the
+    /// rows of a page are the fewest that any session of the mesh has (the rows of the worst page overhead), and at least one
+    /// page, so that a digest of an empty store has one.
+    #[must_use]
+    pub fn most_pages(&self) -> usize {
+        self.limits
+            .max_authors
+            .div_ceil(rows_for(self.worst_page_overhead))
+            .max(1)
     }
 
     /// Sets the channel key of a passworded mesh. `None` keeps the bodies in plain JSON.
@@ -1143,6 +1166,23 @@ impl SliceStore {
     pub fn park(&mut self, key: &AuthorKey, now: Instant) {
         if let Some(slice) = self.slices.remove(key) {
             self.hold_pending(&slice.frame, slice.version, now);
+        }
+        self.drop_parked_buckets_past_the_cap();
+    }
+
+    /// Holds the buckets to the author cap: a bucket of a key that holds no slice (a parked key, or an author that has not written yet)
+    /// is dropped, the one that refilled longest ago first, until the count is at the cap. A key that holds a slice keeps its bucket.
+    fn drop_parked_buckets_past_the_cap(&mut self) {
+        while self.buckets.len() > self.limits.max_authors {
+            let parked = self
+                .buckets
+                .iter()
+                .filter(|(key, _)| !self.slices.contains_key(*key));
+            let Some((oldest, _)) = parked.min_by_key(|(_, bucket)| bucket.refilled) else {
+                return;
+            };
+            let oldest: AuthorKey = *oldest;
+            self.buckets.remove(&oldest);
         }
     }
 
@@ -3257,6 +3297,30 @@ mod tests {
             store.ingest(&waiting, true, now),
             SliceIngest::Refused(SliceError::RateLimited),
             "a key that returns has the tokens it had, and none are left"
+        );
+    }
+
+    /// The buckets of parked keys are bounded by the author cap, as the slices are: past it the bucket that was refilled longest ago is
+    /// dropped, so a flood of keys that join and lose their nickname cannot grow the buckets with the time that a bucket takes to refill.
+    #[test]
+    fn the_buckets_of_parked_keys_are_capped_by_the_author_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let limits = SliceLimits::new(3072, Duration::from_secs(3600), 2, 1);
+        let mut store = small_store(limits);
+        let start = Instant::now();
+        for index in 1..=6_u8 {
+            let at = start + Duration::from_secs(u64::from(index));
+            assert_eq!(
+                store.ingest(&frame(key(index), 1, json!({})), true, at),
+                SliceIngest::Applied,
+                "a key that follows a parked one is applied"
+            );
+            store.park(&key(index), at);
+        }
+        assert!(
+            store.bucket_count() <= 2,
+            "six parked keys left {} buckets, past the cap of two",
+            store.bucket_count()
         );
     }
 
