@@ -21,6 +21,7 @@
 use crate::config::Config;
 use crate::event::Event;
 use crate::frame::Frame;
+use crate::input_queue::QUEUE_LEN;
 use crate::peer_protocol::{PeerEvent, PeerProtocol, PeerState};
 use crate::player_handle::PlayerHandle;
 use crate::request::Request;
@@ -119,7 +120,8 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     ///
     /// # Errors
     /// [`RollbackError::InvalidPlayer`] if `local_handle` is not a valid
-    /// index into `players`.
+    /// index into `players`, or [`RollbackError::WindowTooLong`] if `input_delay` and
+    /// `max_prediction` together do not fit the ring of inputs that each player keeps.
     pub fn new(
         players: Vec<T::Address>,
         local_handle: PlayerHandle,
@@ -130,6 +132,12 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     ) -> Result<Self, RollbackError> {
         if local_handle.index() >= players.len() {
             return Err(RollbackError::InvalidPlayer(local_handle));
+        }
+        if input_delay.saturating_add(max_prediction) >= QUEUE_LEN {
+            return Err(RollbackError::WindowTooLong {
+                input_delay,
+                max_prediction,
+            });
         }
         let num_players = players.len();
         tracing::debug!(
@@ -397,5 +405,55 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             let message = peer.checksum_message(frame, checksum);
             self.transport.send_to(&message, &peer.address);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::P2PSession;
+    use crate::player_handle::PlayerHandle;
+    use crate::rollback_error::RollbackError;
+    use crate::test_game::{TestGame, TestInput};
+    use crate::transport::{Message, Transport};
+
+    /// A transport that sends nothing and hears nothing.
+    struct Mute;
+
+    impl Transport<TestGame> for Mute {
+        fn send_to(&mut self, _message: &Message<TestInput>, _address: &String) {}
+
+        fn receive_all(&mut self) -> Vec<(String, Message<TestInput>)> {
+            Vec::new()
+        }
+    }
+
+    fn session(
+        max_prediction: usize,
+        input_delay: usize,
+    ) -> Result<P2PSession<TestGame, Mute>, RollbackError> {
+        let players = vec!["a".to_owned(), "b".to_owned()];
+        P2PSession::new(
+            players,
+            PlayerHandle::new(0),
+            Mute,
+            max_prediction,
+            input_delay,
+            1,
+        )
+    }
+
+    #[test]
+    fn a_delay_and_a_window_the_input_ring_cannot_hold_are_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(session(8, 2).is_ok(), "an ordinary window is built");
+        assert!(
+            session(8, 1_000).is_err(),
+            "a delay past the ring would drop every input the session files"
+        );
+        assert!(
+            session(1_000, 0).is_err(),
+            "a window past the ring would roll back to frames that are gone"
+        );
     }
 }

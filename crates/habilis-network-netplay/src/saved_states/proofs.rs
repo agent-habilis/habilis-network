@@ -32,7 +32,8 @@ fn the_window_holds_every_frame_it_reaches_once_and_a_re_save_reuses_its_cell() 
             }
             let held_before = frames.iter().position(|held| *held == Frame::new(frame));
 
-            let (slot, next_head) = saved_states::place(&frames, head, Frame::new(frame));
+            let (slot, next_head) =
+                saved_states::place(frames.iter().copied(), head, Frame::new(frame));
             frames[slot] = Frame::new(frame);
 
             match held_before {
@@ -74,7 +75,7 @@ fn the_null_frame_takes_the_next_cell_and_is_never_matched() {
     let frames = [Frame::NULL; CELLS];
     let head: usize = kani::any_where(|head: &usize| *head < CELLS);
 
-    let (slot, next_head) = saved_states::place(&frames, head, Frame::NULL);
+    let (slot, next_head) = saved_states::place(frames.iter().copied(), head, Frame::NULL);
 
     assert_eq!(slot, head, "the null frame goes to the next free cell");
     assert_eq!(next_head, (head + 1) % CELLS, "the ring moves on");

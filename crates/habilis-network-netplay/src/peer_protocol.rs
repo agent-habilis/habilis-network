@@ -11,6 +11,7 @@
 
 use crate::config::Config;
 use crate::frame::Frame;
+use crate::input_queue::QUEUE_LEN;
 use crate::player_handle::PlayerHandle;
 use crate::time_sync::{TimeSync, frame_advantage};
 use crate::transport::{Body, InputPacket, Message};
@@ -453,6 +454,14 @@ impl<T: Config> PeerProtocol<T> {
                         );
                         return (inputs, events);
                     }
+                    Err(Dropped::PastRing) => {
+                        tracing::trace!(
+                            handle = self.handle.index(),
+                            start_frame = packet.start_frame.get(),
+                            "dropped a first input packet that starts past the input ring"
+                        );
+                        return (inputs, events);
+                    }
                     Err(Dropped::PastLastFrame) => {
                         tracing::trace!(
                             handle = self.handle.index(),
@@ -507,6 +516,9 @@ enum Dropped {
     Hole,
     /// Its run of inputs goes past the last frame number.
     PastLastFrame,
+    /// A first packet that starts more than a ring of frames past frame 0: the input queue drops it,
+    /// so it must not count as received.
+    PastRing,
 }
 
 /// The `(frame, input)` pairs of `packet` that are not received yet, when the last frame received
@@ -527,6 +539,11 @@ fn take_up<Input: Copy>(
 ) -> Result<Vec<(Frame, Input)>, Dropped> {
     if last_received != Frame::NULL && packet.start_frame > last_received + 1 {
         return Err(Dropped::Hole);
+    }
+    if last_received == Frame::NULL
+        && i64::from(packet.start_frame.get()) > i64::try_from(QUEUE_LEN).unwrap_or(i64::MAX)
+    {
+        return Err(Dropped::PastRing);
     }
     let count = i64::try_from(packet.inputs.len()).unwrap_or(i64::MAX);
     let last = i64::from(packet.start_frame.get()).saturating_add(count) - 1;
@@ -818,6 +835,27 @@ mod tests {
                 .windows(2)
                 .all(|pair| i64::from(pair[1]) == i64::from(pair[0]) + 1),
             "the frames handed on are one after the other, got {frames:?}"
+        );
+    }
+
+    /// A first packet is exempt from the hole check, so a peer picks its frame; a frame more than a ring
+    /// past the start is one that the input queue drops, and the peer must not count it as received.
+    #[test]
+    fn a_first_packet_far_past_the_ring_is_dropped_not_received() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        let mut replies = Vec::new();
+
+        let (inputs, _) = peer.on_message(&input_packet(1_000_000, &[1]), &mut replies);
+
+        assert!(
+            inputs.is_empty(),
+            "nothing is handed on from a frame the ring cannot hold"
+        );
+        assert_eq!(
+            peer.last_received_frame(),
+            Frame::NULL,
+            "a dropped packet is not a received frame"
         );
     }
 }

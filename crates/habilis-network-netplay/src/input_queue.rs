@@ -20,7 +20,7 @@ use std::fmt;
 ///
 /// Bounds how far back a late input can still be filed. Must comfortably
 /// exceed any sane `max_prediction`; GGPO uses the same 128.
-const QUEUE_LEN: usize = 128;
+pub(crate) const QUEUE_LEN: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Slot<I> {

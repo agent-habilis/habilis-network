@@ -230,7 +230,8 @@ fn run(net: &Rc<cell::RefCell<Network>>, peers: &mut [Peer], ticks: usize) {
                 Err(
                     error @ (RollbackError::InvalidPlayer(_)
                     | RollbackError::MissingLocalInput
-                    | RollbackError::Desync { .. }),
+                    | RollbackError::Desync { .. }
+                    | RollbackError::WindowTooLong { .. }),
                 ) => panic!("unexpected session error: {error}"),
                 Err(other) => panic!("unexpected session error: {other}"),
             }
