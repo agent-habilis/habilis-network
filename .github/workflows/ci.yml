@@ -224,6 +224,74 @@ jobs:
         if: github.event_name != 'pull_request'
         run: cargo task kani
 
+  # The mutants of the lines that a pull request changes: a test suite that stays green under one does not pin that line.
+  # Report only: it never fails the pull request, and `cargo task mutants` says what it found in the job summary. It runs
+  # when the diff touches the `src/` of a crate in `MUTANT_CRATES` (tasks/src/mutants/mutant_crate.rs; a unit test of
+  # that file refuses a crate that is missing from the paths below), and its first step ends the job in seconds when it
+  # does not. The budget makes each crate run the slice of its mutants that fits.
+  mutants:
+    name: Mutants (report only)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Does the diff touch a crate under mutation?
+        id: touched
+        run: |
+          base=$(git merge-base HEAD "origin/${{ github.base_ref }}")
+          if git diff --name-only "$base" -- \
+            crates/habilis-network-protocol/src/ \
+            crates/habilis-network-doc/src/ \
+            crates/habilis-network-iroh-transport-util/src/ \
+            crates/habilis-network-util/src/ \
+            crates/habilis-network-chunks/src/ \
+            crates/habilis-network-netplay/src/ \
+            .cargo/mutants.toml | grep -q .; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.touched.outputs.run == 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - if: steps.touched.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mutants
+
+      - name: Cache cargo-mutants
+        if: steps.touched.outputs.run == 'true'
+        id: mutants-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-mutants
+          key: cargo-mutants-27.1.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-mutants
+        if: steps.touched.outputs.run == 'true' && steps.mutants-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutants of the changed lines
+        if: steps.touched.outputs.run == 'true'
+        run: cargo task mutants --changed --budget 11
+
+      - name: Keep the mutants.out directories
+        if: always() && steps.touched.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: target/mutants/
+          if-no-files-found: ignore
+
   wasm:
     name: Wasm
     runs-on: ubuntu-latest
