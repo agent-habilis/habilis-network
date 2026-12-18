@@ -124,6 +124,20 @@ impl fmt::Display for JsUint {
     }
 }
 
+/// Hexadecimal, as [`u64`] writes it: a checksum or a hash reads best in hex (`{:x}`, `{:#x}`).
+impl fmt::LowerHex for JsUint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::LowerHex::fmt(&self.0, formatter)
+    }
+}
+
+/// Hexadecimal in capitals, as [`u64`] writes it (`{:X}`).
+impl fmt::UpperHex for JsUint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::UpperHex::fmt(&self.0, formatter)
+    }
+}
+
 impl Serialize for JsUint {
     fn serialize<Output: Serializer>(
         &self,
@@ -175,6 +189,18 @@ mod tests {
                 "{text} is not an integer that a JavaScript number holds"
             );
         }
+    }
+
+    #[test]
+    fn hex_reads_as_the_integer_does() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let value = JsUint::masked(0xdead_beef);
+        assert_eq!(
+            format!("{value:#x}"),
+            "0xdeadbeef",
+            "lower hex with its prefix"
+        );
+        assert_eq!(format!("{value:X}"), "DEADBEEF", "upper hex");
     }
 
     #[test]
