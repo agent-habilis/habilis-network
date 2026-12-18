@@ -11,3 +11,6 @@ pub use peer_link::PeerLink;
 pub use topology_graph::TopologyGraph;
 pub use topology_link::TopologyLink;
 pub use topology_snapshot::TopologySnapshot;
+
+#[cfg(test)]
+mod wire_vectors;

@@ -9,6 +9,7 @@ use crate::protocol::{
 };
 use uuid::Uuid;
 
+use super::name_step::{NameClaim, NameStep, name_step};
 use super::surfacing::{Entry, SurfaceInput, Surfacing, show_return, standing_of};
 use super::{heartbeat, membership_update};
 
@@ -21,6 +22,10 @@ use crate::util::clock::Instant;
 #[derive(Debug, Clone)]
 pub(crate) struct Observed {
     pub surfaceable: bool,
+    /// The sender is shown to the operator: its frame is past the join horizon, or a run of its frames proves that it sends now.
+    pub shown: bool,
+    /// The frame proves that its sender is alive now.
+    pub proves: bool,
     pub update: membership_update::MembershipUpdate,
 }
 
@@ -30,6 +35,8 @@ impl Observed {
     pub(crate) fn refused() -> Self {
         Self {
             surfaceable: false,
+            shown: false,
+            proves: false,
             update: membership_update::MembershipUpdate::Stale,
         }
     }
@@ -60,18 +67,16 @@ pub(crate) fn observe(
                 subtype: PresenceSubtype::Left
             }
         );
-        // A frame that is not newer than the newest one that set the nickname is a stored copy (a
-        // relay, a backfill answer): it carries the nickname the key had then, and it must
-        // not give a nickname back that the key left. The watermark is the one of the nickname
-        // alone, since a frame that proves no presence moves no `peer_stamp`.
-        let unnamed = !state.names.contains_key(&key);
-        let newer_than_name = state
-            .clock_evidence
-            .name_stamp
-            .get(&key)
-            .is_none_or(|newest| message.timestamp > *newest);
-        let in_bounds = !bounds.is_far_ahead(message.timestamp);
-        if !goodbye && in_bounds && (unnamed || newer_than_name) {
+        // The watermark of the nickname is its own, since a frame that proves no presence moves no `peer_stamp`.
+        let claim = if goodbye {
+            NameClaim::Goodbye
+        } else if bounds.is_far_ahead(message.timestamp) {
+            NameClaim::FarAhead
+        } else {
+            NameClaim::Ordinary
+        };
+        let held = state.clock_evidence.name_stamp.get(&key).copied();
+        if name_step(held, message.timestamp, claim) == NameStep::Take {
             state
                 .clock_evidence
                 .name_stamp
@@ -112,7 +117,7 @@ pub(crate) fn observe(
             }
         }
     }
-    if update.joined_new() {
+    if update.enters_roster() {
         backfill::owe(state, key, Instant::now());
         // A key that enters the roster under a nickname whose dial hint was made by a key that is
         // not live (quiet, lapsed or pruned) does not inherit the hint: a directed send would
@@ -152,7 +157,7 @@ pub(crate) fn observe(
     // reliably surfaces a `joined` here. The real `Presence::Joined` keeps its own emit in
     // `handle_presence`; skipping it here avoids a double.
     //
-    // Surfacing is gated on `surfaceable` + `surfaced`, NOT on `joined_new`: `joined_new` (the
+    // Surfacing is gated on `surfaceable` + `surfaced`, NOT on `enters_roster`: `enters_roster` (the
     // roster concept) is consumed by the *first* received message even when it is non-surfaceable
     // pre-join backlog, so keying off it would swallow the legitimate arrival of a still-present
     // peer whose first fresh message lands after some old relayed one. `surfaced` keeps this
@@ -195,6 +200,8 @@ pub(crate) fn observe(
 
     Observed {
         surfaceable,
+        shown: shown_peer,
+        proves,
         update,
     }
 }
@@ -250,7 +257,7 @@ mod churn_red {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
 
-    use super::{heartbeat, observe, synthetic_arrival};
+    use super::{Observed, heartbeat, observe, synthetic_arrival};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::setup::LiveCount;
     use crate::daemon::state::{EventLoopState, LiveRun};
@@ -591,8 +598,7 @@ mod churn_red {
                     PresenceEvent {
                         message: &joined,
                         subtype: PresenceSubtype::Joined,
-                        update: &observed.update,
-                        surfaceable: observed.surfaceable,
+                        observed: &observed,
                     },
                     &mut state,
                     &mut app,
@@ -638,8 +644,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -651,6 +656,53 @@ mod churn_red {
                 rig.sink.lines(),
                 ["return swift-cedar".to_owned()],
                 "a peer that returned unshown was shown as a new arrival by its joined"
+            );
+            rig.endpoint.close().await;
+        });
+    }
+
+    /// A peer with a slow clock stamps its frames before our join, and it is shown once a run of its frames proves that it sends now.
+    /// The `joined` that completes the run shows it as a `joined` does: `handle_presence` reads the facts that `observe` read
+    /// (shown, proves), and not the join horizon of the frame alone, so the peer is not shown one frame late.
+    #[test]
+    fn a_joined_that_completes_the_run_of_a_slow_clock_shows_the_peer_at_once() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let rig = Rig::new().await;
+            let context = rig.context();
+            let who = nick("slow-clock");
+            let peer = Identity::generate();
+            let key = peer.author_key();
+            let mut state = fresh_state();
+            state.peers.insert(key);
+            state.names.insert(key, who.clone());
+            let mut app = Inert;
+            let mut joined = Message::new_joined(&rig.mesh, &who);
+            joined.timestamp = UnixSecs::now();
+            let joined = joined.sign(&peer);
+            // The frame is stamped before our join, and the run of the peer shows that it sends now.
+            let observed = Observed {
+                surfaceable: false,
+                shown: true,
+                proves: true,
+                update: membership_update::MembershipUpdate::Present,
+            };
+
+            handle_presence(
+                PresenceEvent {
+                    message: &joined,
+                    subtype: PresenceSubtype::Joined,
+                    observed: &observed,
+                },
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert_eq!(
+                arrival_ids(&rig, "slow-clock").len(),
+                1,
+                "a peer that sends now was not shown by the joined that proved it"
             );
             rig.endpoint.close().await;
         });
@@ -704,8 +756,7 @@ mod churn_red {
                     PresenceEvent {
                         message: &joined,
                         subtype: PresenceSubtype::Joined,
-                        update: &observed.update,
-                        surfaceable: observed.surfaceable,
+                        observed: &observed,
                     },
                     &mut state,
                     &mut app,
@@ -802,8 +853,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -1149,8 +1199,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -2413,8 +2462,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &bye,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Inert,
@@ -2551,8 +2599,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Inert,
@@ -3081,8 +3128,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -3145,8 +3191,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -3202,8 +3247,7 @@ mod churn_red {
             PresenceEvent {
                 message: &left,
                 subtype: PresenceSubtype::Left,
-                update: &observed.update,
-                surfaceable: observed.surfaceable,
+                observed: &observed,
             },
             state,
             app,
@@ -3275,7 +3319,7 @@ mod churn_red {
         let joined = joined.sign(&new_run);
         let update = membership_update::compute_for(&joined, &state);
         assert!(
-            !update.stale() && update.joined_new(),
+            !update.stale() && update.enters_roster(),
             "the first frame of a new key in the second of the old goodbye is stale: {update:?}"
         );
     }

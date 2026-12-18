@@ -9,8 +9,13 @@ use crate::{ChunkHash, row_codec};
 #[kani::proof]
 #[kani::unwind(46)]
 fn a_row_decodes_only_at_its_exact_length() {
-    let bytes: [u8; 44] =
-        array::from_fn(|index| if index < 12 { kani::any() } else { index as u8 });
+    let bytes: [u8; 44] = array::from_fn(|index| {
+        if index < 12 {
+            kani::any()
+        } else {
+            u8::try_from(index).unwrap_or(0)
+        }
+    });
     let header = &bytes[..12];
     let given: usize = kani::any_where(|given: &usize| *given <= 44);
     let row = &bytes[..given];
@@ -18,7 +23,12 @@ fn a_row_decodes_only_at_its_exact_length() {
     let decoded = row_codec::decode_row(row);
 
     let count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-    let exact = given >= 12 && u64::from(count) * 32 + 12 == given as u64;
+    let counted = usize::try_from(count).unwrap_or(usize::MAX);
+    let exact = given >= 12
+        && counted
+            .checked_mul(32)
+            .and_then(|leaf_bytes| leaf_bytes.checked_add(12))
+            == Some(given);
     assert_eq!(
         decoded.is_some(),
         exact,
@@ -26,8 +36,8 @@ fn a_row_decodes_only_at_its_exact_length() {
     );
     if let Some((size, leaves)) = decoded {
         assert_eq!(
-            leaves.len() as u64,
-            u64::from(count),
+            u64::try_from(leaves.len()),
+            Ok(u64::from(count)),
             "one leaf for each counted"
         );
         assert_eq!(
@@ -61,5 +71,34 @@ fn a_one_leaf_row_gives_back_its_size_and_its_leaf() {
     assert_eq!(leaves.len(), 1, "one leaf comes back");
     assert!(leaves[0] == leaf, "the leaf comes back");
     kani::cover!(size == 0, "an empty file");
+    kani::cover!(size > 0, "a file with bytes");
+}
+
+/// A row of two leaves gives back both, each in its place: a decoder that reads every leaf from the first offset gives the
+/// first leaf twice. The leaves are two digests that differ in one symbolic byte each, so the whole of each is read.
+#[kani::proof]
+#[kani::unwind(78)]
+fn a_two_leaf_row_gives_back_both_leaves_in_order() {
+    let size: u64 = kani::any();
+    let first_byte: u8 = kani::any();
+    let second_byte: u8 = kani::any();
+    kani::assume(first_byte != second_byte);
+    let mut first = [7_u8; 32];
+    let mut second = [9_u8; 32];
+    first[31] = first_byte;
+    second[31] = second_byte;
+    let leaves = [ChunkHash::from(first), ChunkHash::from(second)];
+
+    let row = row_codec::encode_row(size, &leaves);
+    let decoded = row_codec::decode_row(&row);
+
+    let Some((back_size, back)) = decoded else {
+        panic!("a row that was just encoded decodes");
+    };
+    assert_eq!(row.len(), 76, "a two-leaf row is 76 bytes");
+    assert_eq!(back_size, size, "the size comes back");
+    assert_eq!(back.len(), 2, "two leaves come back");
+    assert!(back[0] == leaves[0], "the first leaf comes back first");
+    assert!(back[1] == leaves[1], "the second leaf comes back second");
     kani::cover!(size > 0, "a file with bytes");
 }

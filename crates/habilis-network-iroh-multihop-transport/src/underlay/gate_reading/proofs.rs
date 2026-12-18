@@ -60,6 +60,12 @@ fn only_a_new_refusal_logs() {
             "a log needs a fresh reading or a verdict that moved"
         );
     }
+    if !admitted && (step == Reading::Reread || last_admitted != Some(admitted)) {
+        assert!(
+            logs,
+            "a refusal on a fresh reading, or one that moved the verdict, is logged"
+        );
+    }
     if !admitted && step == Reading::Reuse && last_admitted == Some(false) {
         assert!(
             !logs,

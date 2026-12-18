@@ -21,7 +21,7 @@ use crate::gossip::first_path::first_path;
 use crate::gossip::ingest_gate::{Dedup, IngestGate};
 use crate::gossip::reclaim_reason::{ReclaimReason, reclaim_reason};
 use crate::gossip::refused::{KindClass, Refused, RefusedFacts};
-use crate::lifecycle::membership_update::{self, MembershipUpdate};
+use crate::lifecycle::membership_update;
 use crate::protocol::messages::{Authored, MessageBody, MessageError, Proof, Verified, WireFrame};
 use crate::protocol::{
     AuthorKey, Channel, MeshId, Message, MessageKind, Nickname, PresenceSubtype,
@@ -656,13 +656,14 @@ pub(crate) async fn ingest_from(
         return;
     };
     // Starvation watchdog signal: a frame that this node admitted proves the mesh carries traffic. A replayed
-    // copy and a frame of a refused session prove nothing, so neither resets the watchdog or flushes the buffer.
-    // On the degraded→meshed edge (recovery succeeded) the outbound buffer flushes here.
-    if state.note_inbound(Instant::now()) {
+    // copy, a frame of a refused session (relayed with the mark of a refusal, which is stale) and a stale frame
+    // (a key that said goodbye, an old frame of a quiet peer) prove nothing, so none of them resets the watchdog or
+    // flushes the buffer. On the degraded→meshed edge (recovery succeeded) the outbound buffer flushes here.
+    if !observed.update.stale() && state.note_inbound(Instant::now()) {
         flush_pending(state, context, "inbound traffic resumed").await;
     }
     let surfaceable = observed.surfaceable;
-    if observed.update.joined_new() {
+    if observed.update.enters_roster() {
         greet_new_peer(&verified, state, context).await;
     }
 
@@ -714,16 +715,7 @@ pub(crate) async fn ingest_from(
             .await;
         }
         LogicalRoute::Infra => {
-            let _ = dispatch_infra(
-                &verified,
-                surfaceable,
-                &observed.update,
-                state,
-                app,
-                context,
-                !pulled,
-            )
-            .await;
+            let _ = dispatch_infra(&verified, &observed, state, app, context, !pulled).await;
         }
         LogicalRoute::Unrouted => {}
     }
@@ -938,8 +930,7 @@ async fn answer_page_request(
 /// them was the app seam the gate exists for.
 async fn dispatch_infra(
     message: &Verified,
-    surfaceable: bool,
-    update: &MembershipUpdate,
+    observed: &lifecycle::Observed,
     state: &mut EventLoopState,
     app: &mut dyn NodeApp,
     context: &HandlerCtx<'_>,
@@ -948,7 +939,7 @@ async fn dispatch_infra(
     match &message.kind {
         MessageKind::PeerInfo => {
             // A stale frame proves no presence: it registers no endpoint and starts no dial.
-            if !update.stale() {
+            if !observed.update.stale() {
                 handle_peer_info(message, state, context).await;
             }
             return ControlFlow::Break(());
@@ -984,7 +975,7 @@ async fn dispatch_infra(
                 ChannelEvent {
                     channel: Channel::State,
                     message,
-                    surfaceable,
+                    surfaceable: observed.surfaceable,
                     live,
                 },
                 state,
@@ -999,7 +990,7 @@ async fn dispatch_infra(
                 ChannelEvent {
                     channel: Channel::Meta,
                     message,
-                    surfaceable,
+                    surfaceable: observed.surfaceable,
                     live,
                 },
                 state,
@@ -1020,8 +1011,7 @@ async fn dispatch_infra(
                 lifecycle::PresenceEvent {
                     message,
                     subtype: *subtype,
-                    update,
-                    surfaceable,
+                    observed,
                 },
                 state,
                 app,
@@ -1029,7 +1019,7 @@ async fn dispatch_infra(
             )
             .await;
             if matches!(subtype, PresenceSubtype::Alive | PresenceSubtype::Joined)
-                && !update.stale()
+                && !observed.update.stale()
                 && state.in_roster(&message.key())
             {
                 app.on_peer_sync(&message.key(), state, context).await;
@@ -1116,7 +1106,7 @@ async fn roster_gate(
             context.sink.emit(NodeEvent::Error(line));
         }
         let observed = lifecycle::observe(verified, state, context);
-        if observed.update.joined_new() {
+        if observed.update.enters_roster() {
             promote_pending(verified.key(), Instant::now(), state, app, context);
         }
         // The check before `observe` is pure. A quiet peer whose clock stepped back returns when `observe` completes
@@ -1795,9 +1785,13 @@ async fn greet_new_peer(message: &Verified, state: &mut EventLoopState, context:
             subtype: PresenceSubtype::Joined
         }
     ) {
-        tracing::debug!(target: "habilis_network::gossip", author = %message.author, "flooded our address on a new peer's first frame");
-        broadcast_peer_info(state, context).await;
-        state.last_sent_at = Instant::now();
+        if state.newcomer_may_flood(now) {
+            tracing::debug!(target: "habilis_network::gossip", author = %message.author, "flooded our address on a new peer's first frame");
+            broadcast_peer_info(state, context).await;
+            state.last_sent_at = Instant::now();
+        } else {
+            state.defer_peerinfo();
+        }
     }
 }
 
@@ -2188,6 +2182,7 @@ mod arms_reclaim_tests {
 #[cfg(test)]
 mod first_contact_tests {
     use crate::daemon::state::{Overlay, RendezvousFlag};
+    use crate::gossip::digest_round::RootVerdict;
     use crate::gossip::merge_ctx;
     use crate::lifecycle;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
@@ -3326,14 +3321,18 @@ mod first_contact_tests {
             let started = TokioInstant::now();
             let window = started + Duration::from_secs(10);
             state.arm_ping_round(PingRound::new(&probe, started, window, None));
-            let update = MembershipUpdate::Present;
+            let observed = lifecycle::Observed {
+                surfaceable: true,
+                shown: true,
+                proves: true,
+                update: MembershipUpdate::Present,
+            };
 
             for run in &runs {
                 let pong =
                     Message::new_pong(&node.mesh, &twin, node.our_pubkey, &probe.id).sign(run);
                 let flow =
-                    dispatch_infra(&pong, true, &update, &mut state, &mut Inert, &context, true)
-                        .await;
+                    dispatch_infra(&pong, &observed, &mut state, &mut Inert, &context, true).await;
                 assert!(flow.is_break(), "a pong is handled by the engine");
             }
 
@@ -5753,7 +5752,7 @@ mod first_contact_tests {
     #[test]
     fn a_peer_info_before_the_join_of_its_signer_gives_its_seal_key_at_the_join() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use crate::lifecycle::membership_update::{self, MembershipUpdate};
+            use crate::lifecycle::membership_update;
             use crate::protocol::messages::MessageBody;
             use crate::protocol::{AuthorKey, identity};
 
@@ -6906,6 +6905,38 @@ mod first_contact_tests {
                 "a frame that the roster gate refused turned the degraded overlay healthy"
             );
 
+            // A data frame of the same claimant is relayed with the mark of a refusal, and it is no admitted frame either.
+            let data = Message::new_app(
+                &node.mesh,
+                &node.author,
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("claimed"),
+                ),
+            )
+            .sign(&claimant);
+            let mut claimed = fresh_state();
+            claimed.overlay = Overlay::Degraded;
+            ingest(wire(&data), &mut claimed, &mut app, &context).await;
+            assert!(
+                claimed.overlay.is_degraded(),
+                "a data frame that the roster gate relays as refused turned the degraded overlay healthy"
+            );
+
+            // A frame of a key that said goodbye is stale: it proves no presence, and it does not prove the mesh carries traffic.
+            let left = Identity::generate();
+            let stale = Message::new_alive(&node.mesh, &nick("dave")).sign(&left);
+            let mut gone = fresh_state();
+            gone.overlay = Overlay::Degraded;
+            gone.note_left(left.author_key());
+            ingest(wire(&stale), &mut gone, &mut app, &context).await;
+            assert!(
+                gone.overlay.is_degraded(),
+                "a stale frame of a key that said goodbye turned the degraded overlay healthy"
+            );
+
             // Control: a fresh admitted frame heals it.
             let fresh = Message::new_alive(&node.mesh, &nick("carol")).sign(&Identity::generate());
             let mut admitted = fresh_state();
@@ -6914,6 +6945,38 @@ mod first_contact_tests {
             assert!(
                 admitted.overlay.is_meshed(),
                 "an admitted frame does not heal the degraded overlay"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A burst of `joined` frames of fresh keys is a burst of newcomers, and each one used to make this node broadcast its
+    /// address again: a member that mints keys made every member flood once for each. The newcomer that needs our address gets
+    /// it, but the floods of one window are bounded.
+    #[test]
+    fn a_burst_of_joined_from_fresh_keys_floods_our_address_a_bounded_number_of_times() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut app = Inert;
+            let mut state = fresh_state();
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            let burst = 40;
+
+            for index in 0..burst {
+                let name = nick(&format!("mint-{index}"));
+                let joined = Message::new_joined(&node.mesh, &name).sign(&Identity::generate());
+                ingest(wire(&joined), &mut state, &mut app, &context).await;
+            }
+
+            let floods = node.sender.broadcast_frames().len();
+            assert!(
+                state.peers.len() >= burst,
+                "precondition: every fresh key joined the roster"
+            );
+            assert!(
+                floods <= 4,
+                "{burst} fresh keys made this node broadcast its address {floods} times in one burst"
             );
             node.endpoint.close().await;
         });
@@ -7391,7 +7454,7 @@ mod first_contact_tests {
                 endpoint_id(83),
                 Channel::State,
                 &elsewhere,
-                false,
+                RootVerdict::Differs,
                 now,
             );
             state.digest_round.advance(now, |_| true, |_, _| false);
@@ -8098,7 +8161,7 @@ mod first_contact_tests {
                 endpoint_id(83),
                 Channel::State,
                 &elsewhere,
-                false,
+                RootVerdict::Differs,
                 now,
             );
             state.digest_round.advance(now, |_| true, |_, _| false);
@@ -8210,7 +8273,7 @@ mod left_tests {
     use crate::gossip::app::{AppClass, InboundApp, NodeApp};
     use crate::gossip::event::SilentSink;
     use crate::lifecycle::membership_update::MembershipUpdate;
-    use crate::lifecycle::{PresenceEvent, handle_presence};
+    use crate::lifecycle::{Observed, PresenceEvent, handle_presence};
     use crate::lookup::{TransportOpts, build_peer_multihop};
     use crate::protocol::identity::Identity;
     use crate::protocol::meshes::LookupOpts;
@@ -8312,14 +8375,18 @@ mod left_tests {
                 sink: &sink,
             };
             let message = Message::new_left(&mesh, &leaver).sign(&leaver_run);
-            let update = MembershipUpdate::Present;
+            let observed = Observed {
+                surfaceable: false,
+                shown: false,
+                proves: false,
+                update: MembershipUpdate::Present,
+            };
             let mut app = Inert;
             handle_presence(
                 PresenceEvent {
                     message: &message,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: false,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,

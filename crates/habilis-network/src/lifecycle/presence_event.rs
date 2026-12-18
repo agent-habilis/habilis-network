@@ -8,7 +8,7 @@ use crate::protocol::{AuthorKey, Message, Nickname, PresenceSubtype};
 use crate::transport::{self, MeshSender};
 use iroh::EndpointId;
 
-use super::membership_update;
+use super::observed::Observed;
 use super::surfacing::{Entry, SurfaceInput, Surfacing, show_return, standing_of};
 
 use crate::gossip;
@@ -22,8 +22,7 @@ use crate::util::clock::Instant;
 pub(crate) struct PresenceEvent<'message> {
     pub(crate) message: &'message Verified,
     pub(crate) subtype: PresenceSubtype,
-    pub(crate) update: &'message membership_update::MembershipUpdate,
-    pub(crate) surfaceable: bool,
+    pub(crate) observed: &'message Observed,
 }
 
 /// The `joined` that shows again a session that was shown already, signed by this node as for a departure.
@@ -279,9 +278,9 @@ pub(crate) async fn handle_presence(
     let PresenceEvent {
         message,
         subtype,
-        update,
-        surfaceable,
+        observed,
     } = event;
+    let update = &observed.update;
     if subtype == PresenceSubtype::Alive {
         ask_for_proof(message, state, context).await;
         return;
@@ -297,9 +296,12 @@ pub(crate) async fn handle_presence(
         // with no endpoint binding reads "unreachable" forever). Throttled
         // by `joined_refloods_peerinfo`.
         let now = Instant::now();
-        if state.joined_refloods_peerinfo(update.joined_new(), now) {
+        if state.joined_refloods_peerinfo(update.enters_roster(), now) {
             gossip::broadcast_peer_info(state, context).await;
             state.last_sent_at = now;
+        } else if update.enters_roster() {
+            // A burst of newcomers: the flood that serves the rest is paid at the end of the window.
+            state.defer_peerinfo();
         }
         // Suppress "has joined" when we already printed "came back" from the quiet check, or
         // when this `joined` predates our own join (relayed backlog). Gated on `surfaced`: a
@@ -316,8 +318,8 @@ pub(crate) async fn handle_presence(
         let key = message.key();
         let step = Surfacing::of(SurfaceInput {
             entry: Entry::of(*update),
-            shown: surfaceable,
-            proves: true,
+            shown: observed.shown,
+            proves: observed.proves,
             standing: standing_of(&key, state),
         });
         // A `joined` that came back from quiet is shown by `observe`, as returned. One that shows a peer

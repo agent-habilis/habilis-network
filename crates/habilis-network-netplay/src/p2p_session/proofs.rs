@@ -63,37 +63,57 @@ fn the_peers_confirm_the_lowest_frame_all_of_them_have() {
     kani::cover!(confirmed == Confirmation::Everyone, "no live peer");
 }
 
-/// The frame due for a checksum is the highest multiple of the interval at or below the confirmed frame, and past
-/// what was published, and nothing is due when there is no such frame: so a frame is published once, and two ends
-/// that confirm different frames name frames from one set.
+/// The frames due for a checksum are the multiples of the interval past what was handled and at or below the confirmed frame, oldest first, each
+/// once, and the last of them is the highest multiple that is confirmed: no call that confirms several frames skips one.
 #[kani::proof]
-fn the_frame_due_for_a_checksum_is_the_highest_multiple_past_the_last_published() {
-    let confirmed: i32 = kani::any_where(|frame: &i32| *frame >= -1 && *frame < 1000);
-    let published: i32 = kani::any_where(|frame: &i32| *frame >= -1 && *frame < 1000);
-    let every: i32 = kani::any_where(|every: &i32| *every >= 1 && *every <= 8);
+#[kani::unwind(24)]
+fn the_frames_due_for_a_checksum_are_every_multiple_past_the_last_handled() {
+    let confirmed: i32 = kani::any_where(|frame: &i32| *frame >= -1 && *frame < 20);
+    let published: i32 = kani::any_where(|frame: &i32| *frame >= -1 && *frame < 20);
+    let every: i32 = kani::any_where(|every: &i32| *every >= 3 && *every <= 4);
 
-    let due = p2p_session::checksum_due(Frame::new(confirmed), Frame::new(published), every);
+    let due = p2p_session::checksums_due(Frame::new(confirmed), Frame::new(published), every);
 
-    if let Some(frame) = due {
+    let mut previous: Option<i32> = None;
+    for frame in &due {
         assert!(
             frame.get() % every == 0,
             "a due frame is a multiple of the interval"
         );
-        assert!(frame.get() <= confirmed, "and is confirmed");
         assert!(
-            confirmed - frame.get() < every,
-            "and is the highest such multiple"
+            frame.get() >= 0 && frame.get() <= confirmed,
+            "and is a confirmed frame"
         );
-        assert!(frame.get() > published, "and is past what was published");
+        assert!(frame.get() > published, "and is past what was handled");
+        if let Some(before) = previous {
+            assert_eq!(
+                frame.get(),
+                before + every,
+                "one multiple after another, none skipped"
+            );
+        }
+        previous = Some(frame.get());
+    }
+    if let Some(last) = due.last() {
+        assert!(
+            confirmed - last.get() < every,
+            "the last is the highest multiple that is confirmed"
+        );
     } else if confirmed >= 0 {
         assert!(
             confirmed - confirmed % every <= published,
-            "nothing is due only when the highest multiple is published already"
+            "nothing is due only when the highest multiple was handled already"
         );
     }
-    kani::cover!(due.is_some(), "a frame is due");
+    if let Some(first) = due.first() {
+        assert!(
+            first.get() - every <= published,
+            "the first is the first multiple past what was handled"
+        );
+    }
+    kani::cover!(due.len() >= 2, "a call that passes two multiples");
     kani::cover!(
-        due.is_none() && confirmed >= 0,
+        due.is_empty() && confirmed >= 0,
         "a frame is confirmed and nothing is due"
     );
     kani::cover!(confirmed == -1, "nothing is confirmed");

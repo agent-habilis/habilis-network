@@ -25,6 +25,25 @@ fn a_scalar_is_never_counted_shorter_than_its_bytes_and_a_control_is_escaped() {
             "a control character is written as an escape, not as one byte"
         );
     }
+    // What `serde_json` writes: a quote and a backslash take two bytes, as the five short controls do, any other control takes
+    // the six of a unicode escape, and every other scalar goes as its own bytes.
+    if matches!(scalar, '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\t' | '\r') {
+        assert_eq!(
+            length, 2,
+            "a quote, a backslash and a short control take two bytes"
+        );
+    } else if scalar < ' ' {
+        assert_eq!(
+            length, 6,
+            "another control takes the six bytes of a unicode escape"
+        );
+    } else {
+        assert_eq!(
+            length,
+            scalar.len_utf8(),
+            "any other scalar is written as it is"
+        );
+    }
     kani::cover!(
         scalar < ' ' && length == 6,
         "a control character written as a unicode escape"

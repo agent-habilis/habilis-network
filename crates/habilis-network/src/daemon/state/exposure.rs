@@ -26,15 +26,15 @@ pub(crate) enum Move {
 }
 
 impl Move {
-    /// What the step leaves of `entry`, and whether it did what it names: a `Surface` of a key that was not shown, an
-    /// `Unsurface` of a shown key. A shown peer and a held-back return are the two values of one entry, so a key
-    /// is never both. An `Unsurface` takes only a shown peer.
-    pub(crate) fn on(self, entry: Option<Shown>) -> (Option<Shown>, bool) {
+    /// What the step leaves of `entry`. A shown peer and a held-back return are the two values of one entry, so a key is
+    /// never both. A surface shows the key whatever it was, so a held-back return is shown by it. An unsurface takes only a
+    /// shown peer, and a hold-back holds back only a key that is not shown: a shown peer stays shown.
+    pub(crate) fn on(self, entry: Option<Shown>) -> Option<Shown> {
         match (self, entry) {
-            (Self::Surface, current) => (Some(Shown::Surfaced), current != Some(Shown::Surfaced)),
-            (Self::Unsurface, Some(Shown::Surfaced)) => (None, true),
-            (Self::HoldBack, _) => (Some(Shown::HeldBack), true),
-            (Self::Unsurface, current) => (current, false),
+            (Self::Surface, _) => Some(Shown::Surfaced),
+            (Self::Unsurface, Some(Shown::Surfaced)) => None,
+            (Self::HoldBack, None | Some(Shown::HeldBack)) => Some(Shown::HeldBack),
+            (Self::Unsurface | Self::HoldBack, held) => held,
         }
     }
 }
@@ -46,18 +46,16 @@ pub(crate) struct Exposure {
 }
 
 impl Exposure {
-    fn apply(&mut self, key: AuthorKey, step: Move) -> bool {
-        let (next, done) = step.on(self.shown.get(&key).copied());
-        match next {
+    fn apply(&mut self, key: AuthorKey, step: Move) {
+        match step.on(self.shown.get(&key).copied()) {
             Some(shown) => self.shown.insert(key, shown),
             None => self.shown.remove(&key),
         };
-        done
     }
 
-    /// Show `key`. `true` when it was not shown before: a held-back return is shown by this call too.
-    pub(crate) fn surface(&mut self, key: AuthorKey) -> bool {
-        self.apply(key, Move::Surface)
+    /// Show `key`: a held-back return is shown by this call too.
+    pub(crate) fn surface(&mut self, key: AuthorKey) {
+        self.apply(key, Move::Surface);
     }
 
     /// Whether the arrival or the return of `key` was shown.
@@ -65,12 +63,12 @@ impl Exposure {
         self.shown.get(key) == Some(&Shown::Surfaced)
     }
 
-    /// Take `key` out of the shown peers. `true` when it was shown. A held-back return stays.
-    pub(crate) fn unsurface(&mut self, key: &AuthorKey) -> bool {
-        self.apply(*key, Move::Unsurface)
+    /// Take `key` out of the shown peers. A held-back return stays.
+    pub(crate) fn unsurface(&mut self, key: &AuthorKey) {
+        self.apply(*key, Move::Unsurface);
     }
 
-    /// Hold the return of `key` back until a frame shows it.
+    /// Hold the return of `key` back until a frame shows it. A key that is shown stays shown.
     pub(crate) fn hold_back(&mut self, key: AuthorKey) {
         self.apply(key, Move::HoldBack);
     }

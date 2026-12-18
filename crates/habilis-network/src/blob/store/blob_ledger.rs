@@ -89,9 +89,10 @@ impl<Map: Entries> BlobLedger<Map> {
         }
     }
 
-    /// Registers `entry` under `key`, which no blob holds (the store claims a spooled hash before it registers one), as
-    /// the newest blob, then removes the oldest blobs until the store fits `budget`. Returns the blobs removed, so the
-    /// caller unlinks their spool files.
+    /// Registers `entry` under `key` as the newest blob, then removes the oldest blobs until the store fits `budget`.
+    /// Returns the blobs removed, so the caller unlinks their spool files. A blob that `key` holds is replaced: its bytes leave the
+    /// total, and it is not returned, because its spool file is the one of the new blob. The store claims a spooled hash before it
+    /// registers one, so production registers no held key.
     pub(super) fn register(
         &mut self,
         key: Map::Key,
@@ -101,11 +102,9 @@ impl<Map: Entries> BlobLedger<Map> {
         entry.set_seq(self.next_seq);
         self.next_seq += 1;
         let size = entry.size();
-        let before = self.entries.insert(key, entry);
-        debug_assert!(
-            before.is_none(),
-            "a blob is registered under a key that no blob holds"
-        );
+        if let Some(replaced) = self.entries.insert(key, entry) {
+            self.total_bytes -= replaced.size();
+        }
         self.total_bytes += size;
         self.evict_to_budget(budget)
     }
@@ -141,3 +140,48 @@ impl<Map: Entries> BlobLedger<Map> {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{BlobLedger, Spooled, StoreBudget};
+
+    #[derive(Debug, Clone, Copy)]
+    struct Blob {
+        size: u64,
+        seq: u64,
+    }
+
+    impl Spooled for Blob {
+        fn size(&self) -> u64 {
+            self.size
+        }
+
+        fn seq(&self) -> u64 {
+            self.seq
+        }
+
+        fn set_seq(&mut self, seq: u64) {
+            self.seq = seq;
+        }
+    }
+
+    /// A key that is registered again holds the new blob only: the bytes of the old one leave the total, so the budget does not
+    /// evict early for a blob that is no longer there.
+    #[test]
+    fn a_held_key_that_is_registered_again_is_replaced_and_counted_once() {
+        let mut ledger: BlobLedger<HashMap<u8, Blob>> = BlobLedger::new(HashMap::new());
+        let budget = StoreBudget {
+            bytes: 100,
+            entries: 4,
+        };
+        ledger.register(1, Blob { size: 40, seq: 0 }, budget);
+
+        let evicted = ledger.register(1, Blob { size: 30, seq: 0 }, budget);
+
+        assert_eq!(ledger.total_bytes, 30, "the old blob is still counted");
+        assert_eq!(ledger.entries.len(), 1, "the key holds one blob");
+        assert!(evicted.is_empty(), "a replaced blob is not an eviction");
+    }
+}

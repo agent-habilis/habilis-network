@@ -39,3 +39,6 @@ pub use membership_app::{
 pub use membership_app::{InspectHost, LinkHold, Routing};
 
 pub use membership_event::{MembershipEvent, json_sink};
+
+#[cfg(test)]
+mod wire_vectors;

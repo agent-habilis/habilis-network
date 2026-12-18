@@ -24,6 +24,10 @@ exclude_globs = [
     "crates/habilis-network-wasm/**",
     # reason: the browser benchmark; only a browser runs it.
     "crates/habilis-network-bench-wasm/**",
+    # reason: cfg(kani) only, never built by cargo test, its mutants are configuration noise.
+    "crates/habilis-network-util/src/table/vec_table.rs",
+    # reason: compiled only with the test-hooks feature that the engine loopback tests drive; this crate's unit tests build without it.
+    "crates/habilis-network-iroh-transport-util/src/rung/hooks.rs",
     # reason: the WebRTC code that only the `web` (browser) build compiles.
     "crates/habilis-network-iroh-webrtc-transport/src/web/**",
     # reason: the WebRTC benchmark harness needs a live peer, which no unit test starts.
@@ -47,4 +51,22 @@ exclude_globs = [
 exclude_re = [
     # reason: log-only text; the output of `Debug` and `Display` is for people, and no test pins its words.
     "impl (fmt::)?(Debug|Display)",
+    # reason: equivalent: flush on a file is a no-op in std, so returning Ok(()) changes no byte that any test can read.
+    "replace <impl Write for LogSink>::flush -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # reason: the process-global sink writes to stderr when the process ends without attaching; no hermetic test can install the global sink and read stderr.
+    "replace flush_pending_to_stderr with \\(\\)",
+    # reason: equivalent: a path cost equal to the known one rewrites the same value, so < and <= give the same distances (graph.rs bounded_distances).
+    "replace < with <= in bounded_distances",
+    # reason: equivalent: an equal key can only be the same neighbor, so < and <= pick the same next hop (next_hop.rs best_neighbor).
+    "replace < with <= in best_neighbor",
+    # reason: equivalent: the branch is reached only when the count does not fit an i64, and 0 fits, so `< 0` and `<= 0` agree (unix_secs.rs UnixSecs::clamped).
+    "replace < with <= in UnixSecs::clamped",
+    # reason: equivalent while no override is set: Tuning::current reads a process-global override that no hermetic unit test can set and unset without racing other tests.
+    "replace current -> Tuning with Default::default\\(\\)",
+    # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
+    "replace config -> LogConfig with",
+    # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
+    "replace configured_base -> Option<PathBuf> with",
+    # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
+    "replace log_raw -> bool with",
 ]

@@ -1,9 +1,9 @@
 //! The mailboxes the frame loop and the event loop share.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{fmt, mem};
 
 use habilis_network::protocol::{AuthorKey, Nickname};
 use habilis_network::util::bounded_queue::BoundedQueue;
@@ -18,8 +18,8 @@ use crate::transport::Message;
 pub(crate) struct Mailboxes<T: Config> {
     /// Decoded rollback packets, a queue for each sender, so a sender that floods fills its own queue and no other.
     inbound: Mutex<HashMap<AuthorKey, BoundedQueue<Message<T::Input>>>>,
-    /// Raw lobby packets, tagged with the sender's public key. The newest are kept.
-    lobby: Mutex<VecDeque<(AuthorKey, String)>>,
+    /// Raw lobby packets, a queue for each sender, so a sender that floods pushes out only its own. The newest are kept.
+    lobby: Mutex<HashMap<AuthorKey, VecDeque<String>>>,
     /// The packets that a full mailbox refused or pushed out, counted.
     dropped: AtomicU64,
     /// This peer's own public key, known only once the event loop starts.
@@ -44,9 +44,9 @@ pub(crate) const INBOUND_PER_SENDER: usize = 128;
 /// How many senders have a rollback queue: the members of a mesh, at most. A packet of one more sender is dropped.
 pub(crate) const INBOUND_SENDERS: usize = 1024;
 
-/// How many lobby packets wait for the frame loop: presence and match packets, a few a second a peer. When
+/// How many lobby packets of one sender wait for the frame loop: presence and match packets, a few a second a peer. When
 /// they are full the oldest go, because a presence is repeated and a match is announced once.
-pub(crate) const LOBBY_CAP: usize = 256;
+pub(crate) const LOBBY_PER_SENDER: usize = 32;
 
 impl<T: Config> Mailboxes<T> {
     /// Queue a rollback packet of `pubkey` for the frame loop, or say that its queue is full and the packet is
@@ -69,18 +69,23 @@ impl<T: Config> Mailboxes<T> {
         stored
     }
 
-    /// Queue a lobby packet for the frame loop. When the queue is full the oldest packet goes, and the drop is
+    /// Queue a lobby packet of `pubkey` for the frame loop. When its queue is full the oldest packet of that sender goes, and the drop is
     /// counted. Says whether nothing was pushed out.
     pub(crate) fn file_lobby(&self, pubkey: AuthorKey, body: String) -> bool {
         let Ok(mut lobby) = self.lobby.lock() else {
             return false;
         };
-        let pushed_out = lobby.len() >= LOBBY_CAP;
+        if !lobby.contains_key(&pubkey) && lobby.len() >= INBOUND_SENDERS {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let queue = lobby.entry(pubkey).or_default();
+        let pushed_out = queue.len() >= LOBBY_PER_SENDER;
         if pushed_out {
-            lobby.pop_front();
+            queue.pop_front();
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        lobby.push_back((pubkey, body));
+        queue.push_back(body);
         !pushed_out
     }
 
@@ -97,12 +102,16 @@ impl<T: Config> Mailboxes<T> {
         taken
     }
 
-    /// Take every lobby packet waiting, in the order it was filed.
+    /// Take every lobby packet waiting, each sender's in the order it was filed.
     pub(crate) fn take_lobby(&self) -> VecDeque<(AuthorKey, String)> {
-        self.lobby
-            .lock()
-            .map(|mut lobby| mem::take(&mut *lobby))
-            .unwrap_or_default()
+        let Ok(mut lobby) = self.lobby.lock() else {
+            return VecDeque::new();
+        };
+        let mut taken = VecDeque::new();
+        for (pubkey, queue) in lobby.drain() {
+            taken.extend(queue.into_iter().map(|body| (pubkey, body)));
+        }
+        taken
     }
 
     /// How many packets a full mailbox has dropped so far.
@@ -114,7 +123,7 @@ impl<T: Config> Mailboxes<T> {
     pub(crate) fn new() -> Self {
         Self {
             inbound: Mutex::new(HashMap::new()),
-            lobby: Mutex::new(VecDeque::new()),
+            lobby: Mutex::new(HashMap::new()),
             dropped: AtomicU64::new(0),
             local_pubkey: Mutex::new(None),
             directory: Mutex::new(HashMap::new()),
@@ -126,7 +135,7 @@ impl<T: Config> Mailboxes<T> {
 mod tests {
     use habilis_network::protocol::AuthorKey;
 
-    use super::{INBOUND_PER_SENDER, LOBBY_CAP, Mailboxes};
+    use super::{INBOUND_PER_SENDER, LOBBY_PER_SENDER, Mailboxes};
     use crate::test_game::{TestGame, TestInput};
     use crate::transport::{Body, Message};
 
@@ -146,7 +155,7 @@ mod tests {
         for _ in 0..INBOUND_PER_SENDER + 10 {
             let _ = mailboxes.file_inbound(key, keepalive());
         }
-        for _ in 0..LOBBY_CAP + 10 {
+        for _ in 0..LOBBY_PER_SENDER + 10 {
             let _ = mailboxes.file_lobby(key, "{}".to_owned());
         }
 
@@ -157,7 +166,7 @@ mod tests {
         );
         assert_eq!(
             mailboxes.take_lobby().len(),
-            LOBBY_CAP,
+            LOBBY_PER_SENDER,
             "the lobby queue holds at most its capacity"
         );
         assert_eq!(
@@ -194,7 +203,7 @@ mod tests {
         let mailboxes: Mailboxes<TestGame> = Mailboxes::new();
         let key = AuthorKey::from([3; 32]);
 
-        for _ in 0..LOBBY_CAP {
+        for _ in 0..LOBBY_PER_SENDER {
             let _ = mailboxes.file_lobby(key, "present".to_owned());
         }
         let kept = mailboxes.file_lobby(key, "start".to_owned());
@@ -208,8 +217,28 @@ mod tests {
         );
         assert_eq!(
             taken.len(),
-            LOBBY_CAP,
+            LOBBY_PER_SENDER,
             "and the queue is still at its bound"
+        );
+    }
+
+    #[test]
+    fn a_sender_that_floods_the_lobby_does_not_push_out_the_start_of_a_player() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mailboxes: Mailboxes<TestGame> = Mailboxes::new();
+        let flooder = AuthorKey::from([4; 32]);
+        let player = AuthorKey::from([5; 32]);
+
+        let _ = mailboxes.file_lobby(player, "start".to_owned());
+        for _ in 0..LOBBY_PER_SENDER * 4 {
+            let _ = mailboxes.file_lobby(flooder, "present".to_owned());
+        }
+
+        let taken = mailboxes.take_lobby();
+        let from_player = taken.iter().filter(|(sender, _)| *sender == player).count();
+        assert_eq!(
+            from_player, 1,
+            "the start of a player is still there, as the sender of the flood fills its own queue"
         );
     }
 }
