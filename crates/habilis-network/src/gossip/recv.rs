@@ -18,6 +18,7 @@ use crate::gossip::body_seal::{BodySeal, Sealing};
 use crate::gossip::dial_plan::{DialFacts, DialPlan, LinkRoom};
 use crate::gossip::event::NodeEvent;
 use crate::gossip::first_path::first_path;
+use crate::gossip::ingest_gate::{Dedup, IngestGate};
 use crate::gossip::reclaim_reason::{ReclaimReason, reclaim_reason};
 use crate::gossip::refused::{KindClass, Refused, RefusedFacts};
 use crate::lifecycle::membership_update::{self, MembershipUpdate};
@@ -548,6 +549,23 @@ fn note_repeat(state: &mut EventLoopState, shape: &FrameShape<'_>) {
     state.idle.wire_in.note_dup(shape, arrival);
 }
 
+/// What the dedup says of a frame. It has an effect: a plain frame is marked as seen, so it is read once, and only
+/// for a frame that the gate lets through to it.
+fn dedup_of(verified: &Verified, state: &mut EventLoopState) -> Dedup {
+    if let Some(shard) = verified.shard.as_ref() {
+        let group = (verified.key(), shard.group.clone());
+        Dedup::Shard {
+            group_done: state.receive_memory.reassembled_groups.contains(&group),
+        }
+    } else if take_pulled_answer(verified, state, Instant::now()) {
+        Dedup::Pulled
+    } else {
+        Dedup::Plain {
+            seen: state.mark_seen(verified),
+        }
+    }
+}
+
 pub(crate) async fn ingest_from(
     frame: Bytes,
     state: &mut EventLoopState,
@@ -581,49 +599,45 @@ pub(crate) async fn ingest_from(
     // key is taken once at loop setup (`ctx.our_pubkey`), so this is a 32-byte
     // compare, not a key derivation per message. It runs after verify: a forged
     // copy that claims our key is counted as invalid above, not dropped here.
-    if verified.key() == context.our_pubkey {
-        return;
-    }
-    if dropped_by_test_hook(state, &verified) {
+    let own = verified.key() == context.our_pubkey;
+    if !own && dropped_by_test_hook(state, &verified) {
         return;
     }
     tracing::trace!(target: "habilis_network::gossip", author = %verified.author, "gossip message received");
-    // Mesh gate: the gossip topic already isolates honest meshes, but a peer
-    // crafted onto our topic could stamp an arbitrary (signed) `mesh` string
-    // that would otherwise flow unchecked into the `--output json` agent API.
-    // Drop anything not stamped with our own mesh id.
-    if verified.mesh != *context.mesh {
-        tracing::warn!(target: "habilis_network::gossip", author = %verified.author, "dropping message stamped with a foreign mesh id");
-        return;
-    }
-    // Duplicate suppression: a true repeat delivery must not
-    // re-heartbeat, re-run membership, re-push, re-log, or re-print.
-    // Keyed on the author-bound dedup key (`SHA-256(pubkey ‖ id)`), so a peer
-    // signing its own message under a **victim's** id gets a different key and
-    // cannot suppress the victim's genuine message. Re-broadcasts of
-    // `joined`/`Alive` mint fresh ids so they are never falsely suppressed
-    // here. Only authenticated messages reach this gate. A shard stays out of the set: the
-    // reassembly store dedups its own slots, and a reaped group must complete when a shard is served again.
-    // A slice that answers a pull skips this gate, because the store is idempotent and takes it once.
-    let pulled = take_pulled_answer(&verified, state, Instant::now());
-    if verified.shard.is_none() && !pulled && state.mark_seen(&verified) {
-        note_repeat(state, &shape);
-        restore_lost_proof(&verified, state, app, context).await;
-        return;
-    }
+    // The fate of the frame before the roster sees it: our own echo, another mesh, a repeat, a shard of a group that
+    // was surfaced already, or a new frame (see `IngestGate`).
+    //
+    // Mesh gate: the gossip topic already isolates honest meshes, but a peer crafted onto our topic could stamp an
+    // arbitrary (signed) `mesh` string that would otherwise flow unchecked into the `--output json` agent API. Drop
+    // anything not stamped with our own mesh id.
+    //
+    // Duplicate suppression: a true repeat delivery must not re-heartbeat, re-run membership, re-push, re-log, or
+    // re-print. Keyed on the author-bound dedup key (`SHA-256(pubkey ‖ id)`), so a peer signing its own message under
+    // a **victim's** id gets a different key and cannot suppress the victim's genuine message. Re-broadcasts of
+    // `joined`/`Alive` mint fresh ids so they are never falsely suppressed here. Only authenticated messages reach
+    // this gate. A shard stays out of the set: the reassembly store dedups its own slots, and a reaped group must
+    // complete when a shard is served again. A slice that answers a pull skips this gate, because the store is
+    // idempotent and takes it once. A shard of a group already surfaced is a repeat, and it is not a sighting of its
+    // author. A repeat of a partial shard still counts as a sighting and reaches the lifecycle. That is accepted,
+    // because a partial group lives at most one reassembly TTL.
+    let gate = IngestGate::of(own, verified.mesh == *context.mesh, || {
+        dedup_of(&verified, state)
+    });
+    let pulled = match gate {
+        IngestGate::Own | IngestGate::DoneGroup => return,
+        IngestGate::OtherMesh => {
+            tracing::warn!(target: "habilis_network::gossip", author = %verified.author, "dropping message stamped with a foreign mesh id");
+            return;
+        }
+        IngestGate::Repeat => {
+            note_repeat(state, &shape);
+            restore_lost_proof(&verified, state, app, context).await;
+            return;
+        }
+        IngestGate::Fresh { pulled } => pulled,
+    };
     #[cfg(feature = "iroh-test-utils")]
     if test_hook_drops(state, &verified) {
-        return;
-    }
-    // A shard of a group already surfaced is a repeat, and it is not a sighting of its author. A repeat
-    // of a partial shard still counts as a sighting and reaches the lifecycle. That is accepted, because
-    // a partial group lives at most one reassembly TTL.
-    if verified.shard.as_ref().is_some_and(|shard| {
-        state
-            .receive_memory
-            .reassembled_groups
-            .contains(&(verified.key(), shard.group.clone()))
-    }) {
         return;
     }
     state.idle.fresh += 1;
