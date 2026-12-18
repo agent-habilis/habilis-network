@@ -4,7 +4,7 @@
 //! fit the `usize` of the target, which a cast would wrap.
 //!
 //! ```
-//! use habilis_network_protocol::js_int;
+//! use habilis_network_util::js_int;
 //! use serde::{Deserialize, Serialize};
 //!
 //! #[derive(Debug, PartialEq, Serialize, Deserialize)]
