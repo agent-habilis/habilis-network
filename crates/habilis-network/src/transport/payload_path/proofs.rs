@@ -63,6 +63,10 @@ fn the_gate_admits_exactly_a_proven_direct_remote() {
         "the gate admits a selected direct path, or an open direct path next to a selected direct remote"
     );
     kani::cover!(
+        own.is_empty() && !admitted,
+        "a connection with no path is refused"
+    );
+    kani::cover!(
         admitted && !holds_selected_direct(&own),
         "a connection that iroh did not select is admitted through the remote"
     );

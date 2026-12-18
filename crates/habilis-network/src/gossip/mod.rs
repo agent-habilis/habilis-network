@@ -18,6 +18,7 @@ pub(crate) mod digest_round;
 pub(crate) mod event;
 mod first_path;
 pub(crate) mod heal;
+mod ingest_gate;
 pub(crate) mod lan;
 mod merge_ctx;
 pub(crate) mod outstanding_pulls;

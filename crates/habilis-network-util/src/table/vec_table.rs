@@ -65,6 +65,9 @@ impl<Key: PartialEq + Copy, Value: Copy> Table<Key, Value> for VecTable<Key, Val
                 Some(_) | None => {}
             }
         }
+        // A HashMap grows where this table cannot: a proof that fills it past its slots would prove a cap that the code
+        // lacks, so the full table stops the proof.
+        assert!(free.is_some(), "a new key went into a full proof table");
         if let Some(index) = free {
             self.slots[index] = Some((key, value));
         }

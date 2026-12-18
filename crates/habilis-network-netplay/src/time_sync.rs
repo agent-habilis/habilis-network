@@ -70,6 +70,18 @@ impl TimeSync {
     pub(crate) fn recommend_skip(&self) -> u32 {
         skip_for(sum(&self.local), sum(&self.remote))
     }
+
+    /// The skip to take, once. A recommendation is a debt of that many frames, and the window that
+    /// measured the lead is spent with it: the frames that are skipped change the lead, so the next
+    /// recommendation needs a window of samples taken after them. Without that, the same window
+    /// recommends the same skip again at the next poll.
+    pub(crate) fn take_skip(&mut self) -> u32 {
+        let skip = self.recommend_skip();
+        if skip > 0 {
+            *self = Self::default();
+        }
+        skip
+    }
 }
 
 /// The skip for window totals `local` and `remote`, each scaled by [`WINDOW`].
@@ -152,6 +164,33 @@ mod tests {
             sync.recommend_skip(),
             5,
             "a persistent lead recommends yielding five frames"
+        );
+    }
+
+    #[test]
+    fn a_recommendation_is_taken_once_and_needs_fresh_samples_to_be_made_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut sync = TimeSync::default();
+        for _ in 0..super::WINDOW {
+            sync.advance(10, 0);
+        }
+
+        let first = sync.take_skip();
+        sync.advance(10, 0);
+        let at_once = sync.take_skip();
+        for _ in 0..super::WINDOW {
+            sync.advance(10, 0);
+        }
+        let after_a_window = sync.take_skip();
+
+        assert_eq!(first, 5, "the lead is recommended once");
+        assert_eq!(
+            at_once, 0,
+            "the same window is not recommended again at the next poll"
+        );
+        assert_eq!(
+            after_a_window, 5,
+            "a lead that still shows in a fresh window is recommended again"
         );
     }
 

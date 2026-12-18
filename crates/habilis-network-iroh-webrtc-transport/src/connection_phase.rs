@@ -19,5 +19,12 @@ pub(crate) enum ConnectionPhase {
     /// `disconnected`: ICE may still recover on its own.
     Disconnected,
     /// `failed` or `closed`: the connection will not come back.
+    #[cfg_attr(
+        all(feature = "native", not(feature = "web"), not(test)),
+        expect(
+            dead_code,
+            reason = "str0m has no failed state; only the browser reads one"
+        )
+    )]
     Dead,
 }

@@ -1,4 +1,4 @@
-// A browser has no network interface to list.
+//! The prefix length of an `IPv4` network. A browser has no network interface to list, so it is not built there.
 #![cfg(not(target_arch = "wasm32"))]
 
 /// The prefix length of an `IPv4` network: 0 to 32 bits.
@@ -12,11 +12,13 @@ impl Prefix {
     }
 
     /// The number of bits of the network part.
+    #[must_use]
     pub(super) fn bits(self) -> u8 {
         self.0
     }
 
     /// The mask of the network part: the top `bits` bits set.
+    #[must_use]
     pub(super) fn mask(self) -> u32 {
         u32::MAX.checked_shl(32 - u32::from(self.0)).unwrap_or(0)
     }

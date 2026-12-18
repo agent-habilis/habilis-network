@@ -65,7 +65,7 @@ where
     Open: Table<Holder, usize>,
 {
     /// [`OutstandingPulls::register`] for any key and stamp. `expired` says whether a pull that was asked at a stamp
-    /// is past its time to live, and `total_cap` is the most pulls the table holds in all.
+    /// is past its time to live, and `limits` is the most pulls of one holder and in all.
     pub(crate) fn register_with(
         &mut self,
         pull: (Holder, Rest),
@@ -111,34 +111,6 @@ where
             }
             live
         });
-    }
-}
-
-#[cfg(kani)]
-impl<Holder: Copy, Rest: Copy, Stamp: Copy, Pulls, Open>
-    OutstandingPulls<Holder, Rest, Stamp, Pulls, Open>
-where
-    Pulls: Table<(Holder, Rest), Stamp>,
-    Open: Table<Holder, usize>,
-{
-    /// The count of open pulls that the table keeps for `holder`, for the proofs.
-    pub(super) fn open_of(&self, holder: Holder) -> usize {
-        self.open.get(&holder).copied().unwrap_or(0)
-    }
-
-    /// Whether the entry of `holder` in the counts, if there is one, is above zero, for the proofs.
-    pub(super) fn open_entry_is_positive(&self, holder: Holder) -> bool {
-        self.open.get(&holder).is_none_or(|count| *count > 0)
-    }
-
-    /// Whether the pull is held, for the proofs.
-    pub(super) fn holds(&self, pull: (Holder, Rest)) -> bool {
-        self.pulls.get(&pull).is_some()
-    }
-
-    /// How many pulls are held, for the proofs.
-    pub(super) fn len(&self) -> usize {
-        self.pulls.len()
     }
 }
 

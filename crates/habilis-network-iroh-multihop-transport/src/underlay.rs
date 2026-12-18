@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, write_cell};
 use crate::link_estimate::{LinkEstimate, PathReading};
+use gate_reading::Reading;
 use hop_state::HopState;
 use open_path::OpenPath;
 use turn::Turn;
@@ -40,6 +41,7 @@ mod byte_budget;
 mod delivered;
 mod forward_acceptor;
 mod forwarder;
+mod gate_reading;
 mod hop_state;
 mod open_path;
 mod turn;
@@ -217,14 +219,15 @@ impl RelayGate {
     /// `admits`, with the paths of the connection read by `read_paths`, which runs only when
     /// the last reading is old.
     fn admits_paths(&mut self, read_paths: impl FnOnce() -> Vec<(TransportAddr, bool)>) -> bool {
-        if self.allow_relay {
-            return true;
-        }
-        let now = Instant::now();
-        let fresh =
-            matches!(&self.reading, Some((at, _)) if now.duration_since(*at) < PATH_RECHECK);
-        if !fresh {
-            self.reading = Some((now, read_paths()));
+        let age = self
+            .reading
+            .as_ref()
+            .map(|(at, _)| Instant::now().duration_since(*at));
+        let step = Reading::of(self.allow_relay, age, PATH_RECHECK);
+        match step {
+            Reading::NotNeeded => return true,
+            Reading::Reuse => {}
+            Reading::Reread => self.reading = Some((Instant::now(), read_paths())),
         }
         let paths = self
             .reading
@@ -237,9 +240,9 @@ impl RelayGate {
         };
         // The cell path allocates nothing: the text of the paths is built only when the
         // reading is new or the verdict changed.
-        let changed = !fresh || self.last_admitted != Some(admitted);
+        let logs = step.logs(self.last_admitted, admitted);
         self.last_admitted = Some(admitted);
-        if !admitted && changed {
+        if logs {
             let paths = path_list(paths.iter().cloned());
             if self.last_refused_paths.as_deref() != Some(paths.as_str()) {
                 match self.role {

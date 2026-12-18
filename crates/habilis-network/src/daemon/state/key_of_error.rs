@@ -55,15 +55,23 @@ pub(crate) fn sole<Key>(mut keys: impl Iterator<Item = Key>) -> Result<Key, KeyO
     }
 }
 
+/// The keys that use one nickname: the live ones and the quiet ones. A struct with a name for each, so that a swap of
+/// the two cannot compile.
+pub(crate) struct KeysNamed<Live, Quiet> {
+    /// The live keys.
+    pub(crate) live: Live,
+    /// The quiet keys.
+    pub(crate) quiet: Quiet,
+}
+
 /// The one live key, else the one quiet key when no live key is there: a peer that went quiet may return, so
 /// it is the addressee when nobody else is. Two live keys are ambiguous whatever the quiet ones are, and two
 /// quiet keys with no live key are ambiguous too.
 pub(crate) fn sole_live_else_quiet<Key>(
-    live: impl Iterator<Item = Key>,
-    quiet: impl Iterator<Item = Key>,
+    keys: KeysNamed<impl Iterator<Item = Key>, impl Iterator<Item = Key>>,
 ) -> Result<Key, KeyOfError> {
-    match sole(live) {
-        Err(KeyOfError::Unknown) => sole(quiet),
+    match sole(keys.live) {
+        Err(KeyOfError::Unknown) => sole(keys.quiet),
         found => found,
     }
 }

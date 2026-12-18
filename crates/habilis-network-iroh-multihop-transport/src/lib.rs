@@ -77,6 +77,11 @@ mod staleness;
 mod test_support;
 mod topology;
 mod underlay;
+#[cfg(test)]
+mod wire_vectors;
+
+#[cfg(kani)]
+mod proofs;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};

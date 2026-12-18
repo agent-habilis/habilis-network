@@ -33,6 +33,7 @@ const PROOF_CRATES: &[&str] = &[
     "habilis-network-iroh-webrtc-transport",
     "habilis-network-stream",
     "habilis-network-doc",
+    "habilis-network-logging",
 ];
 
 /// The features that a proof crate needs, as `(crate, feature)`: its proofs sit behind them.

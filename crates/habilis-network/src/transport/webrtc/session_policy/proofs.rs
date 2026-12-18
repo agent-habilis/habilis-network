@@ -18,7 +18,12 @@ fn only_the_higher_id_waits_and_not_with_a_held_frame_or_a_stale_proof() {
     let kind: Option<PathKind> = kani::any();
     let proven: bool = kani::any();
 
-    let waits = session_policy::waits_for_the_offer(local_is_higher, frame_held, kind, proven);
+    let role = if local_is_higher {
+        Role::Higher
+    } else {
+        Role::Lower
+    };
+    let waits = session_policy::waits_for_the_offer(role, frame_held, kind, proven);
 
     let proof_lost = proven && matches!(kind, Some(PathKind::Relay | PathKind::Multihop));
     assert_eq!(
@@ -63,12 +68,8 @@ fn the_plan_offers_to_a_pair_that_wants_a_session_unless_it_waits_to_be_dialled(
     let plan = session_policy::session_plan(facts);
 
     let wants = session_policy::wants_session(facts.needs_lane, facts.kind, facts.proven);
-    let waits = session_policy::waits_for_the_offer(
-        facts.role == Role::Higher,
-        facts.frame_held,
-        facts.kind,
-        facts.proven,
-    );
+    let waits =
+        session_policy::waits_for_the_offer(facts.role, facts.frame_held, facts.kind, facts.proven);
     if facts.gate == Gate::Open && wants && !waits {
         assert!(
             matches!(plan, SessionPlan::Offer { .. }),
@@ -208,11 +209,11 @@ fn a_cold_pair_that_needs_the_lane_has_no_end_that_offers() {
     );
 }
 
-/// The stuck row of issue 127, as two ends that read different paths of one pair: the lower id reads UDP
+/// A WITNESS, not a fix: the stuck row of issue 127 is still open, and the decision on it is the user's. Two ends that read different paths of one pair: the lower id reads UDP
 /// and needs no lane, so it wants no session and offers nothing; the higher id reads the relay, holds no
 /// frame and has no proof, so it wants a session and waits to be dialled. Neither end offers.
 #[kani::proof]
-fn two_ends_that_read_different_paths_can_leave_a_pair_with_no_offer() {
+fn witness_issue_127_two_ends_that_read_different_paths_leave_a_pair_with_no_offer() {
     let lower = PairFacts {
         gate: Gate::Open,
         needs_lane: false,
@@ -250,10 +251,10 @@ fn two_ends_that_read_different_paths_can_leave_a_pair_with_no_offer() {
     );
 }
 
-/// The two ways out of the stuck row that the issue names: the higher id offers when it holds a frame for
+/// A WITNESS of the two ways out of the stuck row that the issue names, which production has and a pair that only gossips never reaches: the higher id offers when it holds a frame for
 /// the peer, and when its proof of a direct path is stale (proven, and the path now reads as the relay).
 #[kani::proof]
-fn the_higher_id_of_the_stuck_row_offers_with_a_held_frame_or_a_stale_proof() {
+fn witness_issue_127_the_ways_out_of_the_stuck_row_are_a_held_frame_and_a_stale_proof() {
     let frame_held: bool = kani::any();
     let proven: bool = kani::any();
     kani::assume(frame_held || proven);
