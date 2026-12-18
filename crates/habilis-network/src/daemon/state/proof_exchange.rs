@@ -44,7 +44,7 @@ const DEFERRED_ASK_GAP: Duration = Duration::from_secs(1);
 /// The wait after the ask number `tries` (0 for the first): 30 s, 60 s, 120 s, then 10 minutes.
 fn retry_wait(tries: u8) -> Duration {
     if tries < RETRIES {
-        FIRST_RETRY_WAIT * 2u32.pow(u32::from(tries))
+        FIRST_RETRY_WAIT * (1_u32 << tries)
     } else {
         SLOW_RETRY_WAIT
     }
@@ -701,6 +701,9 @@ impl ProofExchange {
             .map(|(_, proof)| proof)
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
