@@ -432,6 +432,16 @@ Install once: `cargo install --locked cargo-mutants --version 27.1.0`. CI instal
 
 `.cargo/mutants.toml` is the only place. One `exclude_re` (or `exclude_globs`) entry for each mutant or family, with a `# reason:` line right above it: equivalent (why no test can tell), log-only, or proved exhaustively by Kani (which harness). A unit test of `tasks/src/mutants.rs` refuses an entry without a reason line. Exclude I/O by an explicit file list for the crate, never by a name glob: `**/*event_loop*` would drop `event_loop_state.rs`, which holds the roster.
 
+## Fuzzing
+
+A parser of bytes that arrive from outside has a fuzz target: a `bolero::check!` harness that is a `#[test]` of its crate, so it reaches private items and needs no door. The property is a plain fn (`check_<name>(bytes: &[u8])`), shared by the harness and by a test that runs the `wire-vectors/` fixtures of the type through it, so the corpus and the golden vectors are held to one rule. The property says more than "does not panic": a text that decodes encodes back to itself, a decode of an encode gives the value, a hand scanner agrees with serde. A password stretch stays out of the loop: the target takes the stretched key as part of its input.
+
+- Every harness sets `with_iterations(0)`. Under `cargo test` it replays the corpus and the crashes beside it (`__fuzz__/<test path>/corpus` and `crashes` next to the source file) and runs no random input, so a pull request pays milliseconds. Nothing runs the engine on a pull request.
+- `cargo task fuzz` lists the targets (`FUZZ_TARGETS` in `tasks/src/fuzz/fuzz_target.rs`: the harness, the longest input, the memory limits). `cargo task fuzz <name> --secs N` runs the libFuzzer engine; `.github/workflows/fuzz.yml` runs every target by hand. Install the tool with `cargo install --locked cargo-bolero --version 0.13.5 --no-default-features --features libfuzzer`.
+- The corpus of a target holds at most 200 files and 256 KiB (a test refuses more). A person minimizes what a run grew and commits it; no bot commits.
+- A crash becomes a regression test: copy the minimized input to `crates/<crate>/fuzz-regressions/<target>/<short-name>.bin`, write a plain `#[test]` named after the bug that `include_bytes!` it and calls the property fn (it does not depend on bolero), see it fail, then fix. The input stays in the corpus too.
+- A new harness is a row of `FUZZ_TARGETS`, and a test refuses a `bolero::check!` that is not one.
+
 ## Scripts
 
 Write every script in TypeScript, and run it with Bun (`bun scripts/<name>.ts`). CI fails on any `.sh`, `.bash` or `.py` file, or a shell or Python shebang file. Do not write a new shell script or Python script. A test for a script is a `bun test` file next to it. A script in another language is a fault to port, not a model to copy.
