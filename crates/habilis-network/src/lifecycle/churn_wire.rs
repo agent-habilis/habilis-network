@@ -199,8 +199,7 @@ fn wire_cost_of_one_minute_with_5_peers() {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,

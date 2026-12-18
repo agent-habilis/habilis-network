@@ -29,6 +29,19 @@ pub(crate) use presence_event::{
 
 #[cfg(test)]
 mod tests {
+    use super::Observed;
+    use super::membership_update::MembershipUpdate;
+
+    /// What the observation of a frame said, for a frame that is shown and proves presence.
+    pub(crate) fn seen(update: MembershipUpdate) -> Observed {
+        Observed {
+            surfaceable: true,
+            shown: true,
+            proves: true,
+            update,
+        }
+    }
+
     use super::observed;
     use crate::gossip::event::NodeEvent;
     use crate::protocol::identity::Identity;
@@ -82,7 +95,7 @@ mod departed_tests {
     use crate::util::tuning::QUIET_CAP;
     use std::sync::Mutex;
 
-    use super::{PresenceEvent, handle_presence, membership_update, observe};
+    use super::{PresenceEvent, handle_presence, membership_update, observe, tests};
 
     use crate::protocol;
     use iroh_gossip::proto;
@@ -161,8 +174,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut app,
@@ -214,8 +226,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut app,
@@ -234,8 +245,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &replay,
-                    surfaceable: true,
+                    observed: &tests::seen(replay),
                 },
                 &mut state,
                 &mut app,
@@ -289,8 +299,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut Inert,
@@ -349,8 +358,7 @@ mod departed_tests {
                     PresenceEvent {
                         message: &left,
                         subtype: PresenceSubtype::Left,
-                        update: &update,
-                        surfaceable: true,
+                        observed: &tests::seen(update),
                     },
                     &mut state,
                     &mut Inert,
@@ -437,8 +445,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut app,
@@ -527,8 +534,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -587,8 +593,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -655,8 +660,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut app,
@@ -716,8 +720,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Recorder(Vec::new()),
@@ -794,8 +797,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Recorder(Vec::new()),
@@ -857,8 +859,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Recorder(Vec::new()),
@@ -926,8 +927,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Recorder(Vec::new()),

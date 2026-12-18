@@ -22,6 +22,10 @@ use crate::util::clock::Instant;
 #[derive(Debug, Clone)]
 pub(crate) struct Observed {
     pub surfaceable: bool,
+    /// The sender is shown to the operator: its frame is past the join horizon, or a run of its frames proves that it sends now.
+    pub shown: bool,
+    /// The frame proves that its sender is alive now.
+    pub proves: bool,
     pub update: membership_update::MembershipUpdate,
 }
 
@@ -31,6 +35,8 @@ impl Observed {
     pub(crate) fn refused() -> Self {
         Self {
             surfaceable: false,
+            shown: false,
+            proves: false,
             update: membership_update::MembershipUpdate::Stale,
         }
     }
@@ -194,6 +200,8 @@ pub(crate) fn observe(
 
     Observed {
         surfaceable,
+        shown: shown_peer,
+        proves,
         update,
     }
 }
@@ -249,7 +257,7 @@ mod churn_red {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
 
-    use super::{heartbeat, observe, synthetic_arrival};
+    use super::{Observed, heartbeat, observe, synthetic_arrival};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::setup::LiveCount;
     use crate::daemon::state::{EventLoopState, LiveRun};
@@ -590,8 +598,7 @@ mod churn_red {
                     PresenceEvent {
                         message: &joined,
                         subtype: PresenceSubtype::Joined,
-                        update: &observed.update,
-                        surfaceable: observed.surfaceable,
+                        observed: &observed,
                     },
                     &mut state,
                     &mut app,
@@ -637,8 +644,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -650,6 +656,53 @@ mod churn_red {
                 rig.sink.lines(),
                 ["return swift-cedar".to_owned()],
                 "a peer that returned unshown was shown as a new arrival by its joined"
+            );
+            rig.endpoint.close().await;
+        });
+    }
+
+    /// A peer with a slow clock stamps its frames before our join, and it is shown once a run of its frames proves that it sends now.
+    /// The `joined` that completes the run shows it as a `joined` does: `handle_presence` reads the facts that `observe` read
+    /// (shown, proves), and not the join horizon of the frame alone, so the peer is not shown one frame late.
+    #[test]
+    fn a_joined_that_completes_the_run_of_a_slow_clock_shows_the_peer_at_once() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let rig = Rig::new().await;
+            let context = rig.context();
+            let who = nick("slow-clock");
+            let peer = Identity::generate();
+            let key = peer.author_key();
+            let mut state = fresh_state();
+            state.peers.insert(key);
+            state.names.insert(key, who.clone());
+            let mut app = Inert;
+            let mut joined = Message::new_joined(&rig.mesh, &who);
+            joined.timestamp = UnixSecs::now();
+            let joined = joined.sign(&peer);
+            // The frame is stamped before our join, and the run of the peer shows that it sends now.
+            let observed = Observed {
+                surfaceable: false,
+                shown: true,
+                proves: true,
+                update: membership_update::MembershipUpdate::Present,
+            };
+
+            handle_presence(
+                PresenceEvent {
+                    message: &joined,
+                    subtype: PresenceSubtype::Joined,
+                    observed: &observed,
+                },
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert_eq!(
+                arrival_ids(&rig, "slow-clock").len(),
+                1,
+                "a peer that sends now was not shown by the joined that proved it"
             );
             rig.endpoint.close().await;
         });
@@ -703,8 +756,7 @@ mod churn_red {
                     PresenceEvent {
                         message: &joined,
                         subtype: PresenceSubtype::Joined,
-                        update: &observed.update,
-                        surfaceable: observed.surfaceable,
+                        observed: &observed,
                     },
                     &mut state,
                     &mut app,
@@ -801,8 +853,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -1148,8 +1199,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -2412,8 +2462,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &bye,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Inert,
@@ -2550,8 +2599,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Inert,
@@ -3080,8 +3128,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -3144,8 +3191,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -3201,8 +3247,7 @@ mod churn_red {
             PresenceEvent {
                 message: &left,
                 subtype: PresenceSubtype::Left,
-                update: &observed.update,
-                surfaceable: observed.surfaceable,
+                observed: &observed,
             },
             state,
             app,

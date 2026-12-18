@@ -21,7 +21,7 @@ use crate::gossip::first_path::first_path;
 use crate::gossip::ingest_gate::{Dedup, IngestGate};
 use crate::gossip::reclaim_reason::{ReclaimReason, reclaim_reason};
 use crate::gossip::refused::{KindClass, Refused, RefusedFacts};
-use crate::lifecycle::membership_update::{self, MembershipUpdate};
+use crate::lifecycle::membership_update;
 use crate::protocol::messages::{Authored, MessageBody, MessageError, Proof, Verified, WireFrame};
 use crate::protocol::{
     AuthorKey, Channel, MeshId, Message, MessageKind, Nickname, PresenceSubtype,
@@ -715,16 +715,7 @@ pub(crate) async fn ingest_from(
             .await;
         }
         LogicalRoute::Infra => {
-            let _ = dispatch_infra(
-                &verified,
-                surfaceable,
-                &observed.update,
-                state,
-                app,
-                context,
-                !pulled,
-            )
-            .await;
+            let _ = dispatch_infra(&verified, &observed, state, app, context, !pulled).await;
         }
         LogicalRoute::Unrouted => {}
     }
@@ -939,8 +930,7 @@ async fn answer_page_request(
 /// them was the app seam the gate exists for.
 async fn dispatch_infra(
     message: &Verified,
-    surfaceable: bool,
-    update: &MembershipUpdate,
+    observed: &lifecycle::Observed,
     state: &mut EventLoopState,
     app: &mut dyn NodeApp,
     context: &HandlerCtx<'_>,
@@ -949,7 +939,7 @@ async fn dispatch_infra(
     match &message.kind {
         MessageKind::PeerInfo => {
             // A stale frame proves no presence: it registers no endpoint and starts no dial.
-            if !update.stale() {
+            if !observed.update.stale() {
                 handle_peer_info(message, state, context).await;
             }
             return ControlFlow::Break(());
@@ -985,7 +975,7 @@ async fn dispatch_infra(
                 ChannelEvent {
                     channel: Channel::State,
                     message,
-                    surfaceable,
+                    surfaceable: observed.surfaceable,
                     live,
                 },
                 state,
@@ -1000,7 +990,7 @@ async fn dispatch_infra(
                 ChannelEvent {
                     channel: Channel::Meta,
                     message,
-                    surfaceable,
+                    surfaceable: observed.surfaceable,
                     live,
                 },
                 state,
@@ -1021,8 +1011,7 @@ async fn dispatch_infra(
                 lifecycle::PresenceEvent {
                     message,
                     subtype: *subtype,
-                    update,
-                    surfaceable,
+                    observed,
                 },
                 state,
                 app,
@@ -1030,7 +1019,7 @@ async fn dispatch_infra(
             )
             .await;
             if matches!(subtype, PresenceSubtype::Alive | PresenceSubtype::Joined)
-                && !update.stale()
+                && !observed.update.stale()
                 && state.in_roster(&message.key())
             {
                 app.on_peer_sync(&message.key(), state, context).await;
@@ -3328,14 +3317,18 @@ mod first_contact_tests {
             let started = TokioInstant::now();
             let window = started + Duration::from_secs(10);
             state.arm_ping_round(PingRound::new(&probe, started, window, None));
-            let update = MembershipUpdate::Present;
+            let observed = lifecycle::Observed {
+                surfaceable: true,
+                shown: true,
+                proves: true,
+                update: MembershipUpdate::Present,
+            };
 
             for run in &runs {
                 let pong =
                     Message::new_pong(&node.mesh, &twin, node.our_pubkey, &probe.id).sign(run);
                 let flow =
-                    dispatch_infra(&pong, true, &update, &mut state, &mut Inert, &context, true)
-                        .await;
+                    dispatch_infra(&pong, &observed, &mut state, &mut Inert, &context, true).await;
                 assert!(flow.is_break(), "a pong is handled by the engine");
             }
 
@@ -5755,7 +5748,7 @@ mod first_contact_tests {
     #[test]
     fn a_peer_info_before_the_join_of_its_signer_gives_its_seal_key_at_the_join() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use crate::lifecycle::membership_update::{self, MembershipUpdate};
+            use crate::lifecycle::membership_update;
             use crate::protocol::messages::MessageBody;
             use crate::protocol::{AuthorKey, identity};
 
@@ -8244,7 +8237,7 @@ mod left_tests {
     use crate::gossip::app::{AppClass, InboundApp, NodeApp};
     use crate::gossip::event::SilentSink;
     use crate::lifecycle::membership_update::MembershipUpdate;
-    use crate::lifecycle::{PresenceEvent, handle_presence};
+    use crate::lifecycle::{Observed, PresenceEvent, handle_presence};
     use crate::lookup::{TransportOpts, build_peer_multihop};
     use crate::protocol::identity::Identity;
     use crate::protocol::meshes::LookupOpts;
@@ -8346,14 +8339,18 @@ mod left_tests {
                 sink: &sink,
             };
             let message = Message::new_left(&mesh, &leaver).sign(&leaver_run);
-            let update = MembershipUpdate::Present;
+            let observed = Observed {
+                surfaceable: false,
+                shown: false,
+                proves: false,
+                update: MembershipUpdate::Present,
+            };
             let mut app = Inert;
             handle_presence(
                 PresenceEvent {
                     message: &message,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: false,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
