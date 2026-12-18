@@ -1,6 +1,6 @@
 //! Whether a slice value holds only integers that a JS number holds exactly.
 
-use habilis_network_util::js_int::MAX_SAFE_INTEGER;
+use habilis_network_util::js_number::MAX_SAFE_INTEGER;
 use serde_json::{Number, Value};
 
 /// Whether `number` is not an integer token outside the range of a JS number: a float of any magnitude passes, since both sides read the same `f64`.

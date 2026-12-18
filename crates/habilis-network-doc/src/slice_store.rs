@@ -22,13 +22,13 @@ use habilis_network_util::clock::Instant;
 use habilis_network_util::tuning;
 
 use habilis_network_protocol::digest::{DigestEntry, DigestPage, DigestRoot, PAGE_ROW, page_hash};
-use habilis_network_protocol::js_int::{self, MAX_SAFE_INTEGER};
 use habilis_network_protocol::messages::Verified;
 use habilis_network_protocol::{
     AuthorKey, Channel, ContentHash, Identity, MeshId, Message, MessageBody, MessageKind, Nickname,
     SymmetricKey,
 };
 use habilis_network_util::consts::MAX_MESSAGE_SIZE;
+use habilis_network_util::js_number::{JsUint, MAX_SAFE_INTEGER};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -486,8 +486,7 @@ struct Bucket {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SliceBody {
-    #[serde(with = "js_int::bounded_u64")]
-    version: u64,
+    version: JsUint,
     value: Value,
 }
 
@@ -755,7 +754,7 @@ impl SliceStore {
                 bytes: body.value.to_string().len(),
                 units: 0,
             })?;
-            return Ok((body.version, SliceValue::Inline(body.value)));
+            return Ok((body.version.get(), SliceValue::Inline(body.value)));
         }
         if body
             .value
@@ -767,7 +766,7 @@ impl SliceStore {
         let pointer = ChunkPointer::parse(&body.value).ok_or(SliceError::Malformed)?;
         self.check_pointer(pointer)?;
         Ok((
-            body.version,
+            body.version.get(),
             SliceValue::Pointer {
                 pointer,
                 last: None,
@@ -1683,10 +1682,11 @@ fn rows_for(overhead: usize) -> usize {
 }
 
 /// The version after `current`, the version of the slice that a store holds: the first one for no slice, and
-/// none past the last version, which is [`MAX_SAFE_INTEGER`]: a JS number holds no version above it.
+/// none past the last version, which is the largest [`JsUint`]: a JS number holds no version above it.
 fn next_version(current: Option<u64>) -> Option<u64> {
-    let next = current.unwrap_or(0).checked_add(1)?;
-    (next <= MAX_SAFE_INTEGER).then_some(next)
+    JsUint::saturating(current.unwrap_or(0))
+        .checked_add(1)
+        .map(JsUint::get)
 }
 
 /// Builds page `index` of `total` from the sorted entries of a store. A store lists its entries sorted, and
@@ -1711,13 +1711,13 @@ mod tests {
     use crate::ChunkPointer;
     use habilis_network_chunks::Root;
     use habilis_network_protocol::digest::{DigestEntry, DigestPage};
-    use habilis_network_protocol::js_int::MAX_SAFE_INTEGER;
     use habilis_network_protocol::messages::{MessageError, Verified};
     use habilis_network_protocol::{
         AuthorKey, Channel, ContentHash, Identity, Lookup, Mesh, MeshConfig, MeshId, MeshName,
         Message, MessageBody, Nickname, RelayLadder, Seed, SymmetricKey,
     };
     use habilis_network_util::consts::MAX_MESSAGE_SIZE;
+    use habilis_network_util::js_number::MAX_SAFE_INTEGER;
     use habilis_network_util::tuning;
     use serde_json::{Map, Value, json};
     use std::time::{Duration, Instant};

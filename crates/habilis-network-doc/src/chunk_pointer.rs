@@ -1,7 +1,7 @@
 //! The pointer that stands for a value too large for one slice.
 
 use habilis_network_chunks::Root;
-use habilis_network_protocol::js_int;
+use habilis_network_util::js_number::JsUint;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -29,8 +29,8 @@ pub(crate) const CHUNKS_KEY: &str = "$chunks";
 #[must_use]
 pub struct ChunkPointer {
     root: Root,
-    size: u64,
-    units: u64,
+    size: JsUint,
+    units: JsUint,
 }
 
 /// The inner object of the wire form. An unknown key is an error.
@@ -38,22 +38,20 @@ pub struct ChunkPointer {
 #[serde(deny_unknown_fields)]
 struct PointerWire {
     root: String,
-    #[serde(with = "js_int::bounded_u64")]
-    size: u64,
-    #[serde(with = "js_int::bounded_u64")]
-    units: u64,
+    size: JsUint,
+    units: JsUint,
 }
 
 impl ChunkPointer {
     /// Makes a pointer to the chunked value with `root`, `size` bytes long and `units` structure units.
     ///
-    /// The size and the units are at most [`MAX_SAFE_INTEGER`](js_int::MAX_SAFE_INTEGER), the largest integer that a JS number holds, so the value of a
+    /// The size and the units are at most [`MAX_SAFE_INTEGER`](habilis_network_util::js_number::MAX_SAFE_INTEGER), the largest integer that a JS number holds, so the value of a
     /// pointer always parses back: a larger number is clamped here, at the writer.
     pub fn new(root: Root, size: u64, units: u64) -> Self {
         Self {
             root,
-            size: js_int::saturating(size),
-            units: js_int::saturating(units),
+            size: JsUint::saturating(size),
+            units: JsUint::saturating(units),
         }
     }
 
@@ -74,13 +72,13 @@ impl ChunkPointer {
     /// The size of the value in bytes.
     #[must_use]
     pub fn size(&self) -> u64 {
-        self.size
+        self.size.get()
     }
 
     /// The count of structure units of the value.
     #[must_use]
     pub fn units(&self) -> u64 {
-        self.units
+        self.units.get()
     }
 
     /// The pointer that `value` is, or `None` when `value` is not exactly one pointer.
@@ -92,7 +90,11 @@ impl ChunkPointer {
         }
         let wire: PointerWire = serde_json::from_value(object.get(CHUNKS_KEY)?.clone()).ok()?;
         let root = Root::try_from(wire.root.as_str()).ok()?;
-        Some(Self::new(root, wire.size, wire.units))
+        Some(Self {
+            root,
+            size: wire.size,
+            units: wire.units,
+        })
     }
 
     /// The slice value of the pointer.
