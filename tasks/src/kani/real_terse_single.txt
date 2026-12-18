@@ -1,0 +1,15 @@
+
+
+Thread 1: Checking harness bounded_fifo_set::proofs::an_insert_reports_the_oldest_it_evicted_and_a_reinserted_item_is_the_newest...
+Thread 1: 
+VERIFICATION RESULT:
+ ** 0 of 401 failed (1 unreachable)
+
+ ** 3 of 3 cover properties satisfied
+
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 4.296344s
+
+Manual Harness Summary:
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.

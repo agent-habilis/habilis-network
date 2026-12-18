@@ -1,0 +1,3 @@
+error: Failed to match the following harness(es):
+a_new_member_is_asked
+Please specify the fully-qualified name of a harness.

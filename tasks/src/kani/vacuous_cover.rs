@@ -22,10 +22,12 @@ impl VacuousCover {
     /// The covers of `output` that fail the guard: one whose status is not `SATISFIED` (`UNSATISFIABLE`, `UNREACHABLE`, or a status that a later Kani adds), and a harness
     /// whose covers were not all read and satisfied. A harness that prints cover checks must print the
     /// summary `** X of Y cover properties satisfied` with `X == Y` and `Y` cover checks above it, so a
-    /// change in the format of the output fails the guard instead of passing it.
-    pub(crate) fn in_output(output: &str) -> Vec<Self> {
+    /// change in the format of the output fails the guard instead of passing it. `scope` is the part of
+    /// the `cargo kani` command line that selects the crate of the call (`-p <crate>`, and `--features` when
+    /// the crate needs one), so that the hint of a finding can be run as it stands.
+    pub(crate) fn in_output(output: &str, scope: &str) -> Vec<Self> {
         if output.lines().any(|line| thread_line(line).is_some()) {
-            return Self::in_terse_output(output);
+            return Self::in_terse_output(output, scope);
         }
         let mut found = Vec::new();
         let mut harness = String::new();
@@ -80,30 +82,48 @@ impl VacuousCover {
     /// names no cover, only the summary `** X of Y cover properties satisfied`, and has no summary
     /// at all for a harness with no cover. A result block of a thread that started no harness fails
     /// the guard as a change of format.
-    fn in_terse_output(output: &str) -> Vec<Self> {
+    fn in_terse_output(output: &str, scope: &str) -> Vec<Self> {
         let mut found = Vec::new();
         let mut running: BTreeMap<&str, String> = BTreeMap::new();
         let mut harnesses = 0_usize;
         let mut run_total: Option<usize> = None;
         let mut open: Option<(String, Option<(usize, usize)>)> = None;
+        let format_change = |description: String, status: &str| Self {
+            harness: String::new(),
+            description,
+            status: status.to_owned(),
+        };
         for line in output.lines() {
             if let Some((thread, rest)) = thread_line(line) {
                 if let Some(name) = rest.strip_prefix("Checking harness ") {
-                    running.insert(thread, name.trim_end_matches("...").to_owned());
+                    let name = name.trim_end_matches("...").to_owned();
+                    if let Some(displaced) = running.insert(thread, name) {
+                        found.push(Self {
+                            harness: displaced,
+                            description: format!(
+                                "thread {thread} started another harness before it printed the result"
+                            ),
+                            status: "RESTARTED".to_owned(),
+                        });
+                    }
                     harnesses += 1;
                 } else if rest.is_empty() {
-                    Self::close_terse(open.take(), &mut found);
+                    Self::close_terse(open.take(), scope, &mut found);
                     let Some(harness) = running.remove(thread) else {
-                        found.push(Self {
-                            harness: String::new(),
-                            description: format!(
-                                "thread {thread} printed a result and started no harness"
-                            ),
-                            status: "MISCOUNTED".to_owned(),
-                        });
+                        found.push(format_change(
+                            format!("thread {thread} printed a result and started no harness"),
+                            "MISCOUNTED",
+                        ));
                         continue;
                     };
                     open = Some((harness, None));
+                } else {
+                    found.push(format_change(
+                        format!(
+                            "thread {thread} printed a line that this guard does not read: {rest:?}"
+                        ),
+                        "UNKNOWN LINE",
+                    ));
                 }
             } else if let Some(summary) = cover_summary(line.trim())
                 && let Some((_, slot)) = open.as_mut()
@@ -113,17 +133,28 @@ impl VacuousCover {
                 run_total = Some(count);
             }
         }
-        Self::close_terse(open, &mut found);
+        Self::close_terse(open, scope, &mut found);
+        for harness in running.into_values() {
+            found.push(Self {
+                harness,
+                description: "the run ended before the harness printed its result".to_owned(),
+                status: "NOT FINISHED".to_owned(),
+            });
+        }
         Self::check_total(run_total, harnesses, &mut found);
         found
     }
 
     /// The end of a terse result block: the harness must have a cover, and all of them satisfied.
-    fn close_terse(open: Option<(String, Option<(usize, usize)>)>, found: &mut Vec<Self>) {
+    fn close_terse(
+        open: Option<(String, Option<(usize, usize)>)>,
+        scope: &str,
+        found: &mut Vec<Self>,
+    ) {
         let Some((harness, summary)) = open else {
             return;
         };
-        let rerun = format!("run `cargo kani --harness {harness}` to see which");
+        let rerun = format!("run `cargo kani {scope} --harness {harness}` to see which");
         match summary {
             None => found.push(Self {
                 harness,
@@ -199,6 +230,14 @@ impl VacuousCover {
     }
 }
 
+/// The harness count that a call printed in its `Complete - ..., N total.` line, if it printed one.
+pub(crate) fn harness_total(output: &str) -> Option<usize> {
+    output
+        .lines()
+        .rev()
+        .find_map(|line| complete_total(line.trim()))
+}
+
 /// A line of a run with `--jobs`, `Thread N: <rest>`, as the thread number and the rest.
 fn thread_line(line: &str) -> Option<(&str, &str)> {
     let (thread, rest) = line.strip_prefix("Thread ")?.split_once(':')?;
@@ -241,6 +280,8 @@ struct Blocks {
 #[cfg(test)]
 mod tests {
     use super::VacuousCover;
+
+    const SCOPE: &str = "-p habilis-network-util";
 
     const PASSING: &str = r#"
 Checking harness demo::proofs::a_harness...
@@ -290,7 +331,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     #[test]
     fn a_passing_run_has_no_vacuous_cover() {
         assert_eq!(
-            VacuousCover::in_output(PASSING),
+            VacuousCover::in_output(PASSING, SCOPE),
             Vec::new(),
             "the CBMC line and satisfied covers are no finding"
         );
@@ -299,7 +340,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     #[test]
     fn an_unsatisfiable_cover_is_named_with_its_harness() {
         assert_eq!(
-            VacuousCover::in_output(UNSATISFIABLE),
+            VacuousCover::in_output(UNSATISFIABLE, SCOPE),
             [VacuousCover {
                 harness: "demo::proofs::a_harness".to_owned(),
                 description: "a witness that no input gives".to_owned(),
@@ -314,7 +355,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
         let unread =
             "Checking harness demo::proofs::a_harness...\n ** 2 of 2 cover properties satisfied\n";
         assert_eq!(
-            VacuousCover::in_output(unread)
+            VacuousCover::in_output(unread, SCOPE)
                 .iter()
                 .map(|cover| cover.status.as_str())
                 .collect::<Vec<_>>(),
@@ -323,7 +364,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
         );
         let no_summary = "Checking harness demo::proofs::a_harness...\nCheck 1: demo::proofs::a_harness.cover.1\n\t - Status: SATISFIED\n\t - Description: \"a witness\"\n";
         assert_eq!(
-            VacuousCover::in_output(no_summary)
+            VacuousCover::in_output(no_summary, SCOPE)
                 .iter()
                 .map(|cover| cover.status.as_str())
                 .collect::<Vec<_>>(),
@@ -336,7 +377,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     #[test]
     fn a_real_run_flags_the_harness_with_no_cover_and_only_it() {
         assert_eq!(
-            VacuousCover::in_output(include_str!("real_run.txt")),
+            VacuousCover::in_output(include_str!("real_run.txt"), SCOPE),
             [VacuousCover {
                 harness: "cell_fate::proofs::a_cell_over_the_limit_is_dropped_whoever_it_is_for"
                     .to_owned(),
@@ -354,7 +395,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     #[test]
     fn a_real_parallel_run_flags_the_unsatisfied_and_the_coverless_harness() {
         assert_eq!(
-            VacuousCover::in_output(include_str!("real_terse_run.txt")),
+            VacuousCover::in_output(include_str!("real_terse_run.txt"), SCOPE),
             [
                 VacuousCover {
                     harness: "clock::proofs::zz_temp_no_cover".to_owned(),
@@ -365,7 +406,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
                 },
                 VacuousCover {
                     harness: "clock::proofs::zz_temp_unsatisfied".to_owned(),
-                    description: "1 of 2 covers satisfied; run `cargo kani --harness clock::proofs::zz_temp_unsatisfied` to see which".to_owned(),
+                    description: "1 of 2 covers satisfied; run `cargo kani -p habilis-network-util --harness clock::proofs::zz_temp_unsatisfied` to see which".to_owned(),
                     status: "UNSATISFIED".to_owned(),
                 },
             ],
@@ -377,7 +418,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     fn a_parallel_result_from_a_thread_with_no_harness_fails_closed() {
         let run = "Thread 1: \nVERIFICATION RESULT:\n ** 1 of 1 cover properties satisfied\nComplete - 0 successfully verified harnesses, 0 failures, 0 total.\n";
         assert_eq!(
-            VacuousCover::in_output(run)
+            VacuousCover::in_output(run, SCOPE)
                 .iter()
                 .map(|cover| cover.status.as_str())
                 .collect::<Vec<_>>(),
@@ -390,7 +431,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     fn a_parallel_run_that_counts_more_harnesses_than_it_shows_fails() {
         let run = "Thread 0: Checking harness demo::proofs::a_harness...\nThread 0: \nVERIFICATION RESULT:\n ** 1 of 1 cover properties satisfied\nComplete - 2 successfully verified harnesses, 0 failures, 2 total.\n";
         assert_eq!(
-            VacuousCover::in_output(run)
+            VacuousCover::in_output(run, SCOPE)
                 .iter()
                 .map(|cover| cover.status.as_str())
                 .collect::<Vec<_>>(),
@@ -403,7 +444,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     fn a_cover_block_with_no_status_is_not_counted_satisfied() {
         let run = "Checking harness demo::proofs::a_harness...\nCheck 1: demo::proofs::a_harness.cover.1\n\t - Status: SATISFIED\n\t - Description: \"one\"\nCheck 2: demo::proofs::a_harness.cover.2\n\t - Description: \"two\"\n ** 2 of 2 cover properties satisfied\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
         assert_eq!(
-            VacuousCover::in_output(run)
+            VacuousCover::in_output(run, SCOPE)
                 .iter()
                 .map(|cover| cover.status.as_str())
                 .collect::<Vec<_>>(),
@@ -416,7 +457,7 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     fn a_run_that_counts_more_harnesses_than_it_shows_fails() {
         let run = "Checking harness demo::proofs::a_harness...\nCheck 1: demo::proofs::a_harness.cover.1\n\t - Status: SATISFIED\n\t - Description: \"one\"\n ** 1 of 1 cover properties satisfied\nComplete - 2 successfully verified harnesses, 0 failures, 2 total.\n";
         assert_eq!(
-            VacuousCover::in_output(run)
+            VacuousCover::in_output(run, SCOPE)
                 .iter()
                 .map(|cover| cover.status.as_str())
                 .collect::<Vec<_>>(),
@@ -428,13 +469,101 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     #[test]
     fn an_unreachable_cover_is_found_and_an_unreachable_assertion_is_not() {
         assert_eq!(
-            VacuousCover::in_output(UNREACHABLE),
+            VacuousCover::in_output(UNREACHABLE, SCOPE),
             [VacuousCover {
                 harness: "demo::proofs::other".to_owned(),
                 description: "code that the assumptions cut off".to_owned(),
                 status: "UNREACHABLE".to_owned(),
             }],
             "an unreachable assertion check of the standard library is not a cover"
+        );
+    }
+
+    /// The statuses of the findings of a terse run.
+    fn statuses(run: &str) -> Vec<String> {
+        VacuousCover::in_output(run, SCOPE)
+            .into_iter()
+            .map(|cover| cover.status)
+            .collect()
+    }
+
+    #[test]
+    fn a_thread_line_that_is_neither_a_start_nor_a_result_fails_closed() {
+        let run = "Thread 0: Checking harness demo::proofs::a...
+Thread 0: Unwinding assertion failed
+Thread 0: 
+ ** 1 of 1 cover properties satisfied
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.
+";
+        assert_eq!(
+            statuses(run),
+            ["UNKNOWN LINE"],
+            "a new kind of thread line is a change of format, not noise"
+        );
+    }
+
+    #[test]
+    fn a_harness_that_never_prints_its_result_is_not_finished() {
+        let run = "Thread 0: Checking harness demo::proofs::a...
+Thread 1: Checking harness demo::proofs::b...
+Thread 1: 
+ ** 1 of 1 cover properties satisfied
+Complete - 2 successfully verified harnesses, 0 failures, 2 total.
+";
+        let found = VacuousCover::in_output(run, SCOPE);
+        assert_eq!(
+            found
+                .iter()
+                .map(|cover| (cover.harness.as_str(), cover.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("demo::proofs::a", "NOT FINISHED")],
+            "the harness of thread 0 started and its result never came"
+        );
+    }
+
+    #[test]
+    fn a_thread_that_starts_a_second_harness_before_the_first_prints_fails() {
+        let run = "Thread 0: Checking harness demo::proofs::a...
+Thread 0: Checking harness demo::proofs::b...
+Thread 0: 
+ ** 1 of 1 cover properties satisfied
+Complete - 2 successfully verified harnesses, 0 failures, 2 total.
+";
+        let found = VacuousCover::in_output(run, SCOPE);
+        assert_eq!(
+            found
+                .iter()
+                .map(|cover| (cover.harness.as_str(), cover.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("demo::proofs::a", "RESTARTED")],
+            "the first harness of the thread was displaced before its result"
+        );
+    }
+
+    /// A real run of one harness with `--jobs --output-format=terse`, captured from Kani 0.68.
+    #[test]
+    fn a_real_single_harness_terse_run_is_clean() {
+        assert_eq!(
+            statuses(include_str!("real_terse_single.txt")),
+            Vec::<String>::new(),
+            "a captured run of one harness reads clean"
+        );
+    }
+
+    #[test]
+    fn the_hint_of_a_finding_names_the_crate_and_its_feature() {
+        let run = "Thread 0: Checking harness demo::proofs::a...
+Thread 0: 
+ ** 1 of 2 cover properties satisfied
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.
+";
+        let found = VacuousCover::in_output(run, "-p demo --features native");
+        assert_eq!(
+            found.first().map(|cover| cover.description.as_str()),
+            Some(
+                "1 of 2 covers satisfied; run `cargo kani -p demo --features native --harness demo::proofs::a` to see which"
+            ),
+            "the hint can be run as it stands"
         );
     }
 }
