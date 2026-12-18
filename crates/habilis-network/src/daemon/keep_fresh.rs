@@ -322,10 +322,16 @@ impl HeldCopy {
                     return;
                 };
                 match write_again(&self.path, copy) {
-                    Ok(file) => {
+                    Ok(Some(file)) => {
                         tracing::info!(target: "habilis_network::lifecycle", path = %self.path.display(), "a file of the member key was gone, and the daemon made it again");
                         self.file = Some(file);
                         self.streak = Streak::Clear;
+                    }
+                    Ok(None) => {
+                        self.streak = Streak::Clear;
+                        if let Some(file) = open_kept(&self.path) {
+                            self.file = Some(file);
+                        }
                     }
                     Err(write_error) => self.streak.fail(
                         &self.path,
@@ -365,8 +371,9 @@ fn open_kept(path: &Path) -> Option<File> {
 /// Makes the file at `path` with the bytes of `copy`, private to this user, and gives it open. The bytes go into a
 /// temp file in the same folder first, which is synced, then linked to `path`: a reader of `path` sees the whole file
 /// or none, and a crash leaves no cut short key. The link refuses a file that another write put at `path` in the
-/// meantime, and that file stays. The folder is synced after, so the new name lasts a power loss.
-fn write_again(path: &Path, copy: &File) -> io::Result<File> {
+/// meantime: that file stays, and the result is `None`, because a newer file at the path is no failure. The folder
+/// is synced after, so the new name lasts a power loss.
+fn write_again(path: &Path, copy: &File) -> io::Result<Option<File>> {
     let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let mut reader = copy;
     reader.seek(SeekFrom::Start(0))?;
@@ -377,6 +384,12 @@ fn write_again(path: &Path, copy: &File) -> io::Result<File> {
     };
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temp: PathBuf = folder.join(format!(".{name}.restore-{}", process::id()));
+    // A run of this pid that ended between the create and the removal left the file, and the create needs the
+    // name. The pid names one live process, so no other writer uses the name now.
+    match fs::remove_file(&temp) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Ok(()) | Err(_) => {}
+    }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true).mode(0o600);
     let mut file = options.custom_flags(setup::no_link_flags()).open(&temp)?;
@@ -385,10 +398,16 @@ fn write_again(path: &Path, copy: &File) -> io::Result<File> {
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::hard_link(&temp, path));
     let removed: io::Result<()> = fs::remove_file(&temp);
-    linked?;
+    match linked {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return removed.map(|()| None);
+        }
+        Err(error) => return Err(error),
+        Ok(()) => {}
+    }
     removed?;
     File::open(folder)?.sync_all()?;
-    Ok(file)
+    Ok(Some(file))
 }
 
 /// The device and the inode of a file: two paths with one id name one file.
@@ -1111,6 +1130,69 @@ mod tests {
                 "the refresh took the socket path from the twin"
             );
         });
+    }
+
+    /// A private folder with the member key `nick.key` in it, and the open copy of the key that a run holds.
+    fn kept_key(tag: &str) -> (TempDir, PathBuf, File) {
+        let dir = socket_base(tag);
+        let key = dir.path().join("nick.key");
+        fs::write(&key, b"the bytes of the key").expect("a member key");
+        let copy = File::open(&key).expect("the copy of the key");
+        (dir, key, copy)
+    }
+
+    // A run that died between the create of its temp file and its removal left the temp file. A later run of the
+    // same pid writes the key again all the same.
+    #[test]
+    fn a_leftover_temp_file_of_an_earlier_restore_does_not_stop_the_write() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (dir, key, copy) = kept_key("kl");
+        let leftover = dir
+            .path()
+            .join(format!(".nick.key.restore-{}", process::id()));
+        fs::write(&leftover, b"half a key").expect("a leftover temp file");
+        fs::remove_file(&key).expect("the cleaner deletes the key");
+
+        let written = super::write_again(&key, &copy);
+
+        let bytes = fs::read(&key);
+        assert!(
+            matches!(written, Ok(Some(_))),
+            "the leftover temp file stopped the write: {written:?}"
+        );
+        assert_eq!(
+            bytes.expect("the key is back"),
+            b"the bytes of the key",
+            "the key holds the bytes of the copy"
+        );
+        assert!(!leftover.exists(), "the write leaves no temp file");
+    }
+
+    // Another write put a file at the path after the check that found none: that file is the newer one, and the
+    // write is no failure.
+    #[test]
+    fn a_file_that_took_the_path_first_is_no_failure_of_the_write() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (dir, key, copy) = kept_key("ka");
+        fs::remove_file(&key).expect("the cleaner deletes the key");
+        fs::write(&key, b"a newer key").expect("another write makes the key");
+
+        let written = super::write_again(&key, &copy);
+
+        let bytes = fs::read(&key);
+        let leftover = dir
+            .path()
+            .join(format!(".nick.key.restore-{}", process::id()));
+        assert!(
+            matches!(written, Ok(None)),
+            "a file that took the path first was taken for a failure: {written:?}"
+        );
+        assert_eq!(
+            bytes.expect("the newer key"),
+            b"a newer key",
+            "the write keeps the newer file"
+        );
+        assert!(!leftover.exists(), "the write leaves no temp file");
     }
 
     async fn hold_listener(listener: Listener) {
