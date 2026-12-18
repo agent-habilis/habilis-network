@@ -6,6 +6,7 @@ use super::slot_map::{self, SlotFill, SlotMap};
 use super::{RepairTicket, ShardIngest};
 
 use std::collections::{BTreeMap, HashMap};
+use std::iter;
 
 use crate::messages::{Authored, Verified};
 use crate::{AuthorKey, Message, MessageBody, MessageId, MessageKind, ShardGroup};
@@ -51,7 +52,7 @@ pub(super) struct PartialGroup {
     kind: MessageKind,
     slots: BTreeMap<u32, String>,
     header: Option<Verified>,
-    bytes: usize,
+    pub(super) bytes: usize,
     /// Last **progress** (a new slot filled) — duplicates don't refresh it,
     /// so resends can't keepalive a dead group past the idle TTL.
     last_seen: Instant,
@@ -239,18 +240,24 @@ impl ReassemblyStore {
         }
     }
 
-    /// The groups of `author` other than `except` with the bytes each is charged, the least recently touched first.
-    fn stalest_first(&self, author: &AuthorKey, except: &GroupKey) -> Vec<(GroupKey, usize)> {
-        let mut groups: Vec<(&GroupKey, &PartialGroup)> = self
-            .groups
-            .iter()
-            .filter(|(key, _)| key.0 == *author && *key != except)
-            .collect();
-        groups.sort_by_key(|(_, group)| group.last_seen);
-        groups
-            .into_iter()
-            .map(|(key, group)| (key.clone(), group.bytes))
-            .collect()
+    /// The groups of `author` other than `except` with the bytes each is charged, the least recently touched first,
+    /// one at a time: each step scans for the stalest group not yielded yet, so a breach that evicts `k` groups
+    /// allocates for `k` keys and a shard that breaches nothing never runs it.
+    fn stalest_first<'store>(
+        &'store self,
+        author: &'store AuthorKey,
+        except: &'store GroupKey,
+    ) -> impl Iterator<Item = (GroupKey, usize)> + 'store {
+        let mut yielded: Vec<GroupKey> = Vec::new();
+        iter::from_fn(move || {
+            let candidates = self
+                .groups
+                .iter()
+                .filter(|(key, _)| key.0 == *author && *key != except && !yielded.contains(key));
+            let (key, group) = candidates.min_by_key(|(_, group)| group.last_seen)?;
+            yielded.push(key.clone());
+            Some((key.clone(), group.bytes))
+        })
     }
 
     /// The partial groups that the store holds, and the bytes that they are charged.

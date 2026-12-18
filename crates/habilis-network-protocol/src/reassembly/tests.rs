@@ -1,6 +1,7 @@
 //! Tests of the multipart reassembly.
 
 use habilis_network_util::clock::Instant;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use super::{ReassemblyStore, ShardIngest};
@@ -45,6 +46,73 @@ fn shard_msg(body: &str, name: &str, shard: Shard) -> Verified {
 
 fn ingest(store: &mut ReassemblyStore, message: &Verified, now: Instant) -> ShardIngest {
     store.ingest(message, now)
+}
+
+/// The ledger of the store is what its groups are charged: for every author the bytes in the ledger are the sum
+/// of the bytes of that author's groups, and the total is the sum of all of them.
+fn assert_ledger_matches_groups(store: &ReassemblyStore) {
+    let sum_of = |bytes: &HashMap<AuthorKey, usize>| {
+        let total: usize = bytes.values().sum();
+        total
+    };
+    let mut by_author: HashMap<AuthorKey, usize> = HashMap::new();
+    for ((author, _), group) in &store.groups {
+        *by_author.entry(*author).or_default() += group.bytes;
+    }
+    assert_eq!(
+        store.ledger.authors, by_author,
+        "the ledger holds, for each author, what the groups of that author are charged"
+    );
+    assert_eq!(
+        store.ledger.total,
+        sum_of(&by_author),
+        "the ledger total is what all the groups are charged"
+    );
+}
+
+/// Every path that charges or releases bytes keeps the ledger equal to the groups: a shard that buffers, a group
+/// that completes, a group that goes stale, and a group that a repeated shard leaves as it was.
+#[test]
+fn the_ledger_matches_the_groups_through_buffering_completion_and_the_stale_sweep() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let shard = |name: &str, uuid: &str, index: u32| {
+        shard_msg(
+            "part",
+            name,
+            Shard {
+                group: group(uuid),
+                index,
+                total: 2,
+            },
+        )
+    };
+    let one = "00000000-0000-4000-8000-000000000001";
+    let two = "00000000-0000-4000-8000-000000000002";
+
+    ingest(&mut store, &shard("a", one, 0), start);
+    ingest(&mut store, &shard("b", two, 0), start);
+    assert_ledger_matches_groups(&store);
+    ingest(&mut store, &shard("a", one, 0), start);
+    assert_ledger_matches_groups(&store);
+
+    assert!(
+        matches!(
+            ingest(&mut store, &shard("a", one, 1), start),
+            ShardIngest::Complete(_)
+        ),
+        "the second shard completes the group"
+    );
+    assert_ledger_matches_groups(&store);
+
+    assert_eq!(
+        store.sweep_stale(start + REASSEMBLY_STALE + Duration::from_secs(1)),
+        1,
+        "the group of b is stale"
+    );
+    assert_ledger_matches_groups(&store);
+    assert_eq!(store.size(), (0, 0), "nothing is held or charged");
 }
 
 #[test]
@@ -405,6 +473,7 @@ fn author_budget_evicts_the_stalest_group() {
         store.groups.contains_key(&(author_of("a"), newcomer)),
         "the newcomer group is kept after the author budget eviction"
     );
+    assert_ledger_matches_groups(&store);
 }
 
 /// A shard that the total budget refuses changes nothing: the author's stalest group, which the author budget
@@ -471,6 +540,7 @@ fn a_shard_the_total_budget_refuses_evicts_no_group() {
         "a refused shard evicted the stalest group of its author"
     );
     assert_eq!(store.size(), before, "a refused shard changes nothing");
+    assert_ledger_matches_groups(&store);
 }
 
 #[test]

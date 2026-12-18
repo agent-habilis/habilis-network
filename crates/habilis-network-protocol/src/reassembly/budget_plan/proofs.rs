@@ -67,6 +67,10 @@ fn a_shard_is_admitted_only_when_both_budgets_hold_after_the_evictions() {
                 "admitted after evicting the stalest group"
             );
             kani::cover!(evict.len() == 2, "admitted after evicting two groups");
+            kani::cover!(
+                evict.len() == 3,
+                "admitted after evicting every other group of the author"
+            );
         }
         BudgetPlan::RefuseAuthor => {
             let every_other_group = sizes[0] + sizes[1] + sizes[2];
