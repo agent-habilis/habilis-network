@@ -126,6 +126,13 @@ fn a_link_gap_has_no_270_second_cycle() {
     let key = state.name_key("swift-cedar");
     state.peers.insert(key);
     state.surfaced.insert(key);
+    // The endpoint is the peer's, as its `PeerInfo` binds it: the sweep keeps the known endpoint
+    // of a quiet peer.
+    state.bind_peer_endpoint(
+        key,
+        nick("swift-cedar"),
+        iroh::EndpointAddr::new(endpoint_id(1)),
+    );
 
     // t0 + 95 s: the first sweep after the alive timeout evicts the peer.
     state.last_seen.insert(

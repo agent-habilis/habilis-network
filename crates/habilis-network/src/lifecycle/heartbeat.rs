@@ -10,6 +10,7 @@ use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::protocol::{AuthorKey, MeshId, Message, Nickname, UnixSecs};
 use crate::util::clock::Instant;
 use iroh::EndpointId;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::util::tuning::{ALIVE_INTERVAL, alive_timeout};
@@ -217,14 +218,6 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
         .filter(|key| state.quiet_silence(key, now) > Some(QUIET_TTL));
     let gone: Vec<AuthorKey> = too_old.copied().collect();
     for key in gone {
-        // A peer that is gone for good is not re-dialed when this node loses its links
-        // (`rebridge_known`, the resubscribe): its endpoint leaves the known endpoints, unless a
-        // link to it is live again. Its dial hint stays for its return (habilis-network#69).
-        if let Some(address) = state.address_of(&key)
-            && !state.linked_endpoints.contains(&address.id)
-        {
-            state.known_endpoints.remove(&address.id);
-        }
         state.quiet.remove(&key);
         state.quiet_since.remove(&key);
         state.clock_evidence.quiet_aged.remove(&key);
@@ -253,8 +246,35 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
     state.rebind_refused_endpoints();
     prune_per_key_state(state);
     prune_dial_hints(state);
+    prune_known_endpoints(state);
     #[cfg(feature = "multihop")]
     state.parked_link_states.expire(now);
+}
+
+/// The known endpoints follow the roster. `rebridge_known` and the resubscribe dial them when this
+/// node has no link, so an endpoint stays only while it is linked or a peer or a quiet key uses it.
+/// A peer that ended without a goodbye is quiet for the quiet TTL and then lapses: from then on its
+/// endpoint is not dialed (habilis-network#69). The same holds for a ghost, which is never quiet, a
+/// key that the quiet cap pushed out, and an endpoint that a late `PeerInfo` of a gone key put back.
+/// A lapsed key keeps its dial hint for its return. The cost: a node with no link for more than the
+/// quiet TTL comes back only through the rendezvous.
+fn prune_known_endpoints(state: &mut EventLoopState) {
+    let used: HashSet<EndpointId> = state
+        .peers
+        .iter()
+        .chain(state.quiet.iter())
+        .filter_map(|key| state.address_of(key))
+        .map(|address| address.id)
+        .collect();
+    let linked = &state.linked_endpoints;
+    let unused = state
+        .known_endpoints
+        .iter()
+        .filter(|endpoint| !linked.contains(*endpoint) && !used.contains(*endpoint));
+    let gone: Vec<EndpointId> = unused.copied().collect();
+    for endpoint in gone {
+        state.known_endpoints.remove(&endpoint);
+    }
 }
 
 /// The per-key state follows the roster: a key that is neither a peer nor quiet drops it.
@@ -884,6 +904,63 @@ mod tests {
         assert!(
             state.known_endpoints.contains(&away) && dialed.contains(&away),
             "a peer quiet for a minute is still dialed"
+        );
+    }
+
+    /// The known endpoints follow the roster at each sweep, not only when a key lapses: an endpoint
+    /// that no peer or quiet key uses goes (a ghost is never quiet, and a late `PeerInfo` of a gone
+    /// key puts its endpoint back), and an endpoint stays while it is linked or a live key uses it.
+    /// A lapsed key that comes back is a peer, and it is dialed again.
+    #[test]
+    fn the_known_endpoints_follow_the_roster_and_a_returned_key_is_dialed_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let endpoint = |byte: u8| iroh::SecretKey::from_bytes(&[byte; 32]).public();
+        let (linked, ghost, shared, returned) =
+            (endpoint(11), endpoint(12), endpoint(13), endpoint(14));
+        for (name, address) in [
+            ("linked-gone", linked),
+            ("old-key", shared),
+            ("came-back", returned),
+        ] {
+            state.name_key(name);
+            state.bind_peer_endpoint(test_key(name), nick(name), iroh::EndpointAddr::new(address));
+            state.clock_evidence.lapsed_quiet.insert(test_key(name));
+        }
+        state.peer_for_test("new-key");
+        state.bind_peer_endpoint(
+            test_key("new-key"),
+            nick("new-key"),
+            iroh::EndpointAddr::new(shared),
+        );
+        state.peers.insert(test_key("came-back"));
+        state.linked_endpoints.insert(linked);
+        for address in [linked, ghost, shared, returned] {
+            state.known_endpoints.insert(address);
+        }
+
+        tick_sweep(&mut state, &SilentSink);
+
+        assert!(
+            state.known_endpoints.contains(&linked),
+            "a linked endpoint stays"
+        );
+        assert!(
+            !state.known_endpoints.contains(&ghost),
+            "an endpoint that no key uses goes"
+        );
+        assert!(
+            state.known_endpoints.contains(&shared),
+            "an endpoint that a live key uses stays, though a lapsed key used it too"
+        );
+        let dialed: Vec<iroh::EndpointId> = state
+            .member_addresses()
+            .iter()
+            .map(|address| address.id)
+            .collect();
+        assert!(
+            state.known_endpoints.contains(&returned) && dialed.contains(&returned),
+            "a lapsed key that came back is a peer and is dialed: {dialed:?}"
         );
     }
 
