@@ -56,11 +56,19 @@ pub(super) fn fill_slot<Slots: SlotMap>(
         return SlotFill::Duplicate;
     }
     slots.put(index, body);
-    if slots.filled() as u64 == u64::from(total) {
+    if u64::try_from(slots.filled()) == Ok(u64::from(total)) {
         SlotFill::Complete
     } else {
         SlotFill::Buffered
     }
+}
+
+/// The indexes below `total` that no slot holds, lowest first, and at most `cap` of them: the shards that a repair asks the author for.
+pub(super) fn missing_indexes<Slots: SlotMap>(slots: &Slots, total: u32, cap: usize) -> Vec<u32> {
+    (0..total)
+        .filter(|index| !slots.has(*index))
+        .take(cap)
+        .collect()
 }
 
 #[cfg(kani)]

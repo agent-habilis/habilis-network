@@ -22,6 +22,8 @@ path = "src/lib.rs"
 [dependencies]
 iroh.workspace = true
 habilis-network-iroh-transport-util = { path = "../habilis-network-iroh-transport-util" }
+# The `Table` seam, so that a proof runs a bounded table on an array. The portable half only.
+habilis-network-util = { path = "../habilis-network-util", default-features = false }
 # `CustomAddr` is not re-exported through `iroh`; name it from iroh-base
 # directly. A consumer that patches `iroh` to a fork must patch `iroh-base` to
 # the same repo and rev, or the graph carries two `iroh_base` versions and the

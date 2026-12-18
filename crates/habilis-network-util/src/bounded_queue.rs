@@ -91,6 +91,45 @@ mod proofs;
 mod tests {
     use super::BoundedQueue;
 
+    /// Every sequence of eight pushes and takes on queues of one to three: a take gives exactly the pushes that were stored since the last take,
+    /// oldest first, and leaves the whole capacity free; a push that does not fit is the one refused. Kani cannot
+    /// hold the `VecDeque` that `take` swaps out within any reasonable time, so the interleavings are walked here.
+    #[test]
+    fn a_take_gives_the_stored_pushes_in_order_and_frees_the_whole_capacity() {
+        for capacity in 1..=3usize {
+            for sequence in 0..256u32 {
+                let mut queue: BoundedQueue<u8> = BoundedQueue::new(capacity);
+                let mut expected: Vec<u8> = Vec::new();
+                for step in 0..8u8 {
+                    if sequence & (1 << step) != 0 {
+                        let stored = queue.push(step);
+                        assert_eq!(
+                            stored,
+                            expected.len() < capacity,
+                            "stored exactly while there is room"
+                        );
+                        if stored {
+                            expected.push(step);
+                        }
+                    } else {
+                        let taken: Vec<u8> = queue.take().into_iter().collect();
+                        assert_eq!(
+                            taken, expected,
+                            "a take gives the stored pushes, oldest first"
+                        );
+                        assert_eq!(queue.remaining(), capacity, "and frees the whole capacity");
+                        expected.clear();
+                    }
+                    assert_eq!(
+                        queue.len(),
+                        expected.len(),
+                        "the queue holds what was stored since the last take"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn push_rejects_newest_when_full() {
         let _guard = ::habilis_network_test_tracing::init();

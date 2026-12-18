@@ -56,6 +56,17 @@ fn an_arrival_needs_a_new_peer_and_a_held_back_return_reads_as_a_return() {
             "a peer whose return was held back reads as returned when a frame shows it"
         );
     }
+    if input.entry == Entry::Returned {
+        assert_eq!(
+            step,
+            if input.shown {
+                Surfacing::Return
+            } else {
+                Surfacing::HoldBack
+            },
+            "a return is shown when the peer is shown, and held back when it is not"
+        );
+    }
     if input.entry == Entry::Stale {
         assert_eq!(step, Surfacing::Nothing, "a stale frame shows nothing");
     }

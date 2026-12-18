@@ -34,8 +34,9 @@ use serde_json::{Map, Value, json};
 use crate::chunk_pointer::{CHUNKS_KEY, ChunkPointer};
 use crate::pending_slices::{Held, NodePending};
 use crate::slice_value::SliceValue;
-use crate::value_caps::ValueCaps;
+use crate::value_caps::{ValueCaps, ValueSize};
 use crate::{structure, wire};
+use habilis_network_util::moment::Moment;
 
 /// The default time a key stays gone, after a signed goodbye or a replaced run. It must cover
 /// `QUIET_TTL` plus `ALIVE_TIMEOUT`: a peer that missed the goodbye keeps the old slice until it
@@ -408,6 +409,8 @@ pub struct LocalDraft {
     body: MessageBody,
     /// The whole value of a draft that names a chunked value, which the commit keeps with the slice.
     resolved: Option<Value>,
+    /// Whether the draft took a token, which a commit that fails gives back: a leave takes none.
+    paid: bool,
 }
 
 impl LocalDraft {
@@ -711,7 +714,10 @@ impl SliceStore {
         if body.value.get(CHUNKS_KEY).is_none() {
             // A frame fits MAX_MESSAGE_SIZE bytes, which hold fewer units than the unit cap (`MESSAGE_UNITS_BELOW_CAP`),
             // so an inline value is checked by its bytes alone.
-            self.value_caps().verdict(body.value.to_string().len(), 0)?;
+            self.value_caps().verdict(ValueSize {
+                bytes: body.value.to_string().len(),
+                units: 0,
+            })?;
             return Ok((body.version, SliceValue::Inline(body.value)));
         }
         if body
@@ -738,12 +744,15 @@ impl SliceStore {
     fn check_pointer(&self, pointer: ChunkPointer) -> Result<(), SliceError> {
         let bytes = usize::try_from(pointer.size()).unwrap_or(usize::MAX);
         let units = usize::try_from(pointer.units()).unwrap_or(usize::MAX);
-        self.value_caps().verdict(bytes, units)
+        self.value_caps().verdict(ValueSize { bytes, units })
     }
 
     /// The caps of one value, in bytes and in structure units, which a writer and a receiver both apply.
     fn value_caps(&self) -> ValueCaps {
-        ValueCaps::new(self.limits.max_value_bytes, tuning::SLICE_VALUE_UNITS_MAX)
+        ValueCaps {
+            max_bytes: self.limits.max_value_bytes,
+            max_units: tuning::SLICE_VALUE_UNITS_MAX,
+        }
     }
 
     /// Holds a frame of an author that is not in the roster yet, until [`SliceStore::take_pending`]
@@ -908,6 +917,7 @@ impl SliceStore {
             version,
             body,
             resolved: Some(Value::Object(value)),
+            paid: true,
         })
     }
 
@@ -974,9 +984,9 @@ impl SliceStore {
         frame: &Verified,
         now: Instant,
     ) -> Result<(), SliceError> {
-        let key = draft.key;
+        let (key, paid) = (draft.key, draft.paid);
         let result = self.commit_draft(draft, frame, now);
-        if result.is_err() {
+        if paid && result.is_err() {
             // The draft paid a token for a write that did not happen.
             self.refund_token(&key);
         }
@@ -996,6 +1006,7 @@ impl SliceStore {
             version,
             body,
             resolved,
+            paid: _,
         } = draft;
         if channel != self.channel || frame.key() != key || frame.body.as_str() != body.as_str() {
             return Err(SliceError::DraftMismatch);
@@ -1042,12 +1053,12 @@ impl SliceStore {
     /// ```
     pub fn expire(&mut self, now: Instant) {
         let ttl = self.limits.tombstone_ttl;
-        let expired: Vec<AuthorKey> = self
+        let tombstones = self
             .slices
             .iter()
-            .filter(|(_, slice)| {
-                slice.value.is_tombstone() && now.saturating_duration_since(slice.since) >= ttl
-            })
+            .filter(|(_, slice)| slice.value.is_tombstone());
+        let expired: Vec<AuthorKey> = tombstones
+            .filter(|(_, slice)| is_due(now, slice.since, ttl))
             .map(|(key, _)| *key)
             .collect();
         for key in expired {
@@ -1055,15 +1066,11 @@ impl SliceStore {
             self.buckets.remove(&key);
             self.keep_gone(key, now);
         }
-        let gone_ttl = self.limits.gone_ttl;
-        while self
-            .gone
-            .front()
-            .is_some_and(|(_, left)| now.saturating_duration_since(*left) >= gone_ttl)
-        {
-            self.gone.pop_front();
-        }
+        expire_gone(&mut self.gone, now, self.limits.gone_ttl);
         self.pending.expire(now);
+        let (interval, burst) = (self.limits.write_interval, self.receive_burst());
+        self.buckets
+            .retain(|_, bucket| !is_refilled(bucket, now, interval, burst));
     }
 
     /// Drops the slice and the bucket of `key`, and puts the key in the gone set.
@@ -1134,7 +1141,6 @@ impl SliceStore {
     /// assert!(store.view().is_empty());
     /// ```
     pub fn park(&mut self, key: &AuthorKey, now: Instant) {
-        self.buckets.remove(key);
         if let Some(slice) = self.slices.remove(key) {
             self.hold_pending(&slice.frame, slice.version, now);
         }
@@ -1288,6 +1294,7 @@ impl SliceStore {
             version,
             body,
             resolved: None,
+            paid: spend,
         })
     }
 
@@ -1301,7 +1308,10 @@ impl SliceStore {
     ) -> Result<(u64, MessageBody, usize), SliceError> {
         let encoded = value.to_string();
         let units = structure::structure_units(encoded.as_bytes());
-        self.value_caps().verdict(encoded.len(), units)?;
+        self.value_caps().verdict(ValueSize {
+            bytes: encoded.len(),
+            units,
+        })?;
         if value.get(CHUNKS_KEY).is_some() {
             return Err(SliceError::Reserved);
         }
@@ -1558,6 +1568,24 @@ fn admit(judged: Judged, room: Room, live: bool) -> Admit {
     }
 }
 
+/// Whether something that began at `since` has lasted `ttl` or longer at `now`: a tombstone that gives up its place, a key
+/// that leaves the gone set.
+fn is_due<Stamp: Moment>(now: Stamp, since: Stamp, ttl: Duration) -> bool {
+    now.since(since) >= ttl
+}
+
+/// Drops the keys of the gone set `gone` that have lasted `ttl` at `now`, from the front. The set is ordered by the time that
+/// a key was kept (`keep_in` appends at the end), so the front is the oldest and the first key that is not due ends the
+/// sweep: no key behind it is older.
+fn expire_gone<Name, Stamp: Moment>(gone: &mut VecDeque<(Name, Stamp)>, now: Stamp, ttl: Duration) {
+    while gone
+        .front()
+        .is_some_and(|(_, left)| is_due(now, *left, ttl))
+    {
+        gone.pop_front();
+    }
+}
+
 /// Puts `key` at the end of the gone set `gone`, which holds at most `cap` keys, oldest first: a key
 /// that is already there moves to the end and takes one entry, and the oldest keys go when the set is
 /// past the cap. A cap of zero keeps nothing.
@@ -1572,6 +1600,13 @@ fn keep_in<Name: PartialEq, Stamp>(
     while gone.len() > cap {
         gone.pop_front();
     }
+}
+
+/// Whether `bucket` has earned its way back to `burst` tokens by `now`: it is then the same as no bucket, so the store can drop it.
+fn is_refilled(bucket: &Bucket, now: Instant, interval: Duration, burst: u32) -> bool {
+    let elapsed = now.saturating_duration_since(bucket.refilled);
+    let earned = elapsed.as_nanos() / interval.as_nanos().max(1);
+    bucket.tokens.saturating_add(tokens_added(earned, burst)) >= burst
 }
 
 /// The tokens that a bucket of `burst` earns when `earned` write intervals have passed: no more than
@@ -3199,20 +3234,57 @@ mod tests {
         );
     }
 
-    /// A parked key that never returns leaves nothing but its pending frame, which expires: a bucket kept for it would
-    /// outlive the pending set, and a flood of keys that join and lose their nickname would grow the buckets without bound.
+    /// A key that is parked and returns has the tokens that it had, with what it earned since: the bucket stays with the
+    /// pending frame, so a key that can lose and regain its nickname does not get a full burst for each cycle.
     #[test]
-    fn park_removes_the_bucket_with_the_slice() {
-        let mut store = store();
+    fn a_parked_key_that_returns_has_the_tokens_it_had() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(3600), 256, 1);
+        let mut store = small_store(limits);
+        let now = Instant::now();
+        // The receive burst is twice the send burst: two live versions spend it.
+        for version in 1..=2 {
+            assert_eq!(
+                store.ingest(&frame(key(1), version, json!({})), true, now),
+                SliceIngest::Applied,
+                "the burst of arrivals is spent by two versions"
+            );
+        }
+        store.park(&key(1), now);
+        let waiting = store
+            .take_pending(&key(1), now)
+            .expect("the slice of a parked key waits for its return");
+        assert_eq!(
+            store.ingest(&waiting, true, now),
+            SliceIngest::Refused(SliceError::RateLimited),
+            "a key that returns has the tokens it had, and none are left"
+        );
+    }
+
+    /// A bucket that has refilled is the same as no bucket, so it is dropped when the store expires: a parked key that never returns
+    /// leaves nothing behind, and a flood of keys that join and lose their nickname does not grow the buckets for ever.
+    #[test]
+    fn a_bucket_that_has_refilled_is_dropped_at_the_expiry() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(60), 256, 1);
+        let mut store = small_store(limits);
         let now = Instant::now();
         store.ingest(&frame(key(1), 1, json!({})), true, now);
-        assert_eq!(store.bucket_count(), 1, "a live write must keep a bucket");
         store.park(&key(1), now);
-        assert_eq!(store.authors(), 0, "park must remove the slice");
-        assert_eq!(store.bucket_count(), 0, "park must remove the bucket");
-        assert!(
-            store.take_pending(&key(1), now).is_some(),
-            "the slice of a parked key waits for its return"
+        assert_eq!(
+            store.bucket_count(),
+            1,
+            "a parked key keeps its bucket while it has not refilled"
+        );
+        store.expire(now + Duration::from_secs(30));
+        assert_eq!(
+            store.bucket_count(),
+            1,
+            "half an interval earns no token, so the bucket is not full"
+        );
+        store.expire(now + Duration::from_secs(60));
+        assert_eq!(
+            store.bucket_count(),
+            0,
+            "a bucket that has refilled to its burst is dropped"
         );
     }
 
@@ -4199,6 +4271,47 @@ mod tests {
         assert!(
             store.prepare_local(&key(1), Map::new(), now).is_ok(),
             "a refused commit must refund the only token"
+        );
+    }
+
+    /// The token that a commit gives back is the one that its draft took: a leave draft takes none, so a leave that fails to commit
+    /// adds nothing, and the author cannot gain a write by failing leaves.
+    #[test]
+    fn a_failed_leave_commit_gives_back_no_token() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(3600), 256, 3);
+        let mut store = SliceStore::new(Channel::Meta, limits, 0);
+        let now = Instant::now();
+        let first = store
+            .prepare_local(&key(1), Map::new(), now)
+            .expect("the first write takes a token");
+        let first_frame = frame_of(&first, key(1));
+        store
+            .commit_local(first, &first_frame, now)
+            .expect("it commits");
+        let leave = store
+            .prepare_leave(&key(1), now)
+            .expect("a leave takes no token");
+        let second = store
+            .prepare_local(&key(1), object(json!({"a": 1})), now)
+            .expect("the second write takes a token");
+        let signed = frame_of(&second, key(1));
+        store
+            .commit_local(second, &signed, now)
+            .expect("it commits");
+        let leave_frame = frame_of(&leave, key(1));
+        assert_eq!(
+            store.commit_local(leave, &leave_frame, now),
+            Err(SliceError::StaleDraft),
+            "the slice moved on, so the leave is stale"
+        );
+
+        let mut writes = 0;
+        while store.prepare_local(&key(1), Map::new(), now).is_ok() {
+            writes += 1;
+        }
+        assert_eq!(
+            writes, 1,
+            "two writes took two of three tokens, so one is left, whatever the leave did"
         );
     }
 

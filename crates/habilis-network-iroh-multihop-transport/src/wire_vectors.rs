@@ -10,7 +10,7 @@ use iroh::SecretKey;
 use iroh_base::EndpointAddr;
 
 use crate::app_id::AppId;
-use crate::cell::{Cell, FrameLenError, MAX_CELL_BYTES, frame_len, frame_prefix};
+use crate::cell::{Cell, FrameTooLong, MAX_CELL_BYTES, frame_len, frame_prefix};
 use crate::destination::Destination;
 use crate::link_metric::LinkMetric;
 use crate::topology::{LINK_VECTOR_DOMAIN, LinkVector, signing_bytes};
@@ -159,13 +159,13 @@ fn a_prefix_past_the_bound_is_refused_both_ways() {
     let announced = u32::from_be_bytes(prefix);
     assert_eq!(
         frame_len(prefix),
-        Err(FrameLenError::TooLong(announced)),
+        Err(FrameTooLong(announced)),
         "a reader refuses it"
     );
     let len = usize::try_from(announced).expect("fits on this target");
     assert_eq!(
         frame_prefix(len),
-        Err(FrameLenError::TooLong(announced)),
+        Err(FrameTooLong(announced)),
         "a writer will not make it"
     );
 }

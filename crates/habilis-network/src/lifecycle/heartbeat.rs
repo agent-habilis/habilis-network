@@ -3,6 +3,7 @@
 //! lifecycle subsystem (it drives `peer_timeout` / the roster).
 
 use crate::daemon::state::RendezvousFlag;
+use crate::lifecycle::suspend_ledger::Gap;
 use crate::transport::MeshSender;
 
 use crate::daemon::state::EventLoopState;
@@ -69,15 +70,13 @@ pub(crate) fn forgive_stall(state: &mut EventLoopState, gap: Duration) {
 /// of the wall clock) notes the stretch. It ages nothing yet: a suspend and a forward step look the
 /// same on this host, and a step must not remove a quiet peer early. A live peer vouches for the
 /// stretch (see [`confirm_suspend`]); until then, and for one alive timeout, it waits. A gap of one
-/// alive timeout or less is clock noise and is not noted.
+/// alive timeout or less is clock noise and is not noted (the ledger judges it).
 pub(crate) fn note_suspend(state: &mut EventLoopState, missed: Duration) {
-    if missed <= alive_timeout() {
-        return;
-    }
+    let window = alive_timeout();
     state
         .clock_evidence
         .suspends
-        .note(Instant::now(), missed, alive_timeout());
+        .note(Instant::now(), Gap { missed, window });
 }
 
 /// A live frame stamped within one alive timeout of our wall clock shows that our clock agrees with

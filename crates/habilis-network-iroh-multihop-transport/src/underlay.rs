@@ -219,15 +219,13 @@ impl RelayGate {
     /// `admits`, with the paths of the connection read by `read_paths`, which runs only when
     /// the last reading is old.
     fn admits_paths(&mut self, read_paths: impl FnOnce() -> Vec<(TransportAddr, bool)>) -> bool {
-        let age = self
-            .reading
-            .as_ref()
-            .map(|(at, _)| Instant::now().duration_since(*at));
+        let now = Instant::now();
+        let age = self.reading.as_ref().map(|(at, _)| now.duration_since(*at));
         let step = Reading::of(self.allow_relay, age, PATH_RECHECK);
         match step {
             Reading::NotNeeded => return true,
             Reading::Reuse => {}
-            Reading::Reread => self.reading = Some((Instant::now(), read_paths())),
+            Reading::Reread => self.reading = Some((now, read_paths())),
         }
         let paths = self
             .reading
@@ -812,6 +810,44 @@ mod tests {
         learn_vector_at(forwarder, node, topology::wall_clock_ms(), address, links);
     }
 
+    /// A node of a mesh of a test: its seed, its underlay address, and the links that it names.
+    type Member = (u8, EndpointAddr, Vec<(AppId, u32)>);
+
+    /// Feed the topology with a mesh whose members name each other. `members` are `(seed, address, links)`; a link
+    /// that one member names and the other does not gets its other end at the same cost, because a link is an edge
+    /// only when both ends name it. A link to a node that has no vector here stays one-way, and is no edge.
+    fn learn_mesh(forwarder: &Forwarder, members: &[Member]) {
+        learn_mesh_at(forwarder, topology::wall_clock_ms(), members);
+    }
+
+    /// [`learn_mesh`] with the `seq` of the vectors: a newer one replaces the older.
+    fn learn_mesh_at(forwarder: &Forwarder, seq: u64, members: &[Member]) {
+        let ids: Vec<AppId> = members
+            .iter()
+            .map(|member| stranger(member.0).app_id)
+            .collect();
+        let mut links: Vec<Vec<(AppId, u32)>> =
+            members.iter().map(|member| member.2.clone()).collect();
+        let mut claims: Vec<(usize, AppId, u32)> = Vec::new();
+        let outs = links.iter().enumerate();
+        for (from, out) in outs {
+            for (to, cost) in out {
+                claims.push((from, *to, *cost));
+            }
+        }
+        for (from, to, cost) in claims {
+            if let Some(at) = ids.iter().position(|id| *id == to)
+                && !links[at].iter().any(|(named, _)| *named == ids[from])
+            {
+                links[at].push((ids[from], cost));
+            }
+        }
+        let paired = members.iter().zip(&links);
+        for ((seed, address, _), out) in paired {
+            learn_vector_at(forwarder, *seed, seq, address, out);
+        }
+    }
+
     /// [`learn_vector`] with the `seq` of the vector: a newer one replaces the older.
     fn learn_vector_at(
         forwarder: &Forwarder,
@@ -973,20 +1009,14 @@ mod tests {
                 UnderlayId::new(underlay_of(3).id),
             );
             let now = topology::wall_clock_ms();
-            learn_vector_at(
+            learn_mesh_at(
                 &forwarder,
-                99,
                 now,
-                &forwarder.underlay.addr(),
-                &[(destination.app_id, 1)],
-            );
-            learn_vector_at(&forwarder, 2, now, &underlay_of(2), &[]);
-            learn_vector_at(
-                &forwarder,
-                3,
-                now,
-                &underlay_of(3),
-                &[(destination.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(destination.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
 
             forwarder.handle_cell(
@@ -1001,13 +1031,14 @@ mod tests {
                 assert!(!has_writer(&forwarder, helper_key), "and not to H");
             }
 
-            // The node drops D from its own links. H still holds D.
-            learn_vector_at(
+            // The node drops D from its own links. H still holds D, and names the node back.
+            learn_mesh_at(
                 &forwarder,
-                99,
                 now + 1,
-                &forwarder.underlay.addr(),
-                &[(helper.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(helper.app_id, 1)]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
             forwarder.handle_cell(
                 cell(destination.app_id, source.app_id, MAX_CELL_HOPS),
@@ -1032,14 +1063,18 @@ mod tests {
                 UnderlayId::new(underlay_of(2).id),
                 UnderlayId::new(underlay_of(3).id),
             );
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(destination.app_id, 1), (helper.app_id, 5)],
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(destination.app_id, 1), (helper.app_id, 5)],
+                    ),
+                    (2, underlay_of(2), vec![]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
-            learn_vector(&forwarder, 2, &underlay_of(2), &[]);
-            learn_vector(&forwarder, 3, &underlay_of(3), &[(destination.app_id, 1)]);
             forwarder.hold_hop_for_test(destination_key, destination.app_id);
 
             forwarder.handle_cell(
@@ -1080,11 +1115,18 @@ mod tests {
                     node.underlay_addr.clone(),
                     vec![(next.hop.app_id, 1)],
                 );
+                // the next one names the link back, and the destination, which names the next one back
                 let theirs = LinkVector::signed(
                     &next.app_secret,
                     topology::wall_clock_ms(),
                     next.underlay_addr.clone(),
-                    vec![(destination, 1)],
+                    vec![(destination, 1), (node.hop.app_id, 1)],
+                );
+                let beyond = LinkVector::signed(
+                    &SecretKey::from_bytes(&[50; 32]),
+                    topology::wall_clock_ms(),
+                    underlay_of(50),
+                    vec![(next.hop.app_id, 1)],
                 );
                 let mut topology = node
                     .forwarder
@@ -1093,6 +1135,7 @@ mod tests {
                     .expect("topology lock poisoned");
                 topology.ingest(own);
                 topology.ingest(theirs);
+                topology.ingest(beyond);
             }
 
             assert_eq!(
@@ -1205,12 +1248,13 @@ mod tests {
             let (forwarder, app, mut received) = forwarder().await;
             let (upstream, destination) = (stranger(1), stranger(2));
             // This node links to its upstream, and the upstream alone reaches the destination.
-            learn_vector(&forwarder, 1, &underlay_of(1), &[(destination.app_id, 1)]);
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(upstream.app_id, 1)],
+                &[
+                    (1, underlay_of(1), vec![(destination.app_id, 1)]),
+                    (99, forwarder.underlay.addr(), vec![(upstream.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                ],
             );
             let _ = app;
             let table = forwarder.topology.read().expect("topology lock poisoned");
@@ -1238,13 +1282,13 @@ mod tests {
             let (forwarder, _app, mut received) = forwarder().await;
             let (source, next) = (stranger(1), stranger(5));
             // This node links to the next node, which has a vector, and the next node is the destination.
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(next.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(next.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
             let subject = cell(next.app_id, source.app_id, MAX_CELL_HOPS);
             forwarder.handle_cell(subject, source.underlay_id);
             assert!(received.try_recv().is_err(), "not ours to deliver");
@@ -1766,13 +1810,13 @@ mod tests {
             );
             let (forwarder, _app, _received) = forwarder().await;
             let neighbor = stranger(2);
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(neighbor.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(neighbor.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 2, &underlay_of(2), &[]);
             let key = UnderlayId::new(underlay_of(2).id);
 
             forwarder.hold_hop_for_test(key, neighbor.app_id);
@@ -1874,21 +1918,36 @@ mod tests {
             let (near, far, dst) = (stranger(5), stranger(6), stranger(8));
             // This node links to `near` (cost 1) and to `far` (cost 9). `near` is the destination itself and has no
             // vector. `far` has one, and reaches the destination.
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(near.app_id, 1), (far.app_id, 9)],
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(near.app_id, 1), (far.app_id, 9)],
+                    ),
+                    (6, underlay_of(6), vec![(near.app_id, 1)]),
+                ],
             );
-            learn_vector(&forwarder, 6, &underlay_of(6), &[(near.app_id, 1)]);
 
             assert_eq!(
                 forwarder.next_hop(near.app_id, None, HopBudget::ORIGIN),
-                NextHop::Forward(far.app_id),
-                "the near neighbor has no vector, so the way through the far one is taken"
+                NextHop::Unreachable,
+                "the near neighbor has no vector, so it names no link back: no edge reaches it, not even the far one's"
             );
 
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
+            learn_mesh(
+                &forwarder,
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(near.app_id, 1), (far.app_id, 9)],
+                    ),
+                    (6, underlay_of(6), vec![(near.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
+            );
             assert_eq!(
                 forwarder.next_hop(near.app_id, None, HopBudget::ORIGIN),
                 NextHop::Forward(near.app_id),
@@ -1923,13 +1982,13 @@ mod tests {
                 "a packet to ourselves needs no transport"
             );
 
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(neighbor.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(neighbor.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
             assert_eq!(
                 forwarder.originate(neighbor.app_id, vec![1, 2]),
                 Ok(()),

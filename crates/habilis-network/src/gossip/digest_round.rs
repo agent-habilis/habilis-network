@@ -24,6 +24,33 @@ use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
 use crate::transport;
 
+/// What a root of a holder says to this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootVerdict {
+    /// The root is the digest of this node: nothing differs.
+    Agrees,
+    /// The root differs from ours, and a store could have it: the holder is to be read.
+    Differs,
+    /// The root claims more pages than any store of this node's limits can have (a page lists a key at least, and a store
+    /// has at most its author cap of them): no honest holder sent it. A holder that sent it would answer each page that
+    /// it is asked for, and the reading would never end, with every other holder of the channel waiting behind it.
+    Impossible,
+}
+
+impl RootVerdict {
+    /// The verdict on a root of `total` pages, which is the digest of this node when `matches`, under a store that has
+    /// at most `max_pages` pages.
+    pub(crate) fn of(matches: bool, total: usize, max_pages: usize) -> Self {
+        if matches {
+            Self::Agrees
+        } else if total > max_pages {
+            Self::Impossible
+        } else {
+            Self::Differs
+        }
+    }
+}
+
 /// A holder's digest that differs from ours, while its settle delay runs.
 #[derive(Debug, Clone, Copy)]
 struct Difference {
@@ -64,17 +91,18 @@ pub(crate) struct DigestRound {
 impl DigestRound {
     /// Notes the root of `holder` on `channel`, which came from `endpoint`. A root that agrees with ours cancels
     /// a difference that is noted. A root that differs is noted with its settle due time, and a later root of the
-    /// same holder replaces the root that was noted.
+    /// same holder replaces the root that was noted. A root that no store can have ([`RootVerdict::Impossible`]) is not
+    /// noted and cancels the difference that was.
     pub(crate) fn note_root(
         &mut self,
         holder: AuthorKey,
         endpoint: EndpointId,
         channel: Channel,
         root: &DigestRoot,
-        matches: bool,
+        verdict: RootVerdict,
         due: Instant,
     ) {
-        if matches {
+        if verdict != RootVerdict::Differs {
             self.differences.remove(&(holder, channel));
             return;
         }
@@ -313,9 +341,10 @@ pub(crate) fn on_root(
     let due = now + DIGEST_SETTLE + jitter;
     for (channel, root) in roots {
         let matches = state.docs.matches(channel, &root.root());
+        let verdict = RootVerdict::of(matches, root.total(), state.docs.max_pages(channel));
         state
             .digest_round
-            .note_root(holder, endpoint, channel, root, matches, due);
+            .note_root(holder, endpoint, channel, root, verdict, due);
     }
 }
 
@@ -363,7 +392,7 @@ pub(crate) async fn on_page(
 
 #[cfg(test)]
 mod tests {
-    use super::DigestRound;
+    use super::{DigestRound, RootVerdict};
     use crate::protocol::MeshId;
     use crate::testing::{self, longest_mesh_id};
     use habilis_network_protocol::digest::{DigestEntry, DigestPage, DigestRoot};
@@ -371,6 +400,9 @@ mod tests {
     use habilis_network_util::clock::Instant;
     use habilis_network_util::tuning::{DIGEST_PULL_TTL, DIGEST_SERVE_WINDOW, DIGEST_SETTLE};
     use std::time::Duration;
+
+    /// The most pages that a digest of the tests may have.
+    const MAX_PAGES: usize = 1024;
 
     fn entry(seed: u8) -> DigestEntry {
         DigestEntry::new(AuthorKey::from([seed; 32]), 1, ContentHash::of(&[seed]))
@@ -400,7 +432,7 @@ mod tests {
             endpoint,
             channel,
             &digest,
-            false,
+            RootVerdict::of(false, total, MAX_PAGES),
             now + DIGEST_SETTLE,
         );
     }
@@ -435,7 +467,7 @@ mod tests {
             testing::endpoint_id(81),
             Channel::State,
             &root(&[81], 1),
-            true,
+            RootVerdict::Agrees,
             now,
         );
         let due = round.advance(now + DIGEST_SETTLE, |_| true, |_, _| false);
@@ -461,6 +493,43 @@ mod tests {
         note(&mut round, holder(1), 82, Channel::State, late, 1);
         let retry = round.advance(late + DIGEST_SETTLE, |_| true, |_, _| false);
         assert_eq!(retry.len(), 1, "a new difference is read again");
+    }
+
+    /// A holder whose root claims more pages than any store can have must not keep its reading for ever: it answers
+    /// each page that it is asked for, so the reading would never end, and every other holder's difference on the
+    /// channel would wait behind it.
+    #[test]
+    fn a_holder_with_an_endless_digest_does_not_block_the_others() {
+        let now = Instant::now();
+        let mut round = DigestRound::default();
+        note(&mut round, holder(1), 81, Channel::State, now, usize::MAX);
+        note(&mut round, holder(2), 82, Channel::State, now, 3);
+
+        let mut at = now + DIGEST_SETTLE;
+        for _ in 0..200 {
+            for request in round.advance(at, |_| true, |_, _| false) {
+                if round.accepts(
+                    request.holder,
+                    request.endpoint,
+                    request.channel,
+                    request.index,
+                    at,
+                ) {
+                    round.page_read(request.channel, at);
+                }
+            }
+            at += DIGEST_SERVE_WINDOW;
+        }
+
+        let second_read = round
+            .reading
+            .get(&Channel::State)
+            .is_some_and(|reading| reading.holder == holder(2));
+        let second_waits = round.differences.contains_key(&(holder(2), Channel::State));
+        assert!(
+            second_read || !second_waits,
+            "the digest of holder 2 waited behind a reading of holder 1 that never ends"
+        );
     }
 
     /// One holder is read on a channel at a time: the other holders wait for it.

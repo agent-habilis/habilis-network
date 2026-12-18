@@ -29,6 +29,7 @@ use std::slice;
 use std::sync::Arc;
 
 use crate::ChunkError;
+use crate::bind::Bind;
 use crate::binds_codec::{bind_line, parse_bind_line};
 use crate::row_codec::{decode_map, encode_map};
 use js_sys::Uint8Array;
@@ -557,7 +558,7 @@ impl ChunkSource for IdbStore {
     async fn bind(&self, file: &FileId) -> Result<Option<Root>, ChunkError> {
         for (bound, root) in self.load_binds().await {
             if bound.key == file.key {
-                return Ok(bound.same_version(file).then_some(root));
+                return Ok(Bind::of(&bound, root).root_for(file));
             }
         }
         Ok(None)
