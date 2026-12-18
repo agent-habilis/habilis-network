@@ -251,7 +251,8 @@ impl BlobServer {
 /// spool, and the run holds neither.
 fn spawn_spool_walk(endpoint: Endpoint, store: Arc<Mutex<BlobStore>>, ask: Duration) {
     tokio::spawn(async move {
-        let mut asks = time::interval(ask);
+        // The first ask comes one `ask` after the start: a server that just started has no blob yet.
+        let mut asks = time::interval_at(Instant::now() + ask, ask);
         let mut walk = FolderWalk::default();
         let closed = endpoint.closed();
         tokio::pin!(closed);
@@ -266,11 +267,15 @@ fn spawn_spool_walk(endpoint: Endpoint, store: Arc<Mutex<BlobStore>>, ask: Durat
 }
 
 /// Sets the access time of each spool file that the ledger of `store` names, when `walk` says that a walk is due at
-/// `now`. A ledger that names no blob is no walk: the first blob that the server registers gets its walk at the next
-/// ask, not an hour later.
+/// `now`. The store is locked only for a due walk. A ledger that names no blob is no walk: the first blob that the
+/// server registers gets its walk at the next ask, not an hour later.
 async fn walk_spool(walk: &mut FolderWalk, now: SystemTime, store: &Mutex<BlobStore>) {
+    if !walk.due(now) {
+        return;
+    }
     let spooled: Vec<PathBuf> = store.lock().await.spool_files();
-    if spooled.is_empty() || !walk.due(now) {
+    if spooled.is_empty() {
+        *walk = FolderWalk::default();
         return;
     }
     // Each touch is a blocking call, kept off the runtime.
@@ -606,6 +611,54 @@ mod tests {
             assert!(
                 leftover_age > Duration::from_hours(72),
                 "the walk touched a leftover of an earlier run, which no ticket of this run names"
+            );
+        });
+    }
+    // An ask that finds no blob is no walk: the first blob that the server registers after it gets its walk at the
+    // next ask, not an hour later.
+    #[test]
+    fn an_ask_that_finds_no_blob_leaves_the_walk_due() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir: PathBuf = env::temp_dir().join(format!("blob-walk-empty-{}", process::id()));
+            drop(fs::remove_dir_all(&dir));
+            let spool = dir.join("spool");
+            let src = dir.join("payload.bin");
+            fs::create_dir_all(&spool).expect("a spool folder");
+            fs::write(&src, b"a blob of this run").expect("a source file");
+            let shared = Mutex::new(BlobStore::try_new(spool.clone()).expect("a store"));
+            let mut walk = FolderWalk::default();
+            let now = SystemTime::now();
+            super::walk_spool(&mut walk, now, &shared).await;
+            let secret = NewSecret {
+                ticket_secret: TicketSecret::from([5u8; SECRET_LEN]),
+                compare_secret: TicketSecret::from([5u8; SECRET_LEN]),
+                password: false,
+            };
+            let meta = ContentMeta {
+                sha256: BlobDigest::from([3u8; HASH_LEN]),
+                size: 18,
+                content_id: ContentId::new("walk-empty-test"),
+            };
+            let registered: PathBuf = {
+                let mut store = shared.lock().await;
+                store
+                    .snapshot(&src, meta, &secret)
+                    .expect("a registered blob");
+                store
+                    .spool_files()
+                    .pop()
+                    .expect("the spool file of the blob")
+            };
+            backdate(&registered);
+
+            super::walk_spool(&mut walk, now, &shared).await;
+
+            let registered_age = access_age(&registered);
+            drop(shared);
+            drop(fs::remove_dir_all(&dir));
+            assert!(
+                registered_age < Duration::from_mins(1),
+                "the ask that found no blob used up the walk: the blob is {registered_age:?} old"
             );
         });
     }

@@ -205,7 +205,9 @@ mod tests {
     }
 
     /// A blob that the server registered is kept fresh by the walk of its spool: a ticket names it for as long as
-    /// the server runs, and a cleaner of old temp files deletes a file whose times are all 3 days old.
+    /// the server runs, and a cleaner of old temp files deletes a file whose times are all 3 days old. The first ask of
+    /// the walk comes 2 s after the start: the spool file is set back and checked old before it, so a green run needs
+    /// the walk.
     #[test]
     fn a_started_blob_server_moves_the_access_time_of_a_blob_that_it_registered() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -230,7 +232,7 @@ mod tests {
                 },
             };
             let limits = ServeLimits {
-                walk_ask: Duration::from_millis(20),
+                walk_ask: Duration::from_secs(2),
                 ..ServeLimits::DEFAULT
             };
             let spool = temp_spool();
@@ -244,7 +246,6 @@ mod tests {
             .await
             .expect("start producer");
             let src = temp_file(b"a blob of this server");
-            utimensat(CWD, &src, &times, AtFlags::SYMLINK_NOFOLLOW).expect("a backdate");
 
             let ticket = server
                 .register(&src, ContentId::new("blob-test-walk"))
@@ -260,7 +261,9 @@ mod tests {
                     .duration_since(accessed)
                     .unwrap_or(Duration::ZERO)
             };
-            let deadline = time::Instant::now() + Duration::from_secs(5);
+            utimensat(CWD, &spooled, &times, AtFlags::SYMLINK_NOFOLLOW).expect("a backdate");
+            let old_age = accessed_age();
+            let deadline = time::Instant::now() + Duration::from_secs(10);
             while accessed_age() > Duration::from_mins(1) && time::Instant::now() < deadline {
                 time::sleep(Duration::from_millis(20)).await;
             }
@@ -268,6 +271,10 @@ mod tests {
             server.shutdown().await;
             fs::remove_file(&src).ok();
             drop(fs::remove_dir_all(&spool));
+            assert!(
+                old_age > Duration::from_hours(72),
+                "the spool file was {old_age:?} old before the walk: a green run would not show the walk"
+            );
             assert!(
                 age < Duration::from_mins(1),
                 "the blob that the server registered is {age:?} old: the cleaner deletes it"
