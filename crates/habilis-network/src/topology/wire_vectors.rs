@@ -10,6 +10,7 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::{PathLabel, PeerLink, TopologyGraph, TopologyLink, TopologySnapshot};
+use crate::util::js_number::JsUint;
 
 /// A fixture file and the snapshot that it holds.
 struct Row {
@@ -33,11 +34,11 @@ const ROWS: &[Row] = &[
         text: include_str!("../../wire-vectors/topology-snapshot.json"),
         value: || TopologySnapshot {
             self_id: Some(id(1)),
-            max_connections: 16,
-            direct_units: 2,
-            over_ceiling: 0,
-            connected_peers: 2,
-            connected_cap: 24,
+            max_connections: JsUint::from(16),
+            direct_units: JsUint::from(2),
+            over_ceiling: JsUint::from(0),
+            connected_peers: JsUint::from(2),
+            connected_cap: JsUint::from(24),
             peers: vec![
                 PeerLink {
                     endpoint: id(2),
@@ -65,9 +66,9 @@ const ROWS: &[Row] = &[
                     to: id(2),
                     metric: 12,
                 }],
-                turned_back: 1,
-                no_next_hop: 2,
-                hop_limit: 3,
+                turned_back: JsUint::from(1),
+                no_next_hop: JsUint::from(2),
+                hop_limit: JsUint::from(3),
                 stuck: vec![id(3)],
             }),
         },
@@ -77,11 +78,11 @@ const ROWS: &[Row] = &[
         text: include_str!("../../wire-vectors/topology-snapshot-empty.json"),
         value: || TopologySnapshot {
             self_id: None,
-            max_connections: 0,
-            direct_units: 0,
-            over_ceiling: 0,
-            connected_peers: 0,
-            connected_cap: 0,
+            max_connections: JsUint::from(0),
+            direct_units: JsUint::from(0),
+            over_ceiling: JsUint::from(0),
+            connected_peers: JsUint::from(0),
+            connected_cap: JsUint::from(0),
             peers: Vec::new(),
             graph: None,
         },
