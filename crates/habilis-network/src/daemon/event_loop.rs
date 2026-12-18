@@ -77,6 +77,8 @@ use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
 #[cfg(feature = "host")]
 use super::keep_fresh::KeepFresh;
+#[cfg(feature = "host")]
+use super::kept_socket::{KeptSocket, ServeSpawner};
 use super::node::SignalHandling;
 #[cfg(feature = "host")]
 use super::shutdown;
@@ -220,6 +222,7 @@ async fn run_checked<Driver: NodeDriver>(
         &mesh.mesh,
         &mesh.author,
         &runtime.sink,
+        &mut state,
     );
 
     // Arrival announce is deferred to the first `NeighborUp` — see
@@ -344,9 +347,11 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     author: &Nickname,
     // The IPC task keeps a handle to the sink after this call returns.
     sink: &Arc<dyn NodeSink>,
+    state: &mut EventLoopState,
 ) -> (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles) {
-    let ipc_rx = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink);
+    let (ipc_rx, kept) = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink);
     let owned = owned_files(runtime_base, mesh_id, author, ipc_rx.is_some());
+    state.keep_fresh.keep_socket(kept);
     (ipc_rx, owned)
 }
 
@@ -360,6 +365,7 @@ fn control_socket<Ipc>(
     _author: &Nickname,
     // Same shape as the host variant, which shares this sink with the IPC task.
     _sink: &Arc<dyn NodeSink>,
+    _state: &mut EventLoopState,
 ) -> (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles) {
     (None, OwnedFiles::default())
 }
@@ -2210,37 +2216,46 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
     author: &Nickname,
     // the IPC server takes its own clone of the shared sink
     sink: &Arc<dyn NodeSink>,
-) -> Option<mpsc::Receiver<IpcMessage<Cmd>>> {
+) -> (Option<mpsc::Receiver<IpcMessage<Cmd>>>, Option<KeptSocket>) {
     // In-process mode (in-process: library API or MCP): no socket. Returning `None` leaves
     // the loop's IPC `select!` arm inert (it pends forever), so the
     // unix-socket listener is never bound — those drivers use the typed
     // `session_rx` instead.
     if disabled {
-        return None;
+        return (None, None);
     }
     // No base, no socket: an embedder that configured no runtime root has
     // nowhere to put one. Same inert `select!` arm as the in-process drivers.
-    let base = runtime_base?;
+    let Some(base) = runtime_base else {
+        return (None, None);
+    };
     // Bind synchronously here, *before* the caller marks the session ready,
     // so an accepting socket always exists by the time the readiness flag
     // flips. Only the (always-running) accept loop is spawned. A bind
     // failure is non-fatal — the daemon still gossips; it just can't take
     // IPC — matching the prior best-effort behavior, only now observed
     // before readiness rather than racing it.
-    let listener = match ipc::bind(base, mesh, author) {
-        Ok(listener) => listener,
-        Err(error) => {
-            sink.emit(NodeEvent::Error(format!("IPC: {error}")));
-            tracing::warn!(%error, "IPC: failed to bind socket");
-            return None;
-        }
-    };
     let (ipc_tx, rx): (
         mpsc::Sender<IpcMessage<Cmd>>,
         mpsc::Receiver<IpcMessage<Cmd>>,
     ) = mpsc::channel(32);
-    tokio::spawn(ipc::serve(listener, ipc_tx, Arc::clone(sink)));
-    Some(rx)
+    let serve_sink = Arc::clone(sink);
+    // Each bind, the first and each one after a cleaner deleted the socket file, serves into the one channel.
+    let spawn_serve: ServeSpawner = Box::new(move |listener| {
+        tokio::spawn(ipc::serve(
+            listener,
+            ipc_tx.clone(),
+            Arc::clone(&serve_sink),
+        ))
+    });
+    match KeptSocket::bind(base, mesh, author, spawn_serve) {
+        Ok(kept) => (Some(rx), Some(kept)),
+        Err(error) => {
+            sink.emit(NodeEvent::Error(format!("IPC: {error}")));
+            tracing::warn!(%error, "IPC: failed to bind socket");
+            (None, None)
+        }
+    }
 }
 
 /// Sleep until a ping round's deadline, or pend forever when no round

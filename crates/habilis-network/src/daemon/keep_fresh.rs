@@ -14,6 +14,7 @@ use rustix::io::Errno;
 use zeroize::Zeroizing;
 
 use super::daemon_lock::DaemonLock;
+use super::kept_socket::KeptSocket;
 use super::key_lock::KeyLock;
 use super::setup::{self, LockTry};
 use crate::util::clock::Instant;
@@ -43,6 +44,10 @@ pub(crate) struct KeepFresh {
     chunk_folder: Option<PathBuf>,
     /// When a refresh walked the chunk folder last. `None` before the first walk.
     last_walk: Option<Instant>,
+    /// The control socket, when the run bound one.
+    socket: Option<KeptSocket>,
+    /// Whether the bind of the control socket again fails.
+    socket_streak: Streak,
 }
 
 /// Whether this daemon is the only holder of its lock files.
@@ -125,7 +130,14 @@ impl KeepFresh {
             member,
             chunk_folder,
             last_walk: None,
+            socket: None,
+            socket_streak: Streak::Clear,
         }
+    }
+
+    /// Keeps the control socket that the run bound: the refresh binds it again when its file is gone.
+    pub(crate) fn keep_socket(&mut self, socket: Option<KeptSocket>) {
+        self.socket = socket;
     }
 
     /// Makes each lock file and each file of the member key again when it is gone, then sets the access time of each
@@ -134,6 +146,9 @@ impl KeepFresh {
         self.restore_daemon_lock();
         if let Some(member) = self.member.as_mut() {
             member.restore();
+        }
+        if self.standing == Standing::Alone {
+            self.restore_socket();
         }
         if let Some(lock) = self.daemon_lock.as_ref() {
             note_failure(None, futimens(lock.file(), &ACCESS_NOW));
@@ -198,6 +213,24 @@ impl KeepFresh {
             tracing::warn!(target: "habilis_network::lifecycle", path = %lock.claim().lock_path.display(), "the daemon lock file was gone, and another daemon of this nickname holds a new one: this daemon leaves the control socket and the chunk folder at its end");
         }
         self.standing = standing;
+    }
+}
+
+impl KeepFresh {
+    /// Binds the control socket again when its file is gone or replaced. The caller does it only while no twin holds
+    /// the lock: a twin bound its own socket at the path.
+    fn restore_socket(&mut self) {
+        let Some(socket) = self.socket.as_mut() else {
+            return;
+        };
+        match socket.restore() {
+            Ok(()) => self.socket_streak = Streak::Clear,
+            Err(error) => self.socket_streak.fail(
+                socket.path(),
+                &error,
+                "the control socket could not be bound again",
+            ),
+        }
     }
 }
 
@@ -430,8 +463,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
-    use std::{env, io, process};
+    use std::{env, future, io, process};
 
+    use interprocess::local_socket::tokio::Listener;
     use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 
     use super::{KeepFresh, Standing};
@@ -869,6 +903,48 @@ mod tests {
             !key.exists(),
             "the restore wrote the member key while it could not take the lock of the key"
         );
+    }
+
+    // A cleaner deleted the socket file under a live daemon: its listener answers nobody, and a client finds no
+    // daemon. The refresh binds the socket again.
+    #[test]
+    fn a_refresh_binds_the_control_socket_again_when_its_file_is_gone() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::kept_socket::KeptSocket;
+            use crate::transport::ipc;
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = TempDir::new("ks");
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let mesh = MeshId::from("abcdefghijkmnpqr");
+            let author = Nickname::from("nick");
+            let socket = KeptSocket::bind(
+                dir.path(),
+                &mesh,
+                &author,
+                Box::new(|listener| tokio::spawn(hold_listener(listener))),
+            )
+            .expect("the control socket is bound");
+            let path = socket.path().to_path_buf();
+            let mut fresh = KeepFresh::default();
+            fresh.keep_socket(Some(socket));
+            fs::remove_file(&path).expect("the cleaner deletes the socket file");
+
+            fresh.refresh(Instant::now());
+
+            let answers = ipc::daemon_answers(dir.path(), &mesh, &author).await;
+            drop(fresh);
+            assert!(
+                answers,
+                "no daemon answers at the socket path after the refresh"
+            );
+        });
+    }
+
+    async fn hold_listener(listener: Listener) {
+        let _held = listener;
+        let forever: future::Pending<()> = future::pending();
+        forever.await;
     }
 
     #[test]
