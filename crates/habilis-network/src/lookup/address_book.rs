@@ -67,3 +67,41 @@ pub(crate) fn replace_peer_addr(book: &MemoryLookup, address: EndpointAddr) {
     book.set_endpoint_info(address);
     tracing::debug!(target: "habilis_network::lookup", %node, ?ip_addrs, "replaced the address of a peer in the endpoint's book");
 }
+
+#[cfg(test)]
+mod tests {
+    use iroh::address_lookup::memory::MemoryLookup;
+    use iroh::{EndpointAddr, SecretKey};
+    use std::net::SocketAddr;
+
+    use super as address_book;
+
+    /// An address that a `PeerInfo` names for an endpoint, before its proof is checked, is added to the addresses that the
+    /// book holds for it, and replaces none: the address of the endpoint is still there, and the claim costs a dial at
+    /// most.
+    #[test]
+    fn an_address_that_a_peer_info_names_is_merged_with_the_victims_and_replaces_none() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let victim = SecretKey::from_bytes(&[5; 32]).public();
+        let real: SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+        let claimed: SocketAddr = "198.51.100.9:9".parse().expect("an address");
+        let book = MemoryLookup::new();
+        address_book::add_peer_addr(&book, EndpointAddr::new(victim).with_ip_addr(real));
+
+        address_book::add_peer_addr(&book, EndpointAddr::new(victim).with_ip_addr(claimed));
+
+        let known = book
+            .get_endpoint_info(victim)
+            .expect("the book holds the endpoint")
+            .into_endpoint_addr();
+        let held: Vec<SocketAddr> = known.ip_addrs().copied().collect();
+        assert!(
+            held.contains(&real),
+            "a claimed address replaced the real one: {held:?}"
+        );
+        assert!(
+            held.contains(&claimed),
+            "the claimed address is a dial path: {held:?}"
+        );
+    }
+}
