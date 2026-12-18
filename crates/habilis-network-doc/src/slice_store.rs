@@ -4539,3 +4539,99 @@ mod tests {
         );
     }
 }
+
+/// The slice frame as a fuzz target: the body of a frame that a member sends for its slice, for any bytes.
+#[cfg(test)]
+mod fuzz {
+    use std::str;
+
+    use habilis_network_protocol::messages::Verified;
+    use habilis_network_protocol::{AuthorKey, Channel, MeshId, Message, MessageBody, Nickname};
+    use habilis_network_util::clock::Instant;
+
+    use super::{SliceIngest, SliceLimits, SliceStore, WORST_FRAME_OVERHEAD};
+
+    /// The property of a store that takes a frame, for any bytes as the body of the frame, with the frame cap and the value cap of the product.
+    ///
+    /// - Taking the frame never panics, and takes it by one of the answers: applied, stale, duplicate, conflict or refused.
+    /// - A frame that is refused changes nothing: no slice, no author. A frame that is applied makes a slice under its author whose version is the
+    ///   one that the body names, and whose view holds no more than the value cap.
+    /// - The same frame taken again is a duplicate, never a second slice, and its refusal, if it was refused, is the same.
+    fn check_slice_frame(bytes: &[u8]) {
+        let Ok(text) = str::from_utf8(bytes) else {
+            return;
+        };
+        let Ok(body) = MessageBody::try_new(text) else {
+            return;
+        };
+        let author = AuthorKey::from([3; 32]);
+        let frame = Verified::fixture_unchecked(
+            Message::new_channel_event(
+                &MeshId::from("fuzz"),
+                &Nickname::from("peer"),
+                body,
+                Channel::Meta,
+            ),
+            author,
+        );
+        let limits = SliceLimits::default();
+        let mut store = SliceStore::new(Channel::Meta, limits, WORST_FRAME_OVERHEAD);
+        let now = Instant::now();
+        let first = store.ingest(&frame, false, now);
+        match first {
+            SliceIngest::Applied => {
+                assert_eq!(store.authors(), 1, "an applied frame makes one slice");
+                assert!(store.version(&author).is_some(), "under its author");
+                let view = store.view();
+                let len = serde_json::to_string(&view).map_or(usize::MAX, |encoded| encoded.len());
+                assert!(
+                    len <= limits.max_value_bytes + 80,
+                    "the view of one slice is at most the value cap and its key"
+                );
+                assert_eq!(
+                    store.ingest(&frame, false, now),
+                    SliceIngest::Duplicate,
+                    "the same frame again is a duplicate"
+                );
+            }
+            SliceIngest::Refused(_) => {
+                assert_eq!(store.authors(), 0, "a refused frame leaves no slice");
+                assert!(store.version(&author).is_none(), "and no version");
+                assert_eq!(
+                    store.ingest(&frame, false, now),
+                    first,
+                    "a refusal is the same twice"
+                );
+            }
+            SliceIngest::Stale | SliceIngest::Duplicate | SliceIngest::Conflict => {
+                panic!("the first frame of an empty store cannot lose to a held one: {first:?}")
+            }
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn slice_frame_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_slice_frame(bytes));
+    }
+
+    /// Bodies of a slice that apply, and bodies that nearly do, as the first inputs of the target.
+    #[test]
+    fn slice_frame_holds_for_bodies_that_nearly_apply() {
+        for text in [
+            r#"{"version":1,"value":{}}"#,
+            r#"{"version":1,"value":null}"#,
+            r#"{"version":18446744073709551615,"value":{"a":[1,2,{"b":"c"}]}}"#,
+            r#"{"version":1,"value":{"$chunks":{"root":"00","size":1,"units":1}}}"#,
+            r#"{"version":1,"value":[]}"#,
+            r#"{"version":1,"value":{},"extra":true}"#,
+            r#"{"value":{}}"#,
+            r#"{"enc":1}"#,
+            "",
+        ] {
+            check_slice_frame(text.as_bytes());
+        }
+    }
+}

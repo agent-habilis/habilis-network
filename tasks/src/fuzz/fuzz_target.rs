@@ -104,4 +104,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "slice-frame",
+        package: "habilis-network-doc",
+        source: "crates/habilis-network-doc/src/slice_store.rs",
+        test: "slice_store::fuzz::slice_frame_holds_for_any_bytes",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
