@@ -56,16 +56,16 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
         return Err(format!("cargo kani is not installed; run: {INSTALL}").into());
     }
     output::status("Proving", &crates.join(", "));
-    let mut output = String::new();
+    let mut outputs = Vec::new();
     let mut failed = None;
     for call in kani_calls(&crates) {
         let (text, status) = stream_kani(sh, &call, extra)?;
-        output.push_str(&text);
+        outputs.push(text);
         if !status.success() && failed.is_none() {
             failed = Some(status);
         }
     }
-    let vacuous = VacuousCover::in_output(&output);
+    let vacuous = vacuous_in_calls(&outputs);
     for cover in &vacuous {
         output::failure(
             "Vacuous",
@@ -134,6 +134,15 @@ fn parallel(extra: &[String]) -> &'static [&'static str] {
     }
 }
 
+/// The covers that fail the guard in the output of each call. Each call is read on its own: it prints its
+/// own `Complete - N total.` line, which counts only its own harnesses.
+fn vacuous_in_calls(outputs: &[String]) -> Vec<VacuousCover> {
+    outputs
+        .iter()
+        .flat_map(|output| VacuousCover::in_output(output))
+        .collect()
+}
+
 /// The arguments of each `cargo kani` call for `crates`: one call for the crates that need no feature, so
 /// that their harnesses share a build, and one call for each crate with a feature, because `--features`
 /// reaches every package of a call.
@@ -178,7 +187,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{PROOF_CRATES, PROOF_FEATURES, kani_calls, selected};
+    use super::{PROOF_CRATES, PROOF_FEATURES, kani_calls, selected, vacuous_in_calls};
     use crate::util::repo_root;
 
     /// Whether any `.rs` file under `dir` has a `#[cfg(kani)]` line.
@@ -326,5 +335,22 @@ mod tests {
             PROOF_CRATES[0].to_owned(),
         ];
         assert_eq!(selected(&packages), [PROOF_CRATES[0]]);
+    }
+
+    /// Two calls, each clean with its own `Complete` line: read as one text, the last line would count
+    /// only the second call's harness and the guard would fail a clean run.
+    #[test]
+    fn each_call_is_guarded_on_its_own_count() {
+        let call = |name: &str| {
+            format!(
+                "Thread 0: Checking harness {name}...\nThread 0: \nVERIFICATION RESULT:\n ** 1 of 1 cover properties satisfied\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n"
+            )
+        };
+        let outputs = [call("plain::proofs::one"), call("featured::proofs::two")];
+        assert_eq!(
+            vacuous_in_calls(&outputs),
+            Vec::new(),
+            "two clean calls are a clean run"
+        );
     }
 }
