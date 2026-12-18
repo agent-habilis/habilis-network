@@ -7,7 +7,7 @@ use crate::embed::{NodeEvent, NodeSink};
 use crate::protocol::{MessageKind, PresenceSubtype};
 use serde::Serialize;
 
-use crate::protocol::js_int;
+use crate::util::js_number::JsUint;
 use tokio::sync::mpsc;
 
 /// What a consumer is told, as it happens.
@@ -70,8 +70,7 @@ pub enum MembershipEvent {
         /// The key of the member: 64 lowercase hex digits. Two members can share a nickname.
         key: String,
         /// Seconds since the member was last heard from.
-        #[serde(serialize_with = "js_int::serialize_saturating_u64")]
-        last_seen_secs_ago: u64,
+        last_seen_secs_ago: JsUint,
     },
     /// A member came back.
     Returned {
@@ -152,7 +151,7 @@ fn classify(event: NodeEvent) -> Option<MembershipEvent> {
         } => Some(MembershipEvent::Quiet {
             nick: nickname.to_string(),
             key: key.to_string(),
-            last_seen_secs_ago,
+            last_seen_secs_ago: JsUint::saturating(last_seen_secs_ago),
         }),
         NodeEvent::PeerReturn { nickname, key } => Some(MembershipEvent::Returned {
             nick: nickname.to_string(),
@@ -235,13 +234,14 @@ pub fn json_sink() -> (Arc<impl NodeSink>, mpsc::UnboundedReceiver<String>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::util::js_number::JsUint;
     /// The age of a quiet member goes to `JavaScript` as a plain number: above the largest exact integer it reads as it.
     #[test]
     fn the_age_of_a_quiet_member_above_the_largest_javascript_integer_serializes_as_the_bound() {
         let event = super::MembershipEvent::Quiet {
             nick: "bob".to_owned(),
             key: "aa".repeat(32),
-            last_seen_secs_ago: u64::MAX,
+            last_seen_secs_ago: JsUint::saturating(u64::MAX),
         };
 
         let json = serde_json::to_value(&event).expect("an event serializes");

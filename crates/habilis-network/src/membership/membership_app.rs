@@ -1804,7 +1804,10 @@ mod peer_count_tests {
         let counts = [
             ("member_count", state.member_count()),
             ("Inspect::PeerCount", peer_count_of(&mut state)),
-            ("roster count", roster.count),
+            (
+                "roster count",
+                roster.count.to_usize().unwrap_or(usize::MAX),
+            ),
             ("non-quiet rows plus this node", live_rows + 1),
             ("live counter", live.load(Ordering::Relaxed)),
         ];

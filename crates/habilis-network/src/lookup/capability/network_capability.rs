@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use serde::Serialize;
 
-use crate::protocol::js_int;
+use crate::util::js_number::JsUint;
 
 /// This machine's network capability, read from iroh's net-report — the data
 /// behind `doctor`'s Network section and its hole-punch verdict. The
@@ -46,8 +46,7 @@ pub struct NetworkCapability {
     /// The relay that the node prefers, if any.
     pub preferred_relay: Option<String>,
     /// The latency to the preferred relay, in milliseconds.
-    #[serde(serialize_with = "js_int::serialize_saturating_option_u64")]
-    pub preferred_relay_latency_ms: Option<u64>,
+    pub preferred_relay_latency_ms: Option<JsUint>,
     /// Whether a captive portal was seen.
     pub captive_portal: Option<bool>,
 }
@@ -56,6 +55,7 @@ pub struct NetworkCapability {
 mod tests {
     use super::NetworkCapability;
     use crate::protocol::js_int::MAX_SAFE_INTEGER;
+    use crate::util::js_number::JsUint;
 
     /// The latency of the relay goes to `JavaScript` as a plain number: above the largest exact integer it reads as it.
     #[test]
@@ -70,7 +70,7 @@ mod tests {
             public_v4: None,
             public_v6: None,
             preferred_relay: None,
-            preferred_relay_latency_ms: Some(u64::MAX),
+            preferred_relay_latency_ms: Some(JsUint::saturating(u64::MAX)),
             captive_portal: None,
         };
 
