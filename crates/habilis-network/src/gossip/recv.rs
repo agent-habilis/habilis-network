@@ -2188,6 +2188,7 @@ mod arms_reclaim_tests {
 #[cfg(test)]
 mod first_contact_tests {
     use crate::daemon::state::{Overlay, RendezvousFlag};
+    use crate::gossip::digest_round::RootVerdict;
     use crate::gossip::merge_ctx;
     use crate::lifecycle;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
@@ -7391,7 +7392,7 @@ mod first_contact_tests {
                 endpoint_id(83),
                 Channel::State,
                 &elsewhere,
-                false,
+                RootVerdict::Differs,
                 now,
             );
             state.digest_round.advance(now, |_| true, |_, _| false);
@@ -8098,7 +8099,7 @@ mod first_contact_tests {
                 endpoint_id(83),
                 Channel::State,
                 &elsewhere,
-                false,
+                RootVerdict::Differs,
                 now,
             );
             state.digest_round.advance(now, |_| true, |_, _| false);

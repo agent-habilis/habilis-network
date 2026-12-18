@@ -389,6 +389,11 @@ impl ChannelDocs {
         self.get(channel).wanted_from(page).collect()
     }
 
+    /// The most pages that a digest of `channel` can have: a page lists a key at least, and a store has at most its author cap.
+    pub(crate) fn max_pages(&self, channel: protocol::Channel) -> usize {
+        self.get(channel).limits().max_authors
+    }
+
     /// The number of keys that one pull of `channel` carries.
     pub(crate) fn pull_rows(&self, channel: protocol::Channel) -> usize {
         self.get(channel).page_rows()
