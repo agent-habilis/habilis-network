@@ -4,8 +4,14 @@ use std::cell::Cell;
 
 use crate::daemon::state::screen::{Binding, Claimant, HeldProof, Screen, ScreenFacts};
 
-/// The facts of a proof, every one symbolic.
-fn any_facts() -> ScreenFacts {
+/// The lookups of a proof, every one symbolic, and what each says.
+struct Lookups {
+    pending_run: Option<u64>,
+    held: Option<HeldProof>,
+    binding: Binding,
+}
+
+fn any_lookups() -> Lookups {
     let held: Option<HeldProof> = if kani::any() {
         Some(HeldProof {
             run: kani::any(),
@@ -14,46 +20,92 @@ fn any_facts() -> ScreenFacts {
     } else {
         None
     };
-    ScreenFacts {
-        claimant: kani::any(),
+    Lookups {
         pending_run: kani::any(),
         held,
-        proof_run: kani::any(),
+        binding: kani::any(),
     }
+}
+
+/// Which lookups the screen made.
+struct Asked {
+    pending: Cell<bool>,
+    held: Cell<bool>,
+    binding: Cell<bool>,
 }
 
 /// Nothing is checked for a signature unless every lookup lets the proof through: a proof is sent to the
 /// signature check only when a sender that is not live has no pending proof of its run or higher, no held
 /// proof of the session has its run or higher, and no other member holds the nickname. A refusal never costs
-/// a signature, and the binding (a scan of the book) is read only when the runs let the proof through.
+/// a signature. Each lookup is made only when the checks before it let the proof through: the re-announce of a
+/// proof that is pending costs the lookup of the pending proof alone, and that of a proof that is held the
+/// held proof alone.
 #[kani::proof]
 fn a_signature_is_checked_only_when_no_lookup_refuses_the_proof() {
-    let facts = any_facts();
-    let binding: Binding = kani::any();
-    let asked = Cell::new(false);
+    let facts = ScreenFacts {
+        claimant: kani::any(),
+        proof_run: kani::any(),
+    };
+    let lookups = any_lookups();
+    let asked = Asked {
+        pending: Cell::new(false),
+        held: Cell::new(false),
+        binding: Cell::new(false),
+    };
 
-    let verdict = Screen::of(facts, || {
-        asked.set(true);
-        binding
-    });
+    let verdict = Screen::of(
+        facts,
+        || {
+            asked.pending.set(true);
+            lookups.pending_run
+        },
+        || {
+            asked.held.set(true);
+            lookups.held
+        },
+        || {
+            asked.binding.set(true);
+            lookups.binding
+        },
+    );
 
-    let pending_copy = facts.claimant == Claimant::Quiet
-        && facts.pending_run.is_some_and(|run| run >= facts.proof_run);
-    let held_not_beaten = facts.held.is_some_and(|held| held.run >= facts.proof_run);
+    let quiet = facts.claimant == Claimant::Quiet;
+    let pending_copy = quiet
+        && lookups
+            .pending_run
+            .is_some_and(|run| run >= facts.proof_run);
+    let held_not_beaten = lookups.held.is_some_and(|held| held.run >= facts.proof_run);
     let runs_let_through = !pending_copy && !held_not_beaten;
     assert_eq!(
         verdict == Screen::CheckSignature,
-        runs_let_through && binding != Binding::OtherMember,
+        runs_let_through && lookups.binding != Binding::OtherMember,
         "a signature is checked exactly when no lookup refuses the proof"
     );
+    if pending_copy {
+        assert_eq!(
+            verdict,
+            Screen::Copy,
+            "a copy of a pending proof is refused as a copy, never as a tie"
+        );
+    }
     assert_eq!(
-        asked.get(),
+        asked.pending.get(),
+        quiet,
+        "the pending proof is read only for a sender that is not live"
+    );
+    assert_eq!(
+        asked.held.get(),
+        !pending_copy,
+        "the held proof is read only when no pending copy refused"
+    );
+    assert_eq!(
+        asked.binding.get(),
         runs_let_through,
         "the binding is read only when the runs let the proof through"
     );
     if verdict == Screen::BoundElsewhere {
         assert!(
-            runs_let_through && binding == Binding::OtherMember,
+            runs_let_through && lookups.binding == Binding::OtherMember,
             "a proof of another member for a held nickname is refused as bound"
         );
     }
@@ -66,7 +118,7 @@ fn a_signature_is_checked_only_when_no_lookup_refuses_the_proof() {
         "a bound refusal is reachable"
     );
     kani::cover!(verdict == Screen::Tie, "a tie is reachable");
-    kani::cover!(verdict == Screen::Copy, "a copy is reachable");
+    kani::cover!(pending_copy, "a pending copy is reachable");
 }
 
 /// A held proof refuses by run, and only a run that is not the same proof is counted as a tie: a copy (the same
@@ -79,15 +131,20 @@ fn a_held_proof_refuses_a_run_that_is_not_higher_and_counts_all_but_a_copy() {
     let is_copy: bool = kani::any();
     let facts = ScreenFacts {
         claimant: Claimant::Live,
-        pending_run: None,
-        held: Some(HeldProof {
-            run: held_run,
-            is_copy,
-        }),
         proof_run,
     };
 
-    let verdict = Screen::of(facts, || Binding::Free);
+    let verdict = Screen::of(
+        facts,
+        || None,
+        || {
+            Some(HeldProof {
+                run: held_run,
+                is_copy,
+            })
+        },
+        || Binding::Free,
+    );
 
     if proof_run > held_run {
         assert_eq!(

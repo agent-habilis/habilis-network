@@ -1,54 +1,132 @@
-//! Kani proofs of the bound of the next hop cache, on the length of the map alone.
+//! Kani proofs of the next hop cache, run on an array with a cap of two.
 
-use crate::next_hop_cache::{self, MAX_ENTRIES};
+use std::cell::Cell;
 
-/// A map that holds at most the cap never holds more after it takes an entry: it starts again when it is full
-/// and the entry is new.
-#[kani::proof]
-fn the_cache_never_holds_more_than_the_cap() {
-    let len: usize = kani::any();
-    let has_entry: bool = kani::any();
-    kani::assume(len <= MAX_ENTRIES);
+use habilis_network_util::table::Table;
+use habilis_network_util::table::vec_table::VecTable;
 
-    let restarts = next_hop_cache::is_full_for_new(len, || has_entry);
-    let kept = if restarts { 0 } else { len };
-    let has_entry_now = has_entry && !restarts;
-    let after = kept + usize::from(!has_entry_now);
+use crate::next_hop_cache::{CacheKey, NextHopCache};
 
-    assert!(
-        after <= MAX_ENTRIES,
-        "taking one entry into a map within the cap leaves it within the cap"
-    );
-    kani::cover!(
-        restarts && len == MAX_ENTRIES,
-        "a new entry at a full map starts the map again"
-    );
+/// A cache of `u8` destinations, `u8` budgets and `u8` hops, with two places.
+type Cache = NextHopCache<u8, u8, u8, VecTable<(u8, u8), u8>>;
+
+/// A key of the proof: the generations are any numbers.
+fn any_key() -> CacheKey {
+    CacheKey {
+        topology: kani::any(),
+        gate: kani::any(),
+    }
 }
 
-/// An entry that is held is a hit: it never makes the map start again, even at the cap.
+/// The cache holds the cap at most whatever is asked, and a hit never calls `compute`, a miss calls it once and
+/// keeps its answer: the next ask of the same entry under the same key reads it. The caller that does not clear
+/// the map is this very function, so the bound is the bound of the cache that production runs.
 #[kani::proof]
-fn a_hit_at_the_cap_never_clears_the_map() {
-    let len: usize = kani::any();
-    kani::assume(len <= MAX_ENTRIES);
+#[kani::unwind(6)]
+fn the_cache_holds_the_cap_at_most_and_computes_a_miss_once() {
+    let mut cache = Cache::with_cap(2);
+    let key = any_key();
 
-    assert!(
-        !next_hop_cache::is_full_for_new(len, || true),
-        "a held entry is read, whatever the length of the map"
-    );
-    kani::cover!(len == MAX_ENTRIES, "a hit at a full map");
+    for _ in 0..4 {
+        let (dst, budget): (u8, u8) = (
+            kani::any_where(|dst: &u8| *dst < 3),
+            kani::any_where(|budget: &u8| *budget < 2),
+        );
+        let held_before = cache.hops.get(&(dst, budget)).copied();
+        let answer: u8 = kani::any();
+        let calls = Cell::new(0_u8);
+
+        let hop = cache.get_or_compute(key, dst, budget, || {
+            calls.set(calls.get() + 1);
+            answer
+        });
+
+        assert!(
+            cache.hops.len() <= 2,
+            "the cache never holds more than its cap"
+        );
+        match held_before {
+            Some(held) => {
+                assert_eq!(calls.get(), 0, "a hit computes nothing");
+                assert_eq!(hop, held, "a hit gives the entry that is held");
+            }
+            None => {
+                assert_eq!(calls.get(), 1, "a miss computes once");
+                assert_eq!(hop, answer, "a miss gives what it computed");
+                assert_eq!(
+                    cache.hops.get(&(dst, budget)).copied(),
+                    Some(answer),
+                    "and keeps it"
+                );
+            }
+        }
+    }
+    kani::cover!(cache.hops.len() == 2, "a full cache is reachable");
 }
 
-/// A map below the cap never starts again, whether or not the entry is held: a miss alone is no reason to
-/// wipe it.
+/// A hit at the cap never clears the map, and a new entry at the cap starts it again with that entry alone: the
+/// stranger who names destinations that do not exist wipes the map and nothing else.
 #[kani::proof]
-fn a_map_below_the_cap_never_clears() {
-    let len: usize = kani::any();
-    let has_entry: bool = kani::any();
-    kani::assume(len < MAX_ENTRIES);
+#[kani::unwind(6)]
+fn a_hit_at_the_cap_keeps_the_map_and_a_new_entry_at_the_cap_starts_it_again() {
+    let mut cache = Cache::with_cap(2);
+    let key = any_key();
+    let _ = cache.get_or_compute(key, 0, 0, || 10);
+    let _ = cache.get_or_compute(key, 1, 0, || 11);
+    let hit: bool = kani::any();
+    let dst: u8 = if hit { 0 } else { 2 };
 
-    assert!(
-        !next_hop_cache::is_full_for_new(len, || has_entry),
-        "a miss below the cap adds an entry and keeps the rest"
+    let _ = cache.get_or_compute(key, dst, 0, || 12);
+
+    if hit {
+        assert_eq!(cache.hops.len(), 2, "a hit at the cap keeps the map");
+        assert_eq!(
+            cache.hops.get(&(1, 0)).copied(),
+            Some(11),
+            "and the other entry"
+        );
+    } else {
+        assert_eq!(
+            cache.hops.len(),
+            1,
+            "a new entry at the cap starts the map again"
+        );
+        assert_eq!(
+            cache.hops.get(&(2, 0)).copied(),
+            Some(12),
+            "with that entry alone"
+        );
+    }
+    kani::cover!(hit, "a hit at the cap is reachable");
+    kani::cover!(!hit, "a restart at the cap is reachable");
+}
+
+/// A key that is not the held one clears the map: no entry of an older table is read, and the first ask under the
+/// new key computes.
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_new_key_clears_the_map_and_no_entry_of_an_older_table_is_read() {
+    let mut cache = Cache::with_cap(2);
+    let old = any_key();
+    let new = any_key();
+    let (dst, budget): (u8, u8) = (
+        kani::any_where(|dst: &u8| *dst < 3),
+        kani::any_where(|budget: &u8| *budget < 2),
     );
-    kani::cover!(!has_entry, "a miss below the cap");
+    let _ = cache.get_or_compute(old, dst, budget, || 1);
+    let calls = Cell::new(0_u8);
+
+    let hop = cache.get_or_compute(new, dst, budget, || {
+        calls.set(calls.get() + 1);
+        2
+    });
+
+    if old != new {
+        assert_eq!(calls.get(), 1, "the first ask under a new key computes");
+        assert_eq!(hop, 2, "and gives the new value, not the older one");
+    } else {
+        assert_eq!(calls.get(), 0, "the same key reads the entry");
+        assert_eq!(hop, 1, "and gives it");
+    }
+    kani::cover!(old != new, "a new key is reachable");
 }

@@ -137,6 +137,10 @@ pub trait ChunkSource {
 pub trait ChunkStore: ChunkSource {
     /// The chunks that this store took while a reclamation pass was open. A store holds one for its whole life, and
     /// its clones share it.
+    ///
+    /// The ledger belongs to one store value: two values over one root (two `DiskStore`s on a directory, two `IdbStore`
+    /// handles in two tabs) keep one each, and a pass on one does not see a put on the other. A caller that writes through
+    /// [`Self::put_chunk`] and not [`Self::put`] is not noted either.
     fn ledger(&self) -> &PassLedger;
 
     /// Store one chunk, verifying it addresses what the caller claims, and tell the open passes of it so that their

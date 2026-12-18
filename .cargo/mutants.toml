@@ -57,4 +57,14 @@ exclude_re = [
     "replace < with <= in bounded_distances",
     # reason: equivalent: an equal key can only be the same neighbor, so < and <= pick the same next hop (next_hop.rs best_neighbor).
     "replace < with <= in best_neighbor",
+    # reason: equivalent: the branch is reached only when the count does not fit an i64, and 0 fits, so `< 0` and `<= 0` agree (unix_secs.rs UnixSecs::clamped).
+    "replace < with <= in UnixSecs::clamped",
+    # reason: equivalent while no override is set: Tuning::current reads a process-global override that no hermetic unit test can set and unset without racing other tests.
+    "replace current -> Tuning with Default::default\\(\\)",
+    # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
+    "replace config -> LogConfig with",
+    # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
+    "replace configured_base -> Option<PathBuf> with",
+    # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
+    "replace log_raw -> bool with",
 ]

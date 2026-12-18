@@ -72,3 +72,40 @@ fn a_peer_is_silent_exactly_past_the_timeout_and_a_forgiven_peer_is_not() {
         "a peer that is behind and not yet silent"
     );
 }
+
+/// A frame that does not vouch for a peer leaves its record as it was, both instants, and any other frame moves both to the
+/// present; a peer that is new gets a record from any frame, vouching or not.
+#[kani::proof]
+fn a_frame_that_does_not_vouch_leaves_the_record_and_a_new_peer_gets_one() {
+    let mark: u8 = kani::any();
+    let real: u8 = kani::any();
+    let now: u8 = kani::any();
+    let refresh: bool = kani::any();
+    let held = Heard { mark, real };
+
+    let kept = Heard::after_frame(Some(held), now, refresh);
+    let fresh = Heard::after_frame(None, now, refresh);
+
+    if refresh {
+        assert_eq!(
+            kept,
+            Heard::at(now),
+            "a frame that vouches moves both instants"
+        );
+    } else {
+        assert_eq!(
+            kept, held,
+            "a frame that does not vouch moves neither instant"
+        );
+    }
+    assert_eq!(
+        fresh,
+        Heard::at(now),
+        "a new peer is heard at the frame, vouching or not"
+    );
+    kani::cover!(
+        !refresh && kept == held && mark != now,
+        "a record that stays"
+    );
+    kani::cover!(refresh && kept != held, "a record that moves");
+}

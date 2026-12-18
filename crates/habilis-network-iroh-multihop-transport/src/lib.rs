@@ -1160,6 +1160,55 @@ mod tests {
         MultihopHandle::new(secret, underlay, config).expect("underlay on the derived key")
     }
 
+    /// Feed the topology of `handle` with a mesh whose members all name each other: `nodes` are the other members
+    /// with the links that they name, and `own` the links of the handle. A link is an edge only when both ends
+    /// name it, so every link that one end names and the other does not gets its other end at the same cost.
+    fn feed_mutual_mesh(
+        handle: &MultihopHandle,
+        me: &SecretKey,
+        nodes: &[(&SecretKey, Vec<(AppId, u32)>)],
+        own: Vec<(AppId, u32)>,
+    ) {
+        let me_id = AppId::new(me.public());
+        let mut members: Vec<(AppId, Vec<(AppId, u32)>)> = Vec::new();
+        for (node, links) in nodes {
+            members.push((AppId::new(node.public()), links.clone()));
+        }
+        members.push((me_id, own));
+        let mut claims: Vec<(AppId, AppId, u32)> = Vec::new();
+        for (from, out) in &members {
+            for (to, cost) in out {
+                claims.push((*from, *to, *cost));
+            }
+        }
+        for (from, to, cost) in claims {
+            if let Some((_, out)) = members.iter_mut().find(|(origin, _)| *origin == to)
+                && !out.iter().any(|(named, _)| *named == from)
+            {
+                out.push((from, cost));
+            }
+        }
+        for (origin, links) in members {
+            if origin == me_id {
+                assert!(
+                    handle.feed_topology(handle.link_vector(links)),
+                    "the vector of the handle feeds the topology"
+                );
+                continue;
+            }
+            let (node, _) = nodes
+                .iter()
+                .find(|(node, _)| AppId::new(node.public()) == origin)
+                .expect("a member of the mesh");
+            let _ = handle.feed_topology(crate::LinkVector::signed(
+                node,
+                topology::wall_clock_ms(),
+                iroh::EndpointAddr::new(underlay_secret(node).public()),
+                links,
+            ));
+        }
+    }
+
     /// A handle on a loopback underlay that knows two node-disjoint routes to
     /// `dst`: a short one, `short -> dst`, and a long one, `long_a -> long_b -> dst`.
     /// Returns the handle and the hops, each as `(app id, underlay id)`.
@@ -1170,22 +1219,16 @@ mod tests {
                 .expect("underlay on the derived key");
         let nodes = [62_u8, 63, 64, 65].map(|seed| SecretKey::from_bytes(&[seed; 32]));
         let [short, long_a, long_b, dst] = nodes.each_ref().map(|node| AppId::new(node.public()));
-        let advertise = |node: &SecretKey, links: Vec<(AppId, u32)>| {
-            let underlay = iroh::EndpointAddr::new(underlay_secret(node).public());
-            let _ = handle.feed_topology(crate::LinkVector::signed(
-                node,
-                topology::wall_clock_ms(),
-                underlay,
-                links,
-            ));
-        };
-        advertise(&nodes[0], vec![(dst, 1)]);
-        advertise(&nodes[1], vec![(long_b, 1)]);
-        advertise(&nodes[2], vec![(dst, 1)]);
-        advertise(&nodes[3], vec![]);
-        assert!(
-            handle.feed_topology(handle.link_vector(vec![(short, 1), (long_a, 1)])),
-            "the two-route vector feeds the topology"
+        feed_mutual_mesh(
+            &handle,
+            &me,
+            &[
+                (&nodes[0], vec![(dst, 1)]),
+                (&nodes[1], vec![(long_b, 1)]),
+                (&nodes[2], vec![(dst, 1)]),
+                (&nodes[3], vec![]),
+            ],
+            vec![(short, 1), (long_a, 1)],
         );
         let hops = nodes.map(|node| {
             (
@@ -1284,22 +1327,11 @@ mod tests {
                 SecretKey::from_bytes(&[72; 32]),
                 SecretKey::from_bytes(&[73; 32]),
             );
-            let advertise = |node: &SecretKey, links: Vec<(AppId, u32)>| {
-                let _ = handle.feed_topology(crate::LinkVector::signed(
-                    node,
-                    topology::wall_clock_ms(),
-                    iroh::EndpointAddr::new(underlay_secret(node).public()),
-                    links,
-                ));
-            };
-            advertise(&via, vec![(AppId::new(dst.public()), 1)]);
-            advertise(&dst, vec![]);
-            assert!(
-                handle.feed_topology(handle.link_vector(vec![
-                    (AppId::new(dst.public()), 1),
-                    (AppId::new(via.public()), 1),
-                ])),
-                "the direct route's vector feeds the topology"
+            feed_mutual_mesh(
+                &handle,
+                &me,
+                &[(&via, vec![(AppId::new(dst.public()), 1)]), (&dst, vec![])],
+                vec![(AppId::new(dst.public()), 1), (AppId::new(via.public()), 1)],
             );
             let dst_id = AppId::new(dst.public());
             assert_eq!(first_hop_of(&handle, dst_id), dst_id, "direct");
@@ -1327,22 +1359,16 @@ mod tests {
                 .expect("underlay on the derived key");
         let nodes = [92_u8, 93, 94, 95].map(|seed| SecretKey::from_bytes(&[seed; 32]));
         let [a1, a2, tab, dst] = nodes.each_ref().map(|node| AppId::new(node.public()));
-        let advertise = |node: &SecretKey, links: Vec<(AppId, u32)>| {
-            let underlay = iroh::EndpointAddr::new(underlay_secret(node).public());
-            let _ = handle.feed_topology(crate::LinkVector::signed(
-                node,
-                topology::wall_clock_ms(),
-                underlay,
-                links,
-            ));
-        };
-        advertise(&nodes[0], vec![(a2, 10)]);
-        advertise(&nodes[1], vec![(dst, 10)]);
-        advertise(&nodes[2], vec![(dst, 100)]);
-        advertise(&nodes[3], vec![]);
-        assert!(
-            handle.feed_topology(handle.link_vector(vec![(a1, 10), (tab, 10)])),
-            "the native and browser vector feeds the topology"
+        feed_mutual_mesh(
+            &handle,
+            &me,
+            &[
+                (&nodes[0], vec![(a2, 10)]),
+                (&nodes[1], vec![(dst, 10)]),
+                (&nodes[2], vec![(dst, 100)]),
+                (&nodes[3], vec![]),
+            ],
+            vec![(a1, 10), (tab, 10)],
         );
         let hops = nodes.map(|node| {
             (

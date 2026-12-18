@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::lifecycle::suspend_ledger::SuspendLedger;
+use crate::lifecycle::suspend_ledger::{Gap, SuspendLedger};
 use crate::util::moment::Moment;
 
 /// A moment of the proofs' clock, in seconds.
@@ -17,6 +17,14 @@ impl Moment for Tick {
 
 /// The window of confirmation of the proofs, in seconds.
 const WINDOW: Duration = Duration::from_secs(3);
+
+/// The gap of `missed` against the window of the proofs.
+fn gap(missed: Duration) -> Gap {
+    Gap {
+        missed,
+        window: WINDOW,
+    }
+}
 
 /// A gap longer than the window, in seconds, that the proofs can note.
 fn any_gap() -> Duration {
@@ -33,10 +41,10 @@ fn a_second_gap_never_extends_the_window_and_noise_is_not_noted() {
     let mut ledger: SuspendLedger<Tick> = SuspendLedger::default();
     let (first, second) = (any_gap(), any_gap());
 
-    ledger.note(Tick(first_at), WINDOW, WINDOW);
+    ledger.note(Tick(first_at), gap(WINDOW));
     assert!(ledger.pending.is_none(), "a gap of the window is noise");
-    ledger.note(Tick(first_at), first, WINDOW);
-    ledger.note(Tick(first_at + later), second, WINDOW);
+    ledger.note(Tick(first_at), gap(first));
+    ledger.note(Tick(first_at + later), gap(second));
 
     let pending = ledger.pending.expect("a gap past the window is noted");
     if later <= 3 {
@@ -69,7 +77,13 @@ fn an_unconfirmed_stretch_ages_nobody_and_a_confirmed_one_is_given_once() {
     let agrees: bool = kani::any();
     let mut ledger: SuspendLedger<Tick> = SuspendLedger::default();
     let gap = any_gap();
-    ledger.note(Tick(at), gap, WINDOW);
+    ledger.note(
+        Tick(at),
+        Gap {
+            missed: gap,
+            window: WINDOW,
+        },
+    );
 
     assert_eq!(
         ledger.missed_since(Tick(heard)),

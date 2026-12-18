@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use crate::pass_ledger::Taken;
 use crate::{ChunkError, ChunkHash, ChunkStore, Root};
 
 /// One reclamation pass over a store, between its start and its sweep.
@@ -62,21 +63,19 @@ pub struct Marking<'store, Store: ChunkStore> {
 pub struct Live {
     marked: HashSet<ChunkHash>,
     /// The chunks that the store took after the pass began: in no marked root yet, and not garbage.
-    taken: HashSet<ChunkHash>,
+    /// Shared with the ledger until the pass is dropped, so it also holds what the store takes while the sweep runs.
+    taken: Taken,
 }
 
 impl Live {
-    /// Whether a sweep keeps a chunk: it was marked, or the store took it after the pass began. Every other chunk is
-    /// garbage of an earlier time.
-    #[must_use]
-    pub(crate) fn keeps(marked: bool, taken_since_start: bool) -> bool {
-        marked || taken_since_start
-    }
-
-    /// Whether the sweep keeps `hash`: the pass marked it, or the store took it while the pass was open.
+    /// Whether the sweep keeps `hash`: the pass marked it, or the store took it while the pass was open, which lasts until the
+    /// sweep has deleted.
+    ///
+    /// # Panics
+    /// When another thread panicked while it held the set of the chunks that the store took.
     #[must_use]
     pub fn contains(&self, hash: &ChunkHash) -> bool {
-        Self::keeps(self.marked.contains(hash), self.taken.contains(hash))
+        self.marked.contains(hash) || self.taken.lock().expect("the taken lock").contains(hash)
     }
 }
 
@@ -84,13 +83,14 @@ impl<'store, Store: ChunkStore> Marking<'store, Store> {
     /// A pass over `store` with nothing marked yet. [`ChunkStore::start_marking`] is the way in. The store notes every
     /// chunk that it takes from now on, so the sweep keeps it.
     pub(crate) fn new(store: &'store Store) -> Self {
+        let (id, taken) = store.ledger().begin();
         Self {
             store,
             live: Live {
                 marked: HashSet::new(),
-                taken: HashSet::new(),
+                taken,
             },
-            id: store.ledger().begin(),
+            id,
         }
     }
 
@@ -118,18 +118,124 @@ impl<'store, Store: ChunkStore> Marking<'store, Store> {
     ///
     /// # Errors
     /// Whatever the backend raises while it deletes.
-    pub async fn sweep(mut self) -> Result<u64, ChunkError> {
-        self.live.taken = self.store.ledger().finish(self.id);
+    pub async fn sweep(self) -> Result<u64, ChunkError> {
+        // The pass stays open through the deletion: its drop ends it. A chunk that a writer notes after the store lists
+        // and before it deletes is in `taken`, and so is kept.
         self.store.sweep_except(&self.live).await
     }
 }
 
 impl<Store: ChunkStore> Drop for Marking<'_, Store> {
-    /// A pass that is dropped, or swept, is no longer open: the ledger stops noting for it.
+    /// A pass that is dropped, or swept, is no longer open: the ledger stops noting for it. A swept pass ends here, after its deletion.
     fn drop(&mut self) {
         self.store.ledger().finish(self.id);
     }
 }
 
-#[cfg(kani)]
-mod proofs;
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use crate::{
+        ChunkError, ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, InMemoryStore,
+        Live, PassLedger, Root, chunk_hash,
+    };
+
+    /// A store that writes a chunk of its own in the middle of a sweep, as a writer on another thread would.
+    struct RacingStore {
+        inner: InMemoryStore,
+        late: (ChunkHash, &'static [u8]),
+    }
+
+    impl ChunkSource for RacingStore {
+        fn get(
+            &self,
+            hash: ChunkHash,
+        ) -> impl Future<Output = Result<Option<Vec<u8>>, ChunkError>> {
+            self.inner.get(hash)
+        }
+        fn has(&self, hash: ChunkHash) -> impl Future<Output = Result<bool, ChunkError>> {
+            self.inner.has(hash)
+        }
+        fn map(&self, root: Root) -> impl Future<Output = Result<Option<ChunkMap>, ChunkError>> {
+            self.inner.map(root)
+        }
+        fn coverage(&self, root: Root) -> impl Future<Output = Result<Coverage, ChunkError>> {
+            self.inner.coverage(root)
+        }
+        fn bind(&self, file: &FileId) -> impl Future<Output = Result<Option<Root>, ChunkError>> {
+            self.inner.bind(file)
+        }
+    }
+
+    impl ChunkStore for RacingStore {
+        fn ledger(&self) -> &PassLedger {
+            self.inner.ledger()
+        }
+        fn put_chunk(
+            &self,
+            hash: ChunkHash,
+            bytes: &[u8],
+        ) -> impl Future<Output = Result<(), ChunkError>> {
+            self.inner.put_chunk(hash, bytes)
+        }
+        fn put_map(&self, map: &ChunkMap) -> impl Future<Output = Result<(), ChunkError>> {
+            self.inner.put_map(map)
+        }
+        fn drop_map(&self, root: Root) -> impl Future<Output = Result<(), ChunkError>> {
+            self.inner.drop_map(root)
+        }
+        fn set_bind(
+            &self,
+            file: &FileId,
+            root: Root,
+        ) -> impl Future<Output = Result<(), ChunkError>> {
+            self.inner.set_bind(file, root)
+        }
+        async fn sweep_except(&self, live: &Live) -> Result<u64, ChunkError> {
+            // A put on another thread, after the sweep began and before it deletes.
+            self.put(self.late.0, self.late.1).await?;
+            self.inner.sweep_except(live).await
+        }
+        fn clear(&self, hashes: &[ChunkHash]) -> impl Future<Output = Result<(), ChunkError>> {
+            self.inner.clear(hashes)
+        }
+    }
+
+    /// Run one body that never parks: every future of the in-memory store is ready.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = Box::pin(future);
+        let mut context = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("a store future parked; this test has no reactor"),
+        }
+    }
+
+    #[test]
+    fn a_chunk_put_while_the_sweep_runs_survives_it() {
+        block_on(a_chunk_put_while_the_sweep_runs_survives_it_body());
+    }
+
+    async fn a_chunk_put_while_the_sweep_runs_survives_it_body() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let late = (chunk_hash(b"late"), b"late".as_slice());
+        let store = RacingStore {
+            inner: InMemoryStore::default(),
+            late,
+        };
+        store
+            .inner
+            .put(chunk_hash(b"old"), b"old")
+            .await
+            .expect("put");
+
+        let swept = store.start_marking().sweep().await.expect("sweep");
+
+        assert_eq!(swept, 1, "only the garbage of an earlier time goes");
+        assert!(
+            store.has(late.0).await.expect("has"),
+            "a chunk put while the sweep ran was deleted"
+        );
+    }
+}

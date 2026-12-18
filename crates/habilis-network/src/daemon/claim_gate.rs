@@ -14,20 +14,40 @@ pub(super) enum ClaimGate {
     Claim,
 }
 
+/// What a probe of the public rendezvous found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Probe {
+    /// A beacon holds the rendezvous.
+    FoundRival,
+    /// Nobody answered for it: it reads free.
+    ReadFree,
+}
+
+/// What the probe before this one read: the one free reading that a claim needs two of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// The probe before read the rendezvous free, and nothing has reset the count.
+    Free,
+    /// No free reading is kept.
+    NoneKept,
+}
+
 impl ClaimGate {
-    /// The gate after a probe that did or did not find a rival, when the probe before it read the rendezvous
-    /// free or did not.
-    pub(super) fn after(found_rival: bool, previous_read_free: bool) -> Self {
-        match (found_rival, previous_read_free) {
-            (true, _) => Self::StayPeer,
-            (false, false) => Self::WaitForSecondReading,
-            (false, true) => Self::Claim,
+    /// The gate after `probe`, when the probe before it left `before`.
+    pub(super) fn after(probe: Probe, before: Reading) -> Self {
+        match (probe, before) {
+            (Probe::FoundRival, _) => Self::StayPeer,
+            (Probe::ReadFree, Reading::NoneKept) => Self::WaitForSecondReading,
+            (Probe::ReadFree, Reading::Free) => Self::Claim,
         }
     }
 
-    /// Whether the next probe has a free reading before it: only the first free reading is kept.
-    pub(super) fn keeps_free_reading(self) -> bool {
-        self == Self::WaitForSecondReading
+    /// The reading that the next probe finds: only the first free reading is kept.
+    pub(super) fn reading_after(self) -> Reading {
+        match self {
+            Self::WaitForSecondReading => Reading::Free,
+            Self::StayPeer | Self::Claim => Reading::NoneKept,
+        }
     }
 }
 

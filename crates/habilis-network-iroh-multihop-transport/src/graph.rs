@@ -25,6 +25,12 @@ pub(crate) struct Link {
     pub(crate) cost: LinkMetric,
 }
 
+/// Whether the link between two members is an edge: both ends name it, and the end that is asked about has a
+/// usable cost. A claim of one end alone adds nothing.
+pub(crate) fn usable_link(a_names_b: bool, b_names_a: bool) -> bool {
+    a_names_b && b_names_a
+}
+
 impl Graph {
     /// Record a usable directed link `from -> to`. An unusable
     /// ([`LinkMetric::INFINITE`]) cost is dropped — an unusable link is the same

@@ -11,6 +11,7 @@
 
 use crate::config::Config;
 use crate::frame::Frame;
+use crate::input_queue::QUEUE_LEN;
 use crate::player_handle::PlayerHandle;
 use crate::time_sync::{TimeSync, frame_advantage};
 use crate::transport::{Body, InputPacket, Message};
@@ -106,8 +107,6 @@ pub(crate) struct PeerProtocol<T: Config> {
     /// Ticks since the outstanding sync request went out, so it is resent on
     /// a cadence rather than every tick. `0` means "send one now".
     since_sync_request: u32,
-    /// The input delay of the session, which the peers share: the frame that a first packet may start at, at most.
-    input_delay: usize,
     /// Highest frame we have a real input from this peer for.
     last_received_frame: Frame,
     /// Highest frame *they* have acked from us — everything past this is
@@ -154,14 +153,8 @@ impl<T: Config> fmt::Debug for PeerProtocol<T> {
 }
 
 impl<T: Config> PeerProtocol<T> {
-    pub(crate) fn new(
-        address: T::Address,
-        handle: PlayerHandle,
-        magic: u32,
-        input_delay: usize,
-    ) -> Self {
+    pub(crate) fn new(address: T::Address, handle: PlayerHandle, magic: u32) -> Self {
         Self {
-            input_delay,
             address,
             handle,
             state: PeerState::Syncing,
@@ -208,6 +201,10 @@ impl<T: Config> PeerProtocol<T> {
 
     /// Queue one of our own inputs for delivery.
     pub(crate) fn send_input(&mut self, frame: Frame, input: T::Input) {
+        // A peer that is gone sends nothing, so nothing queued for it would ever be drained.
+        if self.state == PeerState::Disconnected {
+            return;
+        }
         self.pending.push((frame, input));
     }
 
@@ -303,12 +300,28 @@ impl<T: Config> PeerProtocol<T> {
         self.pending
             .retain(|(frame, _)| *frame > self.last_acked_frame);
         let start_frame = self.pending.first().map(|(frame, _)| *frame)?;
-        let inputs: Vec<T::Input> = self.pending.iter().map(|(_, input)| *input).collect();
-        Some(self.wrap(Body::Input(InputPacket {
-            start_frame,
-            ack_frame: self.ack_frame(),
-            inputs,
-        })))
+        // The oldest unacked inputs that fit one packet: a packet past the wire limit is dropped by the
+        // layer below and never arrives, and since the peer then never acks, the same packet would be
+        // built again for the rest of the match. What does not fit goes in the next one, once these are acked.
+        let mut count = self.pending.len();
+        loop {
+            let inputs: Vec<T::Input> = self
+                .pending
+                .iter()
+                .take(count)
+                .map(|(_, input)| *input)
+                .collect();
+            let message = self.wrap(Body::Input(InputPacket {
+                start_frame,
+                ack_frame: self.ack_frame(),
+                inputs,
+            }));
+            let size = serde_json::to_string(&message).map_or(0, |text| text.len());
+            if size <= INPUT_PACKET_BUDGET || count <= 1 {
+                return Some(message);
+            }
+            count = (count * INPUT_PACKET_BUDGET / size).clamp(1, count - 1);
+        }
     }
 
     /// The highest frame received contiguously, or `None` before the first.
@@ -482,7 +495,7 @@ impl<T: Config> PeerProtocol<T> {
                 // packet legitimately starts above zero. That is not a hole:
                 // our own queue fills the same frames the same way through
                 // the same code path, so both sides agree on them.
-                match take_up(self.last_received_frame, packet, self.input_delay) {
+                match take_up(self.last_received_frame, packet) {
                     Err(Dropped::Hole) => {
                         tracing::trace!(
                             handle = self.handle.index(),
@@ -492,11 +505,11 @@ impl<T: Config> PeerProtocol<T> {
                         );
                         return (inputs, events);
                     }
-                    Err(Dropped::PastDelay) => {
+                    Err(Dropped::PastRing) => {
                         tracing::trace!(
                             handle = self.handle.index(),
                             start_frame = packet.start_frame.get(),
-                            "dropped a first input packet that starts past the input delay"
+                            "dropped a first input packet that starts more than a ring past frame 0"
                         );
                         return (inputs, events);
                     }
@@ -565,10 +578,14 @@ enum Dropped {
     Hole,
     /// Its run of inputs goes past the last frame number.
     PastLastFrame,
-    /// A first packet that starts past the input delay: a sender files its first real input at frame
-    /// `delay`, so frames below the start would never arrive.
-    PastDelay,
+    /// A first packet that starts more than a ring of frames past frame 0: the input queue drops it, so it must not count as received.
+    /// The input delay is the sender's own and this end does not know it, so the ring is the bound.
+    PastRing,
 }
+
+/// The most bytes of JSON that one input packet may take: the whole message that carries it must stay under
+/// the wire limit of one gossip message (3840 bytes), with its envelope, and a sealed body grows by a third.
+const INPUT_PACKET_BUDGET: usize = 2048;
 
 /// How many checksums of each side are kept for a comparison: only recent frames can still be contested.
 const CHECKSUMS_KEPT: usize = 64;
@@ -669,15 +686,14 @@ fn admission(
 fn take_up<Input: Copy>(
     last_received: Frame,
     packet: &InputPacket<Input>,
-    input_delay: usize,
 ) -> Result<Vec<(Frame, Input)>, Dropped> {
     if last_received != Frame::NULL && packet.start_frame > last_received + 1 {
         return Err(Dropped::Hole);
     }
     if last_received == Frame::NULL
-        && i64::from(packet.start_frame.get()) > i64::try_from(input_delay).unwrap_or(i64::MAX)
+        && i64::from(packet.start_frame.get()) > i64::try_from(QUEUE_LEN).unwrap_or(i64::MAX)
     {
-        return Err(Dropped::PastDelay);
+        return Err(Dropped::PastRing);
     }
     let count = i64::try_from(packet.inputs.len()).unwrap_or(i64::MAX);
     let last = i64::from(packet.start_frame.get()).saturating_add(count) - 1;
@@ -701,7 +717,7 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{Body, PeerEvent, PeerProtocol, PeerState, SYNC_RESEND_EVERY_TICKS};
+    use super::{Body, PeerEvent, PeerProtocol, PeerState, QUEUE_LEN, SYNC_RESEND_EVERY_TICKS};
     use crate::frame::Frame;
     use crate::player_handle::PlayerHandle;
     use crate::test_game::TestGame;
@@ -721,7 +737,7 @@ mod tests {
     }
 
     fn syncing_peer() -> PeerProtocol<TestGame> {
-        PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234, 0)
+        PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234)
     }
 
     /// How many sync requests one tick produced.
@@ -922,33 +938,52 @@ mod tests {
         );
     }
 
-    /// A first packet is exempt from the hole check only up to the input delay of the session, which is the frame
-    /// that a sender files its first real input at; a frame past it leaves frames that never arrive, and the peer
-    /// must not count it as received.
+    /// The delay is the sender's own, and a peer does not know it: a peer of a longer input delay than ours sends its first input at a
+    /// later frame, and we must take it, not drop it for ever.
     #[test]
-    fn a_first_packet_past_the_input_delay_is_dropped_and_one_at_it_is_taken() {
+    fn a_first_packet_of_a_peer_with_a_longer_input_delay_is_taken() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut late = running_peer();
-        late.input_delay = 3;
-        let mut on_time = running_peer();
-        on_time.input_delay = 3;
+        let mut peer = running_peer();
         let mut replies = Vec::new();
 
-        let (far, _) = late.on_message(&input_packet(100, &[1]), &mut replies);
-        let (past, _) = late.on_message(&input_packet(4, &[1]), &mut replies);
-        let (at, _) = on_time.on_message(&input_packet(3, &[1]), &mut replies);
+        let (inputs, _) = peer.on_message(&input_packet(5, &[1]), &mut replies);
 
-        assert!(
-            far.is_empty(),
-            "a frame far past the delay is dropped, though the ring holds it"
-        );
-        assert!(past.is_empty(), "a frame one past the delay is dropped");
         assert_eq!(
-            late.received_through(),
+            inputs.len(),
+            1,
+            "a first packet at frame 5 is taken whatever delay this end has"
+        );
+        assert_eq!(
+            peer.received_through(),
+            Some(Frame::new(5)),
+            "and it counts as received"
+        );
+    }
+
+    /// A first packet is exempt from the hole check only as far as the input queue fills the frames below it: a start more than a ring of frames
+    /// past frame 0 is one that the queue drops, and it must not count as received.
+    #[test]
+    fn a_first_packet_more_than_a_ring_past_frame_zero_is_dropped_and_one_at_the_ring_is_taken() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut far = running_peer();
+        let mut at = running_peer();
+        let mut replies = Vec::new();
+        let ring = i32::try_from(QUEUE_LEN).expect("the ring length is small");
+
+        let (past, _) = far.on_message(&input_packet(ring + 1, &[1]), &mut replies);
+        let (taken, _) = at.on_message(&input_packet(ring, &[1]), &mut replies);
+
+        assert!(past.is_empty(), "one frame past the ring is dropped");
+        assert_eq!(
+            far.received_through(),
             None,
             "a dropped packet is not a received frame"
         );
-        assert_eq!(at.len(), 1, "a first packet at the delay is taken");
+        assert_eq!(
+            taken.len(),
+            1,
+            "a start at the ring is taken, as the queue fills it"
+        );
     }
 
     /// A peer that went quiet past the timeout is gone for this session. A packet of its session that arrives
@@ -1031,6 +1066,69 @@ mod tests {
         assert!(
             ours_first.is_empty() && theirs_first.is_empty() && after.is_empty(),
             "no desync"
+        );
+    }
+
+    /// A peer that is gone for this session sends nothing, so an input queued for it is never drained: it would
+    /// grow by one a frame for the rest of the match.
+    #[test]
+    fn a_disconnected_peer_keeps_no_input_for_delivery() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        peer.state = PeerState::Disconnected;
+
+        for frame in 0..100 {
+            peer.send_input(Frame::new(frame), test_game::TestInput(frame));
+        }
+
+        assert!(
+            peer.pending.is_empty(),
+            "nothing is kept for a peer that is gone, got {}",
+            peer.pending.len()
+        );
+    }
+
+    /// Unacked inputs that do not fit one packet are sent oldest first in packets that do, so a long stall does not make a packet
+    /// the wire drops for ever.
+    #[test]
+    fn a_long_run_of_unacked_inputs_goes_out_in_packets_that_fit_the_wire() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        for frame in 0..2000 {
+            peer.send_input(Frame::new(frame), test_game::TestInput(frame));
+        }
+
+        let first = peer.input_message().expect("something is unacked");
+
+        let size = serde_json::to_string(&first)
+            .expect("a packet serializes")
+            .len();
+        assert!(
+            size <= super::INPUT_PACKET_BUDGET,
+            "the packet fits the budget: {size} bytes"
+        );
+        let Body::Input(packet) = &first.body else {
+            panic!("an input packet");
+        };
+        assert_eq!(
+            packet.start_frame,
+            Frame::new(0),
+            "it starts at the oldest unacked frame"
+        );
+        assert!(
+            packet.inputs.len() > 1,
+            "and carries several: {}",
+            packet.inputs.len()
+        );
+        peer.last_acked_frame = Frame::new(i32::try_from(packet.inputs.len()).expect("small") - 1);
+        let next = peer.input_message().expect("more is unacked");
+        let Body::Input(second) = &next.body else {
+            panic!("an input packet");
+        };
+        assert_eq!(
+            second.start_frame,
+            Frame::new(i32::try_from(packet.inputs.len()).expect("small")),
+            "the next packet continues after the ack"
         );
     }
 }

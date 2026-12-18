@@ -1,6 +1,7 @@
 //! The registry of a node's open streams, by public id.
 
 use std::collections::HashMap;
+use std::mem;
 use std::sync::Mutex;
 
 use habilis_network::iroh::endpoint::{Connection, SendStream};
@@ -8,21 +9,52 @@ use habilis_network::protocol;
 use tokio::sync::oneshot;
 
 use crate::code;
-use crate::hash::{StreamId, StreamSecret};
+use crate::hash::{SECRET_LEN, StreamId, StreamSecret};
 
 use std::{fmt, sync};
+/// What a claim of an id that is not open is compared with, so that it does the work of one that is.
+const NO_SECRET: [u8; SECRET_LEN] = [0; SECRET_LEN];
+
 /// A consumer, admitted: the connection and the half the producer writes.
 pub(super) struct Link {
     pub(super) connection: Connection,
     pub(super) send: SendStream,
 }
 
-/// One open stream. `waiting` is taken by the first consumer that presents the
+/// One open stream. `slot` is taken by the first consumer that presents the
 /// secret; afterwards the stream is spent.
 #[derive(Debug)]
 pub(super) struct Entry {
     pub(super) secret: StreamSecret,
-    pub(super) waiting: Option<oneshot::Sender<Link>>,
+    pub(super) slot: Slot<oneshot::Sender<Link>>,
+}
+
+/// The one consumer slot of a stream: free with what the first consumer gets, or taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Slot<Consumer> {
+    /// No consumer has claimed the stream: the claim that opens it gets `Consumer`.
+    Free(Consumer),
+    /// A consumer has claimed the stream, and the stream is spent.
+    Taken,
+}
+
+impl<Consumer> Slot<Consumer> {
+    /// Takes what a free slot holds and leaves the slot taken, or gives nothing when it is taken already.
+    fn take(&mut self) -> Option<Consumer> {
+        match mem::replace(self, Self::Taken) {
+            Self::Free(consumer) => Some(consumer),
+            Self::Taken => None,
+        }
+    }
+}
+
+/// Whether the secret that a consumer presented is the one of the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SecretCheck {
+    /// The consumer presented the secret of the stream.
+    Matches,
+    /// The consumer presented another secret.
+    Differs,
 }
 
 /// One claim on the slot of a stream. `entry` is the open stream under the id, if any, as whether the
@@ -30,10 +62,12 @@ pub(super) struct Entry {
 /// that is there goes to the consumer, and the next claim finds it empty and is told `TAKEN`. A wrong
 /// secret gets the answer of an id that is not open (`UNKNOWN`) and leaves the slot as it was, whether
 /// or not the stream is taken, so the answer tells a stranger nothing about which streams exist.
-pub(super) fn claim_slot<Slot>(entry: Option<(bool, &mut Option<Slot>)>) -> Result<Slot, u32> {
+pub(super) fn claim_slot<Consumer>(
+    entry: Option<(SecretCheck, &mut Slot<Consumer>)>,
+) -> Result<Consumer, u32> {
     match entry {
-        Some((true, waiting)) => waiting.take().ok_or(code::TAKEN),
-        Some((false, _)) | None => Err(code::UNKNOWN),
+        Some((SecretCheck::Matches, slot)) => slot.take().ok_or(code::TAKEN),
+        Some((SecretCheck::Differs, _)) | None => Err(code::UNKNOWN),
     }
 }
 
@@ -52,7 +86,7 @@ impl Registry {
             id,
             Entry {
                 secret,
-                waiting: Some(waiting),
+                slot: Slot::Free(waiting),
             },
         );
         attached
@@ -67,7 +101,10 @@ impl Registry {
     /// presented the secret cannot be dropped between its claim and its link.
     pub(super) fn forget_unless_claimed(&self, id: &StreamId) -> bool {
         let mut entries = self.entries();
-        if entries.get(id).is_some_and(|entry| entry.waiting.is_none()) {
+        if entries
+            .get(id)
+            .is_some_and(|entry| matches!(entry.slot, Slot::Taken))
+        {
             return false;
         }
         entries.remove(id);
@@ -88,11 +125,18 @@ impl Registry {
         secret: &StreamSecret,
     ) -> Result<oneshot::Sender<Link>, u32> {
         let mut entries = self.entries();
-        let entry: Option<(bool, &mut Option<oneshot::Sender<Link>>)> =
-            entries.get_mut(id).map(|entry| {
-                let secret_ok = protocol::ct_eq(secret.as_bytes(), entry.secret.as_bytes());
-                (secret_ok, &mut entry.waiting)
-            });
+        // The secret is compared whether or not the id is open, against a fixed secret on a miss, so the work of a claim
+        // does not tell an id that is not open from a secret that is wrong.
+        let expected = entries
+            .get(id)
+            .map_or(&NO_SECRET, |entry| entry.secret.as_bytes());
+        let check = if protocol::ct_eq(secret.as_bytes(), expected) {
+            SecretCheck::Matches
+        } else {
+            SecretCheck::Differs
+        };
+        let entry: Option<(SecretCheck, &mut Slot<oneshot::Sender<Link>>)> =
+            entries.get_mut(id).map(|entry| (check, &mut entry.slot));
         claim_slot(entry)
     }
 }
@@ -118,3 +162,48 @@ impl fmt::Debug for Link {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::Registry;
+    use crate::code;
+    use crate::hash::{ID_LEN, SECRET_LEN, StreamId, StreamSecret};
+
+    #[test]
+    fn a_claim_of_an_id_that_is_not_open_is_unknown_even_with_the_fixed_secret() {
+        let registry = Registry::default();
+        let id = StreamId::from([1; ID_LEN]);
+        let zero = StreamSecret::from([0; SECRET_LEN]);
+
+        assert_eq!(
+            registry.claim(&id, &zero).err(),
+            Some(code::UNKNOWN),
+            "the secret that an unknown id is compared with must not open it"
+        );
+    }
+
+    #[test]
+    fn a_claim_with_the_right_secret_takes_the_slot_once() {
+        let registry = Registry::default();
+        let id = StreamId::from([2; ID_LEN]);
+        let secret = StreamSecret::from([7; SECRET_LEN]);
+        let _attached = registry.open(id, StreamSecret::from([7; SECRET_LEN]));
+
+        assert!(
+            registry.claim(&id, &secret).is_ok(),
+            "the right secret is admitted"
+        );
+        assert_eq!(
+            registry.claim(&id, &secret).err(),
+            Some(code::TAKEN),
+            "the slot is taken once"
+        );
+        assert_eq!(
+            registry
+                .claim(&id, &StreamSecret::from([8; SECRET_LEN]))
+                .err(),
+            Some(code::UNKNOWN),
+            "a wrong secret is told nothing about the stream"
+        );
+    }
+}

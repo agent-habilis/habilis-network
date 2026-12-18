@@ -61,12 +61,11 @@ fn an_admission_never_evicts_a_neighbor_a_busy_peer_or_the_rendezvous() {
     let in_a_pool = entry.counted() || entry.extra();
     let candidate = in_a_pool && entry.evictable();
 
-    if candidate {
-        assert!(
-            !entry.neighbor && entry.busy == 0 && !entry.rendezvous,
-            "a candidate of an admission is no neighbor, no busy peer and no rendezvous"
-        );
-    }
+    assert_eq!(
+        candidate,
+        in_a_pool && !entry.neighbor && entry.busy == 0 && !entry.rendezvous,
+        "an entry of a pool is a candidate of an admission exactly when it is no neighbor, no busy peer and no rendezvous"
+    );
     kani::cover!(
         candidate && entry.counted(),
         "a unit that an admission may evict"

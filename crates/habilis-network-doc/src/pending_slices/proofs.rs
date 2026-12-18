@@ -109,8 +109,43 @@ fn a_hold_keeps_the_cap_and_one_place_for_each_key_and_a_replace_keeps_its_place
     let arrival_before = arrival_of(&pending, key);
     let first_before = arrival_of(&pending, 0);
     let second_before = arrival_of(&pending, 1);
-    let outcome = pending.hold(key, &key, version, now);
+    let old = pending.held.get(&key).copied();
+    // The frame of the proofs is its key, so a frame of 9 is no held frame.
+    let outcome = pending.hold(key, &9, version, now);
     assert_consistent(&pending);
+    if let Some(before) = old {
+        let after = pending
+            .held
+            .get(&key)
+            .copied()
+            .expect("a held key stays held");
+        if version <= before.version {
+            assert!(
+                outcome == Held::Refused,
+                "a version that is not newer than the held one was not refused"
+            );
+            assert!(
+                after.version == before.version
+                    && after.since == before.since
+                    && after.frame == before.frame,
+                "a refused frame changed the held one"
+            );
+        } else {
+            assert!(
+                outcome == Held::Replaced,
+                "a newer version of a held key did not replace it"
+            );
+            assert!(
+                after.version == version && after.since == now && after.frame == 9,
+                "a replace did not take the version, the time and the frame of the new frame"
+            );
+        }
+    } else {
+        assert!(
+            outcome != Held::Refused && outcome != Held::Replaced,
+            "a key that was not held was refused or replaced"
+        );
+    }
     if outcome == Held::Replaced {
         assert!(
             arrival_of(&pending, key) == arrival_before,

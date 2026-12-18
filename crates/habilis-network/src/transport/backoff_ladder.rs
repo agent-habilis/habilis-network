@@ -3,15 +3,28 @@
 
 use std::time::Duration;
 
-/// The step after `step`: doubled, and no longer than `longest`. No step overflows.
-pub(crate) fn doubled(step: Duration, longest: Duration) -> Duration {
-    step.saturating_mul(2).min(longest)
+/// The longest step of a backoff: the ladder that its steps climb and the quiet that starts it again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ladder {
+    longest: Duration,
 }
 
-/// Whether a record whose wait ended `since_end` ago is forgotten: the peer was quiet for the longest step, so it
-/// starts again at the first one, and the map that holds the records stays bounded by the peers asked lately.
-pub(crate) fn is_forgotten(since_end: Duration, longest: Duration) -> bool {
-    since_end >= longest
+impl Ladder {
+    /// The ladder whose steps stop at `longest`.
+    pub(crate) fn new(longest: Duration) -> Self {
+        Self { longest }
+    }
+
+    /// The step after `step`: doubled, and no longer than the longest. No step overflows.
+    pub(crate) fn doubled(self, step: Duration) -> Duration {
+        step.saturating_mul(2).min(self.longest)
+    }
+
+    /// Whether a record whose wait ended `since_end` ago is forgotten: the peer was quiet for the longest step, so it
+    /// starts again at the first one, and the map that holds the records stays bounded by the peers asked lately.
+    pub(crate) fn is_forgotten(self, since_end: Duration) -> bool {
+        since_end >= self.longest
+    }
 }
 
 #[cfg(kani)]

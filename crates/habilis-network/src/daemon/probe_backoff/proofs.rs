@@ -36,6 +36,14 @@ fn the_wait_of_a_rival_never_shrinks_and_never_passes_eight_bases_or_the_longest
         wait <= later,
         "a wait never shrinks while the rival is found"
     );
+    let longest = HEAL_PROBE_BACKOFF_MAX.min(base * 8);
+    if rivals < 3 {
+        assert_eq!(
+            probe_backoff::wait_after(base, rivals + 1),
+            (wait * 2).min(longest),
+            "each rival in a row doubles the wait, up to the longest"
+        );
+    }
     assert!(wait <= HEAL_PROBE_BACKOFF_MAX, "no wait passes the longest");
     assert!(wait <= base * 8, "no wait passes eight heal intervals");
     assert_eq!(
