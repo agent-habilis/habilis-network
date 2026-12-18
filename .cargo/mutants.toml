@@ -67,4 +67,6 @@ exclude_re = [
     "replace configured_base -> Option<PathBuf> with",
     # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
     "replace log_raw -> bool with",
+    # reason: log-only: it picks whether a debug line is written (SliceStore::hold_pending logs the eviction at the pending cap, and nothing else reads the outcome there).
+    "slice_store\\.rs:\\d+:\\d+: replace == with != in SliceStore::hold_pending",
 ]
