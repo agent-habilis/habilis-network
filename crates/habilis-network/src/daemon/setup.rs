@@ -19,6 +19,7 @@ use crate::transport::UdpTransport;
 
 use anyhow::Result;
 
+#[cfg(feature = "host")]
 use super::DaemonHolder;
 #[cfg(all(unix, feature = "host"))]
 use super::daemon_lock::DaemonLock;
