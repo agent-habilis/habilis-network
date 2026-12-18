@@ -1,0 +1,86 @@
+name: Fuzz
+
+# Every fuzz target of `FUZZ_TARGETS` (tasks/src/fuzz/fuzz_target.rs), one after the other, by hand. A pull request runs no fuzzer: the
+# harnesses are `#[test]`s, and `cargo test` replays the corpus and the crashes that are checked in. This run grows the corpus and
+# looks for new crashes. It never blocks anything and has no schedule (open-questions-for-user.md #12: adding the weekly `schedule:`
+# is one line). Run it from the Actions tab, or `cargo task fuzz <target> --secs N` locally.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: One target by name (`cargo task fuzz` lists them), or empty for all of them
+        required: false
+        default: ""
+      secs:
+        description: Seconds for each target
+        required: false
+        default: "120"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Reads rust-toolchain.toml, which is the nightly that the sanitizer build needs.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fuzz
+
+      - name: Cache cargo-bolero
+        id: bolero-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-bolero
+          key: cargo-bolero-0.13.5-libfuzzer-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-bolero
+        if: steps.bolero-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-bolero --version 0.13.5 --no-default-features --features libfuzzer
+
+      # Each target runs for `secs` seconds with the limits of its row (input length, resident memory, the size of one allocation).
+      - name: Fuzz the targets
+        env:
+          TARGET: ${{ inputs.target }}
+          SECS: ${{ inputs.secs }}
+        run: |
+          if [ -n "$TARGET" ]; then
+            cargo task fuzz "$TARGET" --secs "$SECS"
+          else
+            cargo task fuzz --all --secs "$SECS"
+          fi
+
+      - name: Keep the corpus and the crashes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: |
+            crates/**/__fuzz__/**/corpus/
+            crates/**/__fuzz__/**/crashes/
+          if-no-files-found: ignore
+
+      - name: Open an issue for a crash
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "Fuzz: a target failed" \
+            --body "The fuzz run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} failed. The input is in the artifact \`fuzz-findings\`. Minimize it, check it in under the crate's \`fuzz-regressions/\`, and add a plain \`#[test]\` that fails first (AGENTS.md, Fuzzing)."
