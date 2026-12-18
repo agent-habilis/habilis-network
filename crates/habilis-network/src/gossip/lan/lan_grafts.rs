@@ -13,7 +13,8 @@ pub(super) const GRAFT_WINDOW: Duration = Duration::from_mins(1);
 
 /// How many requests of the window one member can take. A member whose record alternates between two
 /// addresses is a changed record at each sighting and is asked at once each time, so without this cap
-/// it takes every request of the window and no other member of the LAN is asked.
+/// it takes every request of the window and no other member of the LAN is asked. The cap bounds one flapper, not
+/// the window: four members that flap take all eight requests, and the window cap still holds.
 pub(super) const MAX_ASKS_PER_MEMBER: usize = 2;
 
 /// How long a member that is still not a neighbor waits before it is asked a second time. A
