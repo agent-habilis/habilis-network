@@ -17,6 +17,7 @@ use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag};
 use crate::gossip::body_seal::BodySeal;
 use crate::gossip::dial_plan::{DialFacts, DialPlan, LinkRoom};
 use crate::gossip::event::NodeEvent;
+use crate::gossip::refused::{KindClass, Refused, RefusedFacts};
 use crate::lifecycle::membership_update::{self, MembershipUpdate};
 use crate::protocol::messages::{Authored, MessageBody, MessageError, Proof, Verified, WireFrame};
 use crate::protocol::{
@@ -1157,40 +1158,40 @@ async fn roster_gate(
     }
     // A goodbye is signed by the key that leaves, whatever nickname the frame names: the gate refuses the
     // nickname, not the departure of a key of the roster, so the session of that key ends.
-    let goodbye = matches!(
-        verified.kind,
-        MessageKind::Presence {
-            subtype: PresenceSubtype::Left
-        }
-    );
     let key = verified.key();
-    if goodbye && (state.peers.contains(&key) || state.quiet.contains(&key)) {
-        let signed = lifecycle::Goodbye::Signed(verified);
-        lifecycle::end_session(key, signed, state, app, context).await;
-        return None;
-    }
-    if !is_membership_kind(&verified.kind) {
-        if matches!(verified.kind, MessageKind::PeerInfo) {
-            retain_refused_peer_info_address(verified, state);
+    let step = Refused::of(RefusedFacts {
+        class: KindClass::of(&verified.kind),
+        key_known: state.peers.contains(&key) || state.quiet.contains(&key),
+        claims_our_nickname: verified.author == *context.author,
+    });
+    match step {
+        Refused::EndSession => {
+            let signed = lifecycle::Goodbye::Signed(verified);
+            lifecycle::end_session(key, signed, state, app, context).await;
+            None
         }
-        // A claimant of OUR nickname that is chatty sends no `Alive` (`tick_alive` stays silent after any broadcast), so
-        // its other frames are asked for the proof too, after the address is retained: the same ask path, retry clock
-        // and budgets as for its `Alive` frame.
-        if verified.author == *context.author {
-            lifecycle::ask_for_proof(verified, state, context).await;
+        Refused::Relay {
+            retain_address,
+            ask_proof,
+        } => {
+            if retain_address {
+                retain_refused_peer_info_address(verified, state);
+            }
+            // A claimant of OUR nickname that is chatty sends no `Alive` (`tick_alive` stays silent after any broadcast), so
+            // its other frames are asked for the proof too, after the address is retained: the same ask path, retry clock
+            // and budgets as for its `Alive` frame.
+            if ask_proof {
+                lifecycle::ask_for_proof(verified, state, context).await;
+            }
+            Some(lifecycle::Observed::refused())
         }
-        return Some(lifecycle::Observed::refused());
-    }
-    let alive = matches!(
-        verified.kind,
-        MessageKind::Presence {
-            subtype: PresenceSubtype::Alive
+        Refused::Drop { ask_proof } => {
+            if ask_proof {
+                lifecycle::ask_for_proof(verified, state, context).await;
+            }
+            None
         }
-    );
-    if alive {
-        lifecycle::ask_for_proof(verified, state, context).await;
     }
-    None
 }
 
 /// Tell the operator that another member holds our nickname: the line that the app maps to its `nickname_held` event.
@@ -1225,21 +1226,6 @@ async fn end_displaced_sessions(
         let goodbye = lifecycle::Goodbye::Replaced(&verified.author);
         lifecycle::end_session(older, goodbye, state, app, context).await;
     }
-}
-
-/// Whether a frame of this kind changes the roster or the routes of a peer. The gate refuses these
-/// from a session that claims a nickname that another member holds. A `PeerInfo` is not one of
-/// them: it only gives an address, and a session that asks for a proof needs one. The frames that
-/// carry data (app, state, meta) are never refused here; they are stored and relayed, and
-/// they change no roster entry.
-fn is_membership_kind(kind: &MessageKind) -> bool {
-    matches!(
-        kind,
-        MessageKind::Presence { .. }
-            | MessageKind::Ping
-            | MessageKind::Pong { .. }
-            | MessageKind::LinkState
-    )
 }
 
 /// Fold a received multihop link-state advertisement into the routing table. The
