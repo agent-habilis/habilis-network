@@ -26,6 +26,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use habilis_network::protocol::js_int;
+
 use crate::config::Config;
 use crate::frame::Frame;
 
@@ -103,11 +105,13 @@ pub enum Body<I> {
         /// Sender's frame advantage over what it has received.
         frame_advantage: i8,
         /// Sender's clock, echoed back to measure round-trip time.
+        #[serde(with = "js_int::bounded_u64")]
         ping: u64,
     },
     /// Response to a [`Body::QualityReport`].
     QualityReply {
         /// The `ping` being echoed.
+        #[serde(with = "js_int::bounded_u64")]
         pong: u64,
     },
     /// A checksum of confirmed state, so divergence is *detected* rather
@@ -115,8 +119,9 @@ pub enum Body<I> {
     Checksum {
         /// The frame the checksum covers.
         frame: Frame,
-        /// The sender's checksum for that frame.
-        checksum: u128,
+        /// The low 53 bits of the sender's checksum for that frame.
+        #[serde(with = "js_int::bounded_u64")]
+        checksum: u64,
     },
     /// Nothing to say; proves the peer is alive.
     KeepAlive,

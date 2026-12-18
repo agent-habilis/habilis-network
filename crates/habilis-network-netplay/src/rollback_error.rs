@@ -67,9 +67,9 @@ pub enum RollbackError {
         /// The frame that disagreed.
         frame: Frame,
         /// What we computed.
-        local: u128,
+        local: u64,
         /// What the peer computed.
-        remote: u128,
+        remote: u64,
     },
 }
 

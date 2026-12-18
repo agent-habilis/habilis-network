@@ -73,7 +73,7 @@ pub struct SyncTestSession<T: Config> {
     /// Inputs supplied for the frame currently being built.
     pending: Vec<Option<T::Input>>,
     /// The checksum each frame produced the first time it was simulated.
-    history: BTreeMap<Frame, u128>,
+    history: BTreeMap<Frame, u64>,
 }
 
 impl<T: Config> fmt::Debug for SyncTestSession<T> {

@@ -3,6 +3,7 @@
 use std::array;
 
 use crate::mesh::lobby::{Epoch, MAX_EPOCH_STEP, Proposal, SessionId};
+use habilis_network::protocol::js_int;
 
 /// The most keys a proposal holds in a proof, and the keys a proof draws them from.
 const MOST_PLAYERS: usize = 3;
@@ -19,8 +20,9 @@ struct Owned {
 impl Owned {
     fn any() -> Self {
         Self {
-            epoch: kani::any(),
-            session_id: kani::any(),
+            // A value of the wire: an epoch and a session id are at most the bound that a JavaScript number holds, and the wire refuses more.
+            epoch: kani::any_where(|epoch: &u64| *epoch <= js_int::MAX_SAFE_INTEGER),
+            session_id: kani::any_where(|id: &u64| *id <= js_int::MAX_SAFE_INTEGER),
             keys: array::from_fn(|_| kani::any_where(|key: &u8| *key < 3)),
             length: kani::any_where(|length: &usize| *length <= MOST_PLAYERS),
         }
@@ -155,25 +157,55 @@ fn a_proposal_that_is_taken_up_is_a_real_match_with_the_handle_of_the_peer() {
     );
 }
 
-/// The epoch after any epoch is never smaller, and the last epoch is followed by itself.
+/// An epoch is never above the bound that a `JavaScript` number holds, the epoch after any epoch is never smaller, and the last epoch is followed by itself.
 #[kani::proof]
-fn the_next_epoch_never_overflows_or_goes_back() {
+fn the_next_epoch_never_leaves_the_bound_or_goes_back() {
     let number: u64 = kani::any();
 
-    let next = Epoch::new(number).next();
+    let epoch = Epoch::new(number);
+    let next = epoch.next();
 
-    assert!(next.get() >= number, "an epoch never goes back");
+    assert_eq!(
+        epoch.get(),
+        number.min(js_int::MAX_SAFE_INTEGER),
+        "an epoch above the bound is the last epoch"
+    );
+    assert!(next.get() >= epoch.get(), "an epoch never goes back");
     assert_eq!(
         next.get(),
-        if number == u64::MAX {
-            u64::MAX
+        if epoch.get() == js_int::MAX_SAFE_INTEGER {
+            js_int::MAX_SAFE_INTEGER
         } else {
-            number + 1
+            epoch.get() + 1
         },
         "the next epoch is one more, and the last is followed by itself"
     );
-    kani::cover!(number == u64::MAX, "the last epoch");
-    kani::cover!(number < u64::MAX, "an ordinary epoch");
+    kani::cover!(epoch.get() == js_int::MAX_SAFE_INTEGER, "the last epoch");
+    kani::cover!(epoch.get() < js_int::MAX_SAFE_INTEGER, "an ordinary epoch");
+    kani::cover!(
+        number > js_int::MAX_SAFE_INTEGER,
+        "a number above the bound"
+    );
+}
+
+/// A session id is never above the bound, whatever hash it is made of.
+#[kani::proof]
+fn a_session_id_is_within_the_bound() {
+    let hash: u64 = kani::any();
+
+    let id = SessionId::new(hash);
+
+    assert!(
+        id.get() <= js_int::MAX_SAFE_INTEGER,
+        "the id fits a JavaScript number"
+    );
+    assert_eq!(
+        id.get(),
+        hash & js_int::MAX_SAFE_INTEGER,
+        "the id is the low 53 bits"
+    );
+    kani::cover!(hash > js_int::MAX_SAFE_INTEGER, "a hash that is masked");
+    kani::cover!(hash == id.get(), "a hash that is kept");
 }
 
 /// A proposal is taken up only if it names an epoch within the step of the held one, whoever sent it: no proposal that
