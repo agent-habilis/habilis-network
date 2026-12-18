@@ -95,4 +95,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "link-vector",
+        package: "habilis-network-iroh-multihop-transport",
+        source: "crates/habilis-network-iroh-multihop-transport/src/topology.rs",
+        test: "topology::fuzz::link_vector_holds_for_any_bytes",
+        max_len: 2048,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];

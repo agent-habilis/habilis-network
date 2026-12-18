@@ -494,6 +494,60 @@ pub struct TopologyEdge {
 }
 
 #[cfg(test)]
+mod fuzz {
+    use std::fs;
+    use std::path::Path;
+
+    use n0_future::time::{Duration, Instant};
+
+    use super::{LinkVector, Topology, signing_bytes};
+
+    /// What the reader of a link vector must hold for any bytes: a text that parses as a vector is judged without a panic (its signature
+    /// is checked by an origin that is any key, and `signing_bytes` holds an `expect` on a value that came off the wire), the parsed
+    /// vector writes and reads back as itself, and a topology that is offered it keeps it only if it is signed.
+    fn check_link_vector(bytes: &[u8]) {
+        let read: Result<LinkVector, serde_json::Error> = serde_json::from_slice(bytes);
+        let Ok(vector) = read else {
+            return;
+        };
+        let signed = vector.is_signed_by_origin();
+        let _ = signing_bytes(&vector.origin, vector.seq, &vector.underlay, &vector.links);
+
+        let written = serde_json::to_vec(&vector).expect("a vector that was read serializes");
+        let again: LinkVector =
+            serde_json::from_slice(&written).expect("a vector that was written reads back");
+        assert_eq!(again, vector, "a vector reads back as itself");
+
+        let mut topology = Topology::with_max_age(Duration::from_secs(60));
+        let kept = topology.ingest_at(vector.clone(), Instant::now(), vector.seq);
+        assert!(
+            !kept || signed,
+            "a topology kept a vector that its origin did not sign"
+        );
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn link_vector_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_link_vector(bytes));
+    }
+
+    /// The golden vector is the seed: its text goes through the property, and so does every prefix of it.
+    #[test]
+    fn link_vector_holds_for_the_golden_vector() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/link-vector.json");
+        let text = fs::read(path).expect("the fixture reads");
+        check_link_vector(&text);
+        for end in 0..text.len() {
+            check_link_vector(&text[..end]);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use n0_future::time::{Duration, Instant};
 
