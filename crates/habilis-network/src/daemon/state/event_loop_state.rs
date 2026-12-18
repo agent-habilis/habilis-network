@@ -5,8 +5,8 @@ use super::TestHold;
 use super::peer_info_flood::PeerInfoFlood;
 use super::{
     BeaconNote, DirectCounts, DirectState, Exposure, IdleCounters, JoinAsk, KeyOfError, Latch,
-    MeshChunks, MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry,
-    RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
+    LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag, RivalFlag,
+    RosterEntry, RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -1484,50 +1484,48 @@ impl EventLoopState {
             .is_some_and(|since| now.saturating_duration_since(*since) < LANE_WANTED)
     }
 
-    /// A proven pair lost its gossip link while its path reads as the relay. Returns the address
-    /// to offer a session to, now, and marks the session wanted.
+    /// A proven pair lost its gossip link: what follows is one plan, from the verdict of the pair, the path that it
+    /// reads and the relink cooldown (see [`LinkLossPlan`]). A pair that reads as the relay races a session: the
+    /// address to offer it to is returned, now, and the session is marked wanted. A path comes from
+    /// [`Self::pair_path_kind`]: the watcher's report if there is one, else the admission table, which is the source
+    /// for a pair that only gossips. A loss that nobody can read (no kind) is left to the retry tick, or re-grafted.
     ///
-    /// The path comes from [`Self::pair_path_kind`]: the watcher's report if there is one, else
-    /// the admission table, which is the source for a pair that only gossips. A loss that nobody
-    /// can read (no kind) is left to the retry tick.
-    pub(crate) fn relay_race_on_link_loss(
-        &mut self,
-        peer: EndpointId,
-        now: Instant,
-    ) -> Option<EndpointAddr> {
-        if self.direct.get(&peer) != Some(&DirectState::Direct)
-            || self.pair_path_kind(peer) != Some(probe::PathKind::Relay)
-        {
-            return None;
-        }
-        let address = self.member_address_of(peer)?;
-        self.want_lane_session(peer, now);
-        Some(address)
-    }
-
-    /// The gossip link of a proven peer went down: plan its re-graft at
-    /// `now` plus [`REGRAFT_AFTER`] with a jitter of 30 % either way (`spread` in
-    /// `-1.0..=1.0`). A peer on its relink cooldown is left to the heal tick, so a flapping
-    /// pair does not dial every second. A pair that reads as the relay is left to
-    /// [`Self::relay_race_on_link_loss`]: its graft follows the attach, and a dial over the relay
-    /// would arm the graft backoff for nothing. Both ends plan, so their grafts can cross: the
-    /// tie-break pinned in the fork (51ec92d) keeps one of the two links, and the relink cooldown
-    /// (10 s) paces what is left. Returns whether a re-graft is planned.
-    pub(crate) fn plan_regraft_on_link_loss(
+    /// A pair that is not relay is planned for a re-graft at `now` plus [`REGRAFT_AFTER`] with a jitter of 30 %
+    /// either way (`spread` in `-1.0..=1.0`). A peer on its relink cooldown is left to the heal tick, so a
+    /// flapping pair does not dial every second, and a pair that reads as the relay is not re-grafted: its graft
+    /// follows the attach, and a dial over the relay would arm the graft backoff for nothing. Both ends plan, so
+    /// their grafts can cross: the tie-break pinned in the fork (51ec92d) keeps one of the two links, and the
+    /// relink cooldown (10 s) paces what is left.
+    pub(crate) fn on_link_loss(
         &mut self,
         peer: EndpointId,
         now: Instant,
         spread: Spread,
-    ) -> bool {
-        if self.direct.get(&peer) != Some(&DirectState::Direct)
-            || self.pair_path_kind(peer) == Some(probe::PathKind::Relay)
-            || self.relink_on_cooldown(peer, now)
-        {
-            return false;
+    ) -> Option<EndpointAddr> {
+        let plan = LinkLossPlan::of(
+            self.direct.get(&peer) == Some(&DirectState::Direct),
+            self.pair_path_kind(peer),
+            self.relink_on_cooldown(peer, now),
+        );
+        match plan {
+            LinkLossPlan::Regraft => {
+                let after = jitter::jittered(REGRAFT_AFTER, REGRAFT_JITTER, spread);
+                self.regraft_at.insert(peer, now + after);
+                None
+            }
+            LinkLossPlan::RelayRace => {
+                let address = self.member_address_of(peer)?;
+                self.want_lane_session(peer, now);
+                Some(address)
+            }
+            LinkLossPlan::Leave => None,
         }
-        let after = jitter::jittered(REGRAFT_AFTER, REGRAFT_JITTER, spread);
-        self.regraft_at.insert(peer, now + after);
-        true
+    }
+
+    /// Whether a re-graft of `peer` is planned. Tests read the plan of a link loss through it.
+    #[cfg(test)]
+    pub(crate) fn regraft_planned(&self, peer: EndpointId) -> bool {
+        self.regraft_at.contains_key(&peer)
     }
 
     /// The peers whose planned re-graft is due at `now` and that are still unlinked.

@@ -8,6 +8,7 @@ mod idle_counters;
 mod join_ask;
 mod key_of_error;
 mod latch;
+mod link_loss_plan;
 mod mesh_chunks;
 mod mesh_secrets;
 mod ping_round;
@@ -61,6 +62,7 @@ pub(crate) use idle_counters::note_ppid_wake;
 pub(crate) use idle_counters::{IdleCounters, note_sampler_wake};
 pub(crate) use join_ask::JoinAsk;
 pub(crate) use latch::Latch;
+pub(crate) use link_loss_plan::LinkLossPlan;
 pub(crate) use mesh_chunks::MeshChunks;
 pub(crate) use mesh_secrets::MeshSecrets;
 pub(crate) use ping_round::PingRound;
@@ -2016,7 +2018,7 @@ mod tests {
 
         let mut proven = node(Some(DirectState::Direct), PathKind::Relay);
         assert_eq!(
-            proven.relay_race_on_link_loss(bob, now),
+            proven.on_link_loss(bob, now, Spread::new(0.0)),
             Some(address.clone()),
             "the relay race returns the address to dial again"
         );
@@ -2025,7 +2027,7 @@ mod tests {
             "the offer is not held back"
         );
         assert_eq!(
-            proven.relay_race_on_link_loss(endpoint_id(2), now),
+            proven.on_link_loss(endpoint_id(2), now, Spread::new(0.0)),
             None,
             "an unknown peer"
         );
@@ -2039,11 +2041,18 @@ mod tests {
             (None, PathKind::Relay, "no verdict"),
         ] {
             assert_eq!(
-                node(direct, kind).relay_race_on_link_loss(bob, now),
+                node(direct, kind).on_link_loss(bob, now, Spread::new(0.0)),
                 None,
                 "{why}"
             );
         }
+    }
+
+    /// Whether `on_link_loss` planned a re-graft of `bob` that was not planned before.
+    fn planned(state: &mut EventLoopState, bob: EndpointId, now: Instant, spread: Spread) -> bool {
+        let before = state.regraft_planned(bob);
+        state.on_link_loss(bob, now, spread);
+        !before && state.regraft_planned(bob)
     }
 
     /// A proven pair that loses its link is re-grafted in about a second, whatever the other links
@@ -2066,7 +2075,7 @@ mod tests {
 
         let mut centered = lost(&[], DirectState::Direct);
         assert!(
-            centered.plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
+            planned(&mut centered, bob, now, Spread::new(0.0)),
             "a centered jitter regrafts the peer at once"
         );
         assert!(centered.take_regrafts_due(after(900)).is_empty(), "not yet");
@@ -2078,7 +2087,7 @@ mod tests {
 
         let mut early = lost(&[], DirectState::Direct);
         assert!(
-            early.plan_regraft_on_link_loss(bob, now, Spread::new(-1.0)),
+            planned(&mut early, bob, now, Spread::new(-1.0)),
             "an early jitter does not regraft the peer yet"
         );
         assert_eq!(
@@ -2088,7 +2097,7 @@ mod tests {
         );
         let mut late = lost(&[], DirectState::Direct);
         assert!(
-            late.plan_regraft_on_link_loss(bob, now, Spread::new(1.0)),
+            planned(&mut late, bob, now, Spread::new(1.0)),
             "a late jitter still regrafts the peer"
         );
         assert!(late.take_regrafts_due(after(1250)).is_empty(), "jitter up");
@@ -2099,7 +2108,7 @@ mod tests {
         );
 
         let mut back = lost(&[], DirectState::Direct);
-        back.plan_regraft_on_link_loss(bob, now, Spread::new(0.0));
+        planned(&mut back, bob, now, Spread::new(0.0));
         back.link(bob);
         assert!(
             back.take_regrafts_due(after(1100)).is_empty(),
@@ -2108,23 +2117,23 @@ mod tests {
 
         let mut other_link = lost(&[carol], DirectState::Direct);
         assert!(
-            other_link.plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
+            planned(&mut other_link, bob, now, Spread::new(0.0)),
             "a proven pair is grafted again whatever the other links are"
         );
         let mut unproven = lost(&[], DirectState::RelayOnly);
         assert!(
-            !unproven.plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
+            !planned(&mut unproven, bob, now, Spread::new(0.0)),
             "never proven"
         );
         let mut flapping = lost(&[], DirectState::Direct);
         flapping.note_relink(bob, now);
         assert!(
-            !flapping.plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
+            !planned(&mut flapping, bob, now, Spread::new(0.0)),
             "on the relink cooldown"
         );
     }
 
-    /// A pair that reads as the relay is raced again by `relay_race_on_link_loss`, and its graft
+    /// A pair that reads as the relay is raced again by `on_link_loss`, and its graft
     /// follows the attach. A quick re-graft would dial the relay for nothing and arm the backoff.
     #[test]
     fn a_pair_that_reads_as_the_relay_is_not_regrafted_quickly() {
@@ -2139,11 +2148,11 @@ mod tests {
         };
 
         assert!(
-            !lost(PathKind::Relay).plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
+            !planned(&mut lost(PathKind::Relay), bob, now, Spread::new(0.0)),
             "the relay reading belongs to the race"
         );
         assert!(
-            lost(PathKind::Ip).plan_regraft_on_link_loss(bob, now, Spread::new(0.0)),
+            planned(&mut lost(PathKind::Ip), bob, now, Spread::new(0.0)),
             "an IP path is grafted again"
         );
     }
@@ -4623,11 +4632,11 @@ mod tests {
 
         state.unlink(peer);
         assert!(
-            !state.plan_regraft_on_link_loss(peer, now, Spread::new(0.0)),
+            !planned(&mut state, peer, now, Spread::new(0.0)),
             "NeighborDown after confirmed departure must not plan a regraft"
         );
         assert!(
-            state.relay_race_on_link_loss(peer, now).is_none(),
+            state.on_link_loss(peer, now, Spread::new(0.0)).is_none(),
             "NeighborDown after confirmed departure must not start a relay race"
         );
     }

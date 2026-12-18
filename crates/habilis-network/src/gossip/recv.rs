@@ -301,8 +301,7 @@ async fn peer_neighbor_down(
         lifecycle::end_departed_endpoint(state, context, node_id).await;
     } else {
         let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
-        state.plan_regraft_on_link_loss(node_id, Instant::now(), spread);
-        if let Some(address) = state.relay_race_on_link_loss(node_id, Instant::now()) {
+        if let Some(address) = state.on_link_loss(node_id, Instant::now(), spread) {
             webrtc::negotiate_session::negotiate_session(state, context, node_id, address);
         }
     }
