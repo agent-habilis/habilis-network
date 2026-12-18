@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
+use super::DaemonHolder;
 use crate::invite::InviteError;
 use crate::protocol::{MeshId, Nickname, UnlockError};
 use crate::resolver::ResolveError;
@@ -65,8 +66,8 @@ pub enum SetupError {
         mesh: MeshId,
         /// The nickname of the live daemon.
         nickname: Nickname,
-        /// The pid of the live daemon, when its lock file names one.
-        pid: Option<u32>,
+        /// What shows that the daemon runs: its socket, its pid, or a held lock file.
+        holder: DaemonHolder,
     },
     /// A cause no caller acts on. The text and the chain are the cause's own.
     Internal(Box<dyn Error + Send + Sync>),
@@ -102,15 +103,22 @@ impl fmt::Display for SetupError {
             Self::DaemonRuns {
                 mesh,
                 nickname,
-                pid,
-            } => {
-                let holder: String =
-                    pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
-                write!(
+                holder,
+            } => match holder {
+                DaemonHolder::Socket => write!(
                     formatter,
-                    "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder (pid {holder}): use it, or leave it before a new start, or use another nickname"
-                )
-            }
+                    "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder, and it answers on its control socket: use it, or leave it before a new start, or use another nickname"
+                ),
+                DaemonHolder::Process(pid) => write!(
+                    formatter,
+                    "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder (pid {pid}): use it, or leave it before a new start, or use another nickname"
+                ),
+                DaemonHolder::Lock(path) => write!(
+                    formatter,
+                    "a process holds the daemon lock {} of {nickname} on mesh {mesh}, and the lock file names no live daemon: end that process, or use another nickname",
+                    path.display()
+                ),
+            },
             Self::Internal(error) => fmt::Display::fmt(error.as_ref(), formatter),
         }
     }

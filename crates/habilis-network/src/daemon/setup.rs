@@ -19,6 +19,7 @@ use crate::transport::UdpTransport;
 
 use anyhow::Result;
 
+use super::DaemonHolder;
 #[cfg(all(unix, feature = "host"))]
 use super::daemon_lock::DaemonLock;
 use super::key_lock::KeyLock;
@@ -712,7 +713,7 @@ async fn refuse_twin(
         return Err(SetupError::DaemonRuns {
             mesh: id,
             nickname: author.clone(),
-            pid: None,
+            holder: DaemonHolder::Socket,
         });
     }
     Ok(())
@@ -1207,7 +1208,7 @@ pub(crate) fn hold_daemon_lock(
         LockTry::Held { holder } => Err(anyhow::Error::from(SetupError::DaemonRuns {
             mesh: mesh.clone(),
             nickname: author.clone(),
-            pid: holder,
+            holder: holder.map_or(DaemonHolder::Lock(claim.lock_path), DaemonHolder::Process),
         })),
     }
 }
@@ -2378,8 +2379,15 @@ mod tests {
             "the error names the pid of a dead daemon: {message}"
         );
         assert!(
-            message.contains("pid unknown"),
-            "the error names no pid that it cannot vouch for: {message}"
+            message.contains(&format!(
+                "a process holds the daemon lock {}",
+                lock_path.display()
+            )),
+            "the error does not say that a process holds the lock, and where: {message}"
+        );
+        assert!(
+            !message.contains("another daemon already runs"),
+            "the error says that a daemon runs, which no live record shows: {message}"
         );
     }
 
@@ -2453,10 +2461,65 @@ mod tests {
         assert!(
             matches!(
                 refusal,
-                Some(super::SetupError::DaemonRuns { pid: Some(pid), .. }) if *pid == process::id()
+                Some(super::SetupError::DaemonRuns { holder: super::DaemonHolder::Process(pid), .. }) if *pid == process::id()
             ),
             "a held lock is not refused as a running daemon that names its pid: {error:?}"
         );
+    }
+
+    // An app starts a node through `Node::spawn` (or `runtime::run`), and the claim of the daemon lock runs inside the
+    // run. A start that meets a held lock must reach the app as the typed refusal, so that the app can tell it from a
+    // fault: an `EventLoopError::Internal` that boxes the refusal cannot be matched.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_node_that_meets_a_held_daemon_lock_ends_with_the_typed_refusal() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::event_loop::EventLoopError;
+            use crate::daemon::registry;
+            use crate::transport::SendError;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("node-held-lock");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let nickname = Nickname::try_new("held").expect("a valid nickname");
+            let state_file: PathBuf = runtime_base.join("second.json");
+            let (kind, author) =
+                membership::resolve_kind(&options, Some(nickname)).expect("a kind");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            fs::create_dir_all(lock.parent().expect("the locks folder")).expect("a locks folder");
+            let holder = fs::File::create(&lock).expect("another process makes the lock file");
+            holder.try_lock().expect("another process holds the lock");
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+
+            let ended = node.leave().await;
+
+            drop(holder);
+            assert!(
+                matches!(
+                    ended,
+                    Err(SendError::EventLoop(EventLoopError::Setup(
+                        super::SetupError::DaemonRuns { .. }
+                    )))
+                ),
+                "a node that met a held daemon lock did not end with the typed refusal: {ended:?}"
+            );
+        });
     }
 
     /// The lock of the one live daemon of a nickname is free when its holder drops, even while a copy of the lock

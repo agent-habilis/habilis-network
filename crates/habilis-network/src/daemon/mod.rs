@@ -36,6 +36,7 @@ pub(crate) mod node;
 pub(crate) mod params;
 // A byte-budgeted buffer of its own for partial multipart bodies.
 pub(crate) use crate::reassembly;
+pub(crate) mod daemon_holder;
 pub(crate) mod setup;
 pub(crate) mod setup_error;
 pub(crate) mod state;
@@ -57,6 +58,7 @@ mod probe_backoff;
 pub(crate) mod registry;
 /// The graceful-exit path, split out of `event_loop`.
 mod shutdown;
+pub use daemon_holder::DaemonHolder;
 pub use setup_error::SetupError;
 #[cfg(feature = "host")]
 pub use shutdown::{OwnerPidError, validate_owner_pid};
