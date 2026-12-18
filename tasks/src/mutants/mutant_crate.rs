@@ -88,4 +88,28 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         seconds_per_mutant: 5,
         stage: Stage::Report,
     },
+    MutantCrate {
+        name: "habilis-network-iroh-multihop-transport",
+        features: None,
+        test_args: &["--lib"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 10,
+        stage: Stage::Report,
+    },
+    MutantCrate {
+        name: "habilis-network-iroh-webrtc-transport",
+        features: None,
+        test_args: &["--lib"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 5,
+        stage: Stage::Report,
+    },
+    MutantCrate {
+        name: "habilis-network-logging",
+        features: None,
+        test_args: &["--lib"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 2,
+        stage: Stage::Report,
+    },
 ];

@@ -44,6 +44,62 @@ exclude_globs = [
     "crates/habilis-network-chunks/src/fs/**",
     # reason: the IndexedDB store compiles for wasm32 only.
     "crates/habilis-network-chunks/src/idb_store.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/lib.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/app_id.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/destination.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/handle_error.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/multihop_ladder.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/multihop_lookup.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/multihop_transport.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/preset.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/test_support.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/underlay.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/wire_vectors.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/underlay/delivered.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/underlay/forward_acceptor.rs",
+    # reason: glue, QUIC and I/O of the multihop transport; its pure cores (graph, next_hop, topology, link_*, admission, origin_state, staleness, hop_budget, cell*, and underlay hop_state, turn, open_path, byte_budget, gate_reading) are the files that run under mutation.
+    "crates/habilis-network-iroh-multihop-transport/src/underlay/forwarder.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/address.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/attach_error.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/bench_error.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/connection_phase.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/consts.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/drop_policy.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/ice_uri.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/signal_error.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/web_rtc_handle.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/web_rtc_preferred.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/wire_vectors.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/gather.rs",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/gather/**",
+    # reason: the native WebRTC backend needs loopback sockets and str0m, and the other files of the crate are types and constants; only verdict.rs, registry.rs, session_counts.rs and signal_envelope.rs have hermetic tests.
+    "crates/habilis-network-iroh-webrtc-transport/src/native/**",
 ]
 
 exclude_re = [
@@ -57,6 +113,8 @@ exclude_re = [
     "replace < with <= in bounded_distances",
     # reason: equivalent: an equal key can only be the same neighbor, so < and <= pick the same next hop (next_hop.rs best_neighbor).
     "replace < with <= in best_neighbor",
+    # reason: equivalent: at an elapsed time of 0.0 both `> 0.0` and `>= 0.0` give 0.0 as the time spent (verdict.rs remaining_grace_ms).
+    "replace > with >= in remaining_grace_ms",
     # reason: equivalent: the branch is reached only when the count does not fit an i64, and 0 fits, so `< 0` and `<= 0` agree (unix_secs.rs UnixSecs::clamped).
     "replace < with <= in UnixSecs::clamped",
     # reason: equivalent while no override is set: Tuning::current reads a process-global override that no hermetic unit test can set and unset without racing other tests.

@@ -252,6 +252,9 @@ jobs:
             crates/habilis-network-util/src/ \
             crates/habilis-network-chunks/src/ \
             crates/habilis-network-netplay/src/ \
+            crates/habilis-network-iroh-multihop-transport/src/ \
+            crates/habilis-network-iroh-webrtc-transport/src/ \
+            crates/habilis-network-logging/src/ \
             .cargo/mutants.toml | grep -q .; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
