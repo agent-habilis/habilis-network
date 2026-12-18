@@ -48,7 +48,7 @@ use anyhow::Result;
 
 use crate::daemon::key_lock::KeyLock;
 use crate::protocol::meshes::MeshName;
-use crate::protocol::{AuthorKey, MeshId, Nickname};
+use crate::protocol::{AuthorKey, MeshId, Nickname, js_int};
 use crate::util::unix_secs;
 
 use crate::util;
@@ -268,6 +268,8 @@ impl StateFile {
             obj.insert("owner_pid".into(), owner_pid.into());
         }
         obj.insert("ready".into(), ready.into());
+        // A count that a status line reads as a JSON number: above the largest exact integer it reads as that integer.
+        let peer_count = js_int::saturating(u64::try_from(peer_count).unwrap_or(u64::MAX));
         obj.insert("peer_count".into(), peer_count.into());
         obj.insert("last_updated".into(), now.as_secs().into());
         let mut json = serde_json::to_vec(&obj).map_err(io::Error::other)?;
