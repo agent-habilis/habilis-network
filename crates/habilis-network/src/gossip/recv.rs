@@ -18,6 +18,7 @@ use crate::gossip::body_seal::BodySeal;
 use crate::gossip::dial_plan::{DialFacts, DialPlan, LinkRoom};
 use crate::gossip::event::NodeEvent;
 use crate::gossip::first_path::first_path;
+use crate::gossip::reclaim_reason::{ReclaimReason, reclaim_reason};
 use crate::gossip::refused::{KindClass, Refused, RefusedFacts};
 use crate::lifecycle::membership_update::{self, MembershipUpdate};
 use crate::protocol::messages::{Authored, MessageBody, MessageError, Proof, Verified, WireFrame};
@@ -196,7 +197,7 @@ pub(crate) async fn handle_gossip_event(
             } else {
                 peer_neighbor_down(state, context, node_id).await;
             }
-            if arms_reclaim(
+            if let Some(reason) = reclaim_reason(
                 is_rendezvous && !state.rendezvous_flags.contains(&RendezvousFlag::Released),
                 state.linked_endpoints.len(),
                 !state.rendezvous_flags.contains(&RendezvousFlag::Linked)
@@ -204,12 +205,10 @@ pub(crate) async fn handle_gossip_event(
             ) {
                 state.arm_reclaim(Instant::now());
                 tracing::info!(target: "habilis_network::gossip",
-                    reason = if is_rendezvous {
-                        "rendezvous-loss"
-                    } else if state.linked_endpoints.is_empty() {
-                        "last-peer"
-                    } else {
-                        "beaconless"
+                    reason = match reason {
+                        ReclaimReason::RendezvousLoss => "rendezvous-loss",
+                        ReclaimReason::LastPeer => "last-peer",
+                        ReclaimReason::Beaconless => "beaconless",
                     },
                     "armed fast reclaim window"
                 );
@@ -314,45 +313,6 @@ async fn peer_neighbor_down(
     // still holds keeps the edge, and then the set did not change and nothing goes out.
     #[cfg(feature = "multihop")]
     event_loop::linkstate_now(state, context).await;
-}
-
-/// Whether a `NeighborDown` should arm the fast reclaim burst — the
-/// event-driven half of beacon failover, as opposed to waiting out a heal
-/// tick.
-///
-/// Three signals, all meaning "there may be no beacon and we could be the one
-/// to stand it up":
-///
-/// - `rendezvous_lost` — the link we lost *was* the beacon, and we did not let
-///   it go on purpose.
-/// - `links_left == 0` — that was our last tracked peer; we are isolated.
-/// - `!rendezvous_linked` — we hold no live beacon link at all, and want one
-///   (`rendezvous_wanted`: a node with enough links to others has let go of it
-///   on purpose). This is the case the first two miss and the one the
-///   kill-the-producer drill lives in:
-///   two tabs plus an origin, the origin dies, and each tab is still linked to
-///   the other. Not isolated, and the tab that meshed via the origin's *peer*
-///   endpoint never had a rendezvous link to lose — so nothing armed, and
-///   failover waited out the 15s heal cadence.
-///
-/// The narrow gate this replaces existed to keep a plain `HyParView` shuffle (a
-/// peer flapping while others remain) from making initial multi-node
-/// convergence pay a needless ~6s bind storm on every non-beacon node. That
-/// storm needed a *claim*, and a claim needs a probe that says the rendezvous
-/// is free — which during convergence it is not. The probe could only say so
-/// because it was dialing an id it had no way to resolve; see
-/// `beacon::spawn_rival_probe`. **This widening is only safe with that fix**:
-/// a convergence-time probe now finds the origin's beacon and nobody binds.
-///
-/// Losing the rendezvous arms it even when this node has links enough to be
-/// done with the beacon: it may be dead, and failover needs someone to notice.
-/// Losing a link we released on purpose is no loss, and arms nothing.
-fn arms_reclaim(
-    rendezvous_lost: bool,
-    links_left: usize,
-    beacon_wanted_but_unlinked: bool,
-) -> bool {
-    rendezvous_lost || links_left == 0 || beacon_wanted_but_unlinked
 }
 
 /// Drain the message payloads a dead subscription buffered before its
@@ -2108,7 +2068,7 @@ mod arms_reclaim_tests {
     fn the_beacon_link_dropping_arms_it() {
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            super::arms_reclaim(true, 3, false),
+            super::reclaim_reason(true, 3, false).is_some(),
             "the beacon link dropping arms the reclaim"
         );
     }
@@ -2119,7 +2079,7 @@ mod arms_reclaim_tests {
         // stand up even if we never held a link to the old one.
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            super::arms_reclaim(false, 0, false),
+            super::reclaim_reason(false, 0, false).is_some(),
             "losing the last peer arms the reclaim"
         );
     }
@@ -2132,7 +2092,7 @@ mod arms_reclaim_tests {
         // heal cadence.
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            super::arms_reclaim(false, 1, true),
+            super::reclaim_reason(false, 1, true).is_some(),
             "any loss while beaconless arms the reclaim"
         );
     }
@@ -2144,12 +2104,22 @@ mod arms_reclaim_tests {
         // storm on every non-beacon node.
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            !super::arms_reclaim(false, 1, false),
+            super::reclaim_reason(false, 1, false).is_none(),
             "a shuffle under a healthy beacon arms nothing"
         );
         assert!(
-            !super::arms_reclaim(false, 64, false),
+            super::reclaim_reason(false, 64, false).is_none(),
             "a large shuffle under a healthy beacon arms nothing"
+        );
+    }
+
+    #[test]
+    fn a_rendezvous_released_on_purpose_with_no_link_left_is_a_last_peer_and_no_loss() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            super::reclaim_reason(false, 0, false),
+            Some(super::ReclaimReason::LastPeer),
+            "the log named a rendezvous loss for a rendezvous that was let go on purpose"
         );
     }
 
@@ -2159,7 +2129,7 @@ mod arms_reclaim_tests {
         // `NeighborDown` it causes is not a loss, and nothing may come back.
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            !super::arms_reclaim(false, 3, false),
+            super::reclaim_reason(false, 3, false).is_none(),
             "a rendezvous released on purpose arms nothing"
         );
     }
@@ -2169,7 +2139,7 @@ mod arms_reclaim_tests {
         // It may be dead, and failover needs someone to notice.
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            super::arms_reclaim(true, 5, false),
+            super::reclaim_reason(true, 5, false).is_some(),
             "a lost rendezvous arms the reclaim even when the node wants none"
         );
     }
@@ -2180,7 +2150,7 @@ mod arms_reclaim_tests {
         // go back to the rendezvous.
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            !super::arms_reclaim(false, 3, false),
+            super::reclaim_reason(false, 3, false).is_none(),
             "a node with enough links does not arm for a beacon it does not hold"
         );
     }
@@ -2189,7 +2159,7 @@ mod arms_reclaim_tests {
     fn a_node_below_the_release_count_wants_the_beacon_back() {
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            super::arms_reclaim(false, 2, true),
+            super::reclaim_reason(false, 2, true).is_some(),
             "a node below the release count arms the reclaim for the beacon"
         );
     }
