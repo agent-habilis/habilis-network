@@ -54,7 +54,7 @@ pub struct DiskOrigin {
     /// store: a peer asks for a chunk by address alone, with no file and no
     /// offset, so the source must be able to get from an address back to a
     /// place on disk.
-    locations: Mutex<HashMap<ChunkHash, (Root, usize)>>,
+    locations: Mutex<HashMap<ChunkHash, Vec<(Root, usize)>>>,
     binds: Mutex<HashMap<String, (u64, i64, Root)>>,
 }
 
@@ -120,10 +120,9 @@ impl DiskOrigin {
             let indexed_leaves: Enumerate<slice::Iter<'_, ChunkHash>> =
                 map.leaves().iter().enumerate();
             for (index, leaf) in indexed_leaves {
-                // First writer wins. Two files sharing a chunk both resolve to
-                // whichever was adopted first, and either answers correctly —
-                // the bytes are the same bytes, which is the whole point.
-                locations.entry(*leaf).or_insert((root, index));
+                // Two files that share a chunk both own it, in the order they were
+                // adopted: the chunk is served from the first that is still current.
+                add_owner(locations.entry(*leaf).or_default(), root, index);
             }
         }
         self.files
@@ -159,7 +158,10 @@ impl DiskOrigin {
         self.locations
             .lock()
             .map_err(|_| ChunkError::Poisoned("location"))?
-            .retain(|_, (owner, _)| *owner != root);
+            .retain(|_, owners| {
+                drop_owner(owners, &root);
+                !owners.is_empty()
+            });
         Ok(())
     }
 
@@ -196,25 +198,27 @@ impl DiskOrigin {
 impl DiskOrigin {
     fn get_now(&self, hash: ChunkHash) -> Result<Option<Vec<u8>>, ChunkError> {
         use std::io::Seek as _;
-        let located = {
+        let owners: Vec<(Root, usize)> = {
             let locations = self
                 .locations
                 .lock()
                 .map_err(|_| ChunkError::Poisoned("location"))?;
-            locations.get(&hash).copied()
+            locations.get(&hash).cloned().unwrap_or_default()
         };
-        let Some((root, index)) = located else {
+        // The first owner whose file still matches the version that was hashed. An owner that is
+        // forgotten or has changed is passed over, not the end of the search: a chunk that two files
+        // share is still held by the other.
+        let found = first_current(&owners, |root, index| {
+            let Some(borrowed) = self.borrowed(*root)? else {
+                return Ok(None);
+            };
+            // Unbound: the bytes this address named are gone. The caller will find the chunk
+            // elsewhere or re-fetch the row.
+            Ok(Self::still_current(&borrowed).then_some((borrowed, index)))
+        })?;
+        let Some((borrowed, index)) = found else {
             return Ok(None);
         };
-        let Some(borrowed) = self.borrowed(root)? else {
-            return Ok(None);
-        };
-        if !Self::still_current(&borrowed) {
-            // Unbound: the bytes this address named are gone. Refusing is the
-            // only honest answer; the caller will find the chunk elsewhere or
-            // re-fetch the row.
-            return Ok(None);
-        }
         let range = borrowed.map.range_of(index);
         let len = usize::try_from(range.end - range.start)
             .map_err(|_| ChunkError::Malformed("a chunk fits in memory".to_owned()))?;
@@ -295,6 +299,40 @@ impl ChunkSource for DiskOrigin {
         future::ready(self.bind_now(file))
     }
 }
+
+/// Record that file `owner` holds a chunk at `index`, after the owners that hold it already. An owner
+/// is recorded once, at the first index that it holds the chunk at.
+fn add_owner<Owner: Copy + PartialEq>(
+    owners: &mut Vec<(Owner, usize)>,
+    owner: Owner,
+    index: usize,
+) {
+    if owners.iter().all(|(held, _)| *held != owner) {
+        owners.push((owner, index));
+    }
+}
+
+/// Take `gone` out of the owners of a chunk, leaving every other owner as it was.
+fn drop_owner<Owner: PartialEq>(owners: &mut Vec<(Owner, usize)>, gone: &Owner) {
+    owners.retain(|(held, _)| held != gone);
+}
+
+/// What `resolve` finds at the first owner of a chunk where it finds anything, trying the owners in the
+/// order they were recorded and passing over an owner that has nothing; an error stops the search.
+fn first_current<Owner, Found, Failure>(
+    owners: &[(Owner, usize)],
+    mut resolve: impl FnMut(&Owner, usize) -> Result<Option<Found>, Failure>,
+) -> Result<Option<Found>, Failure> {
+    for (owner, index) in owners {
+        if let Some(found) = resolve(owner, *index)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(kani)]
+mod proofs;
 
 /// The largest window a single read should ask an origin for.
 ///
