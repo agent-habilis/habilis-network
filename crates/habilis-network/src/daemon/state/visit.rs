@@ -38,3 +38,6 @@ impl<Time: Copy + Ord> VisitFacts<Time> {
             && self.dwell_until.is_none_or(|until| now >= until)
     }
 }
+
+#[cfg(kani)]
+mod proofs;
