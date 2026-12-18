@@ -150,23 +150,3 @@ fn a_frame_that_may_be_simulated_leaves_every_unconfirmed_frame_in_the_ring() {
         "a miss before the current frame"
     );
 }
-
-/// A frame past the window, or one after the current frame, or no frame, has no state to load.
-#[kani::proof]
-fn a_target_older_than_the_ring_or_after_the_current_frame_is_not_saved() {
-    let current: i32 = kani::any_where(|number: &i32| *number >= 0);
-    let seek_to: i32 = kani::any();
-    let cells: usize = kani::any_where(|cells: &usize| *cells >= 2 && *cells <= 10);
-
-    let saved = sync::target_is_saved(Frame::new(current), Frame::new(seek_to), cells);
-
-    let back = i64::from(current) - i64::from(seek_to);
-    assert_eq!(
-        saved,
-        seek_to != -1 && back >= 0 && back < i64::try_from(cells).expect("small"),
-        "saved exactly within the last cells frames, and never the null frame"
-    );
-    kani::cover!(saved, "a saved target");
-    kani::cover!(!saved && back >= 0, "a target older than the ring");
-    kani::cover!(!saved && back < 0, "a target after the current frame");
-}

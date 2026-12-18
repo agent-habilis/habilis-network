@@ -16,7 +16,7 @@ use rustix::process::geteuid;
 
 #[cfg(all(unix, feature = "host"))]
 use crate::base_verdict::{
-    BaseVerdict, CLIENT_FORBIDDEN_MODE, DAEMON_FORBIDDEN_MODE, base_verdict,
+    BaseVerdict, CLIENT_FORBIDDEN_MODE, Caller, DAEMON_FORBIDDEN_MODE, Inode, base_verdict,
 };
 #[cfg(all(unix, feature = "host"))]
 use crate::runtime_base_check::RuntimeBaseCheck;
@@ -225,13 +225,16 @@ pub fn ensure_runtime_base(base: &path::Path) -> io::Result<()> {
     // into a world-readable dir is rejected rather than trusted.
     let meta = fs::symlink_metadata(base)?;
     let mode = meta.permissions().mode();
-    match base_verdict(
-        meta.file_type().is_dir(),
-        meta.uid(),
-        current_uid(),
+    let inode = Inode {
+        is_dir: meta.file_type().is_dir(),
+        owner: meta.uid(),
         mode,
-        DAEMON_FORBIDDEN_MODE,
-    ) {
+    };
+    let daemon = Caller {
+        uid: current_uid(),
+        forbidden: DAEMON_FORBIDDEN_MODE,
+    };
+    match base_verdict(inode, daemon) {
         BaseVerdict::NotADirectory => Err(not_a_directory(base)),
         // A local user squatted our predictable /tmp path. We refuse to write
         // secrets into a dir we do not own; the operator must clear it.
@@ -330,13 +333,16 @@ fn check_runtime_base_owned_by(base: &path::Path, uid: u32) -> io::Result<Runtim
         Err(error) => return Err(error),
     };
     let mode = meta.permissions().mode();
-    let verdict = base_verdict(
-        meta.file_type().is_dir(),
-        meta.uid(),
-        uid,
+    let inode = Inode {
+        is_dir: meta.file_type().is_dir(),
+        owner: meta.uid(),
         mode,
-        CLIENT_FORBIDDEN_MODE,
-    );
+    };
+    let client = Caller {
+        uid,
+        forbidden: CLIENT_FORBIDDEN_MODE,
+    };
+    let verdict = base_verdict(inode, client);
     Ok(match verdict {
         BaseVerdict::NotADirectory => RuntimeBaseCheck::Refused(not_a_directory(base)),
         BaseVerdict::Squatted => RuntimeBaseCheck::Refused(squatted(base)),
