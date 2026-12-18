@@ -31,15 +31,11 @@ pub(super) struct HeldProof {
     pub(super) is_copy: bool,
 }
 
-/// What is known of a proof from lookups alone, before its signature is checked.
+/// What is known of a proof before any lookup: whether its sender is live, and its run.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ScreenFacts {
     /// Whether the sender is live.
     pub(super) claimant: Claimant,
-    /// The run of the proof that the session has pending, if any.
-    pub(super) pending_run: Option<u64>,
-    /// The proof that the session holds, if any.
-    pub(super) held: Option<HeldProof>,
     /// The run of the proof of the frame.
     pub(super) proof_run: u64,
 }
@@ -59,18 +55,26 @@ pub(super) enum Screen {
 }
 
 impl Screen {
-    /// The verdict for `facts`. `binding` is asked only when the runs let the proof through, because it
-    /// scans the book.
-    pub(super) fn of(facts: ScreenFacts, binding: impl FnOnce() -> Binding) -> Self {
+    /// The verdict for `facts`. Each lookup is a closure that is called only when the checks before it let the
+    /// proof through, so the re-announce of a proof that is held or pending costs the one lookup that refuses it:
+    /// `pending_run` (the run that the session has pending) only for a sender that is not live, `held` (the proof
+    /// that the session holds) only when no pending copy refused, and `binding` (a scan of the book) only when the
+    /// runs let the proof through.
+    pub(super) fn of(
+        facts: ScreenFacts,
+        pending_run: impl FnOnce() -> Option<u64>,
+        held: impl FnOnce() -> Option<HeldProof>,
+        binding: impl FnOnce() -> Binding,
+    ) -> Self {
         // A copy of the pending proof of a sender that is still not live costs a lookup, as a copy of a held one.
         if facts.claimant == Claimant::Quiet
-            && facts.pending_run.is_some_and(|run| run >= facts.proof_run)
+            && pending_run().is_some_and(|run| run >= facts.proof_run)
         {
             return Self::Copy;
         }
         // The run is compared first: a copy of the held proof, which comes with each resent or re-announced
         // `joined` frame, costs no signature check.
-        if let Some(held) = facts.held
+        if let Some(held) = held()
             && held.run >= facts.proof_run
         {
             let copy = held.run == facts.proof_run && held.is_copy;

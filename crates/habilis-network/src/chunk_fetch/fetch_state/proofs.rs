@@ -52,6 +52,7 @@ fn a_failed_fetch_always_waits_and_a_refusal_for_good_never_starts_again() {
     let until: u8 = kani::any();
     let retry_until: u8 = kani::any();
     let for_good: bool = kani::any();
+    let now: u8 = kani::any();
     let refusal = Refusal {
         reason: "a reason",
         for_good,
@@ -73,7 +74,7 @@ fn a_failed_fetch_always_waits_and_a_refusal_for_good_never_starts_again() {
     );
     if for_good {
         assert!(
-            refused.blocked(u8::MAX),
+            refused.blocked(now),
             "a refusal for good blocks at every time"
         );
         assert_eq!(refused.phase, Phase::Idle, "a refusal for good rests");

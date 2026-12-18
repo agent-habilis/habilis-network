@@ -29,7 +29,9 @@ pub(crate) struct MutantCrate {
     pub(crate) test_args: &'static [&'static str],
     /// The longest that the tests of one mutant may run.
     pub(crate) timeout: Duration,
-    /// The seconds that one mutant takes at two jobs, measured by the baseline; the budget divides by it.
+    /// The seconds that one mutant takes at two jobs; the budget divides by it. Measured under mutation for transport-util (4.8) and
+    /// util (1.9); estimated from one baseline build and test, not measured under mutation, for doc, chunks and netplay. Protocol
+    /// keeps its placeholder until its part measures it.
     pub(crate) seconds_per_mutant: u64,
     /// What a missed mutant does.
     pub(crate) stage: Stage,
@@ -51,7 +53,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 30,
+        seconds_per_mutant: 20,
         stage: Stage::Report,
     },
     MutantCrate {
@@ -59,7 +61,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 30,
+        seconds_per_mutant: 5,
         stage: Stage::Report,
     },
     MutantCrate {
@@ -67,7 +69,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 30,
+        seconds_per_mutant: 2,
         stage: Stage::Report,
     },
     MutantCrate {
@@ -75,7 +77,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib", "--test", "conformance"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 30,
+        seconds_per_mutant: 10,
         stage: Stage::Report,
     },
     MutantCrate {
@@ -83,7 +85,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 30,
+        seconds_per_mutant: 5,
         stage: Stage::Report,
     },
 ];

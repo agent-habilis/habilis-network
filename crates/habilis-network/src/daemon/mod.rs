@@ -26,6 +26,9 @@ pub(crate) mod config;
 #[cfg(feature = "host")]
 pub(crate) mod daemon_lock;
 pub(crate) mod handler_ctx;
+/// The bytes of the member key file: the seed, the owner and the last run.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) mod key_file;
 /// The lock of the member key of a state file, which unlocks when it drops.
 pub(crate) mod key_lock;
 pub(crate) mod node;

@@ -120,6 +120,9 @@ impl DaemonRecord {
 }
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     use std::io;
     use std::path::PathBuf;

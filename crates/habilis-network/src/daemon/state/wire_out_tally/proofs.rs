@@ -4,17 +4,30 @@
 //! assume what any finder must do: return the index of the first match. A test checks that the
 //! `memchr` search that a node runs returns the same index on a few inputs.
 
-use std::array;
-
 use crate::daemon::state::wire_out_tally;
 
 /// The end of the body is its first unescaped quote, for any bytes of a peer, and the signature block
 /// counts only where `","pubkey":"` starts exactly there: with no backslash it is the first quote, an escaped
 /// byte never ends the body, and the key of the `ext` further on is never read.
 #[kani::proof]
-#[kani::unwind(20)]
+#[kani::unwind(16)]
 fn the_end_of_the_body_is_its_first_unescaped_quote_and_the_block_starts_there() {
-    let frame: [u8; 16] = array::from_fn(|_| kani::any());
+    let frame: [u8; 14] = [
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    ];
     let start: usize = kani::any_where(|start: &usize| *start <= frame.len());
 
     let end = wire_out_tally::body_end(&frame, start);

@@ -1,7 +1,7 @@
 //! Kani proofs of the value caps.
 
 use crate::slice_store::SliceError;
-use crate::value_caps::ValueCaps;
+use crate::value_caps::{ValueCaps, ValueSize};
 
 /// A value passes exactly when it is at or under both caps, and the error names the cap that it is past, bytes first.
 #[kani::proof]
@@ -10,7 +10,11 @@ fn a_value_passes_exactly_when_it_is_at_or_under_both_caps() {
     let max_units: usize = kani::any();
     let bytes: usize = kani::any();
     let units: usize = kani::any();
-    let verdict = ValueCaps::new(max_bytes, max_units).verdict(bytes, units);
+    let verdict = ValueCaps {
+        max_bytes,
+        max_units,
+    }
+    .verdict(ValueSize { bytes, units });
     assert!(
         verdict.is_ok() == (bytes <= max_bytes && units <= max_units),
         "the verdict disagrees with the caps"

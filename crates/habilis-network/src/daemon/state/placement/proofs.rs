@@ -3,21 +3,20 @@
 use std::cell::Cell;
 
 use crate::daemon::state::placement::{Placement, PlacementFacts};
-use crate::daemon::state::screen::{Binding, Claimant};
+use crate::daemon::state::screen::Claimant;
 
 /// A sender that is not live never replaces or evicts a session: its proof is kept pending, whatever its run and
 /// whatever the live sessions of its member hold. It is a restart exactly when the nickname is held by the member
 /// and the run is higher than any in the book. The highest run is read only for such a sender.
 #[kani::proof]
 fn a_sender_that_is_not_live_only_pends_its_proof() {
-    let binding: Binding = kani::any();
-    kani::assume(binding != Binding::OtherMember);
+    let member_holds_name: bool = kani::any();
     let proof_run: u64 = kani::any();
     let highest: u64 = kani::any();
     let asked = Cell::new(false);
     let facts = PlacementFacts {
         claimant: Claimant::Quiet,
-        binding,
+        member_holds_name,
         proof_run,
         live_rival_run: kani::any(),
     };
@@ -30,7 +29,7 @@ fn a_sender_that_is_not_live_only_pends_its_proof() {
     assert_eq!(
         placement,
         Placement::Pending {
-            restart: binding == Binding::OwnMember && proof_run > highest
+            restart: member_holds_name && proof_run > highest
         },
         "a proof of a sender that is not live is pending, and a restart only above every run"
     );
@@ -54,7 +53,7 @@ fn a_run_that_is_not_higher_than_a_live_session_never_replaces_it() {
     let asked = Cell::new(false);
     let facts = PlacementFacts {
         claimant: Claimant::Live,
-        binding: kani::any(),
+        member_holds_name: kani::any(),
         proof_run,
         live_rival_run,
     };

@@ -147,7 +147,9 @@ impl<T: Config, const LEN: usize> InputQueue<T, LEN> {
             self.first_incorrect_frame == Frame::NULL,
             "asked for an input while a misprediction is outstanding; roll back first"
         );
-        self.last_requested_frame = frame;
+        // The highest frame asked for since the last reset: a prediction has caught up with reality only when it
+        // has reached every frame that was handed a guess, so a lower ask does not forget a higher one.
+        self.last_requested_frame = self.last_requested_frame.max(frame);
 
         if self.prediction.frame == Frame::NULL {
             if let Some(input) = self.confirmed(frame) {
@@ -336,6 +338,26 @@ mod tests {
             queue.input(Frame::new(1)),
             (TestInput(8), InputStatus::Confirmed),
             "and holds its own input"
+        );
+    }
+
+    /// The kani counterexample of the prediction machine: a frame is asked for and guessed, then a lower frame is asked for, and the
+    /// reality that fills the lower frame must not end the prediction that the higher frame still stands on.
+    #[test]
+    fn asking_for_a_lower_frame_does_not_forget_a_guess_handed_out_for_a_higher_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut queue = queue();
+        let (guess, status) = queue.input(Frame::new(1));
+        assert_eq!(status, InputStatus::Predicted, "nothing is known yet");
+        let _ = queue.input(Frame::new(0));
+
+        queue.add_input(Frame::new(0), guess);
+        queue.add_input(Frame::new(1), TestInput(guess.0 + 1));
+
+        assert_eq!(
+            queue.first_incorrect_frame(),
+            Frame::new(1),
+            "the real input of frame 1 differs from the guess that frame 1 was simulated with"
         );
     }
 

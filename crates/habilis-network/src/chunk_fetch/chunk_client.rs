@@ -18,6 +18,25 @@ use crate::util::tuning::{CHUNK_BUSY_WAITS, CHUNK_SERVE_WINDOW, CHUNK_STREAM_TIM
 const MAP_HEADER_BYTES: usize = 1 + 8;
 const HASH_BYTES: usize = 32;
 
+/// One request of the fetch: what is asked, the most bytes of the answer, and the index of the chunk that an error names.
+#[derive(Debug, Clone, Copy)]
+struct Exchange {
+    request: ChunkRequest,
+    limit: usize,
+    index: usize,
+}
+
+/// How many times the fetch waits and asks again after a round of absent answers.
+#[derive(Debug, Clone, Copy)]
+struct BusyWaits(usize);
+
+/// A chunk is asked again for as many waits as a serve budget needs to come back.
+const CHUNK_WAITS: BusyWaits = BusyWaits(CHUNK_BUSY_WAITS);
+
+/// The map is asked again once: the absent answer to a map is also the answer of a holder that has no such value, so a
+/// miss pays one wait and not all of the waits of a chunk.
+const MAP_WAITS: BusyWaits = BusyWaits(1);
+
 /// A holder that the fetch can ask, with the connection to it once one is made.
 struct Source {
     address: EndpointAddr,
@@ -104,9 +123,16 @@ impl ChunkClient {
         let limit = chunk_count(stored_size)
             .saturating_mul(HASH_BYTES)
             .saturating_add(MAP_HEADER_BYTES);
-        self.ask_until_answered(holders, ChunkRequest::Map(root), limit, 0, |answer| {
-            decode_map(answer, root, stored_size)
-        })
+        self.ask_until_answered(
+            holders,
+            Exchange {
+                request: ChunkRequest::Map(root),
+                limit,
+                index: 0,
+            },
+            MAP_WAITS,
+            |answer| decode_map(answer, root, stored_size),
+        )
         .await
     }
 
@@ -127,24 +153,35 @@ impl ChunkClient {
             root: map.root(),
             index: wire_index,
         };
-        self.ask_until_answered(holders, request, limit, index, |answer| {
-            decode_chunk(answer, map, index)
-        })
+        self.ask_until_answered(
+            holders,
+            Exchange {
+                request,
+                limit,
+                index,
+            },
+            CHUNK_WAITS,
+            |answer| decode_chunk(answer, map, index),
+        )
         .await
     }
 
-    /// The first answer to `request` that `decode` accepts, asked of the holders that did not fail. A holder that gave
-    /// the map and then the absent answer is past its serve budget, which comes back with the next window, so only the
-    /// holders that gave the absent answer are asked again, after `busy_wait`, for as many rounds as
-    /// [`another_round`] allows.
+    /// The first answer to the request of `exchange` that `decode` accepts, asked of the holders that did not fail. A
+    /// holder that gave the map and then the absent answer is past its serve budget, which comes back with the next
+    /// window, so only the holders that gave the absent answer are asked again, after `busy_wait`, for as many rounds
+    /// as [`another_round`] allows under `waits`.
     async fn ask_until_answered<Answer>(
         &self,
         holders: &mut [Source],
-        request: ChunkRequest,
-        limit: usize,
-        index: usize,
+        exchange: Exchange,
+        waits: BusyWaits,
         decode: impl Fn(&[u8]) -> Result<Answer, FetchError>,
     ) -> Result<Answer, FetchError> {
+        let Exchange {
+            request,
+            limit,
+            index,
+        } = exchange;
         let mut rounds_done = 0;
         loop {
             if rounds_done > 0 {
@@ -163,7 +200,7 @@ impl ChunkClient {
             }
             rounds_done += 1;
             let holders_left = holders.iter().any(|holder| !holder.failed);
-            if !another_round(rounds_done, holders_left) {
+            if !another_round(rounds_done, waits, holders_left) {
                 return Err(last);
             }
         }
@@ -215,9 +252,9 @@ impl ChunkClient {
 }
 
 /// Whether the fetch asks the holders again after `rounds_done` rounds: some holder did not fail, and the waits that
-/// the budget of a holder can need are not spent.
-fn another_round(rounds_done: usize, holders_left: bool) -> bool {
-    holders_left && rounds_done <= CHUNK_BUSY_WAITS
+/// `waits` allows are not spent.
+fn another_round(rounds_done: usize, waits: BusyWaits, holders_left: bool) -> bool {
+    holders_left && rounds_done <= waits.0
 }
 
 /// Notes that `holder` gave `error`, and gives the error back. A holder that has not the chunk (the absent answer)
@@ -481,11 +518,11 @@ mod tests {
     /// A map request that a holder past its serve budget answers with the absent answer is asked again after a
     /// wait, as a chunk request is: the fetch does not end with the absent answer of the first one.
     #[test]
-    fn a_holder_past_its_budget_for_the_map_is_asked_again_after_a_wait() {
+    fn a_holder_past_its_budget_for_the_map_is_asked_again_once_after_a_wait() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let value = value();
             let (chunks, pointer, client) = asker_side(&value).await;
-            let holder = serve_with(busy_map(&value, 2)).await;
+            let holder = serve_with(busy_map(&value, 1)).await;
             let fetched: Result<Vec<u8>, FetchError> = ChunkClient::new(client.clone())
                 .busy_wait(Duration::from_millis(20))
                 .fetch(
@@ -497,7 +534,7 @@ mod tests {
             assert_eq!(
                 fetched,
                 Ok(value),
-                "the holder gave the absent answer to the map request twice and then served: the fetch must wait and ask again"
+                "the holder gave the absent answer to the map request once and then served: the fetch must wait and ask again"
             );
             client.close().await;
             holder.close().await;
