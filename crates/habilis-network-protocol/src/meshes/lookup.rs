@@ -1229,12 +1229,15 @@ mod lookup_tests {
             LookupOpts::decode_from(&wire_of_one_rung(&at), &mut 0).is_ok(),
             "512 bytes are read"
         );
-        let built = |text: &str| {
-            let rung: RelayLadder = text.parse().expect("a valid relay URL");
-            LookupOpts::new(RelayChoice::Custom(rung.as_urls().to_vec()))
-        };
-        built(&at).validate().expect("512 bytes are built");
-        assert!(built(&over).validate().is_err(), "513 bytes are refused");
+        let at_rung: RelayLadder = at.parse().expect("a valid relay URL");
+        let over_rung: RelayLadder = over.parse().expect("a valid relay URL");
+        let built =
+            |rung: &RelayLadder| LookupOpts::new(RelayChoice::Custom(rung.as_urls().to_vec()));
+        built(&at_rung).validate().expect("512 bytes are built");
+        assert!(
+            built(&over_rung).validate().is_err(),
+            "513 bytes are refused"
+        );
         assert!(
             LookupOpts::decode_from(&wire_of_one_rung(&over), &mut 0).is_err(),
             "513 bytes are refused"
