@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use iroh::EndpointId;
 
+use crate::transport::backoff_ladder;
 use crate::util::clock::Instant;
 use crate::util::tuning;
 
@@ -41,12 +42,12 @@ impl RefusalBackoff {
         let max = tuning::CAP_REFUSAL_COOLDOWN_MAX;
         // Entries whose wait ended more than a longest wait ago are forgotten, so
         // that the map stays bounded by the peers refused lately.
-        self.by_peer
-            .retain(|_, backoff| now.saturating_duration_since(backoff.until) < max);
-        let window = self
-            .by_peer
-            .get(&peer)
-            .map_or(first, |previous| (previous.window * 2).min(max));
+        self.by_peer.retain(|_, backoff| {
+            !backoff_ladder::is_forgotten(now.saturating_duration_since(backoff.until), max)
+        });
+        let window = self.by_peer.get(&peer).map_or(first, |previous| {
+            backoff_ladder::doubled(previous.window, max)
+        });
         self.by_peer.insert(
             peer,
             Backoff {

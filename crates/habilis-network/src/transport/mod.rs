@@ -22,6 +22,7 @@
 use tokio::sync::oneshot;
 mod acknowledgement;
 mod admission;
+mod backoff_ladder;
 pub(crate) mod ceiling;
 mod chunk_acceptor;
 mod direct_only_gossip;

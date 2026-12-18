@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use iroh::EndpointId;
 
+use super::backoff_ladder;
 use crate::util::clock::Instant;
 use crate::util::jitter::{self, JitterFraction, Spread};
 use crate::util::tuning::{GRAFT_BACKOFF_FIRST, GRAFT_BACKOFF_MAX, GRAFT_REFUSED_AFTER, STARVED};
@@ -70,10 +71,9 @@ impl GraftBackoff {
         if entry.until.is_some_and(|until| now < until) {
             return;
         }
-        if entry
-            .until
-            .is_some_and(|until| now.saturating_duration_since(until) >= longest)
-        {
+        if entry.until.is_some_and(|until| {
+            backoff_ladder::is_forgotten(now.saturating_duration_since(until), longest)
+        }) {
             entry.step = first;
             entry.until = None;
             entry.refused_at = None;
@@ -106,7 +106,7 @@ impl GraftBackoff {
                 let wait = jitter::jittered(entry.step, JITTER, spread);
                 entry.until = Some(now + wait);
                 entry.refused_at = Some(now);
-                entry.step = (entry.step * 2).min(longest);
+                entry.step = backoff_ladder::doubled(entry.step, longest);
                 entry.asked_at = None;
                 refused.push((*peer, wait));
             }
