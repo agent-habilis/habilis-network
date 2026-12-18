@@ -30,7 +30,7 @@ pub mod identity;
 pub mod invite;
 /// Integers that a JS number holds exactly: the bound, and the `serde` helpers that keep a JSON integer under it. It lives in the util crate, which the
 /// transport crates reach without the protocol.
-pub use habilis_network_util::{js_int, js_number};
+pub use habilis_network_util::js_number;
 pub mod meshes;
 pub mod messages;
 /// Nicknames: display labels for members. A nickname is not an identity.

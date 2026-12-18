@@ -131,7 +131,7 @@ mod tests {
     use std::process::{self, Command};
 
     use super::{DaemonRecord, DaemonState};
-    use crate::protocol::js_int::MAX_SAFE_INTEGER;
+    use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
     use crate::util::js_number::JsUint;
     use crate::util::process as system;

@@ -7,8 +7,8 @@
 use std::fs;
 
 use super::{DigestEntry, DigestPage, DigestRoot, page_hash};
-use crate::js_int::MAX_SAFE_INTEGER;
 use crate::{AuthorKey, ContentHash};
+use habilis_network_util::js_number::MAX_SAFE_INTEGER;
 
 /// A key that tells apart from the others by its seed byte.
 fn key(seed: u8) -> AuthorKey {

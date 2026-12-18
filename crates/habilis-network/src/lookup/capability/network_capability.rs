@@ -54,7 +54,7 @@ pub struct NetworkCapability {
 #[cfg(test)]
 mod tests {
     use super::NetworkCapability;
-    use crate::protocol::js_int::MAX_SAFE_INTEGER;
+    use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::util::js_number::JsUint;
 
     /// The latency of the relay goes to `JavaScript` as a plain number: above the largest exact integer it reads as it.

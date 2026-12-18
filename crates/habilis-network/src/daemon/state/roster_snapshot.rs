@@ -90,7 +90,7 @@ mod tests {
 
     use super::RosterSnapshot;
     use crate::daemon::state::{Reach, RosterEntry};
-    use crate::protocol::js_int::MAX_SAFE_INTEGER;
+    use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::protocol::{AuthorKey, Nickname};
     use crate::transport::Lane;
 

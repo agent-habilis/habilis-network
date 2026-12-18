@@ -236,7 +236,7 @@ pub fn json_sink() -> (Arc<impl NodeSink>, mpsc::UnboundedReceiver<String>) {
 mod tests {
     use crate::embed::{NodeEvent, NodeSink};
     use crate::membership;
-    use crate::protocol::js_int::MAX_SAFE_INTEGER;
+    use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::protocol::{Identity, MeshId, Message, Nickname};
     use crate::util::js_number::JsUint;
 

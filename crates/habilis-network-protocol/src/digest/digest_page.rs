@@ -330,7 +330,8 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::{DigestEntry, DigestError, DigestPage, PAGE_ROW, row_wire};
-    use crate::{AuthorKey, ContentHash, js_int};
+    use crate::{AuthorKey, ContentHash};
+    use habilis_network_util::js_number::MAX_SAFE_INTEGER;
     use serde_json::{Value, json};
 
     fn key(byte: u8) -> AuthorKey {
@@ -409,7 +410,7 @@ mod tests {
 
     #[test]
     fn the_page_row_estimate_covers_the_measured_row() {
-        let row_entry = DigestEntry::new(key(1), js_int::MAX_SAFE_INTEGER, ContentHash::of(b"row"));
+        let row_entry = DigestEntry::new(key(1), MAX_SAFE_INTEGER, ContentHash::of(b"row"));
         let row = serde_json::to_string(&row_wire(&row_entry).expect("a row in range"))
             .expect("a row must serialize")
             .len()

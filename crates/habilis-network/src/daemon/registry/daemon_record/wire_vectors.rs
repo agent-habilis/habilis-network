@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::DaemonRecord;
-use crate::protocol::js_int::MAX_SAFE_INTEGER;
+use crate::protocol::js_number::MAX_SAFE_INTEGER;
 use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
 use crate::util::js_number::JsUint;
 

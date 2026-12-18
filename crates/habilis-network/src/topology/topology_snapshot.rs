@@ -198,7 +198,7 @@ mod tests {
     /// integer they read as it.
     #[test]
     fn the_counts_above_the_largest_javascript_integer_serialize_as_the_bound() {
-        use crate::protocol::js_int::MAX_SAFE_INTEGER;
+        use crate::protocol::js_number::MAX_SAFE_INTEGER;
         use crate::topology::{TopologyGraph, TopologySnapshot};
 
         let snapshot = TopologySnapshot {

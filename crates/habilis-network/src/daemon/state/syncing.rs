@@ -62,7 +62,7 @@ mod tests {
     use crate::chunk_fetch::fixtures;
     use crate::protocol::Channel;
     use crate::protocol::identity::Identity;
-    use crate::protocol::js_int::MAX_SAFE_INTEGER;
+    use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::testing;
 
     /// A pointer to a value of `chunks` chunks, with no chunk behind it.

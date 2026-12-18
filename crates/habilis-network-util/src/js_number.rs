@@ -17,7 +17,11 @@ mod js_int;
 mod js_range_error;
 mod js_uint;
 
-pub use crate::js_int::MAX_SAFE_INTEGER;
+/// The largest integer that a `JavaScript` number holds exactly: 2^53 - 1, `Number.MAX_SAFE_INTEGER`.
+///
+/// Above it two integers can read as the same number, so a JSON integer of the wire or of the API is at most this value.
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
 pub use js_int::JsInt;
 pub use js_range_error::JsRangeError;
 pub use js_uint::JsUint;

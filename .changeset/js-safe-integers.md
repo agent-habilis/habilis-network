@@ -4,7 +4,7 @@ default: major
 
 # Every JSON integer that crosses the wire or the API is a plain JavaScript number
 
-An integer in JSON that is above 2^53 - 1 (`Number.MAX_SAFE_INTEGER`) loses its low bits in `JSON.parse`. Every integer that the engine writes or reads as JSON, between peers and to JavaScript, is now at most that bound: a counter stops or saturates at the bound, a hash that names something is masked to 53 bits, and a reader refuses a value above it. Honest values keep their bytes. The helpers are `habilis_network_util::js_int` (`protocol::js_int` re-exports it).
+An integer in JSON that is above 2^53 - 1 (`Number.MAX_SAFE_INTEGER`) loses its low bits in `JSON.parse`. Every integer that the engine writes or reads as JSON, between peers and to JavaScript, is now at most that bound: a counter stops or saturates at the bound, a hash that names something is masked to 53 bits, and a reader refuses a value above it. Honest values keep their bytes. The types are `habilis_network_util::js_number::{JsUint, JsInt}` (`protocol::js_number` re-exports them).
 
 Breaking, in the Rust API:
 
