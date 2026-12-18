@@ -65,7 +65,7 @@ pub(crate) fn bind(base: &path::Path, mesh: &MeshId, nickname: &Nickname) -> Res
     // The drop of the listener does not remove the socket file: after a cleaner deleted the lock file of this
     // daemon, a twin can bind its own socket at this path, and the drop would remove that one. The end of the run
     // removes the file (`OwnedFiles`), and only when no twin holds the lock.
-    let listener = ListenerOptions::new()
+    let listener: Listener = ListenerOptions::new()
         .name(name)
         .reclaim_name(false)
         .create_tokio()

@@ -232,6 +232,7 @@ mod tests {
     // the first daemon drops its listener: the socket of the twin must stay.
     #[test]
     fn a_dropped_listener_leaves_the_socket_that_a_twin_bound_at_its_path() {
+        use std::fs;
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
             let mesh = MeshId::from(format!("ipctwin{pid_b58}").as_str());
@@ -244,7 +245,7 @@ mod tests {
 
             let answers = client::daemon_answers(&test_base(), &mesh, &nickname).await;
             drop(twin);
-            drop(std::fs::remove_file(&path));
+            drop(fs::remove_file(&path));
             assert!(
                 answers,
                 "the drop of the first listener removed the socket of the twin"
