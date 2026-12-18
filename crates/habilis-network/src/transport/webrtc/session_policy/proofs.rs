@@ -207,3 +207,72 @@ fn a_cold_pair_that_needs_the_lane_has_no_end_that_offers() {
         "the higher end offering after its proof is lost is reachable"
     );
 }
+
+/// The stuck row of issue 127, as two ends that read different paths of one pair: the lower id reads UDP
+/// and needs no lane, so it wants no session and offers nothing; the higher id reads the relay, holds no
+/// frame and has no proof, so it wants a session and waits to be dialled. Neither end offers.
+#[kani::proof]
+fn two_ends_that_read_different_paths_can_leave_a_pair_with_no_offer() {
+    let lower = PairFacts {
+        gate: Gate::Open,
+        needs_lane: false,
+        kind: Some(PathKind::Ip),
+        role: Role::Lower,
+        ..any_facts()
+    };
+    let higher = PairFacts {
+        gate: Gate::Open,
+        needs_lane: false,
+        kind: Some(PathKind::Relay),
+        proven: false,
+        frame_held: false,
+        role: Role::Higher,
+        session: lower.session,
+    };
+
+    let lower_plan = session_policy::session_plan(lower);
+    let higher_plan = session_policy::session_plan(higher);
+
+    assert_eq!(
+        lower_plan,
+        SessionPlan::LeaveUnderUdp,
+        "the end that reads UDP leaves the pair under UDP"
+    );
+    assert_eq!(
+        higher_plan,
+        SessionPlan::Leave(Leave::WaitsForTheOffer),
+        "the end that reads the relay waits to be dialled"
+    );
+    kani::cover!(
+        !matches!(lower_plan, SessionPlan::Offer { .. })
+            && !matches!(higher_plan, SessionPlan::Offer { .. }),
+        "neither end offers (the stuck row of issue 127)"
+    );
+}
+
+/// The two ways out of the stuck row that the issue names: the higher id offers when it holds a frame for
+/// the peer, and when its proof of a direct path is stale (proven, and the path now reads as the relay).
+#[kani::proof]
+fn the_higher_id_of_the_stuck_row_offers_with_a_held_frame_or_a_stale_proof() {
+    let frame_held: bool = kani::any();
+    let proven: bool = kani::any();
+    kani::assume(frame_held || proven);
+    let higher = PairFacts {
+        gate: Gate::Open,
+        needs_lane: false,
+        kind: Some(PathKind::Relay),
+        proven,
+        frame_held,
+        role: Role::Higher,
+        session: kani::any(),
+    };
+
+    let plan = session_policy::session_plan(higher);
+
+    assert!(
+        matches!(plan, SessionPlan::Offer { .. }),
+        "a held frame or a stale proof makes the higher id offer"
+    );
+    kani::cover!(frame_held && !proven, "a held frame is a way out");
+    kani::cover!(proven && !frame_held, "a stale proof is a way out");
+}
