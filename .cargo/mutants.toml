@@ -105,6 +105,8 @@ exclude_globs = [
 ]
 
 exclude_re = [
+    # reason: test code: the fuzz properties sit in `#[cfg(all(test, not(target_arch = "wasm32")))] mod fuzz`, which cargo-mutants does not read as test-only (it skips a plain #[cfg(test)]); a mutant of a property only weakens the fuzz replay, and no product code runs it.
+    "fuzz::",
     # reason: log-only text; the output of `Debug` and `Display` is for people, and no test pins its words.
     "impl (fmt::)?(Debug|Display)",
     # reason: equivalent: flush on a file is a no-op in std, so returning Ok(()) changes no byte that any test can read.
