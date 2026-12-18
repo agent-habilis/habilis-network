@@ -502,7 +502,8 @@ impl Lobby {
     ///
     /// A proposal that leaves this peer out is somebody else's match: it is ignored, and this peer
     /// stays in the lobby with the match it held (if any). A proposal from a key that is not in the
-    /// roster is also ignored when it names an epoch more than [`MAX_EPOCH_STEP`] past the held one.
+    /// roster is also ignored when it names an epoch more than `MAX_EPOCH_STEP` (eight) past the
+    /// held one.
     ///
     /// Unparseable packets are ignored rather than reported: a peer running
     /// a different version is not something this peer can act on.
