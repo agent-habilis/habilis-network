@@ -184,7 +184,7 @@ mod tests {
         assert!(Prefix::try_new(255).is_none(), "255 is no IPv4 prefix");
     }
 
-    /// The interface table of nyc-macmini1 with Ethernet and Wi-Fi on.
+    /// The interface table of a Mac mini with Ethernet and Wi-Fi on.
     fn macmini() -> Vec<Nic> {
         vec![
             nic("en0", 6, [192, 168, 1, 97], 24, true),
