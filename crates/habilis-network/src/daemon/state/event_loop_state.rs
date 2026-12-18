@@ -3,6 +3,7 @@ use super::TestDrop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use super::TestHold;
 use super::peer_info_flood::PeerInfoFlood;
+use super::visit::VisitFacts;
 use super::{
     BeaconNote, DirectCounts, DirectState, Exposure, HeardBook, IdleCounters, JoinAsk, KeyOfError,
     Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag,
@@ -2306,12 +2307,21 @@ impl EventLoopState {
     /// others, while a return is owed, and always on the node that hosts it.
     /// Every graft and offer to the rendezvous is gated on this one answer.
     pub(crate) fn rendezvous_wanted(&self) -> bool {
-        self.rendezvous_flags
-            .contains(&RendezvousFlag::HostsRendezvous)
-            || self
-                .rendezvous_comeback_until
-                .is_some_and(|until| Instant::now() < until)
-            || self.linked_endpoints.len() < self.rendezvous_release_links
+        self.visit_facts().wanted(Instant::now())
+    }
+
+    /// What the decisions about the visit to the rendezvous read.
+    fn visit_facts(&self) -> VisitFacts<Instant> {
+        let flags = &self.rendezvous_flags;
+        VisitFacts {
+            hosts: flags.contains(&RendezvousFlag::HostsRendezvous),
+            linked: flags.contains(&RendezvousFlag::Linked),
+            released: flags.contains(&RendezvousFlag::Released),
+            comeback_until: self.rendezvous_comeback_until,
+            dwell_until: self.rendezvous_dwell_until,
+            links: self.linked_endpoints.len(),
+            release_links: self.rendezvous_release_links,
+        }
     }
 
     /// A live holder of the rendezvous was read, and it is not us: a ladder walk answered "ours",
@@ -2387,13 +2397,7 @@ impl EventLoopState {
     /// that came back to a mesh whose links are all up would otherwise wait for
     /// a link event that never comes.
     pub(crate) fn should_release_rendezvous(&self, now: Instant) -> bool {
-        let flags = &self.rendezvous_flags;
-        let linked_alone = flags.contains(&RendezvousFlag::Linked)
-            && !flags.contains(&RendezvousFlag::Released)
-            && !flags.contains(&RendezvousFlag::HostsRendezvous);
-        linked_alone
-            && self.linked_endpoints.len() >= self.rendezvous_release_links
-            && self.rendezvous_dwell_until.is_none_or(|until| now >= until)
+        self.visit_facts().should_release(now)
     }
 
     /// The release, once gossip has been told to leave the rendezvous

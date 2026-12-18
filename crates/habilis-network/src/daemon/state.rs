@@ -40,6 +40,7 @@ mod syncing;
 mod test_drop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 mod test_hold;
+mod visit;
 mod watchdog;
 
 use std::time::Duration;
