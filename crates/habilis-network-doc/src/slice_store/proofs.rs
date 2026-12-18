@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use habilis_network_util::js_number::MAX_SAFE_INTEGER;
 use habilis_network_util::moment::Moment;
 
 use crate::slice_store::{self, Admit, Asked, Judged, Restamp, Room};
@@ -181,7 +182,9 @@ fn the_next_version_never_wraps() {
 
     match current {
         None => assert_eq!(next, Some(1), "the first write is version one"),
-        Some(u64::MAX) => assert_eq!(next, None, "the last version has no next one"),
+        Some(version) if version >= MAX_SAFE_INTEGER => {
+            assert_eq!(next, None, "the last version has no next one");
+        }
         Some(version) => assert_eq!(next, Some(version + 1), "the next version is one more"),
     }
     kani::cover!(next.is_none(), "the last version is reachable");

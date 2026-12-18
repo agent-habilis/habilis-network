@@ -32,6 +32,7 @@ use habilis_network::membership::{
 };
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
+use habilis_network::util::js_number::JsUint;
 use habilis_network::util::tuning::{MAX_CONNECTIONS, MIN_MAX_CONNECTIONS};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -233,7 +234,8 @@ fn a_node_at_the_minimum_ceiling_delivers_every_frame_while_it_evicts() {
         let started = Instant::now();
         loop {
             let snapshot = alice.snapshot().await;
-            if snapshot.connected_peers <= CEILING && snapshot.direct_units <= CEILING {
+            let ceiling = JsUint::saturating_usize(CEILING);
+            if snapshot.connected_peers <= ceiling && snapshot.direct_units <= ceiling {
                 break;
             }
             assert!(

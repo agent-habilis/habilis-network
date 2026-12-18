@@ -35,9 +35,15 @@ mod online;
 mod produce;
 mod store;
 mod ticket;
+mod wire;
+#[cfg(test)]
+mod wire_vectors;
 
 pub use blob_digest::BlobDigest;
-pub(crate) use consts::{BLOB_ALPN, DONE, REFUSED, RELAY_REFUSED_CODE, TOO_SLOW};
+pub(crate) use consts::{
+    BLOB_ALPN, DONE, DONE_REASON, REFUSED, REFUSED_REASON, RELAY_REFUSED_CODE, TOO_SLOW,
+    TOO_SLOW_REASON,
+};
 pub use consts::{HASH_LEN, SECRET_LEN};
 pub use consume::{fetch, fetch_hedged, fetch_with_endpoint};
 pub use content_id::ContentId;

@@ -180,6 +180,7 @@ mod tests {
 
     use super::{DaemonRecord, read_record, registry, wait_daemon_lock};
     use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+    use crate::util::js_number::JsUint;
 
     /// A folder that goes away when the test ends, also when an assert fails.
     struct TempDir(PathBuf);
@@ -212,7 +213,13 @@ mod tests {
         let mesh = Mesh::try_new(Seed::new([4u8; 32]), name, config).expect("a mesh");
         let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
         let nickname = Nickname::try_new("swift-cedar").expect("a nickname");
-        DaemonRecord::new(4242, 7, id, nickname, PathBuf::from("/tmp/state.json"))
+        DaemonRecord::new(
+            4242,
+            JsUint::from(7),
+            id,
+            nickname,
+            PathBuf::from("/tmp/state.json"),
+        )
     }
 
     /// A lock file whose bytes are not UTF-8 is an error of the read, not a file with no record.

@@ -1,0 +1,79 @@
+//! The wire vectors of the beacon question: the fixtures are in `wire-vectors/` of the crate.
+
+use std::str;
+
+use iroh::{EndpointId, SecretKey};
+
+use super::beacon_who::{BEACON_WHO_ALPN, Cause, WhoAnswer, answer_of, frame_of};
+use crate::row::{Row, check_text_rows, hex_of};
+
+/// The id of the member made from a fixed key.
+fn member(seed: u8) -> EndpointId {
+    SecretKey::from_bytes(&[seed; 32]).public()
+}
+
+/// The frame that a beacon sends is the 32 bytes of the id of its holder, one stream, nothing else.
+const FRAMES: &[Row<EndpointId>] = &[Row {
+    file: "beacon-who-frame.hex",
+    text: include_str!("../../wire-vectors/beacon-who-frame.hex"),
+    value: || member(5),
+}];
+
+/// The name that the question is dialed with.
+fn alpn() -> String {
+    format!(
+        "beacon-who\t{}",
+        str::from_utf8(BEACON_WHO_ALPN).expect("the ALPN is text")
+    )
+}
+
+/// The tables of names.
+const TABLES: &[Row<String>] = &[Row {
+    file: "beacon-who-alpn.txt",
+    text: include_str!("../../wire-vectors/beacon-who-alpn.txt"),
+    value: alpn,
+}];
+
+#[test]
+fn a_frame_is_written_as_its_fixture_and_read_back_from_it() {
+    for row in FRAMES {
+        let holder = (row.value)();
+
+        assert_eq!(
+            hex_of(frame_of(&holder)),
+            row.fixture(),
+            "{}: the bytes it is written as, to paste into the fixture",
+            row.file
+        );
+        let frame = frame_of(&holder).to_vec();
+        assert_eq!(
+            answer_of(frame.clone(), member(6)),
+            WhoAnswer::Rival(holder),
+            "{}: another member holds it",
+            row.file
+        );
+        assert_eq!(
+            answer_of(frame, holder),
+            WhoAnswer::Ours,
+            "{}: the asker holds it",
+            row.file
+        );
+    }
+}
+
+/// A frame that is not 32 bytes is no id, whatever it holds.
+#[test]
+fn a_who_frame_of_another_length_is_no_id() {
+    for length in [31, 33] {
+        assert_eq!(
+            answer_of(vec![0; length], member(6)),
+            WhoAnswer::Reached(Cause::FrameNot32Bytes),
+            "{length} bytes are not an id"
+        );
+    }
+}
+
+#[test]
+fn the_tables_are_written_as_their_fixtures() {
+    check_text_rows(TABLES);
+}

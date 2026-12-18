@@ -546,6 +546,7 @@ mod tests {
     /// The line of a daemon record of the live process `pid`.
     fn record_of(pid: u32, state: &Path) -> Vec<u8> {
         use crate::daemon::registry::DaemonRecord;
+        use crate::util::js_number::JsUint;
         use crate::util::process as system;
         use crate::util::process_start::ProcessStart;
         let ProcessStart::Live(start) = system::start_of(pid) else {
@@ -553,7 +554,7 @@ mod tests {
         };
         let record = DaemonRecord::new(
             pid,
-            start,
+            JsUint::new(start).expect("a start below the bound"),
             MeshId::from("abcdefghijkmnpqr"),
             Nickname::from("nick"),
             state.to_path_buf(),

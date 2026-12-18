@@ -498,6 +498,7 @@ pub(crate) async fn retry_deferred_asks(
 
 #[cfg(test)]
 mod ask_tests {
+    use habilis_network_util::js_number::JsUint;
 
     use crate::protocol::identity::Identity;
     use crate::protocol::messages::Verified;
@@ -655,7 +656,12 @@ mod ask_tests {
         let mut state = fresh_state();
         state.peers.insert(session.author_key());
         state.names.insert(session.author_key(), nick("alice"));
-        let proof = member.prove(&session.author_key(), "alice", mesh.as_ref(), 1);
+        let proof = member.prove(
+            &session.author_key(),
+            "alice",
+            mesh.as_ref(),
+            JsUint::from(1),
+        );
         assert!(
             state
                 .proofs

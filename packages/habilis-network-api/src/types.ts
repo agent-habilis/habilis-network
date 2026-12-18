@@ -96,7 +96,10 @@ export interface Peer {
   transport: Lane
   /** Heartbeat-evicted, but still known and still returnable. */
   quiet: boolean
-  /** Absent until the peer's first heartbeat is timed. */
+  /**
+   * Whole seconds since the peer was last heard from; at most 2^53 - 1, where the engine saturates. Absent until the
+   * peer's first heartbeat is timed.
+   */
   lastSeenSecsAgo?: number
 }
 
@@ -125,8 +128,6 @@ export type MeshEvent =
   /** Heartbeat-evicted but still in the roster (`quiet: true`) — not `left`. */
   | { kind: 'quiet'; nick: string; key: string }
   | { kind: 'returned'; nick: string; key: string }
-  /** A peer's per-author hash chain forked: two signed messages at one seq. */
-  | { kind: 'fork'; nick: string; pubkey: string; seq: number }
   | { kind: 'info'; message: string }
   | { kind: 'error'; message: string }
   | { kind: 'closed'; reason: string }
@@ -137,9 +138,17 @@ export interface StateDoc {
    * digits): the session key of the member, the same key as `Peer.key` and `Message.key`, not the
    * persistent member key that signs the proof of a session. Each member writes only its own slice,
    * and every member reads every slice.
+   *
+   * The values are the apps': the engine refuses an integer above 2^53 - 1 in one (at a write and at ingest), because
+   * `JSON.parse` would round it. A float of any size is fine.
    */
   readonly value: Record<string, Record<string, unknown>>
-  /** Apply an RFC 7386 merge patch: set present keys, delete null keys, leave the rest. */
+  /**
+   * Apply an RFC 7386 merge patch: set present keys, delete null keys, leave the rest.
+   *
+   * The promise rejects, and nothing is sent, when the patch holds an integer of 2^53 or more (written as an integer
+   * token, which the engine refuses), a NaN or an infinity (written as `null`, a deletion), or a BigInt.
+   */
   merge(patch: Record<string, unknown>): Promise<void>
   changes(signal?: AbortSignal): AsyncIterable<Record<string, Record<string, unknown>>>
 }

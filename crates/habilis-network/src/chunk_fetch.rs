@@ -12,6 +12,8 @@ mod fetches;
 pub(crate) mod fixtures;
 mod holder;
 mod keep_held;
+#[cfg(test)]
+mod wire_vectors;
 
 pub(crate) use chunk_client::ChunkClient;
 pub(crate) use chunk_request::ChunkRequest;

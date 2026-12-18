@@ -26,6 +26,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use habilis_network::protocol::js_number::JsUint;
+
 use crate::config::Config;
 use crate::frame::Frame;
 
@@ -103,20 +105,20 @@ pub enum Body<I> {
         /// Sender's frame advantage over what it has received.
         frame_advantage: i8,
         /// Sender's clock, echoed back to measure round-trip time.
-        ping: u64,
+        ping: JsUint,
     },
     /// Response to a [`Body::QualityReport`].
     QualityReply {
         /// The `ping` being echoed.
-        pong: u64,
+        pong: JsUint,
     },
     /// A checksum of confirmed state, so divergence is *detected* rather
     /// than silently played out. Nothing else in rollback notices a desync.
     Checksum {
         /// The frame the checksum covers.
         frame: Frame,
-        /// The sender's checksum for that frame.
-        checksum: u128,
+        /// The 53 bits that the sender's checksum for that frame folds to (see `StateCell::save`).
+        checksum: JsUint,
     },
     /// Nothing to say; proves the peer is alive.
     KeepAlive,

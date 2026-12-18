@@ -159,7 +159,7 @@ where
             let error = json_reply::json_error("command too large");
             let _ = time::timeout(
                 io_deadline,
-                write_half.write_all(format!("{error}\n").as_bytes()),
+                write_half.write_all(json_reply::framed(&error).as_bytes()),
             )
             .await;
             return;
@@ -189,7 +189,7 @@ where
 
     let _ = time::timeout(
         io_deadline,
-        write_half.write_all(format!("{response}\n").as_bytes()),
+        write_half.write_all(json_reply::framed(&response).as_bytes()),
     )
     .await;
 }

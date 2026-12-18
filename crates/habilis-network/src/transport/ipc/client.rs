@@ -2,9 +2,9 @@
 
 use super::addressed::Addressed;
 use super::ipc_error::IpcError;
-use super::listener;
 use super::no_daemon::NoDaemon;
 use super::unsafe_runtime_base::UnsafeRuntimeBase;
+use super::{json_reply, listener};
 use crate::protocol::{MeshId, Nickname};
 use crate::util::consts::MAX_IPC_RESPONSE_BYTES;
 use interprocess::local_socket::tokio::Stream;
@@ -220,7 +220,9 @@ async fn round_trip<Cmd: Serialize>(stream: Stream, command: &Cmd) -> Result<Str
     let (read_half, mut write_half) = io::split(stream);
 
     let json = serde_json::to_string(command)?;
-    write_half.write_all(format!("{json}\n").as_bytes()).await?;
+    write_half
+        .write_all(json_reply::framed(&json).as_bytes())
+        .await?;
     write_half.shutdown().await?;
 
     let mut reader = BufReader::new(read_half);

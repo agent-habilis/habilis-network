@@ -37,8 +37,8 @@ use crate::util::folder_walk::{self, FolderWalk};
 use super::store::{BlobEntry, BlobStore};
 use super::ticket::BlobTicket;
 use super::{
-    BlobDigest, ContentId, DONE, HASH_LEN, REFUSED, RELAY_REFUSED_CODE, SECRET_LEN, TOO_SLOW,
-    wait_online,
+    BlobDigest, ContentId, DONE, DONE_REASON, HASH_LEN, REFUSED, REFUSED_REASON,
+    RELAY_REFUSED_CODE, SECRET_LEN, TOO_SLOW, TOO_SLOW_REASON, wait_online, wire,
 };
 use std::fs::File;
 use tokio::fs::File as tokio_File;
@@ -390,19 +390,14 @@ async fn serve_stream(
     deadline: Instant,
     limits: ServeLimits,
 ) -> Result<()> {
-    let mut request = Zeroizing::new([0u8; HASH_LEN + SECRET_LEN]);
+    let mut request = Zeroizing::new([0u8; wire::REQUEST_LEN]);
     // Still inside the pre-auth deadline: a peer that opens a stream and then
     // sends 63 bytes is the same parked task as one that sends none.
     match time::timeout_at(deadline, recv.read_exact(&mut *request)).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) | Err(_) => return Ok(()),
     }
-    let mut hash_bytes = [0u8; HASH_LEN];
-    hash_bytes.copy_from_slice(&request[..HASH_LEN]);
-    let hash = BlobDigest::from(hash_bytes);
-    let mut token_bytes = Zeroizing::new([0u8; SECRET_LEN]);
-    token_bytes.copy_from_slice(&request[HASH_LEN..]);
-    let token = TicketSecret::from(token_bytes);
+    let (hash, token) = wire::decode_request(&request);
 
     // Resolve under the lock, then release it before streaming from disk.
     let served = {
@@ -416,12 +411,12 @@ async fn serve_stream(
         opened.map(|entry| (entry.path.clone(), entry.size))
     };
     let Some((path, size)) = served else {
-        connection.close(REFUSED.into(), b"refused");
+        connection.close(REFUSED.into(), REFUSED_REASON);
         return Ok(());
     };
 
     let transfer = async {
-        send.write_all(&size.to_le_bytes()).await?;
+        send.write_all(&wire::encode_size(size)).await?;
         stream_file(&path, &mut send).await?;
         let _ = send.finish();
         // Let the consumer receive the tail before CONNECTION_CLOSE races it.
@@ -431,10 +426,10 @@ async fn serve_stream(
     let finished = time::timeout(serve_budget(size, limits), transfer).await;
     let (code, reason): (u32, &[u8]) = if let Ok(outcome) = finished {
         outcome?;
-        (DONE, b"done")
+        (DONE, DONE_REASON)
     } else {
         tracing::debug!(target: "habilis_network::blob", size, "blob serve ran past its time budget");
-        (TOO_SLOW, b"serve budget")
+        (TOO_SLOW, TOO_SLOW_REASON)
     };
     connection.close(code.into(), reason);
     Ok(())

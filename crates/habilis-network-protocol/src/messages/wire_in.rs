@@ -1,5 +1,6 @@
 //! The wire form of a message as it is read: every field a string or a plain value.
 
+use habilis_network_util::js_number::JsInt;
 use habilis_network_util::unix_secs::UnixSecs;
 use iroh_base::Signature;
 use serde::Deserialize;
@@ -22,7 +23,7 @@ pub(super) struct WireIn {
     mesh: MeshId,
     author: Nickname,
     #[serde(rename = "ts")]
-    timestamp: i64,
+    timestamp: JsInt,
     body: MessageBody,
     #[serde(default)]
     pub(super) pubkey: String,
@@ -72,7 +73,7 @@ impl TryFrom<WireIn> for Message {
             kind: wire.kind,
             mesh: wire.mesh,
             author: wire.author,
-            timestamp: UnixSecs::from(wire.timestamp),
+            timestamp: UnixSecs::from(wire.timestamp.get()),
             body: wire.body,
             signer,
             shard: wire.shard,

@@ -25,3 +25,12 @@ pub(crate) const DONE: u32 = 0;
 /// Fetch stream close code: the producer cut the serve because it ran past its time budget. The
 /// consumer holds part of the file, so this is not a success and not a refusal.
 pub(crate) const TOO_SLOW: u32 = 4;
+
+/// The reason that goes with [`DONE`]: the text of the close of an orderly end.
+pub(crate) const DONE_REASON: &[u8] = b"done";
+
+/// The reason that goes with [`REFUSED`].
+pub(crate) const REFUSED_REASON: &[u8] = b"refused";
+
+/// The reason that goes with [`TOO_SLOW`].
+pub(crate) const TOO_SLOW_REASON: &[u8] = b"serve budget";
