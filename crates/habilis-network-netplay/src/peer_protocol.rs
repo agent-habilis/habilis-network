@@ -716,6 +716,86 @@ fn take_up<Input: Copy>(
 mod proofs;
 
 #[cfg(test)]
+mod fuzz {
+    use std::fs;
+    use std::path::Path;
+
+    use super::PeerProtocol;
+    use crate::frame::Frame;
+    use crate::player_handle::PlayerHandle;
+    use crate::test_game::{TestGame, TestInput};
+    use crate::transport::Message;
+
+    /// What the packets of a peer must hold for any bytes: each line that parses as a message writes and reads back as itself, and a peer
+    /// that takes the messages in order, whatever they say, never panics, never gives back a frame that it already passed (the frame that it has
+    /// received through does not go back), and answers a tick. The lines are one sequence, so a state that only a sequence reaches is reached.
+    fn check_peer_messages(bytes: &[u8]) {
+        let mut peer: PeerProtocol<TestGame> =
+            PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234);
+        let mut received = peer.received_through();
+        let mut replies = Vec::new();
+        for line in bytes.split(|byte| *byte == b'\n') {
+            let read: Result<Message<TestInput>, serde_json::Error> = serde_json::from_slice(line);
+            let Ok(message) = read else {
+                continue;
+            };
+            let written =
+                serde_json::to_string(&message).expect("a message that was read serializes");
+            let again: Result<Message<TestInput>, serde_json::Error> =
+                serde_json::from_str(&written);
+            assert_eq!(
+                again.ok(),
+                Some(message.clone()),
+                "a message reads back as itself"
+            );
+
+            let _ = peer.on_message(&message, &mut replies);
+            let _ = peer.tick(Frame::NULL);
+            let now = peer.received_through();
+            assert!(
+                now >= received,
+                "the frame received through went back: {received:?} to {now:?}"
+            );
+            received = now;
+            replies.clear();
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn peer_messages_hold_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_peer_messages(bytes));
+    }
+
+    /// The golden vectors are the seeds: each message fixture goes through the property alone, and all of them as one sequence.
+    #[test]
+    fn peer_messages_hold_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut all: Vec<u8> = Vec::new();
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("message-") {
+                continue;
+            }
+            let text = fs::read(&path).expect("a fixture reads");
+            check_peer_messages(&text);
+            all.extend_from_slice(&text);
+            seen += 1;
+        }
+        check_peer_messages(&all);
+        assert!(seen >= 10, "the message fixtures were found: {seen}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Body, PeerEvent, PeerProtocol, PeerState, QUEUE_LEN, SYNC_RESEND_EVERY_TICKS};
     use crate::frame::Frame;

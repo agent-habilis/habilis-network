@@ -53,6 +53,8 @@ tokio = { workspace = true, default-features = false, features = ["sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# The fuzz targets of the packets, which replay their corpus under `cargo test`.
+bolero.workspace = true
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 proptest.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

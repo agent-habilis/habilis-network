@@ -113,4 +113,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "peer-messages",
+        package: "habilis-network-netplay",
+        source: "crates/habilis-network-netplay/src/peer_protocol.rs",
+        test: "peer_protocol::fuzz::peer_messages_hold_for_any_bytes",
+        max_len: 2048,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
