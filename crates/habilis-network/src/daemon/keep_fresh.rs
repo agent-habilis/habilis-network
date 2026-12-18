@@ -16,6 +16,7 @@ use super::daemon_lock::DaemonLock;
 use super::kept_socket::KeptSocket;
 use super::key_lock::KeyLock;
 use super::setup::{self, LockTry};
+use super::shutdown::OwnedFiles;
 use crate::util::folder_walk::{self, FolderWalk};
 
 /// The files that a live run keeps fresh on each state refresh, and makes again when they are gone. A cleaner of the
@@ -156,11 +157,14 @@ impl KeepFresh {
         self.walk.due(now).then(|| folder.to_path_buf())
     }
 
-    /// Whether another daemon holds the lock file at the path of the lock of this daemon. That daemon bound the
-    /// control socket at the same path, and uses the same chunk folder, so the end of this daemon must leave them.
-    pub(crate) fn beside_twin(&mut self) -> bool {
+    /// Removes the files that the run made, at its end, unless another daemon holds the lock file at the path of the
+    /// lock of this daemon. That daemon bound the control socket at the same path, and uses the same chunk folder, so
+    /// the end of this daemon leaves them.
+    pub(in crate::daemon) fn release(&mut self, owned: &OwnedFiles) {
         self.restore_daemon_lock();
-        self.standing == Standing::BesideTwin
+        if self.standing == Standing::Alone {
+            owned.remove();
+        }
     }
 
     /// Takes the daemon lock again on a new file when the file of the lock is gone or replaced, as a start takes it.
@@ -784,6 +788,62 @@ mod tests {
             "the lock that the twin let go was not taken by the next refresh"
         );
         assert_eq!(fresh.standing, Standing::Alone, "the twin is gone");
+    }
+
+    // A cleaner deleted the lock file, and a twin start holds a new one and bound its socket at the same path. The end
+    // of this daemon must leave the socket and the chunk folder of the twin.
+    #[tokio::test]
+    async fn the_end_of_a_daemon_beside_a_twin_leaves_the_socket_and_the_chunk_folder_of_the_twin()
+    {
+        use crate::daemon::shutdown::OwnedFiles;
+        use crate::transport::ipc;
+        use std::os::unix::fs::PermissionsExt as _;
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn(
+            "habilis_network::lifecycle",
+            "another daemon of this nickname holds a new one",
+        );
+        let dir = TempDir::new("kt");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .expect("a private runtime base");
+        let state = dir.path().join("nick.state.json");
+        let chunks = dir.path().join("nick.chunks");
+        fs::create_dir_all(&chunks).expect("a chunk folder");
+        let (lock, path) = daemon_lock_of(dir.path(), &state);
+        let mut fresh = KeepFresh::new(Some(lock), None, None, None);
+        fs::remove_file(&path).expect("the cleaner deletes the lock file");
+        let mut twin_process = process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("a process that stands for the twin");
+        let twin = locked_file(&path);
+        fs::write(&path, record_of(twin_process.id(), &state)).expect("the twin writes its record");
+        let mesh = MeshId::from("abcdefghijkmnpqr");
+        let author = Nickname::from("nick");
+        let twin_listener =
+            ipc::bind(dir.path(), &mesh, &author).expect("the twin binds its socket");
+        let socket = PathBuf::from(ipc::socket_path(dir.path(), &mesh, &author));
+        let owned = OwnedFiles {
+            socket: Some(socket.clone()),
+            chunks: Some(chunks.clone()),
+        };
+
+        fresh.release(&owned);
+
+        let socket_stays = socket.exists();
+        let chunks_stay = chunks.exists();
+        drop(twin_listener);
+        drop(twin);
+        drop(twin_process.kill());
+        drop(twin_process.wait());
+        assert!(
+            socket_stays,
+            "the end of the daemon removed the socket of its twin"
+        );
+        assert!(
+            chunks_stay,
+            "the end of the daemon removed the chunk folder of its twin"
+        );
     }
 
     // A held lock file is a twin only when its record names a live daemon that is not this one: a file that a start

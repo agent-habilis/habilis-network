@@ -556,17 +556,17 @@ fn owned_files(
     }
 }
 
-/// Whether another daemon of this nickname holds the lock file that a cleaner deleted under this daemon. That daemon
-/// bound the control socket at the same path and uses the same chunk folder, so this daemon leaves them at its end.
+/// Removes the files that the run made, unless another daemon of this nickname holds the lock file that a cleaner
+/// deleted under this daemon: that daemon bound the control socket at the same path and uses the same chunk folder.
 #[cfg(feature = "host")]
-fn beside_twin(state: &mut EventLoopState) -> bool {
-    state.keep_fresh.beside_twin()
+fn release(state: &mut EventLoopState, owned: &OwnedFiles) {
+    state.keep_fresh.release(owned);
 }
 
-/// A daemon with no files has no lock file to lose.
+/// A daemon with no lock file has no twin to leave its files to.
 #[cfg(not(feature = "host"))]
-fn beside_twin(_state: &mut EventLoopState) -> bool {
-    false
+fn release(_state: &mut EventLoopState, owned: &OwnedFiles) {
+    owned.remove();
 }
 
 /// The files of this run that the state refresh keeps fresh: the daemon lock, the files of the member key, and the
@@ -1209,8 +1209,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         super::cohost_arm::wait_for_prober_closes(self.prober_closes).await;
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
-        if outcome.is_ok() && !beside_twin(&mut self.state) {
-            self.owned_files.remove();
+        if outcome.is_ok() {
+            release(&mut self.state, &self.owned_files);
         }
         match outcome {
             Ok(exit_after_release) => {

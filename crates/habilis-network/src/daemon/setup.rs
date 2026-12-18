@@ -690,6 +690,10 @@ pub async fn setup_mesh(
 /// base. It runs before the start writes a file: the member key lock, the daemon lock and the socket come after. The
 /// daemon lock keeps two starts apart while its file lives, and a cleaner of old temp files can delete that file under
 /// a live daemon; the socket stays. A new mesh has a random id, so no daemon serves it yet.
+///
+/// Limits: a daemon of an in-process driver binds no socket, so this probe does not see it, and only its lock file
+/// keeps a twin out. The state refresh binds a deleted socket again, and that refresh runs on a timer whose clock
+/// stops while the machine sleeps: in the first seconds after a wake, a deleted socket can still be absent.
 #[cfg(feature = "host")]
 async fn refuse_twin(
     kind: &SetupKind,
@@ -4921,7 +4925,9 @@ mod tests {
                 time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
 
             let refused = matches!(started, Ok(Err(super::SetupError::DaemonRuns { .. })));
-            let key_lock_made = state.with_extension("key.lock").exists();
+            let key_lock_made = super::key_lock_path(&state).exists();
+            let key_made = super::key_path(&state).exists();
+            let run_made = super::run_path(&state).exists();
             let locks_made = base.path().join("locks").exists();
             let still_answers = UnixStream::connect(&socket).is_ok();
             if let Ok(Ok(set_up)) = started {
@@ -4936,6 +4942,8 @@ mod tests {
                 "a refused start made the lock file of its member key"
             );
             assert!(!locks_made, "a refused start made the locks folder");
+            assert!(!key_made, "a refused start made a second member key");
+            assert!(!run_made, "a refused start made a second run counter");
             assert!(
                 still_answers,
                 "the socket of the live daemon stopped answering"

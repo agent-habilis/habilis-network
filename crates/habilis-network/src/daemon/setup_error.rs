@@ -53,9 +53,13 @@ pub enum SetupError {
         /// The lowest cap that the engine accepts.
         minimum: usize,
     },
-    /// A daemon of this nickname on the mesh answers on its control socket in the runtime base, so the start
-    /// would be its twin. The start wrote no file. The lock file of the daemon can be gone, because a cleaner of old
-    /// temp files deletes it: the socket that answers is the proof that the daemon lives.
+    /// A daemon of this nickname on the mesh runs in the runtime base, so the start would be its twin: it answers on
+    /// its control socket, or it holds the daemon lock. The lock file of the daemon can be gone, because a cleaner of
+    /// old temp files deletes it: the socket that answers is then the proof that the daemon lives.
+    ///
+    /// Limits: a daemon of an in-process driver binds no socket, so only its lock file refuses a twin of it. A
+    /// deleted socket is bound again on a state refresh, whose timer stops while the machine sleeps, so a start in the
+    /// first seconds after a wake can miss it.
     DaemonRuns {
         /// The mesh of the live daemon.
         mesh: MeshId,
