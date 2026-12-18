@@ -30,3 +30,6 @@ impl ClaimGate {
         self == Self::WaitForSecondReading
     }
 }
+
+#[cfg(kani)]
+mod proofs;
