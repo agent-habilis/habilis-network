@@ -183,6 +183,21 @@ impl EventLoopState {
 
 #[cfg(test)]
 mod tests {
+    use iroh::EndpointAddr;
+
+    use crate::testing::{endpoint_id, fresh_state, nick};
+    use crate::topology::{PathLabel, PeerLink};
+    use crate::transport::probe::PathKind;
+    use crate::util::tuning::MAX_CONNECTIONS;
+    #[cfg(feature = "multihop")]
+    use habilis_network_iroh_multihop_transport::{
+        AppId, HandleConfig, MultihopHandle, underlay_secret,
+    };
+    #[cfg(feature = "multihop")]
+    use iroh::endpoint::presets;
+    #[cfg(feature = "multihop")]
+    use iroh::{Endpoint, SecretKey};
+
     /// The counts of the snapshot and the counters of its graph go to `JavaScript` as plain numbers: above the largest exact
     /// integer they read as it.
     #[test]
@@ -231,21 +246,6 @@ mod tests {
             );
         }
     }
-
-    use iroh::EndpointAddr;
-
-    use crate::testing::{endpoint_id, fresh_state, nick};
-    use crate::topology::{PathLabel, PeerLink};
-    use crate::transport::probe::PathKind;
-    use crate::util::tuning::MAX_CONNECTIONS;
-    #[cfg(feature = "multihop")]
-    use habilis_network_iroh_multihop_transport::{
-        AppId, HandleConfig, MultihopHandle, underlay_secret,
-    };
-    #[cfg(feature = "multihop")]
-    use iroh::endpoint::presets;
-    #[cfg(feature = "multihop")]
-    use iroh::{Endpoint, SecretKey};
 
     /// The graph of the snapshot carries the three counters of the cells that the node dropped because its table
     /// and the tables around it do not agree, so that an operator reads them where the graph is read.
