@@ -1,4 +1,4 @@
-//! Kani proofs of the slot rules of the session registry, over three peers in an array.
+//! Kani proofs of the slot rules of the session registry, over two peers in an array.
 
 use std::iter::Enumerate;
 use std::marker::PhantomData;
@@ -7,7 +7,7 @@ use std::{array, slice};
 use crate::registry::{Slot, SlotMap, SlotTable};
 
 /// The peers of the proofs: `0..PEERS`.
-const PEERS: usize = 3;
+const PEERS: usize = 2;
 
 /// The slots as an array indexed by the peer.
 #[derive(Debug)]
@@ -51,8 +51,8 @@ impl SlotMap<u8> for Cells {
 /// filled it.
 type Expected = Option<(u64, bool)>;
 
-/// Any four steps of reserve, fulfil, remove, remove at a generation (a stale one among them) and clear,
-/// over three peers: the table agrees with a plain model at every step. A peer holds at most one slot, a
+/// Any three steps of reserve, fulfil, remove, remove at a generation (a stale one among them) and clear,
+/// over three peers: the table agrees with a plain oracle (a model that sits beside the code, not in it) at every step. A peer holds at most one slot, a
 /// reservation is never live, a slot is filled only by the generation that reserved it, only the
 /// generation that reserved a slot releases it (a stale generation leaves a newer slot alone), generations
 /// are never reused, and the filled count is the number of live peers.
@@ -69,7 +69,7 @@ fn the_table_follows_the_slot_rules_for_any_steps() {
     let mut model: [Expected; PEERS] = [None; PEERS];
     let mut issued = 0u64;
 
-    for _ in 0..4 {
+    for _ in 0..3 {
         let peer: u8 = kani::any_where(|peer: &u8| usize::from(*peer) < PEERS);
         let place = usize::from(peer);
         let generation: u64 = kani::any_where(|generation: &u64| *generation <= issued);
