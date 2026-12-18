@@ -421,11 +421,26 @@ mod wire_vectors;
 #[cfg(test)]
 mod tests {
     use super::{
-        ENVELOPE_VERSION, Envelope, SEAL_SYMMETRIC_OVERHEAD, open_symmetric, seal_symmetric,
-        seal_to_body, sealed_to_body_len_bound, unseal_from_body,
+        ENVELOPE_VERSION, Envelope, SEAL_SYMMETRIC_OVERHEAD, SealError, open_symmetric,
+        seal_symmetric, seal_to_body, sealed_to_body_len_bound, unseal_from_body,
     };
     use crate::crypto::SymmetricKey;
+    use std::error::Error;
     use x25519_dalek::{PublicKey, StaticSecret};
+
+    /// An error with a failing step names its cause through `source`, and one without a cause names none.
+    #[test]
+    fn a_seal_error_names_its_cause_when_it_has_one() {
+        let caused = SealError::Source {
+            step: "bad nonce",
+            source: "short nonce".into(),
+        };
+        let cause = Error::source(&caused).expect("a cause");
+        assert_eq!(cause.to_string(), "short nonce", "the cause of the step");
+
+        let plain = SealError::Invalid("not an envelope".to_owned());
+        assert!(Error::source(&plain).is_none(), "no cause to name");
+    }
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])

@@ -122,3 +122,23 @@ pub fn endpoint_addr_from_json(
     }
     Ok((endpoint_id, address))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PeerAddrError;
+    use std::error::Error;
+
+    /// An error with a failing step names its cause through `source`, and one that misses a field names none.
+    #[test]
+    fn a_peer_address_error_names_its_cause_when_it_has_one() {
+        let caused = PeerAddrError::Source {
+            step: "bad id",
+            source: "not base32".into(),
+        };
+        let cause = Error::source(&caused).expect("a cause");
+        assert_eq!(cause.to_string(), "not base32", "the cause of the step");
+
+        let missing = PeerAddrError::Missing("no id");
+        assert!(Error::source(&missing).is_none(), "no cause to name");
+    }
+}

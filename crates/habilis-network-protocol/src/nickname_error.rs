@@ -168,6 +168,24 @@ impl Nickname {
 #[cfg(test)]
 mod tests {
     use super::Nickname;
+    use std::borrow::Borrow;
+    use std::collections::HashMap;
+
+    /// A nickname reads as its text through `AsRef`, and a map keyed by nicknames finds one by its `&str`.
+    #[test]
+    fn a_nickname_borrows_as_its_text() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let nickname = Nickname::try_new("alice").expect("a valid nickname");
+        let as_ref: &str = nickname.as_ref();
+        let borrowed: &str = nickname.borrow();
+        assert_eq!(as_ref, "alice", "AsRef gives the text");
+        assert_eq!(borrowed, "alice", "Borrow gives the text");
+
+        let mut roster = HashMap::new();
+        roster.insert(nickname, 7);
+        assert_eq!(roster.get("alice"), Some(&7), "found by its text");
+        assert_eq!(roster.get("bob"), None, "and not by another");
+    }
 
     #[test]
     fn accepts_valid_nicknames() {

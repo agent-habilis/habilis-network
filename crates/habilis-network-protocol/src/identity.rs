@@ -509,6 +509,20 @@ mod tests {
         }
     }
 
+    /// The hex of a key or a signature in a roster reads in either case, digit by digit, and a byte that is no digit is
+    /// refused, whatever its place.
+    #[test]
+    fn hex_reads_both_cases_and_refuses_what_is_no_digit() {
+        assert_eq!(
+            super::parse_hex("00afAF9fFa").expect("digits of both cases"),
+            vec![0x00, 0xaf, 0xaf, 0x9f, 0xfa],
+            "each digit keeps its value"
+        );
+        for bad in ["g0", "0g", "0G", "@0", "`0", "/0", ":0", "abc"] {
+            assert!(super::parse_hex(bad).is_err(), "refused: {bad:?}");
+        }
+    }
+
     /// The longest text of a proof is the one of the largest run, and the cap is its length: the cap is no shorter than
     /// a real text, which a proof of the largest run decodes from, and a text one digit longer is refused.
     #[test]
