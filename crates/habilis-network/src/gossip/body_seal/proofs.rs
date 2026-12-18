@@ -1,6 +1,6 @@
 //! Kani proofs of the seal rule, for every combination of its three facts.
 
-use crate::gossip::body_seal::BodySeal;
+use crate::gossip::body_seal::{BodySeal, Sealing};
 
 /// A directed body is never sealed with the mesh key and a broadcast body is never sealed to an addressee.
 /// A broadcast body on a passworded mesh is never plain, whatever its tag says.
@@ -10,7 +10,13 @@ fn a_directed_body_is_never_mesh_sealed_and_a_passworded_broadcast_is_never_plai
     let tag_seals: bool = kani::any();
     let mesh_key: bool = kani::any();
 
-    let seal = BodySeal::of(to, tag_seals, mesh_key);
+    let seal = BodySeal::of(
+        to,
+        Sealing {
+            tag_seals,
+            mesh_key,
+        },
+    );
 
     match to {
         Some(addressee) => {

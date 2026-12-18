@@ -14,7 +14,7 @@ use iroh_gossip::api::{ApiError, Event};
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag};
-use crate::gossip::body_seal::BodySeal;
+use crate::gossip::body_seal::{BodySeal, Sealing};
 use crate::gossip::dial_plan::{DialFacts, DialPlan, LinkRoom};
 use crate::gossip::event::NodeEvent;
 use crate::gossip::first_path::first_path;
@@ -1636,19 +1636,25 @@ fn gate_and_decrypt<F: Proof>(
     // The seal rule is the one the sender seals by (`BodySeal::of`). A tag of another kind has no
     // seal. An opened body lives only in the view, and the frame that retention keeps is untouched.
     let seal = if let MessageKind::App { to, tag, .. } = &frame.kind {
-        BodySeal::of(*to, app.seals(tag), state.broadcast_key.is_some())
+        BodySeal::of(
+            *to,
+            Sealing {
+                tag_seals: app.seals(tag),
+                mesh_key: state.broadcast_key.is_some(),
+            },
+        )
     } else {
         BodySeal::Plain
     };
-    let opened = match seal {
-        BodySeal::ToAddressee(_) => decrypt_directed(frame, state),
-        BodySeal::MeshKey => decrypt_broadcast(frame, state),
-        BodySeal::Plain => None,
+    let opened: Option<Authored> = match seal {
+        BodySeal::ToAddressee(_) => {
+            decrypt_directed(frame, state).map(|body| frame.copy_with_body(body))
+        }
+        BodySeal::MeshKey => decrypt_broadcast(frame, state).map(|body| frame.copy_with_body(body)),
+        BodySeal::Plain => Some(frame.authored()),
     };
-    let view = match (seal, opened) {
-        (BodySeal::Plain, _) => frame.authored(),
-        (_, Some(body)) => frame.copy_with_body(body),
-        (_, None) => return Gated::Drop,
+    let Some(view) = opened else {
+        return Gated::Drop;
     };
     // An infra frame has no app payload: it passes with `class: None`.
     match frame.kind.app_tag() {

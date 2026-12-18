@@ -15,7 +15,7 @@ use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{EventLoopState, PingRound};
 use crate::doc::wire;
 use crate::gossip::app::{AppFrameError, NodeApp};
-use crate::gossip::body_seal::BodySeal;
+use crate::gossip::body_seal::{BodySeal, Sealing};
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::protocol::messages::{AppFrameParams, Verified, WireFrame, sole_addressee};
 use crate::protocol::{Channel, MeshId, Message, MessageBody, Nickname};
@@ -178,8 +178,10 @@ pub fn app_frame<App: NodeApp + ?Sized>(
 ) -> Result<Verified, AppFrameError> {
     match BodySeal::of(
         params.to,
-        app.seals(&params.tag),
-        state.broadcast_key().is_some(),
+        Sealing {
+            tag_seals: app.seals(&params.tag),
+            mesh_key: state.broadcast_key().is_some(),
+        },
     ) {
         BodySeal::ToAddressee(to) => {
             let seal = state

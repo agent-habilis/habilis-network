@@ -12,15 +12,23 @@ pub(super) enum BodySeal<Addressee> {
     Plain,
 }
 
+/// What the tag and the mesh say about sealing a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Sealing {
+    /// The answer of `NodeApp::seals` for the tag of the frame.
+    pub(super) tag_seals: bool,
+    /// The mesh has a password.
+    pub(super) mesh_key: bool,
+}
+
 impl<Addressee> BodySeal<Addressee> {
-    /// The seal of an app body, from the three facts that decide it. `to` is the addressee of a
-    /// directed frame, `tag_seals` is the answer of `NodeApp::seals` for its tag, and `mesh_key` is
-    /// whether the mesh has a password. A directed body is sealed by its tag and never by the mesh
+    /// The seal of an app body, from the facts that decide it. `to` is the addressee of a
+    /// directed frame, and `sealing` is what its tag and its mesh say. A directed body is sealed by its tag and never by the mesh
     /// key, and a broadcast body is sealed by the mesh key whatever its tag.
-    pub(super) fn of(to: Option<Addressee>, tag_seals: bool, mesh_key: bool) -> Self {
+    pub(super) fn of(to: Option<Addressee>, sealing: Sealing) -> Self {
         match to {
-            Some(addressee) if tag_seals => Self::ToAddressee(addressee),
-            None if mesh_key => Self::MeshKey,
+            Some(addressee) if sealing.tag_seals => Self::ToAddressee(addressee),
+            None if sealing.mesh_key => Self::MeshKey,
             Some(_) | None => Self::Plain,
         }
     }
