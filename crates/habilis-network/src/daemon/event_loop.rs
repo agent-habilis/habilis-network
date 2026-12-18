@@ -152,8 +152,10 @@ async fn run_checked<Driver: NodeDriver>(
     // failed on its store after the handlers would leave an embedder that goes on deaf to SIGTERM.
     // The app seeds the state file (the discovery fields that the local client reads) after the
     // handlers, so a signal while it exists takes the graceful shutdown that removes it.
+    // The lock comes first, so it drops last: a failed start removes its state file while it still
+    // holds the lock, and a daemon that starts next cannot have seeded that path yet.
     #[cfg(feature = "host")]
-    let (state_file, owned, _daemon_lock) =
+    let (_daemon_lock, owned, state_file) =
         claim_host(&mut runtime, &mesh, owned, &mut rendezvous, exit_on_quit).await?;
     #[cfg(not(feature = "host"))]
     let state_file = runtime.state_file.take();
@@ -432,16 +434,16 @@ async fn claim_host(
     owned: OwnedEndpoints,
     rendezvous: &mut RendezvousConfig,
     exit_on_quit: bool,
-) -> Result<(Option<StateFile>, OwnedEndpoints, Option<DaemonLock>)> {
+) -> Result<(Option<DaemonLock>, OwnedEndpoints, Option<StateFile>)> {
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
     let base = runtime.runtime_base.as_deref();
     match setup::hold_daemon_lock(base, &mesh.mesh, &mesh.author, named_path.as_deref()) {
         // Only under the lock: the drop of a state file removes the file at its path, which is
         // the file of the live daemon when another one holds the lock.
         Ok(lock) => Ok((
-            host_state_file(mesh, runtime, exit_on_quit, named_path),
-            owned,
             lock,
+            owned,
+            host_state_file(mesh, runtime, exit_on_quit, named_path),
         )),
         Err(error) => {
             tokio::join!(owned.close(), release_setup_probes(rendezvous));
