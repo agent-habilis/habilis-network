@@ -14,6 +14,7 @@ mod churn_wire;
 pub(crate) mod heartbeat;
 mod logs;
 pub(crate) mod membership_update;
+mod name_step;
 mod observed;
 mod presence_event;
 mod run_step;

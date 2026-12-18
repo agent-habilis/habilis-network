@@ -9,6 +9,7 @@ use crate::protocol::{
 };
 use uuid::Uuid;
 
+use super::name_step::{NameClaim, NameStep, name_step};
 use super::surfacing::{Entry, SurfaceInput, Surfacing, show_return, standing_of};
 use super::{heartbeat, membership_update};
 
@@ -60,18 +61,16 @@ pub(crate) fn observe(
                 subtype: PresenceSubtype::Left
             }
         );
-        // A frame that is not newer than the newest one that set the nickname is a stored copy (a
-        // relay, a backfill answer): it carries the nickname the key had then, and it must
-        // not give a nickname back that the key left. The watermark is the one of the nickname
-        // alone, since a frame that proves no presence moves no `peer_stamp`.
-        let unnamed = !state.names.contains_key(&key);
-        let newer_than_name = state
-            .clock_evidence
-            .name_stamp
-            .get(&key)
-            .is_none_or(|newest| message.timestamp > *newest);
-        let in_bounds = !bounds.is_far_ahead(message.timestamp);
-        if !goodbye && in_bounds && (unnamed || newer_than_name) {
+        // The watermark of the nickname is its own, since a frame that proves no presence moves no `peer_stamp`.
+        let claim = if goodbye {
+            NameClaim::Goodbye
+        } else if bounds.is_far_ahead(message.timestamp) {
+            NameClaim::FarAhead
+        } else {
+            NameClaim::Ordinary
+        };
+        let held = state.clock_evidence.name_stamp.get(&key).copied();
+        if name_step(held, message.timestamp, claim) == NameStep::Take {
             state
                 .clock_evidence
                 .name_stamp
