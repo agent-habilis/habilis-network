@@ -324,6 +324,9 @@ async fn serve_connection(
     result
 }
 
+/// What a request for a hash that is not spooled is compared with, so that it does the work of one that is.
+const NO_SECRET: [u8; SECRET_LEN] = [0; SECRET_LEN];
+
 /// The fetch protocol, producer side. Reads the fixed 64-byte request
 /// (`sha256 ‖ secret`), authenticates against the addressed blob's secret, then
 /// streams `size ‖ <bytes>` from the spool file. An unknown hash and a bad secret
@@ -354,7 +357,11 @@ async fn serve_stream(
     let served = {
         let guard = store.lock().await;
         let spooled: Option<&BlobEntry> = guard.get(&hash);
-        let opened = spooled.filter(|entry| ct_eq(token.as_bytes(), entry.secret.as_bytes()));
+        // The token is compared whether or not the hash is spooled, against a fixed secret on a miss, so the
+        // work of a request does not tell a hash that is not spooled from a secret that is wrong.
+        let expected = spooled.map_or(&NO_SECRET, |entry| entry.secret.as_bytes());
+        let secret_matches = ct_eq(token.as_bytes(), expected);
+        let opened = spooled.filter(|_| secret_matches);
         opened.map(|entry| (entry.path.clone(), entry.size))
     };
     let Some((path, size)) = served else {
