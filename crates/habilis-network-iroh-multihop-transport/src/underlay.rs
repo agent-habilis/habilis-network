@@ -32,6 +32,7 @@ use crate::cell::{Cell, write_cell};
 use crate::link_estimate::{LinkEstimate, PathReading};
 use hop_state::HopState;
 use open_path::OpenPath;
+use turn::Turn;
 
 use n0_future::time as n0future_time;
 use tokio::sync;
@@ -41,6 +42,7 @@ mod forward_acceptor;
 mod forwarder;
 mod hop_state;
 mod open_path;
+mod turn;
 
 pub(crate) use delivered::Delivered;
 pub(crate) use forward_acceptor::ForwardAcceptor;
@@ -639,8 +641,10 @@ async fn drain_to_hop(
     let mut state = settle(&mut gate, &connection, pool, key, rule);
     let mut next_reading = Instant::now();
     loop {
-        // While the hop waits, the queue is not read: the cells stay in its bounded channel.
-        let reading = !matches!(state, HopState::Wait { .. });
+        // While the hop waits, the queue is not read: the cells stay in its bounded channel, and none is held
+        // when the queue is read.
+        let reading = Turn::of(&state).reads_queue();
+        let mut took: Option<Charged> = None;
         tokio::select! {
             // A connection that ended under us ends the writer. Without this arm a
             // dead connection with no cell in flight is read by the tick below as
@@ -651,18 +655,8 @@ async fn drain_to_hop(
             }
             next = rx.recv(), if reading => {
                 let Some(cell) = next else { break };
+                took = Some(cell);
                 state = settle(&mut gate, &connection, pool, key, rule);
-                match state {
-                    HopState::Admit => {
-                        write_cell(&mut send, &cell.cell)
-                            .await
-                            .context("underlay write failed")?;
-                    }
-                    HopState::Wait { .. } => held = Some(cell),
-                    // Dropped like any other loss: QUIC above retransmits, and a direct path takes over
-                    // once one opens.
-                    HopState::Stuck => drop_cell(pool, cell),
-                }
             }
             event = path_events.next(), if events_open && !rule.allow_relay => {
                 events_open = event.is_some();
@@ -677,27 +671,29 @@ async fn drain_to_hop(
                 }
             }
         }
-        match state {
-            HopState::Admit => {
-                if let Some(cell) = held.take() {
-                    write_cell(&mut send, &cell.cell)
-                        .await
-                        .context("underlay write failed")?;
-                }
+        // The cell that waited goes before the one just taken, and both meet the turn of the state that the
+        // arm settled.
+        let turn = Turn::of(&state);
+        for slot in [held.take(), took] {
+            let Some(cell) = slot else { continue };
+            match turn {
+                Turn::Write => write_cell(&mut send, &cell.cell)
+                    .await
+                    .context("underlay write failed")?,
+                Turn::Wait => held = Some(cell),
+                // Dropped like any other loss: QUIC above retransmits, and a direct path takes over once one
+                // opens.
+                Turn::Discard => drop_cell(pool, cell),
             }
-            HopState::Wait { .. } => {}
-            HopState::Stuck => {
-                if let Some(cell) = held.take() {
-                    drop_cell(pool, cell);
-                }
-                while let Ok(cell) = rx.try_recv() {
-                    drop_cell(pool, cell);
-                }
+        }
+        if turn == Turn::Discard {
+            while let Ok(cell) = rx.try_recv() {
+                drop_cell(pool, cell);
             }
         }
         // A turn with no reading (no direct path selected yet, or nothing back on it) leaves the
         // next turn free to read.
-        if matches!(state, HopState::Admit)
+        if turn == Turn::Write
             && Instant::now() >= next_reading
             && let Some(measure) = reading_of(&connection)
         {
