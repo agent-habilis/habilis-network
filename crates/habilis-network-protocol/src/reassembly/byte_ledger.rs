@@ -55,16 +55,61 @@ impl<Map> ByteLedger<Map> {
             .hold(author, self.authors.held(&author) + bytes);
     }
 
-    /// Releases `bytes` that were charged to `author`.
+    /// Releases `bytes` that were charged to `author`. A release of more than was charged is a bug of the caller: a debug
+    /// build asserts it, and a release build stops at zero, so a wrong count never wraps into a count that no budget can reach.
     pub(super) fn release<Author: Copy>(&mut self, author: Author, bytes: usize)
     where
         Map: AuthorBytes<Author>,
     {
-        self.total -= bytes;
-        self.authors
-            .hold(author, self.authors.held(&author) - bytes);
+        let held = self.authors.held(&author);
+        debug_assert!(
+            bytes <= held && bytes <= self.total,
+            "a release of {bytes} bytes, of which the author holds {held} and the ledger {}",
+            self.total
+        );
+        self.total = self.total.saturating_sub(bytes);
+        self.authors.hold(author, held.saturating_sub(bytes));
     }
 }
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::ByteLedger;
+
+    /// A release takes back what a charge added, for the author and in total.
+    #[test]
+    fn a_release_takes_back_a_charge() {
+        let mut ledger: ByteLedger<HashMap<u8, usize>> = ByteLedger::default();
+        ledger.charge(1, 10);
+        ledger.charge(2, 5);
+
+        ledger.release(1, 4);
+
+        assert_eq!(ledger.total, 11, "the total after a release");
+        assert_eq!(ledger.held_by(&1), 6, "the author that released");
+        assert_eq!(ledger.held_by(&2), 5, "the other author");
+        ledger.release(1, 6);
+        assert_eq!(
+            ledger.held_by(&1),
+            0,
+            "an author that released all holds none"
+        );
+        assert!(!ledger.authors.contains_key(&1), "and has no entry");
+    }
+
+    /// A release of more than was charged is a bug of the caller: a debug build says so.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a release of 11 bytes")]
+    fn a_release_of_more_than_was_charged_is_refused_in_a_debug_build() {
+        let mut ledger: ByteLedger<HashMap<u8, usize>> = ByteLedger::default();
+        ledger.charge(1, 10);
+
+        ledger.release(1, 11);
+    }
+}
