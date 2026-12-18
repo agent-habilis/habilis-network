@@ -120,7 +120,15 @@ fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
         run_child(&PathBuf::from(dir));
         return;
     }
-    let dir = env::temp_dir().join(format!("habilis-signal-at-state-file-{}", process::id()));
+    // A short base: the IPC socket of the child lives under this directory, and a unix socket path is capped at 104 bytes
+    // (`sun_path`) on macOS. Under `env::temp_dir()` (`/var/folders/..../T/`) with the long name that was 118 bytes: the bind failed
+    // and the child exited with 101.
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        env::temp_dir()
+    };
+    let dir = base.join(format!("habilis-sigsf-{}", process::id()));
     private_dir(&dir);
     let mut command = Command::new(env::current_exe().expect("the test binary"));
     command

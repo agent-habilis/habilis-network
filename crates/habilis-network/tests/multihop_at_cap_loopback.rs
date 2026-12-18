@@ -871,15 +871,6 @@ fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobod
         // The ten members of a try leave together, and on a loaded host the close of an endpoint
         // outlasts the 8 s of a leave (6 of 48 runs, 12 at once): see `ROUTER_SHUTDOWN_LOADED`.
         tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
-        // The relay can report that another endpoint connected with the same endpoint id. Read
-        // cause, in 1 of 19 runs: the members leave one by one, and 2 members read the rendezvous
-        // free in the same window after its holder left, and claim it 11 ms apart (no
-        // `claim_again` line in that run). The WARN is the trace of that overlap, which the rival
-        // check then resolves. The 4 sibling tests allow it for the same reason.
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Another endpoint connected with the same endpoint id",
-        );
         let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
         let mut voids: Vec<String> = Vec::new();
         for attempt in 1..=TRIES {
