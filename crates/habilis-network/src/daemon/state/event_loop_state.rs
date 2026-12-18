@@ -2,6 +2,7 @@
 use super::TestDrop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use super::TestHold;
+use super::key_of_error::KeysNamed;
 use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
@@ -1992,7 +1993,7 @@ impl EventLoopState {
     pub fn addressee_key(&self, nickname: &Nickname) -> Result<AuthorKey, KeyOfError> {
         let live = self.live_keys_named(nickname);
         let quiet = self.quiet_keys_named(nickname);
-        key_of_error::sole_live_else_quiet(live, quiet)
+        key_of_error::sole_live_else_quiet(KeysNamed { live, quiet })
     }
 
     /// The keys of the live peers: not the quiet ones, and not a key that left. Two live keys
@@ -2713,10 +2714,11 @@ impl EventLoopState {
     /// nickname; with no such key yet it has no owner; with two live keys the card does not say
     /// which one it is, so it binds no hint.
     pub fn note_peer_endpoint(&mut self, nickname: Nickname, endpoint: EndpointAddr) {
-        let owner = match key_of_error::sole_live_else_quiet(
-            self.live_keys_named(&nickname),
-            self.quiet_keys_named(&nickname),
-        ) {
+        let keys = KeysNamed {
+            live: self.live_keys_named(&nickname),
+            quiet: self.quiet_keys_named(&nickname),
+        };
+        let owner = match key_of_error::sole_live_else_quiet(keys) {
             Ok(only) => Some(only),
             Err(KeyOfError::Unknown) => None,
             Err(_ambiguous) => return,

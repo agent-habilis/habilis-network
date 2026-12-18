@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::transport::pool::hold::Hold;
+use crate::transport::pool::hold::{Hold, Stamps};
 use crate::util::moment::Moment;
 
 /// A second on a clock that starts at zero, so a proof needs no `Instant`.
@@ -63,7 +63,7 @@ fn a_connection_closes_a_probe_hold_after_the_probe_or_a_window_after_its_last_u
         _ => Hold::Probed(ended),
     };
 
-    let idle = hold.is_idle(now, last_used, probe_hold, || {
+    let idle = hold.is_idle(Stamps { now, last_used }, probe_hold, || {
         asked.set(true);
         window
     });

@@ -18,7 +18,12 @@ fn only_the_higher_id_waits_and_not_with_a_held_frame_or_a_stale_proof() {
     let kind: Option<PathKind> = kani::any();
     let proven: bool = kani::any();
 
-    let waits = session_policy::waits_for_the_offer(local_is_higher, frame_held, kind, proven);
+    let role = if local_is_higher {
+        Role::Higher
+    } else {
+        Role::Lower
+    };
+    let waits = session_policy::waits_for_the_offer(role, frame_held, kind, proven);
 
     let proof_lost = proven && matches!(kind, Some(PathKind::Relay | PathKind::Multihop));
     assert_eq!(
@@ -63,12 +68,8 @@ fn the_plan_offers_to_a_pair_that_wants_a_session_unless_it_waits_to_be_dialled(
     let plan = session_policy::session_plan(facts);
 
     let wants = session_policy::wants_session(facts.needs_lane, facts.kind, facts.proven);
-    let waits = session_policy::waits_for_the_offer(
-        facts.role == Role::Higher,
-        facts.frame_held,
-        facts.kind,
-        facts.proven,
-    );
+    let waits =
+        session_policy::waits_for_the_offer(facts.role, facts.frame_held, facts.kind, facts.proven);
     if facts.gate == Gate::Open && wants && !waits {
         assert!(
             matches!(plan, SessionPlan::Offer { .. }),
