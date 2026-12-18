@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 // Wire vectors (AGENTS.md > Newtypes > Wire format). A wire form is pinned by a fixture file under a crate's
-// `wire-vectors/`, and the crate's `src/wire_vectors.rs` holds one row for each. Two rules are checked here:
+// `wire-vectors/`, and the crate's `wire_vectors.rs` tables hold one row for each. Two rules are checked here:
 //   G1  A pull request that MODIFIES or DELETES a fixture adds a line to WIRE-CHANGES.md that names it. A new
 //       fixture needs no line.
-//   G4  Every fixture is named by the crate's table, and every fixture the table names exists.
+//   G4  Every fixture is named by a `wire_vectors.rs` table of its crate (any module under src/), and every fixture a table names exists.
 // `wire-vectors.test.ts` plants a case of each kind.
 
 import { spawnSync } from "node:child_process";
@@ -61,28 +61,41 @@ function git(args: string[]): string {
   return proc.stdout;
 }
 
+// The files named `wire_vectors.rs` anywhere under a crate's src/: a crate may hold more than one table (one for each module that
+// owns wire forms), and the fixtures are named by the union of them.
+function tablesOf(dir: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) found.push(...tablesOf(full));
+    else if (entry.name === "wire_vectors.rs") found.push(full);
+  }
+  return found;
+}
+
 function checkTables(): number {
   let problems = 0;
   const crates = readdirSync(path.join(ROOT, "crates"), { withFileTypes: true }).filter((entry) => entry.isDirectory());
   for (const crate of crates) {
     const dir = path.join(ROOT, "crates", crate.name, "wire-vectors");
-    const table = path.join(ROOT, "crates", crate.name, "src", "wire_vectors.rs");
+    const src = path.join(ROOT, "crates", crate.name, "src");
+    const tables = existsSync(src) ? tablesOf(src) : [];
     const hasDir = existsSync(dir);
-    const hasTable = existsSync(table);
-    if (!hasDir && !hasTable) continue;
-    if (hasDir !== hasTable) {
-      console.log(`wire-vectors: crates/${crate.name} has ${hasDir ? "fixtures and no src/wire_vectors.rs" : "a table and no wire-vectors/ folder"} (G4).`);
+    if (!hasDir && tables.length === 0) continue;
+    if (hasDir !== (tables.length > 0)) {
+      console.log(`wire-vectors: crates/${crate.name} has ${hasDir ? "fixtures and no wire_vectors.rs table" : "a table and no wire-vectors/ folder"} (G4).`);
       problems++;
       continue;
     }
     const files = readdirSync(dir).filter((name) => !name.startsWith("."));
-    const { orphans, dead } = tableProblems(files, readFileSync(table, "utf8"));
+    const source = tables.map((table) => readFileSync(table, "utf8")).join("\n");
+    const { orphans, dead } = tableProblems(files, source);
     for (const file of orphans) {
-      console.log(`wire-vectors: crates/${crate.name}/wire-vectors/${file} is named by no row of the table (G4).`);
+      console.log(`wire-vectors: crates/${crate.name}/wire-vectors/${file} is named by no row of a wire_vectors.rs table (G4).`);
       problems++;
     }
     for (const file of dead) {
-      console.log(`wire-vectors: a row of crates/${crate.name}/src/wire_vectors.rs names ${file}, which does not exist (G4).`);
+      console.log(`wire-vectors: a wire_vectors.rs table of crates/${crate.name} names ${file}, which does not exist (G4).`);
       problems++;
     }
   }
