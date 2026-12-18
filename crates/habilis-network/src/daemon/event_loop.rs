@@ -564,22 +564,22 @@ fn beside_twin(_state: &mut EventLoopState) -> bool {
 }
 
 /// The files of this run that the state refresh keeps fresh: the daemon lock, the files of the member key, and the
-/// folders whose files a peer fetches.
+/// chunk folder.
 #[cfg(feature = "host")]
 fn keep_fresh(
     daemon_lock: Option<DaemonLock>,
     mesh: &MeshSpec,
     runtime: &RuntimeConfig,
 ) -> KeepFresh {
-    let fetched_folders: Vec<path::PathBuf> = match runtime.runtime_base.as_deref() {
-        Some(base) => setup::fetched_folders(base, &mesh.mesh, &mesh.author).into(),
-        None => Vec::new(),
-    };
+    let chunk_folder: Option<path::PathBuf> = runtime
+        .runtime_base
+        .as_deref()
+        .map(|base| setup::default_chunks_path(base, &mesh.mesh, &mesh.author));
     KeepFresh::new(
         daemon_lock,
         mesh.keys.key_lock.clone(),
         mesh.keys.keys_state.as_deref(),
-        fetched_folders,
+        chunk_folder,
     )
 }
 

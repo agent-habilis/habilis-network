@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 pub use blob_server::BlobServer;
 pub(crate) use serve_limits::ServeLimits;
 
+use crate::daemon::keep_fresh::{self, FOLDER_WALK_EVERY};
 use crate::lookup;
 use crate::protocol::crypto::{Password, TicketAuth, TicketSecret, ct_eq};
 use crate::protocol::meshes::LookupOpts;
@@ -105,7 +106,8 @@ impl BlobServer {
             wait_online(&endpoint).await;
         }
         // the accept loop and the server share the store
-        let store = Arc::new(Mutex::new(BlobStore::try_new(spool_dir)?));
+        let store = Arc::new(Mutex::new(BlobStore::try_new(spool_dir.clone())?));
+        spawn_spool_walk(endpoint.clone(), spool_dir);
         // the accept loop, its serve tasks and the server share the count
         let inflight = Arc::new(AtomicUsize::new(0));
         spawn_accept_loop(
@@ -241,6 +243,27 @@ impl BlobServer {
 
 /// Spawn the accept loop: each inbound connection is one fetch, served on its own
 /// task so a slow transfer never blocks the next.
+/// Keeps the files of the spool fresh, once at the start and then each [`FOLDER_WALK_EVERY`], until the endpoint
+/// closes. A ticket names a spooled blob for as long as the server runs, and a cleaner of old temp files deletes a
+/// file whose times are all 3 days old. The walk lives here and not on the state refresh of the run: the app holds the
+/// server and names its spool, and the run holds neither.
+fn spawn_spool_walk(endpoint: Endpoint, spool_dir: PathBuf) {
+    tokio::spawn(async move {
+        let mut walks = time::interval(FOLDER_WALK_EVERY);
+        let closed = endpoint.closed();
+        tokio::pin!(closed);
+        loop {
+            tokio::select! {
+                () = &mut closed => break,
+                _ = walks.tick() => {}
+            }
+            let folder = spool_dir.clone();
+            // A walk reads the folder and touches each file: blocking calls, kept off the runtime.
+            drop(task::spawn_blocking(move || keep_fresh::touch_files_under(&folder)).await);
+        }
+    });
+}
+
 fn spawn_accept_loop(
     endpoint: Endpoint,
     // the accept loop hands each serve a clone of the shared store

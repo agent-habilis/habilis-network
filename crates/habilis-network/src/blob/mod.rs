@@ -154,6 +154,61 @@ mod tests {
         );
     }
 
+    /// A cleaner of old temp files deletes a spooled blob whose times are all 3 days old. A ticket names the blob for
+    /// as long as the server runs, so the server keeps the files of its spool fresh from its start.
+    #[test]
+    fn a_started_blob_server_moves_the_access_time_of_the_files_in_its_spool() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+            use std::time::SystemTime;
+            let spool = temp_spool();
+            let shard = spool.join("0");
+            fs::create_dir_all(&spool).expect("a spool folder");
+            fs::write(&shard, b"a spooled blob").expect("a spooled blob");
+            let old: Duration = (SystemTime::now() - Duration::from_hours(96))
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("after the epoch");
+            let old_time = Timespec {
+                tv_sec: i64::try_from(old.as_secs()).expect("a time that fits"),
+                tv_nsec: 0,
+            };
+            let times = Timestamps {
+                last_access: old_time,
+                last_modification: old_time,
+            };
+            utimensat(CWD, &shard, &times, AtFlags::SYMLINK_NOFOLLOW).expect("a backdate");
+
+            let server = BlobServer::start(
+                LookupOpts::loopback(),
+                spool.clone(),
+                None,
+                PayloadPath::RelayAllowed,
+            )
+            .await
+            .expect("start producer");
+            let deadline = time::Instant::now() + Duration::from_secs(5);
+            let accessed_age = || -> Duration {
+                let accessed: SystemTime = fs::metadata(&shard)
+                    .and_then(|meta| meta.accessed())
+                    .expect("an access time");
+                SystemTime::now()
+                    .duration_since(accessed)
+                    .unwrap_or(Duration::ZERO)
+            };
+            while accessed_age() > Duration::from_mins(1) && time::Instant::now() < deadline {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            let age = accessed_age();
+            server.shutdown().await;
+            drop(fs::remove_dir_all(&spool));
+
+            assert!(
+                age < Duration::from_mins(1),
+                "the spooled blob is {age:?} old after the start of its server: the cleaner deletes it"
+            );
+        });
+    }
+
     /// Start a loopback producer serving `payload`, fetch it back over a second
     /// loopback endpoint, and return the fetched bytes.
     async fn round_trip(payload: &[u8]) -> Vec<u8> {
