@@ -220,7 +220,7 @@ fn read_with<Failure>(
 ) -> Result<Read, Failure> {
     let mut remaining = timeout;
     loop {
-        match next_step(ReadState::of(leftover.len(), *ended)) {
+        match next_step(leftover.len(), *ended) {
             Step::Fetch => {
                 let (fetched, spent) = fetch(remaining)?;
                 remaining = remaining.saturating_sub(spent);
@@ -245,30 +245,6 @@ fn read_with<Failure>(
     }
 }
 
-/// Where a read stands between calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadState {
-    /// Bytes kept from the last chunk wait to be handed over.
-    HasBytes,
-    /// Nothing is kept, and the stream is open.
-    Waiting,
-    /// Nothing is kept, and the stream is closed.
-    Ended,
-}
-
-impl ReadState {
-    /// The state of a read that keeps `kept` bytes, on a stream that is closed or not.
-    fn of(kept: usize, ended: bool) -> Self {
-        if kept > 0 {
-            Self::HasBytes
-        } else if ended {
-            Self::Ended
-        } else {
-            Self::Waiting
-        }
-    }
-}
-
 /// What a read does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -280,13 +256,16 @@ enum Step {
     End,
 }
 
-/// The next step of a read: kept bytes go first, then the stream ends if it is closed, else more are
-/// fetched. A chunk with no bytes in it leaves the read waiting, so it is never taken for the end.
-fn next_step(state: ReadState) -> Step {
-    match state {
-        ReadState::HasBytes => Step::Drain,
-        ReadState::Ended => Step::End,
-        ReadState::Waiting => Step::Fetch,
+/// The next step of a read that keeps `kept` bytes of the last chunk, on a stream that has `ended` or not: kept bytes go first, then
+/// the stream ends if it is closed, else more are fetched. A chunk with no bytes in it leaves the read waiting, so it is never
+/// taken for the end.
+fn next_step(kept: usize, ended: bool) -> Step {
+    if kept > 0 {
+        Step::Drain
+    } else if ended {
+        Step::End
+    } else {
+        Step::Fetch
     }
 }
 

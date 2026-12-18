@@ -3388,24 +3388,30 @@ impl EventLoopState {
         None
     }
 
+    /// Whether the run of the session `key`, which speaks as our own nickname, passes the gate. The pending proof counts: the
+    /// session of a newer run of our member shows it.
+    fn admits_own_run(&self, key: &AuthorKey, own: &Nickname) -> bool {
+        let ours = self.member_identity.as_ref().map(|member| member.public());
+        let proved_run: Option<u64> = self
+            .proofs
+            .proof_for_admission(key, own)
+            .filter(|proof| Some(proof.identity) == ours)
+            .map(|proof| proof.run);
+        own_run_gate(self.run, self.newest_own_run_seen, proved_run) != OwnRunGate::Refuse
+    }
+
     /// Whether the frames of this session reach the roster. A session that claims a nickname that
     /// another member holds, with no proof of that member, does not. Our own nickname is held by
     /// our member key. A refusal is counted.
     pub(crate) fn admits_session(&mut self, message: &Verified, own: &Nickname) -> bool {
         let key = message.key();
         if message.author == *own {
-            let ours = self.member_identity.as_ref().map(|member| member.public());
             // A session of our member is a peer only when its run is not older than the run live here: a
             // replay of an older run must not enter the roster beside it.
             let ours_here = key == self.identity.author_key();
-            // the pending proof counts here too: the session of a newer run of our member shows it
-            let proved_run: Option<u64> = self
-                .proofs
-                .proof_for_admission(&key, own)
-                .filter(|proof| Some(proof.identity) == ours)
-                .map(|proof| proof.run);
-            let gate = own_run_gate(self.run, self.newest_own_run_seen, proved_run);
-            let admitted = ours_here || ours.is_none() || gate != OwnRunGate::Refuse;
+            // The proofs are read only for a session that is not ours here and has a member key to be judged by.
+            let admitted =
+                ours_here || self.member_identity.is_none() || self.admits_own_run(&key, own);
             if !admitted {
                 self.proofs.note_gate_refused();
             }

@@ -75,6 +75,17 @@ fn a_sleep_is_never_longer_than_the_grace_and_never_zero() {
             Verdict::Wait,
             "a step is a sleep exactly when the verdict is a wait"
         );
+        // The sleep is what is left of the grace, rounded up: not less (the watchdog would look early and sleep again),
+        // and at most a millisecond more.
+        let left = verdict::DISCONNECT_GRACE_MS - elapsed.max(0.0);
+        assert!(
+            f64::from(rest) >= left,
+            "a sleep is not shorter than what is left of the grace"
+        );
+        assert!(
+            f64::from(rest) <= left + 1.0,
+            "and it rounds up by at most a millisecond"
+        );
     }
     kani::cover!(
         matches!(step, verdict::WatchStep::SleepAgain(1)),
