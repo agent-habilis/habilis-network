@@ -28,7 +28,11 @@ impl KindClass {
                 subtype: PresenceSubtype::Alive,
             } => Self::Alive,
             MessageKind::PeerInfo => Self::PeerInfo,
-            MessageKind::Presence { .. }
+            MessageKind::Presence {
+                subtype: PresenceSubtype::Joined,
+            }
+            // A presence subtype that is added later is membership, as a join is.
+            | MessageKind::Presence { .. }
             | MessageKind::Ping
             | MessageKind::Pong { .. }
             | MessageKind::LinkState => Self::Membership,
