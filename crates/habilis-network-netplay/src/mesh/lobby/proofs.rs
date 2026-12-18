@@ -20,8 +20,9 @@ struct Owned {
 impl Owned {
     fn any() -> Self {
         Self {
-            epoch: kani::any(),
-            session_id: kani::any(),
+            // A value of the wire: an epoch and a session id are at most the bound that a JavaScript number holds, and the wire refuses more.
+            epoch: kani::any_where(|epoch: &u64| *epoch <= js_int::MAX_SAFE_INTEGER),
+            session_id: kani::any_where(|id: &u64| *id <= js_int::MAX_SAFE_INTEGER),
             keys: array::from_fn(|_| kani::any_where(|key: &u8| *key < 3)),
             length: kani::any_where(|length: &usize| *length <= MOST_PLAYERS),
         }
