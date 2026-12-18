@@ -50,25 +50,19 @@ pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()>
     Ok(())
 }
 
-/// Why a length prefix is refused.
+/// A length prefix that announces more than [`MAX_CELL_BYTES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-pub(crate) enum FrameLenError {
-    /// The length passes [`MAX_CELL_BYTES`].
-    TooLong(u32),
-    /// The length does not fit a `usize` on this target.
-    NotAddressable,
-}
+pub(crate) struct FrameTooLong(u32);
 
-/// The length that a 4-byte big-endian prefix announces, refused when it passes [`MAX_CELL_BYTES`] or does not fit a `usize`:
-/// no cast, and no allocation before the check.
-pub(crate) fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameLenError> {
+/// The length that a 4-byte big-endian prefix announces, refused when it passes [`MAX_CELL_BYTES`]: no cast, and no allocation
+/// before the check. A length that does not fit a `usize` passes the bound too.
+pub(crate) fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameTooLong> {
     let announced = u32::from_be_bytes(prefix);
-    let len = usize::try_from(announced).map_err(|_| FrameLenError::NotAddressable)?;
-    if len > MAX_CELL_BYTES {
-        return Err(FrameLenError::TooLong(announced));
-    }
-    Ok(len)
+    usize::try_from(announced)
+        .ok()
+        .filter(|len| *len <= MAX_CELL_BYTES)
+        .ok_or(FrameTooLong(announced))
 }
 
 /// Read one framed cell. A length above [`MAX_CELL_BYTES`] is refused before any allocation. The value of
@@ -80,10 +74,9 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
         .context("read cell length")?;
     let len = match frame_len(len_buf) {
         Ok(len) => len,
-        Err(FrameLenError::TooLong(announced)) => {
+        Err(FrameTooLong(announced)) => {
             bail!("cell length {announced} exceeds bound {MAX_CELL_BYTES}")
         }
-        Err(FrameLenError::NotAddressable) => bail!("cell length does not fit a usize"),
     };
     let mut buffer = vec![0u8; len];
     recv.read_exact(&mut buffer)
