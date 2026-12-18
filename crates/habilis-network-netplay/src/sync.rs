@@ -148,6 +148,9 @@ impl<T: Config> Sync<T> {
 
     /// Record a remote peer's real input for a specific frame.
     ///
+    /// Gives the frame that the input was filed under, or [`Frame::NULL`] when the queue refused it (a frame that does not follow the last one, or one
+    /// behind what the queue holds).
+    ///
     /// # Errors
     /// [`RollbackError::InvalidPlayer`] if `player` is out of range.
     pub(crate) fn add_remote_input(
@@ -155,13 +158,12 @@ impl<T: Config> Sync<T> {
         player: PlayerHandle,
         frame: Frame,
         input: T::Input,
-    ) -> Result<(), RollbackError> {
+    ) -> Result<Frame, RollbackError> {
         let queue = self
             .input_queues
             .get_mut(player.index())
             .ok_or(RollbackError::InvalidPlayer(player))?;
-        queue.add_input(frame, input);
-        Ok(())
+        Ok(queue.add_input(frame, input))
     }
 
     /// One input per player for the current frame — real where known,

@@ -221,7 +221,13 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             for (frame, input) in inputs {
                 // An out-of-range handle is impossible here — handles come
                 // from our own construction — so this cannot fail.
-                let _ = self.sync.add_remote_input(handle, frame, input);
+                // The peer protocol took the frame up as the next one it needs, so the queue files it; a refusal here would be an input
+                // that was acked and is lost.
+                let filed = self.sync.add_remote_input(handle, frame, input);
+                debug_assert!(
+                    filed.is_ok_and(|filed| filed != Frame::NULL),
+                    "an input that the peer protocol took up is filed"
+                );
             }
             self.record_events(&address, events);
         }
