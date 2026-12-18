@@ -21,8 +21,8 @@ use crate::transport::probe::PathKind;
 /// ```no_run
 /// use habilis_network::embed::EventLoopState;
 ///
-/// # fn demo(state: &EventLoopState) -> usize {
-/// state.topology_snapshot().direct_units
+/// # fn demo(state: &EventLoopState) -> u64 {
+/// state.topology_snapshot().direct_units.get()
 /// # }
 /// ```
 #[derive(Debug, Clone, Serialize)]
