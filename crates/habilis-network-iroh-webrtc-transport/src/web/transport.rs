@@ -13,7 +13,6 @@ mod data_channel_counters;
 mod inbound_packet;
 mod selected_pair_stats;
 mod session_counters;
-mod session_counts;
 
 use std::collections::HashMap;
 use std::io;
@@ -43,7 +42,6 @@ pub use data_channel_counters::DataChannelCounters;
 pub(crate) use inbound_packet::InboundPacket;
 pub use selected_pair_stats::SelectedPairStats;
 pub use session_counters::SessionCounters;
-pub use session_counts::SessionCounts;
 
 /// Stop queueing into the channel above this much buffered data.
 const BUFFER_CAP: u32 = 1 << 20;
