@@ -17,7 +17,7 @@ pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// `value`, or [`MAX_SAFE_INTEGER`] when it is larger: a counter of the API that saturates at the bound.
 ///
 /// ```
-/// use habilis_network_protocol::js_int;
+/// use habilis_network_util::js_int;
 ///
 /// assert_eq!(js_int::saturating(7), 7);
 /// assert_eq!(js_int::saturating(u64::MAX), js_int::MAX_SAFE_INTEGER);

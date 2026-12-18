@@ -43,6 +43,7 @@ path = "src/lib.rs"
 # here is either std, the two syscalls in `mesh_prefix`/`resident_memory`, or
 # tokio's `AsyncBufRead` for `bounded_read`.
 [dependencies]
+serde.workspace = true
 libc = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing.workspace = true
@@ -58,4 +59,5 @@ rustix = { workspace = true, optional = true, features = ["time"] }
 vergen-gitcl = "9"
 
 [dev-dependencies]
+serde_json.workspace = true
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }

@@ -1612,6 +1612,7 @@ version = "0.8.5"
 dependencies = [
  "libc",
  "rustix 1.1.6",
+ "serde",
  "tokio",
  "tracing",
  "vergen-gitcl",
