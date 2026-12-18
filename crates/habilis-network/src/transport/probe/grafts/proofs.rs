@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use crate::daemon::state::DirectState;
-use crate::transport::probe::grafts::{self, DirectPlan};
+use crate::transport::probe::grafts::{self, DirectPlan, LaneSession};
 
 /// The plan of `ensure_direct` for every reading of a peer. The relay carries payload: graft, no record.
 /// A pair that needs the lane is grafted when its session is attached and waits otherwise; any other pair is
@@ -16,11 +16,12 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
     let known: Option<DirectState> = kani::any();
     let relay_allowed: bool = kani::any();
     let needs_webrtc: bool = kani::any();
-    let has_session: bool = kani::any();
+    let session: LaneSession = kani::any();
+    let has_session = session == LaneSession::Attached;
     let has_room: bool = kani::any();
     let asked = Cell::new(false);
 
-    let plan = grafts::direct_plan(known, relay_allowed, needs_webrtc, has_session, || {
+    let plan = grafts::direct_plan(known, relay_allowed, needs_webrtc, session, || {
         asked.set(true);
         has_room
     });
@@ -55,6 +56,10 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
             needs_webrtc || known == Some(DirectState::Pending),
             "a pair that waits has a session coming or a probe in flight: Pending names its owner"
         );
+        assert!(
+            session != LaneSession::NoHandle || !needs_webrtc,
+            "a lane pair with no handle never waits: nothing could move it"
+        );
     }
     if plan == DirectPlan::Probe {
         assert!(
@@ -65,6 +70,11 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
             "a probe runs only for an unknown or relay-only IP pair with a place"
         );
     }
+    assert_eq!(
+        plan == DirectPlan::NoLane,
+        !relay_allowed && needs_webrtc && session == LaneSession::NoHandle,
+        "a lane pair that no handle can serve keeps no record"
+    );
     assert_eq!(
         asked.get(),
         matches!(plan, DirectPlan::Probe | DirectPlan::NoRoom),
@@ -77,6 +87,10 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
     kani::cover!(
         matches!(plan, DirectPlan::Wait { want_session: true }) && known.is_none(),
         "a lane pair that waits for a session with no record is reachable"
+    );
+    kani::cover!(
+        plan == DirectPlan::NoLane,
+        "a lane pair with no handle is reachable"
     );
     kani::cover!(plan == DirectPlan::Probe, "a probe is reachable");
     kani::cover!(

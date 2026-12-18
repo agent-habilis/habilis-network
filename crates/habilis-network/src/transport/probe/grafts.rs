@@ -35,10 +35,24 @@ pub(crate) enum DirectPlan {
     /// Wait for the proof: record `Pending` for a peer with no record, and ask for a session when the pair
     /// needs the lane.
     Wait { want_session: bool },
+    /// The pair needs the lane and the node has no `WebRTC` handle: nothing can move it, so it keeps no record.
+    NoLane,
     /// The node is at its ceiling and probes nobody: no record, no graft.
     NoRoom,
     /// Record `Pending` and run a probe.
     Probe,
+}
+
+/// What this node holds of the `WebRTC` session of a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum LaneSession {
+    /// The node has no `WebRTC` handle at all, so no session can ever be made.
+    NoHandle,
+    /// The node has a handle and no session of the peer is attached.
+    Absent,
+    /// A session of the peer is attached.
+    Attached,
 }
 
 /// The decision of [`ensure_direct`] from the facts of a peer. `room` says whether the node has a place
@@ -47,7 +61,7 @@ pub(crate) fn direct_plan(
     known: Option<DirectState>,
     relay_allowed: bool,
     needs_webrtc: bool,
-    has_session: bool,
+    session: LaneSession,
     room: impl FnOnce() -> bool,
 ) -> DirectPlan {
     if relay_allowed {
@@ -55,10 +69,13 @@ pub(crate) fn direct_plan(
     }
     if may_graft(
         known == Some(DirectState::Direct),
-        has_session,
+        session == LaneSession::Attached,
         needs_webrtc,
     ) {
         return DirectPlan::GraftProven;
+    }
+    if needs_webrtc && session == LaneSession::NoHandle {
+        return DirectPlan::NoLane;
     }
     if needs_webrtc || known == Some(DirectState::Pending) {
         return DirectPlan::Wait {
@@ -84,15 +101,16 @@ pub(crate) fn ensure_direct(
     let relay_allowed = state.relay_transport.relay_allowed();
     let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
         || webrtc::lane_needs::needs_webrtc_lane(&context.endpoint.addr());
-    let has_session = state
-        .webrtc
-        .as_ref()
-        .is_some_and(|handle| handle.has_session(&peer));
+    let session = match &state.webrtc {
+        None => LaneSession::NoHandle,
+        Some(handle) if handle.has_session(&peer) => LaneSession::Attached,
+        Some(_) => LaneSession::Absent,
+    };
     let known = state.direct.get(&peer).copied();
     // At its ceiling the node probes nobody: a probe evicts nobody, and a verdict that it did not
     // run is none. The alive tick asks again when a unit is free.
     let room = || state.unicast_pool.has_room_for_unprompted_dial(peer);
-    match direct_plan(known, relay_allowed, needs_webrtc, has_session, room) {
+    match direct_plan(known, relay_allowed, needs_webrtc, session, room) {
         DirectPlan::GraftOnRelay => return true,
         DirectPlan::GraftProven => {
             state.direct.insert(peer, DirectState::Direct);
@@ -115,6 +133,7 @@ pub(crate) fn ensure_direct(
             }
             return false;
         }
+        DirectPlan::NoLane => return false,
         DirectPlan::NoRoom => {
             tracing::debug!(
                 target: transport::LOG_TARGET,
@@ -288,3 +307,19 @@ pub(crate) async fn retry_direct(
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::{DirectPlan, LaneSession, direct_plan};
+
+    #[test]
+    fn a_lane_pair_with_no_webrtc_handle_is_not_made_to_wait_for_a_session_that_cannot_come() {
+        let plan = direct_plan(None, false, true, LaneSession::NoHandle, || true);
+
+        assert_eq!(
+            plan,
+            DirectPlan::NoLane,
+            "no handle moves a Pending pair, so it must not be marked"
+        );
+    }
+}
