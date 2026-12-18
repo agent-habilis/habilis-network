@@ -213,8 +213,7 @@ async fn a_dropped_map_is_absent_and_a_sweep_still_frees_its_chunks(harness: &im
         .await
         .expect("a second drop of the same root is not an error");
 
-    store.start_marking().await.expect("start");
-    let dropped = store.sweep().await.expect("sweep");
+    let dropped = store.start_marking().sweep().await.expect("sweep");
     assert_eq!(
         dropped, 1,
         "a sweep with no mark frees the chunk of the dropped map"
@@ -494,9 +493,9 @@ async fn a_sweep_keeps_marked_and_drops_the_rest(harness: &impl Harness) {
         .await
         .expect("put");
 
-    store.start_marking().await.expect("start");
-    store.mark(kept.root()).await.expect("mark");
-    let dropped = store.sweep().await.expect("sweep");
+    let mut pass = store.start_marking();
+    pass.mark(kept.root()).await.expect("mark");
+    let dropped = pass.sweep().await.expect("sweep");
 
     assert_eq!(dropped, 1, "one orphan chunk is dropped by the sweep");
     assert!(
@@ -523,8 +522,7 @@ async fn a_sweep_with_no_marks_clears_everything(harness: &impl Harness) {
         .await
         .expect("put");
 
-    store.start_marking().await.expect("start");
-    let dropped = store.sweep().await.expect("sweep");
+    let dropped = store.start_marking().sweep().await.expect("sweep");
 
     assert_eq!(dropped, 1, "one chunk is dropped by the second sweep");
     assert!(
@@ -557,9 +555,9 @@ async fn a_shared_chunk_survives_a_sweep_that_marks_only_one_owner(harness: &imp
         .expect("put");
 
     // Mark only the *second* file, which is nothing but the shared chunk.
-    store.start_marking().await.expect("start");
-    store.mark(second_map.root()).await.expect("mark");
-    store.sweep().await.expect("sweep");
+    let mut pass = store.start_marking();
+    pass.mark(second_map.root()).await.expect("mark");
+    pass.sweep().await.expect("sweep");
 
     assert!(
         store.has(shared_hash).await.expect("has"),
@@ -578,9 +576,9 @@ async fn a_shared_chunk_survives_a_sweep_that_marks_only_one_owner(harness: &imp
 async fn marking_a_root_with_no_stored_map_is_refused(harness: &impl Harness) {
     let store = harness.store();
     let orphan = ChunkMap::build(&body(512, 15));
-    store.start_marking().await.expect("start");
+    let mut pass = store.start_marking();
     assert!(
-        store.mark(orphan.root()).await.is_err(),
+        pass.mark(orphan.root()).await.is_err(),
         "marking a map with no stored root fails"
     );
 }
@@ -597,17 +595,16 @@ async fn a_new_pass_forgets_the_previous_marks(harness: &impl Harness) {
         .await
         .expect("put");
 
-    store.start_marking().await.expect("start");
-    store.mark(map.root()).await.expect("mark");
-    store.sweep().await.expect("sweep");
+    let mut pass = store.start_marking();
+    pass.mark(map.root()).await.expect("mark");
+    pass.sweep().await.expect("sweep");
     assert!(
         store.has(map.leaf(0).expect("one")).await.expect("has"),
         "the chunk is stored before the removal"
     );
 
     // Second pass, marking nothing: the earlier mark must not carry over.
-    store.start_marking().await.expect("start");
-    store.sweep().await.expect("sweep");
+    store.start_marking().sweep().await.expect("sweep");
     assert!(
         !store.has(map.leaf(0).expect("one")).await.expect("has"),
         "the chunk is removed after the removal"
@@ -799,11 +796,11 @@ async fn restarting_a_pass_discards_the_marks_made_before_it(harness: &impl Harn
     store.put_map(&map).await.expect("put_map");
     store.put(leaf, &bytes).await.expect("put");
 
-    store.start_marking().await.expect("start");
-    store.mark(map.root()).await.expect("mark");
-    // Restart before sweeping: the mark above belongs to the abandoned pass.
-    store.start_marking().await.expect("restart");
-    store.sweep().await.expect("sweep");
+    let mut abandoned = store.start_marking();
+    abandoned.mark(map.root()).await.expect("mark");
+    // A second pass is a new value: the mark above belongs to the abandoned one.
+    drop(abandoned);
+    store.start_marking().sweep().await.expect("sweep");
     assert!(
         !store.has(leaf).await.expect("has"),
         "a mark made before a restart must not protect the chunk"

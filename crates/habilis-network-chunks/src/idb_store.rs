@@ -22,9 +22,8 @@
 //!
 //! [`DiskOrigin`]: crate::DiskOrigin
 
-use std::cell::RefCell;
 use std::collections::HashSet;
-use std::future::{self, Future};
+use std::future::Future;
 use std::iter::Enumerate;
 use std::slice;
 
@@ -180,9 +179,6 @@ fn version_of(db: &IdbDatabase) -> u32 {
 #[derive(Debug, Clone)]
 pub struct IdbStore {
     db: IdbDatabase,
-    /// Live set for the current reclamation pass, in memory only. A pass that
-    /// is interrupted costs a re-mark and nothing else.
-    marks: RefCell<Option<HashSet<ChunkHash>>>,
 }
 
 impl IdbStore {
@@ -242,10 +238,7 @@ impl IdbStore {
             return Self::open_at(&factory, name, next).await;
         }
 
-        Ok(Self {
-            db,
-            marks: RefCell::new(None),
-        })
+        Ok(Self { db })
     }
 
     /// Open at an explicit version, creating whatever stores are absent.
@@ -277,10 +270,7 @@ impl IdbStore {
                 "{name} is missing its object stores even after an upgrade"
             )));
         }
-        Ok(Self {
-            db,
-            marks: RefCell::new(None),
-        })
+        Ok(Self { db })
     }
 
     /// Adopt an existing database, **without creating one**.
@@ -593,29 +583,7 @@ impl ChunkStore for IdbStore {
         self.write(META, BINDS_KEY, text.as_bytes()).await
     }
 
-    fn start_marking(&self) -> impl Future<Output = Result<(), ChunkError>> {
-        *self.marks.borrow_mut() = Some(HashSet::new());
-        future::ready(Ok(()))
-    }
-
-    async fn mark(&self, root: Root) -> Result<(), ChunkError> {
-        let map = self.map(root).await?.ok_or_else(|| {
-            ChunkError::Malformed(
-                "cannot mark a root with no stored chunk map — derive the live set \
-             from persisted maps, never from an in-memory held-set"
-                    .to_owned(),
-            )
-        })?;
-        let mut marks = self.marks.borrow_mut();
-        let leaves = map.leaves();
-        marks
-            .get_or_insert_with(HashSet::new)
-            .extend(leaves.iter().copied());
-        Ok(())
-    }
-
-    async fn sweep(&self) -> Result<u64, ChunkError> {
-        let live = self.marks.borrow_mut().take().unwrap_or_default();
+    async fn sweep_except(&self, live: &HashSet<ChunkHash>) -> Result<u64, ChunkError> {
         let stored = self.stored_addresses().await?;
         let kept = stored.into_iter().filter(|hash| !live.contains(hash));
         let doomed: Vec<String> = kept.map(|hash| hash.to_hex()).collect();

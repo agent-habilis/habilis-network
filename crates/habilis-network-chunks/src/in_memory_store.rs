@@ -41,12 +41,6 @@ pub struct InMemoryStore {
     maps: Mutex<HashMap<Root, ChunkMap>>,
     /// `key -> (size, mtime, root)`, the version gate.
     binds: Mutex<HashMap<String, (u64, i64, Root)>>,
-    /// Live set for the current reclamation pass. `None` when no pass is open,
-    /// which is what makes a sweep with no preceding `start_marking` clear
-    /// everything rather than silently keeping it — marks are the only thing
-    /// that keeps data alive, and a caller that forgot to mark should find that
-    /// out immediately rather than months later.
-    marks: Mutex<Option<HashSet<ChunkHash>>>,
 }
 
 impl InMemoryStore {
@@ -174,43 +168,7 @@ impl InMemoryStore {
         Ok(())
     }
 
-    fn start_marking_now(&self) -> Result<(), ChunkError> {
-        *self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))? = Some(HashSet::new());
-        Ok(())
-    }
-
-    fn mark_now(&self, root: Root) -> Result<(), ChunkError> {
-        let leaves = {
-            let maps = self.maps.lock().map_err(|_| ChunkError::Poisoned("map"))?;
-            maps.get(&root).map(|map| map.leaves().to_vec())
-        };
-        // Marking a root we hold no row for is a caller error worth naming: it
-        // means the live set was derived from something other than the persisted
-        // maps, which is precisely how a sweep eats live data.
-        let leaves = leaves.ok_or_else(|| {
-            ChunkError::Malformed(
-                "cannot mark a root with no stored chunk map — derive the live set \
-                 from persisted maps, never from an in-memory held-set"
-                    .to_owned(),
-            )
-        })?;
-        let mut marks = self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))?;
-        marks.get_or_insert_with(HashSet::new).extend(leaves);
-        Ok(())
-    }
-
-    fn sweep_now(&self) -> Result<u64, ChunkError> {
-        let mut marks = self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))?;
-        let live = marks.take().unwrap_or_default();
+    fn sweep_except_now(&self, live: &HashSet<ChunkHash>) -> Result<u64, ChunkError> {
         let mut chunks = self
             .chunks
             .lock()
@@ -271,16 +229,11 @@ impl ChunkStore for InMemoryStore {
         future::ready(self.set_bind_now(file, root))
     }
 
-    fn start_marking(&self) -> impl Future<Output = Result<(), ChunkError>> {
-        future::ready(self.start_marking_now())
-    }
-
-    fn mark(&self, root: Root) -> impl Future<Output = Result<(), ChunkError>> {
-        future::ready(self.mark_now(root))
-    }
-
-    fn sweep(&self) -> impl Future<Output = Result<u64, ChunkError>> {
-        future::ready(self.sweep_now())
+    fn sweep_except(
+        &self,
+        live: &HashSet<ChunkHash>,
+    ) -> impl Future<Output = Result<u64, ChunkError>> {
+        future::ready(self.sweep_except_now(live))
     }
 
     fn clear(&self, hashes: &[ChunkHash]) -> impl Future<Output = Result<(), ChunkError>> {

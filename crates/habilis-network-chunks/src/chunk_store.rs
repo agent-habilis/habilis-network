@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::future::Future;
 
-use crate::{ChunkError, ChunkHash, ChunkMap, Coverage, FileId, Root};
+use crate::{ChunkError, ChunkHash, ChunkMap, Coverage, FileId, Marking, Root};
 
 /// The read half: everything needed to *answer* for chunks.
 ///
@@ -144,33 +145,35 @@ pub trait ChunkStore: ChunkSource {
     /// Record a leaf row, so its chunks can be named and swept.
     fn put_map(&self, map: &ChunkMap) -> impl Future<Output = Result<(), ChunkError>>;
 
-    /// Forget the leaf row of `root`, so a later [`mark`] of it is refused. The chunks stay until a sweep that
+    /// Forget the leaf row of `root`, so a later [`Marking::mark`] of it is refused. The chunks stay until a sweep that
     /// does not mark them. A root with no row is not an error.
-    ///
-    /// [`mark`]: ChunkStore::mark
     fn drop_map(&self, root: Root) -> impl Future<Output = Result<(), ChunkError>>;
 
     /// Record that this file version hashes to `root`.
     fn set_bind(&self, file: &FileId, root: Root) -> impl Future<Output = Result<(), ChunkError>>;
 
-    /// Begin a reclamation pass, clearing every previous mark.
+    /// Begin a reclamation pass with nothing marked.
     ///
     /// Reclamation is mark-and-sweep rather than reference counting: nothing is
     /// mutated in a content-addressed store, so there are no orphans to track —
-    /// only garbage, collected when the caller decides.
-    fn start_marking(&self) -> impl Future<Output = Result<(), ChunkError>>;
+    /// only garbage, collected when the caller decides. The pass is the returned
+    /// [`Marking`], which marks roots and sweeps once.
+    fn start_marking(&self) -> Marking<'_, Self>
+    where
+        Self: Sized,
+    {
+        Marking::new(self)
+    }
 
-    /// Mark every chunk of `root` as live for the current pass.
+    /// Delete every chunk not in `live`, returning the count. [`Marking::sweep`] is the caller: it
+    /// passes the chunks that its pass marked, so no sweep runs without one.
     ///
-    /// **Derive the set of roots from persisted maps, never from an in-memory
-    /// held-set.** A set that lost an entry to a reload would make [`sweep`]
-    /// delete live data.
-    ///
-    /// [`sweep`]: ChunkStore::sweep
-    fn mark(&self, root: Root) -> impl Future<Output = Result<(), ChunkError>>;
-
-    /// Delete every chunk not marked in the current pass, returning the count.
-    fn sweep(&self) -> impl Future<Output = Result<u64, ChunkError>>;
+    /// # Errors
+    /// Whatever the backend raises while it deletes.
+    fn sweep_except(
+        &self,
+        live: &HashSet<ChunkHash>,
+    ) -> impl Future<Output = Result<u64, ChunkError>>;
 
     /// Drop specific chunks, keeping everything else.
     ///

@@ -71,11 +71,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
 pub struct DiskStore {
     root: PathBuf,
     binds: Mutex<HashMap<String, (u64, i64, Root)>>,
-    /// Live set for the current reclamation pass; see [`InMemoryStore`]'s note on
-    /// why `None` means "nothing is protected".
-    ///
-    /// [`InMemoryStore`]: crate::InMemoryStore
-    marks: Mutex<Option<HashSet<ChunkHash>>>,
 }
 
 impl DiskStore {
@@ -97,7 +92,6 @@ impl DiskStore {
         Ok(Self {
             root,
             binds: Mutex::new(binds),
-            marks: Mutex::new(None),
         })
     }
 
@@ -251,20 +245,7 @@ impl DiskStore {
         self.flush_binds(&snapshot)
     }
 
-    fn start_marking_now(&self) -> Result<(), ChunkError> {
-        *self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))? = Some(HashSet::new());
-        Ok(())
-    }
-
-    fn sweep_now(&self) -> Result<u64, ChunkError> {
-        let mut marks = self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))?;
-        let live = marks.take().unwrap_or_default();
+    fn sweep_except_now(&self, live: &HashSet<ChunkHash>) -> u64 {
         let mut dropped = 0u64;
         for hash in self.stored_chunks() {
             if live.contains(&hash) {
@@ -274,7 +255,7 @@ impl DiskStore {
                 dropped += 1;
             }
         }
-        Ok(dropped)
+        dropped
     }
 
     fn clear_now(&self, hashes: &[ChunkHash]) {
@@ -325,31 +306,11 @@ impl ChunkStore for DiskStore {
         future::ready(self.set_bind_now(file, root))
     }
 
-    fn start_marking(&self) -> impl Future<Output = Result<(), ChunkError>> {
-        future::ready(self.start_marking_now())
-    }
-
-    async fn mark(&self, root: Root) -> Result<(), ChunkError> {
-        let map = self.map(root).await?.ok_or_else(|| {
-            ChunkError::Malformed(
-                "cannot mark a root with no stored chunk map — derive the live set \
-             from persisted maps, never from an in-memory held-set"
-                    .to_owned(),
-            )
-        })?;
-        let mut marks = self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))?;
-        let leaves = map.leaves();
-        marks
-            .get_or_insert_with(HashSet::new)
-            .extend(leaves.iter().copied());
-        Ok(())
-    }
-
-    fn sweep(&self) -> impl Future<Output = Result<u64, ChunkError>> {
-        future::ready(self.sweep_now())
+    fn sweep_except(
+        &self,
+        live: &HashSet<ChunkHash>,
+    ) -> impl Future<Output = Result<u64, ChunkError>> {
+        future::ready(Ok(self.sweep_except_now(live)))
     }
 
     fn clear(&self, hashes: &[ChunkHash]) -> impl Future<Output = Result<(), ChunkError>> {

@@ -142,8 +142,7 @@ async fn a_dropped_map_is_absent_and_a_sweep_still_frees_its_chunks() {
         .await
         .expect("a second drop of the same root is not an error");
 
-    store.start_marking().await.expect("start");
-    let dropped = store.sweep().await.expect("sweep");
+    let dropped = store.start_marking().sweep().await.expect("sweep");
     assert_eq!(
         dropped, 1,
         "a sweep with no mark frees the chunk of the dropped map"
@@ -367,10 +366,10 @@ async fn a_sweep_keeps_marked_and_drops_the_rest() {
         .await
         .expect("put");
 
-    store.start_marking().await.expect("start");
-    store.mark(kept.root()).await.expect("mark");
+    let mut pass = store.start_marking();
+    pass.mark(kept.root()).await.expect("mark");
     assert_eq!(
-        store.sweep().await.expect("sweep"),
+        pass.sweep().await.expect("sweep"),
         1,
         "the first sweep drops one orphan chunk"
     );
@@ -397,9 +396,8 @@ async fn a_sweep_with_no_marks_clears_everything() {
         .await
         .expect("put");
 
-    store.start_marking().await.expect("start");
     assert_eq!(
-        store.sweep().await.expect("sweep"),
+        store.start_marking().sweep().await.expect("sweep"),
         1,
         "the second sweep drops one chunk"
     );
@@ -413,9 +411,9 @@ async fn a_sweep_with_no_marks_clears_everything() {
 async fn marking_a_root_with_no_stored_map_is_refused() {
     let store = fresh("mark-orphan").await;
     let orphan = ChunkMap::build(&body(512, 13));
-    store.start_marking().await.expect("start");
+    let mut pass = store.start_marking();
     assert!(
-        store.mark(orphan.root()).await.is_err(),
+        pass.mark(orphan.root()).await.is_err(),
         "marking a map with no stored root fails"
     );
 }
@@ -563,30 +561,6 @@ async fn a_write_that_nobody_polls_does_not_land() {
     );
 }
 
-/// `start_marking` begins its pass at the call, not at a poll. The sweep after a
-/// dropped `start_marking` keeps nothing from the earlier mark.
-#[wasm_bindgen_test]
-async fn a_new_pass_begins_when_it_is_called() {
-    let store = fresh("newpass").await;
-    let kept_bytes = body(1024, 28);
-    let kept = ChunkMap::build(&kept_bytes);
-    store.put_map(&kept).await.expect("put_map");
-    store
-        .put(kept.leaf(0).expect("one"), &kept_bytes)
-        .await
-        .expect("put");
-
-    store.start_marking().await.expect("start");
-    store.mark(kept.root()).await.expect("mark");
-    drop(store.start_marking());
-
-    assert_eq!(
-        store.sweep().await.expect("sweep"),
-        1,
-        "the pass begun at the call marked nothing, so the chunk is swept"
-    );
-}
-
 /// A restarted pass starts from nothing: marks made before `start_marking` must
 /// not protect anything in the pass that follows.
 #[wasm_bindgen_test]
@@ -598,11 +572,11 @@ async fn restarting_a_pass_discards_the_marks_made_before_it() {
     store.put_map(&map).await.expect("put_map");
     store.put(leaf, &bytes).await.expect("put");
 
-    store.start_marking().await.expect("start");
-    store.mark(map.root()).await.expect("mark");
-    // Restart before sweeping: the mark above belongs to the abandoned pass.
-    store.start_marking().await.expect("restart");
-    store.sweep().await.expect("sweep");
+    let mut abandoned = store.start_marking();
+    abandoned.mark(map.root()).await.expect("mark");
+    // A second pass is a new value: the mark above belongs to the abandoned one.
+    drop(abandoned);
+    store.start_marking().sweep().await.expect("sweep");
     assert!(
         !store.has(leaf).await.expect("has"),
         "a mark made before a restart must not protect the chunk"
