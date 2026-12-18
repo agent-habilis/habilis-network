@@ -236,7 +236,11 @@ impl KeepFresh {
     }
 }
 
-/// Whether `pid` is a process other than this one.
+/// Whether `pid` is a process other than this one. A twin is told apart by its process only: 2 nodes of one nickname
+/// on one mesh in one process are not seen as twins, so each takes the lock file of the other for its own, binds the
+/// control socket at the shared path again, and removes the shared files at its end. A start refuses the second
+/// node while the first holds the lock, so only a cleaner that deletes the lock file between the 2 starts lets both
+/// run.
 fn is_another_process(pid: u32) -> bool {
     pid != process::id()
 }
