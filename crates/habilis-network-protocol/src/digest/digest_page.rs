@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::{DigestEntry, DigestError};
-use crate::{AuthorKey, ContentHash};
+use crate::{AuthorKey, ContentHash, js_int};
 
-/// The bytes of one page row at the longest version, `["<key hex>",18446744073709551615,"<hash
-/// hex>"],`.
-pub const PAGE_ROW: usize = 160;
+/// The bytes of one page row at the longest version, `["<key hex>",9007199254740991,"<hash
+/// hex>"],`. The longest version is the largest integer that a JS number holds.
+pub const PAGE_ROW: usize = 156;
 
 /// One page of a store's digest. A page covers the keys from `first_key` up to `end_key`, not
 /// included. A key of that range that the page does not list is absent at the sender.
@@ -159,9 +159,13 @@ struct PageWire {
     total: usize,
     first_key: String,
     end_key: Option<String>,
-    entries: Vec<(String, u64, String)>,
+    entries: Vec<RowWire>,
     hash: String,
 }
+
+/// One digest row in its wire form: the key, the version and the hash. The version is a JS number, so it is at most 2^53 - 1.
+#[derive(Debug, Serialize, Deserialize)]
+struct RowWire(String, #[serde(with = "js_int::bounded_u64")] u64, String);
 
 impl From<DigestPage> for PageWire {
     fn from(page: DigestPage) -> Self {
@@ -178,9 +182,9 @@ impl From<DigestPage> for PageWire {
 }
 
 /// One digest row in its wire form.
-fn row_wire(entry: &DigestEntry) -> (String, u64, String) {
+fn row_wire(entry: &DigestEntry) -> RowWire {
     let (key, hash) = (entry.key(), entry.hash());
-    (hex_text(&key.hex()), entry.version(), hex_text(&hash.hex()))
+    RowWire(hex_text(&key.hex()), entry.version(), hex_text(&hash.hex()))
 }
 
 /// The text of a hex array.
@@ -198,7 +202,7 @@ impl TryFrom<PageWire> for DigestPage {
             None => None,
         };
         let mut entries = Vec::with_capacity(wire.entries.len());
-        for (key, version, hash) in wire.entries {
+        for RowWire(key, version, hash) in wire.entries {
             let key = AuthorKey::decode_hex(&key).ok_or(DigestError::NotKey)?;
             let hash = ContentHash::decode_hex(&hash).ok_or(DigestError::NotHash)?;
             entries.push(DigestEntry::new(key, version, hash));
@@ -292,7 +296,7 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::{DigestEntry, DigestError, DigestPage, PAGE_ROW, row_wire};
-    use crate::{AuthorKey, ContentHash};
+    use crate::{AuthorKey, ContentHash, js_int};
     use serde_json::{Value, json};
 
     fn key(byte: u8) -> AuthorKey {
@@ -371,7 +375,7 @@ mod tests {
 
     #[test]
     fn the_page_row_estimate_covers_the_measured_row() {
-        let row_entry = DigestEntry::new(key(1), u64::MAX, ContentHash::of(b"row"));
+        let row_entry = DigestEntry::new(key(1), js_int::MAX_SAFE_INTEGER, ContentHash::of(b"row"));
         let row = serde_json::to_string(&row_wire(&row_entry))
             .expect("a row must serialize")
             .len()
