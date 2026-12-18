@@ -126,6 +126,9 @@ fn names_a_harness(extra: &[String]) -> bool {
 /// The `#[kani::proof]` attributes in the sources of `crates`: the harnesses that a whole run must
 /// verify. Every feature in [`PROOF_FEATURES`] is passed to its crate's call, so the proofs behind
 /// those features are in the count and every other proof is built whatever the flags.
+/// A proof under a `cfg` that no call can pass (`not(feature = ...)`, a target) must not be added: the
+/// count would expect it and no run would verify it. A proof behind a feature that is not in the
+/// list reads `NOT ALL RUN`, which is what forces the feature into [`PROOF_FEATURES`].
 fn expected_harnesses(root: &Path, crates: &[&str]) -> usize {
     crates
         .iter()
