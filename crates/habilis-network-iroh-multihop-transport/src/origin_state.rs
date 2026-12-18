@@ -28,12 +28,12 @@ pub(crate) enum OriginState<Vector, Time> {
         /// When it last arrived.
         received: Time,
     },
-    /// The origin was removed or expired. A vector at or below `seq` is refused until the memory is forgotten.
+    /// The origin was removed or expired. A vector at or below `seq` is refused until the wall clock has left
+    /// `seq` more than the max age behind: from then on such a vector is refused for its skew, so the memory is
+    /// no longer needed.
     Gone {
         /// The highest `seq` held for the origin when it was removed.
         seq: u64,
-        /// When it was removed.
-        at: Time,
     },
 }
 
@@ -57,11 +57,11 @@ impl<Vector: Sequenced, Time> OriginState<Vector, Time> {
         }
     }
 
-    /// When the state began: the last arrival of a vector, or the removal.
-    pub(crate) fn since(&self) -> &Time {
+    /// When a newer vector last arrived, if the origin is held.
+    pub(crate) fn received(&self) -> Option<&Time> {
         match self {
-            Self::Held { received, .. } => received,
-            Self::Gone { at, .. } => at,
+            Self::Held { received, .. } => Some(received),
+            Self::Gone { .. } => None,
         }
     }
 
@@ -82,21 +82,28 @@ impl<Vector: Sequenced, Time> OriginState<Vector, Time> {
         }
     }
 
-    /// The state that removing the origin at `at` leaves: only a held origin is removed, and it is remembered
-    /// with its `seq`.
-    pub(crate) fn removed(&self, at: Time) -> Option<Self> {
-        self.vector().map(|vector| Self::Gone {
-            seq: vector.seq(),
-            at,
-        })
+    /// The state that removing the origin leaves: only a held origin is removed, and it is remembered with its
+    /// `seq`.
+    pub(crate) fn removed(&self) -> Option<Self> {
+        self.vector().map(|vector| Self::Gone { seq: vector.seq() })
     }
 
-    /// What a state that is `age` old asks for, under `max_age`.
-    pub(crate) fn expiry(&self, age: Duration, max_age: Duration) -> Expiry {
-        match (Staleness::of(age, max_age), self) {
-            (Staleness::Fresh, _) => Expiry::Keep,
-            (Staleness::Stale, Self::Held { .. }) => Expiry::Remove,
-            (Staleness::Stale, Self::Gone { .. }) => Expiry::Forget,
+    /// What the clocks ask of a state, under `max_age`. A vector is stale when no newer one arrived for `age`.
+    /// The memory of a removal is stale when the wall clock `wall_ms` is more than the max age past its `seq`:
+    /// the boundary of both is the one of [`Staleness`].
+    pub(crate) fn expiry(&self, age: Duration, wall_ms: u64, max_age: Duration) -> Expiry {
+        match self {
+            Self::Held { .. } => match Staleness::of(age, max_age) {
+                Staleness::Fresh => Expiry::Keep,
+                Staleness::Stale => Expiry::Remove,
+            },
+            Self::Gone { seq } => {
+                let behind = Duration::from_millis(wall_ms.saturating_sub(*seq));
+                match Staleness::of(behind, max_age) {
+                    Staleness::Fresh => Expiry::Keep,
+                    Staleness::Stale => Expiry::Forget,
+                }
+            }
         }
     }
 }

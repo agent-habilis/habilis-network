@@ -20,13 +20,13 @@ fn any_held() -> Standing {
 #[kani::proof]
 fn a_vector_is_taken_only_when_fresh_above_the_tombstone_and_newer_than_the_held() {
     let seq: u64 = kani::any();
-    let behind_ms: u64 = kani::any();
+    let skew_ms: u64 = kani::any();
     let max_age_ms: u128 = kani::any();
     let held = any_held();
 
-    let admission = Admission::of(seq, behind_ms, max_age_ms, held);
+    let admission = Admission::of(seq, skew_ms, max_age_ms, held);
 
-    let fresh = u128::from(behind_ms) <= max_age_ms;
+    let fresh = u128::from(skew_ms) <= max_age_ms;
     let above_tombstone = held.gone_seq.is_none_or(|gone| seq > gone);
     let newer = held.seq.is_none_or(|known| seq > known);
     assert_eq!(
@@ -49,11 +49,11 @@ fn a_vector_is_taken_only_when_fresh_above_the_tombstone_and_newer_than_the_held
 #[kani::proof]
 fn only_a_different_or_first_vector_changes_the_routes() {
     let seq: u64 = kani::any();
-    let behind_ms: u64 = kani::any();
+    let skew_ms: u64 = kani::any();
     let max_age_ms: u128 = kani::any();
     let held = any_held();
 
-    let admission = Admission::of(seq, behind_ms, max_age_ms, held);
+    let admission = Admission::of(seq, skew_ms, max_age_ms, held);
 
     if admission == Admission::Change {
         assert!(

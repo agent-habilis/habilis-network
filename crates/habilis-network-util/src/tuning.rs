@@ -86,7 +86,7 @@ pub const EARLY_VECTOR_GAP: Duration = Duration::from_secs(1);
 /// dropped by every peer and its routes go until its next vector (it comes back
 /// with that vector). That costs a backup path for up to one interval. A longer
 /// age keeps a crashed peer's routes longer instead. A peer's clock more than
-/// this behind ours has its vectors refused, because a vector's `seq` is the
+/// this behind ours or ahead of it has its vectors refused, because a vector's `seq` is the
 /// sender's wall-clock time in milliseconds.
 pub const LINKSTATE_MAX_AGE: Duration = LINKSTATE_INTERVAL.saturating_mul(3);
 

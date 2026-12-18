@@ -3,8 +3,8 @@
 /// What the topology does with a vector that its origin signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Admission {
-    /// The vector is older than the max age: refused, and the skew is reported.
-    TooOld,
+    /// The wall clock and the `seq` are more than the max age apart, whichever is ahead: refused, and the skew is reported.
+    Skewed,
     /// The origin was removed with this `seq` or a higher one, inside the max age: refused.
     Gone,
     /// A vector of this origin with this `seq` or a higher one is held: refused.
@@ -27,10 +27,10 @@ pub(crate) struct Standing {
 }
 
 impl Admission {
-    /// The admission of a vector with `seq`, when the wall clock is `behind_ms` past it, against `held`.
-    pub(crate) fn of(seq: u64, behind_ms: u64, max_age_ms: u128, held: Standing) -> Self {
-        if u128::from(behind_ms) > max_age_ms {
-            Self::TooOld
+    /// The admission of a vector with `seq`, when the wall clock is `skew_ms` apart from it, against `held`.
+    pub(crate) fn of(seq: u64, skew_ms: u64, max_age_ms: u128, held: Standing) -> Self {
+        if u128::from(skew_ms) > max_age_ms {
+            Self::Skewed
         } else if held.gone_seq.is_some_and(|gone| seq <= gone) {
             Self::Gone
         } else if held.seq.is_some_and(|known| known >= seq) {

@@ -784,7 +784,7 @@ impl MultihopHandle {
             .topology
             .write()
             .expect("topology lock poisoned")
-            .expire_older_than(Instant::now())
+            .expire_older_than(Instant::now(), topology::wall_clock_ms())
     }
 
     /// A JSON-serializable snapshot of the routing graph from this node's point of

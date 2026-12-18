@@ -42,7 +42,7 @@ const LINK_VECTOR_DOMAIN: &[u8] = b"habilis-network-iroh-multihop-transport link
 /// multihop underlay — the gossiped payload. `seq` orders successive vectors
 /// from the same `origin`; it is the origin's wall-clock time in milliseconds,
 /// so a restart does not start again at 1 and lose to the vectors it sent
-/// before, and a vector older than the max age is refused.
+/// before, and a vector more than the max age behind the wall clock or ahead of it is refused.
 ///
 /// Signed by the origin's own key. The `origin` field is the verifying key, so
 /// the proof needs nothing else: a node cannot advertise an underlay address, or
@@ -178,7 +178,7 @@ impl Topology {
     /// removed origin is remembered. It trades two things: a short age drops a
     /// peer that only missed a tick or two under load, and a long one keeps the
     /// routes of a crashed peer. A peer's clock more than `max_age` behind ours
-    /// has its vectors refused.
+    /// or ahead of it has its vectors refused.
     #[must_use]
     pub fn with_max_age(max_age: Duration) -> Self {
         Self {
@@ -226,19 +226,19 @@ impl Topology {
         if !vector.is_signed_by_origin() {
             return false;
         }
-        let behind_ms = wall_ms.saturating_sub(vector.seq);
+        let skew_ms = wall_ms.abs_diff(vector.seq);
         let standing = OriginState::standing(self.origins.get(&vector.origin), |held| {
             held.underlay == vector.underlay && held.links == vector.links
         });
-        let admission = Admission::of(vector.seq, behind_ms, self.max_age.as_millis(), standing);
-        if admission == Admission::TooOld && self.should_report_skew(now) {
+        let admission = Admission::of(vector.seq, skew_ms, self.max_age.as_millis(), standing);
+        if admission == Admission::Skewed && self.should_report_skew(now) {
             tracing::warn!(
                 origin = %vector.origin.fmt_short(),
-                skew_secs = behind_ms / 1000,
+                skew_secs = skew_ms / 1000,
                 max_age_secs = self.max_age.as_secs(),
-                "link-state refused: the sender's clock is behind ours by more than \
-                 the max age (or ours is ahead), so it is no hop and no destination \
-                 until the clocks agree"
+                "link-state refused: the sender's clock is behind ours or ahead of it by \
+                 more than the max age, so it is no hop and no destination until the \
+                 clocks agree"
             );
         }
         if !admission.is_taken() {
@@ -262,15 +262,11 @@ impl Topology {
     /// Drop an origin's advertised links (e.g. when the peer leaves the mesh) and
     /// remember its highest `seq`. Returns whether anything was removed.
     pub fn remove(&mut self, origin: AppId) -> bool {
-        self.remove_at(origin, Instant::now())
+        self.remove_at(origin)
     }
 
-    fn remove_at(&mut self, origin: AppId, now: Instant) -> bool {
-        let Some(gone) = self
-            .origins
-            .get(&origin)
-            .and_then(|state| state.removed(now))
-        else {
+    fn remove_at(&mut self, origin: AppId) -> bool {
+        let Some(gone) = self.origins.get(&origin).and_then(OriginState::removed) else {
             return false;
         };
         self.generation += 1;
@@ -282,21 +278,23 @@ impl Topology {
     /// before `now`: the peer crashed, or left without a word, and its edges must
     /// not stay in the graph. Also forgets tombstones older than the max age.
     /// Returns how many vectors were dropped.
-    pub fn expire_older_than(&mut self, now: Instant) -> usize {
+    pub fn expire_older_than(&mut self, now: Instant, wall_ms: u64) -> usize {
         let max_age = self.max_age;
         let mut expired = 0;
         let mut forgotten: Vec<AppId> = Vec::new();
         let mut removed: Vec<AppId> = Vec::new();
         for (origin, state) in &self.origins {
-            let age = now.saturating_duration_since(*state.since());
-            match state.expiry(age, max_age) {
+            let age = state
+                .received()
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(*at));
+            match state.expiry(age, wall_ms, max_age) {
                 Expiry::Keep => {}
                 Expiry::Remove => removed.push(*origin),
                 Expiry::Forget => forgotten.push(*origin),
             }
         }
         for origin in &removed {
-            self.remove_at(*origin, now);
+            self.remove_at(*origin);
             expired += 1;
         }
         for origin in &forgotten {
@@ -578,7 +576,7 @@ mod tests {
         assert!(!store.remove(na), "nothing left to remove");
         let after_second_remove = store.generation();
         assert_eq!(
-            store.expire_older_than(start + secs(46)),
+            store.expire_older_than(start + secs(46), 53_000),
             1,
             "the vector of nb expires"
         );
@@ -678,7 +676,11 @@ mod tests {
             store.ingest_at(vector(na, 41_000, &[(nb, 1)]), start + secs(40), 41_000),
             "a newer vector is accepted after the stale ones"
         );
-        assert_eq!(store.expire_older_than(later), 1, "one old vector expires");
+        assert_eq!(
+            store.expire_older_than(later, 47_000),
+            1,
+            "one old vector expires"
+        );
         assert!(
             store
                 .view(na)
@@ -709,7 +711,7 @@ mod tests {
             "same seq is not fresh"
         );
         assert_eq!(
-            store.expire_older_than(start + secs(46)),
+            store.expire_older_than(start + secs(46), 53_000),
             1,
             "a copy of an old vector expires nothing new"
         );
@@ -728,7 +730,7 @@ mod tests {
             "an expired vector is accepted again when it returns"
         );
         assert_eq!(
-            store.expire_older_than(start + secs(46)),
+            store.expire_older_than(start + secs(46), 53_000),
             1,
             "the returned vector expires nothing at the first window"
         );
@@ -738,9 +740,57 @@ mod tests {
         );
         // Tombstones are kept for one max age, then forgotten.
         assert_eq!(
-            store.expire_older_than(start + secs(92)),
+            store.expire_older_than(start + secs(92), 99_000),
             0,
             "the returned vector expires at the second window"
+        );
+    }
+
+    #[test]
+    fn a_vector_more_than_the_max_age_ahead_of_our_clock_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        ::habilis_network_test_tracing::expect_warn(
+            "habilis_network_iroh_multihop_transport::topology",
+            "or ahead of it by more than the max age",
+        );
+        let (na, nb) = (eid(1), eid(2));
+        let mut store = Topology::default();
+        let wall = 100_000;
+        assert!(
+            store.ingest_at(vector(na, wall + 45_000, &[(nb, 1)]), Instant::now(), wall),
+            "a vector exactly the max age ahead is inside it"
+        );
+        assert!(
+            !store.ingest_at(vector(nb, wall + 46_000, &[(na, 1)]), Instant::now(), wall),
+            "a vector 46 s ahead of our clock is refused: its removal could not be remembered for long enough"
+        );
+    }
+
+    /// The clock of a peer that runs ahead of ours stamps its last vector with a `seq` that the wall clock has not
+    /// reached. The memory of its removal must last until the wall clock passes that `seq` by the max age, or any
+    /// holder of the vector can replay it, and the peer that left is back in the graph.
+    #[test]
+    fn a_vector_of_a_peer_with_a_fast_clock_does_not_come_back_after_it_left() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb) = (eid(1), eid(2));
+        let start = Instant::now();
+        let mut store = Topology::default();
+        let wall_at_start = 100_000;
+        let ahead = vector(nb, wall_at_start + 40_000, &[(na, 1)]);
+        assert!(
+            store.ingest_at(ahead.clone(), start, wall_at_start),
+            "a vector 40 s ahead of our clock is inside the max age"
+        );
+        assert!(store.remove_at(nb), "the peer leaves");
+        assert_eq!(
+            store.expire_older_than(start + secs(47), 147_000),
+            0,
+            "the memory of the removal is forgotten one max age after it"
+        );
+
+        assert!(
+            !store.ingest_at(ahead, start + secs(47), wall_at_start + 47_000),
+            "the last vector of the peer that left came back, 7 s after the wall clock reached its seq"
         );
     }
 
@@ -777,7 +827,7 @@ mod tests {
             "a node whose vector expired is accepted with its next vector"
         );
         assert_eq!(
-            store.expire_older_than(start + secs(46)),
+            store.expire_older_than(start + secs(46), 47_000),
             1,
             "the expired vector is counted once"
         );
