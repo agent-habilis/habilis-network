@@ -10,7 +10,7 @@ use std::{fs, str};
 use super::{LockedMesh, LookupOpts, MeshConfig, MeshName, RelayChoice, TransportPolicy};
 use crate::crypto::{Password, Seed};
 use crate::meshes::Mesh;
-use iroh_base::RelayUrl;
+use iroh_base::{RelayUrl, SecretKey};
 
 /// A fixture file and the id that it holds.
 struct Row {
@@ -109,15 +109,15 @@ const ROWS: &[Row] = &[
     Row {
         file: "mesh-id-v2-invite-only.txt",
         text: include_str!("../../wire-vectors/mesh-id-v2-invite-only.txt"),
-        // An invite-only id carries the public key of the issuer. The mesh is built whole: the issuer of a real
-        // mesh is drawn at random, and the id is the same bytes for any key.
+        // An invite-only id carries the public key of the issuer: here the key of the secret `[9; 32]`, which signs the
+        // invites of the fixtures. The mesh is built whole, as the issuer of a real mesh is drawn at random.
         value: || LockedMesh {
             name: name(),
             seed: seed(),
             config: MeshConfig::new(
                 LookupOpts::public_preset(),
                 None,
-                Some([9; 32]),
+                Some(*SecretKey::from_bytes(&[9; 32]).public().as_bytes()),
                 TransportPolicy::default(),
             ),
         },
