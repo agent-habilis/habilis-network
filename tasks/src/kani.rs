@@ -28,9 +28,13 @@ const PROOF_CRATES: &[&str] = &[
     "habilis-network-chunks",
     "habilis-network-netplay",
     "habilis-network-ffi",
+    "habilis-network-iroh-webrtc-transport",
     "habilis-network-stream",
     "habilis-network-doc",
 ];
+
+/// The features that a proof crate needs, as `(crate, feature)`: its proofs sit behind them.
+const PROOF_FEATURES: &[(&str, &str)] = &[("habilis-network-iroh-webrtc-transport", "native")];
 
 /// How to get `cargo kani`, printed when the subcommand is missing.
 const INSTALL: &str = "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup";
@@ -51,9 +55,16 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
     {
         return Err(format!("cargo kani is not installed; run: {INSTALL}").into());
     }
-    let packages: Vec<&str> = crates.iter().flat_map(|name| ["-p", name]).collect();
     output::status("Proving", &crates.join(", "));
-    let (output, status) = stream_kani(sh, &packages, extra)?;
+    let mut output = String::new();
+    let mut failed = None;
+    for call in kani_calls(&crates) {
+        let (text, status) = stream_kani(sh, &call, extra)?;
+        output.push_str(&text);
+        if !status.success() && failed.is_none() {
+            failed = Some(status);
+        }
+    }
     let vacuous = VacuousCover::in_output(&output);
     for cover in &vacuous {
         output::failure(
@@ -64,7 +75,7 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
             ),
         );
     }
-    if !status.success() {
+    if let Some(status) = failed {
         return Err(format!(
             "cargo kani failed: {status}; {} cover finding(s) above",
             vacuous.len()
@@ -85,7 +96,7 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
 /// the output even when a harness failed, so one run reports both.
 fn stream_kani(
     sh: &Shell,
-    packages: &[&str],
+    packages: &[String],
     extra: &[String],
 ) -> Result<(String, ExitStatus), Box<dyn error::Error>> {
     let mut child = Command::new("cargo")
@@ -123,6 +134,35 @@ fn parallel(extra: &[String]) -> &'static [&'static str] {
     }
 }
 
+/// The arguments of each `cargo kani` call for `crates`: one call for the crates that need no feature, so
+/// that their harnesses share a build, and one call for each crate with a feature, because `--features`
+/// reaches every package of a call.
+fn kani_calls(crates: &[&str]) -> Vec<Vec<String>> {
+    let (featured, plain): (Vec<&str>, Vec<&str>) = crates
+        .iter()
+        .partition(|name| PROOF_FEATURES.iter().any(|(featured, _)| featured == *name));
+    let mut calls: Vec<Vec<String>> = Vec::new();
+    if !plain.is_empty() {
+        calls.push(
+            plain
+                .iter()
+                .flat_map(|name| ["-p".to_owned(), (*name).to_owned()])
+                .collect(),
+        );
+    }
+    for (name, feature) in PROOF_FEATURES {
+        if featured.contains(name) {
+            calls.push(vec![
+                "-p".to_owned(),
+                (*name).to_owned(),
+                "--features".to_owned(),
+                (*feature).to_owned(),
+            ]);
+        }
+    }
+    calls
+}
+
 /// The proof crates that `packages` keeps: all of them when it names none.
 fn selected(packages: &[String]) -> Vec<&'static str> {
     PROOF_CRATES
@@ -138,7 +178,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{PROOF_CRATES, selected};
+    use super::{PROOF_CRATES, PROOF_FEATURES, kani_calls, selected};
     use crate::util::repo_root;
 
     /// Whether any `.rs` file under `dir` has a `#[cfg(kani)]` line.
@@ -235,6 +275,41 @@ mod tests {
     #[test]
     fn no_package_selects_every_proof_crate() {
         assert_eq!(selected(&[]), PROOF_CRATES);
+    }
+
+    #[test]
+    fn a_crate_whose_proofs_need_a_feature_gets_a_call_of_its_own() {
+        let calls = kani_calls(&[
+            "habilis-network-util",
+            "habilis-network-iroh-webrtc-transport",
+        ]);
+        assert_eq!(
+            calls,
+            [
+                vec!["-p", "habilis-network-util"],
+                vec![
+                    "-p",
+                    "habilis-network-iroh-webrtc-transport",
+                    "--features",
+                    "native"
+                ],
+            ]
+        );
+        assert_eq!(
+            kani_calls(&["habilis-network-util"]).len(),
+            1,
+            "no feature, one call"
+        );
+    }
+
+    #[test]
+    fn every_crate_with_a_feature_is_a_proof_crate() {
+        for (name, _) in PROOF_FEATURES {
+            assert!(
+                PROOF_CRATES.contains(name),
+                "{name} needs a feature but is not selected"
+            );
+        }
     }
 
     #[test]

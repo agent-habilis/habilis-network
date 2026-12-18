@@ -134,11 +134,21 @@ fn watch_connection_state(
                 let watched = watched.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     let since = now_ms();
-                    sleep_ms(DISCONNECT_GRACE_MS_I32).await;
-                    let after = watched.connection_state();
-                    let elapsed = now_ms() - since;
-                    if judge_state(phase_of(after), Some(elapsed)) == Verdict::Remove {
-                        evict_if_generation(&sessions, remote, generation, after, elapsed);
+                    // The state is re-read after each grace until it is `Keep` or `Remove`: a
+                    // timer that fires early leaves the session waiting, and nothing else would
+                    // look at it again, since `connectionstatechange` fires on a change only.
+                    loop {
+                        sleep_ms(DISCONNECT_GRACE_MS_I32).await;
+                        let after = watched.connection_state();
+                        let elapsed = now_ms() - since;
+                        match judge_state(phase_of(after), Some(elapsed)) {
+                            Verdict::Keep => return,
+                            Verdict::Remove => {
+                                evict_if_generation(&sessions, remote, generation, after, elapsed);
+                                return;
+                            }
+                            Verdict::Wait => {}
+                        }
                     }
                 });
             }

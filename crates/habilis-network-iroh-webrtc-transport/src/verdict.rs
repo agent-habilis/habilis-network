@@ -20,17 +20,23 @@ pub(crate) const DISCONNECT_GRACE_MS: f64 = 10_000.0;
 /// Judge one reading of the connection state.
 ///
 /// `disconnected_for_ms` is how long the connection has been `disconnected`
-/// at the time of the reading; `None` means it just happened.
+/// at the time of the reading; `None` means it just happened. A figure that is
+/// not a number is not evidence that the peer is still inside the grace, so it
+/// counts as the grace being up: the only way to wait is a figure below it.
 pub(crate) fn judge_state(phase: ConnectionPhase, disconnected_for_ms: Option<f64>) -> Verdict {
     match phase {
         ConnectionPhase::Healthy => Verdict::Keep,
         ConnectionPhase::Dead => Verdict::Remove,
         ConnectionPhase::Disconnected => match disconnected_for_ms {
-            Some(elapsed) if elapsed >= DISCONNECT_GRACE_MS => Verdict::Remove,
-            _ => Verdict::Wait,
+            Some(elapsed) if elapsed < DISCONNECT_GRACE_MS => Verdict::Wait,
+            Some(_) => Verdict::Remove,
+            None => Verdict::Wait,
         },
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -102,6 +108,17 @@ mod tests {
             ),
             Verdict::Remove,
             "a disconnect past the grace window with a sample is removed"
+        );
+    }
+
+    #[test]
+    fn a_reading_that_is_not_a_number_is_time_up_not_a_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert_eq!(
+            judge_state(ConnectionPhase::Disconnected, Some(f64::NAN)),
+            Verdict::Remove,
+            "an elapsed time that is not a number cannot show the peer is still inside the grace"
         );
     }
 }
