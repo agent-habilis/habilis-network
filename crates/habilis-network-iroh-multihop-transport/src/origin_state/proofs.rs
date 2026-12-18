@@ -27,7 +27,11 @@ fn a_vector_of_a_removed_origin_is_never_taken_again_after_its_memory_is_forgott
     };
     let gone = held.removed(kani::any()).expect("a held origin is removed");
     let max_age_ms = millis();
-    let wall_ms = millis();
+    // Two readings of the wall clock, as the node takes them: one when the sweep decides to forget the memory, and
+    // a later one when the vector comes. A wall clock that steps back between them is outside the proof (the memory
+    // is judged by the wall clock alone, and a step back after the forget can take a vector it refused before).
+    let forget_wall_ms = millis();
+    let wall_ms = kani::any_where(|reading: &u64| *reading >= forget_wall_ms && *reading < 1 << 10);
     let seq = millis();
     kani::assume(seq <= held_seq);
     let limits = Limits {
@@ -36,7 +40,11 @@ fn a_vector_of_a_removed_origin_is_never_taken_again_after_its_memory_is_forgott
     };
     let since_removal = Duration::from_millis(millis());
 
-    let expiry = gone.expiry(since_removal, wall_ms, Duration::from_millis(max_age_ms));
+    let expiry = gone.expiry(
+        since_removal,
+        forget_wall_ms,
+        Duration::from_millis(max_age_ms),
+    );
 
     let standing = if expiry == Expiry::Forget {
         State::standing(None, |_| false)
@@ -65,6 +73,10 @@ fn a_vector_of_a_removed_origin_is_never_taken_again_after_its_memory_is_forgott
     kani::cover!(
         wall_ms < held_seq,
         "an origin whose clock is ahead of the wall clock"
+    );
+    kani::cover!(
+        wall_ms > forget_wall_ms,
+        "the vector comes after the memory was judged"
     );
 }
 
