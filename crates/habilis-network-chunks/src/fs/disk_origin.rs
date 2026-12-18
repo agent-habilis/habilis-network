@@ -53,8 +53,10 @@ pub struct DiskOrigin {
     /// Load-bearing, and the reason this is not an ordinary content-addressed
     /// store: a peer asks for a chunk by address alone, with no file and no
     /// offset, so the source must be able to get from an address back to a
-    /// place on disk.
-    locations: Mutex<HashMap<ChunkHash, (Root, usize)>>,
+    /// place on disk. Each address lists every file that holds it, in the
+    /// order they were adopted, so a shared chunk still answers when the file
+    /// adopted first is forgotten or changed.
+    locations: Mutex<HashMap<ChunkHash, Vec<(Root, usize)>>>,
     binds: Mutex<HashMap<String, (u64, i64, Root)>>,
 }
 
@@ -120,10 +122,14 @@ impl DiskOrigin {
             let indexed_leaves: Enumerate<slice::Iter<'_, ChunkHash>> =
                 map.leaves().iter().enumerate();
             for (index, leaf) in indexed_leaves {
-                // First writer wins. Two files sharing a chunk both resolve to
-                // whichever was adopted first, and either answers correctly —
-                // the bytes are the same bytes, which is the whole point.
-                locations.entry(*leaf).or_insert((root, index));
+                // First writer answers first. Two files sharing a chunk both
+                // hold the address, and either answers correctly — the bytes
+                // are the same bytes, which is the whole point. A chunk that
+                // repeats in one file keeps its first place.
+                let holders = locations.entry(*leaf).or_default();
+                if !holders.iter().any(|(owner, _)| *owner == root) {
+                    holders.push((root, index));
+                }
             }
         }
         self.files
@@ -159,7 +165,10 @@ impl DiskOrigin {
         self.locations
             .lock()
             .map_err(|_| ChunkError::Poisoned("location"))?
-            .retain(|_, (owner, _)| *owner != root);
+            .retain(|_, holders| {
+                holders.retain(|(owner, _)| *owner != root);
+                !holders.is_empty()
+            });
         Ok(())
     }
 
@@ -195,17 +204,31 @@ impl DiskOrigin {
 
 impl DiskOrigin {
     fn get_now(&self, hash: ChunkHash) -> Result<Option<Vec<u8>>, ChunkError> {
-        use std::io::Seek as _;
-        let located = {
+        let holders: Vec<(Root, usize)> = {
             let locations = self
                 .locations
                 .lock()
                 .map_err(|_| ChunkError::Poisoned("location"))?;
-            locations.get(&hash).copied()
+            locations.get(&hash).cloned().unwrap_or_default()
         };
-        let Some((root, index)) = located else {
-            return Ok(None);
-        };
+        // The first file that still holds the bytes answers.
+        for (root, index) in holders {
+            if let Some(bytes) = self.read_held(root, index, hash)? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The bytes of chunk `index` of the file behind `root`, if that file still
+    /// matches the version we hashed and the bytes still hash to `hash`.
+    fn read_held(
+        &self,
+        root: Root,
+        index: usize,
+        hash: ChunkHash,
+    ) -> Result<Option<Vec<u8>>, ChunkError> {
+        use std::io::Seek as _;
         let Some(borrowed) = self.borrowed(root)? else {
             return Ok(None);
         };

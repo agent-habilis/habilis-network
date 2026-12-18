@@ -308,6 +308,74 @@ fn a_shared_chunk_answers_from_whichever_file_was_adopted_first() {
     });
 }
 
+/// A chunk that two files share is still served from the second file when the first is
+/// forgotten: the address was resolved to the first file only, and the forget dropped it.
+#[test]
+fn a_shared_chunk_is_served_from_the_other_file_after_a_forget() {
+    let dir = TempDir::new("shared-forget");
+    let shared = body(CHUNK_BYTES_USIZE, 10);
+    let mut first = shared.clone();
+    first.extend_from_slice(&body(CHUNK_BYTES_USIZE, 11));
+    let second = shared.clone();
+    let first_path = write(&dir, "first.bin", &first);
+    let second_path = write(&dir, "second.bin", &second);
+    let origin = DiskOrigin::new();
+
+    block_on(async {
+        let first_root = origin
+            .adopt(&describe(&first_path), &first_path)
+            .expect("adopt");
+        let second_root = origin
+            .adopt(&describe(&second_path), &second_path)
+            .expect("adopt");
+
+        origin.forget(first_root).expect("forget");
+
+        let served = origin.get(chunk_hash(&shared)).await.expect("get");
+        assert!(
+            served.as_deref() == Some(shared.as_slice()),
+            "the second file still holds the shared chunk (served: {:?} bytes)",
+            served.as_ref().map(Vec::len)
+        );
+        assert!(
+            origin.coverage(second_root).await.expect("cov").contains(0),
+            "and still reports it"
+        );
+    });
+}
+
+/// A chunk that two files share is still served from the second file when the first changes on
+/// disk: the first file no longer answers for its old addresses, and the second one does.
+#[test]
+fn a_shared_chunk_is_served_from_the_other_file_when_the_first_changes() {
+    let dir = TempDir::new("shared-change");
+    let shared = body(CHUNK_BYTES_USIZE, 12);
+    let mut first = shared.clone();
+    first.extend_from_slice(&body(CHUNK_BYTES_USIZE, 13));
+    let second = shared.clone();
+    let first_path = write(&dir, "first.bin", &first);
+    let second_path = write(&dir, "second.bin", &second);
+    let origin = DiskOrigin::new();
+
+    block_on(async {
+        origin
+            .adopt(&describe(&first_path), &first_path)
+            .expect("adopt");
+        origin
+            .adopt(&describe(&second_path), &second_path)
+            .expect("adopt");
+
+        write(&dir, "first.bin", &body(CHUNK_BYTES_USIZE, 14));
+
+        let served = origin.get(chunk_hash(&shared)).await.expect("get");
+        assert!(
+            served.as_deref() == Some(shared.as_slice()),
+            "the second file still holds the shared chunk (served: {:?} bytes)",
+            served.as_ref().map(Vec::len)
+        );
+    });
+}
+
 /// Forgetting a root drops its addresses too, so a stale reverse-index entry
 /// cannot keep pointing at a file that is no longer served.
 #[test]
