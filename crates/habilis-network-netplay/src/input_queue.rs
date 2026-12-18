@@ -216,6 +216,7 @@ impl<T: Config, const LEN: usize> InputQueue<T, LEN> {
             self.last_user_added_frame == Frame::NULL || frame == self.last_user_added_frame + 1,
             "inputs must be added in consecutive frame order"
         );
+        // The order is that of the frames offered, so a frame that is dropped below counts too.
         self.last_user_added_frame = frame;
         let target = self.advance_queue_head(frame);
         if target == Frame::NULL {

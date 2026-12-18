@@ -1,4 +1,5 @@
-//! Kani proofs of the rollback window.
+//! Kani proofs of the rollback window: a trace over the model of the ring in `saved_states`, not of
+//! `Sync::adjust_simulation`, which runs it with the rest of the session.
 
 use crate::frame::Frame;
 use crate::saved_states;

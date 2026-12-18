@@ -344,7 +344,9 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     /// wrong. Fulfil the returned requests in order.
     ///
     /// One call advances at most one frame, however far behind the session is: a catch-up is one
-    /// frame for each call, so call it once for each poll of the remote peers.
+    /// frame for each call, so call it once for each poll of the remote peers. The confirmed frame is
+    /// raised once for each poll, so a caller that runs several `advance_frame` for one poll to catch up,
+    /// with every input in, is held to `max_prediction + 1` frames for that poll.
     ///
     /// The local input is filed and sent the first time a frame is tried, before the prediction
     /// check: with a window of zero every peer waits for the others' input to a frame, and one that
