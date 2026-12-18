@@ -203,12 +203,20 @@ impl IdentityProof {
 /// # Panics
 /// If a string is longer than `u32::MAX` bytes: a nickname and a mesh id are far below it.
 fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: u64) -> Vec<u8> {
-    let mut bytes = b"habilis-mesh/identity-proof/v2".to_vec();
+    claim_bytes(session, nickname.as_bytes(), mesh.as_bytes(), run)
+}
+
+/// [`proof_bytes`] on the bytes of the two strings.
+fn claim_bytes(session: &AuthorKey, nickname: &[u8], mesh: &[u8], run: u64) -> Vec<u8> {
+    const LABEL: &[u8] = b"habilis-mesh/identity-proof/v2";
+    let capacity = LABEL.len() + 32 + 4 + nickname.len() + 4 + mesh.len() + 8;
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(LABEL);
     bytes.extend_from_slice(session.as_bytes());
     for text in [nickname, mesh] {
         let length = u32::try_from(text.len()).expect("a nickname and a mesh id are short");
         bytes.extend_from_slice(&length.to_be_bytes());
-        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(text);
     }
     bytes.extend_from_slice(&run.to_be_bytes());
     bytes
@@ -369,6 +377,11 @@ pub fn write_hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Resul
 /// The 32 bytes of a 64-character lowercase hex string, the one spelling the wire carries for a
 /// key or a hash. `None` for any other length, an uppercase digit, or a non-hex character.
 pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
+    decode_lower_hex_bytes(hex.as_bytes())
+}
+
+/// [`decode_lower_hex_32`] on the bytes of the text.
+fn decode_lower_hex_bytes(hex: &[u8]) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
     }
@@ -378,7 +391,8 @@ pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut bytes = [0u8; 32];
-    for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    let (pairs, _): (&[[u8; 2]], &[u8]) = hex.as_chunks();
+    for (byte, pair) in bytes.iter_mut().zip(pairs) {
         *byte = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Some(bytes)
@@ -388,7 +402,8 @@ pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
 pub(crate) fn encode_lower_hex_32(bytes: &[u8; 32]) -> [u8; 64] {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = [0u8; 64];
-    for (pair, byte) in text.chunks_exact_mut(2).zip(bytes) {
+    let (pairs, _): (&mut [[u8; 2]], &mut [u8]) = text.as_chunks_mut();
+    for (pair, byte) in pairs.iter_mut().zip(bytes) {
         pair[0] = DIGITS[usize::from(byte >> 4)];
         pair[1] = DIGITS[usize::from(byte & 0x0f)];
     }
@@ -432,8 +447,9 @@ fn parse_hex(hex: &str) -> Result<Vec<u8>> {
     if !bytes.len().is_multiple_of(2) {
         anyhow::bail!("hex string has odd length");
     }
-    bytes
-        .chunks_exact(2)
+    let (pairs, _): (&[[u8; 2]], &[u8]) = bytes.as_chunks();
+    pairs
+        .iter()
         .map(|pair| Ok((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
         .collect()
 }
@@ -447,6 +463,9 @@ fn hex_nibble(byte: u8) -> Result<u8> {
         _ => anyhow::bail!("invalid hex digit"),
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

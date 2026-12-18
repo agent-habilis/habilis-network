@@ -20,9 +20,7 @@ use iroh_gossip as net;
 use n0_future::time;
 #[cfg(feature = "host")]
 use serde::de;
-#[cfg(feature = "host")]
-use std::fs::File;
-use std::{future, path, process};
+use std::{future, mem, path, process};
 pub(super) mod ctx_parts;
 mod event_loop_error;
 pub(super) mod tick_gap;
@@ -30,6 +28,9 @@ pub(super) mod tick_gap;
 use iroh::EndpointId;
 #[cfg(feature = "multihop")]
 use std::collections::{BTreeSet, HashSet};
+
+#[cfg(feature = "multihop")]
+use habilis_network_iroh_multihop_transport::{AppId, CostRefresh};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +47,7 @@ use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
 use crate::util::clock::{Instant, millis_saturating};
+use crate::util::jitter::Spread;
 // The timer-driver clock, distinct from `clock::Instant` off wasm32 (there it is
 // `tokio::time::Instant`). Aliased rather than path-qualified, matching
 // `daemon::state` / `daemon::app`.
@@ -58,15 +60,19 @@ use n0_future::time::Instant as TokioInstant;
 use crate::{beacon, gossip, lifecycle};
 
 use super::app::NodeDriver;
+use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::cohost_arm::{
-    CohostArm, apply_bind_outcome, apply_holder_answer_with_bind, arm_holder_probe,
-    claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
+    CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
+    arm_holder_probe, claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
     offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
     start_holder_probe_if_due, verdict_after_known_holders,
 };
 use super::config::{
-    CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RuntimeConfig, TransportSet,
+    CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RendezvousConfig, RuntimeConfig,
+    TransportSet,
 };
+#[cfg(feature = "host")]
+use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
 use super::heal::{
     GossipLink, ResubscribeEnv, apply_rung_change, relink_after_lag, resubscribe_tick, run_heal,
@@ -125,6 +131,19 @@ pub async fn run<Driver: NodeDriver>(
         .map_err(EventLoopError::internal)
 }
 
+/// The overheads of this session, each a probe of a real frame, and the page overhead of the longest nickname.
+fn frame_overheads(mesh: &MeshId, author: &Nickname) -> FrameOverheads {
+    // Thirty-two scalars of four UTF-8 bytes each: the longest that a nickname can be on the wire.
+    let longest = Nickname::try_new(&"😀".repeat(32))
+        .expect("thirty-two emoji are a valid nickname: thirty-two scalars, none forbidden");
+    FrameOverheads {
+        state: habilis_network_doc::frame_overhead(Channel::State, mesh, author),
+        meta: habilis_network_doc::frame_overhead(Channel::Meta, mesh, author),
+        page: habilis_network_doc::page_frame_overhead(mesh, author),
+        worst_page: habilis_network_doc::page_frame_overhead(mesh, &longest),
+    }
+}
+
 async fn run_checked<Driver: NodeDriver>(
     config: EventLoopConfig,
     app: Driver,
@@ -135,7 +154,7 @@ async fn run_checked<Driver: NodeDriver>(
         mut mesh,
         transports,
         endpoints,
-        rendezvous,
+        mut rendezvous,
         mut runtime,
     } = config;
 
@@ -145,17 +164,19 @@ async fn run_checked<Driver: NodeDriver>(
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
-    let (named_path, owned, _daemon_lock) = claim_host(&mut runtime, &mesh, owned).await?;
-    let (quit_rx, _run_guard, owned) = take_quit_channel(&runtime, exit_on_quit, owned).await?;
+    let (named_path, owned, _daemon_lock) =
+        claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
+    let (quit_rx, _run_guard, owned) =
+        take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
     #[cfg(not(feature = "host"))]
-    let state_file = runtime.state_file;
-    let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
-        driver_channels(runtime.driver);
+    let state_file = runtime.state_file.take();
     let started = Instant::now();
     let leave_label = leave_label(&mesh);
-    let chunks = open_chunks(runtime.runtime_base.as_deref(), &mesh.mesh, &mesh.author)?;
+    let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
+    let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
+        driver_channels(runtime.driver);
     let mut state: EventLoopState = initial_state(
         mesh.keys.for_mesh(&mesh.mesh),
         MeshSecrets {
@@ -165,11 +186,7 @@ async fn run_checked<Driver: NodeDriver>(
         &transports,
         started,
         state_file,
-        FrameOverheads {
-            state: habilis_network_doc::frame_overhead(Channel::State, &mesh.mesh, &mesh.author),
-            meta: habilis_network_doc::frame_overhead(Channel::Meta, &mesh.mesh, &mesh.author),
-            page: habilis_network_doc::page_frame_overhead(&mesh.mesh, &mesh.author),
-        },
+        frame_overheads(&mesh.mesh, &mesh.author),
         chunks,
     );
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
@@ -385,14 +402,27 @@ async fn take_quit_channel(
     runtime: &RuntimeConfig,
     exit_on_quit: bool,
     owned: OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
 ) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard, OwnedEndpoints)> {
     match quit_channel(runtime, exit_on_quit) {
         Ok((quit_rx, run_guard)) => Ok((quit_rx, run_guard, owned)),
         Err(error) => {
-            owned.close().await;
+            tokio::join!(owned.close(), release_setup_probes(rendezvous));
             Err(error)
         }
     }
+}
+
+/// Stops the relay ladder walk and waits for the closes of the endpoints that read the busy rungs at setup, for a
+/// run that ends before its loop starts. The end of the loop does the same in `finish`, and the callers run it at
+/// the same time as the close of the owned endpoints, as `finish` does. Without it, a refused start hands those
+/// closes to tasks that nobody waits for: one that a runtime drop cuts off leaves its endpoint open, and iroh logs
+/// an ERROR for it.
+async fn release_setup_probes(rendezvous: &mut RendezvousConfig) {
+    if let Some(rung_probe) = rendezvous.rung_probe.take() {
+        rung_probe.stop_and_wait().await;
+    }
+    super::cohost_arm::wait_for_prober_closes(mem::take(&mut rendezvous.prober_closes)).await;
 }
 
 /// Whether the member key and the run counter stay at a clean end. A state file that the caller named, or an
@@ -405,20 +435,21 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
 
 /// What a host daemon claims before it creates a file: the lock of the one live daemon of this nickname on the mesh.
 /// The run holds it until it ends, after it removed its files. Gives the state file that the caller named, if any.
-/// A start that another daemon refuses closes the endpoint that setup bound for it, so that nothing is dropped without
-/// a close.
+/// A start that another daemon refuses closes the endpoint that setup bound for it, and the probes of setup, so that
+/// nothing is dropped without a close.
 #[cfg(feature = "host")]
 async fn claim_host(
     runtime: &mut RuntimeConfig,
     mesh: &MeshSpec,
     owned: OwnedEndpoints,
-) -> Result<(Option<path::PathBuf>, OwnedEndpoints, Option<File>)> {
+    rendezvous: &mut RendezvousConfig,
+) -> Result<(Option<path::PathBuf>, OwnedEndpoints, Option<DaemonLock>)> {
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
     let base = runtime.runtime_base.as_deref();
     match setup::hold_daemon_lock(base, &mesh.mesh, &mesh.author, named_path.as_deref()) {
         Ok(lock) => Ok((named_path, owned, lock)),
         Err(error) => {
-            owned.close().await;
+            tokio::join!(owned.close(), release_setup_probes(rendezvous));
             Err(error)
         }
     }
@@ -467,6 +498,23 @@ fn leave_label(mesh: &MeshSpec) -> String {
         || format!("#{}", mesh.name),
         |raw_topic| format!("topic {raw_topic}"),
     )
+}
+
+/// [`open_chunks`] for the run, which ends at once when the store cannot open: it closes the endpoints and the
+/// probes of setup first, as a refused start does, so that nothing is dropped without a close.
+async fn open_run_chunks(
+    runtime: &RuntimeConfig,
+    mesh: &MeshSpec,
+    owned: &OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
+) -> Result<MeshChunks> {
+    match open_chunks(runtime.runtime_base.as_deref(), &mesh.mesh, &mesh.author) {
+        Ok(chunks) => Ok(chunks),
+        Err(error) => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            Err(error)
+        }
+    }
 }
 
 /// The chunk store of this run: in the folder of the node under the runtime base, and in memory when there is no
@@ -774,20 +822,22 @@ fn linkstate_arm(state: &mut EventLoopState, context: &HandlerCtx<'_>) -> impl F
     future::ready(())
 }
 
-/// The edges that our link-vector advertises: one per gossip neighbour, and one per member
-/// whose underlay holds a live session with us (`held`), whether or not a gossip link to it is
-/// up. The relay watcher closes a gossip link on purpose, and a gossip dial that came before the
-/// session of its pair was refused, so a session that carries a route must not lose its edge
-/// with the link. A hop that the underlay holds stuck is still dropped by `link_vector`.
+/// The members at the other end of the edges that our link-vector advertises: one per gossip
+/// neighbour, and one per member whose underlay holds a live session with us (`held`), whether
+/// or not a gossip link to it is up. The relay watcher closes a gossip link on purpose, and a
+/// gossip dial that came before the session of its pair was refused, so a session that carries
+/// a route must not lose its edge with the link. A hop that the underlay holds stuck is no edge:
+/// the set that goes out, and the set that the next vector is compared with, both leave it out.
 #[cfg(feature = "multihop")]
-fn advertised_links(
+fn advertised_members(
     linked: &HashSet<EndpointId>,
     held: &[EndpointId],
-    cost: u32,
-) -> Vec<(EndpointId, u32)> {
+    stuck: &HashSet<EndpointId>,
+) -> Vec<EndpointId> {
     let mut members: BTreeSet<EndpointId> = linked.iter().copied().collect();
     members.extend(held.iter().copied());
-    members.into_iter().map(|member| (member, cost)).collect()
+    members.retain(|member| !stuck.contains(member));
+    members.into_iter().collect()
 }
 
 #[cfg(feature = "multihop")]
@@ -816,7 +866,7 @@ async fn advertise_links(
             return;
         }
     }
-    if !state.standing.contains(&Standing::Meshed) || state.multihop.is_none() {
+    if !state.overlay.is_meshed() || state.multihop.is_none() {
         return;
     }
     let handle = state.multihop.as_ref().expect("checked above");
@@ -830,19 +880,31 @@ async fn advertise_links(
         .as_ref()
         .map(|underlay| underlay_webrtc::held_members(state, underlay))
         .unwrap_or_default();
-    let links = advertised_links(&state.linked_endpoints, &held, handle.link_cost());
+    let stuck: HashSet<EndpointId> = handle.stuck_hops().map(AppId::get).collect();
+    let members = advertised_members(&state.linked_endpoints, &held, &stuck);
+    // The tick measures each link again; a vector between two ticks keeps the costs that went
+    // out, so that a measure that moves does not send a broadcast of its own.
+    let refresh = if only_if_changed {
+        CostRefresh::Keep
+    } else {
+        CostRefresh::Measure
+    };
+    let neighbors = members.into_iter().map(AppId::new);
+    let links: Vec<(EndpointId, u32)> = handle
+        .link_costs(neighbors, refresh)
+        .map(|(neighbor, cost)| (neighbor.get(), cost))
+        .collect();
     if only_if_changed && !advertised_changed(state.last_advertised.as_deref(), &links) {
+        return;
+    }
+    let now = TokioInstant::now();
+    if only_if_changed && !state.early_vector.admit(now) {
         return;
     }
     state.last_advertised = Some(links.clone());
     let edges: Vec<_> = links
         .iter()
-        .map(|&(id, cost)| {
-            (
-                habilis_network_iroh_multihop_transport::AppId::new(id),
-                cost,
-            )
-        })
+        .map(|&(id, cost)| (AppId::new(id), cost))
         .collect();
     let vector = handle.link_vector(edges);
     // Fold our own vector into our own routing table: gossip never loops a
@@ -857,6 +919,7 @@ async fn advertise_links(
         return;
     };
     state.idle.broadcasts += 1;
+    state.early_vector.sent(now);
     // The next tick's vector replaces this one, so nothing is kept of it.
     let vector_msg =
         protocol::Message::new_link_state(context.mesh, context.author, body).sign(&state.identity);
@@ -877,14 +940,54 @@ fn advertised_changed(last: Option<&[(EndpointId, u32)]>, links: &[(EndpointId, 
     last != Some(links)
 }
 
-/// [`linkstate_arm`] now, for a link that came up: the vector of this node is what lets a
-/// neighbor offer a session on the underlay and route over its edges, and the first tick is
-/// `LINKSTATE_INTERVAL` away. It sends only when the links are another set than the last
-/// vector had: a second link that comes up 100 ms after the first goes out at once, and a link
-/// that flaps back to the set that went out sends nothing.
+/// [`linkstate_arm`] now, for a change of the links: a link that came up (the vector of this
+/// node is what lets a neighbor offer a session on the underlay and route over its edges), a
+/// link that went, or a hop that became stuck (the others must stop routing over it). The next
+/// tick is up to `LINKSTATE_INTERVAL` away. It sends only when the links are another set than
+/// the last vector had, and at most one vector per `EARLY_VECTOR_GAP`: a change inside the gap
+/// is due at its end ([`linkstate_due`]), so a second link that comes up 100 ms after the first
+/// goes out within the gap, and a link that flaps back to the set that went out sends nothing.
 #[cfg(feature = "multihop")]
 pub(crate) async fn linkstate_now(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    if state.multihop.is_none() {
+        return;
+    }
     advertise_links(state, context, true).await;
+}
+
+/// A change of the links that [`linkstate_now`] held back is due: the vector goes out now if the
+/// links are still another set than the last vector had.
+#[cfg(feature = "multihop")]
+pub(crate) async fn linkstate_due(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    state.early_vector.take_due();
+    linkstate_now(state, context).await;
+}
+
+/// When a change of the links that [`linkstate_now`] held back is due. Only a node with a
+/// multihop handle sends vectors, so on any other node nothing is ever due.
+#[cfg(feature = "multihop")]
+fn linkstate_due_at(state: &EventLoopState) -> Option<TokioInstant> {
+    state.multihop.as_ref().and(state.early_vector.due())
+}
+
+/// Without the `multihop` feature no vector is ever due.
+#[cfg(not(feature = "multihop"))]
+fn linkstate_due_at(_state: &EventLoopState) -> Option<TokioInstant> {
+    None
+}
+
+/// Whether this node runs the multihop transport: the mesh policy has `multihop` and the node
+/// has a direct path. The link-state tick runs only then, so a node without it does not wake
+/// for a tick that has nothing to send.
+#[cfg(feature = "multihop")]
+fn multihop_on(state: &EventLoopState) -> bool {
+    state.multihop.is_some()
+}
+
+/// Without the `multihop` feature there is no multihop transport.
+#[cfg(not(feature = "multihop"))]
+fn multihop_on(_state: &EventLoopState) -> bool {
+    false
 }
 
 /// The sweep-tick arm: note the gap, then evict silent peers. The app's own
@@ -1239,10 +1342,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         underlay_webrtc::tick_now(&self.state);
     }
 
-    /// A round of the multihop underlay ended, offered or answered: an offer that its
-    /// answerer turned away, because our link vector had not reached it yet, is made again
-    /// now, and not at the alive tick. A session that the round attached is an edge of this
-    /// node: its vector goes out at once, and nothing goes out when the set did not change.
+    /// A round of the multihop underlay ended, offered or answered, or a session of the underlay
+    /// ended: an offer that its answerer turned away, because our link vector had not reached it
+    /// yet, is made again now, and not at the alive tick. A session that the round attached, or
+    /// that ended, changes the edges of this node: its vector goes out at once, and nothing goes
+    /// out when the set did not change.
     #[cfg(feature = "multihop")]
     async fn underlay_round_ended(&mut self) {
         underlay_webrtc::tick_now(&self.state);
@@ -1250,13 +1354,29 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         linkstate_now(&mut self.state, &context).await;
     }
 
-    /// The gate of the multihop underlay began to refuse a hop, or admitted one that it refused:
-    /// the best first hop to a pair on the relay can be another now, and waiting for the stuck
-    /// deadline and a link-state tick would cost 20 s or more.
+    /// The gate of the multihop underlay began to refuse a hop, made a refused hop stuck, or
+    /// admitted one that it refused: the best first hop to a pair on the relay can be another
+    /// now, and waiting for the stuck deadline and a link-state tick would cost 20 s or more.
     fn route_wake(&mut self) {
         self.state.idle.ext.other += 1;
         let context = self.parts.handler_ctx(&self.sender);
         route_wake_arm(&mut self.state, &context);
+    }
+
+    /// A hop that became stuck or was admitted again changes the links of this node, so the
+    /// vector goes out now, not at the next tick.
+    #[cfg(feature = "multihop")]
+    async fn gate_changed_links(&mut self) {
+        let context = self.parts.handler_ctx(&self.sender);
+        linkstate_now(&mut self.state, &context).await;
+    }
+
+    /// A change of the links that the pace of the early vectors held back is due.
+    #[cfg(feature = "multihop")]
+    async fn linkstate_due(&mut self) {
+        self.state.idle.linkstate += 1;
+        let context = self.parts.handler_ctx(&self.sender);
+        linkstate_due(&mut self.state, &context).await;
     }
 
     async fn lan_event(&mut self, event: lookup::LanEvent) {
@@ -1375,9 +1495,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         sweep_arm(&mut self.anchors, &mut self.state, self.parts.sink);
         let context = self.parts.handler_ctx(&self.sender);
         // The sweep is one more retry for a buffered broadcast that failed to send.
-        if self.state.standing.contains(&Standing::Meshed)
-            && !self.state.pending_outbound.is_empty()
-        {
+        if self.state.overlay.is_meshed() && !self.state.pending_outbound.is_empty() {
             gossip::flush_pending(&mut self.state, &context, "silence sweep").await;
         }
         // A `PeerInfo` that a member missed is repaired by no frame, only by the flood of its sender: send it again by period.
@@ -1563,7 +1681,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn probe_verdict(&mut self, found_rival: bool) {
         self.state.idle.ext.probe_verdict += 1;
         let found_rival = verdict_after_known_holders(found_rival, &self.state);
-        let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         self.state
             .probe_backoff
             .note_verdict(found_rival, Instant::now(), spread);
@@ -1573,12 +1691,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // second copy of the id. Two frees in a row (the next reclaim tick
         // re-probes) cut those odds; a genuinely dead beacon costs one
         // extra probe round. This reason is read, not measured.
-        if !found_rival
-            && !self
-                .state
-                .rendezvous_flags
-                .contains(&RendezvousFlag::ProbeReadFree)
+        let before = if self
+            .state
+            .rendezvous_flags
+            .contains(&RendezvousFlag::ProbeReadFree)
         {
+            Reading::Free
+        } else {
+            Reading::NoneKept
+        };
+        let probe = if found_rival {
+            Probe::FoundRival
+        } else {
+            Probe::ReadFree
+        };
+        let gate = ClaimGate::after(probe, before);
+        if gate.reading_after() == Reading::Free {
             self.state
                 .rendezvous_flags
                 .insert(RendezvousFlag::ProbeReadFree);
@@ -1586,7 +1714,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::ProbeReadFree);
-            if found_rival {
+            if gate == ClaimGate::StayPeer {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
                 note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
                 return;
@@ -1859,6 +1987,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     let slot_freed = state.webrtc_admission.slot_freed();
     let underlay_slot_freed = underlay_slot_freed_of(&state);
     let offers_due = offers_due_of(&state);
+    let underlay_session_ended = underlay_session_ended_of(&state);
     let route_wake = route_wake_of(&state);
 
     // The surfaced-events ring (`poll`/`fetch` history) lives app-side, fed by
@@ -1949,6 +2078,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         &slot_freed,
         &underlay_slot_freed,
         &offers_due,
+        &underlay_session_ended,
         &route_wake,
     )
     .await;
@@ -1963,6 +2093,7 @@ async fn run_loop<Driver: NodeDriver>(
     slot_freed: &Notify,
     underlay_slot_freed: &Notify,
     offers_due: &[Arc<Notify>; 2],
+    underlay_session_ended: &Notify,
     route_wake: &Notify,
 ) -> Result<bool> {
     use n0_future::StreamExt as _;
@@ -1996,7 +2127,22 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = offers_due[0].notified() => { lp.retry_offers(); },
             () = offers_due[1].notified() => { lp.retry_offers(); },
-            () = route_wake.notified() => { lp.route_wake(); },
+            () = underlay_session_ended.notified() => {
+                lp.state.idle.ext.other += 1;
+                #[cfg(feature = "multihop")]
+                lp.underlay_round_ended().await;
+            }
+            () = route_wake.notified() => {
+                // The vector first: a hop that was admitted again is back in our own table, so the
+                // pass over the pairs reads the table as it stands.
+                #[cfg(feature = "multihop")]
+                lp.gate_changed_links().await;
+                lp.route_wake();
+            }
+            () = sleep_until_opt(linkstate_due_at(&lp.state)) => {
+                #[cfg(feature = "multihop")]
+                lp.linkstate_due().await;
+            }
             lan_event = recv_opt(&mut lp.lan_contacts) => match lan_event {
                 None => { lp.lan_contacts = None; },
                 Some(event) => { lp.lan_event(event).await; },
@@ -2040,7 +2186,7 @@ async fn run_loop<Driver: NodeDriver>(
             _ = lp.intervals.reclaim.tick() => { lp.reclaim().await; },
             _ = lp.intervals.backfill.tick() => { lp.backfill().await; },
             _ = lp.intervals.state_refresh.tick() => { lp.state_refresh().await; },
-            _ = lp.intervals.linkstate.tick() => { lp.linkstate().await; },
+            _ = lp.intervals.linkstate.tick(), if multihop_on(&lp.state) => { lp.linkstate().await; },
             _ = recv_opt(&mut lp.external_quit_rx) => {
                 lp.external_quit().await;
                 break;
@@ -2182,16 +2328,36 @@ fn underlay_slot_freed_of(_state: &EventLoopState) -> Arc<Notify> {
     Arc::new(Notify::new())
 }
 
+/// The wake of the `WebRTC` sessions of the multihop underlay, which rings when one ends: a
+/// detach of ours, or a close of the far end. A member that a session held is an edge of this
+/// node, so its end sends the vector, as a session that attached does (`underlay_round_ended`).
+/// A browser has no UDP, so every edge of its own is such a session.
+#[cfg(feature = "multihop")]
+// the wake is the underlay registry's, which the loop and the sessions share
+fn underlay_session_ended_of(state: &EventLoopState) -> Arc<Notify> {
+    state.underlay_webrtc.as_ref().map_or_else(
+        // without an underlay, a fresh wake that nothing rings
+        || Arc::new(Notify::new()),
+        |underlay| underlay.handle.session_ended(),
+    )
+}
+
+/// Without the `multihop` feature there is no underlay: the wake never rings.
+#[cfg(not(feature = "multihop"))]
+// without an underlay, a fresh wake that nothing rings
+fn underlay_session_ended_of(_state: &EventLoopState) -> Arc<Notify> {
+    // without an underlay, a fresh wake that nothing rings
+    Arc::new(Notify::new())
+}
+
 /// Build and emit the `ping_report` for the elapsed round, then clear
 /// it. RTT is each pong's local arrival minus the probe broadcast time.
 fn finalize_ping_round(state: &mut EventLoopState, sink: &dyn NodeSink) {
     let Some(round) = state.ping_round.take() else {
         return;
     };
-    // (Live per-neighbour RTT/delivery telemetry once fed the link metric; the
-    // multihop transport currently advertises a flat link cost, so the ping round
-    // only produces the user-facing report below. Re-wiring telemetry into the
-    // multihop metric is a future enhancement.)
+    // The ping round only produces the user-facing report below: the multihop
+    // transport measures its own links (`MultihopHandle::link_costs`).
     let mut peers: Vec<(Nickname, u64)> = round
         .pongs
         .into_values()
@@ -2284,18 +2450,19 @@ async fn read_ladder_while_unmeshed(
     holds_beacon: bool,
     endpoint: &Endpoint,
 ) {
-    let meshed = state.standing.contains(&Standing::Meshed);
+    let meshed = state.overlay.is_meshed();
     let reclaim_open = state
         .reclaim_until
         .is_some_and(|deadline| Instant::now() < deadline);
-    if reads_ladder_while_unmeshed(
+    let facts = LadderFacts {
         cohost,
         meshed,
-        started,
-        params.bind_ports.len(),
+        wait: StartupWait::of(started),
+        ladder_len: params.bind_ports.len(),
         holds_beacon,
         reclaim_open,
-    ) {
+    };
+    if reads_ladder_while_unmeshed(facts) {
         beacon::read_ladder(params, endpoint, &state.address_book, &mut state.rungs).await;
     }
 }
@@ -2486,7 +2653,7 @@ mod tests {
         let silent = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("swift-cedar"), silent);
+        state.heard.insert(test_key("swift-cedar"), silent);
         state
     }
 
@@ -2635,7 +2802,8 @@ mod tests {
         lifecycle::heartbeat::confirm_suspend(&mut state, UnixSecs::now());
         lifecycle::heartbeat::tick_sweep(&mut state, &SilentSink);
 
-        let kept: Vec<&AuthorKey> = state.quiet_since.keys().collect();
+        let kept_keys: Vec<AuthorKey> = state.quiet_since.keys();
+        let kept: Vec<&AuthorKey> = kept_keys.iter().collect();
         assert!(
             state.quiet.is_empty() && kept.is_empty(),
             "a quiet peer survived 70 min of real silence: {kept:?}"
@@ -2692,7 +2860,8 @@ mod tests {
         super::sweep_arm(&mut anchors, &mut state, &SilentSink);
         let pending = state
             .clock_evidence
-            .suspend
+            .suspends
+            .pending
             .as_mut()
             .expect("the sweep noted the stretch");
         pending.at = pending
@@ -2829,12 +2998,12 @@ mod tests {
 
 #[cfg(all(test, feature = "host"))]
 mod route_wake_tests {
-    use crate::daemon::state::Standing;
+    use crate::daemon::state::Overlay;
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint::presets;
     use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 
-    use super::{linkstate_arm, route_wake_arm};
+    use super::{linkstate_arm, linkstate_due, linkstate_now, route_wake_arm};
     use crate::testing::{LaneNode, nick};
     use crate::transport::probe::{PathKind, nudge_climbing_pairs};
 
@@ -2863,7 +3032,7 @@ mod route_wake_tests {
         let mut state = node.state();
         let me = MultihopHandle::new(secret, underlay, config).expect("a handle");
         state.multihop = Some(me.clone());
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state
             .linked_endpoints
             .insert(SecretKey::generate().public());
@@ -2891,17 +3060,19 @@ mod route_wake_tests {
             .expect("bind an underlay")
     }
 
-    /// The cost on the links that a node advertises is the one of its handle, so that a browser
-    /// (a handle made with `for_browser`) costs more as a hop in the middle of a route.
+    /// The cost on the links that a node advertises starts at the floor of its handle, so that a
+    /// browser (a handle made with `for_browser`) costs more as a hop in the middle of a route.
     #[test]
     fn the_link_state_arm_advertises_the_link_cost_of_its_handle() {
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             2,
             async {
+                // The linked peer has no writer yet, so its link has no reading: the floor and the
+                // unknown part.
                 for (config, expected) in [
-                    (HandleConfig::default(), 10),
-                    (HandleConfig::for_browser(), 100),
+                    (HandleConfig::default(), 105),
+                    (HandleConfig::for_browser(), 10_105),
                 ] {
                     let secret = SecretKey::generate();
                     let underlay = loopback_underlay(&secret).await;
@@ -2911,6 +3082,77 @@ mod route_wake_tests {
                         "{config:?}"
                     );
                 }
+            },
+        );
+    }
+
+    /// A change of the links sends the vector at once; a change inside the gap is due at its end and
+    /// sends nothing before; a link that came and went inside the gap sends nothing at the end. A
+    /// node without a multihop handle sends nothing and has nothing due.
+    #[test]
+    fn a_change_of_the_links_is_paced_and_a_node_without_multihop_sends_nothing() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let node = LaneNode::start().await;
+                let context = node.context();
+                let mut state = node.state();
+                state.overlay = Overlay::Meshed;
+                let (first, second) = (
+                    SecretKey::generate().public(),
+                    SecretKey::generate().public(),
+                );
+                state.linked_endpoints.insert(first);
+                linkstate_now(&mut state, &context).await;
+                assert_eq!(
+                    state.last_advertised, None,
+                    "a node without a multihop handle sends no vector"
+                );
+                assert_eq!(state.early_vector.due(), None, "and has nothing due");
+
+                let secret = SecretKey::generate();
+                let me = MultihopHandle::new(
+                    &secret,
+                    loopback_underlay(&secret).await,
+                    HandleConfig::default(),
+                )
+                .expect("a handle");
+                state.multihop = Some(me.clone());
+                linkstate_now(&mut state, &context).await;
+                let sent: Vec<_> = state
+                    .last_advertised
+                    .iter()
+                    .flatten()
+                    .map(|(id, _)| *id)
+                    .collect();
+                assert_eq!(sent, vec![first], "the first change goes out at once");
+                assert_eq!(state.early_vector.due(), None, "nothing is due");
+
+                state.linked_endpoints.insert(second);
+                linkstate_now(&mut state, &context).await;
+                assert_eq!(
+                    state.last_advertised.as_ref().map(Vec::len),
+                    Some(1),
+                    "a change inside the gap does not go out"
+                );
+                assert!(
+                    state.early_vector.due().is_some(),
+                    "it is due at the end of the gap"
+                );
+
+                state.linked_endpoints.remove(&second);
+                linkstate_due(&mut state, &context).await;
+                assert_eq!(
+                    state.last_advertised.as_ref().map(Vec::len),
+                    Some(1),
+                    "a link that came and went inside the gap sends nothing"
+                );
+                assert_eq!(state.early_vector.due(), None, "nothing is due any more");
+
+                state.webrtc_admission.close();
+                me.close().await;
+                node.endpoint.close().await;
             },
         );
     }
@@ -2969,12 +3211,13 @@ mod route_wake_tests {
                     multihop_handle().await,
                     multihop_handle().await,
                 );
+                // every link is named by both of its ends
                 assert!(
-                    me.feed_topology(via.link_vector(vec![(dst.app_id(), 1)])),
+                    me.feed_topology(via.link_vector(vec![(dst.app_id(), 1), (me.app_id(), 1)])),
                     "the route through the third peer is fed to the topology"
                 );
                 assert!(
-                    me.feed_topology(dst.link_vector(vec![])),
+                    me.feed_topology(dst.link_vector(vec![(me.app_id(), 1), (via.app_id(), 1)])),
                     "the route through the third peer is fed to the topology"
                 );
                 assert!(
@@ -3028,10 +3271,15 @@ mod advertised_changed_tests {
 
     use iroh::{EndpointId, SecretKey};
 
-    use super::{advertised_changed, advertised_links};
+    use super::{advertised_changed, advertised_members};
 
     fn id(seed: u8) -> EndpointId {
         SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    /// The links to `members`, each at one cost.
+    fn with_cost(members: Vec<EndpointId>) -> Vec<(EndpointId, u32)> {
+        members.into_iter().map(|member| (member, 10)).collect()
     }
 
     #[test]
@@ -3062,8 +3310,8 @@ mod advertised_changed_tests {
     fn a_session_that_attached_is_a_new_set() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let before = advertised_links(&linked, &[], 10);
-        let after = advertised_links(&linked, &[id(2)], 10);
+        let before = with_cost(advertised_members(&linked, &[], &HashSet::new()));
+        let after = with_cost(advertised_members(&linked, &[id(2)], &HashSet::new()));
         assert!(
             advertised_changed(Some(&before), &after),
             "a session that attached is a new set"
@@ -3087,7 +3335,7 @@ mod advertised_changed_tests {
 }
 
 #[cfg(all(test, feature = "multihop"))]
-mod advertised_links_tests {
+mod advertised_members_tests {
     use std::collections::HashSet;
 
     use iroh::{EndpointId, SecretKey};
@@ -3096,9 +3344,9 @@ mod advertised_links_tests {
         SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    fn sorted(mut links: Vec<(EndpointId, u32)>) -> Vec<(EndpointId, u32)> {
-        links.sort_unstable();
-        links
+    fn sorted(mut members: Vec<EndpointId>) -> Vec<EndpointId> {
+        members.sort_unstable();
+        members
     }
 
     /// The route graph of every member is built from these links. A pair whose gossip dial
@@ -3109,10 +3357,10 @@ mod advertised_links_tests {
     fn a_member_with_a_held_session_and_no_gossip_link_is_an_edge() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let links = super::advertised_links(&linked, &[id(2)], 10);
+        let members = super::advertised_members(&linked, &[id(2)], &HashSet::new());
         assert_eq!(
-            sorted(links),
-            sorted(vec![(id(1), 10), (id(2), 10)]),
+            sorted(members),
+            sorted(vec![id(1), id(2)]),
             "a held session with no gossip link is an edge"
         );
     }
@@ -3121,23 +3369,42 @@ mod advertised_links_tests {
     fn a_member_that_is_linked_and_held_is_one_edge() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1)]);
-        let links = super::advertised_links(&linked, &[id(1)], 10);
-        assert_eq!(
-            links,
-            vec![(id(1), 10)],
-            "a linked and held member is one edge"
-        );
+        let members = super::advertised_members(&linked, &[id(1)], &HashSet::new());
+        assert_eq!(members, vec![id(1)], "a linked and held member is one edge");
     }
 
     #[test]
     fn with_no_held_session_the_edges_are_the_gossip_links() {
         let _guard = ::habilis_network_test_tracing::init();
         let linked = HashSet::from([id(1), id(2)]);
-        let links = super::advertised_links(&linked, &[], 100);
+        let members = super::advertised_members(&linked, &[], &HashSet::new());
         assert_eq!(
-            sorted(links),
-            sorted(vec![(id(1), 100), (id(2), 100)]),
+            sorted(members),
+            sorted(vec![id(1), id(2)]),
             "with no held session the edges are the gossip links"
+        );
+    }
+
+    /// A stuck hop is no edge, whether a gossip link or a held session names it: the set that the
+    /// next vector is compared with leaves it out too, so the step to stuck is a new set.
+    #[test]
+    fn a_stuck_hop_is_no_edge_and_its_step_to_stuck_is_a_new_set() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let linked = HashSet::from([id(1), id(2)]);
+        let held = [id(3)];
+        let before = super::advertised_members(&linked, &held, &HashSet::new());
+        let after = super::advertised_members(&linked, &held, &HashSet::from([id(2), id(3)]));
+        assert_eq!(
+            after,
+            vec![id(1)],
+            "the stuck gossip link and the stuck held session are no edge"
+        );
+        let cost = |members: Vec<EndpointId>| -> Vec<(EndpointId, u32)> {
+            members.into_iter().map(|member| (member, 10)).collect()
+        };
+        assert!(
+            super::advertised_changed(Some(&cost(before)), &cost(after)),
+            "the step to stuck is a new set, so an early vector goes out"
         );
     }
 }

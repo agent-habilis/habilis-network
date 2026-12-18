@@ -59,7 +59,9 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         state.pair_path_kind(member)
     });
     let wanted: Vec<EndpointId> = wanted_addrs.iter().map(|address| address.id).collect();
-    let kept = plan::kept_underlays(&neighbors, |member| state.pair_path_kind(member));
+    let kept = plan::kept_underlays(&neighbors, state.local_udp_transport, |member| {
+        state.pair_path_kind(member)
+    });
     let held: Vec<_> = underlay.handle.live_peer_ids().collect();
     let Plan { dial, detach } = plan(
         underlay.endpoint.id(),

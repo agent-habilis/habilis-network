@@ -13,7 +13,6 @@ mod data_channel_counters;
 mod inbound_packet;
 mod selected_pair_stats;
 mod session_counters;
-mod session_counts;
 
 use std::collections::HashMap;
 use std::io;
@@ -34,7 +33,7 @@ use web_sys::{MessageEvent, RtcDataChannel, RtcPeerConnection, RtcPeerConnection
 use super::jsep::{now_ms, sleep_ms};
 use crate::connection_phase::ConnectionPhase;
 use crate::registry::Registry;
-use crate::verdict::{DISCONNECT_GRACE_MS, Verdict, judge_state};
+use crate::verdict::{DISCONNECT_GRACE_MS, Verdict, WatchStep, judge_state, watch_step};
 
 pub use browser_hub_transport::BrowserHubTransport;
 pub use browser_rtc_transport::BrowserRtcTransport;
@@ -43,7 +42,6 @@ pub use data_channel_counters::DataChannelCounters;
 pub(crate) use inbound_packet::InboundPacket;
 pub use selected_pair_stats::SelectedPairStats;
 pub use session_counters::SessionCounters;
-pub use session_counts::SessionCounts;
 
 /// Stop queueing into the channel above this much buffered data.
 const BUFFER_CAP: u32 = 1 << 20;
@@ -134,11 +132,23 @@ fn watch_connection_state(
                 let watched = watched.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     let since = now_ms();
-                    sleep_ms(DISCONNECT_GRACE_MS_I32).await;
-                    let after = watched.connection_state();
-                    let elapsed = now_ms() - since;
-                    if judge_state(phase_of(after), Some(elapsed)) == Verdict::Remove {
-                        evict_if_generation(&sessions, remote, generation, after, elapsed);
+                    // The state is re-read after each grace until it is `Keep` or `Remove`: a
+                    // timer that fires early leaves the session waiting, and nothing else would
+                    // look at it again, since `connectionstatechange` fires on a change only. A timer that
+                    // fires early sleeps what is left of the grace, not a whole one.
+                    let mut wait = DISCONNECT_GRACE_MS_I32;
+                    loop {
+                        sleep_ms(wait).await;
+                        let after = watched.connection_state();
+                        let elapsed = now_ms() - since;
+                        match watch_step(phase_of(after), elapsed) {
+                            WatchStep::Keep => return,
+                            WatchStep::Remove => {
+                                evict_if_generation(&sessions, remote, generation, after, elapsed);
+                                return;
+                            }
+                            WatchStep::SleepAgain(rest) => wait = rest,
+                        }
                     }
                 });
             }

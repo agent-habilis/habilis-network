@@ -22,6 +22,7 @@ mod lan_event;
 mod lan_feed_tests;
 mod mdns_handle;
 mod nic;
+mod prefix;
 mod subnet_binds;
 
 mod endpoint;

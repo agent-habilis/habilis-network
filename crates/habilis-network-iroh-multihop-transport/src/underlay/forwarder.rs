@@ -13,7 +13,9 @@ use tokio::sync::mpsc;
 
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, MAX_CELL_HOPS};
+use crate::cell_fate::CellFate;
 use crate::destination::Destination;
+use crate::hop_budget::HopBudget;
 use crate::next_hop::NextHop;
 use crate::next_hop_cache::{CacheKey, NextHopCache};
 use crate::topology::Topology;
@@ -125,18 +127,18 @@ impl Forwarder {
     /// The generation of the refused set is read BEFORE the set. The pool changes the set under its lock and
     /// raises the generation after it, so a value can be kept under an older key than the set that it was made
     /// from, never under a newer one, and the next call then makes it again. Do not swap the two reads.
-    pub(crate) fn next_hop(&self, dst: AppId, from: Option<AppId>) -> NextHop {
+    pub(crate) fn next_hop(&self, dst: AppId, from: Option<AppId>, budget: HopBudget) -> NextHop {
         let topology = self.topology.read().expect("topology lock poisoned");
         let key = CacheKey {
             topology: topology.generation(),
             gate: self.pool.gate_generation(),
         };
         let mut cache = self.next_hops.lock().expect("next hop cache poisoned");
-        let kept: NextHop = cache.get_or_compute(key, dst, || {
+        let kept: NextHop = cache.get_or_compute(key, dst, budget, || {
             let (stuck, waiting) = self.pool.gate_sets();
             let stuck: HashSet<AppId> = stuck.into_iter().collect();
             let waiting: HashSet<AppId> = waiting.into_iter().collect();
-            topology.next_hop(self.self_app_id, dst, &stuck, &waiting)
+            topology.next_hop(self.self_app_id, dst, &stuck, &waiting, budget)
         });
         kept.unless_from(from)
     }
@@ -146,7 +148,7 @@ impl Forwarder {
         if dst == self.self_app_id {
             return Err(NotSent::ToSelf);
         }
-        let NextHop::Forward(neighbor) = self.next_hop(dst, None) else {
+        let NextHop::Forward(neighbor) = self.next_hop(dst, None, HopBudget::ORIGIN) else {
             self.no_next_hop.fetch_add(1, Ordering::Relaxed);
             return Err(NotSent::NoNextHop);
         };
@@ -194,6 +196,28 @@ impl Forwarder {
     /// The application ids of the hops stuck on the relay past the deadline.
     pub(crate) fn stuck_hops(&self) -> Vec<AppId> {
         self.pool.stuck_app_ids()
+    }
+
+    /// The measured part of the cost of the link to `app_id`, when a reading came less than
+    /// `max_age` ago.
+    pub(crate) fn measured_part(&self, app_id: AppId, max_age: Duration) -> Option<u32> {
+        self.pool.measured_part(app_id, max_age)
+    }
+
+    /// Drop the estimates whose last reading is `max_age` old or more.
+    pub(crate) fn prune_estimates(&self, max_age: Duration) {
+        self.pool.prune_estimates(max_age);
+    }
+
+    /// Forget what was measured on the link to `app_id`.
+    pub(crate) fn forget_estimate(&self, app_id: AppId) {
+        self.pool.forget_estimate(app_id);
+    }
+
+    /// Tests only: the link to `app_id` measured `rtt` and no loss, now.
+    #[cfg(test)]
+    pub(crate) fn set_rtt_for_test(&self, app_id: AppId, rtt: Duration) {
+        self.pool.set_rtt_for_test(app_id, rtt);
     }
 
     /// Woken when the gate starts to refuse a hop, and when it admits one that it
@@ -315,10 +339,19 @@ impl Forwarder {
             remote: Destination::new(cell.src).encode(),
             packet: cell.packet,
         };
-        if self.inbound.try_send(delivered).is_ok() {
-            self.delivered.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.note_drop("inbox of the local transport is full");
+        match self.inbound.try_send(delivered) {
+            Ok(()) => {
+                self.delivered.fetch_add(1, Ordering::Relaxed);
+            }
+            // The transport does not keep up: a fault a person can act on.
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.note_drop("inbox of the local transport is full");
+            }
+            // The transport is gone (the endpoint above it shut down) and a cell still arrived on the
+            // underlay: nothing will read it, and nothing is wrong.
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.note_normal_drop("the local transport is closed");
+            }
         }
     }
 
@@ -330,28 +363,31 @@ impl Forwarder {
     /// the forward protocol; the acceptor does not check membership. The work that a stranger can make is bounded
     /// by the limit of forwards, and by the drop of a cell that has no next hop.
     pub(crate) fn handle_cell(&self, cell: Cell, from: UnderlayId) {
-        if cell.hops_left > MAX_CELL_HOPS {
-            self.hop_limit.fetch_add(1, Ordering::Relaxed);
-            self.note_normal_drop("cell claims more forwards than the limit");
-            return;
-        }
-        if cell.dst == self.self_app_id {
-            self.deliver(cell);
-            return;
-        }
-        if cell.hops_left == 0 {
-            self.hop_limit.fetch_add(1, Ordering::Relaxed);
-            self.note_normal_drop("cell has no forward left");
-            return;
-        }
+        let hops_left = match CellFate::of(cell.hops_left, cell.dst == self.self_app_id) {
+            CellFate::OverLimit => {
+                self.hop_limit.fetch_add(1, Ordering::Relaxed);
+                self.note_normal_drop("cell claims more forwards than the limit");
+                return;
+            }
+            CellFate::Deliver => {
+                self.deliver(cell);
+                return;
+            }
+            CellFate::NoForwardLeft => {
+                self.hop_limit.fetch_add(1, Ordering::Relaxed);
+                self.note_normal_drop("cell has no forward left");
+                return;
+            }
+            CellFate::Relay { hops_left } => hops_left,
+        };
         let from_app = {
             let topology = self.topology.read().expect("topology lock poisoned");
             topology.app_id_of(from)
         };
-        match self.next_hop(cell.dst, from_app) {
+        match self.next_hop(cell.dst, from_app, HopBudget::relayed(cell.hops_left)) {
             NextHop::Forward(neighbor) => {
                 self.forwarded.fetch_add(1, Ordering::Relaxed);
-                self.enqueue(neighbor, cell.forwarded());
+                self.enqueue(neighbor, Cell { hops_left, ..cell });
             }
             NextHop::TurnedBack => {
                 self.turned_back.fetch_add(1, Ordering::Relaxed);

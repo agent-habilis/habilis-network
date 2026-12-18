@@ -8,7 +8,7 @@ use iroh::endpoint::presets::{Minimal, Preset};
 use iroh::endpoint::transports::{CustomEndpoint, CustomTransport};
 use iroh_base::CustomAddr;
 use n0_watcher::Watchable;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::driver;
 use super::inbound_packet::InboundPacket;
@@ -144,6 +144,15 @@ impl WebRtcTransport {
     /// The remote ids of every live session.
     pub fn live_peer_ids(&self) -> impl Iterator<Item = EndpointId> {
         self.registry.live_ids().into_iter()
+    }
+
+    /// A wake that rings each time a live session ends: a [`detach`](Self::detach), the
+    /// close of the far end, or a session whose driver stopped. A holder that builds on
+    /// [`live_peer_ids`](Self::live_peer_ids) reads it again then.
+    #[must_use]
+    // the registry and each holder that waits for a session end share the wake
+    pub fn session_ended(&self) -> Arc<Notify> {
+        self.registry.ended()
     }
 
     /// A builder preset that makes this the endpoint's *only* transport

@@ -1,5 +1,6 @@
 //! Re-grafting the peers that fell out of the view.
 
+use super::candidacy::{Candidacy, Hold, Holds, Pass, pick_in_first_group};
 use super::grafts;
 
 use iroh::EndpointId;
@@ -11,7 +12,7 @@ use crate::util::clock::Instant;
 
 use crate::{lookup, transport};
 /// Graft again the proven peers whose link went down about a second ago (see
-/// [`EventLoopState::plan_regraft_on_link_loss`]). The reclaim ticker calls this, because
+/// [`EventLoopState::on_link_loss`]). The reclaim ticker calls this, because
 /// the heal tick would leave the pair apart for 10 to 15 s.
 pub(crate) async fn regraft_due(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     for peer in state.take_regrafts_due(Instant::now()) {
@@ -45,27 +46,55 @@ pub(crate) fn next_fill(
     if state.linked_endpoints.len() >= max_connections {
         return None;
     }
-    let peer_addresses = state.member_addresses();
-    let candidates = peer_addresses.iter().filter(|address| {
-        address.id != rendezvous_id && !state.linked_endpoints.contains(&address.id)
-    });
-    let cooled = candidates.filter(|address| !state.relink_on_cooldown(address.id, now));
-    let mut free: Vec<&iroh::EndpointAddr> = cooled
-        .filter(|address| !state.graft_blocked(address.id, now))
-        .collect();
+    let mut free: Vec<iroh::EndpointAddr> = candidates_of(state, rendezvous_id, now, Pass::Fill);
     free.sort_unstable_by_key(|address| {
         (webrtc::lane_needs::needs_webrtc_lane(address), address.id)
     });
-    let first_group: usize = free.first().map_or(0, |first| {
-        free.iter()
-            .take_while(|address| {
-                webrtc::lane_needs::needs_webrtc_lane(address)
-                    == webrtc::lane_needs::needs_webrtc_lane(first)
-            })
-            .count()
+    let lanes: Vec<bool> = free
+        .iter()
+        .map(webrtc::lane_needs::needs_webrtc_lane)
+        .collect();
+    let index = pick_in_first_group(&lanes, pick)?;
+    free.into_iter().nth(index)
+}
+
+/// The facts that a pass reads of one known member.
+fn holds_of(
+    state: &EventLoopState,
+    address: &iroh::EndpointAddr,
+    rendezvous_id: EndpointId,
+    now: Instant,
+) -> Holds {
+    let direct = state.direct.get(&address.id);
+    let has_session = state
+        .webrtc
+        .as_ref()
+        .is_some_and(|handle| handle.has_session(&address.id));
+    // A pair that rides a lane and holds its session is not stuck: the session carries the proof.
+    let pending = direct == Some(&DirectState::Pending)
+        && !(webrtc::lane_needs::needs_webrtc_lane(address) && has_session);
+    Holds::holding([
+        (Hold::Rendezvous, address.id == rendezvous_id),
+        (Hold::Linked, state.linked_endpoints.contains(&address.id)),
+        (Hold::Pending, pending),
+        (Hold::Cooldown, state.relink_on_cooldown(address.id, now)),
+        (Hold::Blocked, state.graft_blocked(address.id, now)),
+        (Hold::NotDirect, direct != Some(&DirectState::Direct)),
+    ])
+}
+
+/// The known members that `pass` asks, in no order.
+fn candidates_of(
+    state: &EventLoopState,
+    rendezvous_id: EndpointId,
+    now: Instant,
+    pass: Pass,
+) -> Vec<iroh::EndpointAddr> {
+    let mut members: Vec<iroh::EndpointAddr> = state.member_addresses();
+    members.retain(|address| {
+        Candidacy::of(holds_of(state, address, rendezvous_id, now), pass) == Candidacy::Candidate
     });
-    free.get(pick.checked_rem(first_group)?)
-        .map(|address| (*address).clone())
+    members
 }
 
 /// The member that a reclaim tick asks for a link when this node lost every one: the member
@@ -80,7 +109,7 @@ pub(crate) fn isolated_candidate(
     pick: usize,
 ) -> Option<iroh::EndpointAddr> {
     if state.isolated_join_due(now) {
-        return join_pick(state, rendezvous_id, pick);
+        return join_pick(state, rendezvous_id, now, pick);
     }
     if !state.isolated_refill_due(now) {
         return None;
@@ -110,67 +139,30 @@ pub(crate) fn isolated_tick(
 fn join_pick(
     state: &EventLoopState,
     rendezvous_id: EndpointId,
+    now: Instant,
     pick: usize,
 ) -> Option<iroh::EndpointAddr> {
-    let mut members: Vec<iroh::EndpointAddr> = state
-        .member_addresses()
-        .into_iter()
-        .filter(|address| {
-            address.id != rendezvous_id
-                && !state.linked_endpoints.contains(&address.id)
-                && state.direct.get(&address.id) == Some(&DirectState::Direct)
-        })
-        .collect();
+    let mut members = candidates_of(state, rendezvous_id, now, Pass::Join);
     members.sort_unstable_by_key(|address| address.id);
     let index = pick.checked_rem(members.len())?;
-    members.get(index).cloned()
+    members.into_iter().nth(index)
 }
 
-/// Every filter of a fill or a retry pass that drops `address`, joined by `+`, or `candidate`
-/// when none does. The passes differ (the fill has no `pending` filter), so each flag that holds
-/// is named and the reader picks the filter of the pass that he reads.
-fn candidate_reason(
-    state: &EventLoopState,
-    address: &iroh::EndpointAddr,
-    rendezvous_id: EndpointId,
-    now: Instant,
-) -> String {
-    let flags: [(bool, &str); 5] = [
-        (address.id == rendezvous_id, "rendezvous"),
-        (state.linked_endpoints.contains(&address.id), "linked"),
-        (
-            state.direct.get(&address.id) == Some(&DirectState::Pending),
-            "pending",
-        ),
-        (state.relink_on_cooldown(address.id, now), "cooldown"),
-        (state.graft_blocked(address.id, now), "blocked"),
-    ];
-    let mut held: Vec<&str> = Vec::new();
-    for (holds, name) in flags {
-        if holds {
-            held.push(name);
-        }
-    }
-    if held.is_empty() {
-        "candidate".to_owned()
-    } else {
-        held.join("+")
-    }
-}
-
-/// The reason of each known member, as `short id=reason` words, for a debug line that names the
-/// filter that left a node with nobody to ask.
+/// The candidacy of each known member in `pass`, as `short id=reason` words, for a debug line that names
+/// the filter that left a node with nobody to ask. It is the rule of the pass, so the line says
+/// `candidate` exactly for the members that the pass asks.
 pub(crate) fn candidate_reasons(
     state: &EventLoopState,
     rendezvous_id: EndpointId,
     now: Instant,
+    pass: Pass,
 ) -> String {
     let words: Vec<String> = state
         .member_addresses()
         .iter()
         .map(|address| {
-            let reason = candidate_reason(state, address, rendezvous_id, now);
-            format!("{}={reason}", address.id.fmt_short())
+            let candidacy = Candidacy::of(holds_of(state, address, rendezvous_id, now), pass);
+            format!("{}={candidacy}", address.id.fmt_short())
         })
         .collect();
     words.join(" ")
@@ -194,7 +186,7 @@ pub(crate) async fn refill_isolated(state: &mut EventLoopState, context: &Handle
             tracing::debug!(
                 target: transport::LOG_TARGET,
                 local = %context.endpoint.id().fmt_short(),
-                members = %candidate_reasons(state, context.rendezvous_id, now),
+                members = %candidate_reasons(state, context.rendezvous_id, now, isolated_pass(state, now)),
                 "no link left: nobody to ask"
             );
         }
@@ -202,6 +194,15 @@ pub(crate) async fn refill_isolated(state: &mut EventLoopState, context: &Handle
     };
     tracing::info!(target: transport::LOG_TARGET, peer = %address.id, "no link left: asking another known peer");
     graft_one(state, context, address, now).await;
+}
+
+/// The pass that a reclaim tick of a node with no link runs: the starved `Join` when it is due, else the fill.
+fn isolated_pass(state: &EventLoopState, now: Instant) -> Pass {
+    if state.isolated_join_due(now) {
+        Pass::Join
+    } else {
+        Pass::Fill
+    }
 }
 
 /// Ask `addr` for a link now, and start its relink cooldown.
@@ -248,26 +249,7 @@ pub(crate) fn retry_candidates_at(
     if !distrust_links && state.linked_endpoints.len() >= max_connections {
         return Vec::new();
     }
-    let peer_addresses = state.member_addresses();
-    let candidates = peer_addresses.iter().filter(|address| {
-        address.id != rendezvous_id
-            && (distrust_links || !state.linked_endpoints.contains(&address.id))
-    });
-    let webrtc_session = |address: &iroh::EndpointAddr| {
-        state
-            .webrtc
-            .as_ref()
-            .is_some_and(|handle| handle.has_session(&address.id))
-    };
-    let direct_ok = candidates.filter(|address| {
-        state.direct.get(&address.id) != Some(&DirectState::Pending)
-            || (webrtc::lane_needs::needs_webrtc_lane(address) && webrtc_session(address))
-    });
-    let cooled = direct_ok.filter(|address| !state.relink_on_cooldown(address.id, now));
-    let mut peers: Vec<iroh::EndpointAddr> = cooled
-        .filter(|address| !state.graft_blocked(address.id, now))
-        .cloned()
-        .collect();
+    let mut peers = candidates_of(state, rendezvous_id, now, Pass::Retry { distrust_links });
     peers.sort_unstable_by_key(|address| address.id);
     peers
 }
@@ -283,12 +265,13 @@ mod tests {
 
     use super::{graft_one, isolated_tick, next_fill, retry_candidates_at};
     use crate::daemon::handler_ctx::HandlerCtx;
-    use crate::daemon::state::{DirectState, EventLoopState};
+    use crate::daemon::state::{DirectState, EventLoopState, JoinAsk};
     use crate::gossip::event::CountingSink;
     use crate::protocol::identity::Identity;
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{endpoint_id, fresh_state, nick, test_key};
     use crate::transport::MeshSender;
+    use crate::transport::probe::candidacy::Pass;
     use crate::transport::probe::graft_request::{GraftRequest, GraftTarget, graft_request};
     use crate::util::clock::Instant;
     use crate::util::tuning::{GRAFT_REFUSED_AFTER, RELINK_COOLDOWN, STARVED};
@@ -375,6 +358,30 @@ mod tests {
             next.map(|address| address.id),
             Some(endpoint_id(2)),
             "G - 1 peers leave a slot"
+        );
+    }
+
+    /// The debug line that names why a node has nobody to ask must agree with the fill pass: a member that
+    /// the fill picks reads as a candidate. The fill has no `pending` filter, so a member that is
+    /// `Pending` and free is picked, and the line did not say so.
+    #[test]
+    fn the_line_of_a_fill_names_a_pending_member_that_the_fill_picks_as_a_candidate() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = state_with_a_member_to_fill(3);
+        state.direct.insert(endpoint_id(2), DirectState::Pending);
+        let now = Instant::now();
+
+        let picked = next_fill(&state, MAX_CONNECTIONS, rendezvous(), now, 0);
+        let line = super::candidate_reasons(&state, rendezvous(), now, Pass::Fill);
+
+        assert_eq!(
+            picked.map(|address| address.id),
+            Some(endpoint_id(2)),
+            "precondition: the fill picks the pending member"
+        );
+        assert!(
+            line.ends_with("=candidate"),
+            "the line says {line:?} of a member that the fill picks"
         );
     }
 
@@ -537,7 +544,7 @@ mod tests {
 
             graft_one(&mut state, &context, address, now).await;
 
-            let fell_back = state.join_fallback_at.is_some();
+            let fell_back = state.join_ask != JoinAsk::Never;
             node.endpoint.close().await;
             assert!(
                 fell_back,
@@ -564,7 +571,7 @@ mod tests {
     /// The `Join` of a node that lost every link goes out within one reclaim tick of the end of the
     /// wait that reads its first request as refused, whatever the phase of the reclaim tick (400 ms)
     /// and of the heal tick (15 s), and whichever member the tick picks. The next `Join` waits for
-    /// `STARVED` (`join_fallback_at`, read by `starved_join_ready`), so the reclaim ticks that go
+    /// `STARVED` (`join_ask`, read by `starved_join_ready`), so the reclaim ticks that go
     /// on for 40 s after the `Join` send none.
     ///
     /// The run of 2026-11-24 asked first at 27:48.94 and asked with the `Join` at 28:16.34, 27.4 s

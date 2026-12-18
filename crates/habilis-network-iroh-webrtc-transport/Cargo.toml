@@ -40,7 +40,6 @@ default = []
 native = [
     "dep:str0m",
     "dep:str0m-aws-lc-rs",
-    "dep:tokio",
     "dep:if-addrs",
     "dep:rand",
     "dep:bytes",
@@ -73,6 +72,8 @@ bench = []
 test-hooks = ["habilis-network-iroh-transport-util/test-hooks"]
 
 [dependencies]
+# Checked float-to-integer conversions, so the watchdog's remaining wait needs no `as` cast.
+num-traits = "0.2"
 # ── protocol half: always compiled, wasm-clean ───────────────────────────
 # `iroh-base` rather than `iroh`: an endpoint id and a CustomAddr need no
 # endpoint, and this keeps the always-on surface buildable anywhere. The
@@ -83,6 +84,10 @@ iroh-base.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 tracing.workspace = true
+# The wake of `Registry` that rings when a live session ends, on both backends. The workspace
+# entry turns on only `sync`, `macros`, `time` and `rt`, which build for wasm32; the native
+# backend drives its sessions with the same entry.
+tokio.workspace = true
 
 # ── shared by both backends ──────────────────────────────────────────────
 # `unstable-custom-transports` gates the CustomTransport/CustomEndpoint/
@@ -100,7 +105,6 @@ n0-watcher = { workspace = true, optional = true }
 str0m = { version = "0.26", optional = true }
 # DTLS crypto provider for str0m (sans-io WebRTC has no built-in default).
 str0m-aws-lc-rs = { version = "0.7", optional = true }
-tokio = { workspace = true, optional = true }
 # Advertise a non-loopback host candidate when the ephemeral UDP socket binds
 # 0.0.0.0 (vanilla ICE: candidates ride inside the SDP).
 if-addrs = { version = "0.13", optional = true }
@@ -135,7 +139,6 @@ web-sys = { workspace = true, optional = true, features = [
 
 [dev-dependencies]
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
-num-traits = "0.2"
 tokio = { workspace = true, features = ["io-util"] }
 # Native only: `process` turns on `mio/net`, and `rt-multi-thread` and `io-std` are not on tokio's wasm list.
 # `process` and `io-std` drive the `session_cost` example's peer process over pipes.
@@ -143,7 +146,6 @@ tokio = { workspace = true, features = ["io-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-std"] }
 serde_json.workspace = true
 habilis-network-util = { path = "../habilis-network-util" }
-n0-error = "1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

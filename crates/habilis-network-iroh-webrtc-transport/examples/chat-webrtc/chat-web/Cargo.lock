@@ -930,14 +930,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.7.3"
+version = "0.8.5"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.7.3"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "futures",
@@ -948,7 +948,9 @@ dependencies = [
  "n0-future",
  "n0-watcher",
  "noq-udp",
+ "num-traits",
  "serde",
+ "tokio",
  "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",

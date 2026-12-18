@@ -24,8 +24,8 @@ resolver = "3"
 # released on separate cadences.
 [workspace.package]
 edition = "2024"
-rust-version = "1.93"
-version = "0.7.3"
+rust-version = "1.100"
+version = "0.8.5"
 
 # Deps shared by the crates here, pinned once so versions stay in lockstep.
 #
@@ -82,7 +82,7 @@ anstream = "1"
 # adds nothing to the build. Pinned 0.1 (the only line; 0.x is stable).
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "tracing-log"] }
-async-trait = "0.1.89"
+async-trait = "0.1.92"
 uuid = { version = "1", features = ["v4"] }
 # ── The iroh family: every one a direct git dep, and no patch table at all ───
 #
@@ -170,10 +170,9 @@ sha2 = "0.11"
 rand = "0.9"
 libc = "0.2"
 rustix = { version = "1.1", features = ["process", "param", "fs"] }
-# Shared dev-deps (unit + integration tests, benches).
+# Shared dev-deps (unit and integration tests).
 proptest = "1.6"
 insta = "1"
-divan = "0.1"
 
 # Note: there is NO `rust_2021_idioms` group. `rust_2018_idioms` is the only
 # idioms group and is still correct on edition 2021 (it bundles
@@ -183,6 +182,8 @@ divan = "0.1"
 [workspace.lints.rust]
 # Every public item carries a doc comment, so the rustdoc and the reader agree.
 missing_docs = "warn"
+# `cfg(kani)` gates the Kani proof modules; Kani sets it, cargo does not know it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 # A warning is a test failure: the output of a build and of a test stays clean.
 warnings = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }

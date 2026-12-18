@@ -144,6 +144,9 @@ impl BlobTicket {
         let secret = TicketSecret::from(secret_bytes);
         let flags = *payload.get(position).context("ticket missing flags")?;
         position += 1;
+        if flags & !(PASSWORD_BIT | RELAY_TRANSPORT_BIT) != 0 {
+            bail!("unsupported blob ticket flag bits: {flags:#04x}");
+        }
         let password = flags & PASSWORD_BIT != 0;
         let relay_transport = PayloadPath::from(flags & RELAY_TRANSPORT_BIT != 0);
         let hash_bytes: [u8; HASH_LEN] =

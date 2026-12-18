@@ -413,6 +413,42 @@ fn one_silent_report_is_not_a_window_of_silence_however_late_it_is_read() {
     );
 }
 
+/// A probe that cannot dial reports silence only once the probe time is over, as a real silent rung
+/// does. An unmeshed member reads the ladder on every report and asks a silent rung again, so an
+/// instant report made it ask in a loop: thousands of probes and re-grafts a second in a loopback
+/// round (habilis-network#94).
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+#[test]
+fn a_probe_that_cannot_dial_reports_silence_after_the_probe_time() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::RungWatch;
+
+        let params = public_params();
+        let node = SecretKey::generate().public();
+        beacon::set_blind_rung_probes(node, true);
+        let (reports, mut arrivals) = mpsc::unbounded_channel();
+        let mut rungs = RungWatch::new(reports);
+
+        let asked = Instant::now();
+        rungs.ask(&params, node, 4343, true);
+        let report = arrivals.recv().await.expect("the probe reports");
+        let took = Instant::now().saturating_duration_since(asked);
+        beacon::set_blind_rung_probes(node, false);
+        rungs.finish().await;
+
+        assert_eq!(
+            report.answer,
+            lookup::ProbeAnswer::NoAnswer,
+            "a blind probe reads silence"
+        );
+        assert!(
+            took >= tuning::RENDEZVOUS_PROBE,
+            "a probe that cannot dial reported silence after {took:?}, before the probe time of {:?}",
+            tuning::RENDEZVOUS_PROBE
+        );
+    });
+}
+
 /// A probe task that was given up can still report. Its report answers an ask that is over, and
 /// it must not end the wait for the probe that replaced it: the loop would walk on an answer
 /// that is older than the ask it waits for.
@@ -2730,7 +2766,9 @@ fn a_rival_probe_from_another_rung_finds_the_beacon() {
         )
         .await;
 
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
         peer.close().await;
         assert!(
             matches!(verdict, Ok(true)),
@@ -2779,7 +2817,9 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
         let old_closed = old.is_closed();
         let new_live = !new.is_closed();
         let moved = old.bound_sockets() != new.bound_sockets();
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
         peer.close().await;
         assert_eq!(result, Held::Claimed, "the claim again binds");
         assert!(old_closed, "the old endpoint closed");
@@ -2826,7 +2866,9 @@ fn a_beacon_names_the_member_that_serves_it() {
         })
         .await;
 
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
         prober.close().await;
         peer.close().await;
         assert_eq!(
@@ -2878,7 +2920,9 @@ fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
         .await;
         let took = started.elapsed();
 
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
         prober.close().await;
         peer.close().await;
         assert_eq!(
@@ -2953,7 +2997,9 @@ fn the_ask_names_who_serves_a_beacon_and_reads_silence_as_unknown() {
 
         let by_stranger = beacon_who::ask_who(&prober, address.clone(), stranger, budget).await;
         let by_member = beacon_who::ask_who(&prober, address, member, budget).await;
-        drop(beacon);
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
 
         // Nobody serves this id: the dial finds nothing in the budget.
         let nobody = SecretKey::generate().public();

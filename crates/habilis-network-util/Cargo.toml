@@ -30,7 +30,7 @@ test-fixtures = []
 # Naming it here rather than relying on another crate to turn it on: without it
 # `cargo check -p habilis-network-protocol` fails, and the workspace build only worked
 # because `habilis-network` happens to request the feature and cargo unifies.
-async-io = ["dep:tokio", "tokio/io-util"]
+async-io = ["dep:tokio", "tokio/io-util", "tokio/time"]
 
 [lints]
 workspace = true

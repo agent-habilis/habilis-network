@@ -1,5 +1,5 @@
 use super::{MeshChunks, MeshSecrets};
-use std::fs::File;
+use crate::daemon::key_lock::KeyLock;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ pub(crate) struct RunKeys {
     /// start reads the same member key. The lock is an OS lock on the descriptor: it goes when the
     /// process ends, so a crash frees the key. `None` where there is no member key to keep.
     // shared with every clone of the keys: the lock goes when the last one drops
-    pub(crate) key_lock: Option<Arc<File>>,
+    pub(crate) key_lock: Option<Arc<KeyLock>>,
     /// The state path that the member key and the run counter live under, as the setup resolved it:
     /// the explicit state file, or the default path of the mesh. A caller that binds the pair to an
     /// owner reads it, because the explicit state file alone names no pair under the default path.
@@ -71,6 +71,8 @@ pub(crate) struct FrameOverheads {
     pub(crate) state: usize,
     pub(crate) meta: usize,
     pub(crate) page: usize,
+    /// The rows of a digest page of the longest nickname: the fewest that any member of the mesh has.
+    pub(crate) worst_page: usize,
 }
 
 #[derive(Debug)]

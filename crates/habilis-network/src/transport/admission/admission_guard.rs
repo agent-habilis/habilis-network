@@ -2,7 +2,7 @@
 
 use iroh::EndpointId;
 
-use super::SignalAdmission;
+use super::{RoundEpoch, SignalAdmission};
 
 /// Holds a peer's negotiation slot for as long as the round runs.
 ///
@@ -14,12 +14,12 @@ use super::SignalAdmission;
 pub(crate) struct AdmissionGuard {
     pub(crate) admission: SignalAdmission,
     pub(crate) peer: EndpointId,
-    pub(crate) epoch: u64,
+    pub(crate) epoch: RoundEpoch,
 }
 
 impl AdmissionGuard {
     /// Which round of the peer this guard holds.
-    pub(crate) fn epoch(&self) -> u64 {
+    pub(crate) fn epoch(&self) -> RoundEpoch {
         self.epoch
     }
 }

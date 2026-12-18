@@ -35,7 +35,7 @@ const PASSWORD_BIT: u8 = 0b0000_0001;
 
 /// Domain-separation prefix on the issuer-signed bytes, so an invite signature
 /// can never be replayed as any other Ed25519 signature in the system.
-const SIG_DOMAIN: &[u8] = b"habilis-mesh/invite/v1";
+const SIG_DOMAIN: &[u8] = b"habilis-mesh/invite/v2";
 
 /// A decoded invite ticket. Parsing (`decode`) is structural only — verifying
 /// the issuer signature, checking expiry, and unwrapping the root all happen in
@@ -78,14 +78,52 @@ impl fmt::Debug for InviteTicket {
 }
 
 /// The exact bytes the issuer signs / a redeemer verifies: a domain tag, the
-/// published mesh hash, the plaintext root, and the expiry.
-fn signing_bytes(mesh_hash: &str, root: &SymmetricKey, expiry: UnixSecs) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(SIG_DOMAIN.len() + mesh_hash.len() + 32 + 8);
+/// published mesh hash, the plaintext root, the expiry, and the flags byte. The flags are signed so
+/// that a creator signature of a password-protected invite cannot carry a passwordless one. The
+/// mesh hash is the only field of variable length, and the rest has a fixed size, so no two
+/// different invites share signed bytes.
+fn signing_bytes(
+    mesh_hash: &str,
+    root: &SymmetricKey,
+    expiry: UnixSecs,
+    password: bool,
+) -> Vec<u8> {
+    signing_layout(
+        mesh_hash.as_bytes(),
+        root.as_bytes(),
+        expiry.to_le_bytes(),
+        flags_byte(password),
+    )
+}
+
+/// [`signing_bytes`] on plain bytes.
+fn signing_layout(mesh_hash: &[u8], root: &[u8; 32], expiry: [u8; 8], flags: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(SIG_DOMAIN.len() + mesh_hash.len() + 32 + 8 + 1);
     bytes.extend_from_slice(SIG_DOMAIN);
-    bytes.extend_from_slice(mesh_hash.as_bytes());
-    bytes.extend_from_slice(root.as_bytes());
-    bytes.extend_from_slice(&expiry.to_le_bytes());
+    bytes.extend_from_slice(mesh_hash);
+    bytes.extend_from_slice(root);
+    bytes.extend_from_slice(&expiry);
+    bytes.push(flags);
     bytes
+}
+
+/// Whether an invite with `expiry` is spent at `now`. No expiry ([`UnixSecs::ZERO`]) never is.
+fn is_expired(expiry: UnixSecs, now: UnixSecs) -> bool {
+    expiry != UnixSecs::ZERO && now >= expiry
+}
+
+/// The flags byte of an invite: bit 0 is the password flag.
+fn flags_byte(password: bool) -> u8 {
+    if password { PASSWORD_BIT } else { 0 }
+}
+
+/// The password flag of a flags byte. A bit that no flag owns is refused: the ticket would decode to
+/// a value that encodes to another byte.
+fn parse_flags(flags: u8) -> Result<bool, InviteError> {
+    if flags & !PASSWORD_BIT != 0 {
+        return Err(InviteError::Refused("unsupported invite flag bits"));
+    }
+    Ok(flags & PASSWORD_BIT != 0)
 }
 
 /// Mint an invite for `mesh`. `ttl` `None`/`Some(Duration::ZERO)` ⇒ no expiry,
@@ -130,14 +168,11 @@ pub fn mint(
     let expiry: UnixSecs = match ttl {
         None => UnixSecs::ZERO,
         Some(ttl) if ttl.is_zero() => UnixSecs::ZERO,
-        Some(ttl) => {
-            let whole_seconds = ttl
-                .as_secs()
-                .saturating_add(u64::from(ttl.subsec_nanos() > 0));
-            UnixSecs::now() + Duration::from_secs(whole_seconds)
-        }
+        // The first whole second at least `ttl` from now: an invite is never spent sooner than its ttl.
+        Some(ttl) => UnixSecs::deadline_after(ttl),
     };
-    let signature = issuer_secret.sign(&signing_bytes(&mesh_hash, root, expiry));
+    let signature =
+        issuer_secret.sign(&signing_bytes(&mesh_hash, root, expiry, password.is_some()));
     let root_field = match password {
         Some(password) => {
             let wrap_key = crypto::invite_wrap_key(password, mesh.wrap_salt());
@@ -169,7 +204,7 @@ impl InviteTicket {
         let mut payload =
             Vec::with_capacity(8 + 1 + 64 + 2 + hash_bytes.len() + self.root_field.len());
         payload.extend_from_slice(&self.expiry.to_le_bytes());
-        payload.push(if self.password { PASSWORD_BIT } else { 0 });
+        payload.push(flags_byte(self.password));
         payload.extend_from_slice(&self.signature);
         payload.extend_from_slice(&hash_len.to_le_bytes());
         payload.extend_from_slice(hash_bytes);
@@ -220,7 +255,7 @@ impl InviteTicket {
             .get(position)
             .ok_or(InviteError::Truncated("missing flags"))?;
         position += 1;
-        let password = flags & PASSWORD_BIT != 0;
+        let password = parse_flags(flags)?;
         let signature: [u8; 64] = take_array(payload, &mut position)
             .ok_or(InviteError::Truncated("missing signature"))?;
         let hash_len_bytes: [u8; 2] = take_array(payload, &mut position)
@@ -272,14 +307,14 @@ impl InviteTicket {
         let signature = Signature::from_bytes(&self.signature);
         if !identity::verify(
             &pubkey,
-            &signing_bytes(&self.mesh_hash, &root, self.expiry),
+            &signing_bytes(&self.mesh_hash, &root, self.expiry, self.password),
             &signature,
         ) {
             return Err(InviteError::Refused(
                 "invalid invite signature — not creator-minted, or tampered",
             ));
         }
-        if self.expiry != UnixSecs::ZERO && UnixSecs::now() >= self.expiry {
+        if is_expired(self.expiry, UnixSecs::now()) {
             return Err(InviteError::Refused("this invite has expired"));
         }
         Ok(locked.redeem_with(root))
@@ -318,8 +353,9 @@ impl InviteTicket {
     }
 }
 
-/// Read `N` bytes at `*pos` into a fixed array, advancing `*pos`. `None` if the
-/// slice is too short.
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -327,6 +363,7 @@ mod tests {
     use super::{InviteTicket, mint, signing_bytes};
     use crate::crypto::{Password, Seed};
     use crate::meshes::{Mesh, MeshConfig, MeshName};
+    use habilis_network_util::clock::SystemTime;
     use habilis_network_util::unix_secs::UnixSecs;
     use iroh_base::SecretKey;
 
@@ -346,6 +383,42 @@ mod tests {
         let old = base58check::encode(&framed);
         let error = InviteTicket::decode(&old).expect_err("a ticket of another version is refused");
         assert!(error.to_string().contains("upgrade"), "{error}");
+    }
+
+    /// The creator signed a password-protected invite. Whoever holds that invite and its password
+    /// knows the root, and must not be able to turn the signature into a passwordless invite that
+    /// others redeem without the password.
+    #[test]
+    fn a_password_protected_invite_cannot_be_downgraded_to_a_passwordless_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let protected = minted(&mesh, None, Some(&pw("secret")));
+        let root = mesh.invite_key().expect("an invite-only mesh has a root");
+        let downgraded = InviteTicket {
+            password: false,
+            root_field: root.as_bytes().to_vec(),
+            ..protected
+        };
+        assert!(
+            downgraded.redeem(None).is_err(),
+            "the creator signature of a protected invite carried a passwordless one"
+        );
+    }
+
+    /// A flags byte with a bit that no flag owns is refused: the ticket would decode to a value that
+    /// encodes to other bytes.
+    #[test]
+    fn a_ticket_with_an_unknown_flag_bit_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let mut framed = base58check::decode(&minted(&mesh, None, None).encode(), "invite ticket")
+            .expect("a minted ticket decodes");
+        framed[2 + 8] |= 0b0000_0010;
+        let forged = base58check::encode(&framed);
+        assert!(
+            InviteTicket::decode(&forged).is_err(),
+            "a flag bit that no flag owns was accepted"
+        );
     }
 
     /// A fresh invite-only mesh on the creator (holds the issuer key + root).
@@ -469,32 +542,41 @@ mod tests {
         );
     }
 
-    /// The expiry is a whole second. A ttl with a part of a second rounds up, so that a ttl
-    /// of one millisecond is no invite that is spent at once (`redeem` refuses `now >= expiry`).
+    /// The expiry is a whole second at least `ttl` after the mint, and less than a second more: the
+    /// end of the ttl rounds up, so a ttl of one millisecond is no invite that is spent at once, and an
+    /// invite minted late in a second keeps its whole ttl. A ttl of a second or more is redeemed at once.
     #[test]
-    fn a_sub_second_ttl_rounds_up_to_a_whole_second() {
+    fn the_expiry_is_the_first_whole_second_at_least_the_ttl_after_the_mint() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();
-        for (ttl, secs) in [
-            (Duration::from_millis(1), 1),
-            (Duration::from_millis(999), 1),
-            (Duration::from_secs(1), 1),
-            (Duration::from_millis(1_500), 2),
-            (Duration::from_mins(1) + Duration::from_nanos(1), 61),
+        let since_epoch = || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("after the epoch")
+        };
+        for ttl in [
+            Duration::from_millis(1),
+            Duration::from_millis(999),
+            Duration::from_secs(1),
+            Duration::from_millis(1_500),
+            Duration::from_mins(1) + Duration::from_nanos(1),
         ] {
-            let before = UnixSecs::now();
+            let before = since_epoch();
             let ticket = minted(&mesh, Some(ttl), None);
-            let after = UnixSecs::now();
-            assert!(
-                before + Duration::from_secs(secs) <= ticket.expiry
-                    && ticket.expiry <= after + Duration::from_secs(secs),
-                "ttl {ttl:?} must expire {secs} s from now, got {} (now {before}..{after})",
-                ticket.expiry
+            let after = since_epoch();
+            let expiry = Duration::from_secs(
+                u64::try_from(ticket.expiry.as_secs()).expect("after the epoch"),
             );
             assert!(
-                ticket.redeem(None).is_ok(),
-                "ttl {ttl:?} is not spent at once"
+                before + ttl <= expiry && expiry < after + ttl + Duration::from_secs(1),
+                "ttl {ttl:?}: the expiry {expiry:?} is not the first whole second at least the ttl after the mint ({before:?}..{after:?})"
             );
+            if ttl >= Duration::from_secs(1) {
+                assert!(
+                    ticket.redeem(None).is_ok(),
+                    "ttl {ttl:?} is not spent at once"
+                );
+            }
         }
     }
 
@@ -561,7 +643,7 @@ mod tests {
         let expiry = UnixSecs::now() + Duration::from_hours(1);
         let attacker = SecretKey::from_bytes(&[9u8; 32]);
         let signature = attacker
-            .sign(&signing_bytes(&hash, &root, expiry))
+            .sign(&signing_bytes(&hash, &root, expiry, false))
             .to_bytes();
         let forged: InviteTicket = InviteTicket {
             mesh_hash: hash,
@@ -620,7 +702,9 @@ mod tests {
             .issuer_secret()
             .expect("the fixture mesh is invite-only, so it has an issuer secret")
             .clone();
-        let signature = issuer.sign(&signing_bytes(&hash, &root, past)).to_bytes();
+        let signature = issuer
+            .sign(&signing_bytes(&hash, &root, past, false))
+            .to_bytes();
         let expired: InviteTicket = InviteTicket {
             mesh_hash: hash,
             expiry: past,

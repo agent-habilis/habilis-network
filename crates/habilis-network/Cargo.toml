@@ -125,13 +125,6 @@ bytes.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 uuid.workspace = true
-# The workspace entry turns iroh's default features off, because the browser
-# backend of the WebRTC transport cannot have them. The engine is the host peer
-# and wants them, so it names them: `metrics`, `portmapper` and
-# `fast-apple-datapath` are iroh's own defaults, and `unstable-net-report` is
-# what 1.0.0 gated `Endpoint::net_report()` behind — the capability probe in
-# `lookup::capability` reads the report directly.
-web-time.workspace = true
 n0-future.workspace = true
 # The multi-hop iroh custom transport: reach a peer with no direct path by
 # relaying its QUIC packets through intermediate peers. Registered on the
@@ -159,16 +152,11 @@ rand.workspace = true
 # block in the root manifest.
 iroh-mdns-address-lookup = { workspace = true, optional = true }
 iroh-mainline-address-lookup = { workspace = true, optional = true }
-# Argon2id password stretching for `--password` (mesh hash verifier + ticket
-# handshake tokens). default-features off: no `password-hash` string format —
-# we only need the raw `hash_password_into` KDF.
-argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 futures-util = "0.3"
-# End-to-end sealing of directed frames: a NaCl-style sealed box (ephemeral
-# X25519 ECDH → ChaCha20-Poly1305) so only the addressed recipient can read a
-# directed body. This crate holds the X25519 keys; the AEAD is in
-# `habilis-network-protocol`. The AEAD key is derived from the ECDH secret via
-# the in-tree `crypto::derive_secret` (SHA-256), so no HKDF dep.
+# The type of the seal key of a peer: `Identity::seal_public` (in
+# `habilis-network-protocol`, which seals directed frames) returns an
+# `x25519_dalek::PublicKey`, and this crate re-exports `x25519_dalek`. Pure Rust
+# (no `unsafe`, which the workspace denies).
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 # Best-effort wiping of retained secrets (the mesh password + derived channel
 # keys) on drop, so they don't linger in process memory / core dumps.
@@ -229,9 +217,7 @@ habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 # with no `iroh-test-utils`: a test must not reach the real relay and its DNS.
 iroh-relay = { workspace = true, features = ["server"] }
 proptest.workspace = true
-insta.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-divan.workspace = true
 # The local DHT that the test of the DHT lookup publishes to and resolves from, in place of the mainline network.
 # The same version as the one that `iroh-mainline-address-lookup` uses, so the graph holds one copy.
 n0-mainline = "=0.8.1"

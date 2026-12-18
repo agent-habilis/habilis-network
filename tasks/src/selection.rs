@@ -13,6 +13,8 @@ const ROOT_FILES: &[&str] = &[
     "rust-toolchain.toml",
     "clippy.toml",
     "rustfmt.toml",
+    // The workflow runs the jobs of every task: a change to it can break the Kani job as much as a crate can.
+    ".github/workflows/ci.yml",
 ];
 const ROOT_DIRS: &[&str] = &[".cargo/", "tasks/"];
 
@@ -175,6 +177,7 @@ mod tests {
             "clippy.toml",
             "rustfmt.toml",
             ".cargo/config.toml",
+            ".github/workflows/ci.yml",
         ] {
             let selection = Selection::of(&members(), &paths(&["crates/leaf/a.rs", root]));
             assert_eq!(selection, Selection::Workspace, "{root}");

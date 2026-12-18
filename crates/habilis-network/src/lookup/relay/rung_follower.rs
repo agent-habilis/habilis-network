@@ -1,3 +1,4 @@
+use std::ops::Add;
 use std::time::Duration;
 
 use iroh::RelayUrl;
@@ -5,37 +6,42 @@ use n0_future::time::Instant;
 
 use super::return_watch::ReturnWatch;
 use super::{HomingTimes, next_return_wait, rungs_below, rungs_to_walk, should_evict_rung};
+use crate::util::moment::Moment;
 
 /// The state of a member that follows its ladder, with no timer and no I/O. The driver
 /// (`follow_rung`) feeds it the events (a liveness read, a walk, a return round, a move) with the
 /// time of each, and does what it decides: walk now, move to a rung, start a return round, and read
 /// the liveness at a time.
 #[derive(Debug)]
-pub(super) struct RungFollower<'ladder> {
-    ladder: &'ladder [RelayUrl],
-    rung: RelayUrl,
+pub(super) struct RungFollower<'ladder, Rung = RelayUrl, Time = Instant> {
+    ladder: &'ladder [Rung],
+    rung: Rung,
     times: HomingTimes,
     fails: u32,
     /// The first walk of a rung that never connected does not probe it again: the probe would wait
     /// out its time. A later walk probes the whole ladder, because a net report under load can drop
     /// the preferred relay of a live rung, and the walk must be able to stay on it.
     skip_rung: bool,
-    next_read: Instant,
-    watch: ReturnWatch,
+    next_read: Time,
+    watch: ReturnWatch<Rung, Time>,
     return_wait: Duration,
-    next_round: Instant,
+    next_round: Time,
     round_runs: bool,
 }
 
-impl<'ladder> RungFollower<'ladder> {
+impl<'ladder, Rung, Time> RungFollower<'ladder, Rung, Time>
+where
+    Rung: Clone + PartialEq,
+    Time: Moment + Add<Duration, Output = Time>,
+{
     /// A follower on `rung` at `now`. A rung that did not connect in the probe time counts as
     /// dead at once, so the first call to [`Self::walk_due`] walks.
     pub(super) fn new(
-        ladder: &'ladder [RelayUrl],
-        rung: RelayUrl,
+        ladder: &'ladder [Rung],
+        rung: Rung,
         times: HomingTimes,
         connected: bool,
-        now: Instant,
+        now: Time,
     ) -> Self {
         Self {
             ladder,
@@ -56,18 +62,18 @@ impl<'ladder> RungFollower<'ladder> {
     }
 
     /// The rung that the member is on.
-    pub(super) fn rung(&self) -> &RelayUrl {
+    pub(super) fn rung(&self) -> &Rung {
         &self.rung
     }
 
     /// The time of the next liveness read.
-    pub(super) fn read_at(&self) -> Instant {
+    pub(super) fn read_at(&self) -> Time {
         self.next_read
     }
 
     /// The rungs to walk now, after enough failed reads. The driver stops the return round in
     /// flight first: a walk ends it.
-    pub(super) fn walk_due(&mut self) -> Option<Vec<RelayUrl>> {
+    pub(super) fn walk_due(&mut self) -> Option<Vec<Rung>> {
         if !should_evict_rung(self.fails) {
             return None;
         }
@@ -81,28 +87,32 @@ impl<'ladder> RungFollower<'ladder> {
     /// Note the rung that a walk picked at `now`. Returns the rung to move to, or `None` to stay:
     /// the walk found no rung, or found the same rung. The rung failed either way, so the waits of
     /// the lower rungs start over.
-    pub(super) fn walked(&mut self, selected: Option<RelayUrl>, now: Instant) -> Option<RelayUrl> {
+    pub(super) fn walked(&mut self, selected: Option<Rung>, now: Time) -> Option<Rung> {
         self.restart(now);
         selected.filter(|next| *next != self.rung)
     }
 
     /// Note a liveness read at `now`.
-    pub(super) fn read(&mut self, alive: bool, now: Instant) {
+    pub(super) fn read(&mut self, alive: bool, now: Time) {
         self.next_read = now + self.times.interval;
         self.fails = if alive { 0 } else { self.fails + 1 };
     }
 
     /// Note a failed probe of the rung at `now`: enough on its own for a walk.
-    pub(super) fn probe_failed(&mut self, now: Instant) {
+    pub(super) fn probe_failed(&mut self, now: Time) {
         self.next_read = now + self.times.interval;
         self.fails = super::RELAY_LIVENESS_FAILS_TO_EVICT;
     }
 
     /// The rungs of a return round to start at `now`: on a later rung whose last read was alive,
     /// with no round in flight, once the wait of the round ends.
-    pub(super) fn round_due(&mut self, now: Instant) -> Option<Vec<RelayUrl>> {
+    pub(super) fn round_due(&mut self, now: Time) -> Option<Vec<Rung>> {
         let below = rungs_below(self.ladder, &self.rung);
-        if self.fails > 0 || self.round_runs || below.is_empty() || now < self.next_round {
+        if self.fails > 0
+            || self.round_runs
+            || below.is_empty()
+            || self.next_round.since(now) > Duration::ZERO
+        {
             return None;
         }
         self.round_runs = true;
@@ -118,10 +128,10 @@ impl<'ladder> RungFollower<'ladder> {
     /// end, under load, keeps its credit.
     pub(super) fn round_ended(
         &mut self,
-        answered: &[RelayUrl],
-        completed_at: Instant,
-        now: Instant,
-    ) -> Option<RelayUrl> {
+        answered: &[Rung],
+        completed_at: Time,
+        now: Time,
+    ) -> Option<Rung> {
         self.round_runs = false;
         // This round was due one wait (the current one, which doubles after empty rounds) after the
         // last, started at the next pass of the loop (a read interval at most), and ended within
@@ -129,7 +139,7 @@ impl<'ladder> RungFollower<'ladder> {
         let max_gap = self.return_wait + self.times.interval + self.times.probe;
         self.return_wait = next_return_wait(self.return_wait, !answered.is_empty(), self.times);
         self.next_round = now + self.return_wait;
-        if now.saturating_duration_since(completed_at) > max_gap {
+        if now.since(completed_at) > max_gap {
             self.watch = ReturnWatch::default();
             return None;
         }
@@ -139,14 +149,14 @@ impl<'ladder> RungFollower<'ladder> {
 
     /// Note the move of the member to `rung`, done at `now`. The failed reads of the old rung say
     /// nothing of the new one, and the next read comes one interval after the move.
-    pub(super) fn moved(&mut self, rung: RelayUrl, now: Instant) {
+    pub(super) fn moved(&mut self, rung: Rung, now: Time) {
         self.rung = rung;
         self.fails = 0;
         self.restart(now);
     }
 
     /// Start the read schedule and the waits of the lower rungs over from `now`.
-    fn restart(&mut self, now: Instant) {
+    fn restart(&mut self, now: Time) {
         self.next_read = now + self.times.interval;
         self.watch = ReturnWatch::default();
         self.return_wait = self.times.return_every;
@@ -154,6 +164,9 @@ impl<'ladder> RungFollower<'ladder> {
         self.round_runs = false;
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

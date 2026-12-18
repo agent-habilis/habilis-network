@@ -1184,14 +1184,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.7.3"
+version = "0.8.5"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.7.3"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1202,6 +1202,7 @@ dependencies = [
  "n0-future",
  "n0-watcher",
  "noq-udp",
+ "num-traits",
  "rand 0.9.5",
  "serde",
  "str0m",
@@ -1212,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.7.3"
+version = "0.8.5"
 dependencies = [
  "libc",
  "parking_lot",

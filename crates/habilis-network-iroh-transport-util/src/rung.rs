@@ -81,19 +81,27 @@ where
 
 /// The lowest-RTT path in `iter`, or its first path when none has stats.
 fn lowest_rtt<'a, Path: Candidate + 'a>(iter: impl Iterator<Item = &'a Path>) -> Option<&'a Path> {
-    let mut best: Option<(&Path, Duration)> = None;
-    let mut fallback: Option<&Path> = None;
-    for path in iter {
+    lowest_measured(iter.map(|path| (path, path.rtt())))
+}
+
+/// The item with the lowest measured RTT, the first of equal ones, or the first item when none is measured.
+fn lowest_measured<Item>(items: impl Iterator<Item = (Item, Option<Duration>)>) -> Option<Item>
+where
+    Item: Copy,
+{
+    let mut best: Option<(Item, Duration)> = None;
+    let mut fallback: Option<Item> = None;
+    for (item, measured) in items {
         if fallback.is_none() {
-            fallback = Some(path);
+            fallback = Some(item);
         }
-        if let Some(rtt) = path.rtt()
+        if let Some(rtt) = measured
             && best.is_none_or(|(_, known)| rtt < known)
         {
-            best = Some((path, rtt));
+            best = Some((item, rtt));
         }
     }
-    best.map(|(path, _)| path).or(fallback)
+    best.map(|(item, _)| item).or(fallback)
 }
 
 /// Whether the current path `kept` stays selected against `best`: it has no stats yet, or `best` is not faster than it by
@@ -102,7 +110,13 @@ fn stays<Path: Candidate>(kept: &Path, best: &Path) -> bool {
     let (Some(kept_rtt), Some(best_rtt)) = (kept.rtt(), best.rtt()) else {
         return true;
     };
-    kept_rtt < best_rtt + RTT_SWITCHING_MIN
+    stays_at(kept_rtt, best_rtt)
+}
+
+/// Whether a path measured at `kept` stays against one measured at `best`: `best` is not faster by
+/// `RTT_SWITCHING_MIN`. It compares the gap, so no RTT overflows it.
+fn stays_at(kept: Duration, best: Duration) -> bool {
+    kept.saturating_sub(best) < RTT_SWITCHING_MIN
 }
 
 /// One rung of the path ladder, best first: a direct IP path, then `WebRTC`, then
@@ -676,6 +690,9 @@ pub fn split_segments(contents: &[u8], segment_size: Option<usize>) -> impl Iter
     }))
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -683,7 +700,7 @@ mod tests {
 
     use iroh::endpoint::transports::{Addr, FourTuple};
 
-    use super::{Candidate, best_of, climb, custom_rung};
+    use super::{Candidate, best_of, climb, custom_rung, stays_at};
     use crate::test_path::TestPath;
 
     /// An IP path to `port` on the host.
@@ -830,6 +847,20 @@ mod tests {
             climbed.map(Candidate::network_path),
             Some(&direct),
             "a direct path beats the relay whatever the RTT"
+        );
+    }
+
+    #[test]
+    fn a_path_stays_against_an_rtt_at_the_top_of_the_range() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(
+            stays_at(Duration::MAX, Duration::MAX),
+            "equal RTTs stay, even at the largest span"
+        );
+        assert!(
+            !stays_at(Duration::MAX, Duration::ZERO),
+            "a far faster path moves the selection"
         );
     }
 }

@@ -16,6 +16,8 @@ use super::inbound_packet::InboundPacket;
 use super::jsep_error::JsepError;
 use super::negotiated_session::NegotiatedSession;
 use super::session_registry::SessionRegistry;
+use crate::connection_phase::ConnectionPhase;
+use crate::verdict::{WatchStep, disconnected_since, watch_step};
 
 use std::{io, net};
 use tokio::time;
@@ -292,6 +294,7 @@ pub(crate) async fn drive_session(
     let mut buffer = vec![0u8; 2000];
     let mut next_wake = Instant::now();
     let mut consecutive_recv_errors: usize = 0;
+    let mut disconnected_at: Option<Instant> = None;
 
     let end = loop {
         let sleep_for = next_wake
@@ -359,9 +362,26 @@ pub(crate) async fn drive_session(
             }
         }
 
-        match pump_outputs(&mut rtc, &socket, channel_id, remote, &in_tx).await {
+        match pump_outputs(
+            &mut rtc,
+            &socket,
+            channel_id,
+            remote,
+            &in_tx,
+            &mut disconnected_at,
+        )
+        .await
+        {
             Ok(wake) => next_wake = wake,
             Err(end) => break end,
+        }
+        // ICE can come back from `disconnected` by itself: the session ends when it has stayed so for the grace,
+        // the same rule as the browser hub.
+        if let Some(since) = disconnected_at {
+            let elapsed_ms = since.elapsed().as_secs_f64() * 1000.0;
+            if watch_step(ConnectionPhase::Disconnected, elapsed_ms) == WatchStep::Remove {
+                break SessionEnd::Closed("ICE disconnected past the grace");
+            }
         }
     };
 
@@ -403,6 +423,7 @@ async fn pump_outputs(
     channel_id: ChannelId,
     remote: EndpointId,
     in_tx: &mpsc::Sender<InboundPacket>,
+    disconnected_at: &mut Option<Instant>,
 ) -> Result<Instant, SessionEnd> {
     loop {
         let output = rtc
@@ -431,12 +452,20 @@ async fn pump_outputs(
                 flush_transmits(rtc, socket).await;
                 return Err(SessionEnd::Closed("closed by the far side"));
             }
-            Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected)) => {
-                return Err(SessionEnd::Closed("ICE disconnected"));
+            Output::Event(Event::IceConnectionStateChange(state)) => {
+                // Each event moves the time that the disconnect began: a recovery and a second disconnect inside one pump are two
+                // disconnects, and the second one gets its own grace.
+                let phase = match state {
+                    IceConnectionState::Disconnected => ConnectionPhase::Disconnected,
+                    IceConnectionState::New
+                    | IceConnectionState::Checking
+                    | IceConnectionState::Connected
+                    | IceConnectionState::Completed => ConnectionPhase::Healthy,
+                };
+                *disconnected_at = disconnected_since(phase, *disconnected_at, Instant::now());
             }
             Output::Event(
                 Event::Connected
-                | Event::IceConnectionStateChange(_)
                 | Event::MediaAdded(_)
                 | Event::MediaData(_)
                 | Event::MediaChanged(_)

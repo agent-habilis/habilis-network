@@ -69,3 +69,6 @@ pub fn ct_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
         .fold(0u8, |acc, (lhs, rhs)| acc | (lhs ^ rhs))
         == 0
 }
+
+#[cfg(kani)]
+mod proofs;

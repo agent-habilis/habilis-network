@@ -1,3 +1,73 @@
+## 0.8.5 (2026-12-18)
+
+### Features
+
+- Move the toolchain to nightly-2026-08-21 (the nightly of Kani 0.68) and the MSRV to 1.100
+
+## 0.8.4 (2026-12-17)
+
+### Fixes
+
+#### A start that ends before its loop closes the probes of its setup
+
+A start that the daemon lock refuses, that has no quit channel, or whose chunk store does not open, now stops the relay ladder walk of its setup and waits for the closes of the endpoints that read the busy rungs, at the same time as it closes its own endpoints, as the end of a run does. Before, it left those closes to tasks that nobody waited for, so a process that ended right after could cut one off, and iroh could log "Endpoint dropped without calling `Endpoint::close`". A start whose chunk store does not open also closes its own endpoints now, where before it dropped them open. Every close keeps its bound.
+
+## 0.8.3 (2026-12-17)
+
+### Fixes
+
+#### A rung probe reads silence only after the probe time
+
+A probe of a private ladder rung that could not dial (no endpoint, or a dial that failed at once) reported "no answer" at once. A member that is not meshed reads the ladder again on every probe report and asks a silent rung again, so it asked in a loop, and while its reclaim window was open it also re-grafted the rendezvous on each pass. A probe now reports silence only once `RENDEZVOUS_PROBE` (1 s) has passed since it was asked, the time that a real silent rung takes.
+
+## 0.8.2 (2026-12-17)
+
+### Fixes
+
+#### The Node loader of habilis-network-ffi reads C strings
+
+On Node, `habilis-network-ffi` read every C string from the library (the mesh id, name and nickname, the version, the last error) with `koffi.decode(pointer, 'char *')`, which reads a pointer stored at the string's address and follows it. Every `create` and `join` on Node ended the process with an access violation (SIGSEGV on macOS). It now reads the NUL-terminated string at the address with `koffi.decode(pointer, 'char', -1)`. Bun and Deno are not affected.
+
+## 0.8.1 (2026-12-17)
+
+### Fixes
+
+#### The daemon lock is released explicitly
+
+The lock of the one live daemon of a nickname on a mesh now unlocks when the daemon drops it, and does not rely on closing the file. A copy of the descriptor that a child process holds between fork and exec no longer keeps the lock after the daemon ends, so a restart of the same nickname in that moment is no longer refused as "another daemon already runs". A daemon that is killed, or that ends with `process::exit`, runs no drop, so a child in that gap can still hold the lock for a moment.
+
+## 0.8.0 (2026-12-17)
+
+### Breaking Changes
+
+#### Multihop: measured link costs, and link vectors that go out when a link goes
+
+A multihop link now costs the floor of its node plus what its writer measured on it: the round trip of the selected direct path, raised by its loss. `MultihopHandle::link_costs` gives the costs, and `CostRefresh` says whether the link-state tick measures again or a vector between two ticks keeps the costs that went out. The floors are `NATIVE_LINK_FLOOR` (5), `NATIVE_LINK_MAX` (1 000) and `BROWSER_LINK_FLOOR` (10 000), in place of `DEFAULT_LINK_COST` and `BROWSER_HOP_FACTOR`, which are removed.
+
+A node sends its link vector at once, at most one per second, when a gossip link goes, an underlay session ends, or a hop becomes stuck, and not only at the next 15 s tick. The link-state tick runs only on a node with a multihop handle. `TopologyGraph` names the stuck hops, and `WebRtcHandle::session_ended` rings when a live session ends.
+
+### Fixes
+
+#### An invite keeps its whole ttl
+
+The expiry of an invite is the first whole second at least its ttl after the mint. It was the whole second of the mint plus the ttl in whole seconds, so an invite minted late in a second lost up to a second of its ttl, and a one-second invite could expire a millisecond after it was minted.
+
+## 0.7.5 (2026-12-16)
+
+### Fixes
+
+#### The member key lock is released explicitly
+
+The lock of the member key of a state file now unlocks when its last holder drops, and does not rely on closing the file. A copy of the descriptor that a child process holds between fork and exec no longer keeps the lock after the daemon drops it, so a restart on the same state file in that moment is no longer refused as "another daemon still runs". This fixes 3 flaky `daemon::setup` tests. A daemon that is killed, or that ends with `process::exit`, runs no drop, so a child in that gap can still hold the lock for a moment.
+
+## 0.7.4 (2026-12-16)
+
+### Fixes
+
+#### Remove dependencies that no code uses
+
+18 dependency entries that no source file of their crate names are removed: `web-time`, `argon2`, `chacha20poly1305`, `insta` and `divan` from `habilis-network`; `anyhow` from `habilis-network-chunks`, `-stream`, `-wasm` and `-bench-wasm`; `chacha20poly1305`, `proptest` and `insta` from `habilis-network-doc`; `serde_json`, `anyhow`, `proptest` and `insta` from `habilis-network-logging`; `tracing` from `habilis-network-stream`; and `n0-error` from the tests of `habilis-network-iroh-webrtc-transport`. `Cargo.lock` drops 5 packages that only `divan` pulled in. No code changes, and no public item, feature or re-export changes: none of the 18 was optional or named in a feature, and `habilis-network` still re-exports `x25519_dalek`.
+
 ## 0.7.3 (2026-12-14)
 
 ### Fixes

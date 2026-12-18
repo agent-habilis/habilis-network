@@ -7,9 +7,9 @@
 //! asks for the missing indexes over the `shard/repair` gossip RPC. No store keeps a shard,
 //! so this repair is the only heal for a shard that the transport lost.
 
+use super::id_error;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
-use uuid::Uuid;
 
 use habilis_network_util::consts::MAX_SHARD_TOTAL;
 
@@ -52,18 +52,19 @@ impl<'de> Deserialize<'de> for ShardGroup {
         Decoder: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        Uuid::parse_str(&raw).map_err(|_| Error::custom("invalid shard group"))?;
-        Ok(Self(raw))
+        Self::parse_uuid(&raw).ok_or_else(|| Error::custom("invalid shard group"))
     }
 }
 
 impl ShardGroup {
     /// Adopt an existing UUID string as the group id — the chat path names a
     /// split body's group by its payload's own logical id, so the reassembled
-    /// logical id *is* the payload's own id. `None` for a non-UUID.
+    /// logical id *is* the payload's own id. `None` for a non-UUID, and for a UUID that is not in
+    /// its canonical form (lowercase, hyphenated): one group has one spelling, so its shards never
+    /// split across two reassembly keys.
     #[must_use]
     pub fn parse_uuid(raw: &str) -> Option<Self> {
-        Uuid::parse_str(raw).ok().map(|_| Self(raw.to_string()))
+        id_error::is_canonical_uuid(raw).then(|| Self(raw.to_owned()))
     }
 }
 
@@ -118,6 +119,20 @@ impl Shard {
     }
 }
 
+/// Whether `total` is a count of shards that a sender can produce: two at least, `MAX_SHARD_TOTAL`
+/// at most.
+pub(crate) fn total_in_bounds(total: u32) -> bool {
+    (2..=MAX_SHARD_TOTAL).contains(&total)
+}
+
+impl Shard {
+    /// Whether the header is one that the receiver's `Deserialize` accepts: the total is in bounds
+    /// and the index is below it. The fields are public, so a header built by hand can break this.
+    pub(crate) fn in_bounds(&self) -> bool {
+        total_in_bounds(self.total) && self.index < self.total
+    }
+}
+
 impl<'de> Deserialize<'de> for Shard {
     fn deserialize<Decoder>(deserializer: Decoder) -> Result<Self, Decoder::Error>
     where
@@ -134,7 +149,7 @@ impl<'de> Deserialize<'de> for Shard {
         // A single message never carries `shard` (the sender only splits when a
         // body won't fit), so the smallest real `total` is 2; the upper bound
         // rejects a header no budget-respecting sender can produce.
-        if raw.total < 2 || raw.total > MAX_SHARD_TOTAL {
+        if !total_in_bounds(raw.total) {
             return Err(Error::custom("shard total out of range"));
         }
         if raw.index >= raw.total {
@@ -167,6 +182,26 @@ mod shard_tests {
             ShardGroup::parse_uuid("not-a-uuid").is_none(),
             "a non-uuid shard group is refused by parse_uuid"
         );
+    }
+
+    /// One group has one spelling: a UUID in another form names the same group as the canonical
+    /// text, so it would split the shards of one body across two reassembly keys.
+    #[test]
+    fn a_group_in_a_non_canonical_uuid_form_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for form in [
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400e29b41d4a716446655440000",
+            "{550e8400-e29b-41d4-a716-446655440000}",
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert!(
+                ShardGroup::parse_uuid(form).is_none(),
+                "parse_uuid must refuse the form {form}"
+            );
+            let parsed: Result<ShardGroup, _> = serde_json::from_str(&format!("\"{form}\""));
+            assert!(parsed.is_err(), "deserialize must refuse the form {form}");
+        }
     }
 
     #[test]

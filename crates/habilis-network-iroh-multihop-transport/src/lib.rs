@@ -55,26 +55,35 @@
 
 use iroh::protocol;
 use tokio::sync::mpsc;
+mod admission;
 mod app_id;
 mod cell;
+mod cell_fate;
 mod destination;
 mod graph;
 mod handle_error;
+mod hop_budget;
+mod link_estimate;
 mod link_metric;
 mod multihop_ladder;
 mod multihop_lookup;
 mod multihop_transport;
 mod next_hop;
 mod next_hop_cache;
+mod origin_state;
 mod preset;
+mod staleness;
 #[cfg(test)]
 mod test_support;
 mod topology;
 mod underlay;
 
-use std::collections::HashSet;
+#[cfg(kani)]
+mod proofs;
+
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use iroh::address_lookup::AddressLookup;
 use iroh::endpoint::transports::{CustomTransport, PathSelector};
@@ -115,10 +124,12 @@ pub struct MultihopCounters {
 }
 pub use app_id::{AppId, UnderlayId};
 pub use habilis_network_iroh_transport_util::ProtocolSet;
+pub use link_estimate::{BROWSER_LINK_FLOOR, NATIVE_LINK_FLOOR, NATIVE_LINK_MAX};
 pub use link_metric::LinkMetric;
 pub use topology::{LinkVector, Topology, TopologyEdge, TopologyView};
 
 use crate::destination::Destination;
+use crate::hop_budget::HopBudget;
 use crate::multihop_ladder::MultihopLadder;
 use crate::multihop_lookup::MultihopLookup;
 use crate::multihop_transport::{MultihopTransport, Shared};
@@ -131,6 +142,11 @@ use tokio::sync::Notify;
 /// Declared once, in `habilis-network-iroh-transport-util`, next to the rung
 /// table that reads it.
 pub use habilis_network_iroh_transport_util::MULTIHOP_TRANSPORT_ID;
+
+/// The `seq` of the next link-vector: the wall clock, kept strictly above the last one made.
+fn next_seq(now: u64, last: u64) -> u64 {
+    now.max(last.saturating_add(1))
+}
 
 /// The key of the underlay endpoint that belongs to the peer holding `app`.
 ///
@@ -160,12 +176,26 @@ const UNDERLAY_KEY_DOMAIN: &str = "habilis-network-iroh-multihop-transport under
 /// Terminal-delivery queue depth into the local transport's `poll_recv`.
 const INBOUND_CAP: usize = 256;
 
-/// The cost that a node advertises for each of its own links: a native node's.
-pub const DEFAULT_LINK_COST: u32 = 10;
-
-/// How many times more a browser advertises for each link that leaves it, so that a route
-/// through a browser costs more than a native one. A proposal, not a measured number.
-pub const BROWSER_HOP_FACTOR: u32 = 10;
+/// When [`MultihopHandle::link_costs`] measures the links again.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_iroh_multihop_transport::CostRefresh;
+///
+/// assert_ne!(CostRefresh::Measure, CostRefresh::Keep);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CostRefresh {
+    /// Measure each link again, and move its advertised cost when the measure left the band of
+    /// the cost that went out: the link-state tick.
+    Measure,
+    /// Keep the cost that went out for each link, and measure only a link that has none yet: a
+    /// vector between two ticks, which a change of the links sends, so that a measure that moves
+    /// does not send a broadcast of its own.
+    Keep,
+}
 
 /// How a [`MultihopHandle`] behaves. The mesh policy and the caller decide it;
 /// an endpoint that is injected into a mesh must be built with the values that
@@ -196,9 +226,10 @@ pub struct HandleConfig {
     /// queue of its writer) before the hop is stuck: no candidate for a next hop, and not advertised as a link.
     /// A hop is stuck on the first look after the deadline, so at most one tick of the writer (1 s) later.
     pub relay_stuck_after: Duration,
-    /// The cost that this node advertises for each link that leaves it. The routing graph is
-    /// directed: the links that leave a node carry the cost that the node advertises, and the
-    /// links that enter it carry the cost of its neighbors. A node with a high cost is
+    /// The floor of the cost that this node advertises for each link that leaves it: the
+    /// measured part of the link is added to it (see [`MultihopHandle::link_costs`]). The routing
+    /// graph is directed: the links that leave a node carry the cost that the node advertises,
+    /// and the links that enter it carry the cost of its neighbors. A node with a high floor is
     /// therefore paid for once as a hop in the middle of a route, and not as a destination.
     /// It must stay finite: the graph drops a link of infinite cost. See
     /// [`for_browser`](Self::for_browser).
@@ -211,7 +242,7 @@ impl Default for HandleConfig {
             relay_payload: false,
             vector_max_age: topology::DEFAULT_VECTOR_MAX_AGE,
             relay_stuck_after: Duration::from_secs(20),
-            link_cost: DEFAULT_LINK_COST,
+            link_cost: NATIVE_LINK_FLOOR,
         }
     }
 }
@@ -242,22 +273,23 @@ impl HandleConfig {
         self
     }
 
-    /// Replaces the cost advertised for each link, instead of `DEFAULT_LINK_COST`.
+    /// Replaces the floor of the cost advertised for each link, instead of
+    /// [`NATIVE_LINK_FLOOR`].
     #[must_use]
     pub fn link_cost(mut self, link_cost: u32) -> Self {
         self.link_cost = link_cost;
         self
     }
 
-    /// The config of a browser: the default, with a link cost [`BROWSER_HOP_FACTOR`] times
-    /// higher, so that routes avoid a browser as a hop and use it only when nothing else
-    /// reaches the destination. A native route of up to ten hops costs less than a route through
-    /// a browser; routes are at most 8 hops, so in practice a native route wins whenever one
-    /// exists. The cost is self-asserted, like every advertised metric.
+    /// The config of a browser: the default, with [`BROWSER_LINK_FLOOR`] added to the floor of
+    /// each link, so that routes avoid a browser as a hop and use it only when nothing else
+    /// reaches the destination: one browser hop costs more than the longest native route, each of
+    /// whose links is capped at [`NATIVE_LINK_MAX`]. The cost is self-asserted, like every
+    /// advertised metric.
     #[must_use]
     pub fn for_browser() -> Self {
         Self {
-            link_cost: DEFAULT_LINK_COST * BROWSER_HOP_FACTOR,
+            link_cost: BROWSER_LINK_FLOOR + NATIVE_LINK_FLOOR,
             ..Self::default()
         }
     }
@@ -308,6 +340,9 @@ struct HandleInner {
     // Kept alive so the underlay's `FORWARD_ALPN` accept loop keeps running;
     // `close` shuts it down.
     router: protocol::Router,
+    /// The cost that went out in the last vector for each link, which a measure must leave the
+    /// band of before it moves (see [`CostRefresh`]).
+    advertised: Mutex<HashMap<AppId, u32>>,
 }
 
 impl MultihopHandle {
@@ -397,6 +432,7 @@ impl MultihopHandle {
                 underlay,
                 transport,
                 router,
+                advertised: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -438,7 +474,7 @@ impl MultihopHandle {
     /// If the routing-table lock is poisoned by a panic in another thread.
     #[must_use]
     pub fn next_hop_of(&self, dst: AppId) -> Option<AppId> {
-        match self.inner.forwarder.next_hop(dst, None) {
+        match self.inner.forwarder.next_hop(dst, None, HopBudget::ORIGIN) {
             NextHop::Forward(neighbor) => Some(neighbor),
             NextHop::TurnedBack | NextHop::Unreachable => None,
         }
@@ -453,7 +489,13 @@ impl MultihopHandle {
     #[must_use]
     pub fn has_route_in_table(&self, dst: AppId) -> bool {
         let topology = self.inner.topology.read().expect("topology lock poisoned");
-        let next = topology.next_hop(self.inner.self_id, dst, &HashSet::new(), &HashSet::new());
+        let next = topology.next_hop(
+            self.inner.self_id,
+            dst,
+            &HashSet::new(),
+            &HashSet::new(),
+            HopBudget::ORIGIN,
+        );
         matches!(next, NextHop::Forward(_))
     }
 
@@ -504,10 +546,12 @@ impl MultihopHandle {
             .map(Vec::into_iter)
     }
 
-    /// Woken when the relay rule starts to refuse a hop, and when it admits one
-    /// that it refused: the moments at which the best route to a peer can change,
-    /// well before the stuck deadline and the next link-state tick. A holder that
-    /// dials by [`route_addr`](Self::route_addr) can choose again then.
+    /// Woken when the relay rule starts to refuse a hop, when a refused hop becomes
+    /// stuck, and when it admits one that it refused: the moments at which the best
+    /// route to a peer, or the links of [`link_vector`](Self::link_vector), can change,
+    /// well before the next link-state tick. A holder that dials by
+    /// [`route_addr`](Self::route_addr) can choose again then, and a holder that
+    /// advertises links can send its vector again.
     #[must_use]
     // the caller awaits the same Notify the topology signals
     pub fn route_wake(&self) -> Arc<Notify> {
@@ -520,6 +564,12 @@ impl MultihopHandle {
     /// If the routing-table lock is poisoned by a panic in another thread.
     #[must_use]
     pub fn remove_origin(&self, origin: AppId) -> bool {
+        self.inner.forwarder.forget_estimate(origin);
+        self.inner
+            .advertised
+            .lock()
+            .expect("advertised mutex poisoned")
+            .remove(&origin);
         self.inner
             .topology
             .write()
@@ -534,11 +584,52 @@ impl MultihopHandle {
         self.inner.self_id
     }
 
-    /// The cost that this handle advertises for each link that leaves it
+    /// The floor of the cost that this handle advertises for each link that leaves it
     /// ([`HandleConfig::link_cost`]).
     #[must_use]
     pub fn link_cost(&self) -> u32 {
         self.inner.config.link_cost
+    }
+
+    /// The cost to advertise for the link to each of `neighbors`: the floor of this handle plus
+    /// what its writer measured on the link (the round trip of the selected direct path, raised by
+    /// its loss), or a fixed unknown part for a link with no recent reading. A reading is recent
+    /// for twice the age of a vector, so a link that went quiet keeps its cost for that long.
+    ///
+    /// With [`CostRefresh::Measure`] a cost moves only when the measure left the band of the cost
+    /// that went out. With [`CostRefresh::Keep`] each link keeps the cost that went out. Nothing is
+    /// recorded here: the costs that went out are the ones of the last [`link_vector`](Self::link_vector),
+    /// so a vector that the pace holds back leaves them as they were.
+    ///
+    /// # Panics
+    /// If the lock of the advertised costs is poisoned by a panic in another thread.
+    pub fn link_costs(
+        &self,
+        neighbors: impl IntoIterator<Item = AppId>,
+        refresh: CostRefresh,
+    ) -> impl Iterator<Item = (AppId, u32)> {
+        let floor = self.inner.config.link_cost;
+        let max_age = self.inner.config.vector_max_age.saturating_mul(2);
+        let advertised = self
+            .inner
+            .advertised
+            .lock()
+            .expect("advertised mutex poisoned");
+        let mut costs = Vec::new();
+        for neighbor in neighbors {
+            let went_out = advertised.get(&neighbor).copied();
+            let cost = if let (CostRefresh::Keep, Some(cost)) = (refresh, went_out) {
+                cost
+            } else {
+                let measured = self.inner.forwarder.measured_part(neighbor, max_age);
+                link_estimate::held_cost(floor, went_out, link_estimate::link_cost(floor, measured))
+            };
+            costs.push((neighbor, cost));
+        }
+        if refresh == CostRefresh::Measure {
+            self.inner.forwarder.prune_estimates(max_age);
+        }
+        costs.into_iter()
     }
 
     /// Whether this handle lets the relay carry cells. A mesh whose policy has no
@@ -650,21 +741,34 @@ impl MultihopHandle {
     ///
     /// Its `seq` is the wall-clock time in milliseconds, kept strictly above the
     /// last one this handle made, so a restart with the same key never loses to
-    /// the vectors it sent before.
+    /// the vectors it sent before. Its links are the costs that went out, which
+    /// [`link_costs`](Self::link_costs) holds to.
+    ///
+    /// # Panics
+    /// If the lock of the advertised costs is poisoned by a panic in another thread.
     #[must_use]
     pub fn link_vector(&self, mut links: Vec<(AppId, u32)>) -> LinkVector {
         let stuck: Vec<_> = self.stuck_hops().collect();
         links.retain(|(neighbour, _)| !stuck.contains(neighbour));
+        let went_out: HashMap<AppId, u32> = links.iter().copied().collect();
+        // Held through the allocation of `seq`: two clones that make vectors at once record their
+        // costs in the order of their `seq`, so the costs kept are those of the newest vector.
+        let mut advertised = self
+            .inner
+            .advertised
+            .lock()
+            .expect("advertised mutex poisoned");
+        *advertised = went_out;
         let now = topology::wall_clock_ms();
-        let mut seq = now;
-        // The closure can run again if another thread wins the exchange.
-        let _ = self
+        // `update` gives the value it replaced, so the new one is the same step again.
+        let previous = self
             .inner
             .last_seq
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-                seq = now.max(last.saturating_add(1));
-                Some(seq)
+            .update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                next_seq(now, last)
             });
+        let seq = next_seq(now, previous);
+        drop(advertised);
         LinkVector::signed(&self.inner.secret, seq, self.underlay_addr(), links)
     }
 
@@ -676,11 +780,14 @@ impl MultihopHandle {
     /// If the routing-table lock is poisoned by a panic in another thread.
     #[must_use]
     pub fn expire_stale(&self) -> usize {
+        // The estimates of links that went quiet go too, for a caller that never measures.
+        let max_age = self.inner.config.vector_max_age.saturating_mul(2);
+        self.inner.forwarder.prune_estimates(max_age);
         self.inner
             .topology
             .write()
             .expect("topology lock poisoned")
-            .expire_older_than(Instant::now())
+            .expire_older_than(Instant::now(), topology::wall_clock_ms())
     }
 
     /// A JSON-serializable snapshot of the routing graph from this node's point of
@@ -754,9 +861,14 @@ mod tests {
     use iroh::endpoint::presets;
     use iroh::{Endpoint, RelayMode, SecretKey};
 
-    use super::{AppId, HandleConfig, MultihopHandle, ProtocolSet, UnderlayId, underlay_secret};
+    use super::{
+        AppId, BROWSER_LINK_FLOOR, CostRefresh, HandleConfig, MultihopHandle, NATIVE_LINK_FLOOR,
+        ProtocolSet, UnderlayId, underlay_secret,
+    };
     use crate::cell::Cell;
     use crate::destination::Destination;
+    use crate::hop_budget::HopBudget;
+    use crate::link_estimate::UNKNOWN_PART;
     use crate::next_hop::NextHop;
     use crate::test_support;
 
@@ -1046,6 +1158,55 @@ mod tests {
         MultihopHandle::new(secret, underlay, config).expect("underlay on the derived key")
     }
 
+    /// Feed the topology of `handle` with a mesh whose members all name each other: `nodes` are the other members
+    /// with the links that they name, and `own` the links of the handle. A link is an edge only when both ends
+    /// name it, so every link that one end names and the other does not gets its other end at the same cost.
+    fn feed_mutual_mesh(
+        handle: &MultihopHandle,
+        me: &SecretKey,
+        nodes: &[(&SecretKey, Vec<(AppId, u32)>)],
+        own: Vec<(AppId, u32)>,
+    ) {
+        let me_id = AppId::new(me.public());
+        let mut members: Vec<(AppId, Vec<(AppId, u32)>)> = Vec::new();
+        for (node, links) in nodes {
+            members.push((AppId::new(node.public()), links.clone()));
+        }
+        members.push((me_id, own));
+        let mut claims: Vec<(AppId, AppId, u32)> = Vec::new();
+        for (from, out) in &members {
+            for (to, cost) in out {
+                claims.push((*from, *to, *cost));
+            }
+        }
+        for (from, to, cost) in claims {
+            if let Some((_, out)) = members.iter_mut().find(|(origin, _)| *origin == to)
+                && !out.iter().any(|(named, _)| *named == from)
+            {
+                out.push((from, cost));
+            }
+        }
+        for (origin, links) in members {
+            if origin == me_id {
+                assert!(
+                    handle.feed_topology(handle.link_vector(links)),
+                    "the vector of the handle feeds the topology"
+                );
+                continue;
+            }
+            let (node, _) = nodes
+                .iter()
+                .find(|(node, _)| AppId::new(node.public()) == origin)
+                .expect("a member of the mesh");
+            let _ = handle.feed_topology(crate::LinkVector::signed(
+                node,
+                topology::wall_clock_ms(),
+                iroh::EndpointAddr::new(underlay_secret(node).public()),
+                links,
+            ));
+        }
+    }
+
     /// A handle on a loopback underlay that knows two node-disjoint routes to
     /// `dst`: a short one, `short -> dst`, and a long one, `long_a -> long_b -> dst`.
     /// Returns the handle and the hops, each as `(app id, underlay id)`.
@@ -1056,22 +1217,16 @@ mod tests {
                 .expect("underlay on the derived key");
         let nodes = [62_u8, 63, 64, 65].map(|seed| SecretKey::from_bytes(&[seed; 32]));
         let [short, long_a, long_b, dst] = nodes.each_ref().map(|node| AppId::new(node.public()));
-        let advertise = |node: &SecretKey, links: Vec<(AppId, u32)>| {
-            let underlay = iroh::EndpointAddr::new(underlay_secret(node).public());
-            let _ = handle.feed_topology(crate::LinkVector::signed(
-                node,
-                topology::wall_clock_ms(),
-                underlay,
-                links,
-            ));
-        };
-        advertise(&nodes[0], vec![(dst, 1)]);
-        advertise(&nodes[1], vec![(long_b, 1)]);
-        advertise(&nodes[2], vec![(dst, 1)]);
-        advertise(&nodes[3], vec![]);
-        assert!(
-            handle.feed_topology(handle.link_vector(vec![(short, 1), (long_a, 1)])),
-            "the two-route vector feeds the topology"
+        feed_mutual_mesh(
+            &handle,
+            &me,
+            &[
+                (&nodes[0], vec![(dst, 1)]),
+                (&nodes[1], vec![(long_b, 1)]),
+                (&nodes[2], vec![(dst, 1)]),
+                (&nodes[3], vec![]),
+            ],
+            vec![(short, 1), (long_a, 1)],
         );
         let hops = nodes.map(|node| {
             (
@@ -1170,22 +1325,11 @@ mod tests {
                 SecretKey::from_bytes(&[72; 32]),
                 SecretKey::from_bytes(&[73; 32]),
             );
-            let advertise = |node: &SecretKey, links: Vec<(AppId, u32)>| {
-                let _ = handle.feed_topology(crate::LinkVector::signed(
-                    node,
-                    topology::wall_clock_ms(),
-                    iroh::EndpointAddr::new(underlay_secret(node).public()),
-                    links,
-                ));
-            };
-            advertise(&via, vec![(AppId::new(dst.public()), 1)]);
-            advertise(&dst, vec![]);
-            assert!(
-                handle.feed_topology(handle.link_vector(vec![
-                    (AppId::new(dst.public()), 1),
-                    (AppId::new(via.public()), 1),
-                ])),
-                "the direct route's vector feeds the topology"
+            feed_mutual_mesh(
+                &handle,
+                &me,
+                &[(&via, vec![(AppId::new(dst.public()), 1)]), (&dst, vec![])],
+                vec![(AppId::new(dst.public()), 1), (AppId::new(via.public()), 1)],
             );
             let dst_id = AppId::new(dst.public());
             assert_eq!(first_hop_of(&handle, dst_id), dst_id, "direct");
@@ -1213,22 +1357,16 @@ mod tests {
                 .expect("underlay on the derived key");
         let nodes = [92_u8, 93, 94, 95].map(|seed| SecretKey::from_bytes(&[seed; 32]));
         let [a1, a2, tab, dst] = nodes.each_ref().map(|node| AppId::new(node.public()));
-        let advertise = |node: &SecretKey, links: Vec<(AppId, u32)>| {
-            let underlay = iroh::EndpointAddr::new(underlay_secret(node).public());
-            let _ = handle.feed_topology(crate::LinkVector::signed(
-                node,
-                topology::wall_clock_ms(),
-                underlay,
-                links,
-            ));
-        };
-        advertise(&nodes[0], vec![(a2, 10)]);
-        advertise(&nodes[1], vec![(dst, 10)]);
-        advertise(&nodes[2], vec![(dst, 100)]);
-        advertise(&nodes[3], vec![]);
-        assert!(
-            handle.feed_topology(handle.link_vector(vec![(a1, 10), (tab, 10)])),
-            "the native and browser vector feeds the topology"
+        feed_mutual_mesh(
+            &handle,
+            &me,
+            &[
+                (&nodes[0], vec![(a2, 10)]),
+                (&nodes[1], vec![(dst, 10)]),
+                (&nodes[2], vec![(dst, 100)]),
+                (&nodes[3], vec![]),
+            ],
+            vec![(a1, 10), (tab, 10)],
         );
         let hops = nodes.map(|node| {
             (
@@ -1237,22 +1375,6 @@ mod tests {
             )
         });
         (handle, hops)
-    }
-
-    /// Decision D5: a route through a browser costs more than any native route. A route through a
-    /// browser has at least two links, one into it (the cost of its neighbor) and one out of it
-    /// (its own); a native route has at most `MAX_ROUTE_HOPS` links. Whoever changes a constant
-    /// here sees this fail, and with measured costs the relation must be shown again.
-    #[test]
-    fn a_route_through_a_browser_costs_more_than_any_native_route() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let native = u64::from(HandleConfig::default().link_cost);
-        let browser = u64::from(HandleConfig::for_browser().link_cost);
-        let longest_native = native * u64::from(cell::MAX_CELL_HOPS);
-        assert!(
-            native + browser > longest_native,
-            "one browser hop ({native} + {browser}) must cost more than the longest native route ({longest_native})"
-        );
     }
 
     #[test]
@@ -1418,17 +1540,17 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_advertises_its_links_at_ten_times_the_cost_of_a_native_node() {
+    fn a_browser_adds_the_browser_floor_to_each_of_its_links() {
         let _guard = ::habilis_network_test_tracing::init();
         assert_eq!(
             HandleConfig::default().link_cost,
-            10,
-            "the native config keeps the native link cost"
+            NATIVE_LINK_FLOOR,
+            "the native config keeps the native floor"
         );
         assert_eq!(
             HandleConfig::for_browser().link_cost,
-            100,
-            "the browser config is the browser preset"
+            BROWSER_LINK_FLOOR + NATIVE_LINK_FLOOR,
+            "the browser config adds the browser floor"
         );
         // The cost is the only difference.
         assert_eq!(
@@ -1442,8 +1564,87 @@ mod tests {
         // It stays finite: the graph drops a link of infinite cost, and with it the browser as a hop.
         assert!(
             link_metric::LinkMetric::new(HandleConfig::for_browser().link_cost).is_usable(),
-            "the browser link cost is ten times the native one"
+            "the browser floor is a usable cost"
         );
+    }
+
+    /// A link with no reading costs the floor and the unknown part. A measure that stays inside the
+    /// band of the cost that went out keeps it, one that leaves the band moves it, and a vector
+    /// between two ticks keeps the cost that went out whatever the measure says.
+    #[test]
+    fn the_advertised_cost_of_a_link_follows_its_measure_on_the_tick_only() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let secret = SecretKey::from_bytes(&[93; 32]);
+            let handle = MultihopHandle::new(
+                &secret,
+                loopback_underlay(&secret).await,
+                HandleConfig::default(),
+            )
+            .expect("a handle");
+            let peer = AppId::new(SecretKey::from_bytes(&[94; 32]).public());
+            // The cost of the link, in a vector that goes out.
+            let cost = |refresh| {
+                let costs: Vec<(AppId, u32)> = handle.link_costs([peer], refresh).collect();
+                let _ = handle.link_vector(costs.clone());
+                costs[0].1
+            };
+            assert_eq!(
+                cost(CostRefresh::Measure),
+                NATIVE_LINK_FLOOR + UNKNOWN_PART,
+                "a link with no reading"
+            );
+            handle
+                .inner
+                .forwarder
+                .set_rtt_for_test(peer, Duration::from_millis(40));
+            assert_eq!(
+                cost(CostRefresh::Keep),
+                NATIVE_LINK_FLOOR + UNKNOWN_PART,
+                "between two ticks the cost that went out stays"
+            );
+            assert_eq!(
+                cost(CostRefresh::Measure),
+                NATIVE_LINK_FLOOR + 40,
+                "the tick takes the measure, which left the band"
+            );
+            handle
+                .inner
+                .forwarder
+                .set_rtt_for_test(peer, Duration::from_millis(44));
+            assert_eq!(
+                cost(CostRefresh::Measure),
+                NATIVE_LINK_FLOOR + 40,
+                "a measure inside the band keeps the cost"
+            );
+            handle
+                .inner
+                .forwarder
+                .set_rtt_for_test(peer, Duration::from_millis(90));
+            let held_back: Vec<(AppId, u32)> =
+                handle.link_costs([peer], CostRefresh::Measure).collect();
+            assert_eq!(
+                held_back[0].1,
+                NATIVE_LINK_FLOOR + 90,
+                "a measure out of the band moves it"
+            );
+            assert_eq!(
+                cost(CostRefresh::Keep),
+                NATIVE_LINK_FLOOR + 40,
+                "a vector that did not go out leaves the cost that went out"
+            );
+            assert_eq!(
+                cost(CostRefresh::Measure),
+                NATIVE_LINK_FLOOR + 90,
+                "the next vector that goes out takes the measure"
+            );
+            let _ = handle.remove_origin(peer);
+            assert_eq!(
+                cost(CostRefresh::Keep),
+                NATIVE_LINK_FLOOR + UNKNOWN_PART,
+                "a peer that left has no measure and no cost that went out"
+            );
+            handle.close().await;
+        });
     }
 
     #[test]
@@ -1458,8 +1659,8 @@ mod tests {
             .expect("a handle");
             assert_eq!(
                 native.link_cost(),
-                10,
-                "a native handle reports link cost ten"
+                NATIVE_LINK_FLOOR,
+                "a native handle reports the native floor"
             );
             let other = SecretKey::from_bytes(&[92; 32]);
             let browser = MultihopHandle::new(
@@ -1470,8 +1671,8 @@ mod tests {
             .expect("a handle");
             assert_eq!(
                 browser.link_cost(),
-                100,
-                "a browser handle reports link cost one hundred"
+                BROWSER_LINK_FLOOR + NATIVE_LINK_FLOOR,
+                "a browser handle reports the browser floor"
             );
         });
     }
@@ -1497,7 +1698,12 @@ mod tests {
                     (dst, _),
                 ],
             ) = handle_with_two_routes().await;
-            let next = |from: Option<AppId>| handle.inner.forwarder.next_hop(dst, from);
+            let next = |from: Option<AppId>| {
+                handle
+                    .inner
+                    .forwarder
+                    .next_hop(dst, from, HopBudget::ORIGIN)
+            };
 
             assert_eq!(next(None), NextHop::Forward(short), "the shorter way");
             assert_eq!(

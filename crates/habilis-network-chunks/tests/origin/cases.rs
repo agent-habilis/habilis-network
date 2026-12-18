@@ -265,9 +265,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-/// Two files sharing a chunk resolve that address to whichever was adopted
-/// first, and both answers are correct — the bytes are the same bytes. This is
-/// dedup on the serving side.
+/// Two files sharing a chunk resolve that address to the first of them that is current, and the answer is
+/// the same bytes whichever it is. This is dedup on the serving side.
 #[test]
 fn a_shared_chunk_answers_from_whichever_file_was_adopted_first() {
     let dir = TempDir::new("shared");
@@ -291,10 +290,7 @@ fn a_shared_chunk_answers_from_whichever_file_was_adopted_first() {
 
         let shared_hash = chunk_hash(&shared);
         let served = origin.get(shared_hash).await.expect("get").expect("held");
-        assert_eq!(
-            served, shared,
-            "a shared chunk is served as the bytes first adopted"
-        );
+        assert_eq!(served, shared, "a shared chunk is served as its bytes");
 
         // And both files report holding it.
         assert!(
@@ -557,4 +553,77 @@ fn the_read_window_is_one_chunk() {
         CHUNK_BYTES,
         "the largest read window is one chunk"
     );
+}
+
+/// Two files that share a chunk (a new version of a file with an unchanged start, or a zero-filled chunk)
+/// each own it: when one of them is forgotten, or no longer matches its file, the chunk is still served
+/// from the other, because the origin says that the other holds it whole.
+#[test]
+fn a_chunk_that_two_files_share_is_served_while_either_owner_is_current() {
+    let dir = TempDir::new("shared");
+    let start = body(CHUNK_BYTES_USIZE, 3);
+    let first_bytes = [start.as_slice(), &body(100, 4)].concat();
+    let second_bytes = [start.as_slice(), &body(200, 5)].concat();
+    let first_path = write(&dir, "first.bin", &first_bytes);
+    let second_path = write(&dir, "second.bin", &second_bytes);
+    let origin = DiskOrigin::new();
+    let shared = chunk_hash(&start);
+
+    block_on(async {
+        let first = origin
+            .adopt(&describe(&first_path), &first_path)
+            .expect("adopt");
+        let second = origin
+            .adopt(&describe(&second_path), &second_path)
+            .expect("adopt");
+        assert!(
+            origin.get(shared).await.expect("get").is_some(),
+            "both files are current: the shared chunk is served"
+        );
+
+        origin.forget(first).expect("forget");
+
+        assert!(
+            origin
+                .coverage(second)
+                .await
+                .expect("coverage")
+                .is_complete(),
+            "the second file is current, so it holds every chunk"
+        );
+        assert_eq!(
+            origin.get(shared).await.expect("get"),
+            Some(start.clone()),
+            "the chunk that the forgotten file shared is served from the file that still holds it"
+        );
+    });
+}
+
+/// The same chunk, when the file that adopted it first is changed on disk instead of forgotten.
+#[test]
+fn a_chunk_is_served_from_the_second_owner_when_the_first_file_changed() {
+    let dir = TempDir::new("shared-changed");
+    let start = body(CHUNK_BYTES_USIZE, 6);
+    let first_bytes = [start.as_slice(), &body(100, 7)].concat();
+    let second_bytes = [start.as_slice(), &body(200, 8)].concat();
+    let first_path = write(&dir, "first.bin", &first_bytes);
+    let second_path = write(&dir, "second.bin", &second_bytes);
+    let origin = DiskOrigin::new();
+    let shared = chunk_hash(&start);
+
+    block_on(async {
+        origin
+            .adopt(&describe(&first_path), &first_path)
+            .expect("adopt");
+        origin
+            .adopt(&describe(&second_path), &second_path)
+            .expect("adopt");
+        fs::write(&first_path, b"changed").expect("overwrite the first file");
+
+        assert_eq!(
+            origin.get(shared).await.expect("get"),
+            Some(start),
+            "the first file no longer matches, but the second still holds the chunk"
+        );
+    });
 }

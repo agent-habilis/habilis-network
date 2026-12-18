@@ -7,11 +7,11 @@ use tokio::sync::mpsc;
 use crate::lookup::{ProbeAnswer, TransportHandles, await_close, build_endpoint};
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock::Instant;
-use crate::util::tuning::{RECLAIM_WINDOW, RENDEZVOUS_CLOSE, heal_interval};
+use crate::util::tuning::{RECLAIM_WINDOW, RENDEZVOUS_CLOSE, RENDEZVOUS_PROBE, heal_interval};
 
 use super::{RendezvousParams, rung_answer, rung_is_busy, rung_probes_are_blind};
 
-use n0_future::task;
+use n0_future::{task, time};
 use std::mem;
 #[cfg(test)]
 use std::time::Duration;
@@ -42,6 +42,36 @@ pub(crate) struct RungReport {
     /// Which ask of the rung this answers: a task that was given up can still report, and its
     /// report is not the answer that the loop waits for.
     pub(crate) generation: u64,
+}
+
+/// What a report of generation `report` does to a rung, given the generation of the ask in flight for it, the floor
+/// under which the asks were made before the last clear, and the generation of the stored reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportStep {
+    /// Another ask is in flight than the one this answers: the report changes nothing.
+    Ignored,
+    /// The ask in flight is answered, and the answer is older than the floor or the stored reading, so it is
+    /// not kept.
+    AskEnded,
+    /// The ask in flight is answered, and the answer is kept.
+    Recorded,
+    /// No ask is in flight, and the answer is newer than the floor and the stored reading, so it is kept.
+    Unasked,
+}
+
+/// A report of an older ask never ends a newer one, and never overwrites a newer reading or one that
+/// came after the readings were cleared.
+fn report_step(asked: Option<u64>, floor: u64, stored: Option<u64>, report: u64) -> ReportStep {
+    if asked.is_some_and(|generation| generation != report) {
+        return ReportStep::Ignored;
+    }
+    let stale = report < floor || stored.is_some_and(|generation| report < generation);
+    match (asked.is_some(), stale) {
+        (true, true) => ReportStep::AskEnded,
+        (true, false) => ReportStep::Recorded,
+        (false, true) => ReportStep::Ignored,
+        (false, false) => ReportStep::Unasked,
+    }
 }
 
 /// How a walk reads a rung that is bound by somebody else.
@@ -220,19 +250,23 @@ impl RungWatch {
     /// again since, when a newer ask has been noted, and when the readings were cleared after the
     /// ask: it would end the wait for the probe in flight and put an old answer in as fresh.
     pub(crate) fn note(&mut self, report: RungReport, now: Instant) {
-        match self.in_flight.get(&report.port) {
-            Some(probe) if probe.generation != report.generation => return,
-            Some(_) => {
+        let stored: Option<u64> = self
+            .readings
+            .get(&report.port)
+            .map(|reading| reading.generation);
+        let asked: Option<u64> = self
+            .in_flight
+            .get(&report.port)
+            .map(|probe| probe.generation);
+        let step = report_step(asked, self.generation_floor, stored, report.generation);
+        match step {
+            ReportStep::Ignored => return,
+            ReportStep::AskEnded | ReportStep::Recorded => {
                 self.in_flight.remove(&report.port);
             }
-            None => {}
+            ReportStep::Unasked => {}
         }
-        if report.generation < self.generation_floor
-            || self
-                .readings
-                .get(&report.port)
-                .is_some_and(|stored| report.generation < stored.generation)
-        {
+        if step == ReportStep::AskEnded {
             return;
         }
         let gap = heal_interval().saturating_mul(3);
@@ -436,10 +470,21 @@ impl RungWatch {
                 .await
                 .ok()
             };
+            let asked = Instant::now();
             let answer = match &prober {
                 Some(prober) => rung_answer(prober, id, port).await,
                 None => ProbeAnswer::NoAnswer,
             };
+            // Silence is read once the probe has given up, never sooner: a probe that could not
+            // dial (blind, no endpoint, a dial that failed at once) waits out the rest of that
+            // time, so that a walk that asks a silent rung again does not ask in a loop.
+            if answer == ProbeAnswer::NoAnswer {
+                time::sleep(
+                    RENDEZVOUS_PROBE
+                        .saturating_sub(Instant::now().saturating_duration_since(asked)),
+                )
+                .await;
+            }
             // The report goes before the close: closing an endpoint that dialed a silent rung
             // takes about 3 s, and the silence of a rung is timed from the arrival of the report.
             // A closed channel means the loop is gone: the report is stale.
@@ -508,3 +553,6 @@ impl RungWatch {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;

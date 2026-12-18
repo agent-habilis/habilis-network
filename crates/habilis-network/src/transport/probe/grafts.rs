@@ -1,5 +1,6 @@
 //! Grafting a peer once its direct path is proven.
 
+use super::candidacy::Pass;
 use super::direct_outcome::DirectOutcome;
 use super::graft_request::{GraftRequest, GraftTarget};
 use super::{graft_request, lanes, regraft};
@@ -25,6 +26,83 @@ pub(crate) fn may_graft(known_direct: bool, has_session: bool, needs_webrtc: boo
     }
 }
 
+/// What `ensure_direct` does with a peer, from what is known of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectPlan {
+    /// The relay may carry payload: graft, and keep no record of the path.
+    GraftOnRelay,
+    /// The path is proven (a probe said so, or a session is attached): record it `Direct` and graft.
+    GraftProven,
+    /// Wait for the proof: record `Pending` for a peer with no record, and ask for a session when the pair
+    /// needs the lane.
+    Wait { want_session: bool },
+    /// The pair needs the lane and the node has no `WebRTC` handle: nothing can move it, so it keeps no record.
+    NoLane,
+    /// The node is at its ceiling and probes nobody: no record, no graft.
+    NoRoom,
+    /// Record `Pending` and run a probe.
+    Probe,
+}
+
+/// What this node holds of the `WebRTC` session of a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum LaneSession {
+    /// The node has no `WebRTC` handle at all, so no session can ever be made.
+    NoHandle,
+    /// The node has a handle and no session of the peer is attached.
+    Absent,
+    /// A session of the peer is attached.
+    Attached,
+}
+
+/// What `ensure_direct` reads of a peer. A struct with a name for each, so that a swap of the two bools cannot compile.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerFacts {
+    /// What the node knows of the direct path of the peer, if anything.
+    pub(crate) known: Option<DirectState>,
+    /// The relay may carry payload.
+    pub(crate) relay_allowed: bool,
+    /// Either end of the pair lacks IP, so the lane is the only direct path.
+    pub(crate) needs_webrtc: bool,
+    /// What the node holds of the `WebRTC` session of the peer.
+    pub(crate) session: LaneSession,
+}
+
+/// The decision of [`ensure_direct`] from the facts of a peer. `room` says whether the node has a place
+/// for a probe, and is read only when the plan reaches that question.
+pub(crate) fn direct_plan(facts: PeerFacts, room: impl FnOnce() -> bool) -> DirectPlan {
+    let PeerFacts {
+        known,
+        relay_allowed,
+        needs_webrtc,
+        session,
+    } = facts;
+    if relay_allowed {
+        return DirectPlan::GraftOnRelay;
+    }
+    if may_graft(
+        known == Some(DirectState::Direct),
+        session == LaneSession::Attached,
+        needs_webrtc,
+    ) {
+        return DirectPlan::GraftProven;
+    }
+    if needs_webrtc && session == LaneSession::NoHandle {
+        return DirectPlan::NoLane;
+    }
+    if needs_webrtc || known == Some(DirectState::Pending) {
+        return DirectPlan::Wait {
+            want_session: needs_webrtc,
+        };
+    }
+    if room() {
+        DirectPlan::Probe
+    } else {
+        DirectPlan::NoRoom
+    }
+}
+
 /// Whether `peer` may be grafted right now. `false` means a probe is in
 /// flight or a `WebRTC` session is still being negotiated; the loop grafts on
 /// the [`DirectOutcome`] that follows, or the alive tick retries.
@@ -34,47 +112,66 @@ pub(crate) fn ensure_direct(
     peer: EndpointId,
     peer_addr: &iroh::EndpointAddr,
 ) -> bool {
-    if state.relay_transport.relay_allowed() {
-        return true;
-    }
+    let relay_allowed = state.relay_transport.relay_allowed();
     let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
         || webrtc::lane_needs::needs_webrtc_lane(&context.endpoint.addr());
-    let has_session = state
-        .webrtc
-        .as_ref()
-        .is_some_and(|handle| handle.has_session(&peer));
+    let session = match &state.webrtc {
+        None => LaneSession::NoHandle,
+        Some(handle) if handle.has_session(&peer) => LaneSession::Attached,
+        Some(_) => LaneSession::Absent,
+    };
     let known = state.direct.get(&peer).copied();
-    if may_graft(
-        known == Some(DirectState::Direct),
-        has_session,
-        needs_webrtc,
-    ) {
-        state.direct.insert(peer, DirectState::Direct);
-        return true;
-    }
-    if needs_webrtc || known == Some(DirectState::Pending) {
-        // A browser peer proves itself through `negotiate_session`; an IP peer's probe is already
-        // running. A graft is the one proactive reason for a session (the exception of plan D4 for
-        // gossip links), as a held frame is: a cold pair that nobody sends to would stay `Pending`
-        // for ever, and no member would link to another.
-        state.direct.entry(peer).or_insert(DirectState::Pending);
-        if needs_webrtc {
-            state.want_lane_session(peer, Instant::now());
-            webrtc::negotiate_session::negotiate_session(state, context, peer, peer_addr.clone());
-        }
-        return false;
-    }
     // At its ceiling the node probes nobody: a probe evicts nobody, and a verdict that it did not
     // run is none. The alive tick asks again when a unit is free.
-    if !state.unicast_pool.has_room_for_unprompted_dial(peer) {
-        tracing::debug!(
-            target: transport::LOG_TARGET,
-            local = %context.endpoint.id().fmt_short(),
-            %peer,
-            holders = %state.unicast_pool.unit_holders(),
-            "no probe at the ceiling"
-        );
-        return false;
+    let room = || state.unicast_pool.has_room_for_unprompted_dial(peer);
+    let facts = PeerFacts {
+        known,
+        relay_allowed,
+        needs_webrtc,
+        session,
+    };
+    match direct_plan(facts, room) {
+        DirectPlan::GraftOnRelay => return true,
+        DirectPlan::GraftProven => {
+            state.direct.insert(peer, DirectState::Direct);
+            return true;
+        }
+        DirectPlan::Wait { want_session } => {
+            // A browser peer proves itself through `negotiate_session`; an IP peer's probe is already
+            // running. A graft is the one proactive reason for a session (the exception of plan D4 for
+            // gossip links), as a held frame is: a cold pair that nobody sends to would stay `Pending`
+            // for ever, and no member would link to another.
+            state.direct.entry(peer).or_insert(DirectState::Pending);
+            if want_session {
+                state.want_lane_session(peer, Instant::now());
+                webrtc::negotiate_session::negotiate_session(
+                    state,
+                    context,
+                    peer,
+                    peer_addr.clone(),
+                );
+            }
+            return false;
+        }
+        DirectPlan::NoLane => {
+            tracing::debug!(
+                target: transport::LOG_TARGET,
+                %peer,
+                "a pair that needs the lane has no WebRTC handle to serve it: left alone"
+            );
+            return false;
+        }
+        DirectPlan::NoRoom => {
+            tracing::debug!(
+                target: transport::LOG_TARGET,
+                local = %context.endpoint.id().fmt_short(),
+                %peer,
+                holders = %state.unicast_pool.unit_holders(),
+                "no probe at the ceiling"
+            );
+            return false;
+        }
+        DirectPlan::Probe => {}
     }
     state.direct.insert(peer, DirectState::Pending);
     let pool = state.unicast_pool.clone();
@@ -214,7 +311,12 @@ pub(crate) async fn retry_direct(
         tracing::debug!(
             target: transport::LOG_TARGET,
             local = %context.endpoint.id().fmt_short(),
-            members = %regraft::candidate_reasons(state, context.rendezvous_id, now),
+            members = %regraft::candidate_reasons(
+                state,
+                context.rendezvous_id,
+                now,
+                Pass::Retry { distrust_links },
+            ),
             "retry with no link"
         );
     }
@@ -232,5 +334,30 @@ pub(crate) async fn retry_direct(
     let pick = lanes::lane_pick();
     for address in lanes::plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick) {
         lanes::retry_one(state, context, address, distrust_links).await;
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::{DirectPlan, LaneSession, PeerFacts, direct_plan};
+
+    #[test]
+    fn a_lane_pair_with_no_webrtc_handle_is_not_made_to_wait_for_a_session_that_cannot_come() {
+        let facts = PeerFacts {
+            known: None,
+            relay_allowed: false,
+            needs_webrtc: true,
+            session: LaneSession::NoHandle,
+        };
+        let plan = direct_plan(facts, || true);
+
+        assert_eq!(
+            plan,
+            DirectPlan::NoLane,
+            "no handle moves a Pending pair, so it must not be marked"
+        );
     }
 }

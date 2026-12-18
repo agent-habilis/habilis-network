@@ -221,15 +221,20 @@ fn recipient_key(
         .map_err(|error| format!("directed message to {nickname} refused: {error}"))
 }
 
-/// The length in bytes of `text` as `serde_json` writes it inside quotes: `"`, `\`, newline, tab
-/// and carriage return take two bytes, and every other scalar keeps its UTF-8 length.
+/// The length in bytes of `text` as `serde_json` writes it inside quotes.
 fn escaped_len(text: &str) -> usize {
-    text.chars()
-        .map(|scalar| match scalar {
-            '"' | '\\' | '\n' | '\t' | '\r' => 2,
-            other => other.len_utf8(),
-        })
-        .sum()
+    text.chars().map(escaped_scalar_len).sum()
+}
+
+/// The length in bytes of one scalar as `serde_json` writes it inside quotes: `"`, `\`, the backspace, the form feed,
+/// the newline, the tab and the carriage return take two bytes (a backslash and a letter), every other control
+/// character below the space takes six (`\u00XX`), and every other scalar keeps its UTF-8 length.
+fn escaped_scalar_len(scalar: char) -> usize {
+    match scalar {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\t' | '\r' => 2,
+        control if control < ' ' => 6,
+        other => other.len_utf8(),
+    }
 }
 
 /// One surfaced `msg`, flattened for a consumer outside the engine.
@@ -1811,13 +1816,30 @@ mod peer_count_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The escaped length is the number of bytes that `serde_json` writes inside the quotes, for every scalar.
+    #[test]
+    fn the_escaped_length_is_what_serde_json_writes_for_every_scalar() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for code in 0..=0x0010_ffff_u32 {
+            let Some(scalar) = char::from_u32(code) else {
+                continue;
+            };
+            let text = scalar.to_string();
+            let written = serde_json::to_string(&text)
+                .expect("a string serializes")
+                .len()
+                - 2;
+            assert_eq!(super::escaped_len(&text), written, "scalar {code:#x}");
+        }
+    }
+
     use super::{
         AppFrameParams, AppTag, ENVELOPE_RESERVE, ESCAPED_BUDGET, MAX_MESSAGE_SIZE, MAX_MSG,
         MSG_TAG, MembershipApp, MessageBody, Messaging, Nickname, Request, mpsc, msg_body,
         msg_fits, parse_key, recipient_key, transport,
     };
+    use crate::daemon::state::Overlay;
     #[cfg(feature = "host")]
-    use crate::daemon::state::Standing;
     #[cfg(feature = "host")]
     use crate::gossip::app::{InboundApp, NodeApp};
     use crate::protocol::{AuthorKey, Identity, Lookup, MeshConfig, MeshId, Message, RelayLadder};
@@ -2092,7 +2114,7 @@ mod tests {
             let node = LaneNode::start().await;
             let context = node.context();
             let mut state = node.state();
-            state.standing.remove(&Standing::Meshed);
+            state.overlay = Overlay::NeverMeshed;
             let (first, second) = (test_key("twin#first"), test_key("twin#second"));
             for key in [first, second] {
                 state.names.insert(key, Nickname::from("twin"));
@@ -2151,7 +2173,7 @@ mod tests {
             let node = LaneNode::start().await;
             let context = node.context();
             let mut state = node.state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             let (inbound, _queue) = mpsc::channel(1);
             let mut app = MembershipApp::new(inbound);
 
@@ -2318,3 +2340,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(kani)]
+mod proofs;

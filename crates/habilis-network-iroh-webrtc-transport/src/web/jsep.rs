@@ -19,6 +19,7 @@ use web_sys::{
     RtcPeerConnection, RtcPeerConnectionState, RtcSdpType, RtcSessionDescriptionInit,
 };
 
+use crate::gather::{Candidates, Expects, GatherStep, gather_step};
 use crate::{DATA_CHANNEL_LABEL, SignalEnvelope};
 
 use super::ice_servers::IceServers;
@@ -39,16 +40,11 @@ const CHANNEL_OPEN_DEADLINE_MS: f64 = 60_000.0;
 pub(super) const CHANNEL_OPEN_DEADLINE_MS_I32: i32 = 60_000;
 /// How long to let gathering run before settling for the candidates in hand.
 /// This is the ceiling for the no-candidate case only: with a usable set in
-/// hand, [`wait_ice_complete`] exits after [`ICE_QUIET_MS`] instead. Chromium
+/// hand, [`wait_ice_complete`] exits after `ICE_QUIET_MS` instead. Chromium
 /// reports `complete` only once *every* configured STUN server answered or
 /// exhausted its ~9.5 s retransmission ladder, so a single blocked server used
 /// to cost this whole deadline on every connect.
 const ICE_GATHERING_DEADLINE_MS: f64 = 10_000.0;
-/// How long gathering may stay quiet — no new candidate line — before the set
-/// in hand is taken as complete enough. One srflx (when servers are
-/// configured) plus one host/mdns candidate is all a connect needs; the quiet
-/// period lets a second prompt server still get its candidate in.
-const ICE_QUIET_MS: f64 = 400.0;
 const POLL_MS: i32 = 50;
 
 /// Build an `RTCPeerConnection`, degrading rather than failing when the browser
@@ -310,7 +306,7 @@ pub(super) fn any_err(context: &str, error: impl fmt::Display) -> JsValue {
 ///
 /// Vanilla ICE, deliberately: candidates ride inside the SDP, so gathering
 /// must finish before the envelope is written. Early exit — not trickle — is
-/// how that stays fast: once a usable set is quiet for [`ICE_QUIET_MS`], the
+/// how that stays fast: once a usable set is quiet for `ICE_QUIET_MS`, the
 /// SDP ships with the candidates in hand, which is exactly what the browser
 /// itself falls back to when a STUN server never answers. Trickle would only
 /// shave the quiet period, at the price of a wire-format change plus
@@ -323,6 +319,11 @@ pub(super) fn any_err(context: &str, error: impl fmt::Display) -> JsValue {
 /// arrives — unless the connection has no STUN servers and srflx can never
 /// come.
 async fn wait_ice_complete(peer_connection: &RtcPeerConnection, expects_srflx: bool) {
+    let expects = if expects_srflx {
+        Expects::Srflx
+    } else {
+        Expects::HostOnly
+    };
     let deadline = now_ms() + ICE_GATHERING_DEADLINE_MS;
     let mut candidates_seen = 0usize;
     let mut last_change_ms = now_ms();
@@ -347,7 +348,11 @@ async fn wait_ice_complete(peer_connection: &RtcPeerConnection, expects_srflx: b
                 candidates_seen = total;
                 last_change_ms = now;
             }
-            if gathering_settled(host + mdns, srflx, now - last_change_ms, expects_srflx) {
+            let found = Candidates {
+                local: host + mdns,
+                srflx,
+            };
+            if gather_step(found, now - last_change_ms, expects) == GatherStep::Done {
                 return;
             }
         }
@@ -355,16 +360,25 @@ async fn wait_ice_complete(peer_connection: &RtcPeerConnection, expects_srflx: b
     }
 }
 
-/// Whether the candidate set in hand is enough to stop gathering early.
-///
-/// `local` counts host plus mdns lines: Chrome obfuscates host candidates as
-/// mDNS `.local` names, so counting `host` alone would never see them.
-fn gathering_settled(local: usize, srflx: usize, quiet_ms: f64, expects_srflx: bool) -> bool {
-    local >= 1 && (srflx >= 1 || !expects_srflx) && quiet_ms >= ICE_QUIET_MS
-}
-
+/// Milliseconds on a monotonic clock, for the grace and the deadlines: the wall clock can be set back, and a
+/// session that is waited on by it is kept as long as the clock went back. `performance.now()` is monotonic;
+/// the wall clock is the fallback of a host that has none.
 pub(super) fn now_ms() -> f64 {
-    js_sys::Date::now()
+    use wasm_bindgen::JsCast as _;
+
+    let global = js_sys::global();
+    Reflect::get(&global, &JsValue::from_str("performance"))
+        .ok()
+        .and_then(|performance| {
+            Reflect::get(&performance, &JsValue::from_str("now"))
+                .ok()
+                .zip(Some(performance))
+        })
+        .and_then(|(now, performance)| {
+            let now: js_sys::Function = now.dyn_into().ok()?;
+            now.call0(&performance).ok()?.as_f64()
+        })
+        .unwrap_or_else(js_sys::Date::now)
 }
 
 /// Count ICE candidates in `sdp` and refuse a candidate-less envelope.
@@ -529,9 +543,7 @@ pub(super) async fn sleep_ms(millis: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ICE_QUIET_MS, PreAttachBacklog, count_candidates, gathering_settled};
-
-    const QUIET: f64 = ICE_QUIET_MS;
+    use super::{PreAttachBacklog, count_candidates};
 
     #[test]
     fn the_pre_attach_backlog_is_bounded_at_the_inbound_queue() {
@@ -594,67 +606,6 @@ mod tests {
             count_candidates(sdp),
             (0, 1, 0, 0, 0),
             "an mdns obfuscated host still counts as mdns"
-        );
-    }
-
-    #[test]
-    fn no_candidates_never_settles() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert!(
-            !gathering_settled(0, 0, QUIET * 100.0, true),
-            "no candidates never settles at a long quiet period"
-        );
-        assert!(
-            !gathering_settled(0, 0, QUIET * 100.0, false),
-            "no candidates never settles without a srflx wait"
-        );
-    }
-
-    #[test]
-    fn srflx_is_required_when_stun_servers_are_configured() {
-        let _guard = ::habilis_network_test_tracing::init();
-        // Host-only in hand: keep waiting — srflx is the only NAT rung.
-        assert!(
-            !gathering_settled(2, 0, QUIET, true),
-            "srflx is required when stun servers are configured"
-        );
-        assert!(
-            gathering_settled(2, 1, QUIET, true),
-            "one srflx candidate settles when stun servers are configured"
-        );
-    }
-
-    #[test]
-    fn srflx_is_waived_without_stun_servers() {
-        let _guard = ::habilis_network_test_tracing::init();
-        // host_only() / degraded config: srflx can never arrive.
-        assert!(
-            gathering_settled(1, 0, QUIET, false),
-            "srflx is waived without stun servers"
-        );
-    }
-
-    #[test]
-    fn a_fresh_candidate_resets_the_quiet_period() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert!(
-            !gathering_settled(1, 1, QUIET - 1.0, true),
-            "a fresh candidate resets the quiet period"
-        );
-        assert!(
-            gathering_settled(1, 1, QUIET, true),
-            "a candidate after the quiet period settles"
-        );
-    }
-
-    #[test]
-    fn srflx_alone_is_not_enough() {
-        let _guard = ::habilis_network_test_tracing::init();
-        // No host/mdns line yet means gathering only just started; the local
-        // candidates are instant, so their absence says "keep waiting".
-        assert!(
-            !gathering_settled(0, 1, QUIET, true),
-            "srflx alone is not enough to settle"
         );
     }
 }

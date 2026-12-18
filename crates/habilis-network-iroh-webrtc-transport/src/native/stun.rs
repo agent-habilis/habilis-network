@@ -19,12 +19,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
 use tokio::net::UdpSocket;
 
 use super::ice_config::IceConfig;
 
-use std::{array, io};
+use std::{array, error, fmt, io};
 use tokio::{net, task, time};
 /// STUN message type for a Binding Request.
 const BINDING_REQUEST: u16 = 0x0001;
@@ -61,6 +60,65 @@ fn binding_request(transaction_id: [u8; TRANSACTION_ID_LEN]) -> [u8; HEADER_LEN]
     message
 }
 
+/// Why a datagram is not the Binding Success Response that was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rejected {
+    /// Shorter than the 20-byte header.
+    ShortHeader,
+    /// A message type other than a Binding Success.
+    NotSuccess(u16),
+    /// Bytes `4..8` are not the magic cookie.
+    WrongCookie,
+    /// The transaction id is another one's.
+    OtherTransaction,
+    /// The header announces more body than the datagram holds.
+    TruncatedBody,
+    /// An attribute announces more value than the body holds.
+    TruncatedAttribute,
+    /// An address attribute with no room for its family and port.
+    ShortAddress,
+    /// An `IPv4` address attribute shorter than 8 bytes.
+    ShortIpv4,
+    /// An `IPv6` address attribute shorter than 20 bytes.
+    ShortIpv6,
+    /// An address family that is neither `IPv4` nor `IPv6`.
+    UnknownFamily(u8),
+    /// No address attribute that we understand.
+    NoAddress,
+}
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShortHeader => write!(formatter, "STUN response shorter than a header"),
+            Self::NotSuccess(kind) => {
+                write!(
+                    formatter,
+                    "STUN response is not a Binding Success (type {kind:#06x})"
+                )
+            }
+            Self::WrongCookie => write!(formatter, "STUN response has the wrong magic cookie"),
+            Self::OtherTransaction => write!(formatter, "STUN response is for another transaction"),
+            Self::TruncatedBody => write!(formatter, "STUN response body is truncated"),
+            Self::TruncatedAttribute => write!(formatter, "STUN attribute is truncated"),
+            Self::ShortAddress => write!(formatter, "address attribute too short"),
+            Self::ShortIpv4 => write!(formatter, "IPv4 address attribute too short"),
+            Self::ShortIpv6 => write!(formatter, "IPv6 address attribute too short"),
+            Self::UnknownFamily(family) => {
+                write!(formatter, "unknown STUN address family {family:#04x}")
+            }
+            Self::NoAddress => {
+                write!(
+                    formatter,
+                    "STUN response carried no address attribute we understand"
+                )
+            }
+        }
+    }
+}
+
+impl error::Error for Rejected {}
+
 /// Pull the reflexive address out of a Binding Success Response.
 ///
 /// # Errors
@@ -69,48 +127,78 @@ fn binding_request(transaction_id: [u8; TRANSACTION_ID_LEN]) -> [u8; HEADER_LEN]
 fn parse_binding_response(
     message: &[u8],
     transaction_id: &[u8; TRANSACTION_ID_LEN],
-) -> Result<SocketAddr> {
-    let header = message
-        .get(..HEADER_LEN)
-        .context("STUN response shorter than a header")?;
+) -> Result<SocketAddr, Rejected> {
+    let header = message.get(..HEADER_LEN).ok_or(Rejected::ShortHeader)?;
     let kind = u16::from_be_bytes([header[0], header[1]]);
     if kind != BINDING_SUCCESS {
-        bail!("STUN response is not a Binding Success (type {kind:#06x})");
+        return Err(Rejected::NotSuccess(kind));
     }
     if u32::from_be_bytes([header[4], header[5], header[6], header[7]]) != MAGIC_COOKIE {
-        bail!("STUN response has the wrong magic cookie");
+        return Err(Rejected::WrongCookie);
     }
     if &header[8..HEADER_LEN] != transaction_id {
-        bail!("STUN response is for another transaction");
+        return Err(Rejected::OtherTransaction);
     }
 
     let body_len = usize::from(u16::from_be_bytes([header[2], header[3]]));
     let body = message
         .get(HEADER_LEN..HEADER_LEN + body_len)
-        .context("STUN response body is truncated")?;
+        .ok_or(Rejected::TruncatedBody)?;
 
-    // Attributes are TLV, each padded to a 4-byte boundary. Prefer the XORed
-    // form; remember a plain MAPPED-ADDRESS in case that is all we get.
+    // Prefer the XORed form; remember a plain MAPPED-ADDRESS in case that is all we get.
     let mut fallback = None;
-    let mut position = 0usize;
-    while position + 4 <= body.len() {
-        let attr_type = u16::from_be_bytes([body[position], body[position + 1]]);
-        let attr_len = usize::from(u16::from_be_bytes([body[position + 2], body[position + 3]]));
-        let value_start = position + 4;
-        let value = body
-            .get(value_start..value_start + attr_len)
-            .context("STUN attribute is truncated")?;
-        match attr_type {
-            ATTR_XOR_MAPPED_ADDRESS => return decode_address(value, transaction_id, true),
+    for attribute in attributes(body) {
+        let attribute = attribute?;
+        match attribute.kind {
+            ATTR_XOR_MAPPED_ADDRESS => {
+                return decode_address(attribute.value, transaction_id, true);
+            }
             ATTR_MAPPED_ADDRESS if fallback.is_none() => {
-                fallback = decode_address(value, transaction_id, false).ok();
+                fallback = decode_address(attribute.value, transaction_id, false).ok();
             }
             _ => {}
         }
-        // Round the value length up to the next multiple of four.
-        position = value_start + attr_len.next_multiple_of(4);
     }
-    fallback.context("STUN response carried no address attribute we understand")
+    fallback.ok_or(Rejected::NoAddress)
+}
+
+/// One attribute of a STUN body: its type and its value, without the padding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Attribute<'body> {
+    kind: u16,
+    value: &'body [u8],
+}
+
+/// The attributes of `body` in order. Attributes are TLV (a type, a length, the value), each padded to a
+/// 4-byte boundary. A header with no room for its own four bytes ends the walk, and an attribute whose
+/// length runs past the body is an error and the last item.
+fn attributes(body: &[u8]) -> Attributes<'_> {
+    Attributes { body, position: 0 }
+}
+
+/// The walk of [`attributes`].
+struct Attributes<'body> {
+    body: &'body [u8],
+    position: usize,
+}
+
+impl<'body> Iterator for Attributes<'body> {
+    type Item = Result<Attribute<'body>, Rejected>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let header = self.body.get(self.position..self.position + 4)?;
+        let kind = u16::from_be_bytes([header[0], header[1]]);
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let start = self.position + 4;
+        let Some(value) = self.body.get(start..start + length) else {
+            // Nothing after a truncated attribute can be read.
+            self.position = self.body.len();
+            return Some(Err(Rejected::TruncatedAttribute));
+        };
+        // Round the value length up to the next multiple of four.
+        self.position = start + length.next_multiple_of(4);
+        Some(Ok(Attribute { kind, value }))
+    }
 }
 
 /// Decode a `MAPPED-ADDRESS`-shaped value: `reserved(1) family(1) port(2) addr(4|16)`.
@@ -119,10 +207,10 @@ fn decode_address(
     value: &[u8],
     transaction_id: &[u8; TRANSACTION_ID_LEN],
     xored: bool,
-) -> Result<SocketAddr> {
-    let family = *value.get(1).context("address attribute too short")?;
-    let high = *value.get(2).context("address attribute too short")?;
-    let low = *value.get(3).context("address attribute too short")?;
+) -> Result<SocketAddr, Rejected> {
+    let family = *value.get(1).ok_or(Rejected::ShortAddress)?;
+    let high = *value.get(2).ok_or(Rejected::ShortAddress)?;
+    let low = *value.get(3).ok_or(Rejected::ShortAddress)?;
     let raw_port = u16::from_be_bytes([high, low]);
     // The port is masked with the top 16 bits of the cookie.
     let port = if xored {
@@ -135,7 +223,7 @@ fn decode_address(
         FAMILY_IPV4 => {
             let raw: [u8; 4] = value
                 .get(4..8)
-                .context("IPv4 address attribute too short")?
+                .ok_or(Rejected::ShortIpv4)?
                 .try_into()
                 .expect("4 bytes");
             let octets = if xored {
@@ -149,7 +237,7 @@ fn decode_address(
         FAMILY_IPV6 => {
             let raw: [u8; 16] = value
                 .get(4..20)
-                .context("IPv6 address attribute too short")?
+                .ok_or(Rejected::ShortIpv6)?
                 .try_into()
                 .expect("16 bytes");
             let octets = if xored {
@@ -163,7 +251,7 @@ fn decode_address(
             };
             Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
         }
-        other => bail!("unknown STUN address family {other:#04x}"),
+        other => Err(Rejected::UnknownFamily(other)),
     }
 }
 
@@ -371,12 +459,15 @@ pub(crate) fn is_plain_stun_response(datagram: &[u8]) -> bool {
     cookie == MAGIC_COOKIE && (kind == BINDING_SUCCESS || kind == BINDING_ERROR)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::{
         ATTR_MAPPED_ADDRESS, ATTR_XOR_MAPPED_ADDRESS, BINDING_SUCCESS, FAMILY_IPV4, FAMILY_IPV6,
-        HEADER_LEN, IceConfig, MAGIC_COOKIE, TRANSACTION_ID_LEN, binding_request, gather_reflexive,
-        parse_binding_response,
+        HEADER_LEN, IceConfig, MAGIC_COOKIE, Rejected, TRANSACTION_ID_LEN, binding_request,
+        gather_reflexive, parse_binding_response,
     };
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};
@@ -858,5 +949,30 @@ mod tests {
                 "gathering gives no reflexive address when no server answers"
             );
         });
+    }
+
+    /// A message that is shorter than its header, or whose body is shorter than the header announces, is
+    /// refused for that, whatever the length it announces.
+    #[test]
+    fn a_message_cut_short_is_refused_for_being_cut_short() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut message = [0u8; HEADER_LEN + 12];
+        message[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+        message[2..4].copy_from_slice(&40u16.to_be_bytes());
+        message[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        message[8..HEADER_LEN].copy_from_slice(&TXID);
+
+        assert_eq!(
+            parse_binding_response(&message[..HEADER_LEN - 1], &TXID),
+            Err(Rejected::ShortHeader),
+            "less than a header is short"
+        );
+        for given in [HEADER_LEN, HEADER_LEN + 5, HEADER_LEN + 12] {
+            assert_eq!(
+                parse_binding_response(&message[..given], &TXID),
+                Err(Rejected::TruncatedBody),
+                "a body shorter than the 40 bytes announced is truncated"
+            );
+        }
     }
 }

@@ -68,9 +68,15 @@ pub fn backfill_interval() -> Duration {
 
 /// How often a node re-broadcasts its relay **link-state** vector (its own
 /// measured links) so every peer keeps a fresh routing graph. Steady-state cost
-/// is one small message per interval; churn triggers a fresh vector out-of-band
-/// is not yet wired, so this cadence bounds convergence time.
+/// is one small message per interval. A change of the links (a link that comes up
+/// or goes, a hop that becomes stuck) sends a vector between two ticks, paced by
+/// [`EARLY_VECTOR_GAP`].
 pub const LINKSTATE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The least time between two link vectors that a change of the links sends. Each is a
+/// broadcast to the whole mesh, and a gossip view that shuffles makes links flap: a change
+/// inside the gap goes out at its end, with the set as it stands then.
+pub const EARLY_VECTOR_GAP: Duration = Duration::from_secs(1);
 
 /// How long a peer's link-vector stays in the routing graph without a newer one,
 /// and how old a vector may be when it arrives. Three missed advertisements: a
@@ -80,8 +86,9 @@ pub const LINKSTATE_INTERVAL: Duration = Duration::from_secs(15);
 /// dropped by every peer and its routes go until its next vector (it comes back
 /// with that vector). That costs a backup path for up to one interval. A longer
 /// age keeps a crashed peer's routes longer instead. A peer's clock more than
-/// this behind ours has its vectors refused, because a vector's `seq` is the
-/// sender's wall-clock time in milliseconds.
+/// this behind ours, or more than ten minutes ahead of it (`MAX_CLOCK_AHEAD` of the multihop
+/// transport), has its vectors refused, because a vector's `seq` is the sender's wall-clock time in
+/// milliseconds.
 pub const LINKSTATE_MAX_AGE: Duration = LINKSTATE_INTERVAL.saturating_mul(3);
 
 /// How long a next hop's underlay may stay on the relay, refused by the relay
@@ -310,9 +317,14 @@ pub fn router_shutdown() -> Duration {
 /// ```
 #[must_use]
 pub fn node_leave() -> Duration {
+    node_leave_for(router_shutdown())
+}
+
+/// [`node_leave`] for a given router bound, so that the rule has no global state to read.
+fn node_leave_for(router: Duration) -> Duration {
     NODE_LEAVE
         .saturating_sub(ROUTER_SHUTDOWN)
-        .saturating_add(router_shutdown().max(ROUTER_SHUTDOWN))
+        .saturating_add(router.max(ROUTER_SHUTDOWN))
 }
 
 /// The live value of the longest wait between two probe rounds that found no lower rung, after any override in the process tuning.
@@ -660,6 +672,9 @@ pub fn init(tuning: Tuning) {
 fn current() -> Tuning {
     TUNING.get().copied().unwrap_or(Tuning::DEFAULTS)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 /// The 5 times of the relay rung follower, as the getters read them.
 struct RelayTimes {

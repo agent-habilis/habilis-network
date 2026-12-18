@@ -73,15 +73,32 @@ mod registry;
 // Same shape as `registry`: DOM-free so its tests run on the host, reached
 // only from the browser backend.
 #[cfg_attr(
-    all(not(feature = "web"), not(test)),
-    expect(dead_code, reason = "the browser hub's watchdog; its tests still run")
+    all(not(feature = "web"), not(feature = "native"), not(test)),
+    expect(
+        dead_code,
+        reason = "the watchdog of the browser hub and of the native driver; its tests still run"
+    )
 )]
 mod connection_phase;
 #[cfg_attr(
     all(not(feature = "web"), not(test)),
-    expect(dead_code, reason = "the browser hub's watchdog; its tests still run")
+    expect(
+        dead_code,
+        reason = "the wait of the browser for ICE gathering; its tests still run"
+    )
+)]
+mod gather;
+#[cfg_attr(
+    all(not(feature = "web"), not(feature = "native"), not(test)),
+    expect(
+        dead_code,
+        reason = "the watchdog of the browser hub and of the native driver; its tests still run"
+    )
 )]
 mod verdict;
+// The browser hub's counter snapshot, with no DOM type in it so that its tests and proofs run on the
+// host.
+mod session_counts;
 #[cfg(any(feature = "native", feature = "web"))]
 mod web_rtc_preferred;
 #[cfg(feature = "test-hooks")]
@@ -98,6 +115,7 @@ pub(crate) use consts::{IN_QUEUE, OUT_QUEUE};
 #[cfg(any(feature = "native", feature = "web"))]
 pub(crate) use drop_policy::{drops_are_sustained, should_log_drop};
 pub use ice_uri::accept_ice_uri;
+pub use session_counts::SessionCounts;
 pub use signal_envelope::{MAX_ENVELOPE_BYTES, SIGNAL_VERSION, SignalEnvelope};
 pub use signal_error::SignalError;
 
@@ -151,7 +169,7 @@ mod web;
 pub use web::{
     BrowserHubTransport, BrowserRtcTransport, BrowserSession, BrowserSessionGuard,
     DataChannelCounters, IceServer, IceServers, PendingAnswer as BrowserPendingAnswer,
-    PendingOffer as BrowserPendingOffer, SelectedPairStats, SessionCounters, SessionCounts,
+    PendingOffer as BrowserPendingOffer, SelectedPairStats, SessionCounters,
     answer as browser_answer, log_signal_sdps, offer as browser_offer,
 };
 

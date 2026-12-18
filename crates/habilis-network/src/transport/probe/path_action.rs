@@ -23,3 +23,6 @@ pub(crate) fn path_action(selected: PathKind, has_session: bool) -> PathAction {
         PathKind::Ip | PathKind::WebRtc => PathAction::Proven,
     }
 }
+
+#[cfg(kani)]
+mod proofs;

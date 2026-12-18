@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use habilis_network_iroh_transport_util::{Rung, custom_rung, is_blocked_to, remote_id_of};
-use iroh::endpoint::Connection;
 use iroh::endpoint::transports::Addr;
+use iroh::endpoint::{Connection, Path};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use n0_future::StreamExt;
 use n0_future::time::{Duration, Instant, MissedTickBehavior};
@@ -29,13 +29,22 @@ use tokio::sync::mpsc;
 
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, write_cell};
+use crate::link_estimate::{LinkEstimate, PathReading};
+use gate_reading::Reading;
+use hop_state::HopState;
+use open_path::OpenPath;
+use turn::Turn;
 
 use n0_future::time as n0future_time;
-use std::mem;
 use tokio::sync;
+mod byte_budget;
 mod delivered;
 mod forward_acceptor;
 mod forwarder;
+mod gate_reading;
+mod hop_state;
+mod open_path;
+mod turn;
 
 pub(crate) use delivered::Delivered;
 pub(crate) use forward_acceptor::ForwardAcceptor;
@@ -68,6 +77,10 @@ const DIAL_ATTEMPTS: usize = 4;
 /// rarely, and asking for it on every cell would cost more than the cell.
 const PATH_RECHECK: Duration = Duration::from_millis(250);
 
+/// How often a writer reads the round trip and the counters of its selected path for the cost
+/// of the link.
+const COST_READING_EVERY: Duration = Duration::from_secs(1);
+
 /// The open paths of a connection, each with whether it is the selected one.
 fn paths_of(connection: &Connection) -> Vec<(TransportAddr, bool)> {
     let mut out = Vec::new();
@@ -81,9 +94,17 @@ fn paths_of(connection: &Connection) -> Vec<(TransportAddr, bool)> {
 /// Nothing selected is not trusted: the engine's own rule for payload
 /// (`payload_allowed_on`) refuses until a path is selected.
 fn direct_for_writer<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>) -> bool {
-    paths
-        .into_iter()
-        .any(|(address, selected)| *selected && !matches!(address, TransportAddr::Relay(_)))
+    OpenPath::any_direct_for_writer(open_paths(paths))
+}
+
+/// The paths as the gate rule reads them: relay or not, selected or not.
+fn open_paths<'a>(
+    paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>,
+) -> impl Iterator<Item = OpenPath> {
+    paths.into_iter().map(|(address, selected)| OpenPath {
+        relay: matches!(address, TransportAddr::Relay(_)),
+        selected: *selected,
+    })
 }
 
 /// Whether a connection that we accepted has an open path that is not the relay.
@@ -95,9 +116,7 @@ fn direct_for_writer<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, boo
 /// came over the relay is admitted while an IP path is also open. The dialler's
 /// writer gate refuses relay cells, and iroh shows no path per datagram.
 fn direct_for_inbound<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>) -> bool {
-    paths
-        .into_iter()
-        .any(|(address, _)| !matches!(address, TransportAddr::Relay(_)))
+    OpenPath::any_direct_for_inbound(open_paths(paths))
 }
 
 /// The paths that a test has not taken from this node: `blocked` names the ones it took.
@@ -200,14 +219,13 @@ impl RelayGate {
     /// `admits`, with the paths of the connection read by `read_paths`, which runs only when
     /// the last reading is old.
     fn admits_paths(&mut self, read_paths: impl FnOnce() -> Vec<(TransportAddr, bool)>) -> bool {
-        if self.allow_relay {
-            return true;
-        }
         let now = Instant::now();
-        let fresh =
-            matches!(&self.reading, Some((at, _)) if now.duration_since(*at) < PATH_RECHECK);
-        if !fresh {
-            self.reading = Some((now, read_paths()));
+        let age = self.reading.as_ref().map(|(at, _)| now.duration_since(*at));
+        let step = Reading::of(self.allow_relay, age, PATH_RECHECK);
+        match step {
+            Reading::NotNeeded => return true,
+            Reading::Reuse => {}
+            Reading::Reread => self.reading = Some((now, read_paths())),
         }
         let paths = self
             .reading
@@ -220,9 +238,9 @@ impl RelayGate {
         };
         // The cell path allocates nothing: the text of the paths is built only when the
         // reading is new or the verdict changed.
-        let changed = !fresh || self.last_admitted != Some(admitted);
+        let logs = step.logs(self.last_admitted, admitted);
         self.last_admitted = Some(admitted);
-        if !admitted && changed {
+        if logs {
             let paths = path_list(paths.iter().cloned());
             if self.last_refused_paths.as_deref() != Some(paths.as_str()) {
                 match self.role {
@@ -237,30 +255,6 @@ impl RelayGate {
             }
         }
         admitted
-    }
-}
-
-/// How the gate of this node sees the connection to one next hop.
-///
-/// The hop is in one of three states, and only the third leaves the candidates of a cell:
-///
-/// - `Admit`: a selected path that is not the relay, and the gate may read it. Cells go out.
-/// - `Wait`: no such path now, whatever the history of the connection: a path came and was lost, or none
-///   came yet. The hop stays a candidate, behind every hop that admits. Its cells wait in the bounded queue of
-///   its writer, and the wait ends when a path is selected, when the connection closes, or at the deadline.
-/// - `Stuck`: the wait lasted the deadline. The hop is no candidate and is not advertised as a link, and the
-///   cells that waited are dropped and counted.
-#[derive(Debug, Clone, Copy)]
-enum HopState {
-    Admit,
-    Wait { since: Instant },
-    Stuck,
-}
-
-impl HopState {
-    /// Whether two states are the same state, the time of a wait aside.
-    fn same_kind(self, other: Self) -> bool {
-        mem::discriminant(&self) == mem::discriminant(&other)
     }
 }
 
@@ -307,8 +301,9 @@ struct WriterPool {
     refused_on_relay: AtomicU64,
     /// The relay rule's verdict per next hop, keyed like `writers`.
     health: Mutex<HashMap<UnderlayId, HopHealth>>,
-    /// Woken when the gate starts to refuse a hop, and when it admits one that it
-    /// refused: the moments at which the best first hop to a peer can change.
+    /// Woken when the gate starts to refuse a hop, when a refused hop becomes stuck, and when it admits one
+    /// that it refused: the moments at which the best first hop to a peer, or the links that this node
+    /// advertises, can change.
     route_wake: Arc<sync::Notify>,
     /// Raised each time a hop changes its state (admit, wait, stuck), so a next hop that was computed from the
     /// states can tell that it is stale.
@@ -316,6 +311,10 @@ struct WriterPool {
     /// The connection of each live writer, keyed like `writers`, for a test that reads its paths.
     #[cfg(feature = "test-hooks")]
     connections: Mutex<HashMap<UnderlayId, Connection>>,
+    /// What the writers measured on the link to each hop, by its application id. An entry
+    /// outlives its writer: a link that went quiet and closed keeps its cost, so traffic that
+    /// left a slow link does not come back to it only because its measure is gone.
+    estimates: Mutex<HashMap<AppId, LinkEstimate>>,
 }
 
 impl WriterPool {
@@ -339,12 +338,12 @@ impl WriterPool {
     /// Charge `cell` to the byte budget. `None` when the budget is spent: the bytes are given back.
     fn charge(pool: &Arc<Self>, cell: Cell) -> Option<Charged> {
         let cost = cell.packet.len();
-        let total = pool.queued_bytes.fetch_add(cost, Ordering::Relaxed) + cost;
+        let queued = pool.queued_bytes.fetch_add(cost, Ordering::Relaxed);
         let charged = Charged {
             cell,
             pool: Arc::clone(pool),
         };
-        (total <= FORWARD_QUEUE_BYTES).then_some(charged)
+        byte_budget::fits(queued, cost, FORWARD_QUEUE_BYTES).then_some(charged)
     }
 
     /// The number of changes of state that the hops have had.
@@ -364,7 +363,7 @@ impl WriterPool {
                 state: HopState::Admit,
             },
         );
-        if replaced.is_some_and(|hop| !hop.state.same_kind(HopState::Admit)) {
+        if replaced.is_some_and(|hop| hop.state.is_off_the_gate()) {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -375,7 +374,7 @@ impl WriterPool {
             .lock()
             .expect("health mutex poisoned")
             .remove(&underlay);
-        if removed.is_some_and(|hop| !hop.state.same_kind(HopState::Admit)) {
+        if removed.is_some_and(|hop| hop.state.is_off_the_gate()) {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(feature = "test-hooks")]
@@ -394,24 +393,23 @@ impl WriterPool {
             // only when its entry was forgotten under it, which `retire` prevents.
             return HopState::Stuck;
         };
-        match hop.state {
-            HopState::Admit => {
-                hop.state = HopState::Wait {
-                    since: Instant::now(),
-                };
-                self.gate_generation.fetch_add(1, Ordering::Relaxed);
-                self.route_wake.notify_one();
-            }
-            HopState::Wait { since } if since.elapsed() >= stuck_after => {
-                hop.state = HopState::Stuck;
-                self.gate_generation.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let step = hop.state.not_admitted(now, |since| {
+            now.saturating_duration_since(since) >= stuck_after
+        });
+        hop.state = step.next;
+        if step.moved {
+            self.gate_generation.fetch_add(1, Ordering::Relaxed);
+            // A hop that went into wait, or into stuck, changes the candidates: the node advertises its links
+            // again now, not at the next link-state tick.
+            self.route_wake.notify_one();
+            if matches!(step.next, HopState::Stuck) {
                 tracing::warn!(
                     hop = %underlay.fmt_short(),
                     app_id = %hop.app_id.fmt_short(),
                     "multihop underlay stays on the relay: this hop is not advertised as a link"
                 );
             }
-            HopState::Wait { .. } | HopState::Stuck => {}
         }
         hop.state
     }
@@ -422,8 +420,10 @@ impl WriterPool {
         let Some(hop) = health.get_mut(&underlay) else {
             return;
         };
-        let before = mem::replace(&mut hop.state, HopState::Admit);
-        if !before.same_kind(HopState::Admit) {
+        let before = hop.state;
+        let step = before.admitted();
+        hop.state = step.next;
+        if step.moved {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
             self.route_wake.notify_one();
         }
@@ -462,6 +462,67 @@ impl WriterPool {
         (stuck, waiting)
     }
 
+    /// Take a reading of the selected direct path to the hop of `underlay`.
+    fn note_reading(&self, underlay: UnderlayId, reading: PathReading) {
+        let app_id = {
+            let health = self.health.lock().expect("health mutex poisoned");
+            let Some(hop) = health.get(&underlay) else {
+                return;
+            };
+            hop.app_id
+        };
+        let now = Instant::now();
+        let mut estimates = self.estimates.lock().expect("estimates mutex poisoned");
+        estimates
+            .entry(app_id)
+            .and_modify(|estimate| estimate.update(reading, now))
+            .or_insert_with(|| LinkEstimate::new(reading, now));
+    }
+
+    /// The measured part of the cost of the link to `app_id`, when a reading came less than
+    /// `max_age` ago. An older estimate is dropped.
+    pub(crate) fn measured_part(&self, app_id: AppId, max_age: Duration) -> Option<u32> {
+        let mut estimates = self.estimates.lock().expect("estimates mutex poisoned");
+        let estimate = estimates.get(&app_id)?;
+        if estimate.read_at().elapsed() >= max_age {
+            estimates.remove(&app_id);
+            return None;
+        }
+        Some(estimate.measured_part())
+    }
+
+    /// Tests only: the link to `app_id` measured `rtt` and no loss, now.
+    #[cfg(test)]
+    fn set_rtt_for_test(&self, app_id: AppId, rtt: Duration) {
+        use iroh::endpoint::PathId;
+        let reading = PathReading {
+            connection: 0,
+            path: PathId::ZERO,
+            rtt,
+            sent: 0,
+            lost: 0,
+        };
+        self.estimates
+            .lock()
+            .expect("estimates mutex poisoned")
+            .insert(app_id, LinkEstimate::new(reading, Instant::now()));
+    }
+
+    /// Drop the estimates whose last reading is `max_age` old or more: their peers are gone or
+    /// quiet, and the map holds only live links.
+    pub(crate) fn prune_estimates(&self, max_age: Duration) {
+        let mut estimates = self.estimates.lock().expect("estimates mutex poisoned");
+        estimates.retain(|_, estimate| estimate.read_at().elapsed() < max_age);
+    }
+
+    /// Forget what was measured on the link to `app_id`: the peer left.
+    pub(crate) fn forget_estimate(&self, app_id: AppId) {
+        self.estimates
+            .lock()
+            .expect("estimates mutex poisoned")
+            .remove(&app_id);
+    }
+
     /// The hops that waited for the whole deadline: no candidates, and not advertised as links.
     fn stuck_app_ids(&self) -> Vec<AppId> {
         let health = self.health.lock().expect("health mutex poisoned");
@@ -470,6 +531,28 @@ impl WriterPool {
             .filter(|hop| matches!(hop.state, HopState::Stuck));
         stuck.map(|hop| hop.app_id).collect()
     }
+}
+
+/// A reading of the selected path of `connection` for the cost of the link: none while no path is
+/// selected, while the selected path is the relay, and while nothing came back on it, as the round
+/// trip is then the initial guess of QUIC and not a measure.
+fn reading_of(connection: &Connection) -> Option<PathReading> {
+    let paths = connection.paths();
+    let selected = paths.iter().find(Path::is_selected)?;
+    if selected.is_relay() {
+        return None;
+    }
+    let stats = selected.stats();
+    if stats.udp_rx.datagrams == 0 {
+        return None;
+    }
+    Some(PathReading {
+        connection: connection.stable_id(),
+        path: selected.id(),
+        rtt: stats.rtt,
+        sent: stats.udp_tx.datagrams,
+        lost: stats.lost_packets,
+    })
 }
 
 /// A cell that this node does not send: counted, and its bytes go back to the budget with the charge.
@@ -557,9 +640,12 @@ async fn drain_to_hop(
     // A cell that the writer took from its queue while the hop was in wait. It goes first when the wait ends.
     let mut held: Option<Charged> = None;
     let mut state = settle(&mut gate, &connection, pool, key, rule);
+    let mut next_reading = Instant::now();
     loop {
-        // While the hop waits, the queue is not read: the cells stay in its bounded channel.
-        let reading = !matches!(state, HopState::Wait { .. });
+        // While the hop waits, the queue is not read: the cells stay in its bounded channel, and none is held
+        // when the queue is read.
+        let reading = Turn::of(&state).reads_queue();
+        let mut took: Option<Charged> = None;
         tokio::select! {
             // A connection that ended under us ends the writer. Without this arm a
             // dead connection with no cell in flight is read by the tick below as
@@ -570,45 +656,50 @@ async fn drain_to_hop(
             }
             next = rx.recv(), if reading => {
                 let Some(cell) = next else { break };
+                took = Some(cell);
                 state = settle(&mut gate, &connection, pool, key, rule);
-                match state {
-                    HopState::Admit => {
-                        write_cell(&mut send, &cell.cell)
-                            .await
-                            .context("underlay write failed")?;
-                    }
-                    HopState::Wait { .. } => held = Some(cell),
-                    // Dropped like any other loss: QUIC above retransmits, and a direct path takes over
-                    // once one opens.
-                    HopState::Stuck => drop_cell(pool, cell),
-                }
             }
             event = path_events.next(), if events_open && !rule.allow_relay => {
                 events_open = event.is_some();
                 gate.forget_reading();
                 state = settle(&mut gate, &connection, pool, key, rule);
             }
-            _ = recheck.tick(), if !rule.allow_relay => {
-                state = settle(&mut gate, &connection, pool, key, rule);
+            // The tick runs whatever the relay rule, so the writer of a quiet hop reads its path for
+            // the cost of the link; only a hop under the rule is settled again.
+            _ = recheck.tick() => {
+                if !rule.allow_relay {
+                    state = settle(&mut gate, &connection, pool, key, rule);
+                }
             }
         }
-        match state {
-            HopState::Admit => {
-                if let Some(cell) = held.take() {
-                    write_cell(&mut send, &cell.cell)
-                        .await
-                        .context("underlay write failed")?;
-                }
+        // The cell that waited goes before the one just taken, and both meet the turn of the state that the
+        // arm settled.
+        let turn = Turn::of(&state);
+        for slot in [held.take(), took] {
+            let Some(cell) = slot else { continue };
+            match turn {
+                Turn::Write => write_cell(&mut send, &cell.cell)
+                    .await
+                    .context("underlay write failed")?,
+                Turn::Wait => held = Some(cell),
+                // Dropped like any other loss: QUIC above retransmits, and a direct path takes over once one
+                // opens.
+                Turn::Discard => drop_cell(pool, cell),
             }
-            HopState::Wait { .. } => {}
-            HopState::Stuck => {
-                if let Some(cell) = held.take() {
-                    drop_cell(pool, cell);
-                }
-                while let Ok(cell) = rx.try_recv() {
-                    drop_cell(pool, cell);
-                }
+        }
+        if turn == Turn::Discard {
+            while let Ok(cell) = rx.try_recv() {
+                drop_cell(pool, cell);
             }
+        }
+        // A turn with no reading (no direct path selected yet, or nothing back on it) leaves the
+        // next turn free to read.
+        if turn == Turn::Write
+            && Instant::now() >= next_reading
+            && let Some(measure) = reading_of(&connection)
+        {
+            pool.note_reading(key, measure);
+            next_reading = Instant::now() + COST_READING_EVERY;
         }
     }
     let _ = send.finish();
@@ -635,6 +726,7 @@ mod tests {
     use crate::app_id::{AppId, UnderlayId};
     use crate::cell::{Cell, MAX_CELL_HOPS};
     use crate::destination::Destination;
+    use crate::hop_budget::HopBudget;
     use crate::next_hop::NextHop;
     use crate::test_support;
     use crate::topology::{LinkVector, Topology};
@@ -716,6 +808,44 @@ mod tests {
         links: &[(AppId, u32)],
     ) {
         learn_vector_at(forwarder, node, topology::wall_clock_ms(), address, links);
+    }
+
+    /// A node of a mesh of a test: its seed, its underlay address, and the links that it names.
+    type Member = (u8, EndpointAddr, Vec<(AppId, u32)>);
+
+    /// Feed the topology with a mesh whose members name each other. `members` are `(seed, address, links)`; a link
+    /// that one member names and the other does not gets its other end at the same cost, because a link is an edge
+    /// only when both ends name it. A link to a node that has no vector here stays one-way, and is no edge.
+    fn learn_mesh(forwarder: &Forwarder, members: &[Member]) {
+        learn_mesh_at(forwarder, topology::wall_clock_ms(), members);
+    }
+
+    /// [`learn_mesh`] with the `seq` of the vectors: a newer one replaces the older.
+    fn learn_mesh_at(forwarder: &Forwarder, seq: u64, members: &[Member]) {
+        let ids: Vec<AppId> = members
+            .iter()
+            .map(|member| stranger(member.0).app_id)
+            .collect();
+        let mut links: Vec<Vec<(AppId, u32)>> =
+            members.iter().map(|member| member.2.clone()).collect();
+        let mut claims: Vec<(usize, AppId, u32)> = Vec::new();
+        let outs = links.iter().enumerate();
+        for (from, out) in outs {
+            for (to, cost) in out {
+                claims.push((from, *to, *cost));
+            }
+        }
+        for (from, to, cost) in claims {
+            if let Some(at) = ids.iter().position(|id| *id == to)
+                && !links[at].iter().any(|(named, _)| *named == ids[from])
+            {
+                links[at].push((ids[from], cost));
+            }
+        }
+        let paired = members.iter().zip(&links);
+        for ((seed, address, _), out) in paired {
+            learn_vector_at(forwarder, *seed, seq, address, out);
+        }
     }
 
     /// [`learn_vector`] with the `seq` of the vector: a newer one replaces the older.
@@ -832,6 +962,24 @@ mod tests {
         });
     }
 
+    /// A cell that ends here after the local transport is gone is dropped and counted, with no warning: the
+    /// endpoint above shut down, and a cell that was already on the way is no fault. A full inbox is one.
+    #[test]
+    fn a_cell_for_a_closed_transport_is_dropped_without_a_warning() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (forwarder, app, received) = forwarder().await;
+            drop(received);
+            let source = stranger(1);
+            forwarder.handle_cell(cell(app, source.app_id, MAX_CELL_HOPS), source.underlay_id);
+            let counters = forwarder.counters();
+            assert_eq!(
+                (counters.delivered, counters.dropped),
+                (0, 1),
+                "the cell is dropped and counted"
+            );
+        });
+    }
+
     #[test]
     fn a_packet_that_does_not_fit_the_buffer_is_counted_as_dropped() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -861,20 +1009,14 @@ mod tests {
                 UnderlayId::new(underlay_of(3).id),
             );
             let now = topology::wall_clock_ms();
-            learn_vector_at(
+            learn_mesh_at(
                 &forwarder,
-                99,
                 now,
-                &forwarder.underlay.addr(),
-                &[(destination.app_id, 1)],
-            );
-            learn_vector_at(&forwarder, 2, now, &underlay_of(2), &[]);
-            learn_vector_at(
-                &forwarder,
-                3,
-                now,
-                &underlay_of(3),
-                &[(destination.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(destination.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
 
             forwarder.handle_cell(
@@ -889,13 +1031,14 @@ mod tests {
                 assert!(!has_writer(&forwarder, helper_key), "and not to H");
             }
 
-            // The node drops D from its own links. H still holds D.
-            learn_vector_at(
+            // The node drops D from its own links. H still holds D, and names the node back.
+            learn_mesh_at(
                 &forwarder,
-                99,
                 now + 1,
-                &forwarder.underlay.addr(),
-                &[(helper.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(helper.app_id, 1)]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
             forwarder.handle_cell(
                 cell(destination.app_id, source.app_id, MAX_CELL_HOPS),
@@ -920,14 +1063,18 @@ mod tests {
                 UnderlayId::new(underlay_of(2).id),
                 UnderlayId::new(underlay_of(3).id),
             );
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(destination.app_id, 1), (helper.app_id, 5)],
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(destination.app_id, 1), (helper.app_id, 5)],
+                    ),
+                    (2, underlay_of(2), vec![]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
-            learn_vector(&forwarder, 2, &underlay_of(2), &[]);
-            learn_vector(&forwarder, 3, &underlay_of(3), &[(destination.app_id, 1)]);
             forwarder.hold_hop_for_test(destination_key, destination.app_id);
 
             forwarder.handle_cell(
@@ -946,11 +1093,12 @@ mod tests {
         });
     }
 
-    /// 9c. A loop ends at the limit. Three nodes whose tables form a ring (each believes that the next one reaches `destination`)
-    /// pass one cell round and round: it is forwarded 8 times at most, one node counts a `hop_limit`, and nothing is
-    /// delivered.
+    /// 9c. A loop ends within the limit. Three nodes whose tables form a ring (each believes that the next one
+    /// reaches `destination` in one more link) pass one cell round and round. Each node looks only at paths that the
+    /// forwards left can finish, so the node that holds the cell with one forward left finds no neighbor that is the
+    /// destination: the cell is forwarded 7 times, dropped as `no_next_hop`, and nothing is delivered.
     #[test]
-    fn a_cell_in_a_ring_of_tables_is_forwarded_eight_times_and_then_dropped() {
+    fn a_cell_in_a_ring_of_tables_is_dropped_when_no_path_fits_its_forwards_left() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (first, second, third) = (
                 loopback_node(11, Duration::from_secs(20)).await,
@@ -967,11 +1115,18 @@ mod tests {
                     node.underlay_addr.clone(),
                     vec![(next.hop.app_id, 1)],
                 );
+                // the next one names the link back, and the destination, which names the next one back
                 let theirs = LinkVector::signed(
                     &next.app_secret,
                     topology::wall_clock_ms(),
                     next.underlay_addr.clone(),
-                    vec![(destination, 1)],
+                    vec![(destination, 1), (node.hop.app_id, 1)],
+                );
+                let beyond = LinkVector::signed(
+                    &SecretKey::from_bytes(&[50; 32]),
+                    topology::wall_clock_ms(),
+                    underlay_of(50),
+                    vec![(next.hop.app_id, 1)],
                 );
                 let mut topology = node
                     .forwarder
@@ -980,6 +1135,7 @@ mod tests {
                     .expect("topology lock poisoned");
                 topology.ingest(own);
                 topology.ingest(theirs);
+                topology.ingest(beyond);
             }
 
             assert_eq!(
@@ -997,19 +1153,24 @@ mod tests {
                 sum
             };
             let deadline = std_Instant::now() + Duration::from_secs(20);
-            while total(|counters| counters.hop_limit) == 0 && std_Instant::now() < deadline {
+            while total(|counters| counters.no_next_hop) == 0 && std_Instant::now() < deadline {
                 time::sleep(Duration::from_millis(50)).await;
             }
 
             assert_eq!(
-                total(|counters| counters.hop_limit),
+                total(|counters| counters.no_next_hop),
                 1,
-                "one node dropped the cell at the limit"
+                "the node with one forward left found no path that fits it"
+            );
+            assert_eq!(
+                total(|counters| counters.hop_limit),
+                0,
+                "no cell ran out of forwards"
             );
             assert_eq!(
                 total(|counters| counters.forwarded),
-                u64::from(MAX_CELL_HOPS),
-                "the cell was forwarded as many times as the limit allows, and no more"
+                u64::from(MAX_CELL_HOPS - 1),
+                "the cell was forwarded while a path fit its forwards left"
             );
             assert_eq!(
                 total(|counters| counters.delivered),
@@ -1087,12 +1248,13 @@ mod tests {
             let (forwarder, app, mut received) = forwarder().await;
             let (upstream, destination) = (stranger(1), stranger(2));
             // This node links to its upstream, and the upstream alone reaches the destination.
-            learn_vector(&forwarder, 1, &underlay_of(1), &[(destination.app_id, 1)]);
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(upstream.app_id, 1)],
+                &[
+                    (1, underlay_of(1), vec![(destination.app_id, 1)]),
+                    (99, forwarder.underlay.addr(), vec![(upstream.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                ],
             );
             let _ = app;
             let table = forwarder.topology.read().expect("topology lock poisoned");
@@ -1120,13 +1282,13 @@ mod tests {
             let (forwarder, _app, mut received) = forwarder().await;
             let (source, next) = (stranger(1), stranger(5));
             // This node links to the next node, which has a vector, and the next node is the destination.
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(next.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(next.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
             let subject = cell(next.app_id, source.app_id, MAX_CELL_HOPS);
             forwarder.handle_cell(subject, source.underlay_id);
             assert!(received.try_recv().is_err(), "not ours to deliver");
@@ -1499,7 +1661,10 @@ mod tests {
                 .expect("writers mutex poisoned");
             writers.get(&to.hop.underlay_id).map(mpsc::Sender::capacity)
         };
-        let held = free_places == Some(super::WRITER_QUEUE);
+        // Held: the writer took the cell from its queue, and its bytes are still charged. A cell that
+        // went out, or was dropped at once, frees its bytes before the close and proves nothing.
+        let held = free_places == Some(super::WRITER_QUEUE)
+            && from.forwarder.pool.queued_bytes.load(Ordering::Relaxed) > 0;
         if held {
             to.forwarder.underlay.close().await;
             let deadline = std_Instant::now() + Duration::from_secs(8);
@@ -1511,6 +1676,10 @@ mod tests {
         }
         let charged = from.forwarder.pool.queued_bytes.load(Ordering::Relaxed);
         habilis_network_iroh_transport_util::block_ip_to(local, []);
+        // A try that did not hold its cell ends here, and the cell can still be on the way: both nodes
+        // close now, so no cell reaches a node whose inbox this try no longer reads.
+        to.forwarder.underlay.close().await;
+        from.forwarder.underlay.close().await;
         held.then_some(charged)
     }
 
@@ -1641,13 +1810,13 @@ mod tests {
             );
             let (forwarder, _app, _received) = forwarder().await;
             let neighbor = stranger(2);
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(neighbor.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(neighbor.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 2, &underlay_of(2), &[]);
             let key = UnderlayId::new(underlay_of(2).id);
 
             forwarder.hold_hop_for_test(key, neighbor.app_id);
@@ -1749,23 +1918,38 @@ mod tests {
             let (near, far, dst) = (stranger(5), stranger(6), stranger(8));
             // This node links to `near` (cost 1) and to `far` (cost 9). `near` is the destination itself and has no
             // vector. `far` has one, and reaches the destination.
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(near.app_id, 1), (far.app_id, 9)],
-            );
-            learn_vector(&forwarder, 6, &underlay_of(6), &[(near.app_id, 1)]);
-
-            assert_eq!(
-                forwarder.next_hop(near.app_id, None),
-                NextHop::Forward(far.app_id),
-                "the near neighbor has no vector, so the way through the far one is taken"
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(near.app_id, 1), (far.app_id, 9)],
+                    ),
+                    (6, underlay_of(6), vec![(near.app_id, 1)]),
+                ],
             );
 
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
             assert_eq!(
-                forwarder.next_hop(near.app_id, None),
+                forwarder.next_hop(near.app_id, None, HopBudget::ORIGIN),
+                NextHop::Unreachable,
+                "the near neighbor has no vector, so it names no link back: no edge reaches it, not even the far one's"
+            );
+
+            learn_mesh(
+                &forwarder,
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(near.app_id, 1), (far.app_id, 9)],
+                    ),
+                    (6, underlay_of(6), vec![(near.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
+            );
+            assert_eq!(
+                forwarder.next_hop(near.app_id, None, HopBudget::ORIGIN),
                 NextHop::Forward(near.app_id),
                 "with its vector the near neighbor is the next hop"
             );
@@ -1798,13 +1982,13 @@ mod tests {
                 "a packet to ourselves needs no transport"
             );
 
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(neighbor.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(neighbor.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
             assert_eq!(
                 forwarder.originate(neighbor.app_id, vec![1, 2]),
                 Ok(()),
@@ -1840,6 +2024,28 @@ mod tests {
             assert!(woke(&wake).await, "the recovery of a refused hop");
             pool.note_admitted(hop);
             assert!(!woke(&wake).await, "an admitted hop that stays admitted");
+        });
+    }
+
+    /// A hop that waited for the deadline becomes stuck and leaves the link vector: the pool wakes then too,
+    /// once, so that the node advertises its links at once and not at the next link-state tick.
+    #[test]
+    fn the_pool_wakes_when_a_waiting_hop_becomes_stuck() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network_iroh_multihop_transport::underlay",
+                "multihop underlay stays on the relay: this hop is not advertised as a link",
+            );
+            let (hop, app) = (stranger(15).underlay_id, stranger(16).app_id);
+            let pool = super::WriterPool::default();
+            let wake = Arc::clone(&pool.route_wake);
+            pool.track(hop, app);
+            pool.note_waiting(hop, Duration::ZERO);
+            assert!(woke(&wake).await, "the first refusal");
+            pool.note_waiting(hop, Duration::ZERO);
+            assert!(woke(&wake).await, "the wait that reached the deadline");
+            pool.note_waiting(hop, Duration::ZERO);
+            assert!(!woke(&wake).await, "a hop that stays stuck is not news");
         });
     }
 
@@ -2236,7 +2442,8 @@ mod tests {
         use habilis_network_iroh_transport_util::{Rung, block_rung};
 
         let _guard = ::habilis_network_test_tracing::init();
-        let local: EndpointId = SecretKey::from_bytes(&[41; 32]).public();
+        // A seed no node of another test uses: the block tables are shared by the tests of the process.
+        let local: EndpointId = SecretKey::from_bytes(&[146; 32]).public();
         let relay: iroh::RelayUrl = "http://127.0.0.1:1".parse().expect("relay url");
         let ip: SocketAddr = "127.0.0.1:2".parse().expect("ip addr");
         let paths = || {

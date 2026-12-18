@@ -12,6 +12,7 @@
 use std::borrow::Borrow;
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
+use std::marker::PhantomData;
 
 /// A set that holds at most `capacity` items. When an insert goes past the limit, the oldest item
 /// is dropped.
@@ -32,9 +33,7 @@ use std::hash::Hash;
 /// ```
 #[derive(Debug, Clone)]
 pub struct BoundedFifoSet<T> {
-    capacity: usize,
-    set: HashSet<T>,
-    order: VecDeque<T>,
+    core: FifoCore<T, HashSet<T>, VecDeque<T>>,
 }
 
 impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
@@ -42,29 +41,38 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
-            // Clamp to >= 1 (mirrors `BoundedIdSet`): a 0 capacity would make
-            // every insert immediately evict itself, leaving the set
-            // permanently empty while reporting inserts as "new" — silently
-            // broken membership.
-            capacity: capacity.max(1),
-            set: HashSet::new(),
-            order: VecDeque::new(),
+            core: FifoCore::new(capacity, HashSet::new(), VecDeque::new()),
         }
     }
 
     /// Insert `item`; `true` if newly added, `false` if already present.
     /// Evicts the oldest entry when this pushes past `capacity`.
     pub fn insert(&mut self, item: T) -> bool {
-        if !self.set.insert(item.clone()) {
-            return false;
+        self.core.insert(item)
+    }
+
+    /// Insert `item` and return the item that this evicted, if any. An item that is already present
+    /// changes nothing and evicts nothing. The caller that owns state for each item releases the state
+    /// of the evicted one.
+    ///
+    /// # Examples
+    ///
+    /// The oldest item comes back when a full set takes a new one.
+    ///
+    /// ```
+    /// use habilis_network_util::bounded_fifo_set::BoundedFifoSet;
+    ///
+    /// let mut set = BoundedFifoSet::new(2);
+    /// assert_eq!(set.insert_evicting(1), None);
+    /// assert_eq!(set.insert_evicting(2), None);
+    /// assert_eq!(set.insert_evicting(2), None);
+    /// assert_eq!(set.insert_evicting(3), Some(1));
+    /// ```
+    pub fn insert_evicting(&mut self, item: T) -> Option<T> {
+        match self.core.place(item) {
+            Placed::Evicted(oldest) => Some(oldest),
+            Placed::Present | Placed::Added => None,
         }
-        self.order.push_back(item);
-        if self.order.len() > self.capacity
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.set.remove(&oldest);
-        }
-        true
     }
 
     /// Remove `item`, keeping the eviction queue consistent. `true` if present.
@@ -73,12 +81,7 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
         T: Borrow<Query>,
         Query: Eq + Hash + ?Sized,
     {
-        if self.set.remove(item) {
-            self.order.retain(|queued| queued.borrow() != item);
-            true
-        } else {
-            false
-        }
+        self.core.remove(item)
     }
 
     /// Whether the set holds the item.
@@ -87,24 +90,24 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
         T: Borrow<Query>,
         Query: Eq + Hash + ?Sized,
     {
-        self.set.contains(item)
+        self.core.contains(item)
     }
 
     /// The items, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.set.iter()
+        self.core.members.iter()
     }
 
     /// The item that the next eviction drops: the oldest.
     #[must_use]
     pub fn oldest(&self) -> Option<&T> {
-        self.order.front()
+        self.core.oldest()
     }
 
     #[must_use]
     /// The number of items.
     pub fn len(&self) -> usize {
-        self.set.len()
+        self.core.len()
     }
 
     #[must_use]
@@ -113,6 +116,171 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
         self.len() == 0
     }
 }
+
+/// The membership half of the set: what the core asks of a `HashSet`, so a proof can give it a small
+/// array in place of a hasher.
+trait Members<Item> {
+    fn insert(&mut self, item: Item) -> bool;
+    fn remove<Query>(&mut self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized;
+    fn contains<Query>(&self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized;
+    fn len(&self) -> usize;
+}
+
+/// The age half of the set: what the core asks of a `VecDeque`.
+trait Order<Item> {
+    fn push_back(&mut self, item: Item);
+    fn pop_front(&mut self) -> Option<Item>;
+    fn remove<Query>(&mut self, item: &Query)
+    where
+        Item: Borrow<Query>,
+        Query: Eq + ?Sized;
+    fn front(&self) -> Option<&Item>;
+    fn len(&self) -> usize;
+}
+
+impl<Item: Eq + Hash> Members<Item> for HashSet<Item> {
+    fn insert(&mut self, item: Item) -> bool {
+        HashSet::insert(self, item)
+    }
+
+    fn remove<Query>(&mut self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        HashSet::remove(self, item)
+    }
+
+    fn contains<Query>(&self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        HashSet::contains(self, item)
+    }
+
+    fn len(&self) -> usize {
+        HashSet::len(self)
+    }
+}
+
+impl<Item> Order<Item> for VecDeque<Item> {
+    fn push_back(&mut self, item: Item) {
+        VecDeque::push_back(self, item);
+    }
+
+    fn pop_front(&mut self) -> Option<Item> {
+        VecDeque::pop_front(self)
+    }
+
+    fn remove<Query>(&mut self, item: &Query)
+    where
+        Item: Borrow<Query>,
+        Query: Eq + ?Sized,
+    {
+        self.retain(|queued| queued.borrow() != item);
+    }
+
+    fn front(&self) -> Option<&Item> {
+        VecDeque::front(self)
+    }
+
+    fn len(&self) -> usize {
+        VecDeque::len(self)
+    }
+}
+
+/// What an insert did to the set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Placed<Item> {
+    /// The item was held already: nothing changed.
+    Present,
+    /// The item was added, and there was room.
+    Added,
+    /// The item was added, and the oldest item went out for it.
+    Evicted(Item),
+}
+
+/// The rules of the set, over any membership and age structure: the capacity clamp, the insert that
+/// evicts the oldest, and the remove that keeps both halves in step.
+#[derive(Debug, Clone)]
+struct FifoCore<Item, Set, Queue> {
+    capacity: usize,
+    members: Set,
+    order: Queue,
+    item: PhantomData<Item>,
+}
+
+impl<Item: Clone + Eq + Hash, Set: Members<Item>, Queue: Order<Item>> FifoCore<Item, Set, Queue> {
+    fn new(capacity: usize, members: Set, order: Queue) -> Self {
+        Self {
+            // Clamp to >= 1 (mirrors `BoundedIdSet`): a 0 capacity would make
+            // every insert immediately evict itself, leaving the set
+            // permanently empty while reporting inserts as "new" — silently
+            // broken membership.
+            capacity: capacity.max(1),
+            members,
+            order,
+            item: PhantomData,
+        }
+    }
+
+    fn insert(&mut self, item: Item) -> bool {
+        !matches!(self.place(item), Placed::Present)
+    }
+
+    fn place(&mut self, item: Item) -> Placed<Item> {
+        if !self.members.insert(item.clone()) {
+            return Placed::Present;
+        }
+        self.order.push_back(item);
+        if self.order.len() > self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.members.remove(&oldest);
+            return Placed::Evicted(oldest);
+        }
+        Placed::Added
+    }
+
+    fn contains<Query>(&self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        Members::contains(&self.members, item)
+    }
+
+    fn oldest(&self) -> Option<&Item> {
+        self.order.front()
+    }
+
+    fn len(&self) -> usize {
+        Members::len(&self.members)
+    }
+
+    fn remove<Query>(&mut self, item: &Query) -> bool
+    where
+        Item: Borrow<Query>,
+        Query: Eq + Hash + ?Sized,
+    {
+        if self.members.remove(item) {
+            self.order.remove(item);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

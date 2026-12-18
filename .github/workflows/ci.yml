@@ -19,6 +19,8 @@ jobs:
   # half, `test-shard` runs the workspace tests in two shards, `test-blob` the `blob` row, and
   # `test-features` the other test rows that need a feature set the workspace run does not have.
   # `test` gates the shards and the blob row under one required name. Each has its own cache key.
+  # `kani` is outside that split: the proofs of `cargo task kani`, which need CBMC and
+  # so stay out of `cargo task ci` (see its own comment below).
   #
   # A branch protection rule that names the old `Check` job as required must name these four.
   lint:
@@ -161,6 +163,56 @@ jobs:
       - name: Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+  # The Kani proofs (AGENTS.md, "Kani"). On a pull request only the proof crates that the diff
+  # reaches run, so the job needs the history for the merge base with `origin/main`. Kani is
+  # installed from a pinned release and cached with its CBMC bundle, so a run does not download
+  # them again. `cargo task ci` does not run this: the local gate works without CBMC.
+  kani:
+    name: Kani
+    runs-on: ubuntu-latest
+    # A harness that does not end holds the runner for the default six hours.
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      # Reads rust-toolchain.toml, which is the nightly that Kani 0.68 pins.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: kani-0.68.0
+          # The Kani binaries are in the next cache, keyed by version, so this one holds only the build.
+          cache-bin: false
+
+      - name: Cache Kani
+        id: kani-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      - name: Proofs of the changed crates
+        if: github.event_name == 'pull_request'
+        run: cargo task kani --changed
+
+      - name: Proofs
+        if: github.event_name != 'pull_request'
+        run: cargo task kani
+
   wasm:
     name: Wasm
     runs-on: ubuntu-latest
@@ -219,8 +271,8 @@ jobs:
           # gate the wasm target rots on the next edit that reaches for a file
           # or a socket.
           #
-          # Not `--all-targets`: the unit tests pull proptest and insta, which
-          # are host-only dev-deps. The one wasm test target is named below.
+          # Not `--all-targets`: the unit tests pull proptest, a host-only
+          # dev-dep. The one wasm test target is named below.
           cargo check --target wasm32-unknown-unknown -p habilis-network --no-default-features
           cargo check --target wasm32-unknown-unknown -p habilis-network --no-default-features --test wasm_runtime
           # habilis-network-netplay sits above the engine (rollback netcode for

@@ -550,17 +550,23 @@ fn loopback_all_off_binds() {
 
 // The underlay gets a `WebRTC` leg only when it is asked for, and only when
 // this instance has `WebRTC` on. Its table takes the cap it is given (G).
-// A browser advertises its links at ten times the cost; every other number is the engine's.
+// A browser adds the browser floor to the cost of its links; every other number is the engine's.
 #[cfg(feature = "multihop")]
 #[test]
 fn the_handle_config_of_a_browser_differs_from_the_engine_s_in_the_link_cost_only() {
     let _guard = ::habilis_network_test_tracing::init();
     let native = super::multihop_handle_config(PayloadPath::RelayAllowed);
     let browser = super::peer::browser_handle_config(PayloadPath::RelayAllowed);
-    assert_eq!(native.link_cost, 10, "the native link cost is the engine's");
     assert_eq!(
-        browser.link_cost, 100,
-        "the browser link cost differs from the engine's"
+        native.link_cost,
+        habilis_network_iroh_multihop_transport::NATIVE_LINK_FLOOR,
+        "the native link floor is the engine's"
+    );
+    assert_eq!(
+        browser.link_cost,
+        habilis_network_iroh_multihop_transport::BROWSER_LINK_FLOOR
+            + habilis_network_iroh_multihop_transport::NATIVE_LINK_FLOOR,
+        "the browser link floor differs from the engine's"
     );
     assert_eq!(
         browser.link_cost(native.link_cost),

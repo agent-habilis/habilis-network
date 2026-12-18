@@ -2,8 +2,6 @@ use crate::{beacon, transport};
 use iroh_gossip as api;
 use iroh_gossip as net;
 use iroh_gossip as proto;
-#[cfg(not(all(unix, feature = "host")))]
-use std::fs::File;
 #[cfg(all(unix, feature = "host"))]
 use std::fs::{File, OpenOptions};
 #[cfg(all(unix, feature = "host"))]
@@ -23,6 +21,9 @@ use crate::transport::UdpTransport;
 
 use anyhow::Result;
 
+#[cfg(all(unix, feature = "host"))]
+use super::daemon_lock::DaemonLock;
+use super::key_lock::KeyLock;
 use super::setup_error::SetupError;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
@@ -909,12 +910,13 @@ fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
 /// holder wrote into the lock file), and names the way out. A start that cannot write that line fails, as the
 /// record of the daemon lock does. A restart after a leave meets no
 /// holder, because the leave waits for the daemon to end (the daemon lock). It is an OS lock on the descriptor, so
-/// it goes with the process, and a crash frees the key. The file is opened close-on-exec (the default of Rust), so
-/// a child of the daemon does not keep the lock after the daemon is gone. No state path means no key to keep. A
-/// file system that has no file locks cannot start a daemon with a member key: the error names the lock file.
+/// it goes with the process, and a crash frees the key. The file is opened close-on-exec (the default of Rust), and
+/// the [`KeyLock`] unlocks when it drops, so a child of the daemon does not keep the lock after the daemon is gone,
+/// not even between its fork and its exec, when it holds a copy of the descriptor. No state path means no key to
+/// keep. A file system that has no file locks cannot start a daemon with a member key: the error names the lock file.
 #[cfg(all(unix, feature = "host"))]
 // the lock is shared with every clone of the keys, and the last one to drop frees it
-fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<File>>> {
+fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
     let Some(state) = state else {
         return Ok(None);
     };
@@ -933,7 +935,7 @@ fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<File>>> {
     if try_lock(&lock, &lock_path)? {
         record_key_holder(&mut lock)?;
         // shared with every clone of the keys: the lock goes when the last one drops
-        Ok(Some(sync::Arc::new(lock)))
+        Ok(Some(sync::Arc::new(KeyLock::new(lock))))
     } else {
         Err(key_held_error(state, &lock))
     }
@@ -1111,12 +1113,12 @@ fn try_lock(lock: &File, lock_path: &Path) -> Result<bool> {
 /// named by the mesh and the nickname alone, so two daemons of one pair, with two state files, would clear the files
 /// of each other; a lock on the state file does not keep them apart, as each has its own. The lock file stays in the
 /// locks folder when the run ends, and nothing removes it: a lock file that is removed leaves a race between a start
-/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process. The
-/// try is one and does not wait: a start that meets a held lock fails at once and names the holder. A restart after a
-/// leave meets no holder, because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)).
-/// `state_file` is the state file of the run, or `None`
-/// for a run with no state file of its own: the record then names the default state path of the pair. No runtime
-/// base means no files to protect.
+/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process, and
+/// the [`DaemonLock`] unlocks when it drops, so a child of the daemon does not keep it. The try is one and does not
+/// wait: a start that meets a held lock fails at once and names the holder. A restart after a leave meets no holder,
+/// because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)). `state_file` is the state
+/// file of the run, or `None` for a run with no state file of its own: the record then names the default state path of
+/// the pair. No runtime base means no files to protect.
 /// # Errors
 /// The folder or the lock file cannot be used, the start of this process cannot be read, or another daemon holds
 /// the lock.
@@ -1126,7 +1128,7 @@ pub(crate) fn hold_daemon_lock(
     mesh: &MeshId,
     author: &Nickname,
     state_file: Option<&Path>,
-) -> Result<Option<File>> {
+) -> Result<Option<DaemonLock>> {
     use super::registry::{self, DaemonRecord};
     use crate::util;
     use crate::util::process;
@@ -1138,8 +1140,8 @@ pub(crate) fn hold_daemon_lock(
     };
     let lock_path = registry::daemon_lock_path(base, mesh, author);
     util::ensure_parent_private(Some(base), &lock_path)?;
-    let mut lock = open_lock(&lock_path)?;
-    if !try_lock(&lock, &lock_path)? {
+    let file = open_lock(&lock_path)?;
+    if !try_lock(&file, &lock_path)? {
         // The first start takes the lock before it writes its record, so for a moment the file holds the
         // record of an earlier daemon: a pid that does not run now is not the holder, and the system may have
         // given it to another process.
@@ -1152,6 +1154,8 @@ pub(crate) fn hold_daemon_lock(
             "another daemon already runs as {author} on mesh {mesh} in this runtime folder (pid {pid}): use another nickname"
         );
     }
+    // Held from here, so that a start that fails below unlocks too.
+    let lock = DaemonLock::new(file);
     let pid = std_process::id();
     let ProcessStart::Live(start) = process::start_of(pid) else {
         anyhow::bail!("the start of this process (pid {pid}) could not be read");
@@ -1166,8 +1170,9 @@ pub(crate) fn hold_daemon_lock(
         path::absolute(state_path)?,
     );
     // One truncate and one write under the lock. The file is never replaced: a new file would not carry the lock.
-    lock.set_len(0)?;
-    lock.write_all(record.to_line()?.as_bytes())?;
+    let mut record_file = lock.file();
+    record_file.set_len(0)?;
+    record_file.write_all(record.to_line()?.as_bytes())?;
     Ok(Some(lock))
 }
 
@@ -1207,7 +1212,7 @@ const KEY_LOCK_STEP: Duration = Duration::from_millis(50);
     reason = "the same signature as the version for a target with files"
 )]
 // the same type as the version for a target with files
-fn hold_member_key(_state: Option<&Path>) -> Result<Option<sync::Arc<File>>> {
+fn hold_member_key(_state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
     Ok(None)
 }
 
@@ -1503,7 +1508,7 @@ async fn run_keys_for(
     keys_in_default_state: bool,
     (mesh, author): (&MeshId, &Nickname),
     // shared with every clone of the keys; `None` where the lock was not taken before the setup
-    key_lock: Option<sync::Arc<File>>,
+    key_lock: Option<sync::Arc<KeyLock>>,
 ) -> Result<RunKeys> {
     let keys_path = keys_state_path(
         state_file,
@@ -1544,7 +1549,7 @@ impl Drop for CancelOnDrop {
 async fn run_keys_off_the_runtime(
     keys_path: Option<PathBuf>,
     // the lock is shared with every clone of the keys, and the last one to drop frees it
-    key_lock: Option<sync::Arc<File>>,
+    key_lock: Option<sync::Arc<KeyLock>>,
 ) -> Result<RunKeys> {
     // The worker cannot be stopped from outside: when this future is dropped (the setup was cancelled) the guard
     // sets the flag, and the wait for the run lock ends at its next step and takes nothing.
@@ -1599,7 +1604,7 @@ fn run_keys(state: Option<&Path>, cancel: &AtomicBool) -> Result<RunKeys> {
 fn run_keys_holding(
     state: Option<&Path>,
     // the lock is shared with every clone of the keys, and the last one to drop frees it
-    key_lock: Option<sync::Arc<File>>,
+    key_lock: Option<sync::Arc<KeyLock>>,
     cancel: &AtomicBool,
 ) -> Result<RunKeys> {
     // read before `member_key` makes the file: a member key that exists is from an earlier start
@@ -2178,12 +2183,26 @@ mod tests {
     }
 
     /// A temp dir that goes away when the test ends, also when an assert fails.
+    ///
+    /// The name ends in the pid. Two live processes never share a pid, and each test of this binary uses its own
+    /// name, so no 2 tests meet in one dir. A process that was killed runs no drop and leaves its dir, and the
+    /// system gives pids in order and starts again after the last one, so a later process can get the same pid:
+    /// `new` removes the dir first, so a test never reads the files of a dead one.
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(name: &str) -> Self {
+            use std::io;
             let dir = env::temp_dir().join(format!("{name}-{}", process::id()));
-            drop(fs::remove_dir_all(&dir));
+            // a dir that stays would give the test the state of a dead process: fail here, not in an assert
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => panic!(
+                    "the old temp dir {} cannot be removed: {error}",
+                    dir.display()
+                ),
+            }
             fs::create_dir_all(&dir).expect("a temp dir");
             Self(dir)
         }
@@ -2301,6 +2320,42 @@ mod tests {
             message.contains(&format!("pid {pid}")),
             "the error names the live holder: {message}"
         );
+    }
+
+    /// The lock of the one live daemon of a nickname is free when its holder drops, even while a copy of the lock
+    /// descriptor lives. A child that a test or a daemon spawns holds a copy of every descriptor between its fork
+    /// and its exec, and a `flock` belongs to the open file description that the copies share: a close of the file
+    /// alone left the lock with the copy, and a restart of the nickname in that moment was refused as "another
+    /// daemon already runs". A `try_clone` is such a copy.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_daemon_lock_is_free_after_its_holder_drops_while_a_copy_of_the_descriptor_lives() {
+        use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-daemon-lock-copy");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([5u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("swift-cedar").expect("a nickname");
+        let held = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+            .expect("the first start")
+            .expect("a runtime base has a daemon lock");
+        // a copy of the descriptor, as the child of a fork holds it before its exec
+        let copy = held
+            .file()
+            .try_clone()
+            .expect("a copy of the lock descriptor");
+
+        drop(held);
+
+        let again = super::hold_daemon_lock(Some(dir.path()), &id, &author, None);
+        assert!(
+            again.is_ok(),
+            "the restart takes the daemon lock while a copy of the descriptor lives: {again:?}"
+        );
+        // the copy lives until here, so the restart above ran while it was open
+        drop(copy);
     }
 
     /// The member key, the run counter and the lock live in the folder of the state file. A user that can write
@@ -2658,9 +2713,8 @@ mod tests {
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_restart_keeps_its_identity() {
-        let dir = env::temp_dir().join(format!("habilis-identity-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("session.json");
+        let dir = TempDir::new("habilis-identity");
+        let state = dir.path().join("session.json");
         let first = super::load_or_create_identity(Some(&state)).expect("first start");
         let second = super::load_or_create_identity(Some(&state)).expect("restart");
         assert_eq!(
@@ -2923,21 +2977,13 @@ mod tests {
         }
     }
 
-    /// A restart of `state`, the way the setup takes it. The engine tries the lock once. A test process runs other
-    /// tests that spawn children, and between its fork and its exec a child holds a copy of the lock file, so a
-    /// try at that moment fails with no holder: the helper tries again for a short time, and only the test does.
+    /// A restart of `state`, the way the setup takes it: one try of the lock, as the engine makes. A test process
+    /// runs other tests that spawn children, and between its fork and its exec a child holds a copy of the lock
+    /// file. The lock unlocks when it drops, so that copy does not keep it, and a test that meets a held lock here
+    /// has found a fault.
     #[cfg(all(unix, feature = "host"))]
-    async fn start_again(state: &Path) -> anyhow::Result<RunKeys> {
-        use std::time::Instant;
-        use tokio::time;
-        let give_up = Instant::now() + super::KEY_LOCK_RETRY;
-        let key_lock = loop {
-            match super::hold_member_key(Some(state)) {
-                Ok(lock) => break lock,
-                Err(error) if Instant::now() >= give_up => return Err(error),
-                Err(_) => time::sleep(super::KEY_LOCK_STEP).await,
-            }
-        };
+    fn start_again(state: &Path) -> anyhow::Result<RunKeys> {
+        let key_lock = super::hold_member_key(Some(state))?;
         super::run_keys_holding(Some(state), key_lock, &super::NEVER_CANCELLED)
     }
 
@@ -2997,7 +3043,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"),
             );
-            let second = start_again(&state).await.expect("the second start");
+            let second = start_again(&state).expect("the second start");
 
             let bytes = fs::read(state.with_extension("key")).expect("the key file");
             let named = bytes
@@ -3140,7 +3186,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&default), &super::NEVER_CANCELLED).expect("the first start"),
             );
-            let second = start_again(&default).await.expect("the restart");
+            let second = start_again(&default).expect("the restart");
 
             assert!(
                 default.starts_with(base),
@@ -3273,7 +3319,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"),
             );
-            let second = ended(start_again(&state).await.expect("the second start"));
+            let second = ended(start_again(&state).expect("the second start"));
             assert_eq!(
                 (first.run, second.run),
                 (1, 2),
@@ -3281,9 +3327,7 @@ mod tests {
             );
             fs::remove_file(state.with_extension("run")).expect("the run file is deleted");
 
-            let third = start_again(&state)
-                .await
-                .expect("the start after the deletion");
+            let third = start_again(&state).expect("the start after the deletion");
 
             assert!(
                 third.run > 1_000_000_000,
@@ -3321,7 +3365,7 @@ mod tests {
                 Some(100),
             ));
             let restart = ended(super::bind_to_owner(
-                start_again(&state).await.expect("restart"),
+                start_again(&state).expect("restart"),
                 Some(&state),
                 Some(100),
             ));
@@ -3333,9 +3377,7 @@ mod tests {
             assert_eq!(restart.run, 2, "and the run counter goes on");
 
             let reused_pid = ended(super::bind_to_owner(
-                start_again(&state)
-                    .await
-                    .expect("a start of another process"),
+                start_again(&state).expect("a start of another process"),
                 Some(&state),
                 Some(200),
             ));
@@ -3346,7 +3388,7 @@ mod tests {
                 "another owner start time is a new member"
             );
             assert_eq!(reused_pid.run, 1, "and its run counter starts again");
-            let next = start_again(&state).await.expect("the start after");
+            let next = start_again(&state).expect("the start after");
             assert_eq!(
                 member_of(&reused_pid),
                 member_of(&next),
@@ -3371,9 +3413,7 @@ mod tests {
                 Some(&state),
                 None,
             ));
-            let old = start_again(&state)
-                .await
-                .expect("a start with the pair of the first");
+            let old = start_again(&state).expect("a start with the pair of the first");
             let checked = super::bind_to_owner(old.clone(), Some(&state), None);
 
             assert_eq!(made.run, 1, "a pair made by this start is kept");
@@ -3391,12 +3431,11 @@ mod tests {
     #[test]
     fn a_restart_keeps_the_member_key_and_changes_the_session_key() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let dir = env::temp_dir().join(format!("habilis-run-keys-{}", process::id()));
-            fs::create_dir_all(&dir).expect("a temp dir");
-            let state = dir.join("session.json");
+            let dir = TempDir::new("habilis-run-keys");
+            let state = dir.path().join("session.json");
             let first =
                 ended(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"));
-            let second = start_again(&state).await.expect("restart");
+            let second = start_again(&state).expect("restart");
             assert_eq!(
                 member_of(&first),
                 member_of(&second),
@@ -3426,9 +3465,8 @@ mod tests {
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_second_start_on_a_state_path_that_a_live_start_holds_fails() {
-        let dir = env::temp_dir().join(format!("habilis-key-lock-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("held.json");
+        let dir = TempDir::new("habilis-key-lock");
+        let state = dir.path().join("held.json");
         let first = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
         let refused = super::run_keys(Some(&state), &super::NEVER_CANCELLED);
         let error = refused.expect_err("a second live start of one state path is refused");
@@ -3473,9 +3511,8 @@ mod tests {
     fn a_start_that_meets_a_live_holder_is_refused_at_once() {
         use std::time::Instant;
         let _guard = ::habilis_network_test_tracing::init();
-        let dir = env::temp_dir().join(format!("habilis-key-lock-once-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("once.json");
+        let dir = TempDir::new("habilis-key-lock-once");
+        let state = dir.path().join("once.json");
         let holder = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
 
         let started = Instant::now();
@@ -3500,9 +3537,8 @@ mod tests {
     #[test]
     fn a_start_that_meets_a_live_holder_names_its_pid() {
         let _guard = ::habilis_network_test_tracing::init();
-        let dir = env::temp_dir().join(format!("habilis-key-lock-pid-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("pid.json");
+        let dir = TempDir::new("habilis-key-lock-pid");
+        let state = dir.path().join("pid.json");
         let holder = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
 
         let second = super::hold_member_key(Some(&state));
@@ -3514,7 +3550,6 @@ mod tests {
             text.contains(&format!("(pid {})", process::id())),
             "the refusal names the pid of the holder: {text}"
         );
-        drop(fs::remove_dir_all(&dir));
     }
 
     /// A lock file that holds the line of an earlier holder, or no line yet (the holder has the lock and has not
@@ -3523,9 +3558,8 @@ mod tests {
     #[test]
     fn a_start_that_meets_a_holder_with_no_current_record_says_unknown() {
         let _guard = ::habilis_network_test_tracing::init();
-        let dir = env::temp_dir().join(format!("habilis-key-lock-stale-{}", process::id()));
-        fs::create_dir_all(&dir).expect("a temp dir");
-        let state = dir.join("stale.json");
+        let dir = TempDir::new("habilis-key-lock-stale");
+        let state = dir.path().join("stale.json");
         let lock_path = super::key_lock_path(&state);
         let held = super::open_lock(&lock_path).expect("the lock file");
         assert!(
@@ -3543,21 +3577,51 @@ mod tests {
             );
         }
         drop(held);
-        drop(fs::remove_dir_all(&dir));
+    }
+
+    /// The member key is free when the last holder of its lock drops, even while a copy of the lock
+    /// descriptor lives. A child that a test or a daemon spawns holds a copy of every descriptor between
+    /// its fork and its exec, and a `flock` belongs to the open file description that the copies share:
+    /// a close of the file alone left the lock with the copy, and a restart of the state file in that
+    /// moment was refused as "another daemon still runs". A `try_clone` is such a copy.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_member_key_is_free_after_its_lock_drops_while_a_copy_of_the_descriptor_lives() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-key-lock-copy");
+        let state = dir.path().join("copy.json");
+        let held = super::hold_member_key(Some(&state))
+            .expect("the first start")
+            .expect("a state file has a key lock");
+        // a copy of the descriptor, as the child of a fork holds it before its exec
+        let copy = held
+            .file()
+            .try_clone()
+            .expect("a copy of the lock descriptor");
+
+        drop(held);
+
+        let again = super::hold_member_key(Some(&state));
+        assert!(
+            again.is_ok(),
+            "the restart takes the member key while a copy of the descriptor lives: {again:?}"
+        );
+        // the copy lives until here, so the restart above ran while it was open
+        drop(copy);
     }
 
     /// The lock goes with the daemon: when the holder is dropped (or dies, since the lock is an OS
     /// lock on a descriptor) the next start of the path works and keeps the member key. A child that
     /// the daemon spawned must not keep the lock after the daemon is gone, so the lock file is
     /// opened close-on-exec (the default of Rust): a child that outlives the holder frees the key.
+    /// Before its exec the child still holds a copy; the fork-gap test covers that moment.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_start_after_the_holder_is_gone_works_even_while_a_child_of_it_lives() {
         use std::io::{BufRead, BufReader};
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let dir = env::temp_dir().join(format!("habilis-key-lock-child-{}", process::id()));
-            fs::create_dir_all(&dir).expect("a temp dir");
-            let state = dir.join("child.json");
+            let dir = TempDir::new("habilis-key-lock-child");
+            let state = dir.path().join("child.json");
             let first =
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
             let first_member = member_of(&first);
@@ -3573,7 +3637,7 @@ mod tests {
             BufRead::read_line(&mut BufReader::new(pipe), &mut ready)
                 .expect("the child says that it runs");
             drop(first);
-            let second = start_again(&state).await;
+            let second = start_again(&state);
             child.kill().expect("the child is stopped");
             child.wait().expect("the child is reaped");
             let second = second.expect("the child does not keep the lock");
@@ -3589,19 +3653,19 @@ mod tests {
     #[cfg(all(unix, feature = "host"))]
     const FORK_GAP_CHILD: &str = "HABILIS_TEST_FORK_GAP_CHILD";
 
-    /// A restart waits out a child that another thread spawns. Between its fork and its exec the child holds a
-    /// copy of every descriptor of this process, the lock file too, so the lock stays held for a moment after its
-    /// holder drops. Each test of this binary that spawns a child opens that gap, and a restart that tried the
-    /// lock once failed in it. Here the child stays in the gap for 1 s. The body runs in a process of its own: the
-    /// child of a gap holds a copy of every descriptor of its parent, so in the process of the other tests it
-    /// would hold the key locks that they take at the same time.
+    /// A restart takes the member key while a child that another thread spawns is between its fork and its exec.
+    /// In that gap the child holds a copy of every descriptor of this process, the lock file too. The lock unlocks
+    /// when its holder drops, so the copy does not keep it, and the one try of the restart works. Each test of this
+    /// binary that spawns a child opens that gap. Here the child stays in the gap for 1 s. The body runs in a process
+    /// of its own: the child of a gap holds a copy of every descriptor of its parent, so in the process of the other
+    /// tests it would hold the key locks that they take at the same time.
     #[cfg(all(unix, feature = "host"))]
     #[expect(
         unsafe_code,
         reason = "`CommandExt::pre_exec`: only a hook between the fork and the exec keeps the child in that gap"
     )]
     #[test]
-    fn a_restart_waits_out_a_child_that_holds_a_copy_of_the_lock_until_its_exec() {
+    fn a_restart_takes_the_key_while_a_child_holds_a_copy_of_the_lock_until_its_exec() {
         use std::io::{self, Read as _, Write as _};
         use std::os::unix::process::CommandExt as _;
         use std::time::Duration;
@@ -3610,7 +3674,7 @@ mod tests {
             again
                 .args([
                     "--exact",
-                    "daemon::setup::tests::a_restart_waits_out_a_child_that_holds_a_copy_of_the_lock_until_its_exec",
+                    "daemon::setup::tests::a_restart_takes_the_key_while_a_child_holds_a_copy_of_the_lock_until_its_exec",
                     "--nocapture",
                     "--test-threads=1",
                 ])
@@ -3647,14 +3711,14 @@ mod tests {
                 .expect("the child says that it forked");
 
             drop(ended(first));
-            let second = start_again(&state).await;
+            let second = start_again(&state);
 
             let status = spawner.join().expect("the spawner ends");
             assert!(
                 status.as_ref().is_ok_and(process::ExitStatus::success),
                 "the child runs: {status:?}"
             );
-            let second = second.expect("the restart waits until the child has done its exec");
+            let second = second.expect("the restart takes the key while the child is in the gap");
             assert_eq!(
                 (member_of(&second), second.run),
                 (first_member, 2),
@@ -3674,9 +3738,8 @@ mod tests {
         use crate::testing;
         use crate::util::clock::Instant;
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let dir = env::temp_dir().join(format!("habilis-restart-actor-{}", process::id()));
-            fs::create_dir_all(&dir).expect("a temp dir");
-            let state = dir.join("session.json");
+            let dir = TempDir::new("habilis-restart-actor");
+            let state = dir.path().join("session.json");
             let mesh = MeshId::from("💬test");
             let author = testing::nick("alice");
             let write = |keys: &RunKeys, version: u8| {
@@ -3689,7 +3752,7 @@ mod tests {
                 &super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"),
                 5,
             );
-            let after = write(&start_again(&state).await.expect("restart"), 1);
+            let after = write(&start_again(&state).expect("restart"), 1);
             let mut replica = SliceStore::new(
                 Channel::State,
                 SliceLimits::default(),
@@ -4181,7 +4244,11 @@ mod tests {
                     "{transports:?}"
                 );
                 if let Some(handle) = config.transports.multihop.as_ref() {
-                    assert_eq!(handle.link_cost(), 10, "{transports:?}");
+                    assert_eq!(
+                        handle.link_cost(),
+                        habilis_network_iroh_multihop_transport::NATIVE_LINK_FLOOR,
+                        "{transports:?}"
+                    );
                 }
                 // Leave closes what setup bound, the endpoint, the underlay and the leg.
                 leave_and_keep_handles(config).await;
@@ -4851,8 +4918,8 @@ mod browser_tests {
                     .as_ref()
                     .expect("a multihop handle")
                     .link_cost(),
-                100,
-                "a browser member's multihop handle carries the browser link cost"
+                habilis_network_iroh_multihop_transport::HandleConfig::for_browser().link_cost,
+                "a browser member's multihop handle carries the browser link floor"
             );
             // The router closes the endpoint that it serves on. The handle closes the underlay, the
             // WebRTC leg of the underlay has an endpoint of its own, and so has the startup rung probe.
