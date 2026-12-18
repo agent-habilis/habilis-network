@@ -111,12 +111,12 @@ impl DiskStore {
         })
     }
 
-    fn chunk_path(&self, hash: ChunkHash) -> PathBuf {
+    pub(super) fn chunk_path(&self, hash: ChunkHash) -> PathBuf {
         let hex = hash.to_hex();
         self.root.join("chunks").join(&hex[..2]).join(&hex)
     }
 
-    fn map_path(&self, root: Root) -> PathBuf {
+    pub(super) fn map_path(&self, root: Root) -> PathBuf {
         self.root.join("maps").join(root.to_hex())
     }
 
