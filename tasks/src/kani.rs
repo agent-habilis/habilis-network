@@ -1,8 +1,8 @@
 //! `cargo task kani` — run the Kani proofs of the crates that carry them.
 //!
 //! One `cargo kani` call with a `-p` per proof-bearing crate, so the harnesses share one
-//! build. The task is not part of `cargo task ci`: the gate must keep working on a machine with
-//! no CBMC, and the CI workflow has its own `kani` job.
+//! build and are verified on every core (`--jobs`). The task is not part of `cargo task ci`: the
+//! gate must keep working on a machine with no CBMC, and the CI workflow has its own `kani` job.
 
 use std::error;
 use std::io::{BufRead as _, BufReader};
@@ -90,6 +90,7 @@ fn stream_kani(
     let mut child = Command::new("cargo")
         .arg("kani")
         .args(packages)
+        .args(parallel(extra))
         .args(extra)
         .current_dir(sh.current_dir())
         .stdout(Stdio::piped())
@@ -105,6 +106,20 @@ fn stream_kani(
     }
     let status = child.wait()?;
     Ok((kept, status))
+}
+
+/// The flags that verify the harnesses on every core: `--jobs` with the terse output that Kani 0.68
+/// requires for it. None when `extra` sets either itself, so a caller can still ask for one thread or
+/// the full output of one harness.
+fn parallel(extra: &[String]) -> &'static [&'static str] {
+    let sets_own = extra.iter().any(|flag| {
+        flag == "-j" || flag.starts_with("--jobs") || flag.starts_with("--output-format")
+    });
+    if sets_own {
+        &[]
+    } else {
+        &["--jobs", "--output-format=terse"]
+    }
 }
 
 /// The proof crates that `packages` keeps: all of them when it names none.
