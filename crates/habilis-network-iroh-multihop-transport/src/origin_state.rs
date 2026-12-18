@@ -107,3 +107,6 @@ impl<Vector: Sequenced, Time> OriginState<Vector, Time> {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;
