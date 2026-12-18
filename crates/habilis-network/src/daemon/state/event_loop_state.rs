@@ -6,7 +6,7 @@ use super::peer_info_flood::PeerInfoFlood;
 use super::{
     BeaconNote, DirectCounts, DirectState, IdleCounters, KeyOfError, Latch, MeshChunks,
     MeshSecrets, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
-    Standing, StateInit, Syncing,
+    Standing, StateInit, Syncing, key_of_error,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -2017,17 +2017,9 @@ impl EventLoopState {
     /// [`KeyOfError::Ambiguous`] when two or more live keys, or two or more quiet keys with no
     /// live key, do.
     pub fn addressee_key(&self, nickname: &Nickname) -> Result<AuthorKey, KeyOfError> {
-        match self.key_of(nickname) {
-            Err(KeyOfError::Unknown) => {
-                let named = self.keys_named(nickname);
-                match named.as_slice() {
-                    [] => Err(KeyOfError::Unknown),
-                    [key] => Ok(*key),
-                    _ => Err(KeyOfError::Ambiguous),
-                }
-            }
-            found => found,
-        }
+        let live = self.live_keys_named(nickname);
+        let quiet = self.quiet_keys_named(nickname);
+        key_of_error::sole_live_else_quiet(live, quiet)
     }
 
     /// The keys of the live peers: not the quiet ones, and not a key that left. Two live keys
@@ -2072,6 +2064,30 @@ impl EventLoopState {
         Some(now.duration_since(*since).saturating_add(aged))
     }
 
+    /// The live keys that use `nickname`.
+    fn live_keys_named<'a>(
+        &'a self,
+        nickname: &'a Nickname,
+    ) -> impl Iterator<Item = AuthorKey> + 'a {
+        let named = self
+            .peers
+            .iter()
+            .filter(|key| self.names.get(*key) == Some(nickname));
+        named.copied()
+    }
+
+    /// The quiet keys that use `nickname`.
+    fn quiet_keys_named<'a>(
+        &'a self,
+        nickname: &'a Nickname,
+    ) -> impl Iterator<Item = AuthorKey> + 'a {
+        let named = self
+            .quiet
+            .iter()
+            .filter(|key| self.names.get(*key) == Some(nickname));
+        named.copied()
+    }
+
     /// The keys of the roster, live or quiet, that use `nickname`.
     pub(crate) fn keys_named(&self, nickname: &Nickname) -> Vec<AuthorKey> {
         let roster = self.peers.iter().chain(self.quiet.iter());
@@ -2106,15 +2122,7 @@ impl EventLoopState {
     /// [`KeyOfError::Unknown`] when no live key uses the nickname, and [`KeyOfError::Ambiguous`]
     /// when two or more do.
     pub fn key_of(&self, nickname: &Nickname) -> Result<AuthorKey, KeyOfError> {
-        let mut users = self
-            .peers
-            .iter()
-            .filter(|key| self.names.get(*key) == Some(nickname));
-        match (users.next(), users.next()) {
-            (Some(key), None) => Ok(*key),
-            (Some(_), Some(_)) => Err(KeyOfError::Ambiguous),
-            (None, _) => Err(KeyOfError::Unknown),
-        }
+        key_of_error::sole(self.live_keys_named(nickname))
     }
 
     /// The nickname that a live key uses now, or `None` for a quiet key and for a key we never
@@ -2728,14 +2736,13 @@ impl EventLoopState {
     /// nickname; with no such key yet it has no owner; with two live keys the card does not say
     /// which one it is, so it binds no hint.
     pub fn note_peer_endpoint(&mut self, nickname: Nickname, endpoint: EndpointAddr) {
-        let (live, quiet): (Vec<AuthorKey>, Vec<AuthorKey>) = self
-            .keys_named(&nickname)
-            .into_iter()
-            .partition(|key| self.peers.contains(key));
-        let owner = match (live.as_slice(), quiet.as_slice()) {
-            ([only], _) | ([], [only]) => Some(*only),
-            ([], []) => None,
-            _ambiguous => return,
+        let owner = match key_of_error::sole_live_else_quiet(
+            self.live_keys_named(&nickname),
+            self.quiet_keys_named(&nickname),
+        ) {
+            Ok(only) => Some(only),
+            Err(KeyOfError::Unknown) => None,
+            Err(_ambiguous) => return,
         };
         let id = endpoint.id;
         let changed = self
