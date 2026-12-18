@@ -486,7 +486,7 @@ mod fuzz {
     use std::path::Path;
 
     use super::{FrameClass, FrameShape, find_windows};
-    use crate::protocol::AppTag;
+    use crate::protocol::{AppTag, Message, MessageKind};
 
     /// The property of the reader, for any bytes: it never panics; the wire size is the length of the frame; the body is within the frame; a frame that
     /// names a tag is an app frame; and the reader that runs (a `memchr` search) and the plain one that the proofs run read the same shape.
@@ -506,6 +506,40 @@ mod fuzz {
             (plain.class, plain.body, plain.tag),
             "the two searches read the same shape"
         );
+        check_against_the_parser(bytes, shape);
+    }
+
+    /// The differential: a frame that the real parser accepts is read by the census as the same kind, with the same tag, and as a shard only
+    /// when it carries a shard header. The census may place a frame it cannot read in `other` (the scan relies on the key order of the writer), so
+    /// only a frame that it did place is compared.
+    fn check_against_the_parser(bytes: &[u8], shape: FrameShape<'_>) {
+        let Ok(message) = Message::parse(bytes) else {
+            return;
+        };
+        if shape.class == FrameClass::Other {
+            return;
+        }
+        if shape.class == FrameClass::Shard {
+            assert!(
+                message.shard.is_some(),
+                "a shard of the census has a shard header"
+            );
+            return;
+        }
+        let kind = serde_json::to_value(&message.kind).expect("a kind serializes");
+        let wire_type = kind["type"].as_str().expect("a kind names its type");
+        assert_eq!(
+            shape.class,
+            FrameClass::of_wire_type(wire_type.as_bytes()),
+            "the census and the parser read different kinds: {wire_type}"
+        );
+        if let MessageKind::App { tag, .. } = &message.kind {
+            assert_eq!(
+                shape.tag,
+                Some(tag.as_str()),
+                "the census and the parser read different tags"
+            );
+        }
     }
 
     /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.

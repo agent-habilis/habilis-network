@@ -9,6 +9,8 @@ pub(crate) struct FuzzTarget {
     pub(crate) package: &'static str,
     /// The source file of the harness, from the root of the workspace.
     pub(crate) source: &'static str,
+    /// The cargo features that the harness needs, comma-separated, or empty: the blob code is behind `blob`.
+    pub(crate) features: &'static str,
     /// The test path of the harness inside its crate (`module::tests::name`), which names its corpus folder.
     pub(crate) test: &'static str,
     /// The longest input, in bytes: the target reads an identifier or a frame, so a long input only costs time.
@@ -35,6 +37,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "base58",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/base58_error.rs",
         test: "base58_error::tests::base58_check_holds_for_any_bytes",
         max_len: 256,
@@ -44,6 +47,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "mesh-id",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/meshes/locked_mesh.rs",
         test: "meshes::locked_mesh::fuzz::mesh_id_holds_for_any_bytes",
         max_len: 512,
@@ -53,6 +57,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "mesh-config",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/meshes/lookup.rs",
         test: "meshes::lookup::fuzz::mesh_config_holds_for_any_bytes",
         max_len: 512,
@@ -62,6 +67,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "invite",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/invite/invite_ticket.rs",
         test: "invite::invite_ticket::fuzz::invite_holds_for_any_bytes",
         max_len: 1024,
@@ -71,6 +77,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "proof-text",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/identity.rs",
         test: "identity::fuzz::proof_text_holds_for_any_bytes",
         max_len: 256,
@@ -80,6 +87,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "seals",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/seal_error.rs",
         test: "seal_error::fuzz::seals_hold_for_any_bytes",
         max_len: 1024,
@@ -89,6 +97,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "structure-units",
         package: "habilis-network-doc",
+        features: "",
         source: "crates/habilis-network-doc/src/structure.rs",
         test: "structure::fuzz::units_hold_for_any_bytes",
         max_len: 512,
@@ -98,6 +107,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "message",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/messages/message.rs",
         test: "messages::message::fuzz::message_holds_for_any_bytes",
         max_len: 4096,
@@ -107,6 +117,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "chunk-pointer",
         package: "habilis-network-doc",
+        features: "",
         source: "crates/habilis-network-doc/src/chunk_pointer.rs",
         test: "chunk_pointer::fuzz::chunk_pointer_holds_for_any_bytes",
         max_len: 512,
@@ -116,6 +127,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "census-bytes",
         package: "habilis-network",
+        features: "",
         source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
         test: "daemon::state::wire_out_tally::fuzz::census_reads_any_bytes_without_a_panic",
         max_len: 4096,
@@ -125,6 +137,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "slice-frame",
         package: "habilis-network-doc",
+        features: "",
         source: "crates/habilis-network-doc/src/slice_store.rs",
         test: "slice_store::fuzz::slice_frame_holds_for_any_bytes",
         max_len: 1024,
@@ -134,6 +147,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "census-frame",
         package: "habilis-network",
+        features: "",
         source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
         test: "daemon::state::wire_out_tally::fuzz::census_reads_a_frame_from_its_parts",
         max_len: 1024,
@@ -143,6 +157,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "sealed-body",
         package: "habilis-network-doc",
+        features: "",
         source: "crates/habilis-network-doc/src/wire.rs",
         test: "wire::fuzz::sealed_body_holds_for_any_bytes",
         max_len: 512,
@@ -152,6 +167,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "coverage",
         package: "habilis-network-chunks",
+        features: "",
         source: "crates/habilis-network-chunks/src/coverage.rs",
         test: "coverage::fuzz::coverage_holds_for_any_bytes",
         max_len: 512,
@@ -161,6 +177,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "row-codec",
         package: "habilis-network-chunks",
+        features: "",
         source: "crates/habilis-network-chunks/src/row_codec.rs",
         test: "row_codec::fuzz::row_holds_for_any_bytes",
         max_len: 1024,
@@ -170,6 +187,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "binds-codec",
         package: "habilis-network-chunks",
+        features: "",
         source: "crates/habilis-network-chunks/src/binds_codec.rs",
         test: "binds_codec::fuzz::binds_hold_for_any_bytes",
         max_len: 512,
@@ -179,6 +197,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "chunk-map-build",
         package: "habilis-network-chunks",
+        features: "",
         source: "crates/habilis-network-chunks/src/chunk_map.rs",
         test: "chunk_map::fuzz::build_holds_for_any_bytes",
         max_len: 512,
@@ -188,6 +207,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "cell",
         package: "habilis-network-iroh-multihop-transport",
+        features: "",
         source: "crates/habilis-network-iroh-multihop-transport/src/cell.rs",
         test: "cell::fuzz::cell_holds_for_any_bytes",
         max_len: 512,
@@ -197,6 +217,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "link-vector",
         package: "habilis-network-iroh-multihop-transport",
+        features: "",
         source: "crates/habilis-network-iroh-multihop-transport/src/topology.rs",
         test: "topology::fuzz::link_vector_holds_for_any_bytes",
         max_len: 2048,
@@ -206,6 +227,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "signal-envelope",
         package: "habilis-network-iroh-webrtc-transport",
+        features: "",
         source: "crates/habilis-network-iroh-webrtc-transport/src/signal_envelope.rs",
         test: "signal_envelope::fuzz::signal_envelope_holds_for_any_bytes",
         max_len: 1024,
@@ -215,6 +237,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "peer-messages",
         package: "habilis-network-netplay",
+        features: "",
         source: "crates/habilis-network-netplay/src/peer_protocol.rs",
         test: "peer_protocol::fuzz::peer_messages_hold_for_any_bytes",
         max_len: 2048,
@@ -224,9 +247,60 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "lobby-messages",
         package: "habilis-network-netplay",
+        features: "",
         source: "crates/habilis-network-netplay/src/mesh/lobby.rs",
         test: "mesh::lobby::fuzz::lobby_messages_hold_for_any_bytes",
         max_len: 2048,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
+        name: "blob-ticket",
+        package: "habilis-network",
+        features: "blob",
+        source: "crates/habilis-network/src/blob/ticket/blob_ticket.rs",
+        test: "blob::ticket::blob_ticket::fuzz::blob_ticket_holds_for_any_bytes",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
+        name: "stream-hash",
+        package: "habilis-network-stream",
+        features: "",
+        source: "crates/habilis-network-stream/src/hash/stream_hash.rs",
+        test: "hash::stream_hash::fuzz::stream_hash_holds_for_any_bytes",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
+        name: "chunk-request",
+        package: "habilis-network",
+        features: "",
+        source: "crates/habilis-network/src/chunk_fetch/chunk_request.rs",
+        test: "chunk_fetch::chunk_request::fuzz::chunk_request_holds_for_any_bytes",
+        max_len: 128,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
+        name: "chunk-map-answer",
+        package: "habilis-network",
+        features: "",
+        source: "crates/habilis-network/src/chunk_fetch/answer_check.rs",
+        test: "chunk_fetch::answer_check::fuzz::map_answer_holds_for_any_bytes",
+        max_len: 4096,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
+        name: "chunk-answer",
+        package: "habilis-network",
+        features: "",
+        source: "crates/habilis-network/src/chunk_fetch/answer_check.rs",
+        test: "chunk_fetch::answer_check::fuzz::chunk_answer_holds_for_any_bytes",
+        max_len: 4096,
         rss_mb: 1024,
         malloc_mb: 128,
     },

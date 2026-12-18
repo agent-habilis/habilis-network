@@ -53,7 +53,7 @@ pub(crate) fn corpus_dir(target: &FuzzTarget) -> PathBuf {
 
 /// The arguments of `cargo bolero test` for one target.
 fn bolero_args(target: &FuzzTarget, duration: Duration) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "bolero".to_owned(),
         "test".to_owned(),
         target.test.to_owned(),
@@ -67,7 +67,11 @@ fn bolero_args(target: &FuzzTarget, duration: Duration) -> Vec<String> {
         "-E=-print_funcs=0".to_owned(),
         format!("-E=-rss_limit_mb={}", target.rss_mb),
         format!("-E=-malloc_limit_mb={}", target.malloc_mb),
-    ]
+    ];
+    if !target.features.is_empty() {
+        args.extend(["--features".to_owned(), target.features.to_owned()]);
+    }
+    args
 }
 
 /// List the targets, or run the one that `name` names for `secs` seconds.
@@ -274,6 +278,11 @@ mod tests {
         assert!(
             args.contains(&format!("-E=-malloc_limit_mb={}", target.malloc_mb)),
             "the allocation limit"
+        );
+        assert_eq!(
+            args.contains(&"--features".to_owned()),
+            !target.features.is_empty(),
+            "the features go to cargo when the row names some"
         );
     }
 

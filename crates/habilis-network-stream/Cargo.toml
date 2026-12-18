@@ -42,4 +42,5 @@ habilis-network = { path = "../habilis-network", default-features = false, featu
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [dev-dependencies]
+bolero.workspace = true
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }

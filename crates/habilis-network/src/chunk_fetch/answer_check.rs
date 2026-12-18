@@ -120,6 +120,117 @@ pub(crate) fn decode_chunk(
 #[cfg(kani)]
 mod proofs;
 
+/// The answers of a chunk fetch as fuzz targets: an answer is the bytes that a holder sends back, and the holder can be any member of the mesh.
+#[cfg(test)]
+mod fuzz {
+    use habilis_network_chunks::{ChunkHash, ChunkMap};
+
+    use super::{HASH_BYTES, MAP_HEADER_BYTES, decode_chunk, decode_map};
+    use crate::chunk_fetch::chunk_answer::{encode_chunk, encode_map};
+
+    /// The property of a map answer, for any bytes. The answer is read with a size and a root that the answer itself names (a size that another
+    /// holds would refuse nearly every input before the parser reads its leaves): it never panics, and a map that it gives is the answer that
+    /// the map encodes to, and has the root that was asked for. An answer read with a root that is not its own is refused.
+    fn check_map_answer(answer: &[u8], other_root: [u8; 32]) {
+        let Some(header) = answer.get(1..MAP_HEADER_BYTES) else {
+            let _ = decode_map(
+                answer,
+                habilis_network_chunks::Root::from_bytes(other_root),
+                0,
+            );
+            return;
+        };
+        let size = u64::from_le_bytes(header.try_into().expect("eight bytes"));
+        let (arrays, _): (&[[u8; HASH_BYTES]], &[u8]) = answer[MAP_HEADER_BYTES..].as_chunks();
+        let leaves: Vec<ChunkHash> = arrays.iter().copied().map(ChunkHash::from_bytes).collect();
+        let Ok(map) = ChunkMap::build_tree(leaves, size) else {
+            let _ = decode_map(
+                answer,
+                habilis_network_chunks::Root::from_bytes(other_root),
+                size,
+            );
+            return;
+        };
+        let read = decode_map(answer, map.root(), size);
+        match read {
+            Ok(read) => {
+                assert_eq!(
+                    read.root(),
+                    map.root(),
+                    "the map has the root that was asked for"
+                );
+                assert_eq!(
+                    encode_map(&read),
+                    answer,
+                    "a map answer is the bytes of its map"
+                );
+            }
+            Err(error) => assert!(
+                answer.first() != Some(&1) || answer.len() != encode_map(&map).len(),
+                "a map answer of its own size and root is read: {error:?}"
+            ),
+        }
+    }
+
+    /// The property of a chunk answer, for any bytes: with the map of `data`, any answer is read or refused and never panics, and one that is
+    /// read is the answer that its bytes encode to; the answer that its first chunk makes is read back as that chunk.
+    fn check_chunk_answer(data: &[u8], answer: &[u8], index: u8) {
+        let map = ChunkMap::build(data);
+        if let Ok(bytes) = decode_chunk(answer, &map, usize::from(index)) {
+            assert_eq!(
+                encode_chunk(&bytes),
+                answer,
+                "a chunk answer is the bytes of its chunk"
+            );
+        }
+        if !data.is_empty() {
+            let range = map.range_of(0);
+            let first = &data[usize::try_from(range.start).expect("small")
+                ..usize::try_from(range.end).expect("small")];
+            assert_eq!(
+                decode_chunk(&encode_chunk(first), &map, 0).ok().as_deref(),
+                Some(first),
+                "the answer that the first chunk makes reads back as that chunk"
+            );
+        }
+    }
+
+    /// Any bytes as a map answer, under the engine.
+    #[test]
+    fn map_answer_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_map_answer(bytes, [9; 32]));
+    }
+
+    /// Any data, answer and index as a chunk answer, under the engine.
+    #[test]
+    fn chunk_answer_holds_for_any_bytes() {
+        bolero::check!().with_iterations(0).with_type().for_each(
+            |parts: &(Vec<u8>, Vec<u8>, u8)| {
+                let (data, answer, index) = parts;
+                check_chunk_answer(data, answer, *index);
+            },
+        );
+    }
+
+    /// The seeds: a map answer of two chunks and of none, and the chunk answer that its data makes.
+    #[test]
+    fn answers_hold_for_the_answers_that_the_writer_makes() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for data in [Vec::new(), vec![1, 2, 3], vec![5; 200_000]] {
+            let map = ChunkMap::build(&data);
+            let answer = encode_map(&map);
+            check_map_answer(&answer, [9; 32]);
+            assert!(
+                decode_map(&answer, map.root(), map.size()).is_ok(),
+                "the answer that the writer makes is read back"
+            );
+            check_chunk_answer(&data, &encode_chunk(&data[..data.len().min(10)]), 0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use habilis_network_chunks::{CHUNK_BYTES_USIZE, ChunkMap};

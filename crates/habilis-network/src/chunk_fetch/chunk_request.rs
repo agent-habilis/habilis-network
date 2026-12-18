@@ -54,6 +54,47 @@ impl ChunkRequest {
 #[cfg(kani)]
 mod proofs;
 
+/// The request of a chunk stream as a fuzz target: a request is the first bytes that any member of the mesh sends.
+#[cfg(test)]
+mod fuzz {
+    use super::ChunkRequest;
+
+    /// The property of a request, for any bytes: it decodes or is refused, and a request that decodes is the bytes that it encodes to, with no
+    /// byte of slack in a tag or a length.
+    fn check_request(bytes: &[u8]) {
+        if let Some(request) = ChunkRequest::decode(bytes) {
+            assert_eq!(
+                request.encode(),
+                bytes,
+                "a request that decodes is the bytes of its value"
+            );
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn chunk_request_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_request(bytes));
+    }
+
+    /// The two kinds of request, as the seeds that the corpus grows from.
+    #[test]
+    fn chunk_request_holds_for_a_map_and_a_chunk_request() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut map = vec![1];
+        map.extend_from_slice(&[7; 32]);
+        let mut chunk = vec![2];
+        chunk.extend_from_slice(&[7; 32]);
+        chunk.extend_from_slice(&u32::MAX.to_le_bytes());
+        for seed in [map, chunk] {
+            assert!(ChunkRequest::decode(&seed).is_some(), "a seed is a request");
+            check_request(&seed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use habilis_network_chunks::Root;
