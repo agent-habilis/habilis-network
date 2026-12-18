@@ -10,6 +10,7 @@
 //! browser peer until its `WebRTC` session is attached. Both bounded — a
 //! peer that never proves a direct path stays `RelayOnly`, retried on the
 //! alive tick, and is never grafted through the relay.
+mod candidacy;
 mod direct_outcome;
 mod graft_request;
 mod grafts;

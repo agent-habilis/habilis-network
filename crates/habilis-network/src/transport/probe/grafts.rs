@@ -1,5 +1,6 @@
 //! Grafting a peer once its direct path is proven.
 
+use super::candidacy::Pass;
 use super::direct_outcome::DirectOutcome;
 use super::graft_request::{GraftRequest, GraftTarget};
 use super::{graft_request, lanes, regraft};
@@ -284,7 +285,12 @@ pub(crate) async fn retry_direct(
         tracing::debug!(
             target: transport::LOG_TARGET,
             local = %context.endpoint.id().fmt_short(),
-            members = %regraft::candidate_reasons(state, context.rendezvous_id, now),
+            members = %regraft::candidate_reasons(
+                state,
+                context.rendezvous_id,
+                now,
+                Pass::Retry { distrust_links },
+            ),
             "retry with no link"
         );
     }
