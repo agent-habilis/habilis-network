@@ -1,6 +1,7 @@
 //! When each peer was last heard: the deadline of the silence sweep, and the instant that the roster reports.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 
 use crate::protocol::AuthorKey;
@@ -64,11 +65,20 @@ impl HeardBook {
     }
 
     /// A frame of `key` reached us at `now`. A peer that is new to the book gets its first entry from any frame, or
-    /// the sweep could never evict it. A peer that is in it moves only when `refresh` says the frame vouches for it.
+    /// the sweep could never evict it. A peer that is in it moves only when `refresh` says the frame vouches for it. One lookup, and
+    /// no write when the record does not change.
     pub(crate) fn note(&mut self, key: AuthorKey, now: Instant, refresh: bool) {
-        let held = self.entries.get(&key).copied();
-        self.entries
-            .insert(key, Heard::after_frame(held, now, refresh));
+        match self.entries.entry(key) {
+            Entry::Occupied(mut slot) => {
+                let next = Heard::after_frame(Some(*slot.get()), now, refresh);
+                if next != *slot.get() {
+                    slot.insert(next);
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(Heard::after_frame(None, now, refresh));
+            }
+        }
     }
 
     /// The eviction mark of `key`.

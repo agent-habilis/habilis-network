@@ -3,6 +3,7 @@
 use std::time::Duration;
 use std::{error, fmt};
 
+use super::committed::CommitToken;
 use super::timeouts::SEND_TIMED_OUT;
 
 /// The cause of a send that the peer did not acknowledge. The phase is the phase of the SENDER: the
@@ -69,18 +70,6 @@ pub(super) enum AfterCause {
     Lost(String),
     /// The wait for the end of the peer ended after this long.
     TimedOut(Duration),
-}
-
-/// The proof that a frame was committed. Only a [`Committed`](super::committed::Committed) holds one, so no fault that
-/// the sender cannot be sure of is built before the commit.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct CommitToken(());
-
-impl CommitToken {
-    /// The token of a frame that was just committed.
-    pub(super) fn new() -> Self {
-        Self(())
-    }
 }
 
 impl SendFault {

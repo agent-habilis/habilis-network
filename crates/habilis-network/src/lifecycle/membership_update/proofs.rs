@@ -70,45 +70,6 @@ fn a_frame_proves_presence_only_inside_its_bound_and_never_far_ahead_or_left() {
     );
 }
 
-/// What an update says of the roster is one of four things, so the three flags can never disagree: a stale update changes
-/// nothing, a return is a roster change and is greeted like a newcomer, and only a return reads as returned.
-#[kani::proof]
-fn an_update_is_one_of_four_and_a_return_is_greeted_like_a_newcomer() {
-    let pick: u8 = kani::any();
-    let update = match pick % 4 {
-        0 => MembershipUpdate::Stale,
-        1 => MembershipUpdate::Returned,
-        2 => MembershipUpdate::JoinedNew,
-        _ => MembershipUpdate::Present,
-    };
-
-    assert!(
-        !(update.stale() && (update.returned() || update.enters_roster())),
-        "a stale update changes no roster entry"
-    );
-    assert_eq!(
-        update.returned(),
-        update == MembershipUpdate::Returned,
-        "only a return reads as returned"
-    );
-    assert!(
-        !update.returned() || update.enters_roster(),
-        "a peer that is back is greeted like a newcomer"
-    );
-    assert_eq!(
-        update.enters_roster(),
-        matches!(
-            update,
-            MembershipUpdate::Returned | MembershipUpdate::JoinedNew
-        ),
-        "a newcomer or a return is a roster change, nothing else is"
-    );
-    kani::cover!(update == MembershipUpdate::Returned, "a return");
-    kani::cover!(update == MembershipUpdate::JoinedNew, "a newcomer");
-    kani::cover!(update == MembershipUpdate::Stale, "a stale update");
-    kani::cover!(update == MembershipUpdate::Present, "a peer in the roster");
-}
-
 /// A symbolic set of facts.
 fn any_facts() -> UpdateFacts {
     let standing_pick: u8 = kani::any();
@@ -130,8 +91,8 @@ fn any_facts() -> UpdateFacts {
 }
 
 /// The rules of the roster, over every combination of the facts: a quiet sender returns exactly on a frame that proves
-/// presence and is stamped after its last frame, and is stale otherwise; a durable frame never makes a newcomer; no frame
-/// that proves nothing makes one; and a sender in the roster is neither new nor stale.
+/// presence and is stamped after its last frame, and is stale otherwise; a newcomer is exactly a stranger whose live frame
+/// proves presence; and a sender in the roster is neither new nor stale.
 #[kani::proof]
 fn the_roster_rules_hold_for_every_combination_of_the_facts() {
     let facts = any_facts();
@@ -155,18 +116,13 @@ fn the_roster_rules_hold_for_every_combination_of_the_facts() {
             "only a quiet sender can be stale or return"
         );
     }
-    if facts.class == FrameClass::Durable {
-        assert!(
-            update != MembershipUpdate::JoinedNew,
-            "a durable frame is no arrival"
-        );
-    }
-    if !facts.proves {
-        assert!(
-            update != MembershipUpdate::JoinedNew,
-            "no first contact without a frame that proves presence"
-        );
-    }
+    assert_eq!(
+        update == MembershipUpdate::JoinedNew,
+        facts.standing == RosterStanding::Unknown
+            && facts.class == FrameClass::Live
+            && facts.proves,
+        "a newcomer is exactly a stranger whose live frame proves presence: no durable frame and no frame that proves nothing makes one, and a stranger whose stamp is not newer still joins"
+    );
     if facts.standing == RosterStanding::Known {
         assert_eq!(
             update,

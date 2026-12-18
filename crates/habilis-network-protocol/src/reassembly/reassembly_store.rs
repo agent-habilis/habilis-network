@@ -104,7 +104,9 @@ impl ReassemblyStore {
     /// total or index is out of bounds, is dropped: a `Verified` shard always has its author key.
     ///
     /// # Panics
-    /// Never: the group that just completed is by construction still stored.
+    /// Never. Two reads can name a panic and neither can fire: the group that just completed is by construction still
+    /// stored, and a complete group has its header, because a group is complete only when its slot 0 is filled and the
+    /// ingest that fills slot 0 sets the header in the same step.
     pub fn ingest(&mut self, shard_msg: &Verified, now: Instant) -> ShardIngest {
         let Some(shard) = shard_msg.shard.as_ref().filter(|shard| shard.in_bounds()) else {
             return ShardIngest::Dropped;
@@ -325,7 +327,10 @@ fn synthesize_logical(group: PartialGroup, group_id: &ShardGroup) -> Option<Auth
         body.push_str(slot);
     }
     let body = MessageBody::try_new(&body).ok()?;
-    let header = group.header?;
+    // A complete group has its shard 0, and the shard 0 that fills its slot sets the header in the same step.
+    let header = group
+        .header
+        .expect("a complete group has the header that its shard 0 set");
     Some(synthesize_from(&header, body, group_id))
 }
 

@@ -20,21 +20,34 @@ pub(crate) enum BaseVerdict {
     Private,
 }
 
-/// The verdict on a base that is `is_dir`, owned by `owner`, with `mode`, for the user `uid` that forbids the bits of
-/// `forbidden`. The order is the one of the refusals: a thing that is not a directory is refused before its owner is
-/// asked, and a base of another user is refused before its mode is read.
-pub(crate) fn base_verdict(
-    is_dir: bool,
-    owner: u32,
-    uid: u32,
-    mode: u32,
-    forbidden: u32,
-) -> BaseVerdict {
-    if !is_dir {
+/// What the inode of a runtime base says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Inode {
+    /// Whether it is a directory, a link not followed.
+    pub(crate) is_dir: bool,
+    /// The user that owns it.
+    pub(crate) owner: u32,
+    /// Its permission bits.
+    pub(crate) mode: u32,
+}
+
+/// Who asks and what they refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Caller {
+    /// The user that the base must belong to.
+    pub(crate) uid: u32,
+    /// The mode bits that the caller refuses on the base.
+    pub(crate) forbidden: u32,
+}
+
+/// The verdict on the base that `inode` describes, for `caller`. The order is the one of the refusals: a thing that is not a
+/// directory is refused before its owner is asked, and a base of another user is refused before its mode is read.
+pub(crate) fn base_verdict(inode: Inode, caller: Caller) -> BaseVerdict {
+    if !inode.is_dir {
         BaseVerdict::NotADirectory
-    } else if owner != uid {
+    } else if inode.owner != caller.uid {
         BaseVerdict::Squatted
-    } else if mode & forbidden != 0 {
+    } else if inode.mode & caller.forbidden != 0 {
         BaseVerdict::BadMode
     } else {
         BaseVerdict::Private
