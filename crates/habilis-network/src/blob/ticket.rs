@@ -40,7 +40,7 @@ mod tests {
     use crate::transport::PayloadPath;
     use iroh::{EndpointAddr, SecretKey};
 
-    use crate::protocol::meshes;
+    use crate::protocol::{base58check, meshes};
     use crate::{invite, protocol};
     use std::time;
     fn sample_addr(byte: u8) -> EndpointAddr {
@@ -101,6 +101,21 @@ mod tests {
         assert!(
             !decoded.password,
             "a ticket without a password keeps the flag off"
+        );
+    }
+
+    /// A flags byte with a bit that no flag owns is refused: the ticket would decode to a value that
+    /// encodes to other bytes.
+    #[test]
+    fn a_ticket_with_an_unknown_flag_bit_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut framed = base58check::decode(&sample(false).encode(), "blob ticket")
+            .expect("an encoded ticket decodes");
+        framed[2 + SECRET_LEN] |= 0b0000_0100;
+        let forged = base58check::encode(&framed);
+        assert!(
+            BlobTicket::decode(&forged).is_err(),
+            "a flag bit that no flag owns was accepted"
         );
     }
 

@@ -51,6 +51,9 @@ impl ChunkRequest {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use habilis_network_chunks::Root;

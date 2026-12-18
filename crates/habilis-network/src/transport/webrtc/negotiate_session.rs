@@ -1,7 +1,7 @@
 //! Negotiating one `WebRTC` session with a peer.
 
-use super::offer::Offer;
-use super::{nudge_acceptor, offer, retry, session_policy};
+use super::session_policy::{self, Gate, Leave, Role, Session, SessionPlan};
+use super::{nudge_acceptor, offer, retry};
 use crate::daemon::handler_ctx::HandlerCtx;
 
 use iroh::{EndpointAddr, EndpointId};
@@ -10,7 +10,6 @@ use crate::transport::LOG_TARGET;
 
 use crate::daemon::state;
 use crate::daemon::state::DirectState;
-use crate::transport::probe;
 use crate::util::clock;
 
 use n0_future::task;
@@ -24,71 +23,87 @@ pub(crate) fn negotiate_session(
         // No transport registered: the beacon, or a multihop peer.
         return;
     };
-    // A pinned peer rides multihop and nothing else: a session would take a unit, or evict a peer,
-    // at the ceiling that pinned it.
-    if state.webrtc_admission.is_pinned(peer) {
-        tracing::debug!(target: LOG_TARGET, %peer, "pinned to multihop; no session");
-        return;
-    }
-    // A cold pair stays where it is until the next send.
-    if retry::held_back(state, &address) {
-        tracing::debug!(target: LOG_TARGET, %peer, "no send yet; leaving this pair alone");
-        return;
-    }
-    // A pair where both ends run UDP races the punch: the data channel gives
-    // 6× less throughput at 36× the latency (docs/architecture.md §11), so it is worth a
-    // JSEP round only while UDP has not won. Once it has, nothing is offered,
-    // and a round that finishes after it is detached (`spawn_offer_round`).
-    //
-    // **Either** end lacking IP makes the lane the pair's only direct path,
-    // and testing only the remote is a bug: the lower id dials, so when a
-    // browser is the lower id it is the browser that evaluates this. It would
-    // see the native peer's IP, skip, and the native — waiting to be dialled —
-    // would never offer. The pair would silently never get a channel.
+    // The facts are read once, and the plan is the whole decision of the gates that read no shared
+    // state: a pinned peer rides multihop and nothing else; a cold pair stays where it is until the next
+    // send; a pair where both ends run UDP races the punch (the data channel gives 6x less throughput at
+    // 36x the latency, docs/architecture.md section 11), so it is worth a JSEP round only while UDP has not
+    // won, and a round that finishes after it is detached (`spawn_offer_round`). **Either** end lacking IP
+    // makes the lane the only direct path of the pair, so both are read: the lower id dials, and when a
+    // browser is the lower id it is the browser that decides. The higher id waits to be dialled, so one
+    // offer crosses per pair, unless a frame is held for the peer (see `WebRtcSignalAcceptor::accept` for
+    // the offers that cross).
+    let local = context.endpoint.id();
     let needs_lane = session_policy::pair_needs_lane(&address, state.local_udp_transport);
     let kind = state.pair_path_kind(peer);
-    let proven = state.direct.get(&peer) == Some(&DirectState::Direct);
-    if !session_policy::wants_session(needs_lane, kind, proven) {
-        if kind == Some(probe::PathKind::Ip) {
-            if session_policy::detach_session_under_udp(state, peer, needs_lane) {
-                return;
-            }
-            tracing::debug!(
-                target: LOG_TARGET,
-                %peer,
-                "udp already selected; leaving this pair on iroh's own transports"
-            );
+    let gate = if state.webrtc_admission.is_pinned(peer) {
+        Gate::Pinned
+    } else if retry::held_back(state, &address) {
+        Gate::HeldBack
+    } else {
+        Gate::Open
+    };
+    let facts = session_policy::PairFacts {
+        gate,
+        needs_lane,
+        kind,
+        proven: state.direct.get(&peer) == Some(&DirectState::Direct),
+        role: if local > peer {
+            Role::Higher
         } else {
+            Role::Lower
+        },
+        frame_held: state.lane_session_wanted(peer, clock::Instant::now()),
+        session: if handle.has_session(&peer) {
+            Session::Attached
+        } else {
+            Session::Absent
+        },
+    };
+    let (offer, demote, nudge) = match session_policy::session_plan(facts) {
+        SessionPlan::Leave(Leave::Pinned) => {
+            tracing::debug!(target: LOG_TARGET, %peer, "pinned to multihop; no session");
+            return;
+        }
+        SessionPlan::Leave(Leave::HeldBack) => {
+            tracing::debug!(target: LOG_TARGET, %peer, "no send yet; leaving this pair alone");
+            return;
+        }
+        SessionPlan::Leave(Leave::ProvenDirect) => {
             tracing::debug!(
                 target: LOG_TARGET,
                 %peer,
                 ?kind,
                 "pair proven direct; leaving it on iroh's own transports"
             );
+            return;
         }
-        return;
-    }
-    // The higher id waits to be dialled, so one offer crosses per pair. Unless a frame is held for
-    // the peer: that frame cannot wait for an offer that the lower id has no reason to make. If
-    // both offer at once, the lower id wins (see `WebRtcSignalAcceptor::accept`).
-    let local = context.endpoint.id();
-    let frame_held = state.lane_session_wanted(peer, clock::Instant::now());
-    if session_policy::waits_for_the_offer(local > peer, frame_held, kind, proven) {
-        return;
-    }
-    // A pair that reads as the relay is not direct, whatever the proof says: take the proof back,
-    // so that a frame is parked for the session and not refused on the relay. Not while a session
-    // is attached: a session carries the pair whatever one connection reads (a connection opened
-    // before the attach reads the relay until a path event moves it), so the connection that reads
-    // as relay is nudged onto the session, and the proof stands.
-    let reads_as_relay = session_policy::reads_below_a_session(kind, proven);
-    let has_session = handle.has_session(&peer);
-    if reads_as_relay && has_session {
+        SessionPlan::Leave(Leave::WaitsForTheOffer) => return,
+        SessionPlan::LeaveUnderUdp => {
+            if !session_policy::detach_session_under_udp(state, peer, needs_lane) {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    %peer,
+                    "udp already selected; leaving this pair on iroh's own transports"
+                );
+            }
+            return;
+        }
+        SessionPlan::Offer {
+            offer,
+            demote,
+            nudge,
+        } => (offer, demote, nudge),
+    };
+    // A pair that reads as the relay is not direct, whatever the proof says: take the proof back, so that
+    // a frame is parked for the session and not refused on the relay. Not while a session is attached: a
+    // session carries the pair whatever one connection reads (a connection opened before the attach reads
+    // the relay until a path event moves it), so the connection that reads as relay is nudged onto the
+    // session, and the proof stands.
+    if nudge {
         let endpoint = context.endpoint.clone();
         task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, peer).await });
     }
-    let demoted = reads_as_relay && !has_session;
-    if demoted {
+    if demote {
         state.direct.insert(peer, DirectState::RelayOnly);
         tracing::info!(
             target: LOG_TARGET,
@@ -111,12 +126,5 @@ pub(crate) fn negotiate_session(
         }
     };
 
-    let offer = if needs_lane {
-        Offer::Lane
-    } else if demoted {
-        Offer::AfterLoss
-    } else {
-        Offer::UdpRace
-    };
     offer::spawn_offer_round(state, context, peer, address, handle, guard, offer);
 }

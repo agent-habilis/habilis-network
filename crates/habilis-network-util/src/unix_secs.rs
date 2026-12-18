@@ -152,6 +152,9 @@ impl fmt::Display for UnixSecs {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod unix_secs_tests {
     use std::time::Duration;

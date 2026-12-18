@@ -55,17 +55,20 @@ fn digest_from_hex(text: &str, what: &str) -> Result<[u8; 32], ChunkError> {
             bytes.len()
         )));
     }
-    // Decode from bytes, never by slicing the `&str`: the guard
-    // above counts bytes, and a slice that lands inside a
-    // multibyte char panics. Any non-hex byte is a plain error.
+    decode_hex(bytes).ok_or_else(|| ChunkError::Malformed(format!("a {what} is hex")))
+}
+
+/// The digest that 64 hex digits spell, or `None` when a byte is no hex digit.
+///
+/// Decodes from bytes, never by slicing a `&str`: a slice that lands inside a multibyte char panics,
+/// and any non-hex byte is a plain `None`.
+fn decode_hex(bytes: &[u8]) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let (Some(high), Some(low)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
-            return Err(ChunkError::Malformed(format!("a {what} is hex")));
-        };
-        *slot = (high << 4) | low;
+    let (pairs, _): (&[[u8; 2]], &[u8]) = bytes.as_chunks();
+    for (slot, pair) in out.iter_mut().zip(pairs) {
+        *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
     }
-    Ok(out)
+    Some(out)
 }
 
 /// One ASCII hex digit to its value, either case. `None` for anything else,
@@ -184,3 +187,6 @@ impl fmt::Display for Root {
 pub fn chunk_hash(bytes: &[u8]) -> ChunkHash {
     ChunkHash(*blake3::hash(bytes).as_bytes())
 }
+
+#[cfg(kani)]
+mod proofs;

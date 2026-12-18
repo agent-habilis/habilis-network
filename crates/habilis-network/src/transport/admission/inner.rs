@@ -9,6 +9,7 @@ use iroh::EndpointId;
 use iroh::endpoint::WeakConnectionHandle;
 
 use crate::util::clock::Instant;
+use crate::util::jitter::Spread;
 
 use super::{RefusalBackoff, Sessions, Slot, Victims};
 use tokio::sync::mpsc;
@@ -118,7 +119,7 @@ impl Inner {
     pub(crate) fn rounds_in_flight(&self) -> usize {
         self.slots
             .values()
-            .filter(|slot| slot.round.is_some())
+            .filter(|slot| slot.state.is_held())
             .count()
     }
 
@@ -137,7 +138,7 @@ impl Inner {
             let held: bool = self.slots.get(&peer).is_some_and(|slot| {
                 let mut gossip = slot.conns.iter().filter_map(WeakConnectionHandle::upgrade);
                 let on_gossip = gossip.any(|connection| connection.alpn() == net::GOSSIP_ALPN);
-                slot.round.is_some() || on_gossip
+                slot.state.is_held() || on_gossip
             });
             if held || !hub.has_session(&peer) {
                 continue;
@@ -184,7 +185,7 @@ impl Inner {
             self.ceiling.unregister_quic(*peer);
             self.sync_pin(*peer, "eviction");
             self.ceiling.unregister_session(*peer);
-            let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+            let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
             self.we_evicted.note(*peer, Instant::now(), spread);
             if let Some(hub) = self.hub.as_ref().filter(|hub| hub.has_session(peer)) {
                 victims.sessions.push((*peer, Arc::clone(hub)));
@@ -246,7 +247,7 @@ impl Inner {
         }
         self.slots.retain(|peer, slot| {
             let session = hub.as_ref().is_some_and(|hub| hub.has_session(peer));
-            slot.round.is_some() || !slot.conns.is_empty() || session
+            slot.state.is_held() || !slot.conns.is_empty() || session
         });
     }
 }

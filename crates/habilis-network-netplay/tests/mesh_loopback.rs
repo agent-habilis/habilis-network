@@ -212,7 +212,8 @@ impl Player {
             Err(
                 error @ (RollbackError::InvalidPlayer(_)
                 | RollbackError::MissingLocalInput
-                | RollbackError::Desync { .. }),
+                | RollbackError::Desync { .. }
+                | RollbackError::WindowTooLong { .. }),
             ) => panic!("unexpected session error: {error}"),
             Err(other) => panic!("unexpected session error: {other}"),
         };

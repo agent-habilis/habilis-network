@@ -53,6 +53,10 @@ pub fn encrypt_body(plain: &MessageBody, key: &SymmetricKey) -> Result<MessageBo
     Ok(MessageBody::try_new(&json)?)
 }
 
+/// The escaped length of the sealed body with an empty text: `"{\"k\":\"enc\",\"d\":\"\"}"`, with its quotes. A test builds the
+/// envelope and checks the count, so a change of the field names cannot pass.
+const SEALED_ENVELOPE_LEN: usize = 28;
+
 /// The escaped length of the sealed body that [`encrypt_body`] makes for a plain body of `plain_len`
 /// bytes, at the longest Base58 text that the blob can take.
 ///
@@ -76,19 +80,14 @@ pub fn encrypt_body(plain: &MessageBody, key: &SymmetricKey) -> Result<MessageBo
 #[must_use]
 pub fn sealed_body_len_bound(plain_len: usize) -> usize {
     // The blob is the 12-byte nonce, the ciphertext, and the 16-byte tag. Base58 takes at most
-    // 1.3657 characters per byte, and 138 percent is the bound used here. A Base58 text has no
+    // 1.3657 characters per byte, and `base58_bound` is the bound used here. A Base58 text has no
     // character to escape, so the escaped length is the one of the body with an empty text plus the
     // length of the text. The sums saturate: a count of bytes that passes the width of a 32-bit
     // target gives the largest bound, not a wrapped one.
     const NONCE_AND_TAG: usize = 12 + 16;
     let blob_len = plain_len.saturating_add(NONCE_AND_TAG);
-    let text_len = blob_len.saturating_mul(138) / 100 + 1;
-    let empty = serde_json::to_string(&SealedBody::Enc {
-        data: String::new(),
-    })
-    .unwrap_or_default();
-    let fixed = serde_json::to_string(&empty).map_or(usize::MAX, |escaped| escaped.len());
-    fixed.saturating_add(text_len)
+    let text_len = seal_error::base58_bound(blob_len);
+    SEALED_ENVELOPE_LEN.saturating_add(text_len)
 }
 
 /// Recover the plaintext body string. With a `key` (passworded mesh) the body
@@ -133,11 +132,26 @@ pub fn decrypt_body(body: &str, key: Option<&SymmetricKey>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SealedBody, decrypt_body, encrypt_body, sealed_body_len_bound};
+    use super::{
+        SEALED_ENVELOPE_LEN, SealedBody, decrypt_body, encrypt_body, sealed_body_len_bound,
+    };
     use habilis_network_protocol::{MessageBody, SymmetricKey};
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
+    }
+
+    /// A bound is a bound: the sealed text of a body is never shorter than its plain length, so a plain
+    /// length past what the 138 percent product can hold (about 31 MB on a 32-bit target) must give a
+    /// bound that is not below it.
+    #[test]
+    fn the_mesh_key_length_bound_never_falls_below_the_plain_length() {
+        for plain_len in [usize::MAX / 138 + 1, usize::MAX / 2, usize::MAX - 28] {
+            assert!(
+                sealed_body_len_bound(plain_len) >= plain_len,
+                "the bound of {plain_len} plain bytes is below the plain length"
+            );
+        }
     }
 
     /// The bound of the sealed length does not overflow, whatever the plain length, and it is the
@@ -161,6 +175,21 @@ mod tests {
         assert!(
             huge >= sealed_body_len_bound(70_000),
             "the bound fell for a longer plain body"
+        );
+    }
+
+    /// The escaped length of an envelope with an empty text is the constant that the bound adds to the text.
+    #[test]
+    fn the_sealed_envelope_length_is_the_escaped_empty_envelope() {
+        let empty = serde_json::to_string(&SealedBody::Enc {
+            data: String::new(),
+        })
+        .expect("a body");
+        let escaped = serde_json::to_string(&empty).expect("a string");
+        assert_eq!(
+            escaped.len(),
+            SEALED_ENVELOPE_LEN,
+            "the constant is not the escaped length of the empty envelope"
         );
     }
 
@@ -222,3 +251,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

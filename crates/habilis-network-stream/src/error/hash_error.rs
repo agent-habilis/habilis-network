@@ -27,6 +27,8 @@ pub enum HashError {
     UnknownVersion(u8),
     /// The hash sets flags this build does not know.
     UnknownFlags(u8),
+    /// The flags leave out both `udp` and `webrtc`: the stream has no direct path to open on.
+    NoDirectPath,
     /// The payload ends before one of its fields.
     Truncated(&'static str),
     /// A field of the hash does not decode.
@@ -54,6 +56,8 @@ impl fmt::Display for HashError {
             Self::UnknownVersion(version) => {
                 write!(formatter, "unsupported stream hash version: {version}")
             }
+            Self::NoDirectPath => formatter
+                .write_str("stream hash names no direct path: it needs `udp`, `webrtc`, or both"),
             Self::UnknownFlags(flags) => write!(
                 formatter,
                 "unsupported stream hash flags {flags:#04x}: upgrade to a newer build"
@@ -71,6 +75,7 @@ impl Error for HashError {
             Self::WrongKind
             | Self::UnknownVersion(_)
             | Self::UnknownFlags(_)
+            | Self::NoDirectPath
             | Self::Truncated(_) => None,
         }
     }

@@ -39,6 +39,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use crate::util::clock::Instant;
+use crate::util::jitter::{self, JitterFraction, Spread};
 
 /// How long an extra (a pinned connection, or a connection or a session that took no unit) stays
 /// open with no use. It is shorter than the idle timeout of a direct connection: the node holds it
@@ -59,7 +60,7 @@ pub(crate) const EVICTED_BACKOFF: Duration = Duration::from_mins(1);
 
 /// The jitter on [`EVICTED_BACKOFF`], as a fraction either way, so that the peers one node
 /// evicted at once do not come back at once.
-pub(crate) const EVICTED_JITTER: f64 = 0.2;
+pub(crate) const EVICTED_JITTER: JitterFraction = JitterFraction::new(0.2);
 
 /// The peers that evicted us, each until when proactive dials to it wait. A send is never
 /// held by this: a node that has something to say dials at once.
@@ -70,9 +71,9 @@ pub(crate) struct EvictionBackoff {
 
 impl EvictionBackoff {
     /// `peer` evicted us at `now`. `spread` is in `-1.0..=1.0` and scales the jitter.
-    pub(crate) fn note(&mut self, peer: EndpointId, now: Instant, spread: f64) {
+    pub(crate) fn note(&mut self, peer: EndpointId, now: Instant, spread: Spread) {
         self.until.retain(|_, until| now < *until);
-        let wait = EVICTED_BACKOFF.mul_f64(1.0 + EVICTED_JITTER * spread.clamp(-1.0, 1.0));
+        let wait = jitter::jittered(EVICTED_BACKOFF, EVICTED_JITTER, spread);
         self.until.insert(peer, now + wait);
     }
 
@@ -83,6 +84,7 @@ impl EvictionBackoff {
 
 /// The unicast QUIC connection of a peer.
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 enum Quic {
     #[default]
     Absent,
@@ -98,6 +100,7 @@ enum Quic {
 
 /// The `WebRTC` session of a peer.
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 enum Session {
     #[default]
     Absent,
@@ -124,6 +127,12 @@ impl Entry {
     fn counted(&self) -> bool {
         !self.rendezvous
             && (self.quic == Quic::Unit || self.session == Session::Unit || self.neighbor)
+    }
+
+    /// Whether an admission may evict the peer: a gossip neighbor, a busy peer and the rendezvous never go,
+    /// whether they hold a unit or an extra connection.
+    fn evictable(&self) -> bool {
+        !self.neighbor && self.busy == 0 && !self.rendezvous
     }
 
     /// Whether the peer holds a connection or a session that took no unit.
@@ -212,6 +221,38 @@ pub(crate) struct Ceiling {
     /// peer that closes does not take the pin, because the dial still needs it.
     awaiting: HashSet<EndpointId>,
     last_batch: Option<Instant>,
+}
+
+/// How many units stay over the ceiling after `evicted` of `units` were evicted: none when the evictions
+/// reached the units above `cap`, and the rest when every other peer was busy and fewer could go.
+fn over_after(units: usize, evicted: usize, cap: usize) -> usize {
+    units.saturating_sub(evicted).saturating_sub(cap)
+}
+
+/// The units that are taken or spoken for: those that count, those reserved for dials in flight, and the
+/// `spoken_for` of a caller.
+#[derive(Debug, Clone, Copy)]
+struct UnitClaims {
+    units: usize,
+    reserved: usize,
+    spoken_for: usize,
+}
+
+impl UnitClaims {
+    /// Whether a unit is free under `cap`: the claims leave room for one more. The sum saturates, so a huge
+    /// count never wraps to a free unit.
+    fn leave_room_under(self, cap: usize) -> bool {
+        self.units
+            .saturating_add(self.reserved)
+            .saturating_add(self.spoken_for)
+            < cap
+    }
+}
+
+/// Where a batch eviction stops: ninety percent of the ceiling, rounded up. `cap - cap / 10` is that number, and
+/// unlike `cap * 9 / 10` it cannot overflow for a ceiling near the top of `usize`.
+fn batch_target(cap: usize) -> usize {
+    cap - cap / 10
 }
 
 impl Ceiling {
@@ -375,7 +416,7 @@ impl Ceiling {
         if self.holds(peer) || !self.evicts || self.rendezvous == Some(peer) {
             return DialPlan::Direct;
         }
-        if self.units() + self.reserved.len() < self.cap {
+        if self.claims(0).leave_room_under(self.cap) {
             self.reserved.insert(peer);
             return DialPlan::Direct;
         }
@@ -400,7 +441,7 @@ impl Ceiling {
         self.holds(peer)
             || !self.evicts
             || self.rendezvous == Some(peer)
-            || self.units() + self.reserved.len() + extra < self.cap
+            || self.claims(extra).leave_room_under(self.cap)
     }
 
     /// [`Self::has_room`], and a free unit is reserved for the dial, under the same lock, so that
@@ -476,9 +517,19 @@ impl Ceiling {
         pinned.map(|(peer, _)| *peer).collect()
     }
 
-    /// The limit `2C` on all the connections of the node: direct, pinned, and inbound above `C`.
+    /// The claims on the units now, with `spoken_for` more.
+    fn claims(&self, spoken_for: usize) -> UnitClaims {
+        UnitClaims {
+            units: self.units(),
+            reserved: self.reserved.len(),
+            spoken_for,
+        }
+    }
+
+    /// The limit `2C` on all the connections of the node: direct, pinned, and inbound above `C`. The rendezvous
+    /// holds an extra connection that takes no unit, so the connections can be one above `2C` while it is held.
     pub(crate) fn total_cap(&self) -> usize {
-        self.cap * 2
+        self.cap.saturating_mul(2)
     }
 
     /// Every peer that holds a connection of any kind.
@@ -487,7 +538,7 @@ impl Ceiling {
     }
 
     /// The least recently used extra connections (pinned, or inbound above `C`) beyond `2C`. A direct
-    /// unit is bound by `C`, and a gossip neighbor, a busy peer, the newcomer, and a peer that
+    /// unit is bound by `C`, and a gossip neighbor, a busy peer, the rendezvous, the newcomer, and a peer that
     /// `evicted` names already never go.
     fn trim_total(
         &self,
@@ -702,7 +753,7 @@ impl Ceiling {
     }
 
     /// The peers that `pool` accepts, in the order of rule 3, without a busy peer, a gossip
-    /// neighbor or `newcomer`.
+    /// neighbor, the rendezvous or `newcomer`.
     fn candidates(
         &self,
         now: Instant,
@@ -712,9 +763,7 @@ impl Ceiling {
         let mut candidates: Vec<Candidate> = self
             .entries
             .iter()
-            .filter(|(id, entry)| {
-                **id != newcomer && pool(entry) && !entry.neighbor && entry.busy == 0
-            })
+            .filter(|(id, entry)| **id != newcomer && pool(entry) && entry.evictable())
             .map(|(id, entry)| {
                 let opened = entry.opened_at.unwrap_or(now);
                 let used = entry.last_use.unwrap_or(opened);
@@ -761,7 +810,7 @@ impl Ceiling {
             .last_batch
             .is_none_or(|at| now.duration_since(at) >= BATCH_EVERY);
         if batch_due {
-            let target = (self.cap * 9).div_ceil(10);
+            let target = batch_target(self.cap);
             let extra = units.saturating_sub(evict.len()).saturating_sub(target);
             let already = evict.len();
             let remaining = candidates.iter().skip(already);
@@ -783,7 +832,7 @@ impl Ceiling {
             tracing::info!(target: super::LOG_TARGET, victim = %young.fmt_short(), newcomer = %peer.fmt_short(), "evicting a peer younger than the minimum age: the ceiling holds");
         }
         Admission {
-            over_ceiling: units.saturating_sub(evict.len()).saturating_sub(self.cap),
+            over_ceiling: over_after(units, evict.len(), self.cap),
             evict,
             newcomers: vec![peer],
         }
@@ -796,6 +845,25 @@ mod tests {
         Admission, Ceiling, DialPlan, Duration, EndpointId, EvictionBackoff, HashSet, Instant,
     };
     use crate::testing;
+    use crate::util::jitter::Spread;
+
+    /// A cap near the top of `usize` must not overflow the limit of all connections or the target of a batch.
+    #[test]
+    fn a_huge_cap_does_not_overflow_the_total_cap_or_the_batch_target() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(usize::MAX);
+        assert_eq!(
+            ceiling.total_cap(),
+            usize::MAX,
+            "twice a huge cap saturates"
+        );
+        let admission = ceiling.register_quic(testing::endpoint_id(1), start);
+        assert!(
+            admission.evict.is_empty(),
+            "a huge cap evicts nobody: {admission:?}"
+        );
+    }
 
     #[test]
     fn an_eviction_holds_proactive_dials_for_a_minute_within_the_jitter() {
@@ -808,7 +876,7 @@ mod tests {
                 !backoff.holds(&peer, start),
                 "nothing is held before an eviction"
             );
-            backoff.note(peer, start, spread);
+            backoff.note(peer, start, Spread::new(spread));
             assert!(
                 backoff.holds(&peer, at(start, secs - 1)),
                 "an eviction holds proactive dials for a minute within the jitter"
@@ -829,8 +897,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut backoff = EvictionBackoff::default();
-        backoff.note(testing::endpoint_id(1), start, 0.0);
-        backoff.note(testing::endpoint_id(2), at(start, 100), 0.0);
+        backoff.note(testing::endpoint_id(1), start, Spread::ZERO);
+        backoff.note(testing::endpoint_id(2), at(start, 100), Spread::ZERO);
         assert_eq!(
             backoff.until.len(),
             1,
@@ -1130,6 +1198,29 @@ mod tests {
             admission.evict,
             vec![cached],
             "the cached peer goes and the neighbor stays"
+        );
+    }
+
+    /// The rendezvous is held and no admission evicts it: not as a unit, and not as the least recently used extra
+    /// when the connections pass `2C`.
+    #[test]
+    fn no_admission_evicts_the_rendezvous_even_as_the_least_recently_used_extra() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(1);
+        let rendezvous = testing::endpoint_id(1);
+        ceiling.set_rendezvous(rendezvous);
+        ceiling.register_inbound(rendezvous, start);
+        ceiling.register_quic(testing::endpoint_id(2), at(start, 100));
+        let admission = ceiling.register_inbound(testing::endpoint_id(3), at(start, 200));
+        assert_eq!(
+            ceiling.connections(),
+            3,
+            "the rendezvous, a unit and an extra"
+        );
+        assert!(
+            !admission.evict.contains(&rendezvous),
+            "the rendezvous is held for ever, so no admission evicts it: {admission:?}"
         );
     }
 
@@ -2064,3 +2155,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

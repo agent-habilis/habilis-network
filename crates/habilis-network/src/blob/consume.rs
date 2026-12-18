@@ -75,7 +75,7 @@ const CHUNK: usize = 64 * 1024;
 ///
 /// # Errors
 /// A password mismatch with the ticket, dial/handshake failure, the producer
-/// refusing (bad secret / unknown blob), a size disagreement, a truncated
+/// refusing (a bad secret or an unknown blob, which it does not tell apart), a size disagreement, a truncated
 /// stream, or a final digest that does not match the ticket.
 ///
 /// # Examples
@@ -617,7 +617,7 @@ enum Outcome {
 }
 
 /// Turn a producer-side connection close into a readable error — the coded
-/// close (`bad secret` / `unknown blob`) is surfaced to the user.
+/// close (`refused`) is surfaced to the user.
 fn refusal(connection: &Connection) -> anyhow::Error {
     match connection.close_reason() {
         Some(reason) => anyhow!("the blob producer refused the fetch: {reason}"),

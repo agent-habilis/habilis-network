@@ -251,7 +251,8 @@ async fn run(mode: Mode, seeds: [u8; 4]) -> (FirstHop, Duration) {
     // Every node holds the vector of every other one, as gossip does; alice holds the vector of the
     // slow relay with the address of the proxy.
     let relay_links = vec![(alice.id, FIXED), (bob.id, FIXED)];
-    let bob_links = vec![(fast_id, FIXED)];
+    // Every link is named by both of its ends: bob names both relays, as they name it.
+    let bob_links = vec![(slow_id, FIXED), (fast_id, FIXED)];
     let vectors = [
         slow.link_vector(app_links(&relay_links)),
         fast.link_vector(app_links(&relay_links)),

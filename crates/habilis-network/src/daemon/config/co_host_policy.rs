@@ -17,6 +17,7 @@
 /// assert_ne!(CoHostPolicy::Eager, CoHostPolicy::Never);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 #[non_exhaustive]
 pub enum CoHostPolicy {
     /// Co-host from t=0 with no probe — the mesh origin (`create`),

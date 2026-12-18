@@ -37,7 +37,7 @@ mod store;
 mod ticket;
 
 pub use blob_digest::BlobDigest;
-pub(crate) use consts::{BAD_SECRET, BLOB_ALPN, DONE, RELAY_REFUSED_CODE, TOO_SLOW, UNKNOWN_BLOB};
+pub(crate) use consts::{BLOB_ALPN, DONE, REFUSED, RELAY_REFUSED_CODE, TOO_SLOW};
 pub use consts::{HASH_LEN, SECRET_LEN};
 pub use consume::{fetch, fetch_hedged, fetch_with_endpoint};
 pub use content_id::ContentId;
@@ -729,6 +729,60 @@ mod tests {
                 assert!(
                     fetch(&ticket, &mut out, None).await.is_err(),
                     "an unknown hash must be refused"
+                );
+                fs::remove_file(&src).ok();
+                server.shutdown().await;
+            },
+        );
+    }
+
+    /// The code and the reason of the close that the producer answers a request with, read at the consumer.
+    async fn refusal_of(server: &BlobServer, ticket: &BlobTicket) -> (u64, Vec<u8>) {
+        let (client, connection, _send, _recv) =
+            request_without_reading(server, ticket, None).await;
+        let closed = time::timeout(Duration::from_secs(10), connection.closed())
+            .await
+            .expect("the producer closes a refused request");
+        client.close().await;
+        if let ConnectionError::ApplicationClosed(close) = closed {
+            (close.error_code.into_inner(), close.reason.to_vec())
+        } else {
+            panic!("the producer ends a refused request with an application close: {closed:?}");
+        }
+    }
+
+    /// A caller that reaches the blob endpoint learns nothing about what it spools: an unknown hash and a wrong
+    /// secret for a spooled hash close with the same code and the same reason.
+    #[test]
+    fn an_unknown_hash_and_a_wrong_secret_close_alike() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let server = BlobServer::start(
+                    LookupOpts::loopback(),
+                    temp_spool(),
+                    None,
+                    PayloadPath::RelayAllowed,
+                )
+                .await
+                .expect("the loopback blob server starts");
+                let src = temp_file(b"a spooled blob");
+                let ticket = server
+                    .register(&src, ContentId::new("blob-test-content"))
+                    .await
+                    .expect("the blob registers");
+                let mut wrong_secret = ticket.clone();
+                wrong_secret.secret = crypto::TicketSecret::from([0u8; super::SECRET_LEN]);
+                let mut unknown_hash = ticket;
+                unknown_hash.sha256 = super::BlobDigest::from([0xabu8; super::HASH_LEN]);
+
+                let for_secret = refusal_of(&server, &wrong_secret).await;
+                let for_hash = refusal_of(&server, &unknown_hash).await;
+
+                assert_eq!(
+                    for_secret, for_hash,
+                    "the endpoint tells a wrong secret from an unknown hash"
                 );
                 fs::remove_file(&src).ok();
                 server.shutdown().await;

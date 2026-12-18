@@ -12,6 +12,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use iroh::{EndpointId, SecretKey, Signature};
 
+use habilis_network_util::bijection::Bijection;
+
+use super::endpoint_claim::{EndpointClaim, OtherHolders};
+
 use crate::protocol::identity::{decode_hex, encode_hex};
 use crate::protocol::{AuthorKey, MeshId, UnixSecs};
 
@@ -62,10 +66,8 @@ pub(crate) struct ProvenEndpoints {
     cap: usize,
     /// The endpoint of each roster key whose proof was checked, for the trust in a link vector.
     /// It has no cap and no order: the roster bounds it, and the sweep drops a key that left.
-    trusted: HashMap<AuthorKey, EndpointId>,
-    /// The roster key that each endpoint of `trusted` is trusted for: `trusted` read the other way,
-    /// so that the question "who holds this endpoint" is a lookup and not a scan of every key.
-    trusted_by_endpoint: HashMap<EndpointId, AuthorKey>,
+    /// Read the other way, it answers "who holds this endpoint" with a lookup and not a scan of every key.
+    trusted: Bijection<AuthorKey, EndpointId>,
     /// The stamp of the newest `PeerInfo` that proved each endpoint of `by_signer`.
     stamps: HashMap<EndpointId, UnixSecs>,
 }
@@ -76,48 +78,35 @@ impl ProvenEndpoints {
             by_signer: HashMap::new(),
             order: VecDeque::new(),
             cap,
-            trusted: HashMap::new(),
-            trusted_by_endpoint: HashMap::new(),
+            trusted: Bijection::default(),
             stamps: HashMap::new(),
         }
     }
 
     /// The endpoint that `signer`, a key of the roster, proved.
     pub(crate) fn trusted(&self, signer: &AuthorKey) -> Option<EndpointId> {
-        self.trusted.get(signer).copied()
+        self.trusted.right_of(signer)
     }
 
     /// The roster key that `endpoint` is trusted for, if one is.
     pub(crate) fn trusted_signer(&self, endpoint: EndpointId) -> Option<AuthorKey> {
-        self.trusted_by_endpoint.get(&endpoint).copied()
+        self.trusted.left_of(&endpoint)
     }
 
     /// Keep the trust in `signer` at `endpoint`, in place of the trust in any other signer of that
     /// endpoint: an endpoint has one signer. The caller admits roster keys only.
     pub(crate) fn trust(&mut self, signer: AuthorKey, endpoint: EndpointId) {
-        if let Some(displaced) = self.trusted_by_endpoint.insert(endpoint, signer)
-            && displaced != signer
-        {
-            self.trusted.remove(&displaced);
-        }
-        if let Some(previous) = self.trusted.insert(signer, endpoint)
-            && previous != endpoint
-        {
-            self.trusted_by_endpoint.remove(&previous);
-        }
+        self.trusted.pair(signer, endpoint);
     }
 
     /// Drop the trust in each key that `keep` refuses.
     pub(crate) fn retain_trusted(&mut self, keep: impl Fn(&AuthorKey) -> bool) {
-        self.trusted.retain(|signer, _| keep(signer));
-        self.trusted_by_endpoint.retain(|_, signer| keep(signer));
+        self.trusted.retain_left(keep);
     }
 
     /// Drop the trust in `signer`.
     pub(crate) fn forget_trust(&mut self, signer: &AuthorKey) {
-        if let Some(endpoint) = self.trusted.remove(signer) {
-            self.trusted_by_endpoint.remove(&endpoint);
-        }
+        self.trusted.forget_left(signer);
     }
 
     pub(crate) fn get(&self, signer: &AuthorKey) -> Option<EndpointId> {
@@ -159,23 +148,24 @@ impl ProvenEndpoints {
         let held = self.stamps.get(&endpoint).copied();
         let mut other_holders = self.holders_of(endpoint);
         other_holders.retain(|holder| *holder != signer);
-        let outranked = held.is_some_and(|held| stamp <= held);
-        if outranked && other_holders.iter().any(holder_is_live) {
+        let others = if other_holders.is_empty() {
+            OtherHolders::None
+        } else if other_holders.iter().any(holder_is_live) {
+            OtherHolders::Live
+        } else {
+            OtherHolders::NotLive
+        };
+        let EndpointClaim::Take { stamp: kept } = EndpointClaim::of(held, stamp, others) else {
             return;
-        }
+        };
         self.place(signer, endpoint, linked);
         if self.by_signer.get(&signer) == Some(&endpoint) {
-            let kept = if other_holders.is_empty() {
-                stamp.max(held.unwrap_or(stamp))
-            } else {
-                stamp
-            };
             self.stamps.insert(endpoint, kept);
         }
         // A trusted endpoint keeps its stamp when the cap takes its pair out: the stamp is what
         // refuses an older `PeerInfo` that would move the trust to another signer.
         let mut live: HashSet<EndpointId> = self.by_signer.values().copied().collect();
-        live.extend(self.trusted.values().copied());
+        live.extend(self.trusted.rights());
         self.stamps.retain(|eid, _| live.contains(eid));
     }
 
@@ -208,9 +198,7 @@ impl ProvenEndpoints {
     /// endpoint by nickname, which a signer can take over; a pair missed that
     /// way is no longer linked, so the cap evicts it later.
     pub(crate) fn forget_endpoint(&mut self, endpoint: EndpointId) {
-        if let Some(signer) = self.trusted_by_endpoint.remove(&endpoint) {
-            self.trusted.remove(&signer);
-        }
+        self.trusted.forget_right(&endpoint);
         self.by_signer.retain(|_, eid| *eid != endpoint);
         let by_signer = &self.by_signer;
         self.order.retain(|signer| by_signer.contains_key(signer));

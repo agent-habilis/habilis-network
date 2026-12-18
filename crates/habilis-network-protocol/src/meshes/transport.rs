@@ -55,6 +55,8 @@ pub enum Transport {
 /// The error for `multihop` with no direct transport next to it: it forwards
 /// over a direct path, so it cannot stand alone, and `relay` is not one. The
 /// direct path it needs is `udp` or `webrtc`.
+pub(super) const NO_DIRECT_PATH: &str =
+    "a transport policy needs a direct path: name `udp`, `webrtc`, or both";
 pub(super) const MULTIHOP_ALONE: &str = "transport `multihop` cannot be the only transport: it forwards over a direct path, name `udp` or `webrtc`";
 
 impl Transport {
@@ -199,15 +201,6 @@ impl TransportPolicy {
 }
 
 impl TransportPolicy {
-    /// `multihop` is on and neither `udp` nor `webrtc` is: the one rule that
-    /// [`MULTIHOP_ALONE`] reports, for a list a create names and for a mesh id
-    /// that is decoded alike.
-    pub(super) fn multihop_has_no_direct_path(&self) -> bool {
-        self.allows(Transport::Multihop)
-            && !self.allows(Transport::Udp)
-            && !self.allows(Transport::WebRtc)
-    }
-
     /// The policy as the one byte the mesh id carries.
     pub(crate) fn to_byte(&self) -> u8 {
         self.transports
@@ -234,15 +227,50 @@ impl TryFrom<&[Transport]> for TransportPolicy {
         let policy = Self {
             transports: transports.iter().copied().collect(),
         };
-        if policy.multihop_has_no_direct_path() {
-            return Err(ConfigError::Invalid(MULTIHOP_ALONE.to_owned()));
-        }
-        if !policy.allows(Transport::Udp) && !policy.allows(Transport::WebRtc) {
-            return Err(ConfigError::Invalid(
-                "a transport list needs a direct path: name `udp`, `webrtc`, or both".to_owned(),
-            ));
+        let byte = policy.to_byte();
+        if let Some(refusal) = refuse_bits(byte) {
+            return Err(refusal.into_error(byte));
         }
         Ok(policy)
+    }
+}
+
+/// Why a transport policy byte is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BitsRefusal {
+    /// A bit that this build does not know.
+    Unknown,
+    /// `multihop` with neither `udp` nor `webrtc`: it has nothing to ride.
+    MultihopAlone,
+    /// Neither `udp` nor `webrtc`, `multihop` or not: no two members can open a direct path.
+    NoDirectPath,
+}
+
+impl BitsRefusal {
+    /// The error of a refused policy `byte`: one message for each reason, built only when the byte is refused.
+    pub(super) fn into_error(self, byte: u8) -> ConfigError {
+        ConfigError::Invalid(match self {
+            Self::Unknown => {
+                format!("unsupported transport policy bits {byte:#04x}: upgrade to a newer build")
+            }
+            Self::MultihopAlone => MULTIHOP_ALONE.to_owned(),
+            Self::NoDirectPath => NO_DIRECT_PATH.to_owned(),
+        })
+    }
+}
+
+/// The refusal of a transport policy byte, or `None` for a byte that names a policy with a direct
+/// path.
+pub(super) fn refuse_bits(byte: u8) -> Option<BitsRefusal> {
+    let direct = super::lookup::TRANSPORT_UDP | super::lookup::TRANSPORT_WEBRTC;
+    if byte & !super::lookup::KNOWN_TRANSPORT_BITS != 0 {
+        Some(BitsRefusal::Unknown)
+    } else if byte & direct != 0 {
+        None
+    } else if byte & super::lookup::TRANSPORT_MULTIHOP != 0 {
+        Some(BitsRefusal::MultihopAlone)
+    } else {
+        Some(BitsRefusal::NoDirectPath)
     }
 }
 
@@ -252,12 +280,11 @@ impl TryFrom<u8> for TransportPolicy {
     /// The policy a mesh id's byte names.
     ///
     /// # Errors
-    /// A [`ConfigError::Invalid`] when the byte sets a bit this build does not know.
+    /// A [`ConfigError::Invalid`] when the byte sets a bit this build does not know, or names no
+    /// direct path: neither `udp` nor `webrtc`, with or without `multihop` and `relay`.
     fn try_from(byte: u8) -> Result<Self, Self::Error> {
-        if byte & !super::lookup::KNOWN_TRANSPORT_BITS != 0 {
-            return Err(ConfigError::Invalid(format!(
-                "unsupported transport policy bits {byte:#04x}: upgrade to a newer build"
-            )));
+        if let Some(refusal) = refuse_bits(byte) {
+            return Err(refusal.into_error(byte));
         }
         let transports: BTreeSet<Transport> = [
             Transport::Udp,
@@ -279,3 +306,6 @@ impl<const N: usize> TryFrom<&[Transport; N]> for TransportPolicy {
         Self::try_from(transports.as_slice())
     }
 }
+
+#[cfg(kani)]
+mod proofs;

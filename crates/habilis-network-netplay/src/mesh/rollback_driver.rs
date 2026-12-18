@@ -145,15 +145,23 @@ impl<T: Config> NodeApp for RollbackDriver<T> {
         match tag {
             ROLLBACK_TAG => {
                 let decoded: Option<Message<T::Input>> = decode(frame.message.body.as_str());
-                if let Some(message) = decoded
-                    && let Ok(mut inbound) = self.mailboxes.inbound.lock()
-                {
-                    inbound.push_back((pubkey, message));
+                let kept =
+                    decoded.is_none_or(|message| self.mailboxes.file_inbound(pubkey, message));
+                if !kept {
+                    tracing::debug!(
+                        target: "habilis_network::messages",
+                        "a rollback packet was dropped: the queue of its sender is full"
+                    );
                 }
             }
             LOBBY_TAG => {
-                if let Ok(mut lobby) = self.mailboxes.lobby.lock() {
-                    lobby.push((pubkey, frame.message.body.as_str().to_owned()));
+                let body = frame.message.body.as_str().to_owned();
+                let kept = self.mailboxes.file_lobby(pubkey, body);
+                if !kept {
+                    tracing::debug!(
+                        target: "habilis_network::messages",
+                        "the oldest lobby packet was dropped: the queue is full"
+                    );
                 }
             }
             _ => {}

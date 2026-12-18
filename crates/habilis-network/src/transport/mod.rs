@@ -22,9 +22,11 @@
 use tokio::sync::oneshot;
 mod acknowledgement;
 mod admission;
+mod backoff_ladder;
 pub(crate) mod ceiling;
 mod chunk_acceptor;
 mod direct_only_gossip;
+mod endpoint_claim;
 pub(crate) mod graft_backoff;
 #[cfg(feature = "host")]
 pub(crate) mod ipc;

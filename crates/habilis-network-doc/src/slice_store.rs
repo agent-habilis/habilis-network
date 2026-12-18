@@ -15,6 +15,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::hash::Hash;
 use std::time::Duration;
 
 use habilis_network_util::clock::Instant;
@@ -31,9 +32,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::chunk_pointer::{CHUNKS_KEY, ChunkPointer};
-use crate::pending_slices::PendingSlices;
+use crate::pending_slices::{Held, NodePending};
 use crate::slice_value::SliceValue;
+use crate::value_caps::{ValueCaps, ValueSize};
 use crate::{structure, wire};
+use habilis_network_util::moment::Moment;
 
 /// The default time a key stays gone, after a signed goodbye or a replaced run. It must cover
 /// `QUIET_TTL` plus `ALIVE_TIMEOUT`: a peer that missed the goodbye keeps the old slice until it
@@ -82,17 +85,18 @@ pub fn page_frame_overhead(mesh: &MeshId, nickname: &Nickname) -> usize {
 }
 
 /// The length of a signed `SlicePage` frame of `rows` rows, at the worst shape of the page: index 997
-/// of 999 pages, so both numbers take 3 digits, and the page has an end key. It is a middle page: the
-/// last page has no end key, and a frame that the wire refuses sizes nothing.
+/// of 999 pages (999 pages of `rows` rows, so the total is the page count the build requires), so
+/// both numbers take 3 digits, and the page has an end key. It is a middle page: the last page has
+/// no end key, and a frame that the wire refuses sizes nothing.
 fn page_frame_len(mesh: &MeshId, nickname: &Nickname, rows: usize) -> usize {
-    let entries: Vec<DigestEntry> = (0..2000u64)
+    let entries: Vec<DigestEntry> = (0..999 * rows as u64)
         .map(|index| {
             let mut bytes = [0u8; 32];
             bytes[..8].copy_from_slice(&index.to_be_bytes());
             DigestEntry::new(
                 AuthorKey::from(bytes),
                 u64::MAX,
-                ContentHash::of(&index.to_be_bytes()),
+                ContentHash::from([0xaa; 32]),
             )
         })
         .collect();
@@ -320,6 +324,8 @@ pub enum SliceError {
     },
     /// The value holds the reserved `$chunks` key, which only a chunk pointer may carry.
     Reserved,
+    /// The slice is at the last version, so it has no next one.
+    VersionExhausted,
 }
 
 impl fmt::Display for SliceError {
@@ -348,6 +354,7 @@ impl fmt::Display for SliceError {
                 tuning::SLICE_VALUE_MAX_BYTES
             ),
             Self::Reserved => write!(f, "the value holds the reserved \"$chunks\" key"),
+            Self::VersionExhausted => write!(f, "the slice is at its last version"),
         }
     }
 }
@@ -402,6 +409,8 @@ pub struct LocalDraft {
     body: MessageBody,
     /// The whole value of a draft that names a chunked value, which the commit keeps with the slice.
     resolved: Option<Value>,
+    /// Whether the draft took a token, which a commit that fails gives back: a leave takes none.
+    paid: bool,
 }
 
 impl LocalDraft {
@@ -437,12 +446,15 @@ pub struct SliceStore {
     frame_overhead: usize,
     /// The bytes of a `SlicePage` frame that its rows do not fill, as `page_frame_overhead` measures them.
     page_overhead: usize,
+    /// The page overhead of the worst session of the mesh: its longest nickname. Another member's rows depend on its own
+    /// nickname, so the most pages that an honest digest has is counted with these rows, the fewest that any session has.
+    worst_page_overhead: usize,
     slices: HashMap<AuthorKey, Slice>,
     buckets: HashMap<AuthorKey, Bucket>,
     /// The gone keys, oldest first, with the time each one left.
     gone: VecDeque<(AuthorKey, Instant)>,
     /// The frames of authors that are not in the roster yet. They wait for [`SliceStore::take_pending`].
-    pending: PendingSlices,
+    pending: NodePending,
 }
 
 /// One held slice: its signed frame, its version, the hash of the frame, its value, and the
@@ -478,13 +490,14 @@ impl SliceStore {
     /// quotes of the empty JSON string. Use [`worst_frame_overhead`] only without a probe.
     #[must_use]
     pub fn new(channel: Channel, limits: SliceLimits, frame_overhead: usize) -> Self {
-        let pending = PendingSlices::new(limits.max_authors, tuning::alive_timeout());
+        let pending = NodePending::new(limits.max_authors, tuning::alive_timeout());
         Self {
             channel,
             key: None,
             limits,
             frame_overhead,
             page_overhead: frame_overhead + PAGE_OVERHEAD_UNPROBED,
+            worst_page_overhead: WORST_FRAME_OVERHEAD + PAGE_OVERHEAD_UNPROBED,
             slices: HashMap::new(),
             buckets: HashMap::new(),
             gone: VecDeque::new(),
@@ -498,6 +511,25 @@ impl SliceStore {
     pub fn with_page_overhead(mut self, page_overhead: usize) -> Self {
         self.page_overhead = page_overhead;
         self
+    }
+
+    /// Sets the page overhead of the worst session of the mesh, the one with the longest nickname, as `page_frame_overhead`
+    /// measures it. It bounds the pages of a digest that another member makes.
+    #[must_use]
+    pub fn with_worst_page_overhead(mut self, worst_page_overhead: usize) -> Self {
+        self.worst_page_overhead = worst_page_overhead;
+        self
+    }
+
+    /// The most pages that a digest of this store can have, whoever makes it: a store has at most `max_authors` keys, and the
+    /// rows of a page are the fewest that any session of the mesh has (the rows of the worst page overhead), and at least one
+    /// page, so that a digest of an empty store has one.
+    #[must_use]
+    pub fn most_pages(&self) -> usize {
+        self.limits
+            .max_authors
+            .div_ceil(rows_for(self.worst_page_overhead))
+            .max(1)
     }
 
     /// Sets the channel key of a passworded mesh. `None` keeps the bodies in plain JSON.
@@ -630,15 +662,7 @@ impl SliceStore {
         let Some(slice) = self.slices.get_mut(key) else {
             return Ok(false);
         };
-        match &slice.value {
-            SliceValue::Pointer { pointer: held, .. } if *held == pointer => {
-                slice.value = SliceValue::Chunked { pointer, value };
-                Ok(true)
-            }
-            SliceValue::Pointer { .. } | SliceValue::Inline(_) | SliceValue::Chunked { .. } => {
-                Ok(false)
-            }
-        }
+        Ok(slice.value.fetched(pointer, value))
     }
 
     /// Returns the signed frame held for `key`, which a resend sends. No caller yet.
@@ -711,11 +735,12 @@ impl SliceStore {
             return Err(SliceError::Malformed);
         }
         if body.value.get(CHUNKS_KEY).is_none() {
-            let bytes = body.value.to_string().len();
-            let limit = self.limits.max_value_bytes;
-            if bytes > limit {
-                return Err(SliceError::ValueTooLarge { bytes, limit });
-            }
+            // A frame fits MAX_MESSAGE_SIZE bytes, which hold fewer units than the unit cap (`MESSAGE_UNITS_BELOW_CAP`),
+            // so an inline value is checked by its bytes alone.
+            self.value_caps().verdict(ValueSize {
+                bytes: body.value.to_string().len(),
+                units: 0,
+            })?;
             return Ok((body.version, SliceValue::Inline(body.value)));
         }
         if body
@@ -740,19 +765,17 @@ impl SliceStore {
     /// check comes before any chunk is asked for. The caps are the same on every member, so every member refuses the
     /// same pointers.
     fn check_pointer(&self, pointer: ChunkPointer) -> Result<(), SliceError> {
-        let limit = self.limits.max_value_bytes;
         let bytes = usize::try_from(pointer.size()).unwrap_or(usize::MAX);
-        if bytes > limit {
-            return Err(SliceError::ValueTooLarge { bytes, limit });
-        }
         let units = usize::try_from(pointer.units()).unwrap_or(usize::MAX);
-        if units > tuning::SLICE_VALUE_UNITS_MAX {
-            return Err(SliceError::ValueTooComplex {
-                units,
-                limit: tuning::SLICE_VALUE_UNITS_MAX,
-            });
+        self.value_caps().verdict(ValueSize { bytes, units })
+    }
+
+    /// The caps of one value, in bytes and in structure units, which a writer and a receiver both apply.
+    fn value_caps(&self) -> ValueCaps {
+        ValueCaps {
+            max_bytes: self.limits.max_value_bytes,
+            max_units: tuning::SLICE_VALUE_UNITS_MAX,
         }
-        Ok(())
     }
 
     /// Holds a frame of an author that is not in the roster yet, until [`SliceStore::take_pending`]
@@ -783,7 +806,7 @@ impl SliceStore {
         if self.is_gone(&key) {
             return Err(SliceError::GoneKey);
         }
-        self.pending.hold(frame, version, now);
+        self.hold_pending(frame, version, now);
         Ok(())
     }
 
@@ -825,43 +848,36 @@ impl SliceStore {
             return SliceIngest::Refused(SliceError::GoneKey);
         }
         let hash = frame.content_hash();
-        let is_new = match self.slices.get(&key) {
-            None => true,
-            Some(held) => match version.cmp(&held.version) {
-                Ordering::Greater => true,
-                Ordering::Less => return SliceIngest::Stale,
-                Ordering::Equal if hash == held.hash => return SliceIngest::Duplicate,
-                Ordering::Equal if hash < held.hash => false,
-                Ordering::Equal => return SliceIngest::Conflict,
+        let held_stamp = self.slices.get(&key).map(|held| (held.version, held.hash));
+        let holds_key = held_stamp.is_some();
+        let admit = admit(
+            judge(held_stamp, (version, hash)),
+            Room {
+                holds_key,
+                authors: self.slices.len(),
+                cap: self.limits.max_authors,
             },
-        };
-        if !self.slices.contains_key(&key) && self.slices.len() >= self.limits.max_authors {
-            return SliceIngest::Refused(SliceError::TooManyAuthors {
-                limit: self.limits.max_authors,
-            });
-        }
-        if live && is_new && !self.take_token(&key, now, self.receive_burst()) {
-            return SliceIngest::Refused(SliceError::RateLimited);
+            live,
+        );
+        match admit {
+            Admit::Stale => return SliceIngest::Stale,
+            Admit::Duplicate => return SliceIngest::Duplicate,
+            Admit::Conflict => return SliceIngest::Conflict,
+            Admit::Full => {
+                return SliceIngest::Refused(SliceError::TooManyAuthors {
+                    limit: self.limits.max_authors,
+                });
+            }
+            Admit::Take { token: true } => {
+                if !self.take_token(&key, now, self.receive_burst()) {
+                    return SliceIngest::Refused(SliceError::RateLimited);
+                }
+            }
+            Admit::Take { token: false } => {}
         }
         let held = self.slices.get_mut(&key).map(|held| &mut held.value);
         // A version that names the root that this node holds whole keeps the value, so a sweep keeps its chunks.
-        let value = match (value, held) {
-            (
-                SliceValue::Pointer { pointer, .. },
-                Some(SliceValue::Chunked {
-                    pointer: held_pointer,
-                    value: held_value,
-                }),
-            ) if *held_pointer == pointer => SliceValue::Chunked {
-                pointer,
-                value: held_value.take(),
-            },
-            (SliceValue::Pointer { pointer, .. }, held) => SliceValue::Pointer {
-                pointer,
-                last: held.and_then(SliceValue::take_complete),
-            },
-            (value, _) => value,
-        };
+        let value = value.replacing(held);
         let incoming = Slice {
             frame: frame.clone(),
             version,
@@ -924,6 +940,7 @@ impl SliceStore {
             version,
             body,
             resolved: Some(Value::Object(value)),
+            paid: true,
         })
     }
 
@@ -982,8 +999,25 @@ impl SliceStore {
     ///
     /// [`SliceError::DraftMismatch`] when the channel, the key or the body differ,
     /// [`SliceError::StaleDraft`] when the slice moved on, and the refusal of
-    /// [`SliceStore::ingest`] for a frame past the cap.
+    /// [`SliceStore::ingest`] for a frame past the cap or a store with no place. A commit that fails gives the token of
+    /// its draft back.
     pub fn commit_local(
+        &mut self,
+        draft: LocalDraft,
+        frame: &Verified,
+        now: Instant,
+    ) -> Result<(), SliceError> {
+        let (key, paid) = (draft.key, draft.paid);
+        let result = self.commit_draft(draft, frame, now);
+        if paid && result.is_err() {
+            // The draft paid a token for a write that did not happen.
+            self.refund_token(&key);
+        }
+        result
+    }
+
+    /// Keeps the frame of `draft`, and spends nothing.
+    fn commit_draft(
         &mut self,
         draft: LocalDraft,
         frame: &Verified,
@@ -995,11 +1029,12 @@ impl SliceStore {
             version,
             body,
             resolved,
+            paid: _,
         } = draft;
         if channel != self.channel || frame.key() != key || frame.body.as_str() != body.as_str() {
             return Err(SliceError::DraftMismatch);
         }
-        if self.version(&key).unwrap_or(0) + 1 != version {
+        if next_version(self.version(&key)) != Some(version) {
             return Err(SliceError::StaleDraft);
         }
         match self.ingest(frame, false, now) {
@@ -1009,12 +1044,7 @@ impl SliceStore {
                 }
                 Ok(())
             }
-            SliceIngest::Refused(error) => {
-                if matches!(error, SliceError::TooLarge { .. }) {
-                    self.refund_token(&key);
-                }
-                Err(error)
-            }
+            SliceIngest::Refused(error) => Err(error),
             SliceIngest::Duplicate | SliceIngest::Stale | SliceIngest::Conflict => {
                 Err(SliceError::StaleDraft)
             }
@@ -1026,9 +1056,7 @@ impl SliceStore {
         let Some(slice) = self.slices.get_mut(key) else {
             return;
         };
-        if let SliceValue::Pointer { pointer, .. } = slice.value {
-            slice.value = SliceValue::Chunked { pointer, value };
-        }
+        slice.value.completed(value);
     }
 
     /// Moves each tombstone that has lasted its TTL to the gone set, drops each gone key that has
@@ -1048,12 +1076,12 @@ impl SliceStore {
     /// ```
     pub fn expire(&mut self, now: Instant) {
         let ttl = self.limits.tombstone_ttl;
-        let expired: Vec<AuthorKey> = self
+        let tombstones = self
             .slices
             .iter()
-            .filter(|(_, slice)| {
-                slice.value.is_tombstone() && now.saturating_duration_since(slice.since) >= ttl
-            })
+            .filter(|(_, slice)| slice.value.is_tombstone());
+        let expired: Vec<AuthorKey> = tombstones
+            .filter(|(_, slice)| is_due(now, slice.since, ttl))
             .map(|(key, _)| *key)
             .collect();
         for key in expired {
@@ -1061,15 +1089,11 @@ impl SliceStore {
             self.buckets.remove(&key);
             self.keep_gone(key, now);
         }
-        let gone_ttl = self.limits.gone_ttl;
-        while self
-            .gone
-            .front()
-            .is_some_and(|(_, left)| now.saturating_duration_since(*left) >= gone_ttl)
-        {
-            self.gone.pop_front();
-        }
+        expire_gone(&mut self.gone, now, self.limits.gone_ttl);
         self.pending.expire(now);
+        let (interval, burst) = (self.limits.write_interval, self.receive_burst());
+        self.buckets
+            .retain(|_, bucket| !is_refilled(bucket, now, interval, burst));
     }
 
     /// Drops the slice and the bucket of `key`, and puts the key in the gone set.
@@ -1116,8 +1140,17 @@ impl SliceStore {
         self.slices.keys().copied()
     }
 
+    /// Puts `frame` in the pending set, and logs the key that the cap evicted for it.
+    fn hold_pending(&mut self, frame: &Verified, version: u64, now: Instant) {
+        let outcome = self.pending.hold(frame.key(), frame, version, now);
+        if outcome == (Held::New { evicted: true }) {
+            tracing::debug!(target: "habilis_network::gossip", "a held slice was evicted at the pending cap");
+        }
+    }
+
     /// Moves the slice of `key` into the pending set, for a key that lost its nickname and can return.
-    /// The slice comes back on `take_pending` when the key rejoins, and it expires with the pending TTL.
+    /// The slice comes back on `take_pending` when the key rejoins, and it expires with the pending TTL. The bucket of the
+    /// key goes with the slice, so a key that never returns leaves nothing behind.
     ///
     /// # Examples
     ///
@@ -1132,7 +1165,24 @@ impl SliceStore {
     /// ```
     pub fn park(&mut self, key: &AuthorKey, now: Instant) {
         if let Some(slice) = self.slices.remove(key) {
-            self.pending.hold(&slice.frame, slice.version, now);
+            self.hold_pending(&slice.frame, slice.version, now);
+        }
+        self.drop_parked_buckets_past_the_cap();
+    }
+
+    /// Holds the buckets to the author cap: a bucket of a key that holds no slice (a parked key, or an author that has not written yet)
+    /// is dropped, the one that refilled longest ago first, until the count is at the cap. A key that holds a slice keeps its bucket.
+    fn drop_parked_buckets_past_the_cap(&mut self) {
+        while self.buckets.len() > self.limits.max_authors {
+            let parked = self
+                .buckets
+                .iter()
+                .filter(|(key, _)| !self.slices.contains_key(*key));
+            let Some((oldest, _)) = parked.min_by_key(|(_, bucket)| bucket.refilled) else {
+                return;
+            };
+            let oldest: AuthorKey = *oldest;
+            self.buckets.remove(&oldest);
         }
     }
 
@@ -1144,8 +1194,7 @@ impl SliceStore {
     /// counts do not have to agree.
     #[must_use]
     pub fn page_rows(&self) -> usize {
-        let budget = MAX_MESSAGE_SIZE.saturating_sub(self.page_overhead);
-        (budget / PAGE_ROW).max(1)
+        rows_for(self.page_overhead)
     }
 
     /// The stored entries, sorted by key.
@@ -1216,19 +1265,20 @@ impl SliceStore {
         page_hash(&self.sorted_entries()) == *root
     }
 
-    /// The keys that `page` lists and this store would take: a key it lacks, or a key at a lower
-    /// version, or at the same version with a lower hash. A gone key is never wanted. This is the
+    /// The keys that `page` lists and this store would take, by the winner rule of [`SliceStore::ingest`]: a key it
+    /// lacks, or a key at a lower version, or at the same version with a lower hash. A gone key is never wanted. This is the
     /// pull of the asker.
     pub fn wanted_from<'a>(&'a self, page: &'a DigestPage) -> impl Iterator<Item = AuthorKey> + 'a {
         let listed = page.entries().iter();
         let unknown = listed.filter(move |entry| !self.is_gone(&entry.key()));
         unknown
-            .filter(move |entry| match self.slices.get(&entry.key()) {
-                None => true,
-                Some(held) => {
-                    entry.version() > held.version
-                        || (entry.version() == held.version && entry.hash() < held.hash)
-                }
+            .filter(move |entry| {
+                let held = self.slices.get(&entry.key());
+                let held_stamp = held.map(|held| (held.version, held.hash));
+                matches!(
+                    judge(held_stamp, (entry.version(), entry.hash())),
+                    Judged::Take { .. }
+                )
             })
             .map(DigestEntry::key)
     }
@@ -1237,11 +1287,9 @@ impl SliceStore {
     /// page of keys: the first `page_rows` distinct keys of `keys` are looked up, and the rest are ignored, so
     /// the asker pulls again for them. A gone key is never held, so it is never served.
     pub fn serve<'a>(&'a self, keys: &'a [AuthorKey]) -> impl Iterator<Item = Verified> + 'a {
-        let mut asked = HashSet::new();
-        let distinct = keys.iter().filter(move |key| asked.insert(**key));
-        let first = distinct.take(self.page_rows());
-        let held = first.filter_map(move |key| self.slices.get(key));
-        held.map(|slice| slice.frame.clone())
+        served(keys, HashSet::new(), self.page_rows(), move |key| {
+            self.slices.get(&key).map(|slice| slice.frame.clone())
+        })
     }
 
     /// The number of author buckets, for the tests that check a refused key keeps none.
@@ -1286,6 +1334,7 @@ impl SliceStore {
             version,
             body,
             resolved: None,
+            paid: spend,
         })
     }
 
@@ -1298,19 +1347,11 @@ impl SliceStore {
         value: Value,
     ) -> Result<(u64, MessageBody, usize), SliceError> {
         let encoded = value.to_string();
-        if encoded.len() > self.limits.max_value_bytes {
-            return Err(SliceError::ValueTooLarge {
-                bytes: encoded.len(),
-                limit: self.limits.max_value_bytes,
-            });
-        }
         let units = structure::structure_units(encoded.as_bytes());
-        if units > tuning::SLICE_VALUE_UNITS_MAX {
-            return Err(SliceError::ValueTooComplex {
-                units,
-                limit: tuning::SLICE_VALUE_UNITS_MAX,
-            });
-        }
+        self.value_caps().verdict(ValueSize {
+            bytes: encoded.len(),
+            units,
+        })?;
         if value.get(CHUNKS_KEY).is_some() {
             return Err(SliceError::Reserved);
         }
@@ -1324,7 +1365,7 @@ impl SliceStore {
         own: &AuthorKey,
         value: Value,
     ) -> Result<(u64, MessageBody, usize), SliceError> {
-        let version = self.version(own).unwrap_or(0) + 1;
+        let version = next_version(self.version(own)).ok_or(SliceError::VersionExhausted)?;
         let mut body_json = json!({"version": version});
         body_json["value"] = value;
         let json = body_json.to_string();
@@ -1374,11 +1415,7 @@ impl SliceStore {
     /// inside the gone TTL. The case is a peer that missed the `Left` of a member but got its tombstone: the key is
     /// quiet there, and only the gone set refuses a late old slice of it.
     fn keep_gone(&mut self, key: AuthorKey, now: Instant) {
-        self.gone.retain(|(held, _)| *held != key);
-        if self.gone.len() >= self.limits.max_authors {
-            self.gone.pop_front();
-        }
-        self.gone.push_back((key, now));
+        keep_in(&mut self.gone, key, now, self.limits.max_authors);
     }
 
     /// Gives one token back to `own`, up to the burst.
@@ -1404,21 +1441,230 @@ impl SliceStore {
             refilled: now,
         });
         let elapsed = now.saturating_duration_since(bucket.refilled);
-        let earned = elapsed.as_nanos() / interval.as_nanos().max(1);
-        let capped = earned.min(u128::from(burst));
-        let add = u32::try_from(capped).unwrap_or(burst);
-        bucket.tokens = bucket.tokens.saturating_add(add).min(burst);
-        bucket.refilled = if bucket.tokens == burst {
-            now
-        } else {
-            bucket.refilled + interval * add
+        let spent = spend_token(bucket.tokens, elapsed, interval, burst);
+        bucket.tokens = spent.tokens;
+        bucket.refilled = match spent.restamp {
+            Restamp::Now => now,
+            Restamp::Advance(by) => bucket.refilled + by,
         };
-        if bucket.tokens == 0 {
-            return false;
-        }
-        bucket.tokens -= 1;
-        true
+        spent.granted
     }
+}
+
+/// Where a bucket moves its refill instant after a take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restamp {
+    /// To the instant of the take: the bucket is full, so there is no part of an interval to keep.
+    Now,
+    /// Forward by the intervals that were counted into tokens, so the rest of the wait is kept.
+    Advance(Duration),
+}
+
+/// What one take did to a bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spent {
+    /// The tokens that are left, after the one taken.
+    tokens: u32,
+    /// Whether a token was there to take.
+    granted: bool,
+    /// The new refill instant of the bucket.
+    restamp: Restamp,
+}
+
+/// One take from a bucket of `tokens`, `elapsed` after its refill instant. The bucket earns a token for each
+/// whole `interval` of that wait, and holds at most `burst`; then it gives one if it has one. The
+/// refill instant moves forward by the intervals that were counted, never past the instant of the take, so
+/// an author that writes at the rate of the interval is never refused, and one that waits for a part of an
+/// interval keeps that part.
+fn spend_token(tokens: u32, elapsed: Duration, interval: Duration, burst: u32) -> Spent {
+    let earned = elapsed.as_nanos() / interval.as_nanos().max(1);
+    let add = tokens_added(earned, burst);
+    let refilled = tokens.saturating_add(add).min(burst);
+    let restamp = if refilled == burst {
+        Restamp::Now
+    } else {
+        Restamp::Advance(interval * add)
+    };
+    match refilled.checked_sub(1) {
+        Some(left) => Spent {
+            tokens: left,
+            granted: true,
+            restamp,
+        },
+        None => Spent {
+            tokens: 0,
+            granted: false,
+            restamp,
+        },
+    }
+}
+
+/// The set of keys that a pull has named so far: it says whether a key is new to it.
+trait Asked<Name> {
+    /// Notes `name`, and says whether it was not there before.
+    fn first_time(&mut self, name: Name) -> bool;
+}
+
+impl<Name: Eq + Hash> Asked<Name> for HashSet<Name> {
+    fn first_time(&mut self, name: Name) -> bool {
+        self.insert(name)
+    }
+}
+
+/// The answer to a pull: for each of the first `limit` distinct names of `names`, what `held` has of it, and
+/// nothing for a name that it does not have. A name is asked once, so an answer holds no frame twice, and it holds
+/// at most one page.
+fn served<Name: Copy, Set: Asked<Name>, Held>(
+    names: &[Name],
+    mut asked: Set,
+    limit: usize,
+    held: impl Fn(Name) -> Option<Held>,
+) -> impl Iterator<Item = Held> {
+    let listed = names.iter().copied();
+    let fresh = listed.filter(move |name| asked.first_time(*name));
+    fresh.take(limit).filter_map(held)
+}
+
+/// What the winner rule says of a frame against the slice that a store holds for its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    /// The frame takes the slice. `is_new` is `false` for a frame that wins a tie of versions by its
+    /// lower hash: it is the same write, seen again, so it spends no token.
+    Take { is_new: bool },
+    /// The held slice has a higher version.
+    Stale,
+    /// The frame is the held one.
+    Duplicate,
+    /// The versions tie and the held hash is the lower one, so the held slice stays.
+    Conflict,
+}
+
+/// The winner rule of a slice: the higher version wins, and on a tie of versions the lower content
+/// hash wins, so every member that sees the same frames in any order keeps the same one. `held` and
+/// `incoming` are the `(version, hash)` of the held slice, if any, and of the frame.
+fn judge<Hash: Ord>(held: Option<(u64, Hash)>, incoming: (u64, Hash)) -> Judged {
+    let Some((held_version, held_hash)) = held else {
+        return Judged::Take { is_new: true };
+    };
+    let (version, hash) = incoming;
+    match version.cmp(&held_version) {
+        Ordering::Greater => Judged::Take { is_new: true },
+        Ordering::Less => Judged::Stale,
+        Ordering::Equal => match hash.cmp(&held_hash) {
+            Ordering::Equal => Judged::Duplicate,
+            Ordering::Less => Judged::Take { is_new: false },
+            Ordering::Greater => Judged::Conflict,
+        },
+    }
+}
+
+/// What the store has room for: whether it holds the key of the frame, how many authors it holds, and its cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Room {
+    /// The store holds a slice of the key.
+    holds_key: bool,
+    /// The authors that the store holds.
+    authors: usize,
+    /// The most authors that the store holds.
+    cap: usize,
+}
+
+/// What a store does with a frame, after the winner rule and the author cap, and before any token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admit {
+    /// The held slice has a higher version.
+    Stale,
+    /// The frame is the held one.
+    Duplicate,
+    /// The versions tie and the held hash is the lower one.
+    Conflict,
+    /// The key is new and the store holds as many authors as its cap.
+    Full,
+    /// The frame takes the slice. `token` is whether it spends one token of its author: a live frame that carries a new
+    /// write does, and a resend or a tie won by a lower hash is the same write seen again, so it does not.
+    Take {
+        /// The take spends a token.
+        token: bool,
+    },
+}
+
+/// The order of the checks of one frame: the winner rule first, so a frame that loses changes nothing and spends
+/// nothing, then the author cap, which only a new key can meet (a frame of a held key replaces its slice), then the
+/// token.
+fn admit(judged: Judged, room: Room, live: bool) -> Admit {
+    match judged {
+        Judged::Stale => Admit::Stale,
+        Judged::Duplicate => Admit::Duplicate,
+        Judged::Conflict => Admit::Conflict,
+        Judged::Take { is_new } => {
+            if !room.holds_key && room.authors >= room.cap {
+                Admit::Full
+            } else {
+                Admit::Take {
+                    token: live && is_new,
+                }
+            }
+        }
+    }
+}
+
+/// Whether something that began at `since` has lasted `ttl` or longer at `now`: a tombstone that gives up its place, a key
+/// that leaves the gone set.
+fn is_due<Stamp: Moment>(now: Stamp, since: Stamp, ttl: Duration) -> bool {
+    now.since(since) >= ttl
+}
+
+/// Drops the keys of the gone set `gone` that have lasted `ttl` at `now`, from the front. The set is ordered by the time that
+/// a key was kept (`keep_in` appends at the end), so the front is the oldest and the first key that is not due ends the
+/// sweep: no key behind it is older.
+fn expire_gone<Name, Stamp: Moment>(gone: &mut VecDeque<(Name, Stamp)>, now: Stamp, ttl: Duration) {
+    while gone
+        .front()
+        .is_some_and(|(_, left)| is_due(now, *left, ttl))
+    {
+        gone.pop_front();
+    }
+}
+
+/// Puts `key` at the end of the gone set `gone`, which holds at most `cap` keys, oldest first: a key
+/// that is already there moves to the end and takes one entry, and the oldest keys go when the set is
+/// past the cap. A cap of zero keeps nothing.
+fn keep_in<Name: PartialEq, Stamp>(
+    gone: &mut VecDeque<(Name, Stamp)>,
+    key: Name,
+    stamp: Stamp,
+    cap: usize,
+) {
+    gone.retain(|(held, _)| *held != key);
+    gone.push_back((key, stamp));
+    while gone.len() > cap {
+        gone.pop_front();
+    }
+}
+
+/// Whether `bucket` has earned its way back to `burst` tokens by `now`: it is then the same as no bucket, so the store can drop it.
+fn is_refilled(bucket: &Bucket, now: Instant, interval: Duration, burst: u32) -> bool {
+    let elapsed = now.saturating_duration_since(bucket.refilled);
+    let earned = elapsed.as_nanos() / interval.as_nanos().max(1);
+    bucket.tokens.saturating_add(tokens_added(earned, burst)) >= burst
+}
+
+/// The tokens that a bucket of `burst` earns when `earned` write intervals have passed: no more than
+/// `burst`, which is all that a bucket can hold.
+fn tokens_added(earned: u128, burst: u32) -> u32 {
+    u32::try_from(earned.min(u128::from(burst))).unwrap_or(burst)
+}
+
+/// The rows of a digest page whose frame has `overhead` bytes besides its rows: as many as fit one message,
+/// and at least one, so that a digest always has a page.
+fn rows_for(overhead: usize) -> usize {
+    (MAX_MESSAGE_SIZE.saturating_sub(overhead) / PAGE_ROW).max(1)
+}
+
+/// The version after `current`, the version of the slice that a store holds: the first one for no slice, and
+/// none past the last version, where `+ 1` would wrap.
+fn next_version(current: Option<u64>) -> Option<u64> {
+    current.unwrap_or(0).checked_add(1)
 }
 
 /// Builds page `index` of `total` from the sorted entries of a store. A store lists its entries sorted, and
@@ -1427,6 +1673,9 @@ fn build_page(sorted: &[DigestEntry], rows: usize, index: usize, total: usize) -
     DigestPage::build(sorted, rows, index, total)
         .expect("a store lists sorted entries, with rows and total at least one")
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -1513,6 +1762,37 @@ mod tests {
     /// Applies `frame` on the resend path, which never spends a token. No caller yet.
     fn apply(store: &mut SliceStore, frame: &Verified) -> SliceIngest {
         store.ingest(frame, false, Instant::now())
+    }
+
+    /// A slice at the last version has no next one: a write is refused where `version + 1` would
+    /// panic in a debug build and wrap to zero in a release one.
+    #[test]
+    fn a_write_after_the_last_version_is_refused_and_spends_nothing() {
+        let mut store = store();
+        assert_eq!(
+            apply(&mut store, &frame(key(1), u64::MAX, json!({"a": 1}))),
+            SliceIngest::Applied,
+            "a slice at the last version applies"
+        );
+        let draft = store.prepare_local(&key(1), object(json!({"a": 2})), Instant::now());
+        assert!(
+            matches!(draft, Err(SliceError::VersionExhausted)),
+            "a write past the last version was not refused: {draft:?}"
+        );
+    }
+
+    /// The gone set holds a key for each author the store can hold: a store that holds none has
+    /// no place for a gone key either.
+    #[test]
+    fn a_store_with_no_author_place_keeps_no_gone_key() {
+        let limits = SliceLimits::new(MAX_MESSAGE_SIZE, Duration::from_secs(2), 0, 4);
+        let mut store = small_store(limits);
+        store.forget(&key(1), Instant::now());
+        assert_eq!(
+            store.gone_count(),
+            0,
+            "a store of zero authors kept a gone key"
+        );
     }
 
     #[test]
@@ -2991,6 +3271,84 @@ mod tests {
         );
     }
 
+    /// A key that is parked and returns has the tokens that it had, with what it earned since: the bucket stays with the
+    /// pending frame, so a key that can lose and regain its nickname does not get a full burst for each cycle.
+    #[test]
+    fn a_parked_key_that_returns_has_the_tokens_it_had() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(3600), 256, 1);
+        let mut store = small_store(limits);
+        let now = Instant::now();
+        // The receive burst is twice the send burst: two live versions spend it.
+        for version in 1..=2 {
+            assert_eq!(
+                store.ingest(&frame(key(1), version, json!({})), true, now),
+                SliceIngest::Applied,
+                "the burst of arrivals is spent by two versions"
+            );
+        }
+        store.park(&key(1), now);
+        let waiting = store
+            .take_pending(&key(1), now)
+            .expect("the slice of a parked key waits for its return");
+        assert_eq!(
+            store.ingest(&waiting, true, now),
+            SliceIngest::Refused(SliceError::RateLimited),
+            "a key that returns has the tokens it had, and none are left"
+        );
+    }
+
+    /// The buckets of parked keys are bounded by the author cap, as the slices are: past it the bucket that was refilled longest ago is
+    /// dropped, so a flood of keys that join and lose their nickname cannot grow the buckets with the time that a bucket takes to refill.
+    #[test]
+    fn the_buckets_of_parked_keys_are_capped_by_the_author_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let limits = SliceLimits::new(3072, Duration::from_secs(3600), 2, 1);
+        let mut store = small_store(limits);
+        let start = Instant::now();
+        for index in 1..=6_u8 {
+            let at = start + Duration::from_secs(u64::from(index));
+            assert_eq!(
+                store.ingest(&frame(key(index), 1, json!({})), true, at),
+                SliceIngest::Applied,
+                "a key that follows a parked one is applied"
+            );
+            store.park(&key(index), at);
+        }
+        assert!(
+            store.bucket_count() <= 2,
+            "six parked keys left {} buckets, past the cap of two",
+            store.bucket_count()
+        );
+    }
+
+    /// A bucket that has refilled is the same as no bucket, so it is dropped when the store expires: a parked key that never returns
+    /// leaves nothing behind, and a flood of keys that join and lose their nickname does not grow the buckets for ever.
+    #[test]
+    fn a_bucket_that_has_refilled_is_dropped_at_the_expiry() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(60), 256, 1);
+        let mut store = small_store(limits);
+        let now = Instant::now();
+        store.ingest(&frame(key(1), 1, json!({})), true, now);
+        store.park(&key(1), now);
+        assert_eq!(
+            store.bucket_count(),
+            1,
+            "a parked key keeps its bucket while it has not refilled"
+        );
+        store.expire(now + Duration::from_secs(30));
+        assert_eq!(
+            store.bucket_count(),
+            1,
+            "half an interval earns no token, so the bucket is not full"
+        );
+        store.expire(now + Duration::from_secs(60));
+        assert_eq!(
+            store.bucket_count(),
+            0,
+            "a bucket that has refilled to its burst is dropped"
+        );
+    }
+
     #[test]
     fn forget_removes_the_slice_and_the_bucket_and_refuses_the_key() {
         let mut store = store();
@@ -3483,18 +3841,18 @@ mod tests {
         let mesh = MeshId::from("test");
         let nickname = nickname_with_quotes(9, 0);
         let overhead = super::page_frame_overhead(&mesh, &nickname);
-        let sorted: Vec<DigestEntry> = (0..999u64 * 16 + 2)
-            .map(|index| {
-                let mut bytes = [0u8; 32];
-                bytes[..8].copy_from_slice(&index.to_be_bytes());
-                DigestEntry::new(
-                    AuthorKey::from(bytes),
-                    u64::MAX,
-                    ContentHash::of(&index.to_be_bytes()),
-                )
-            })
-            .collect();
         for rows in [1usize, 16] {
+            let sorted: Vec<DigestEntry> = (0..999 * rows as u64)
+                .map(|index| {
+                    let mut bytes = [0u8; 32];
+                    bytes[..8].copy_from_slice(&index.to_be_bytes());
+                    DigestEntry::new(
+                        AuthorKey::from(bytes),
+                        u64::MAX,
+                        ContentHash::from([0xaa; 32]),
+                    )
+                })
+                .collect();
             let page =
                 DigestPage::build(&sorted, rows, 997, 999).expect("a page of the worst shape");
             let kind = habilis_network_protocol::MessageKind::SlicePage {
@@ -3970,6 +4328,74 @@ mod tests {
                 Err(SliceError::TooLarge { .. })
             ),
             "the frame with its real overhead must be refused at commit"
+        );
+        assert!(
+            store.prepare_local(&key(1), Map::new(), now).is_ok(),
+            "a refused commit must refund the only token"
+        );
+    }
+
+    /// The token that a commit gives back is the one that its draft took: a leave draft takes none, so a leave that fails to commit
+    /// adds nothing, and the author cannot gain a write by failing leaves.
+    #[test]
+    fn a_failed_leave_commit_gives_back_no_token() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(3600), 256, 3);
+        let mut store = SliceStore::new(Channel::Meta, limits, 0);
+        let now = Instant::now();
+        let first = store
+            .prepare_local(&key(1), Map::new(), now)
+            .expect("the first write takes a token");
+        let first_frame = frame_of(&first, key(1));
+        store
+            .commit_local(first, &first_frame, now)
+            .expect("it commits");
+        let leave = store
+            .prepare_leave(&key(1), now)
+            .expect("a leave takes no token");
+        let second = store
+            .prepare_local(&key(1), object(json!({"a": 1})), now)
+            .expect("the second write takes a token");
+        let signed = frame_of(&second, key(1));
+        store
+            .commit_local(second, &signed, now)
+            .expect("it commits");
+        let leave_frame = frame_of(&leave, key(1));
+        assert_eq!(
+            store.commit_local(leave, &leave_frame, now),
+            Err(SliceError::StaleDraft),
+            "the slice moved on, so the leave is stale"
+        );
+
+        let mut writes = 0;
+        while store.prepare_local(&key(1), Map::new(), now).is_ok() {
+            writes += 1;
+        }
+        assert_eq!(
+            writes, 1,
+            "two writes took two of three tokens, so one is left, whatever the leave did"
+        );
+    }
+
+    /// A commit that the store refuses for any reason changes nothing, so the token of its draft comes back: a full
+    /// store refuses the first write of the own key, and each retry would burn one token.
+    #[test]
+    fn a_commit_of_a_full_store_refunds_the_token() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(1), 1, 1);
+        let mut store = SliceStore::new(Channel::Meta, limits, 0);
+        let now = Instant::now();
+        assert_eq!(
+            store.ingest(&frame(key(2), 1, json!({"a": 1})), false, now),
+            SliceIngest::Applied,
+            "another author fills the only place"
+        );
+        let draft = store
+            .prepare_local(&key(1), Map::new(), now)
+            .expect("the draft takes the only token");
+        let signed = frame_of(&draft, key(1));
+        assert_eq!(
+            store.commit_local(draft, &signed, now),
+            Err(SliceError::TooManyAuthors { limit: 1 }),
+            "a full store refuses a new author"
         );
         assert!(
             store.prepare_local(&key(1), Map::new(), now).is_ok(),

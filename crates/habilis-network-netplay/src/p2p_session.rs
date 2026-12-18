@@ -21,6 +21,7 @@
 use crate::config::Config;
 use crate::event::Event;
 use crate::frame::Frame;
+use crate::input_queue::QUEUE_LEN;
 use crate::peer_protocol::{PeerEvent, PeerProtocol, PeerState};
 use crate::player_handle::PlayerHandle;
 use crate::request::Request;
@@ -84,6 +85,8 @@ pub struct P2PSession<T: Config, Link: Transport<T>> {
     /// input for the *same* frame again next tick. Filing on receipt would
     /// add that frame twice.
     local_input: Option<T::Input>,
+    /// The frame whose local input is filed and sent already, so a retried frame files it once.
+    filed_at: Option<Frame>,
     /// Packets received for an address this match has no peer for. A session
     /// that never leaves `Synchronizing` while the transport is busy is
     /// either this or a nonce mismatch, and the two look identical from
@@ -119,7 +122,8 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     ///
     /// # Errors
     /// [`RollbackError::InvalidPlayer`] if `local_handle` is not a valid
-    /// index into `players`.
+    /// index into `players`, or [`RollbackError::WindowTooLong`] if `input_delay` and
+    /// `max_prediction` together do not fit the ring of inputs that each player keeps.
     pub fn new(
         players: Vec<T::Address>,
         local_handle: PlayerHandle,
@@ -130,6 +134,12 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     ) -> Result<Self, RollbackError> {
         if local_handle.index() >= players.len() {
             return Err(RollbackError::InvalidPlayer(local_handle));
+        }
+        if input_delay.saturating_add(max_prediction) >= QUEUE_LEN {
+            return Err(RollbackError::WindowTooLong {
+                input_delay,
+                max_prediction,
+            });
         }
         let num_players = players.len();
         tracing::debug!(
@@ -158,6 +168,7 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             skip_frames: 0,
             last_checksum_frame: Frame::NULL,
             local_input: None,
+            filed_at: None,
             unaddressed_drops: 0,
         })
     }
@@ -210,7 +221,13 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             for (frame, input) in inputs {
                 // An out-of-range handle is impossible here — handles come
                 // from our own construction — so this cannot fail.
-                let _ = self.sync.add_remote_input(handle, frame, input);
+                // The peer protocol took the frame up as the next one it needs, so the queue files it; a refusal here would be an input
+                // that was acked and is lost.
+                let filed = self.sync.add_remote_input(handle, frame, input);
+                debug_assert!(
+                    filed.is_ok_and(|filed| filed != Frame::NULL),
+                    "an input that the peer protocol took up is filed"
+                );
             }
             self.record_events(&address, events);
         }
@@ -235,7 +252,6 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
         }
 
         let mut outgoing: Vec<(T::Address, Message<T::Input>)> = Vec::new();
-        let mut skip = 0;
         // Events are collected rather than recorded inline: `record_events`
         // takes `&mut self`, which cannot coexist with the `&mut self.peers`
         // this loop holds.
@@ -248,13 +264,18 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
                     .into_iter()
                     .map(|message| (address.clone(), message)),
             );
-            skip = skip.max(peer.recommend_skip());
             peer_events.push((address, events));
         }
         for (address, events) in peer_events {
             self.record_events(&address, events);
         }
-        self.skip_frames = skip;
+        // A skip is a debt of frames: a recommendation is taken when none is owed, and then it is paid
+        // frame by frame, not set again at the next poll.
+        if self.skip_frames == 0 {
+            for peer in &mut self.peers {
+                self.skip_frames = self.skip_frames.max(peer.take_skip());
+            }
+        }
         for (address, message) in &outgoing {
             self.transport.send_to(message, address);
         }
@@ -307,21 +328,19 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             .peers
             .iter()
             .filter(|peer| peer.state() != PeerState::Disconnected);
-        let Some(confirmed) = live.map(PeerProtocol::last_received_frame).min() else {
-            // No live peers: everything we have simulated is confirmed.
-            self.sync.confirm_through(self.sync.current_frame());
-            return;
-        };
-        if confirmed != Frame::NULL {
-            self.sync.confirm_through(confirmed);
+        match confirmation(live.map(PeerProtocol::received_through)) {
+            Confirmation::Everyone => self.sync.confirm_through(self.sync.current_frame()),
+            Confirmation::Through(frame) => self.sync.confirm_through(frame),
+            Confirmation::Nothing => {}
         }
     }
 
     /// Supply this peer's input for the current frame.
     ///
-    /// Safe to call repeatedly for the same frame — the latest value wins,
-    /// which is what makes retrying after a declined `advance_frame`
-    /// straightforward.
+    /// Safe to call repeatedly for the same frame, which is what makes retrying
+    /// after a declined `advance_frame` straightforward. The value that `advance_frame` filed
+    /// for the frame is the one that stands: a later call replaces the input only until the
+    /// frame has been tried once, and then it is the input of the next frame.
     ///
     /// # Errors
     /// Never currently; the signature returns `Result` so that a future
@@ -334,6 +353,16 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
 
     /// Advance one frame, rolling back first if a prediction turned out
     /// wrong. Fulfil the returned requests in order.
+    ///
+    /// One call advances at most one frame, however far behind the session is: a catch-up is one
+    /// frame for each call, so call it once for each poll of the remote peers. The confirmed frame is
+    /// raised once for each poll, so a caller that runs several `advance_frame` for one poll to catch up,
+    /// with every input in, is held to `max_prediction + 1` frames for that poll.
+    ///
+    /// The local input is filed and sent the first time a frame is tried, before the prediction
+    /// check: with a window of zero every peer waits for the others' input to a frame, and one that
+    /// sent only after the check would be waited for in turn. A retry of the same frame keeps the input
+    /// that was filed.
     ///
     /// # Errors
     /// [`RollbackError::PredictionLimit`] if the session is too far ahead of
@@ -353,16 +382,27 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
         let Some(input) = self.local_input else {
             return Err(RollbackError::MissingLocalInput);
         };
-        // File it only now that the frame is definitely advancing, and only
-        // if the prediction window allows — on `Err` the buffered input is
-        // left in place for the retry.
-        let frame = self.sync.add_local_input(self.local_handle, input)?;
-        self.local_input = None;
-        if frame != Frame::NULL {
-            for peer in &mut self.peers {
-                peer.send_input(frame, input);
+        // File and send the input before the prediction gate, once a frame: the gate limits the
+        // simulation, and with a window of zero every peer waits for the others' input to this frame,
+        // so a peer that sent only after the gate would be waited for in turn. A retry of a frame that
+        // is gated again finds its input filed.
+        let current = self.sync.current_frame();
+        if self.filed_at != Some(current) {
+            let frame = self.sync.file_local_input(self.local_handle, input)?;
+            // `filed_at` is set even when the queue dropped the input (a frame it already holds, which
+            // peers have had in an earlier packet): a drop is the same on a retry, so there is nothing
+            // to file or send again.
+            self.filed_at = Some(current);
+            if frame != Frame::NULL {
+                for peer in &mut self.peers {
+                    peer.send_input(frame, input);
+                }
             }
         }
+        if !self.sync.may_simulate_current() {
+            return Err(RollbackError::PredictionLimit);
+        }
+        self.local_input = None;
 
         let mut requests = Vec::new();
         // Undo any frame a late input has invalidated before adding more.
@@ -381,21 +421,180 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     /// optional, and purely diagnostic — but it is the *only* thing that
     /// turns a silent divergence into a reported one.
     pub fn publish_checksum(&mut self) {
-        let frame = self.sync.last_confirmed_frame();
-        if frame == Frame::NULL || frame == self.last_checksum_frame {
-            return;
+        let confirmed = self.sync.last_confirmed_frame();
+        let due = checksums_due(
+            confirmed,
+            self.last_checksum_frame,
+            CHECKSUM_EVERY,
+            QUEUE_LEN,
+        );
+        for frame in due {
+            // A frame whose state left the ring cannot be published, and is not waited for.
+            self.last_checksum_frame = frame;
+            let Some(cell) = self.sync.saved_state(frame) else {
+                continue;
+            };
+            let Some(checksum) = cell.checksum() else {
+                continue;
+            };
+            for peer in &mut self.peers {
+                let message = peer.checksum_message(frame, checksum);
+                self.transport.send_to(&message, &peer.address);
+            }
         }
-        let Some(cell) = self.sync.saved_state(frame) else {
-            return;
-        };
-        let Some(checksum) = cell.checksum() else {
-            return;
-        };
-        self.last_checksum_frame = frame;
+    }
+}
 
-        for peer in &mut self.peers {
-            let message = peer.checksum_message(frame, checksum);
-            self.transport.send_to(&message, &peer.address);
+/// A checksum is published for the frames that are a multiple of this, so two peers whose confirmed frames
+/// are never the same still name the same frames: 10, 12 and 14 on one side, 11, 13 and 15 on the other,
+/// share 8 and 12.
+const CHECKSUM_EVERY: i32 = 4;
+
+/// The frames to publish a checksum for, oldest first, when the last frame confirmed is `confirmed` and the last one
+/// handled is `published`: every multiple of `every` past `published` and at or below `confirmed` that can still be in the ring. A caller that
+/// confirms several frames at once, eight on one end and seven on the other, still names the frames of the other end, which a single
+/// highest multiple would not: A at 8, 16, 24 and B at 7, 15, 23 share none.
+fn checksums_due(confirmed: Frame, published: Frame, every: i32, ring: usize) -> Vec<Frame> {
+    let mut due = Vec::new();
+    if confirmed == Frame::NULL || every <= 0 {
+        return due;
+    }
+    let ring: i32 = i32::try_from(ring).unwrap_or(i32::MAX);
+    let oldest_in_ring = confirmed.get().saturating_sub(ring);
+    let after: i32 = published.get().max(oldest_in_ring);
+    let mut frame = if after < 0 {
+        0
+    } else {
+        (after / every + 1) * every
+    };
+    while frame <= confirmed.get() {
+        due.push(Frame::new(frame));
+        frame += every;
+    }
+    due
+}
+
+/// What the live peers' input confirms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    /// No peer is live: everything simulated is confirmed. A peer that is gone yields no input, so the frames
+    /// simulated for it stand as they were guessed: no real input will ever contradict them, and nothing is left
+    /// to roll back to before the current frame.
+    Everyone,
+    /// Every live peer has input through this frame.
+    Through(Frame),
+    /// A live peer has sent no input yet, so no frame is confirmed.
+    Nothing,
+}
+
+/// What the live peers confirm, given the frame that each has input through (`None` before its first
+/// input): the lowest of them when all have one.
+fn confirmation(received: impl Iterator<Item = Option<Frame>>) -> Confirmation {
+    let mut lowest: Option<Frame> = None;
+    for through in received {
+        let Some(frame) = through else {
+            return Confirmation::Nothing;
+        };
+        lowest = Some(lowest.map_or(frame, |held| held.min(frame)));
+    }
+    lowest.map_or(Confirmation::Everyone, Confirmation::Through)
+}
+
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::{P2PSession, QUEUE_LEN, checksums_due};
+    use crate::frame::Frame;
+    use crate::player_handle::PlayerHandle;
+    use crate::rollback_error::RollbackError;
+    use crate::test_game::{TestGame, TestInput};
+    use crate::transport::{Message, Transport};
+
+    /// A transport that sends nothing and hears nothing.
+    struct Mute;
+
+    impl Transport<TestGame> for Mute {
+        fn send_to(&mut self, _message: &Message<TestInput>, _address: &String) {}
+
+        fn receive_all(&mut self) -> Vec<(String, Message<TestInput>)> {
+            Vec::new()
         }
+    }
+
+    fn session(
+        max_prediction: usize,
+        input_delay: usize,
+    ) -> Result<P2PSession<TestGame, Mute>, RollbackError> {
+        let players = vec!["a".to_owned(), "b".to_owned()];
+        P2PSession::new(
+            players,
+            PlayerHandle::new(0),
+            Mute,
+            max_prediction,
+            input_delay,
+            1,
+        )
+    }
+
+    #[test]
+    fn a_delay_and_a_window_the_input_ring_cannot_hold_are_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(session(8, 2).is_ok(), "an ordinary window is built");
+        assert!(
+            session(8, 1_000).is_err(),
+            "a delay past the ring would drop every input the session files"
+        );
+        assert!(
+            session(1_000, 0).is_err(),
+            "a window past the ring would roll back to frames that are gone"
+        );
+    }
+
+    /// Two ends that confirm eight frames at a call, one of them a frame behind the other, still name frames in common: each frame that a call
+    /// passes is published, not only the highest multiple.
+    #[test]
+    fn two_ends_that_confirm_several_frames_at_a_call_publish_frames_in_common() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut published_left = Vec::new();
+        let mut published_right = Vec::new();
+        let mut left = Frame::NULL;
+        let mut right = Frame::NULL;
+
+        for confirmed in [8, 16, 24] {
+            for due in checksums_due(Frame::new(confirmed), left, 4, QUEUE_LEN) {
+                left = due;
+                published_left.push(due.get());
+            }
+        }
+        for confirmed in [7, 15, 23] {
+            for due in checksums_due(Frame::new(confirmed), right, 4, QUEUE_LEN) {
+                right = due;
+                published_right.push(due.get());
+            }
+        }
+
+        assert_eq!(
+            published_left,
+            [0, 4, 8, 12, 16, 20, 24],
+            "one end names every multiple it passed"
+        );
+        assert_eq!(
+            published_right,
+            [0, 4, 8, 12, 16, 20],
+            "the other end names the ones it passed"
+        );
+        assert!(
+            published_left
+                .iter()
+                .any(|frame| published_right.contains(frame)),
+            "the two share frames"
+        );
+        assert!(
+            checksums_due(Frame::NULL, Frame::NULL, 4, QUEUE_LEN).is_empty(),
+            "nothing confirmed, nothing due"
+        );
     }
 }

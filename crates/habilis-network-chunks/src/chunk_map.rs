@@ -124,7 +124,7 @@ impl ChunkMap {
     /// Which chunk covers `offset`.
     #[must_use]
     pub fn index_at(&self, offset: u64) -> usize {
-        usize::try_from(offset / CHUNK_BYTES).unwrap_or(usize::MAX)
+        index_at(offset)
     }
 
     /// The byte range chunk `index` occupies, clamped to the file's end.
@@ -134,24 +134,14 @@ impl ChunkMap {
     /// caller that pads it would compute a different address.
     #[must_use]
     pub fn range_of(&self, index: usize) -> ops::Range<u64> {
-        let start = u64::try_from(index)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(CHUNK_BYTES)
-            .min(self.size);
-        let end = start.saturating_add(CHUNK_BYTES).min(self.size);
-        start..end
+        range_of(self.size, index)
     }
 
-    /// Which chunks cover `[offset, offset + len)`.
+    /// Which chunks cover `[offset, offset + len)`. The end is clamped to the chunk count of the size,
+    /// which is the number of leaves by the invariant of `build_tree`.
     #[must_use]
     pub fn indices_for(&self, offset: u64, len: u64) -> ops::Range<usize> {
-        if len == 0 || offset >= self.size {
-            return 0..0;
-        }
-        let end = offset.saturating_add(len).min(self.size);
-        let first = self.index_at(offset);
-        let last = usize::try_from(end.div_ceil(CHUNK_BYTES)).unwrap_or(usize::MAX);
-        first..last.min(self.leaves.len())
+        indices_for(self.size, offset, len)
     }
 
     /// Whether `bytes` really are chunk `index` of this file.
@@ -164,6 +154,32 @@ impl ChunkMap {
             .get(index)
             .is_some_and(|expected| *expected == chunk_hash(bytes))
     }
+}
+
+/// Which chunk covers `offset`.
+fn index_at(offset: u64) -> usize {
+    usize::try_from(offset / CHUNK_BYTES).unwrap_or(usize::MAX)
+}
+
+/// The byte range chunk `index` occupies in a file of `size` bytes, clamped to the file's end.
+fn range_of(size: u64, index: usize) -> ops::Range<u64> {
+    let start = u64::try_from(index)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(CHUNK_BYTES)
+        .min(size);
+    let end = start.saturating_add(CHUNK_BYTES).min(size);
+    start..end
+}
+
+/// Which chunks of a file of `size` bytes cover `[offset, offset + len)`.
+fn indices_for(size: u64, offset: u64, len: u64) -> ops::Range<usize> {
+    if len == 0 || offset >= size {
+        return 0..0;
+    }
+    let end = offset.saturating_add(len).min(size);
+    let first = index_at(offset);
+    let last = usize::try_from(end.div_ceil(CHUNK_BYTES)).unwrap_or(usize::MAX);
+    first..last.min(chunk_count(size))
 }
 
 /// Fold a leaf row into the root that names it.
@@ -212,12 +228,19 @@ impl ChunkMapBuilder {
 
     /// Feed the next chunk, in file order.
     ///
+    /// An empty chunk is ignored.
+    ///
     /// # Panics
     /// A chunk shorter than [`CHUNK_BYTES`] may only be the last one. Feeding
     /// another after it means the caller mis-chunked, which would silently
     /// produce a map that verifies against nothing — worth failing loudly at
     /// the seam rather than at some peer's download three hops away.
     pub fn push(&mut self, chunk: &[u8]) {
+        // A read that returned nothing holds no chunk: a leaf for it would give a row with more
+        // leaves than `chunk_count` of its size, and the batch map of the same bytes has none.
+        if chunk.is_empty() {
+            return;
+        }
         assert!(
             !self.short_chunk_seen,
             "only the last chunk may be shorter than CHUNK_BYTES"
@@ -242,3 +265,6 @@ impl ChunkMapBuilder {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;
