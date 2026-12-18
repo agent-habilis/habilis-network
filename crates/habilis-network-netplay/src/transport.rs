@@ -119,7 +119,7 @@ pub enum Body<I> {
     Checksum {
         /// The frame the checksum covers.
         frame: Frame,
-        /// The low 53 bits of the sender's checksum for that frame.
+        /// The 53 bits that the sender's checksum for that frame folds to (see `StateCell::save`).
         #[serde(with = "js_int::bounded_u64")]
         checksum: u64,
     },
