@@ -137,7 +137,7 @@ impl DigestRound {
                     holder,
                     endpoint: difference.endpoint,
                     total: difference.total,
-                    index: 0,
+                    index: FIRST_PAGE,
                     asked: None,
                     next_at: now,
                 },
@@ -200,6 +200,9 @@ impl DigestRound {
         self.reading.len()
     }
 }
+
+/// The index of the first page of a digest: a reading starts here, and each page after it is `next_page`.
+pub(crate) const FIRST_PAGE: usize = 0;
 
 /// The page after `index` of a digest of `total` pages, or `None` when `index` was the last: the reading ends. The step
 /// is a checked sum, so a count near the top of `usize` ends the reading and never wraps.

@@ -48,7 +48,7 @@ fn ingest(store: &mut ReassemblyStore, message: &Verified, now: Instant) -> Shar
     store.ingest(message, now)
 }
 
-/// The ledger of the store is what its groups are charged: for every author the bytes in the ledger are the sum
+/// The ledger of the store is what its groups are charged, and no stored group is complete: for every author the bytes in the ledger are the sum
 /// of the bytes of that author's groups, and the total is the sum of all of them.
 fn assert_ledger_matches_groups(store: &ReassemblyStore) {
     let sum_of = |bytes: &HashMap<AuthorKey, usize>| {
@@ -58,6 +58,10 @@ fn assert_ledger_matches_groups(store: &ReassemblyStore) {
     let mut by_author: HashMap<AuthorKey, usize> = HashMap::new();
     for ((author, _), group) in &store.groups {
         *by_author.entry(*author).or_default() += group.bytes;
+        assert!(
+            group.lacks_a_shard(),
+            "a group that is complete is never stored: ingest synthesizes it and frees its budget"
+        );
     }
     assert_eq!(
         store.ledger.authors, by_author,

@@ -11,7 +11,7 @@ fn a_reading_visits_each_page_once_and_then_ends() {
     let total: usize = kani::any();
     kani::assume(total >= 1 && total <= 4);
 
-    let mut index = 0;
+    let mut index = digest_round::FIRST_PAGE;
     let mut visited = 1;
     while let Some(next) = digest_round::next_page(index, total) {
         assert_eq!(next, index + 1, "the next page is the one after");
@@ -25,6 +25,11 @@ fn a_reading_visits_each_page_once_and_then_ends() {
         "the pages read are those of the digest, each once"
     );
     assert!(index + 1 == total, "the reading ends on the last page");
+    assert_eq!(
+        digest_round::FIRST_PAGE,
+        0,
+        "a reading starts at the first page, the one that the index 0 of a digest names"
+    );
     kani::cover!(total == 1, "a digest of one page");
     kani::cover!(total == 4, "a digest of four pages");
 }

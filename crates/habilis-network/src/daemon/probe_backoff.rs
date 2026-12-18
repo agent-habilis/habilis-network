@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use crate::util::clock::Instant;
 use crate::util::jitter::{self, JitterFraction, Spread};
+use crate::util::moment::Moment;
 use crate::util::tuning::{HEAL_PROBE_BACKOFF_MAX, heal_interval};
 
 /// The jitter on a wait, as a fraction either way, so that members that probed together do not
@@ -25,29 +26,52 @@ const JITTER: JitterFraction = JitterFraction::new(0.2);
 /// The exponent of the longest wait: 2^3 = 8 heal intervals.
 const MAX_STEPS: u32 = 3;
 
-/// A reclaim window that opens while the rival is still up resets the wait, and its own probes
-/// find the rival and raise it again: up to 60 s at once, by design.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ProbeBackoff {
-    /// Probes in a row that found the rival.
-    rivals_in_a_row: u32,
-    /// Before this instant no probe starts on the heal tick.
-    next_at: Option<Instant>,
+/// The wait that the next probe finding the rival earns after `rivals_in_a_row` of them, before the jitter: `base`
+/// for the first, doubled for each next one, up to eight bases and never past [`HEAL_PROBE_BACKOFF_MAX`].
+pub(crate) fn wait_after(base: Duration, rivals_in_a_row: u32) -> Duration {
+    let longest = HEAL_PROBE_BACKOFF_MAX.min(base * (1_u32 << MAX_STEPS));
+    (base * (1_u32 << rivals_in_a_row.min(MAX_STEPS))).min(longest)
 }
 
-impl ProbeBackoff {
+/// A reclaim window that opens while the rival is still up resets the wait, and its own probes
+/// find the rival and raise it again: up to 60 s at once, by design.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProbeBackoff<Time = Instant> {
+    /// Probes in a row that found the rival.
+    rivals_in_a_row: u32,
+    /// When the last probe found the rival, and how long no probe starts on the heal tick after it.
+    held_back: Option<(Time, Duration)>,
+}
+
+impl<Time> Default for ProbeBackoff<Time> {
+    fn default() -> Self {
+        Self {
+            rivals_in_a_row: 0,
+            held_back: None,
+        }
+    }
+}
+
+impl<Time: Moment> ProbeBackoff<Time> {
     /// Whether a probe may start on the heal tick at `now`.
-    pub(crate) fn due(&self, now: Instant) -> bool {
-        self.next_at.is_none_or(|next_at| now >= next_at)
+    pub(crate) fn due(&self, now: Time) -> bool {
+        self.held_back
+            .is_none_or(|(noted_at, wait)| now.since(noted_at) >= wait)
     }
 
-    /// A probe ended with `found_rival` at `now`. `spread` is a draw in `-1.0..=1.0` for the
-    /// jitter.
-    pub(crate) fn note_verdict(&mut self, found_rival: bool, now: Instant, spread: Spread) {
+    /// A probe ended with `found_rival` at `now`. The wait of a rival is `base` doubled for each probe in a row
+    /// that found it, and `jitter` spreads it.
+    pub(crate) fn note_verdict_with(
+        &mut self,
+        found_rival: bool,
+        now: Time,
+        base: Duration,
+        jitter: impl FnOnce(Duration) -> Duration,
+    ) {
         if found_rival {
-            let wait = self.wait();
+            let wait = wait_after(base, self.rivals_in_a_row);
             self.rivals_in_a_row = self.rivals_in_a_row.saturating_add(1);
-            self.next_at = Some(now + jitter::jittered(wait, JITTER, spread));
+            self.held_back = Some((now, jitter(wait)));
         } else {
             self.reset();
         }
@@ -57,16 +81,22 @@ impl ProbeBackoff {
     /// starts again at one heal interval.
     pub(crate) fn reset(&mut self) {
         self.rivals_in_a_row = 0;
-        self.next_at = None;
-    }
-
-    /// The wait that the next probe finding the rival earns, before the jitter.
-    fn wait(&self) -> Duration {
-        let base = heal_interval();
-        let longest = HEAL_PROBE_BACKOFF_MAX.min(base * 2u32.pow(MAX_STEPS));
-        (base * 2u32.pow(self.rivals_in_a_row.min(MAX_STEPS))).min(longest)
+        self.held_back = None;
     }
 }
+
+impl ProbeBackoff {
+    /// A probe ended with `found_rival` at `now`. `spread` is a draw in `-1.0..=1.0` for the
+    /// jitter.
+    pub(crate) fn note_verdict(&mut self, found_rival: bool, now: Instant, spread: Spread) {
+        self.note_verdict_with(found_rival, now, heal_interval(), |wait| {
+            jitter::jittered(wait, JITTER, spread)
+        });
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

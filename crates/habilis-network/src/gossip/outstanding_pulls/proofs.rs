@@ -14,15 +14,26 @@ fn expired(asked: u8, now: u8) -> bool {
     now.saturating_sub(asked) >= LIVE_FOR
 }
 
+/// The most pulls in all, in the proofs.
+const IN_ALL: usize = 2;
+
+/// The keys of the proofs: two for each holder.
+const KEYS: u8 = 2;
+
 /// How many pulls of `holder` the table holds, counted on the pulls themselves.
 fn pulls_of(pulls: &Pulls, holder: u8) -> usize {
     let mut count = 0;
-    for key in 0..1_u8 {
-        if pulls.holds((holder, key)) {
+    for key in 0..KEYS {
+        if pulls.pulls.contains_key(&(holder, key)) {
             count += 1;
         }
     }
     count
+}
+
+/// The count of open pulls that the table keeps for `holder`.
+fn open_of(pulls: &Pulls, holder: u8) -> usize {
+    pulls.open.get(&holder).copied().unwrap_or(0)
 }
 
 /// A symbolic table that keeps its invariant: any set of pulls of two holders on two keys, each with a stamp, and the open
@@ -32,9 +43,10 @@ fn any_table() -> (Pulls, u8) {
     let mut newest: u8 = 0;
     for holder in 0..2_u8 {
         let mut count = 0;
-        for key in 0..1_u8 {
+        for key in 0..KEYS {
             let present: bool = kani::any();
             if present {
+                kani::assume(pulls.pulls.len() < IN_ALL);
                 let stamp: u8 = kani::any();
                 kani::assume(stamp < 4);
                 newest = newest.max(stamp);
@@ -63,10 +75,10 @@ fn one_step_keeps_the_open_count_of_each_holder_equal_to_its_pulls() {
     let step: u8 = kani::any();
     let holder: u8 = kani::any();
     let key: u8 = kani::any();
-    kani::assume(holder < 2 && key < 1);
+    kani::assume(holder < 2 && key < KEYS);
     let cap: usize = kani::any();
     kani::assume(cap <= 2);
-    let before = pulls.len();
+    let before = pulls.pulls.len();
 
     match step % 3 {
         0 => {
@@ -75,11 +87,25 @@ fn one_step_keeps_the_open_count_of_each_holder_equal_to_its_pulls() {
                 now,
                 PullLimits {
                     per_holder: cap,
-                    in_all: 2,
+                    in_all: IN_ALL,
                 },
                 |asked| expired(*asked, now),
             );
+            if recorded {
+                assert!(
+                    open_of(&pulls, holder) <= cap,
+                    "a pull was recorded past the cap of its holder"
+                );
+            }
             kani::cover!(recorded && before > 0, "a pull recorded beside another");
+            kani::cover!(
+                !recorded && before == IN_ALL,
+                "a pull refused at the total cap"
+            );
+            kani::cover!(
+                !recorded && open_of(&pulls, holder) >= cap && cap > 0,
+                "a pull refused at the cap of its holder"
+            );
         }
         1 => {
             let taken = pulls.take_with((holder, key), |asked| expired(*asked, now));
@@ -87,23 +113,23 @@ fn one_step_keeps_the_open_count_of_each_holder_equal_to_its_pulls() {
         }
         _ => {
             pulls.expire_with(|asked| expired(*asked, now));
-            kani::cover!(pulls.len() < before, "a pull that expired");
+            kani::cover!(pulls.pulls.len() < before, "a pull that expired");
         }
     }
 
     for each in 0..2_u8 {
         assert_eq!(
-            pulls.open_of(each),
+            open_of(&pulls, each),
             pulls_of(&pulls, each),
             "the open count of a holder is the number of its pulls"
         );
         assert!(
-            pulls.open_entry_is_positive(each),
+            pulls.open.get(&each).is_none_or(|count| *count > 0),
             "a holder with no open pull has no entry for its count"
         );
     }
     assert!(
-        pulls.len() <= 2 || before > 2,
+        pulls.pulls.len() <= IN_ALL,
         "a step never takes the table over its total cap"
     );
 }

@@ -14,7 +14,7 @@ use iroh_base::Signature;
 use n0_future::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
-use crate::admission::{Admission, Limits};
+use crate::admission::{Admission, Limits, Skew};
 use crate::app_id::{AppId, UnderlayId};
 use crate::graph::{Graph, Link};
 use crate::hop_budget::HopBudget;
@@ -29,6 +29,10 @@ pub(crate) const DEFAULT_VECTOR_MAX_AGE: Duration = Duration::from_secs(45);
 /// fast clock still routes, so the bound is wide (a clock that is minutes off is common, one that is hours off is
 /// broken). It also bounds the memory of a removed origin, which is kept until the wall clock passes its `seq` by
 /// the max age: at most this bound and the max age after the removal, per origin.
+///
+/// The price: an origin whose fast clock is then corrected, a node that restarts after a clock step, has its last
+/// vector remembered as the highest `seq` of its removal, and every new vector of it is refused until the
+/// corrected clock passes that `seq`, for up to this bound. Only the origin does this to itself.
 pub(crate) const MAX_CLOCK_AHEAD: Duration = Duration::from_mins(10);
 
 /// Milliseconds since the Unix epoch: what a vector's `seq` counts.
@@ -154,7 +158,8 @@ impl LinkVector {
 #[derive(Debug)]
 pub struct Topology {
     /// Every origin that is held or gone. A removed or expired origin is remembered with the highest `seq` held
-    /// for it: a vector at or below it is refused for one max age, so the last vector of a peer that left
+    /// for it: a vector at or below it is refused until the wall clock has left it more than the max age behind
+    /// (and one max age has passed since the removal on the monotonic clock), so the last vector of a peer that left
     /// cannot come back as if new (a late joiner gets it again at its next advertisement).
     origins: HashMap<AppId, OriginState<LinkVector, Instant>>,
     max_age: Duration,
@@ -180,7 +185,7 @@ impl Sequenced for LinkVector {
 impl Topology {
     /// An empty table whose vectors live for `max_age` without a newer one.
     ///
-    /// The age is also how old a vector may be when it arrives, and how long a
+    /// The age is also how old a vector may be when it arrives, and the least time that a
     /// removed origin is remembered. It trades two things: a short age drops a
     /// peer that only missed a tick or two under load, and a long one keeps the
     /// routes of a crashed peer. A peer's clock more than `max_age` behind ours
@@ -217,8 +222,8 @@ impl Topology {
         true
     }
 
-    /// Ingest a received vector, keeping it only if its origin signed it, it is
-    /// not older than the max age, it is above what we removed for that origin,
+    /// Ingest a received vector, keeping it only if its origin signed it, its `seq` is within the max age behind our
+    /// wall clock and the clock-ahead bound before it, it is above what we removed for that origin,
     /// and it is newer (`seq`) than what we hold. Returns whether the store
     /// changed.
     pub fn ingest(&mut self, vector: LinkVector) -> bool {
@@ -234,13 +239,18 @@ impl Topology {
         }
         let skew_ms = wall_ms.abs_diff(vector.seq);
         let limits = Limits {
-            max_age_ms: self.max_age.as_millis(),
-            max_ahead_ms: MAX_CLOCK_AHEAD.as_millis(),
+            max_age: self.max_age,
+            max_ahead: MAX_CLOCK_AHEAD,
         };
         let standing = OriginState::standing(self.origins.get(&vector.origin), |held| {
             held.underlay == vector.underlay && held.links == vector.links
         });
-        let admission = Admission::of(vector.seq, wall_ms, limits, standing);
+        let admission = Admission::of(
+            vector.seq,
+            Skew::between(vector.seq, wall_ms),
+            limits,
+            standing,
+        );
         if admission == Admission::Skewed && self.should_report_skew(now) {
             tracing::warn!(
                 origin = %vector.origin.fmt_short(),
@@ -272,11 +282,15 @@ impl Topology {
     /// Drop an origin's advertised links (e.g. when the peer leaves the mesh) and
     /// remember its highest `seq`. Returns whether anything was removed.
     pub fn remove(&mut self, origin: AppId) -> bool {
-        self.remove_at(origin)
+        self.remove_at(origin, Instant::now())
     }
 
-    fn remove_at(&mut self, origin: AppId) -> bool {
-        let Some(gone) = self.origins.get(&origin).and_then(OriginState::removed) else {
+    fn remove_at(&mut self, origin: AppId, now: Instant) -> bool {
+        let Some(gone) = self
+            .origins
+            .get(&origin)
+            .and_then(|state| state.removed(now))
+        else {
             return false;
         };
         self.generation += 1;
@@ -286,7 +300,8 @@ impl Topology {
 
     /// Drop every vector whose newest version arrived more than the max age
     /// before `now`: the peer crashed, or left without a word, and its edges must
-    /// not stay in the graph. Also forgets tombstones older than the max age.
+    /// not stay in the graph. Also forgets the memory of a removal when the wall clock has left its `seq` more than
+    /// the max age behind and the removal is more than the max age old.
     /// Returns how many vectors were dropped.
     pub fn expire_older_than(&mut self, now: Instant, wall_ms: u64) -> usize {
         let max_age = self.max_age;
@@ -294,9 +309,7 @@ impl Topology {
         let mut forgotten: Vec<AppId> = Vec::new();
         let mut removed: Vec<AppId> = Vec::new();
         for (origin, state) in &self.origins {
-            let age = state
-                .received()
-                .map_or(Duration::ZERO, |at| now.saturating_duration_since(*at));
+            let age = now.saturating_duration_since(*state.since());
             match state.expiry(age, wall_ms, max_age) {
                 Expiry::Keep => {}
                 Expiry::Remove => removed.push(*origin),
@@ -304,7 +317,7 @@ impl Topology {
             }
         }
         for origin in &removed {
-            self.remove_at(*origin);
+            self.remove_at(*origin, now);
             expired += 1;
         }
         for origin in &forgotten {
@@ -313,7 +326,7 @@ impl Topology {
         expired
     }
 
-    /// Whether a vector of `origin` was held and removed inside the last max age: the peer
+    /// Whether a vector of `origin` was held and removed, and the memory of it is kept: the peer
     /// left, or its vector expired.
     #[must_use]
     pub fn is_gone(&self, origin: AppId) -> bool {
@@ -815,7 +828,7 @@ mod tests {
             store.ingest_at(ahead.clone(), start, wall_at_start),
             "a vector 40 s ahead of our clock is inside the max age"
         );
-        assert!(store.remove_at(nb), "the peer leaves");
+        assert!(store.remove_at(nb, start + secs(1)), "the peer leaves");
         assert_eq!(
             store.expire_older_than(start + secs(47), 147_000),
             0,
@@ -825,6 +838,35 @@ mod tests {
         assert!(
             !store.ingest_at(ahead, start + secs(47), wall_at_start + 47_000),
             "the last vector of the peer that left came back, 7 s after the wall clock reached its seq"
+        );
+    }
+
+    /// Our wall clock steps forward by an hour and back: the step must not make the removal forgotten at once. The memory
+    /// of a removal is kept until one max age has also passed on the monotonic clock, so the last vector of the peer
+    /// that left, replayed once the clock is back, is still refused.
+    #[test]
+    fn a_step_of_our_wall_clock_does_not_forget_a_removal_early() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb) = (eid(1), eid(2));
+        let start = Instant::now();
+        let mut store = Topology::default();
+        let wall = 100_000;
+        let last = vector(nb, wall, &[(na, 1)]);
+        assert!(
+            store.ingest_at(last.clone(), start, wall),
+            "the vector is taken"
+        );
+        assert!(store.remove_at(nb, start), "the peer leaves");
+
+        assert_eq!(
+            store.expire_older_than(start + secs(1), wall + 3_600_000),
+            0,
+            "an hour on the wall clock and a second on the monotonic one forget nothing"
+        );
+
+        assert!(
+            !store.ingest_at(last, start + secs(2), wall + 2_000),
+            "the replay is refused once the wall clock is back"
         );
     }
 

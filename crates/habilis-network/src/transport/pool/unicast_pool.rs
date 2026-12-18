@@ -25,7 +25,7 @@ use iroh::endpoint::{Connection, ReadError, ReadExactError};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::time::Instant as PoolInstant;
 
-use super::hold::Hold;
+use super::hold::{Hold, Stamps};
 use tokio::sync::{Mutex, watch};
 
 #[cfg(test)]
@@ -633,9 +633,13 @@ impl UnicastPool {
                             inner.idle
                         }
                     };
+                    let stamps = Stamps {
+                        now,
+                        last_used: pooled.last_used,
+                    };
                     let idle = pooled
                         .hold
-                        .is_idle(now, pooled.last_used, inner.probe_hold, window);
+                        .is_idle(stamps, inner.probe_hold, window);
                     if idle {
                         let local: String = inner.endpoint.as_ref().map_or_else(String::new, |endpoint| {
                             endpoint.id().fmt_short().to_string()

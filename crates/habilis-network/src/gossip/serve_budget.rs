@@ -79,11 +79,14 @@ where
         if self.global >= limits.in_all {
             return false;
         }
-        let spent = self.per_endpoint.get(&slot).copied().unwrap_or(0);
-        if spent >= limits.per_slot {
-            return false;
+        match self.per_endpoint.get_mut(&slot) {
+            Some(spent) if *spent >= limits.per_slot => return false,
+            Some(spent) => *spent += 1,
+            None if limits.per_slot == 0 => return false,
+            None => {
+                self.per_endpoint.insert(slot, 1);
+            }
         }
-        self.per_endpoint.insert(slot, spent + 1);
         self.global += 1;
         true
     }

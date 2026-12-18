@@ -1,8 +1,7 @@
 //! Kani proofs of how a peer takes up the input packets of the wire.
 
 use crate::frame::Frame;
-use crate::input_queue::QUEUE_LEN;
-use crate::peer_protocol::{self, Dropped};
+use crate::peer_protocol::{self, Admission, BodyKind, Dropped, PeerState, Why};
 use crate::transport::InputPacket;
 
 /// Any input packet of any frame, with up to two inputs, reaches a peer with input through any
@@ -22,32 +21,33 @@ fn an_input_packet_of_any_frame_takes_up_contiguous_frames_after_the_last_receiv
         inputs: inputs[..length].to_vec(),
     };
 
-    let outcome = peer_protocol::take_up(Frame::new(received), &packet);
+    let delay: usize = kani::any_where(|delay: &usize| *delay < 8);
+    let outcome = peer_protocol::take_up(Frame::new(received), &packet, delay);
 
     let count = i64::try_from(length).expect("a length is small");
-    let ring = i64::try_from(QUEUE_LEN).expect("the ring length is small");
+    let delay_frames = i64::try_from(delay).expect("the delay is small");
     let past_the_last = i64::from(start) + count - 1 > i64::from(i32::MAX);
-    let past_the_ring = received == -1 && i64::from(start) > ring;
+    let past_the_delay = received == -1 && i64::from(start) > delay_frames;
     let leaves_a_hole = received != -1 && i64::from(start) > i64::from(received) + 1;
     match &outcome {
         Err(Dropped::Hole) => assert!(
             leaves_a_hole,
             "only a run past the next frame leaves a hole"
         ),
-        Err(Dropped::PastRing) => assert!(
-            past_the_ring && !leaves_a_hole,
-            "only a first packet past the input ring is refused for it"
+        Err(Dropped::PastDelay) => assert!(
+            past_the_delay && !leaves_a_hole,
+            "only a first packet past the input delay is refused for it"
         ),
         Err(Dropped::PastLastFrame) => {
             assert!(
-                past_the_last && !leaves_a_hole && !past_the_ring,
+                past_the_last && !leaves_a_hole && !past_the_delay,
                 "only a run past the last frame is refused for it"
             );
         }
         Ok(taken) => {
             assert!(
-                !leaves_a_hole && !past_the_last && !past_the_ring,
-                "a taken packet leaves no hole, fits, and starts inside the ring"
+                !leaves_a_hole && !past_the_last && !past_the_delay,
+                "a taken packet leaves no hole, fits, and a first one starts at or before the delay"
             );
             let mut previous = i64::from(received);
             for (frame, _) in taken {
@@ -91,7 +91,70 @@ fn an_input_packet_of_any_frame_takes_up_contiguous_frames_after_the_last_receiv
         "a run past the last frame"
     );
     kani::cover!(
-        matches!(outcome, Err(Dropped::PastRing)),
-        "a first packet past the ring"
+        matches!(outcome, Err(Dropped::PastDelay)),
+        "a first packet past the delay"
+    );
+}
+
+/// Which packets reach the session, for any state, latch, magic and kind of packet: a disconnected peer takes nothing, a packet is
+/// taken only when the nonce is latched and the same, only the reply to this session's request latches, and an
+/// answer is given only while the handshake runs and before a latch.
+#[kani::proof]
+fn only_a_connected_latched_peer_takes_a_packet_and_only_the_awaited_reply_latches() {
+    let state = match kani::any_where(|kind: &u8| *kind < 3) {
+        0 => PeerState::Syncing,
+        1 => PeerState::Running,
+        _ => PeerState::Disconnected,
+    };
+    let remote: Option<u32> = if kani::any() { Some(kani::any()) } else { None };
+    let magic: u32 = kani::any();
+    let kind = match kani::any_where(|kind: &u8| *kind < 3) {
+        0 => BodyKind::Request,
+        1 => BodyKind::Reply,
+        _ => BodyKind::Other,
+    };
+    let token_matches: bool = kani::any();
+
+    let verdict = peer_protocol::admission(state, remote, magic, kind, token_matches);
+
+    if state == PeerState::Disconnected {
+        assert!(
+            verdict == Admission::Drop(Why::Gone),
+            "a disconnected peer takes nothing"
+        );
+    }
+    if verdict == Admission::Take {
+        assert!(
+            remote == Some(magic) && state != PeerState::Disconnected,
+            "a packet is taken only from a latched nonce that it carries"
+        );
+    }
+    if verdict == Admission::Latch {
+        assert!(
+            remote.is_none()
+                && kind == BodyKind::Reply
+                && token_matches
+                && state == PeerState::Syncing,
+            "only the awaited reply, while syncing and unlatched, latches"
+        );
+    }
+    if verdict == Admission::Answer {
+        assert!(
+            remote.is_none() && kind == BodyKind::Request && state == PeerState::Syncing,
+            "a request is answered only while syncing and unlatched"
+        );
+    }
+    kani::cover!(verdict == Admission::Take, "a packet is taken");
+    kani::cover!(verdict == Admission::Latch, "the peer latches");
+    kani::cover!(verdict == Admission::Answer, "a request is answered");
+    kani::cover!(verdict == Admission::Drop(Why::Gone), "a disconnected peer");
+    kani::cover!(
+        verdict == Admission::Drop(Why::ForeignMagic),
+        "a foreign nonce"
+    );
+    kani::cover!(verdict == Admission::Drop(Why::StaleReply), "a stale reply");
+    kani::cover!(
+        verdict == Admission::Drop(Why::Unlatched),
+        "an unlatched packet"
     );
 }

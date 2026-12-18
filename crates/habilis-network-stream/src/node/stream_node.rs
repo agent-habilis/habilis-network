@@ -16,6 +16,7 @@ use habilis_network::protocol::{
 };
 use zeroize::Zeroizing;
 
+use super::open_plan::{LanePlan, LaneState, OpenFacts, OpenPlan};
 use super::{ONLINE_WAIT, StreamOpts};
 use crate::code;
 use crate::error::StreamError;
@@ -186,25 +187,39 @@ impl StreamNode {
     pub async fn open(&self, hash: &StreamHash) -> Result<Reader, StreamError> {
         let needs_lane = pair_needs_lane(&hash.address, UdpTransport::from(self.transports.udp));
         // A data channel needs `webrtc` on both ends: the producer's list is in
-        // the hash, and a producer without it answers no offer.
-        let can_lane = self.transports.webrtc && hash.transport.allows(Transport::WebRtc);
-        // The relay carries the bytes only if both lists allow it: the
-        // producer enforces its own, so this side enforces the consumer's.
-        let relay_ok =
+        // the hash, and a producer without it answers no offer. The relay carries
+        // the bytes only if both lists allow it: the producer enforces its own, so
+        // this side enforces the consumer's.
+        let lane_allowed = self.transports.webrtc && hash.transport.allows(Transport::WebRtc);
+        let lane_state = if !lane_allowed {
+            LaneState::Unavailable
+        } else if needs_lane && self.webrtc.has_session(&hash.address.id) {
+            LaneState::Open
+        } else {
+            LaneState::Ready
+        };
+        let relay_ok: bool =
             self.transport.allows(Transport::Relay) && hash.transport.allows(Transport::Relay);
+        let plan = OpenPlan::of(OpenFacts {
+            needs_lane,
+            lane: lane_state,
+            relay_ok,
+        });
         // Only a data channel could carry the bytes, and the pair has none:
         // what is left is the relay the stream refuses, so say so now rather
         // than after the direct-path probe.
-        if needs_lane && !can_lane && !relay_ok {
+        let OpenPlan::Connect {
+            lane,
+            require_direct,
+        } = plan
+        else {
             return Err(StreamError::Refused(Refused::RelayRefused));
-        }
+        };
         add_peer_addr(&self.producers, hash.address.clone());
         // The WebRTC lane first: the connect below then finds the session's
         // path in the address book and can start on the data channel, rather
         // than on the relay a later attach would have to move it off.
-        if can_lane
-            && needs_lane
-            && !self.webrtc.has_session(&hash.address.id)
+        if lane != LanePlan::Skip
             && let Err(error) = dial_signal(
                 &self.endpoint,
                 &self.producers,
@@ -213,7 +228,7 @@ impl StreamNode {
                 self.ice,
             )
             .await
-            && !relay_ok
+            && lane == LanePlan::Require
         {
             if matches!(error, EndpointError::CapRefused { .. }) {
                 return Err(StreamError::Refused(Refused::AtCap));
@@ -228,7 +243,7 @@ impl StreamNode {
             .connect(hash.address.clone(), crate::STREAM_ALPN)
             .await
             .map_err(StreamError::open("connect to the producer"))?;
-        if !relay_ok && !wait_direct(&connection, PROBE_DEADLINE).await {
+        if require_direct && !wait_direct(&connection, PROBE_DEADLINE).await {
             connection.close(code::RELAY_REFUSED.into(), b"relay path refused");
             return Err(StreamError::Refused(Refused::RelayRefused));
         }

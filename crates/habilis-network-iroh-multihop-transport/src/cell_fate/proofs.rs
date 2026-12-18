@@ -43,8 +43,10 @@ fn a_cell_inside_the_limit_is_delivered_or_relayed_by_its_forwards() {
     } else {
         assert_eq!(
             fate,
-            CellFate::Relay,
-            "a cell for another node with a forward left is relayed"
+            CellFate::Relay {
+                hops_left: hops_left - 1
+            },
+            "a cell for another node with a forward left is relayed with one forward fewer"
         );
     }
     kani::cover!(

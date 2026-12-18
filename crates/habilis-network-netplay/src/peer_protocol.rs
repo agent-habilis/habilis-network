@@ -11,13 +11,12 @@
 
 use crate::config::Config;
 use crate::frame::Frame;
-use crate::input_queue::QUEUE_LEN;
 use crate::player_handle::PlayerHandle;
 use crate::time_sync::{TimeSync, frame_advantage};
 use crate::transport::{Body, InputPacket, Message};
 
 use std::iter::Enumerate;
-use std::{fmt, slice};
+use std::{fmt, mem, slice};
 /// Handshake round-trips before a peer is considered reachable. More than
 /// one because a single reply only proves the path worked once.
 const SYNC_ROUNDTRIPS: u32 = 5;
@@ -107,6 +106,8 @@ pub(crate) struct PeerProtocol<T: Config> {
     /// Ticks since the outstanding sync request went out, so it is resent on
     /// a cadence rather than every tick. `0` means "send one now".
     since_sync_request: u32,
+    /// The input delay of the session, which the peers share: the frame that a first packet may start at, at most.
+    input_delay: usize,
     /// Highest frame we have a real input from this peer for.
     last_received_frame: Frame,
     /// Highest frame *they* have acked from us — everything past this is
@@ -123,6 +124,10 @@ pub(crate) struct PeerProtocol<T: Config> {
     time_sync: TimeSync,
     /// Checksums we have advertised, so a mismatch can be attributed.
     local_checksums: Vec<(Frame, u128)>,
+    /// Checksums of the peer for frames that we had not published yet, kept until we do.
+    remote_checksums: Vec<(Frame, u128)>,
+    /// Desyncs found when our own checksum came after the peer's, until the next tick reports them.
+    deferred: Vec<PeerEvent>,
     /// Packets discarded for carrying a foreign session nonce, sync replies
     /// discarded for echoing a spent token, and other packets discarded
     /// before the peer's nonce is latched. All are silent drops that leave a
@@ -149,8 +154,14 @@ impl<T: Config> fmt::Debug for PeerProtocol<T> {
 }
 
 impl<T: Config> PeerProtocol<T> {
-    pub(crate) fn new(address: T::Address, handle: PlayerHandle, magic: u32) -> Self {
+    pub(crate) fn new(
+        address: T::Address,
+        handle: PlayerHandle,
+        magic: u32,
+        input_delay: usize,
+    ) -> Self {
         Self {
+            input_delay,
             address,
             handle,
             state: PeerState::Syncing,
@@ -169,6 +180,8 @@ impl<T: Config> PeerProtocol<T> {
             remote_advantage: 0,
             time_sync: TimeSync::default(),
             local_checksums: Vec::new(),
+            remote_checksums: Vec::new(),
+            deferred: Vec::new(),
             foreign_magic_drops: 0,
             stale_token_drops: 0,
             unlatched_drops: 0,
@@ -184,10 +197,10 @@ impl<T: Config> PeerProtocol<T> {
         (self.last_received_frame != Frame::NULL).then_some(self.last_received_frame)
     }
 
-    /// How many frames to skip so this peer can catch up; `0` to keep going.
-    pub(crate) fn recommend_skip(&self) -> u32 {
+    /// The skip to take, once: see [`TimeSync::take_skip`].
+    pub(crate) fn take_skip(&mut self) -> u32 {
         if self.state == PeerState::Running {
-            self.time_sync.recommend_skip()
+            self.time_sync.take_skip()
         } else {
             0
         }
@@ -206,8 +219,24 @@ impl<T: Config> PeerProtocol<T> {
     pub(crate) fn checksum_message(&mut self, frame: Frame, checksum: u128) -> Message<T::Input> {
         self.local_checksums.push((frame, checksum));
         // Only recent frames can still be contested.
-        if self.local_checksums.len() > 64 {
+        if self.local_checksums.len() > CHECKSUMS_KEPT {
             self.local_checksums.remove(0);
+        }
+        // The peer's checksum can have come first: compare now.
+        let theirs = self
+            .remote_checksums
+            .iter()
+            .find(|(seen, _)| *seen == frame)
+            .map(|(_, value)| *value);
+        if let Some(remote) = theirs {
+            self.remote_checksums.retain(|(seen, _)| *seen != frame);
+            if compare(Some(checksum), remote) == Compare::Desync {
+                self.deferred.push(PeerEvent::Desync {
+                    frame,
+                    local: checksum,
+                    remote,
+                });
+            }
         }
         self.wrap(Body::Checksum { frame, checksum })
     }
@@ -218,7 +247,7 @@ impl<T: Config> PeerProtocol<T> {
         current_frame: Frame,
     ) -> (Vec<Message<T::Input>>, Vec<PeerEvent>) {
         let mut out = Vec::new();
-        let mut events = Vec::new();
+        let mut events = mem::take(&mut self.deferred);
 
         self.silent_ticks = self.silent_ticks.saturating_add(1);
         if self.state != PeerState::Disconnected && self.silent_ticks > DISCONNECT_TIMEOUT_TICKS {
@@ -324,15 +353,48 @@ impl<T: Config> PeerProtocol<T> {
     /// declared disconnected after [`DISCONNECT_TIMEOUT_TICKS`], instead of
     /// staying alive in a handshake that cannot finish.
     fn admit(&mut self, message: &Message<T::Input>, replies: &mut Vec<Message<T::Input>>) -> bool {
-        match self.remote_magic {
-            Some(known) if known != message.magic => {
+        let (kind, token_matches) = match &message.body {
+            Body::SyncRequest { .. } => (BodyKind::Request, false),
+            Body::SyncReply { token } => (BodyKind::Reply, *token == self.sync_token),
+            Body::Input(_)
+            | Body::InputAck { .. }
+            | Body::QualityReport { .. }
+            | Body::QualityReply { .. }
+            | Body::KeepAlive
+            | Body::Checksum { .. } => (BodyKind::Other, false),
+        };
+        match admission(
+            self.state,
+            self.remote_magic,
+            message.magic,
+            kind,
+            token_matches,
+        ) {
+            Admission::Take => true,
+            Admission::Latch => {
+                tracing::debug!(
+                    handle = self.handle.index(),
+                    remote_magic = message.magic,
+                    "latched the peer's session nonce"
+                );
+                self.remote_magic = Some(message.magic);
+                true
+            }
+            Admission::Answer => {
+                if let Body::SyncRequest { token } = &message.body {
+                    replies.push(self.wrap(Body::SyncReply { token: *token }));
+                }
+                false
+            }
+            Admission::Drop(Why::Gone) => false,
+            Admission::Drop(Why::ForeignMagic) => {
                 self.foreign_magic_drops = self.foreign_magic_drops.saturating_add(1);
                 // Powers of two: the drop that matters is the first one, and a
                 // wedged handshake produces thousands a second.
                 if self.foreign_magic_drops.is_power_of_two() {
                     tracing::debug!(
                         handle = self.handle.index(),
-                        expected = known,
+                        expected = self.remote_magic,
                         received = message.magic,
                         drops = self.foreign_magic_drops,
                         "dropped a packet from a foreign session"
@@ -340,49 +402,24 @@ impl<T: Config> PeerProtocol<T> {
                 }
                 false
             }
-            Some(_) => true,
-            None => match &message.body {
-                Body::SyncReply { token }
-                    if self.state == PeerState::Syncing && *token == self.sync_token =>
-                {
+            Admission::Drop(Why::StaleReply) => {
+                if let Body::SyncReply { token } = &message.body {
+                    self.note_stale_reply(*token);
+                }
+                false
+            }
+            Admission::Drop(Why::Unlatched) => {
+                self.unlatched_drops = self.unlatched_drops.saturating_add(1);
+                if self.unlatched_drops.is_power_of_two() {
                     tracing::debug!(
                         handle = self.handle.index(),
-                        remote_magic = message.magic,
-                        "latched the peer's session nonce"
+                        received = message.magic,
+                        drops = self.unlatched_drops,
+                        "dropped a packet before the peer answered this session's handshake"
                     );
-                    self.remote_magic = Some(message.magic);
-                    true
                 }
-                Body::SyncRequest { token } => {
-                    // A disconnected session can never latch, so an answer
-                    // would only start a handshake it cannot finish.
-                    if self.state == PeerState::Syncing {
-                        replies.push(self.wrap(Body::SyncReply { token: *token }));
-                    }
-                    false
-                }
-                Body::SyncReply { token } => {
-                    self.note_stale_reply(*token);
-                    false
-                }
-                Body::Input(_)
-                | Body::InputAck { .. }
-                | Body::QualityReport { .. }
-                | Body::QualityReply { .. }
-                | Body::KeepAlive
-                | Body::Checksum { .. } => {
-                    self.unlatched_drops = self.unlatched_drops.saturating_add(1);
-                    if self.unlatched_drops.is_power_of_two() {
-                        tracing::debug!(
-                            handle = self.handle.index(),
-                            received = message.magic,
-                            drops = self.unlatched_drops,
-                            "dropped a packet before the peer answered this session's handshake"
-                        );
-                    }
-                    false
-                }
-            },
+                false
+            }
         }
     }
 
@@ -445,7 +482,7 @@ impl<T: Config> PeerProtocol<T> {
                 // packet legitimately starts above zero. That is not a hole:
                 // our own queue fills the same frames the same way through
                 // the same code path, so both sides agree on them.
-                match take_up(self.last_received_frame, packet) {
+                match take_up(self.last_received_frame, packet, self.input_delay) {
                     Err(Dropped::Hole) => {
                         tracing::trace!(
                             handle = self.handle.index(),
@@ -455,11 +492,11 @@ impl<T: Config> PeerProtocol<T> {
                         );
                         return (inputs, events);
                     }
-                    Err(Dropped::PastRing) => {
+                    Err(Dropped::PastDelay) => {
                         tracing::trace!(
                             handle = self.handle.index(),
                             start_frame = packet.start_frame.get(),
-                            "dropped a first input packet that starts past the input ring"
+                            "dropped a first input packet that starts past the input delay"
                         );
                         return (inputs, events);
                     }
@@ -495,14 +532,25 @@ impl<T: Config> PeerProtocol<T> {
             }
             Body::QualityReply { .. } | Body::KeepAlive => {}
             Body::Checksum { frame, checksum } => {
-                if let Some((_, ours)) = self.local_checksums.iter().find(|(seen, _)| seen == frame)
-                    && ours != checksum
-                {
-                    events.push(PeerEvent::Desync {
+                let ours = self
+                    .local_checksums
+                    .iter()
+                    .find(|(seen, _)| seen == frame)
+                    .map(|(_, value)| *value);
+                match compare(ours, *checksum) {
+                    Compare::Match => {}
+                    Compare::Desync => events.push(PeerEvent::Desync {
                         frame: *frame,
-                        local: *ours,
+                        local: ours.unwrap_or_default(),
                         remote: *checksum,
-                    });
+                    }),
+                    Compare::NotYet => {
+                        self.remote_checksums.retain(|(seen, _)| seen != frame);
+                        self.remote_checksums.push((*frame, *checksum));
+                        if self.remote_checksums.len() > CHECKSUMS_KEPT {
+                            self.remote_checksums.remove(0);
+                        }
+                    }
                 }
             }
         }
@@ -517,9 +565,93 @@ enum Dropped {
     Hole,
     /// Its run of inputs goes past the last frame number.
     PastLastFrame,
-    /// A first packet that starts more than a ring of frames past frame 0: the input queue drops it,
-    /// so it must not count as received.
-    PastRing,
+    /// A first packet that starts past the input delay: a sender files its first real input at frame
+    /// `delay`, so frames below the start would never arrive.
+    PastDelay,
+}
+
+/// How many checksums of each side are kept for a comparison: only recent frames can still be contested.
+const CHECKSUMS_KEPT: usize = 64;
+
+/// The outcome of comparing the two checksums of one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compare {
+    /// Both ends computed the same state.
+    Match,
+    /// They computed different states.
+    Desync,
+    /// Ours is not published yet: the peer's is kept, and compared when it is.
+    NotYet,
+}
+
+/// Compare our checksum of a frame, if we have published it, with the peer's.
+fn compare(ours: Option<u128>, theirs: u128) -> Compare {
+    match ours {
+        Some(value) if value == theirs => Compare::Match,
+        Some(_) => Compare::Desync,
+        None => Compare::NotYet,
+    }
+}
+
+/// What a packet is, as far as admitting it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    /// A request of the handshake.
+    Request,
+    /// A reply of the handshake.
+    Reply,
+    /// Anything else.
+    Other,
+}
+
+/// Why a packet is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// The peer is disconnected: it is gone for this session, whatever its magic says.
+    Gone,
+    /// The packet is of another session than the one latched.
+    ForeignMagic,
+    /// A reply to a request other than the outstanding one.
+    StaleReply,
+    /// A packet other than a handshake before the peer answered this session's handshake.
+    Unlatched,
+}
+
+/// What a peer does with a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// The packet is of the peer's session: it is acted on, and it resets the silence.
+    Take,
+    /// The packet is the reply that this session asked for: the peer's nonce is latched, and the packet is taken.
+    Latch,
+    /// A request, answered while the handshake runs. It is no sign of life, so the silence is not reset.
+    Answer,
+    /// The packet is dropped, and the silence is not reset.
+    Drop(Why),
+}
+
+/// Which packets of which peer reach the session. A disconnected peer takes nothing, since a late input of it would
+/// land behind the window that the other peers ran on. Until the peer's nonce is latched only the reply to this
+/// session's own request counts, because the first packet to arrive can be a leftover from the peer's previous
+/// match; once it is latched, a packet of another nonce is foreign.
+fn admission(
+    state: PeerState,
+    remote_magic: Option<u32>,
+    magic: u32,
+    kind: BodyKind,
+    token_matches: bool,
+) -> Admission {
+    if state == PeerState::Disconnected {
+        return Admission::Drop(Why::Gone);
+    }
+    match (remote_magic, kind) {
+        (Some(known), _) if known != magic => Admission::Drop(Why::ForeignMagic),
+        (Some(_), _) => Admission::Take,
+        (None, BodyKind::Reply) if state == PeerState::Syncing && token_matches => Admission::Latch,
+        (None, BodyKind::Request) if state == PeerState::Syncing => Admission::Answer,
+        (None, BodyKind::Reply) => Admission::Drop(Why::StaleReply),
+        (None, BodyKind::Request | BodyKind::Other) => Admission::Drop(Why::Unlatched),
+    }
 }
 
 /// The `(frame, input)` pairs of `packet` that are not received yet, when the last frame received
@@ -537,14 +669,15 @@ enum Dropped {
 fn take_up<Input: Copy>(
     last_received: Frame,
     packet: &InputPacket<Input>,
+    input_delay: usize,
 ) -> Result<Vec<(Frame, Input)>, Dropped> {
     if last_received != Frame::NULL && packet.start_frame > last_received + 1 {
         return Err(Dropped::Hole);
     }
     if last_received == Frame::NULL
-        && i64::from(packet.start_frame.get()) > i64::try_from(QUEUE_LEN).unwrap_or(i64::MAX)
+        && i64::from(packet.start_frame.get()) > i64::try_from(input_delay).unwrap_or(i64::MAX)
     {
-        return Err(Dropped::PastRing);
+        return Err(Dropped::PastDelay);
     }
     let count = i64::try_from(packet.inputs.len()).unwrap_or(i64::MAX);
     let last = i64::from(packet.start_frame.get()).saturating_add(count) - 1;
@@ -568,7 +701,7 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{Body, PeerProtocol, PeerState, SYNC_RESEND_EVERY_TICKS};
+    use super::{Body, PeerEvent, PeerProtocol, PeerState, SYNC_RESEND_EVERY_TICKS};
     use crate::frame::Frame;
     use crate::player_handle::PlayerHandle;
     use crate::test_game::TestGame;
@@ -638,7 +771,7 @@ mod tests {
     }
 
     fn syncing_peer() -> PeerProtocol<TestGame> {
-        PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234)
+        PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234, 0)
     }
 
     /// How many sync requests one tick produced.
@@ -839,24 +972,115 @@ mod tests {
         );
     }
 
-    /// A first packet is exempt from the hole check, so a peer picks its frame; a frame more than a ring
-    /// past the start is one that the input queue drops, and the peer must not count it as received.
+    /// A first packet is exempt from the hole check only up to the input delay of the session, which is the frame
+    /// that a sender files its first real input at; a frame past it leaves frames that never arrive, and the peer
+    /// must not count it as received.
     #[test]
-    fn a_first_packet_far_past_the_ring_is_dropped_not_received() {
+    fn a_first_packet_past_the_input_delay_is_dropped_and_one_at_it_is_taken() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut peer = running_peer();
+        let mut late = running_peer();
+        late.input_delay = 3;
+        let mut on_time = running_peer();
+        on_time.input_delay = 3;
         let mut replies = Vec::new();
 
-        let (inputs, _) = peer.on_message(&input_packet(1_000_000, &[1]), &mut replies);
+        let (far, _) = late.on_message(&input_packet(100, &[1]), &mut replies);
+        let (past, _) = late.on_message(&input_packet(4, &[1]), &mut replies);
+        let (at, _) = on_time.on_message(&input_packet(3, &[1]), &mut replies);
+
+        assert!(
+            far.is_empty(),
+            "a frame far past the delay is dropped, though the ring holds it"
+        );
+        assert!(past.is_empty(), "a frame one past the delay is dropped");
+        assert_eq!(
+            late.received_through(),
+            None,
+            "a dropped packet is not a received frame"
+        );
+        assert_eq!(at.len(), 1, "a first packet at the delay is taken");
+    }
+
+    /// A peer that went quiet past the timeout is gone for this session. A packet of its session that arrives
+    /// later yields no input, which would land behind the window that the survivors have run on, and
+    /// does not reset the silence.
+    #[test]
+    fn a_disconnected_peer_yields_no_input_and_does_not_reset_its_silence() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        peer.state = PeerState::Disconnected;
+        peer.silent_ticks = 700;
+        let mut replies = Vec::new();
+
+        let (inputs, events) = peer.on_message(&input_packet(0, &[1, 2]), &mut replies);
 
         assert!(
             inputs.is_empty(),
-            "nothing is handed on from a frame the ring cannot hold"
+            "a disconnected peer yields no input, got {inputs:?}"
         );
+        assert!(events.is_empty(), "and no event: {events:?}");
+        assert_eq!(peer.silent_ticks, 700, "its silence is not reset");
         assert_eq!(
             peer.received_through(),
             None,
-            "a dropped packet is not a received frame"
+            "and no frame counts as received"
+        );
+    }
+
+    /// Both ends report a differing checksum in either arrival order: when the peer's arrives before ours is published it
+    /// is kept, and compared when ours is.
+    #[test]
+    fn a_checksum_that_arrives_before_ours_is_kept_and_a_difference_is_reported() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        let mut replies = Vec::new();
+        let theirs: Message<test_game::TestInput> = Message {
+            magic: 0x1111_2222,
+            body: Body::Checksum {
+                frame: Frame::new(8),
+                checksum: 5,
+            },
+        };
+
+        let (_, at_arrival) = peer.on_message(&theirs, &mut replies);
+        let _ = peer.checksum_message(Frame::new(8), 6);
+        let (_, at_tick) = peer.tick(Frame::new(9));
+
+        assert!(at_arrival.is_empty(), "nothing to compare with yet");
+        assert_eq!(
+            at_tick,
+            vec![PeerEvent::Desync {
+                frame: Frame::new(8),
+                local: 6,
+                remote: 5
+            }],
+            "the difference is reported when ours is published"
+        );
+    }
+
+    #[test]
+    fn a_checksum_that_matches_is_not_reported_in_either_order() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut first = running_peer();
+        let mut second = running_peer();
+        let mut replies = Vec::new();
+        let theirs: Message<test_game::TestInput> = Message {
+            magic: 0x1111_2222,
+            body: Body::Checksum {
+                frame: Frame::new(8),
+                checksum: 5,
+            },
+        };
+
+        let _ = first.checksum_message(Frame::new(8), 5);
+        let (_, ours_first) = first.on_message(&theirs, &mut replies);
+        let (_, theirs_first) = second.on_message(&theirs, &mut replies);
+        let _ = second.checksum_message(Frame::new(8), 5);
+        let (_, after) = second.tick(Frame::new(9));
+
+        assert!(
+            ours_first.is_empty() && theirs_first.is_empty() && after.is_empty(),
+            "no desync"
         );
     }
 }

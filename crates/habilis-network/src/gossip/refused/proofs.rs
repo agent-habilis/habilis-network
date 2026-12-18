@@ -65,6 +65,16 @@ fn a_refused_frame_never_changes_the_roster_and_a_goodbye_of_a_known_key_ends_it
             "a dropped frame asks for the proof exactly when it is an alive beat"
         );
     }
+    if facts.class == KindClass::Data {
+        assert_eq!(
+            step,
+            Refused::Relay {
+                retain_address: false,
+                ask_proof: facts.claims_our_nickname,
+            },
+            "a data frame is relayed with the mark of a refusal and keeps no address"
+        );
+    }
     kani::cover!(step == Refused::EndSession, "a goodbye that ends a session");
     kani::cover!(
         matches!(

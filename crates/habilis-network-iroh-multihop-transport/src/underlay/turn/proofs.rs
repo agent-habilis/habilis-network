@@ -55,9 +55,9 @@ fn a_cell_is_written_only_to_an_admitted_hop_and_the_queue_is_read_only_when_non
 fn a_hop_that_loses_its_path_keeps_its_cells_and_one_that_gets_it_back_writes_them() {
     let state = any_state();
     let now: u8 = kani::any();
-    let long_enough: bool = kani::any();
+    let stuck_after: u8 = kani::any();
 
-    let lost = state.not_admitted(now, |_| long_enough);
+    let lost = state.not_admitted(now, |since| now.saturating_sub(since) >= stuck_after);
     let regained = state.admitted();
 
     if matches!(state, HopState::Admit) {

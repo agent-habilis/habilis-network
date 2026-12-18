@@ -1,6 +1,6 @@
 //! Kani proofs of the slot of a peer in the admission table, with `u8` for the handle of a task.
 
-use crate::transport::admission::{Preempted, Round, RoundState, Slot};
+use crate::transport::admission::{Preempted, Round, RoundState, Side, Slot};
 
 /// A slot with no round: nothing is held.
 fn empty() -> Slot<u8, u8> {
@@ -12,7 +12,7 @@ fn empty() -> Slot<u8, u8> {
 #[kani::proof]
 fn a_stale_release_never_drops_a_newer_round() {
     let mut slot = empty();
-    let outgoing: bool = kani::any();
+    let outgoing: Side = kani::any();
     let given_up_by_cancel: bool = kani::any();
     let first = slot.begin(outgoing);
     if given_up_by_cancel {
@@ -127,8 +127,9 @@ fn giving_up_a_round_hands_back_its_task_and_moves_the_epoch() {
 #[kani::proof]
 fn a_peers_offer_gives_up_an_offer_and_never_an_answer() {
     let mut slot = empty();
-    let outgoing: bool = kani::any();
-    let epoch = slot.begin(outgoing);
+    let side: Side = kani::any();
+    let outgoing = side == Side::Offering;
+    let epoch = slot.begin(side);
     let running: bool = kani::any();
     if running {
         assert_eq!(
@@ -179,11 +180,11 @@ fn a_peers_offer_gives_up_an_offer_and_never_an_answer() {
 fn two_ends_that_cross_offers_end_with_one_offering_and_one_answering() {
     let mut lower = empty();
     let mut higher = empty();
-    let lower_epoch = lower.begin(true);
-    let higher_epoch = higher.begin(true);
+    let lower_epoch = lower.begin(Side::Offering);
+    let higher_epoch = higher.begin(Side::Offering);
 
     let higher_gave_up = higher.preempt_offer();
-    let higher_answer_epoch = higher.begin(false);
+    let higher_answer_epoch = higher.begin(Side::Answering);
 
     assert!(
         matches!(higher_gave_up, Preempted::GivenUp(_)),
