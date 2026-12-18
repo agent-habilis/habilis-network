@@ -442,6 +442,25 @@ mod tests {
         assert!(Error::source(&plain).is_none(), "no cause to name");
     }
 
+    /// A blob of 11 bytes is too short for a nonce and says so, and one of exactly 12 has a nonce and no
+    /// ciphertext, so it fails to authenticate and says that instead.
+    #[test]
+    fn a_blob_of_the_length_of_a_nonce_has_a_nonce() {
+        let eleven = open_symmetric(&key(1), &[0u8; 11]).expect_err("too short");
+        let twelve = open_symmetric(&key(1), &[0u8; 12]).expect_err("no ciphertext");
+
+        assert_eq!(
+            eleven.to_string(),
+            "symmetric blob too short for a nonce",
+            "11 bytes"
+        );
+        assert_eq!(
+            twelve.to_string(),
+            "symmetric open failed: wrong key or tampered ciphertext",
+            "12 bytes"
+        );
+    }
+
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
     }

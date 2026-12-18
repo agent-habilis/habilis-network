@@ -75,4 +75,6 @@ exclude_re = [
     "chunk_hash.rs:\\d+:\\d+: replace \\| with \\^ in decode_hex",
     # reason: equivalent: the flag constants are distinct single bits, so `|` and `^` build the same mask (stream hash/mod.rs KNOWN_FLAGS).
     "habilis-network-stream/src/hash/mod.rs:\\d+:\\d+: replace \\| with \\^",
+    # reason: the wipe of a password on drop is not observable in safe code: the memory is gone once the value has dropped, and `unsafe` is denied; the `zeroize` crate tests the wipe itself.
+    "replace <impl Drop for Password>::drop with \\(\\)",
 ]

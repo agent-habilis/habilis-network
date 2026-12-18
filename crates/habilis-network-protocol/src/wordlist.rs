@@ -121,6 +121,22 @@ pub(super) fn random_pair() -> String {
     format!("{first}-{second}")
 }
 
+#[cfg(test)]
+mod pair {
+    use super::{WORDS, random_pair};
+
+    /// A pair is two words of the list, joined by a hyphen.
+    #[test]
+    fn a_random_pair_is_two_words_of_the_list() {
+        for _ in 0..50 {
+            let pair = random_pair();
+            let (first, second) = pair.split_once('-').expect("a hyphen between the words");
+            assert!(WORDS.contains(&first), "first word of {pair}");
+            assert!(WORDS.contains(&second), "second word of {pair}");
+        }
+    }
+}
+
 /// Holds the `TypeScript` transcription of [`WORDS`] to this one.
 ///
 /// `packages/habilis-network-api` has a copy because neither of its backends can reach
