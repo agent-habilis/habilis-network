@@ -4,6 +4,8 @@
 //! doubles (a browser) cannot read exactly. A row names a fixture, holds its text, and builds the value from fixed inputs. A row that fails
 //! prints the text it got, to paste into the fixture, with a line in `WIRE-CHANGES.md`.
 
+use habilis_network::protocol::js_int;
+
 use crate::frame::Frame;
 use crate::test_game::TestInput;
 use crate::transport::{Body, InputPacket, Message};
@@ -91,12 +93,12 @@ const MESSAGES: &[Row<Message<TestInput>>] = &[
         value: || message(Body::QualityReply { pong: 1_234_567 }),
     },
     Row {
-        file: "message-checksum-above-u64.json",
-        text: include_str!("../wire-vectors/message-checksum-above-u64.json"),
+        file: "message-checksum-at-the-bound.json",
+        text: include_str!("../wire-vectors/message-checksum-at-the-bound.json"),
         value: || {
             message(Body::Checksum {
                 frame: Frame::new(8),
-                checksum: 0x0001_0000_0000_0000_0000_0000_0000_0001,
+                checksum: js_int::MAX_SAFE_INTEGER,
             })
         },
     },
@@ -117,7 +119,7 @@ fn vector_of(body: &Body<TestInput>) -> &'static str {
         Body::InputAck { .. } => "message-input-ack-some.json",
         Body::QualityReport { .. } => "message-quality-report.json",
         Body::QualityReply { .. } => "message-quality-reply.json",
-        Body::Checksum { .. } => "message-checksum-above-u64.json",
+        Body::Checksum { .. } => "message-checksum-at-the-bound.json",
         Body::KeepAlive => "message-keep-alive.json",
     }
 }
@@ -156,6 +158,42 @@ fn every_kind_of_body_has_a_row() {
         assert!(
             MESSAGES.iter().any(|row| row.file == model),
             "{file}: the model of its kind, {model}, is a row"
+        );
+    }
+}
+
+/// A number above the largest integer that a `JavaScript` number holds is not a value of the wire, for the checksum and for the two clocks of a
+/// quality report: it is refused as it is read, and a writer cannot write it.
+#[test]
+fn a_number_past_the_bound_is_refused_on_the_wire() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let past = js_int::MAX_SAFE_INTEGER + 1;
+    let texts = [
+        format!(r#"{{"magic":1,"body":{{"Checksum":{{"frame":8,"checksum":{past}}}}}}}"#),
+        format!(
+            r#"{{"magic":1,"body":{{"QualityReport":{{"frame_advantage":0,"ping":{past}}}}}}}"#
+        ),
+        format!(r#"{{"magic":1,"body":{{"QualityReply":{{"pong":{past}}}}}}}"#),
+    ];
+    for text in &texts {
+        let read: Result<Message<TestInput>, _> = serde_json::from_str(text);
+        assert!(read.is_err(), "read: {text}");
+    }
+    let bodies = [
+        Body::Checksum {
+            frame: Frame::new(8),
+            checksum: past,
+        },
+        Body::QualityReport {
+            frame_advantage: 0,
+            ping: past,
+        },
+        Body::QualityReply { pong: past },
+    ];
+    for body in bodies {
+        assert!(
+            serde_json::to_string(&message(body)).is_err(),
+            "a writer cannot write a number past the bound"
         );
     }
 }

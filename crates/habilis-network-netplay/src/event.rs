@@ -36,8 +36,8 @@ pub enum Event<Peer> {
         /// The frame that disagreed.
         frame: Frame,
         /// Our checksum.
-        local: u128,
+        local: u64,
         /// Theirs.
-        remote: u128,
+        remote: u64,
     },
 }

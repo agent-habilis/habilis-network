@@ -14,6 +14,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use habilis_network::protocol::js_int;
+
 use crate::config::Config;
 use crate::frame::{Frame, InputStatus};
 
@@ -41,7 +43,7 @@ pub struct StateCell<S>(Arc<Mutex<CellInner<S>>>);
 struct CellInner<S> {
     frame: Frame,
     state: Option<S>,
-    checksum: Option<u128>,
+    checksum: Option<u64>,
 }
 
 impl<S> Clone for StateCell<S> {
@@ -72,6 +74,12 @@ impl<S> fmt::Debug for StateCell<S> {
     }
 }
 
+/// The low 53 bits of a checksum: the part of it that the session compares and sends.
+fn low_53_bits(checksum: u128) -> u64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = checksum.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) & js_int::MAX_SAFE_INTEGER
+}
+
 impl<S> StateCell<S> {
     /// Fulfil a [`Request::SaveState`]: store this frame's state.
     ///
@@ -80,6 +88,10 @@ impl<S> StateCell<S> {
     /// notice that two peers have diverged. Any deterministic hash of the
     /// state will do, as long as every peer computes it the same way.
     ///
+    /// Only the low 53 bits of `checksum` are kept, compared and sent: a checksum is a JSON integer on the wire, and a `JavaScript`
+    /// number holds 53 bits exactly. Two states whose checksums differ only above bit 53 are not told apart, so a hash of a wider
+    /// type should mix its bits into the low ones.
+    ///
     /// # Panics
     /// If the cell's lock is poisoned by a panic in another thread while it
     /// was held.
@@ -87,7 +99,7 @@ impl<S> StateCell<S> {
         let mut inner = self.0.lock().expect("state cell lock poisoned");
         inner.frame = frame;
         inner.state = Some(state);
-        inner.checksum = checksum;
+        inner.checksum = checksum.map(low_53_bits);
     }
 
     /// The frame this cell holds, or [`Frame::NULL`] if it is empty.
@@ -99,12 +111,12 @@ impl<S> StateCell<S> {
         self.0.lock().expect("state cell lock poisoned").frame
     }
 
-    /// The checksum stored alongside the state, if the game supplied one.
+    /// The checksum stored alongside the state, if the game supplied one: the low 53 bits of what it saved.
     ///
     /// # Panics
     /// If the cell's lock is poisoned.
     #[must_use]
-    pub fn checksum(&self) -> Option<u128> {
+    pub fn checksum(&self) -> Option<u64> {
         self.0.lock().expect("state cell lock poisoned").checksum
     }
 }
@@ -203,5 +215,40 @@ impl<T: Config> fmt::Debug for Request<T> {
                 .field("players", &inputs.len())
                 .finish_non_exhaustive(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StateCell;
+    use crate::frame::Frame;
+    use habilis_network::protocol::js_int;
+
+    /// The session compares and sends the low 53 bits of what a game saves: a checksum above them is kept to them, and two checksums that
+    /// differ only above them are one.
+    #[test]
+    fn a_saved_checksum_is_kept_to_its_low_53_bits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let cell: StateCell<u8> = StateCell::default();
+
+        cell.save(Frame::new(1), 0, Some(u128::MAX));
+        assert_eq!(
+            cell.checksum(),
+            Some(js_int::MAX_SAFE_INTEGER),
+            "all ones keep 53 ones"
+        );
+
+        cell.save(Frame::new(1), 0, Some((7_u128 << 64) | 5));
+        assert_eq!(cell.checksum(), Some(5), "the high half is not kept");
+
+        cell.save(
+            Frame::new(1),
+            0,
+            Some(u128::from(js_int::MAX_SAFE_INTEGER) + 1),
+        );
+        assert_eq!(cell.checksum(), Some(0), "bit 53 is not kept");
+
+        cell.save(Frame::new(1), 0, None);
+        assert_eq!(cell.checksum(), None, "no checksum stays none");
     }
 }

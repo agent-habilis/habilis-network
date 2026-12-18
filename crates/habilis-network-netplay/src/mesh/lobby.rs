@@ -1149,10 +1149,8 @@ mod tests {
             Some(Epoch::new(1)),
             "an epoch past the bound does not replace the match"
         );
-        assert!(
-            serde_json::from_str::<LobbyMessage>(&above).is_err(),
-            "the frame is refused as a whole"
-        );
+        let read: Result<LobbyMessage, _> = serde_json::from_str(&above);
+        assert!(read.is_err(), "the frame is refused as a whole");
         assert_eq!(
             Epoch::new(u64::MAX),
             Epoch::new(js_int::MAX_SAFE_INTEGER),
@@ -1191,12 +1189,11 @@ mod tests {
             hash.get() <= js_int::MAX_SAFE_INTEGER,
             "a derived id is within the bound"
         );
-        assert!(
-            serde_json::from_str::<SessionId>("9007199254740992").is_err(),
-            "the bound plus one is refused"
-        );
+        let past: Result<SessionId, _> = serde_json::from_str("9007199254740992");
+        assert!(past.is_err(), "the bound plus one is refused");
+        let at: Result<SessionId, _> = serde_json::from_str("9007199254740991");
         assert_eq!(
-            serde_json::from_str::<SessionId>("9007199254740991").ok(),
+            at.ok(),
             Some(SessionId::new(js_int::MAX_SAFE_INTEGER)),
             "the bound is read"
         );

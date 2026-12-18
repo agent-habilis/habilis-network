@@ -82,9 +82,9 @@ pub(crate) enum PeerEvent {
         /// The frame that disagreed.
         frame: Frame,
         /// Our checksum.
-        local: u128,
+        local: u64,
         /// Theirs.
-        remote: u128,
+        remote: u64,
     },
 }
 
@@ -122,9 +122,9 @@ pub(crate) struct PeerProtocol<T: Config> {
     remote_advantage: i32,
     time_sync: TimeSync,
     /// Checksums we have advertised, so a mismatch can be attributed.
-    local_checksums: Vec<(Frame, u128)>,
+    local_checksums: Vec<(Frame, u64)>,
     /// Checksums of the peer for frames that we had not published yet, kept until we do.
-    remote_checksums: Vec<(Frame, u128)>,
+    remote_checksums: Vec<(Frame, u64)>,
     /// Desyncs found when our own checksum came after the peer's, until the next tick reports them.
     deferred: Vec<PeerEvent>,
     /// Packets discarded for carrying a foreign session nonce, sync replies
@@ -213,7 +213,7 @@ impl<T: Config> PeerProtocol<T> {
     ///
     /// Records as well as sends: the comparison happens on whichever side
     /// receives the *other's* value, so both need their own on file.
-    pub(crate) fn checksum_message(&mut self, frame: Frame, checksum: u128) -> Message<T::Input> {
+    pub(crate) fn checksum_message(&mut self, frame: Frame, checksum: u64) -> Message<T::Input> {
         self.local_checksums.push((frame, checksum));
         // Only recent frames can still be contested.
         if self.local_checksums.len() > CHECKSUMS_KEPT {
@@ -635,7 +635,7 @@ enum Compare {
 }
 
 /// Compare our checksum of a frame, if we have published it, with the peer's.
-fn compare(ours: Option<u128>, theirs: u128) -> Compare {
+fn compare(ours: Option<u64>, theirs: u64) -> Compare {
     match ours {
         Some(value) if value == theirs => Compare::Match,
         Some(_) => Compare::Desync,
