@@ -35,3 +35,5 @@ pub use listings::Listings;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wire_vectors;
