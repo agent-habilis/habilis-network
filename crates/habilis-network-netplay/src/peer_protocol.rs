@@ -708,26 +708,6 @@ mod tests {
     use crate::transport::Message;
 
     use crate::{test_game, transport};
-    /// The JSON of an input packet with no ack yet. A change here is a wire
-    /// change: peers on the old bytes cannot play with peers on the new ones.
-    #[test]
-    fn input_packet_json_with_no_ack_frame_matches_the_golden() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let message = Message {
-            magic: 0xabcd_1234,
-            body: Body::Input(transport::InputPacket {
-                start_frame: Frame::new(5),
-                ack_frame: None,
-                inputs: vec![test_game::TestInput(7)],
-            }),
-        };
-        assert_eq!(
-            serde_json::to_string(&message).expect("a packet serializes"),
-            r#"{"magic":2882343476,"body":{"Input":{"start_frame":5,"inputs":[7]}}}"#,
-            "an input packet with no ack frame keeps its golden json"
-        );
-    }
-
     /// A packet with a `-1` ack frame. The `-1` is not a frame, so a peer
     /// refuses the packet; it does not read it as [`Frame::NULL`] and play on.
     #[test]
@@ -738,36 +718,6 @@ mod tests {
             serde_json::from_str(old);
         let error = parsed.expect_err("a negative frame is refused");
         assert!(error.to_string().contains("negative"), "{error}");
-    }
-
-    #[test]
-    fn an_ack_frame_is_on_the_wire_only_when_there_is_one() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let packet = |ack_frame| -> Message<test_game::TestInput> {
-            Message {
-                magic: 0xabcd_1234,
-                body: Body::InputAck { ack_frame },
-            }
-        };
-        let none = serde_json::to_string(&packet(None)).expect("serializes");
-        assert_eq!(
-            none, r#"{"magic":2882343476,"body":{"InputAck":{}}}"#,
-            "no ack frame is left off the wire"
-        );
-        let some = serde_json::to_string(&packet(Some(Frame::new(4)))).expect("serializes");
-        assert_eq!(
-            some, r#"{"magic":2882343476,"body":{"InputAck":{"ack_frame":4}}}"#,
-            "an ack frame is on the wire"
-        );
-        for json in [none, some] {
-            let back: Message<test_game::TestInput> =
-                serde_json::from_str(&json).expect("round trips");
-            assert_eq!(
-                serde_json::to_string(&back).expect("serializes"),
-                json,
-                "the packet with an ack frame round trips"
-            );
-        }
     }
 
     fn syncing_peer() -> PeerProtocol<TestGame> {

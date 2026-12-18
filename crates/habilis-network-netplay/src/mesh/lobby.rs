@@ -640,7 +640,11 @@ impl Lobby {
 /// Hand-rolled FNV-1a rather than `std`'s hasher, which is randomly seeded
 /// per process and would give every peer a different answer — the same
 /// portability constraint the determinism contract puts on consumers.
-fn session_id_for(players: &[AuthorKey], proposer: &AuthorKey, epoch: Epoch) -> SessionId {
+pub(crate) fn session_id_for(
+    players: &[AuthorKey],
+    proposer: &AuthorKey,
+    epoch: Epoch,
+) -> SessionId {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for byte in bytes {
@@ -681,36 +685,6 @@ mod tests {
 
     fn raw(message: &LobbyMessage) -> String {
         serde_json::to_string(message).expect("a lobby message serializes")
-    }
-
-    #[test]
-    fn start_message_json_matches_the_golden() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let message = LobbyMessage::Start {
-            epoch: Epoch::new(2),
-            session_id: SessionId::new(12_345),
-            players: vec![key(0xaa), key(0xbb)],
-        };
-        assert_eq!(
-            raw(&message),
-            concat!(
-                r#"{"Start":{"epoch":2,"session_id":12345,"players":["#,
-                r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","#,
-                r#""bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}}"#,
-            ),
-            "the start message keeps its golden json"
-        );
-    }
-
-    #[test]
-    fn session_id_matches_the_golden_for_fixed_players_and_proposer() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let players = vec![key(0xaa), key(0xbb)];
-        assert_eq!(
-            session_id_for(&players, &key(0xaa), Epoch::new(2)),
-            SessionId::new(8_136_736_511_243_102_950),
-            "the session id is pinned for fixed players and proposer"
-        );
     }
 
     /// The roster order is the handle order, and it was the order of the hex
