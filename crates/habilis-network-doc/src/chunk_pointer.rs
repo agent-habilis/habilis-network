@@ -1,6 +1,7 @@
 //! The pointer that stands for a value too large for one slice.
 
 use habilis_network_chunks::Root;
+use habilis_network_protocol::js_int;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -37,7 +38,9 @@ pub struct ChunkPointer {
 #[serde(deny_unknown_fields)]
 struct PointerWire {
     root: String,
+    #[serde(with = "js_int::bounded_u64")]
     size: u64,
+    #[serde(with = "js_int::bounded_u64")]
     units: u64,
 }
 
@@ -98,6 +101,29 @@ mod tests {
     use serde_json::json;
 
     use super::ChunkPointer;
+
+    /// A size or a count of units above the largest integer that a JS number holds is no pointer, so a peer reads the value of a pointer as a
+    /// number it can name.
+    #[test]
+    fn a_pointer_with_a_size_or_units_above_the_javascript_bound_is_no_pointer() {
+        let hex = Root::from_bytes([9; 32]).to_hex();
+        for (size, units) in [
+            (9_007_199_254_740_992_u64, 1_u64),
+            (1, 9_007_199_254_740_992),
+        ] {
+            let value = json!({"$chunks": {"root": hex, "size": size, "units": units}});
+            assert_eq!(
+                ChunkPointer::parse(&value),
+                None,
+                "a pointer of size {size} and units {units} must not parse"
+            );
+        }
+        let at_bound = json!({"$chunks": {"root": hex, "size": 9_007_199_254_740_991_u64, "units": 9_007_199_254_740_991_u64}});
+        assert!(
+            ChunkPointer::parse(&at_bound).is_some(),
+            "a pointer at the bound parses"
+        );
+    }
 
     #[test]
     fn a_pointer_round_trips_through_its_value() {
