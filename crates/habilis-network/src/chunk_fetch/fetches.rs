@@ -103,30 +103,42 @@ impl Fetches {
         self.retry_after.retain(|name, _| wanted.contains(name));
         self.refused.retain(|name, _| wanted.contains(name));
         let room = CHUNK_FETCHES_MAX.saturating_sub(self.running.len());
-        let mut byte_room_left = byte_room;
-        let mut due = Vec::new();
-        for (channel, author, pointer) in waiting {
-            let name = (channel, author, pointer);
-            let waits = self
-                .retry_after
-                .get(&name)
-                .is_some_and(|after| now < *after);
+        let blocked = |name: &Wanted| {
+            let waits = self.retry_after.get(name).is_some_and(|after| now < *after);
             let refused_for_good = self
                 .refused
-                .get(&name)
+                .get(name)
                 .is_some_and(|refusal| refusal.for_good);
-            if due.len() >= room || self.running.contains_key(&name) || waits || refused_for_good {
-                continue;
-            }
-            // A value that does not fit is not fetched now, and the next that fits is. It waits for room.
-            let size = size_of(&pointer);
-            if size <= byte_room_left {
-                byte_room_left -= size;
-                due.push((channel, author, pointer));
-            }
-        }
-        due
+            self.running.contains_key(name) || waits || refused_for_good
+        };
+        let names: Vec<Wanted> = waiting;
+        select_due(names, room, byte_room, blocked, |name| size_of(&name.2))
     }
+}
+
+/// The names to fetch now out of `waiting`, in order: at most `room` of them, none that is `blocked`, and all together
+/// no more than `byte_room` bytes. A name whose size does not fit the bytes left is passed over, and the next that fits is
+/// taken: one large value does not hold up the others.
+fn select_due<Name: Copy>(
+    waiting: impl IntoIterator<Item = Name>,
+    room: usize,
+    byte_room: u64,
+    blocked: impl Fn(&Name) -> bool,
+    size_of: impl Fn(&Name) -> u64,
+) -> Vec<Name> {
+    let mut byte_room_left = byte_room;
+    let mut due = Vec::new();
+    for name in waiting {
+        if due.len() >= room || blocked(&name) {
+            continue;
+        }
+        let size = size_of(&name);
+        if size <= byte_room_left {
+            byte_room_left -= size;
+            due.push(name);
+        }
+    }
+    due
 }
 
 /// The holders to ask for the value of `author`: the author first, then the members that this node knows, with no
@@ -1242,3 +1254,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(kani)]
+mod proofs;
