@@ -6,6 +6,7 @@
  * `unicast` once a path is proven, say).
  */
 
+import { parseSafeJson } from 'habilis-network-api'
 import type { BackendOpen, BackendSink, Opener } from 'habilis-network-api'
 
 import type { HabilisNetworkWasmModule, MeshPeerHandle } from './module.ts'
@@ -55,7 +56,13 @@ export function openWasm(module: HabilisNetworkWasmModule, optsJson: string): Op
         if (json === undefined || json === null) {
           return
         }
-        const msg = JSON.parse(json) as WireMsg
+        let msg: WireMsg
+        try {
+          msg = parseSafeJson(json) as WireMsg
+        } catch (error) {
+          sink.failed(`unreadable message frame: ${String(error)}`)
+          continue
+        }
         sink.msg({ from: msg.nick, key: msg.key, text: msg.text, directed: msg.directed })
       }
     }
@@ -70,7 +77,13 @@ export function openWasm(module: HabilisNetworkWasmModule, optsJson: string): Op
           }
           return
         }
-        const event = JSON.parse(json) as WireEvent
+        let event: WireEvent
+        try {
+          event = parseSafeJson(json) as WireEvent
+        } catch (error) {
+          sink.failed(`unreadable event frame: ${String(error)}`)
+          continue
+        }
         switch (event.kind) {
           case 'ready':
             break
