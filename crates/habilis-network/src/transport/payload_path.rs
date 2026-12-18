@@ -180,6 +180,9 @@ pub(crate) fn payload_allowed_on(
     relay_transport || gate.admits(connection)
 }
 
+/// The reason of the close of a connection whose payload path is the relay.
+pub(crate) const RELAY_REFUSED_CLOSE_REASON: &[u8] = b"relay path refused";
+
 /// The refusal every payload lane reports when the relay is lookup only and
 /// the only path is the relay. One string, so a log reader can grep for it.
 pub(crate) const RELAY_REFUSED: &str =
@@ -402,7 +405,7 @@ pub(crate) async fn refuse_unless_direct_in(
         })
         .collect();
     tracing::info!(target: LOG_TARGET, remote = %connection.remote_id(), paths = ?paths, "{RELAY_REFUSED}");
-    connection.close(close_code.into(), b"relay path refused");
+    connection.close(close_code.into(), RELAY_REFUSED_CLOSE_REASON);
     false
 }
 
