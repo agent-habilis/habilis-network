@@ -17,6 +17,7 @@ use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag};
 use crate::gossip::body_seal::BodySeal;
 use crate::gossip::dial_plan::{DialFacts, DialPlan, LinkRoom};
 use crate::gossip::event::NodeEvent;
+use crate::gossip::first_path::first_path;
 use crate::gossip::refused::{KindClass, Refused, RefusedFacts};
 use crate::lifecycle::membership_update::{self, MembershipUpdate};
 use crate::protocol::messages::{Authored, MessageBody, MessageError, Proof, Verified, WireFrame};
@@ -1381,21 +1382,19 @@ async fn answer_proof_request(
 fn return_path(state: &EventLoopState, asker: &AuthorKey) -> Option<iroh::EndpointId> {
     // The address in the roster may be the old one of an asker that moved: it counts only when a unicast can
     // start on it, as for the arrival.
-    // The rendezvous is no path to the asker (a beacon gossips as the rendezvous), and it is left out of each
-    // candidate before the choice: a cached address that is the rendezvous must not hide the arrival.
-    let not_rendezvous = |eid: &iroh::EndpointId| Some(*eid) != state.rendezvous_id;
+    // The rendezvous is no path to the asker (a beacon gossips as the rendezvous): `first_path` leaves it
+    // out of each candidate before the choice, so a cached address that is the rendezvous must not hide the
+    // arrival.
     let known: Option<iroh::EndpointId> = state
         .address_of(asker)
         .map(|address| address.id)
-        .filter(not_rendezvous)
         .filter(|eid| transport::can_unicast(*eid, state));
     // A request can come before the `PeerInfo` of its sender: then the connection that it arrived on is
     // the return path, if a unicast can start on it.
     let arrival: Option<iroh::EndpointId> = state
         .unicast_arrival
-        .filter(not_rendezvous)
         .filter(|eid| transport::can_unicast(*eid, state));
-    known.or(arrival)
+    first_path([known, arrival], state.rendezvous_id)
 }
 
 /// The pong that answers `ping`, and where it goes: the endpoint that the signer of the ping proved
@@ -1414,10 +1413,10 @@ fn pong_for(
     let answer =
         Message::new_pong(context.mesh, context.author, signer, &request.id).sign(context.identity);
     let proofs = &state.proven_endpoints;
-    let target: Option<iroh::EndpointId> = proofs
-        .trusted(&signer)
-        .or_else(|| proofs.get(&signer))
-        .filter(|eid| Some(*eid) != state.rendezvous_id);
+    let target: Option<iroh::EndpointId> = first_path(
+        [proofs.trusted(&signer), proofs.get(&signer)],
+        state.rendezvous_id,
+    );
     (answer, target)
 }
 
@@ -3442,6 +3441,40 @@ mod first_contact_tests {
                 target,
                 Some(pinger_endpoint),
                 "a ping from a roster key got no pong after its proof left the FIFO"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The rendezvous is no path to a pinger. When the roster trusts the key at the rendezvous and the proof
+    /// table holds another endpoint for it, the pong goes to that endpoint, as the answer to a proof request
+    /// does: the rendezvous is left out of each candidate before the choice.
+    #[test]
+    fn a_pong_skips_a_trusted_rendezvous_for_the_other_endpoint_the_signer_proved() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let mut state = fresh_state();
+            let pinger = Identity::generate();
+            let (rendezvous, proved) = (endpoint_id(51), endpoint_id(52));
+            state.rendezvous_id = Some(rendezvous);
+            state
+                .proven_endpoints
+                .trust(pinger.author_key(), rendezvous);
+            state.proven_endpoints.insert(
+                pinger.author_key(),
+                proved,
+                UnixSecs::from(1),
+                &HashSet::new(),
+                |_| true,
+            );
+
+            let request = Message::new_ping(&node.mesh, &nick("pinger")).sign(&pinger);
+            let (_answer, target) = pong_for(&request, &state, &node.context());
+
+            assert_eq!(
+                target,
+                Some(proved),
+                "the pong went nowhere because the trusted endpoint is the rendezvous"
             );
             node.endpoint.close().await;
         });

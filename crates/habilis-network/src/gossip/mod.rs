@@ -16,6 +16,7 @@ mod body_seal;
 mod dial_plan;
 pub(crate) mod digest_round;
 pub(crate) mod event;
+mod first_path;
 pub(crate) mod heal;
 pub(crate) mod lan;
 mod merge_ctx;
