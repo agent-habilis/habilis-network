@@ -17,6 +17,8 @@ mod node;
 mod produce;
 mod read;
 #[cfg(test)]
+mod row;
+#[cfg(test)]
 mod wire_vectors;
 
 pub use error::{HashError, StreamError};

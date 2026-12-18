@@ -119,64 +119,6 @@ mod tests {
         );
     }
 
-    /// The text of a ticket. A change here is a wire change: tokens of this shape exist outside the code. The file has
-    /// no final newline, so it is the token.
-    const GOLDEN: &str = include_str!("../../wire-vectors/blob-ticket.txt");
-
-    #[test]
-    fn encode_matches_the_golden_string() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            sample(false).encode(),
-            GOLDEN,
-            "the encoding matches the golden string"
-        );
-    }
-
-    #[test]
-    fn decode_of_the_golden_string_gives_the_same_fields() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let BlobTicket {
-            address,
-            secret,
-            sha256,
-            size,
-            lookups,
-            password,
-            relay_transport,
-        } = BlobTicket::decode(GOLDEN).expect("decode");
-        let expected = sample(false);
-        assert_eq!(
-            address, expected.address,
-            "the decoded address matches the golden address"
-        );
-        assert_eq!(
-            secret.as_bytes(),
-            expected.secret.as_bytes(),
-            "the decoded secret matches the golden secret"
-        );
-        assert_eq!(
-            sha256, expected.sha256,
-            "the decoded hash matches the golden hash"
-        );
-        assert_eq!(
-            size, expected.size,
-            "the decoded size matches the golden size"
-        );
-        assert_eq!(
-            lookups, expected.lookups,
-            "the decoded lookups match the golden lookups"
-        );
-        assert_eq!(
-            password, expected.password,
-            "the decoded password flag matches the golden flag"
-        );
-        assert_eq!(
-            relay_transport, expected.relay_transport,
-            "the decoded relay transport matches the golden flag"
-        );
-    }
-
     #[test]
     fn password_flag_round_trips() {
         let _guard = ::habilis_network_test_tracing::init();

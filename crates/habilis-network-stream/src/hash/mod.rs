@@ -41,6 +41,9 @@ pub const ID_LEN: usize = 16;
 pub const SECRET_LEN: usize = 32;
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     use habilis_network::iroh::{EndpointAddr, SecretKey, TransportAddr};
 
@@ -91,30 +94,6 @@ mod tests {
         }
     }
 
-    /// The text of a hash. A change here is a wire change: tokens of this shape exist outside the code. The file has no
-    /// final newline, so it is the token.
-    const GOLDEN: &str = include_str!("../../wire-vectors/stream-hash.txt");
-
-    #[test]
-    fn encode_matches_the_golden_string() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            sample(policy(true, true, true)).encode(),
-            GOLDEN,
-            "the encoding matches the golden string"
-        );
-    }
-
-    #[test]
-    fn decode_of_the_golden_string_gives_the_same_fields() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            StreamHash::decode(GOLDEN).expect("decodes"),
-            sample(policy(true, true, true)),
-            "the golden string decodes to the same fields"
-        );
-    }
-
     // `unsafe_code` is denied, so a test cannot read the freed bytes: it pins the
     // type of the field instead. A `Zeroizing` buffer wipes on drop.
     #[test]
@@ -132,19 +111,6 @@ mod tests {
             secret.as_bytes(),
             &[4; SECRET_LEN],
             "from_zeroizing keeps the secret bytes"
-        );
-    }
-
-    #[test]
-    fn header_bytes_are_the_id_then_the_secret() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let fixture = include_str!("../../wire-vectors/stream-open-header.hex").trim_end();
-        let header = sample(TransportPolicy::default()).header_bytes();
-        let hex: Vec<String> = header.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(
-            hex.concat(),
-            fixture,
-            "the header differs from wire-vectors/stream-open-header.hex"
         );
     }
 

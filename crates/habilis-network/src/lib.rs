@@ -85,6 +85,8 @@ pub(crate) use habilis_network_protocol::{invite, resolver};
 
 pub(crate) use habilis_network_protocol::reassembly;
 
+#[cfg(test)]
+mod row;
 pub(crate) mod transport;
 
 /// Shared unit-test fixtures. `#[cfg(test)]` so it costs a normal build
