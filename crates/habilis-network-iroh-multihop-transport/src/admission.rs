@@ -3,7 +3,8 @@
 /// What the topology does with a vector that its origin signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Admission {
-    /// The wall clock and the `seq` are more than the max age apart, whichever is ahead: refused, and the skew is reported.
+    /// The wall clock is more than the max age past the `seq`, or the `seq` is more than the clock-ahead bound past the
+    /// wall clock: refused, and the skew is reported.
     Skewed,
     /// The origin was removed with this `seq` or a higher one, inside the max age: refused.
     Gone,
@@ -26,10 +27,21 @@ pub(crate) struct Standing {
     pub(crate) gone_seq: Option<u64>,
 }
 
+/// How far the `seq` of a vector may be from the wall clock, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// How far the wall clock may be past the `seq`.
+    pub(crate) max_age_ms: u128,
+    /// How far the `seq` may be past the wall clock: the clock of its origin running fast.
+    pub(crate) max_ahead_ms: u128,
+}
+
 impl Admission {
-    /// The admission of a vector with `seq`, when the wall clock is `skew_ms` apart from it, against `held`.
-    pub(crate) fn of(seq: u64, skew_ms: u64, max_age_ms: u128, held: Standing) -> Self {
-        if u128::from(skew_ms) > max_age_ms {
+    /// The admission of a vector with `seq`, when the wall clock reads `wall_ms`, against `held`.
+    pub(crate) fn of(seq: u64, wall_ms: u64, limits: Limits, held: Standing) -> Self {
+        let behind = u128::from(wall_ms.saturating_sub(seq));
+        let ahead = u128::from(seq.saturating_sub(wall_ms));
+        if behind > limits.max_age_ms || ahead > limits.max_ahead_ms {
             Self::Skewed
         } else if held.gone_seq.is_some_and(|gone| seq <= gone) {
             Self::Gone
@@ -50,7 +62,12 @@ impl Admission {
 
 #[cfg(test)]
 mod tests {
-    use super::{Admission, Standing};
+    use super::{Admission, Limits, Standing};
+
+    const LIMITS: Limits = Limits {
+        max_age_ms: 45_000,
+        max_ahead_ms: 600_000,
+    };
 
     const NONE: Standing = Standing {
         seq: None,
@@ -62,7 +79,7 @@ mod tests {
     fn a_first_vector_is_a_change() {
         let _guard = ::habilis_network_test_tracing::init();
         assert_eq!(
-            Admission::of(5, 0, 45_000, NONE),
+            Admission::of(5, 5, LIMITS, NONE),
             Admission::Change,
             "new origin"
         );
@@ -77,7 +94,7 @@ mod tests {
             gone_seq: None,
         };
         assert_eq!(
-            Admission::of(5, 0, 45_000, held),
+            Admission::of(5, 5, LIMITS, held),
             Admission::Renewal,
             "same links"
         );
@@ -91,12 +108,12 @@ mod tests {
             ..NONE
         };
         assert_eq!(
-            Admission::of(5, 0, 45_000, held),
+            Admission::of(5, 5, LIMITS, held),
             Admission::Gone,
             "the same seq"
         );
         assert_eq!(
-            Admission::of(6, 0, 45_000, held),
+            Admission::of(6, 6, LIMITS, held),
             Admission::Change,
             "a newer seq"
         );

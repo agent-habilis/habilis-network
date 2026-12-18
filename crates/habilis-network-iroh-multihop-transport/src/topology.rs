@@ -14,7 +14,7 @@ use iroh_base::Signature;
 use n0_future::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
-use crate::admission::Admission;
+use crate::admission::{Admission, Limits};
 use crate::app_id::{AppId, UnderlayId};
 use crate::graph::{Graph, Link};
 use crate::hop_budget::HopBudget;
@@ -24,6 +24,12 @@ use crate::next_hop::NextHop;
 use crate::origin_state::{Expiry, OriginState, Sequenced};
 /// How long a vector stays without a newer one, unless the handle says otherwise.
 pub(crate) const DEFAULT_VECTOR_MAX_AGE: Duration = Duration::from_secs(45);
+
+/// How far ahead of our wall clock the `seq` of a vector may be: the clock of its origin runs fast. A node with a
+/// fast clock still routes, so the bound is wide (a clock that is minutes off is common, one that is hours off is
+/// broken). It also bounds the memory of a removed origin, which is kept until the wall clock passes its `seq` by
+/// the max age: at most this bound and the max age after the removal, per origin.
+pub(crate) const MAX_CLOCK_AHEAD: Duration = Duration::from_mins(10);
 
 /// Milliseconds since the Unix epoch: what a vector's `seq` counts.
 pub(crate) fn wall_clock_ms() -> u64 {
@@ -42,7 +48,7 @@ const LINK_VECTOR_DOMAIN: &[u8] = b"habilis-network-iroh-multihop-transport link
 /// multihop underlay — the gossiped payload. `seq` orders successive vectors
 /// from the same `origin`; it is the origin's wall-clock time in milliseconds,
 /// so a restart does not start again at 1 and lose to the vectors it sent
-/// before, and a vector more than the max age behind the wall clock or ahead of it is refused.
+/// before, and a vector more than the max age behind the wall clock, or more than the clock-ahead bound ahead of it, is refused.
 ///
 /// Signed by the origin's own key. The `origin` field is the verifying key, so
 /// the proof needs nothing else: a node cannot advertise an underlay address, or
@@ -178,7 +184,7 @@ impl Topology {
     /// removed origin is remembered. It trades two things: a short age drops a
     /// peer that only missed a tick or two under load, and a long one keeps the
     /// routes of a crashed peer. A peer's clock more than `max_age` behind ours
-    /// or ahead of it has its vectors refused.
+    /// has its vectors refused, and one more than `MAX_CLOCK_AHEAD` (ten minutes) ahead of it too.
     #[must_use]
     pub fn with_max_age(max_age: Duration) -> Self {
         Self {
@@ -227,17 +233,21 @@ impl Topology {
             return false;
         }
         let skew_ms = wall_ms.abs_diff(vector.seq);
+        let limits = Limits {
+            max_age_ms: self.max_age.as_millis(),
+            max_ahead_ms: MAX_CLOCK_AHEAD.as_millis(),
+        };
         let standing = OriginState::standing(self.origins.get(&vector.origin), |held| {
             held.underlay == vector.underlay && held.links == vector.links
         });
-        let admission = Admission::of(vector.seq, skew_ms, self.max_age.as_millis(), standing);
+        let admission = Admission::of(vector.seq, wall_ms, limits, standing);
         if admission == Admission::Skewed && self.should_report_skew(now) {
             tracing::warn!(
                 origin = %vector.origin.fmt_short(),
                 skew_secs = skew_ms / 1000,
                 max_age_secs = self.max_age.as_secs(),
-                "link-state refused: the sender's clock is behind ours or ahead of it by \
-                 more than the max age, so it is no hop and no destination until the \
+                "link-state refused: the sender's clock is behind ours by more than the max \
+                 age or ahead of ours by more than the clock-ahead bound, so it is no hop and no destination until the \
                  clocks agree"
             );
         }
@@ -747,23 +757,47 @@ mod tests {
     }
 
     #[test]
-    fn a_vector_more_than_the_max_age_ahead_of_our_clock_is_refused() {
+    fn a_vector_more_than_the_clock_ahead_bound_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
         ::habilis_network_test_tracing::expect_warn(
             "habilis_network_iroh_multihop_transport::topology",
-            "or ahead of it by more than the max age",
+            "ahead of ours by more than the clock-ahead bound",
         );
         let (na, nb) = (eid(1), eid(2));
         let mut store = Topology::default();
-        let wall = 100_000;
+        let wall = 1_000_000;
         assert!(
-            store.ingest_at(vector(na, wall + 45_000, &[(nb, 1)]), Instant::now(), wall),
-            "a vector exactly the max age ahead is inside it"
+            store.ingest_at(vector(na, wall + 600_000, &[(nb, 1)]), Instant::now(), wall),
+            "a vector exactly the bound ahead is inside it"
         );
         assert!(
-            !store.ingest_at(vector(nb, wall + 46_000, &[(na, 1)]), Instant::now(), wall),
-            "a vector 46 s ahead of our clock is refused: its removal could not be remembered for long enough"
+            !store.ingest_at(vector(nb, wall + 660_000, &[(na, 1)]), Instant::now(), wall),
+            "a vector 11 min ahead of our clock is refused"
         );
+    }
+
+    #[test]
+    fn a_peer_five_minutes_fast_keeps_routing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb) = (eid(1), eid(2));
+        let start = Instant::now();
+        let mut store = Topology::default();
+        let wall = 1_000_000;
+        let fast = |offset: u64| vector(nb, wall + 300_000 + offset, &[(na, 1)]);
+        assert!(
+            store.ingest_at(fast(0), start, wall),
+            "a vector from a clock 5 min fast is taken"
+        );
+        assert!(
+            store.ingest_at(fast(15_000), start + secs(15), wall + 15_000),
+            "its next vector is taken too"
+        );
+        assert_eq!(
+            store.expire_older_than(start + secs(30), wall + 30_000),
+            0,
+            "a peer that keeps sending is not expired"
+        );
+        assert_eq!(store.view(na).edges.len(), 1, "its link is routed");
     }
 
     /// The clock of a peer that runs ahead of ours stamps its last vector with a `seq` that the wall clock has not

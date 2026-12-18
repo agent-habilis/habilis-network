@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::admission::Admission;
+use crate::admission::{Admission, Limits};
 use crate::origin_state::{Expiry, OriginState};
 
 /// A state of the proof: the vector is its `seq`, and the arrival of a vector is a count of ticks.
@@ -30,6 +30,10 @@ fn a_vector_of_a_removed_origin_is_never_taken_again_after_its_memory_is_forgott
     let wall_ms = millis();
     let seq = millis();
     kani::assume(seq <= held_seq);
+    let limits = Limits {
+        max_age_ms: u128::from(max_age_ms),
+        max_ahead_ms: u128::from(millis()),
+    };
 
     let expiry = gone.expiry(Duration::ZERO, wall_ms, Duration::from_millis(max_age_ms));
 
@@ -38,7 +42,7 @@ fn a_vector_of_a_removed_origin_is_never_taken_again_after_its_memory_is_forgott
     } else {
         State::standing(Some(&gone), |_| false)
     };
-    let admission = Admission::of(seq, wall_ms.abs_diff(seq), u128::from(max_age_ms), standing);
+    let admission = Admission::of(seq, wall_ms, limits, standing);
     assert!(
         !admission.is_taken(),
         "a vector at or below the removed seq is refused, whether the memory is kept or forgotten"
@@ -111,4 +115,37 @@ fn only_a_held_origin_is_removed_and_only_a_stale_vector_expires() {
         !is_held && expiry == Expiry::Forget,
         "a memory that is forgotten"
     );
+}
+
+/// The memory of a removed origin is bounded: a vector that was taken has a `seq` at most the clock-ahead bound
+/// past the wall clock of that moment, so the memory of its removal is forgotten once the wall clock is the
+/// bound and the max age past that moment, and no origin pins it for longer.
+#[kani::proof]
+fn the_memory_of_a_removed_origin_is_forgotten_within_the_ahead_bound_and_the_max_age() {
+    let seq = millis();
+    let wall_then = millis();
+    let max_age_ms = millis();
+    let max_ahead_ms = millis();
+    let wall_now = kani::any_where(|wall: &u64| *wall < 1 << 12);
+    let limits = Limits {
+        max_age_ms: u128::from(max_age_ms),
+        max_ahead_ms: u128::from(max_ahead_ms),
+    };
+    let none = State::standing(None, |_| false);
+    kani::assume(Admission::of(seq, wall_then, limits, none).is_taken());
+    let held: State = OriginState::Held {
+        vector: seq,
+        received: kani::any(),
+    };
+    let gone = held.removed().expect("a held origin is removed");
+    kani::assume(wall_now > wall_then + max_ahead_ms + max_age_ms);
+
+    let expiry = gone.expiry(Duration::ZERO, wall_now, Duration::from_millis(max_age_ms));
+
+    assert_eq!(
+        expiry,
+        Expiry::Forget,
+        "the memory of a removal is forgotten once the clock is the ahead bound and the max age past the moment the vector was taken"
+    );
+    kani::cover!(seq > wall_then, "an origin whose clock runs ahead");
 }

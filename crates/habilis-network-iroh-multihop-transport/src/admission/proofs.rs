@@ -1,6 +1,6 @@
 //! Kani proofs of the admission of a link vector, for every `seq`, age and held state.
 
-use crate::admission::{Admission, Standing};
+use crate::admission::{Admission, Limits, Standing};
 
 /// A symbolic held state.
 fn any_held() -> Standing {
@@ -15,18 +15,22 @@ fn any_held() -> Standing {
     }
 }
 
-/// A vector is taken exactly when it is inside the max age, above the tombstone of its origin, and above
+/// A vector is taken exactly when it is inside the max age and the clock-ahead bound, above the tombstone of its origin, and above
 /// the vector held: last writer wins by `seq`, and a removed origin cannot come back with an old vector.
 #[kani::proof]
 fn a_vector_is_taken_only_when_fresh_above_the_tombstone_and_newer_than_the_held() {
     let seq: u64 = kani::any();
-    let skew_ms: u64 = kani::any();
-    let max_age_ms: u128 = kani::any();
+    let wall_ms: u64 = kani::any();
+    let limits = Limits {
+        max_age_ms: kani::any(),
+        max_ahead_ms: kani::any(),
+    };
     let held = any_held();
 
-    let admission = Admission::of(seq, skew_ms, max_age_ms, held);
+    let admission = Admission::of(seq, wall_ms, limits, held);
 
-    let fresh = u128::from(skew_ms) <= max_age_ms;
+    let fresh = u128::from(wall_ms.saturating_sub(seq)) <= limits.max_age_ms
+        && u128::from(seq.saturating_sub(wall_ms)) <= limits.max_ahead_ms;
     let above_tombstone = held.gone_seq.is_none_or(|gone| seq > gone);
     let newer = held.seq.is_none_or(|known| seq > known);
     assert_eq!(
@@ -49,11 +53,14 @@ fn a_vector_is_taken_only_when_fresh_above_the_tombstone_and_newer_than_the_held
 #[kani::proof]
 fn only_a_different_or_first_vector_changes_the_routes() {
     let seq: u64 = kani::any();
-    let skew_ms: u64 = kani::any();
-    let max_age_ms: u128 = kani::any();
+    let wall_ms: u64 = kani::any();
+    let limits = Limits {
+        max_age_ms: kani::any(),
+        max_ahead_ms: kani::any(),
+    };
     let held = any_held();
 
-    let admission = Admission::of(seq, skew_ms, max_age_ms, held);
+    let admission = Admission::of(seq, wall_ms, limits, held);
 
     if admission == Admission::Change {
         assert!(
