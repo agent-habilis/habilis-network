@@ -676,12 +676,41 @@ pub async fn setup_mesh(
     params: SetupParams,
 ) -> Result<EventLoopConfig, SetupError> {
     check_max_connections(params.max_connections)?;
+    #[cfg(feature = "host")]
+    refuse_twin(&kind, params.runtime_base.as_deref(), &params.author).await?;
     // `Box::pin` keeps the assembly future off the frame of every caller that awaits it, so those
     // callers stay under clippy's `large_futures` threshold. The size depends on the target, so
     // boxing the one await is more robust than shaving fields.
     Box::pin(setup_mesh_inner(kind, params))
         .await
         .map_err(SetupError::internal)
+}
+
+/// Refuses a start of a nickname on a mesh while a daemon of that pair answers on its control socket in the runtime
+/// base. It runs before the start writes a file: the member key lock, the daemon lock and the socket come after. The
+/// daemon lock keeps two starts apart while its file lives, and a cleaner of old temp files can delete that file under
+/// a live daemon; the socket stays. A new mesh has a random id, so no daemon serves it yet.
+#[cfg(feature = "host")]
+async fn refuse_twin(
+    kind: &SetupKind,
+    runtime_base: Option<&Path>,
+    author: &Nickname,
+) -> Result<(), SetupError> {
+    use crate::transport::ipc;
+    let (Some(base), SetupKind::Join { mesh, .. } | SetupKind::Topic { mesh, .. }) =
+        (runtime_base, kind)
+    else {
+        return Ok(());
+    };
+    let id =
+        MeshId::try_new(&mesh.to_string()).expect("Mesh::to_string always produces a valid MeshId");
+    if ipc::daemon_answers(base, &id, author).await {
+        return Err(SetupError::DaemonRuns {
+            mesh: id,
+            nickname: author.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// The mesh config the setup runs with. Create mints it from the caller's choices; join decodes
@@ -4772,6 +4801,119 @@ mod tests {
             assert!(!underlay.is_closed(), "the caller's underlay stays open");
             underlay.close().await;
             endpoint.close().await;
+        });
+    }
+
+    // A cleaner of old temp files deletes the lock file of a live daemon and leaves its socket. A second start of
+    // its nickname on the mesh then takes a new lock, and its bind removes the socket of the live daemon. The start
+    // must see the socket that answers, and refuse before it writes a file.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_is_refused_with_no_new_file_while_a_daemon_of_its_nickname_answers_on_the_socket() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Seed};
+            use crate::transport::ipc;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::net::UnixStream;
+            let base = TempDir::new("twin-socket");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let name = MeshName::try_new("chat").expect("a name");
+            let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+            let mesh = Mesh::try_new(Seed::new([7u8; 32]), name, config).expect("a mesh");
+            let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+            let author = Nickname::try_new("twin").expect("a nickname");
+            // The live daemon: its socket, bound as a run binds it. Its lock file is gone.
+            let _live =
+                ipc::bind(base.path(), &id, &author).expect("the socket of the live daemon");
+            let socket = ipc::socket_path(base.path(), &id, &author);
+            let state = base.path().join("second.json");
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base)
+                .state_file(state.clone());
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let refused = matches!(started, Ok(Err(super::SetupError::DaemonRuns { .. })));
+            let key_lock_made = state.with_extension("key.lock").exists();
+            let locks_made = base.path().join("locks").exists();
+            let still_answers = UnixStream::connect(&socket).is_ok();
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert!(
+                refused,
+                "a start while the daemon answers on its socket was not refused"
+            );
+            assert!(
+                !key_lock_made,
+                "a refused start made the lock file of its member key"
+            );
+            assert!(!locks_made, "a refused start made the locks folder");
+            assert!(
+                still_answers,
+                "the socket of the live daemon stopped answering"
+            );
+        });
+    }
+
+    // A daemon that crashed leaves its socket file, and nothing listens on it. A restart must go on: only a socket
+    // that answers is a live daemon.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_goes_on_past_a_socket_file_that_no_daemon_listens_on() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Seed};
+            use crate::transport::ipc;
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::net::UnixListener;
+            let base = TempDir::new("stale-socket");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let name = MeshName::try_new("chat").expect("a name");
+            let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+            let mesh = Mesh::try_new(Seed::new([8u8; 32]), name, config).expect("a mesh");
+            let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+            let author = Nickname::try_new("crashed").expect("a nickname");
+            util::ensure_mesh_runtime_dir(base.path(), id.as_str()).expect("the mesh folder");
+            let socket = ipc::socket_path(base.path(), &id, &author);
+            drop(UnixListener::bind(&socket).expect("a socket of a daemon that crashed"));
+            assert!(
+                Path::new(&socket).exists(),
+                "the premise: the socket file stays"
+            );
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base);
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let outcome: String = match &started {
+                Ok(Ok(_)) => "set up".to_owned(),
+                Ok(Err(error)) => format!("refused: {error}"),
+                Err(_) => "timed out".to_owned(),
+            };
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert_eq!(
+                outcome, "set up",
+                "a socket file with no daemon stopped a restart"
+            );
         });
     }
 

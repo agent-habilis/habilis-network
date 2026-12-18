@@ -1,7 +1,7 @@
 mod addressed;
 pub use addressed::Addressed;
 mod client;
-pub use client::{active_socket_paths, send, send_to_path};
+pub use client::{active_socket_paths, daemon_answers, send, send_to_path};
 mod ipc_error;
 pub use ipc_error::IpcError;
 mod json_reply;

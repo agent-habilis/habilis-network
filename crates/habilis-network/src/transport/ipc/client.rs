@@ -5,7 +5,7 @@ use super::ipc_error::IpcError;
 use super::listener;
 use super::no_daemon::NoDaemon;
 use super::unsafe_runtime_base::UnsafeRuntimeBase;
-use crate::protocol::Nickname;
+use crate::protocol::{MeshId, Nickname};
 use crate::util::consts::MAX_IPC_RESPONSE_BYTES;
 use interprocess::local_socket::tokio::Stream;
 
@@ -71,6 +71,40 @@ where
     round_trip(stream, command)
         .await
         .map_err(IpcError::internal)
+}
+
+/// Whether a daemon of `nickname` on `mesh` answers on its control socket under `base`. A connect that succeeds is a
+/// live daemon, whatever its lock file shows: a cleaner of old temp files can delete the lock file of a live daemon,
+/// and it leaves the socket. A socket file that no daemon listens on refuses the connect. Nothing is sent, and no
+/// file is made. A base that is absent, or that [`send`] would refuse, has no daemon that this process may reach.
+///
+/// # Examples
+///
+/// A start asks it before it writes a file, and a client asks it to tell a lost room from a daemon that is gone. The
+/// doc test compiles it but does not run it.
+///
+/// ```no_run
+/// use std::path::Path;
+///
+/// use habilis_network::protocol::{MeshId, Nickname};
+/// use habilis_network::runtime::ipc::daemon_answers;
+///
+/// # async fn demo(base: &Path, mesh: &MeshId, nickname: &Nickname) {
+/// if daemon_answers(base, mesh, nickname).await {
+///     // A live daemon serves this nickname on the mesh: use it, and start no twin.
+/// }
+/// # }
+/// ```
+pub async fn daemon_answers(base: &path::Path, mesh: &MeshId, nickname: &Nickname) -> bool {
+    use interprocess::local_socket::traits::tokio::Stream as _;
+    if !matches!(check_base(base), Ok(BaseState::Private)) {
+        return false;
+    }
+    let path = listener::socket_path(base, mesh, nickname);
+    let Ok(name) = listener::to_name(&path) else {
+        return false;
+    };
+    Stream::connect(name).await.is_ok()
 }
 
 /// Client-side: send an IPC command to a specific socket path. `doctor` uses

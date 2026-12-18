@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::invite::InviteError;
-use crate::protocol::UnlockError;
+use crate::protocol::{MeshId, Nickname, UnlockError};
 use crate::resolver::ResolveError;
 use crate::util::tuning;
 use habilis_network_protocol::ConfigError;
@@ -53,6 +53,15 @@ pub enum SetupError {
         /// The lowest cap that the engine accepts.
         minimum: usize,
     },
+    /// A daemon of this nickname on the mesh answers on its control socket in the runtime base, so the start
+    /// would be its twin. The start wrote no file. The lock file of the daemon can be gone, because a cleaner of old
+    /// temp files deletes it: the socket that answers is the proof that the daemon lives.
+    DaemonRuns {
+        /// The mesh of the live daemon.
+        mesh: MeshId,
+        /// The nickname of the live daemon.
+        nickname: Nickname,
+    },
     /// A cause no caller acts on. The text and the chain are the cause's own.
     Internal(Box<dyn Error + Send + Sync>),
 }
@@ -84,6 +93,10 @@ impl fmt::Display for SetupError {
                 "max connections is {value}: the lowest value is {minimum} (the default is {})",
                 tuning::MAX_CONNECTIONS
             ),
+            Self::DaemonRuns { mesh, nickname } => write!(
+                formatter,
+                "a daemon of {nickname} on mesh {mesh} runs and answers on its control socket: use it, or leave it before a new start"
+            ),
             Self::Internal(error) => fmt::Display::fmt(error.as_ref(), formatter),
         }
     }
@@ -103,7 +116,8 @@ impl Error for SetupError {
             | Self::InviteNoPassword
             | Self::MeshAndTopic
             | Self::EmptyTopic
-            | Self::MaxConnectionsBelowMinimum { .. } => return None,
+            | Self::MaxConnectionsBelowMinimum { .. }
+            | Self::DaemonRuns { .. } => return None,
         };
         inner.source()
     }
