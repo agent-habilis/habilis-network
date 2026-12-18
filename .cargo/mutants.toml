@@ -69,4 +69,6 @@ exclude_re = [
     "replace configured_base -> Option<PathBuf> with",
     # reason: log_config holds a process-global OnceLock that other tests of the same binary may set first; it is asserted by doctests, which cargo-mutants does not run.
     "replace log_raw -> bool with",
+    # reason: equivalent: the high and the low nibble of a hex byte share no bit, so `|` and `^` give the same byte.
+    "replace \\| with \\^ in (decode_lower_hex_bytes|parse_hex)",
 ]
