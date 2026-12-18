@@ -15,12 +15,52 @@ use iroh::EndpointId;
 pub(super) const REFUSAL_RETRY: Duration = Duration::from_secs(1);
 
 /// What one tick does with the sessions of the underlay.
-#[derive(Debug, Default, PartialEq, Eq, Clone)]
-pub(crate) struct Plan {
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Plan<Peer = EndpointId> {
     /// Underlay ids to offer a session to.
-    pub(crate) dial: Vec<EndpointId>,
+    pub(crate) dial: Vec<Peer>,
     /// Underlay ids whose session is no longer wanted.
-    pub(crate) detach: Vec<EndpointId>,
+    pub(crate) detach: Vec<Peer>,
+}
+
+impl<Peer> Default for Plan<Peer> {
+    fn default() -> Self {
+        Self {
+            dial: Vec::new(),
+            detach: Vec::new(),
+        }
+    }
+}
+
+/// What the underlay wants of the session to one neighbor. One rule decides it, so that a neighbor that is dialed is
+/// kept: the plan dials the wanted and detaches the sessions that are not kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnderlayWant {
+    /// The neighbor needs a session: it is offered one, and the session stays.
+    Dial,
+    /// The neighbor does not need a session, and one that exists stays: the application path is not read for the
+    /// moment, or it is on another rung.
+    Keep,
+    /// The underlay reaches the neighbor over IP: a session that exists is detached.
+    Drop,
+}
+
+impl UnderlayWant {
+    /// The want for a neighbor whose application path is `kind` and whose underlay address has an IP entry or not
+    /// (`address_has_ip`), at a node with or without `udp`.
+    pub(crate) fn of(
+        kind: Option<PathKind>,
+        address_has_ip: bool,
+        local_udp: UdpTransport,
+    ) -> Self {
+        if local_udp == UdpTransport::Absent || kind == Some(PathKind::WebRtc) || !address_has_ip {
+            Self::Dial
+        } else if kind == Some(PathKind::Ip) {
+            Self::Drop
+        } else {
+            Self::Keep
+        }
+    }
 }
 
 /// Decide the sessions of the underlay. `room` is how many new offers the table of sessions admits
@@ -33,15 +73,15 @@ pub(crate) struct Plan {
 /// or when the pair climbed to IP: an application path that is not read for the
 /// moment (an idle connection of the pool closed, say) does not end it, since the
 /// session carries the edge of a route that other members use.
-pub(crate) fn plan(
-    local: EndpointId,
-    wanted: &[EndpointId],
-    kept: &[EndpointId],
-    held: &[EndpointId],
+pub(crate) fn plan<Peer: Ord + Copy>(
+    local: Peer,
+    wanted: &[Peer],
+    kept: &[Peer],
+    held: &[Peer],
     room: usize,
-) -> Plan {
+) -> Plan<Peer> {
     let fresh = wanted.iter().copied();
-    let mut dial: Vec<EndpointId> = fresh
+    let mut dial: Vec<Peer> = fresh
         .filter(|peer| local < *peer && !held.contains(peer))
         .collect();
     // Sorted, so that a cap that bites picks the same peers on each run, and without a repeat, so that a
@@ -50,34 +90,29 @@ pub(crate) fn plan(
     dial.dedup();
     dial.truncate(room);
     let unkept = held.iter().copied();
-    let detach: Vec<EndpointId> = unkept.filter(|peer| !kept.contains(peer)).collect();
+    let detach: Vec<Peer> = unkept.filter(|peer| !kept.contains(peer)).collect();
     Plan { dial, detach }
 }
 
-/// The neighbors that need a session on the underlay: those whose application
-/// path is `WebRTC`. `neighbors` pairs each gossip neighbor with its underlay
-/// address, and `kind_of` gives the selected path of the application pair.
-/// A neighbor that left the list, or whose path climbed to IP, is not wanted, so
-/// `plan` detaches its session.
+/// The neighbors that need a session on the underlay: those that [`UnderlayWant::of`] says to dial. `neighbors`
+/// pairs each gossip neighbor with its underlay address, and `kind_of` gives the selected path of the application
+/// pair. A neighbor that left the list, or whose path climbed to IP, is not wanted, so `plan` detaches its session.
 ///
-/// A node without `udp` has an underlay with no IP socket, so no neighbor reaches it over IP
-/// and the session is the only path of the underlay to every neighbor, whatever the
-/// application path is. The same holds from the other side: a neighbor whose underlay address
-/// has no IP entry (a node without `udp`, read from its signed link vector) is wanted, since
-/// it can only be reached by a session. [`plan`] dials only from the lower id, so each end
-/// has to want the pair for the lower one to offer.
+/// A node without `udp` has an underlay with no IP socket, so no neighbor reaches it over IP and the session is the
+/// only path of the underlay to every neighbor, whatever the application path is. The same holds from the other
+/// side: a neighbor whose underlay address has no IP entry (a node without `udp`, read from its signed link vector)
+/// is wanted, since it can only be reached by a session. [`plan`] dials only from the lower id, so each end has to
+/// want the pair for the lower one to offer.
 pub(super) fn wanted_underlays(
     neighbors: &[(EndpointId, iroh::EndpointAddr)],
     local_has_udp: UdpTransport,
     kind_of: impl Fn(EndpointId) -> Option<PathKind>,
 ) -> Vec<&iroh::EndpointAddr> {
-    if local_has_udp == UdpTransport::Absent {
-        return neighbors.iter().map(|(_, address)| address).collect();
-    }
     neighbors
         .iter()
         .filter(|(member, address)| {
-            kind_of(*member) == Some(PathKind::WebRtc) || address.ip_addrs().next().is_none()
+            let has_ip = address.ip_addrs().next().is_some();
+            UnderlayWant::of(kind_of(*member), has_ip, local_has_udp) == UnderlayWant::Dial
         })
         .map(|(_, address)| address)
         .collect()
@@ -95,15 +130,19 @@ pub(super) fn undenied(
         .collect()
 }
 
-/// The neighbors whose session stays: all of them except those whose application
-/// path is on IP, where the underlay reaches the neighbor over IP already.
+/// The neighbors whose session stays: every neighbor that is wanted, and every one whose application path is not on
+/// IP, where the underlay reaches the neighbor over IP already.
 pub(super) fn kept_underlays(
     neighbors: &[(EndpointId, iroh::EndpointAddr)],
+    local_has_udp: UdpTransport,
     kind_of: impl Fn(EndpointId) -> Option<PathKind>,
 ) -> Vec<EndpointId> {
     neighbors
         .iter()
-        .filter(|(member, _)| kind_of(*member) != Some(PathKind::Ip))
+        .filter(|(member, address)| {
+            let has_ip = address.ip_addrs().next().is_some();
+            UnderlayWant::of(kind_of(*member), has_ip, local_has_udp) != UnderlayWant::Drop
+        })
         .map(|(_, address)| address.id)
         .collect()
 }
