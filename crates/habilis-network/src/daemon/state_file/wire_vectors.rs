@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::{MeshId, MeshName, Nickname, StateFile};
 use crate::protocol::AuthorKey;
+use crate::util::js_number::MAX_SAFE_INTEGER;
 use crate::util::unix_secs::UnixSecs;
 
 /// A fixture file and the state file that it holds.
@@ -201,4 +202,22 @@ fn the_folder_and_the_table_name_the_same_files() {
     }
     rows.sort();
     assert_eq!(files, rows, "the state file fixtures and the rows differ");
+}
+
+/// The peer count goes to a status line as a JSON number: above the largest integer that `JavaScript` holds exactly it reads as that integer.
+#[test]
+fn a_peer_count_above_the_largest_javascript_integer_is_written_as_the_bound() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let row = ROWS.first().expect("a row");
+
+    let bytes = (row.value)()
+        .document(usize::MAX, true, 1, UnixSecs::from(0))
+        .expect("the state file serializes");
+
+    let decoded: Map<String, Value> = serde_json::from_slice(&bytes).expect("a state file is JSON");
+    assert_eq!(
+        decoded["peer_count"],
+        json!(MAX_SAFE_INTEGER),
+        "the count saturates at the bound"
+    );
 }

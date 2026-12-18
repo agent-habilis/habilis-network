@@ -19,9 +19,9 @@ use crate::transport::Message;
 use habilis_network::ops;
 use std::fmt;
 /// App tag for rollback packets.
-pub const ROLLBACK_TAG: &str = "rb_input";
+pub const ROLLBACK_TAG: &str = "rb_input_2";
 /// App tag for lobby packets.
-pub const LOBBY_TAG: &str = "rb_lobby";
+pub const LOBBY_TAG: &str = "rb_lobby_2";
 
 /// The `NodeApp`/`NodeDriver` a rollback consumer hands to `Node::spawn`.
 ///

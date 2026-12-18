@@ -13,6 +13,7 @@ use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{self, Inspect, Membership, Request};
 use habilis_network::net::{Bind, test_relay};
 use habilis_network::protocol::{Lookup, Transport};
+use habilis_network::util::js_number::JsUint;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time;
 
@@ -130,12 +131,13 @@ fn the_snapshot_of_a_member_names_its_peers_units_cap_and_graph() {
             "the snapshot names the endpoint of alice"
         );
         assert_eq!(
-            snapshot.max_connections, MAX_CONNECTIONS,
+            snapshot.max_connections,
+            JsUint::saturating_usize(MAX_CONNECTIONS),
             "the snapshot reports the cap that alice was made with"
         );
         assert_eq!(
             snapshot.connected_cap,
-            2 * MAX_CONNECTIONS,
+            JsUint::saturating_usize(2 * MAX_CONNECTIONS),
             "the total cap of connected peers is twice the cap"
         );
         assert_eq!(
@@ -144,10 +146,15 @@ fn the_snapshot_of_a_member_names_its_peers_units_cap_and_graph() {
             "alice holds a link to bob and one to carol: {snapshot:?}"
         );
         assert_eq!(
-            snapshot.direct_units, 2,
+            snapshot.direct_units,
+            JsUint::from(2),
             "a gossip neighbor is one unit each: {snapshot:?}"
         );
-        assert_eq!(snapshot.over_ceiling, 0, "no unit is over the ceiling");
+        assert_eq!(
+            snapshot.over_ceiling,
+            JsUint::from(0),
+            "no unit is over the ceiling"
+        );
         for nick in ["bob", "carol"] {
             let peer: &PeerLink = snapshot
                 .peers

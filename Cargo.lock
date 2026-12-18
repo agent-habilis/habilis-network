@@ -1799,6 +1799,8 @@ dependencies = [
  "habilis-network-test-tracing",
  "libc",
  "rustix",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "vergen-gitcl",

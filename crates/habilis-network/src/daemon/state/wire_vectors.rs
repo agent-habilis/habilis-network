@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::{Reach, RosterEntry, RosterSnapshot, Syncing};
 use crate::protocol::{AuthorKey, Nickname};
 use crate::transport::Lane;
+use crate::util::js_number::JsUint;
 
 /// A key that tells apart from the others by its byte.
 fn key(byte: u8) -> AuthorKey {
@@ -32,7 +33,7 @@ fn roster() -> RosterSnapshot {
                 key: key(0x0a),
                 nickname: nickname("bob"),
                 member: Some(key(0x0b)),
-                last_seen_secs_ago: Some(3),
+                last_seen_secs_ago: Some(JsUint::from(3)),
                 quiet: false,
                 reach: Reach::Direct,
                 transport: Lane::Unicast,
@@ -41,7 +42,7 @@ fn roster() -> RosterSnapshot {
                 key: key(0x0c),
                 nickname: nickname("carol"),
                 member: None,
-                last_seen_secs_ago: Some(95),
+                last_seen_secs_ago: Some(JsUint::from(95)),
                 quiet: true,
                 reach: Reach::Gossip,
                 transport: Lane::Multihop,
@@ -65,7 +66,7 @@ fn roster() -> RosterSnapshot {
                 transport: Lane::Unreachable,
             },
         ],
-        count: 5,
+        count: JsUint::from(5),
         own_member: Some(key(0x0f)),
         live: Vec::new(),
     }
@@ -166,7 +167,7 @@ fn each_roster_encodes_to_its_fixture_and_parses_to_its_fields() {
     let _guard = ::habilis_network_test_tracing::init();
     let empty = RosterSnapshot {
         peers: Vec::new(),
-        count: 1,
+        count: JsUint::from(1),
         own_member: None,
         live: Vec::new(),
     };

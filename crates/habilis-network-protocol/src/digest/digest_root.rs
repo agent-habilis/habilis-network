@@ -1,14 +1,17 @@
 use serde::{Deserialize, Serialize};
 
-use super::DigestError;
+use super::{DigestError, digest_page};
+use habilis_network_util::js_number::JsUint;
+
 use crate::ContentHash;
 
 /// The root of a store's digest: the hash of every entry, and the number of pages, at least one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
-#[serde(try_from = "RootWire", into = "RootWire")]
+#[serde(try_from = "RootWire")]
 pub struct DigestRoot {
     root: ContentHash,
+    // js-int: the wire form of a root is `RootWire`, whose total is a JsUint
     total: usize,
 }
 
@@ -53,15 +56,20 @@ impl DigestRoot {
 #[serde(deny_unknown_fields)]
 struct RootWire {
     root: String,
-    total: usize,
+    total: JsUint,
 }
 
-impl From<DigestRoot> for RootWire {
-    fn from(root: DigestRoot) -> Self {
-        Self {
-            root: String::from_utf8_lossy(&root.root.hex()).into_owned(),
-            total: root.total,
+impl Serialize for DigestRoot {
+    /// A root over more pages than a `JavaScript` number holds does not serialize: the writer refuses it as the reader does.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+
+        let total = digest_page::js_count(self.total).map_err(S::Error::custom)?;
+        RootWire {
+            root: String::from_utf8_lossy(&self.root.hex()).into_owned(),
+            total,
         }
+        .serialize(serializer)
     }
 }
 
@@ -70,7 +78,8 @@ impl TryFrom<RootWire> for DigestRoot {
 
     fn try_from(wire: RootWire) -> Result<Self, Self::Error> {
         let root = ContentHash::decode_hex(&wire.root).ok_or(DigestError::NotHash)?;
-        Self::new(root, wire.total)
+        let total = usize::try_from(wire.total.get()).map_err(|_| DigestError::BadTotal)?;
+        Self::new(root, total)
     }
 }
 

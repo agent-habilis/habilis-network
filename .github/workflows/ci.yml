@@ -106,6 +106,13 @@ jobs:
           bun test scripts/derive-check/derive-check.test.ts
           bun scripts/derive-check/derive-check.ts
 
+      # A type that derives Serialize or Deserialize holds JsUint or JsInt, not a raw u64, i64, u128, i128, usize or
+      # isize, unless `// js-int: <reason>` stands on the line above. `--strict` makes a field that breaks the rule fail the step.
+      - name: JS-safe integers
+        run: |
+          bun test scripts/js-int-check/js-int-check.test.ts
+          bun scripts/js-int-check/js-int-check.ts --strict
+
       # A leaf file is named for its primary public type (O9).
       - name: Module layout
         run: |

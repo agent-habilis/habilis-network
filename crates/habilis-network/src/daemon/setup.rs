@@ -36,6 +36,8 @@ use crate::lookup;
 use crate::protocol::crypto::Password;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport};
 use crate::protocol::{MeshId, Nickname};
+#[cfg(all(unix, feature = "host"))]
+use crate::util::js_number::JsUint;
 use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 use lookup::{
     ProbeAnswer, StoppableTask, add_peer_addr, build_mesh, relay_ladder, select_bootstrap_rung,
@@ -824,7 +826,7 @@ fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Re
     let run_lock = lock_run_counter(state, cancel)?;
     let run = match read_run_file(&run_path) {
         Ok(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-            Ok(last) => u64::from_le_bytes(last).saturating_add(1),
+            Ok(last) => JsUint::saturating(u64::from_le_bytes(last).saturating_add(1)).get(),
             Err(_) => counter_lost(state),
         },
         // No counter, but a member key from an earlier start: the counter was deleted. Peers hold
@@ -1162,6 +1164,11 @@ pub(crate) fn hold_daemon_lock(
     let ProcessStart::Live(start) = process::start_of(pid) else {
         anyhow::bail!("the start of this process (pid {pid}) could not be read");
     };
+    let Some(start) = JsUint::new(start) else {
+        anyhow::bail!(
+            "the start of this process (pid {pid}) is above 2^53 - 1, which the record cannot hold"
+        );
+    };
     let state_path =
         state_file.map_or_else(|| default_state_path(base, mesh, author), Path::to_path_buf);
     let record = DaemonRecord::new(
@@ -1338,6 +1345,7 @@ fn counter_lost(state: &Path) -> u64 {
     use crate::protocol::UnixSecs;
     let clock = u64::try_from(UnixSecs::now().as_secs()).unwrap_or(1).max(1);
     let run = last_recorded_run(state).map_or(clock, |last| clock.max(last.saturating_add(1)));
+    let run = JsUint::saturating(run).get();
     tracing::warn!(target: "habilis_network::lifecycle", new_run = run, "run counter file is unreadable, so its old run is unknown; the count restarts from the clock");
     run
 }
@@ -2162,6 +2170,8 @@ mod tests {
     use crate::daemon::state::RunKeys;
     #[cfg(all(unix, feature = "host"))]
     use crate::protocol::AuthorKey;
+    use crate::util::js_number::{JsUint, MAX_SAFE_INTEGER};
+    #[cfg(all(unix, feature = "host"))]
     use std::path::{Path, PathBuf};
     #[cfg(all(unix, feature = "host"))]
     use std::thread;
@@ -2246,7 +2256,13 @@ mod tests {
         child.kill().expect("the child is stopped");
         child.wait().expect("the child is reaped");
         let state = dir.path().join("state.json");
-        let record = DaemonRecord::new(pid, start, id.clone(), author.clone(), state);
+        let record = DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            id.clone(),
+            author.clone(),
+            state,
+        );
         let lock_path = registry::daemon_lock_path(dir.path(), &id, &author);
         util::ensure_parent_private(Some(dir.path()), &lock_path).expect("a private folder");
         let mut first = super::open_lock(&lock_path).expect("a lock file");
@@ -2296,7 +2312,13 @@ mod tests {
             panic!("the start of this process (pid {pid}) could not be read");
         };
         let state = dir.path().join("state.json");
-        let record = DaemonRecord::new(pid, start, id.clone(), author.clone(), state);
+        let record = DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            id.clone(),
+            author.clone(),
+            state,
+        );
         let lock_path = registry::daemon_lock_path(dir.path(), &id, &author);
         util::ensure_parent_private(Some(dir.path()), &lock_path).expect("a private folder");
         let mut first = super::open_lock(&lock_path).expect("a lock file");
@@ -2752,6 +2774,23 @@ mod tests {
             1,
             "no file means run 1"
         );
+    }
+
+    /// The run number is a JSON integer in `JavaScript` too, so the counter stops at 2^53 - 1: a counter at the bound, or past it (a file
+    /// that holds the end of a `u64`), gives the bound again, never a run that a reader refuses.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_run_number_stops_at_the_bound_of_a_json_integer() {
+        let dir = TempDir::new("habilis-run-bound");
+        let state = dir.path().join("session.json");
+        for held in [MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER, u64::MAX] {
+            fs::write(state.with_extension("run"), held.to_le_bytes()).expect("a counter file");
+
+            let run = super::next_run(Some(&state), false, &super::NEVER_CANCELLED)
+                .expect("a run number");
+
+            assert_eq!(run, MAX_SAFE_INTEGER, "a counter at {held} gives the bound");
+        }
     }
 
     /// A key file that another user could have planted or read is not loaded: its seed would become the

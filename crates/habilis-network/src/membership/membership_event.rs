@@ -6,6 +6,8 @@ use std::sync::Arc;
 use crate::embed::{NodeEvent, NodeSink};
 use crate::protocol::{MessageKind, PresenceSubtype};
 use serde::Serialize;
+
+use crate::util::js_number::JsUint;
 use tokio::sync::mpsc;
 
 /// What a consumer is told, as it happens.
@@ -68,7 +70,7 @@ pub enum MembershipEvent {
         /// The key of the member: 64 lowercase hex digits. Two members can share a nickname.
         key: String,
         /// Seconds since the member was last heard from.
-        last_seen_secs_ago: u64,
+        last_seen_secs_ago: JsUint,
     },
     /// A member came back.
     Returned {
@@ -149,7 +151,7 @@ fn classify(event: NodeEvent) -> Option<MembershipEvent> {
         } => Some(MembershipEvent::Quiet {
             nick: nickname.to_string(),
             key: key.to_string(),
-            last_seen_secs_ago,
+            last_seen_secs_ago: JsUint::saturating(last_seen_secs_ago),
         }),
         NodeEvent::PeerReturn { nickname, key } => Some(MembershipEvent::Returned {
             nick: nickname.to_string(),
@@ -234,7 +236,9 @@ pub fn json_sink() -> (Arc<impl NodeSink>, mpsc::UnboundedReceiver<String>) {
 mod tests {
     use crate::embed::{NodeEvent, NodeSink};
     use crate::membership;
+    use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::protocol::{Identity, MeshId, Message, Nickname};
+    use crate::util::js_number::JsUint;
 
     /// The JSON that the sink queues for `event`.
     fn emitted(event: NodeEvent) -> serde_json::Value {
@@ -242,6 +246,24 @@ mod tests {
         sink.emit(event);
         let json = queue.try_recv().expect("the sink queued the event");
         serde_json::from_str(&json).expect("the event is JSON")
+    }
+
+    /// The age of a quiet member goes to `JavaScript` as a plain number: above the largest exact integer it reads as it.
+    #[test]
+    fn the_age_of_a_quiet_member_above_the_largest_javascript_integer_serializes_as_the_bound() {
+        let event = super::MembershipEvent::Quiet {
+            nick: "bob".to_owned(),
+            key: "aa".repeat(32),
+            last_seen_secs_ago: JsUint::saturating(u64::MAX),
+        };
+
+        let json = serde_json::to_value(&event).expect("an event serializes");
+
+        assert_eq!(
+            json["last_seen_secs_ago"],
+            serde_json::json!(MAX_SAFE_INTEGER),
+            "the age saturates at the bound"
+        );
     }
 
     /// A nickname is a label that two live peers can share, so an event that names a peer by its

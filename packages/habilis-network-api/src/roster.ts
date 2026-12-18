@@ -3,6 +3,7 @@
  * about them has to derive.
  */
 
+import { parseSafeJson } from './json.ts'
 import type { Lane, MeshEvent, Peer, Reach } from './types.ts'
 
 /**
@@ -17,6 +18,7 @@ interface RawEntry {
   nickname: string
   /** The author key, 64 lowercase hex digits. */
   key: string
+  /** Whole seconds, at most 2^53 - 1: the engine saturates there, and `parseRoster` refuses a larger integer. */
   last_seen_secs_ago: number | null
   quiet: boolean
   reach: Reach
@@ -33,7 +35,7 @@ interface RawEntry {
  * @throws if `json` is not a roster document.
  */
 export function parseRoster(json: string): Peer[] {
-  const parsed: unknown = JSON.parse(json)
+  const parsed = parseSafeJson(json)
   const peers = (parsed as { peers?: unknown }).peers
   if (!Array.isArray(peers)) {
     throw new TypeError('a roster document must have a `peers` array')

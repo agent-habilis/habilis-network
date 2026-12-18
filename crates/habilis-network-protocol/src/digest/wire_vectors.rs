@@ -8,6 +8,7 @@ use std::fs;
 
 use super::{DigestEntry, DigestPage, DigestRoot, page_hash};
 use crate::{AuthorKey, ContentHash};
+use habilis_network_util::js_number::MAX_SAFE_INTEGER;
 
 /// A key that tells apart from the others by its seed byte.
 fn key(seed: u8) -> AuthorKey {
@@ -19,7 +20,7 @@ fn entries() -> Vec<DigestEntry> {
     vec![
         DigestEntry::new(key(1), 1, ContentHash::of(b"one")),
         DigestEntry::new(key(2), 7, ContentHash::of(b"two")),
-        DigestEntry::new(key(3), u64::MAX, ContentHash::of(b"three")),
+        DigestEntry::new(key(3), MAX_SAFE_INTEGER, ContentHash::of(b"three")),
     ]
 }
 
@@ -147,4 +148,55 @@ fn the_folder_and_the_table_name_the_same_files() {
     }
     rows.sort();
     assert_eq!(files, rows, "the digest fixtures and the rows differ");
+}
+
+/// The text of a page of one row at `version`, with the hash of that row: the page is well formed in all else, so a refusal is the version's.
+fn page_text_at(version: u64) -> String {
+    let entry = DigestEntry::new(key(1), version, ContentHash::of(b"one"));
+    let hash = page_hash(&[entry]);
+    format!(
+        r#"{{"index":0,"total":1,"first_key":"{zero}","end_key":null,"entries":[["{row}",{version},"{leaf}"]],"hash":"{hash}"}}"#,
+        zero = "00".repeat(32),
+        row = "01".repeat(32),
+        leaf = ContentHash::of(b"one"),
+    )
+}
+
+/// A version is a JS number: a row above the largest integer that one holds is refused by the reader and by the writer, so a page never
+/// carries a version that `JSON.parse` would round.
+#[test]
+fn a_version_past_the_bound_is_refused_both_ways() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let at_bound: Result<DigestPage, _> = serde_json::from_str(&page_text_at(MAX_SAFE_INTEGER));
+    assert!(at_bound.is_ok(), "a row at 2^53 - 1 parses: {at_bound:?}");
+    for version in [MAX_SAFE_INTEGER + 1, u64::MAX] {
+        let past: Result<DigestPage, _> = serde_json::from_str(&page_text_at(version));
+        assert!(past.is_err(), "a row at version {version} does not parse");
+        let entry = DigestEntry::new(key(1), version, ContentHash::of(b"one"));
+        let page = DigestPage::build(&[entry], 1, 0, 1).expect("a page of one row");
+        assert!(
+            serde_json::to_string(&page).is_err(),
+            "a page with version {version} does not serialize"
+        );
+    }
+}
+
+/// A page count and a page index are JS numbers too: a value above the largest integer that one holds is a refusal of the wire, not a wrap on a
+/// 32-bit target.
+#[test]
+fn a_count_past_the_bound_is_refused() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let huge = MAX_SAFE_INTEGER + 1;
+    let root = format!(
+        r#"{{"root":"{}","total":{huge}}}"#,
+        ContentHash::of(b"root")
+    );
+    let root_parsed: Result<DigestRoot, _> = serde_json::from_str(&root);
+    assert!(root_parsed.is_err(), "a root of 2^53 pages does not parse");
+    let total_text = page_text_at(1).replacen(r#""total":1"#, &format!(r#""total":{huge}"#), 1);
+    let total_parsed: Result<DigestPage, _> = serde_json::from_str(&total_text);
+    assert!(total_parsed.is_err(), "a page of 2^53 total does not parse");
+    let index_text = page_text_at(1).replacen(r#""index":0"#, &format!(r#""index":{huge}"#), 1);
+    let index_parsed: Result<DigestPage, _> = serde_json::from_str(&index_text);
+    assert!(index_parsed.is_err(), "a page at index 2^53 does not parse");
 }

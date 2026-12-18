@@ -7,7 +7,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::DaemonRecord;
+use crate::protocol::js_number::MAX_SAFE_INTEGER;
 use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+use crate::util::js_number::JsUint;
 
 /// A fixture file and the record that it holds.
 struct Row {
@@ -35,7 +37,7 @@ const ROWS: &[Row] = &[
         value: || {
             DaemonRecord::new(
                 34299,
-                1_776_720_604,
+                JsUint::new(1_776_720_604).expect("a start below the bound"),
                 mesh_id(),
                 Nickname::try_new("swift-cedar").expect("a nickname"),
                 PathBuf::from("/tmp/state.json"),
@@ -48,7 +50,7 @@ const ROWS: &[Row] = &[
         value: || {
             DaemonRecord::new(
                 1,
-                u64::MAX,
+                JsUint::new(MAX_SAFE_INTEGER).expect("the bound is a start"),
                 mesh_id(),
                 Nickname::try_new("a-b").expect("a nickname"),
                 PathBuf::from("/tmp/a \"quoted\" dir/state\\n.json"),
