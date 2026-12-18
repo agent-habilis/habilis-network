@@ -16,5 +16,4 @@ habilis-network-util	PASSWORD_KDF_M_COST_KIB	pinned by habilis-network-protocol/
 habilis-network-util	PASSWORD_KDF_T_COST	pinned by habilis-network-protocol/crypto-password-v2-stretch.hex
 habilis-network-util	PASSWORD_KDF_P_COST	pinned by habilis-network-protocol/crypto-password-v2-stretch.hex
 habilis-network	habilis-network/lan-member/1	pinned by lan-member-tag.txt
-habilis-network	MSG_TAG	not wire: the tag of the app frame of the membership app, chosen by the app; the envelope that carries it is pinned by habilis-network-protocol message-v18-app-broadcast.json
 habilis-network-iroh-webrtc-transport	BENCH_ALPN	not wire: the ALPN of the bench protocol, which the design leaves out
