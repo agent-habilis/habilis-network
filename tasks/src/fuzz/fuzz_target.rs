@@ -122,4 +122,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "lobby-messages",
+        package: "habilis-network-netplay",
+        source: "crates/habilis-network-netplay/src/mesh/lobby.rs",
+        test: "mesh::lobby::fuzz::lobby_messages_hold_for_any_bytes",
+        max_len: 2048,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];

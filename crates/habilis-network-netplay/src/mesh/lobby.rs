@@ -638,6 +638,87 @@ pub(crate) fn session_id_for(
 mod proofs;
 
 #[cfg(test)]
+mod fuzz {
+    use std::path::Path;
+    use std::{fs, str};
+
+    use habilis_network::protocol::{AuthorKey, Nickname};
+
+    use super::{Lobby, LobbyMessage, Tick, TickSpan};
+
+    /// What the lobby must hold for any bytes: each line that parses as a lobby message writes and reads back as itself, and a lobby that gets
+    /// the lines in order from two senders, a member and a stranger, whatever they say, never panics, never lets its epoch go back, and expires.
+    fn check_lobby_messages(bytes: &[u8]) {
+        let member = AuthorKey::from([0xaa; 32]);
+        let stranger = AuthorKey::from([0xbb; 32]);
+        let mut lobby = Lobby::new(
+            member,
+            Nickname::try_new("alice").expect("a valid nickname"),
+        );
+        let mut epoch = lobby.epoch;
+        let lines = bytes.split(|byte| *byte == b'\n');
+        for (at, line) in lines.enumerate() {
+            let read: Result<LobbyMessage, serde_json::Error> = serde_json::from_slice(line);
+            if let Ok(message) = read {
+                let written =
+                    serde_json::to_string(&message).expect("a message that was read serializes");
+                let again: Result<LobbyMessage, serde_json::Error> = serde_json::from_str(&written);
+                assert_eq!(
+                    again.ok(),
+                    Some(message),
+                    "a lobby message reads back as itself"
+                );
+            }
+            let Ok(raw) = str::from_utf8(line) else {
+                continue;
+            };
+            let sender = if at % 2 == 0 { stranger } else { member };
+            lobby.on_message(&sender, raw, Tick::new(u64::try_from(at).unwrap_or(0)));
+            lobby.expire(Tick::new(u64::try_from(at).unwrap_or(0)), TickSpan::new(3));
+            let now = lobby.epoch;
+            assert!(
+                now >= epoch,
+                "the epoch of the lobby went back: {epoch:?} to {now:?}"
+            );
+            epoch = now;
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn lobby_messages_hold_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_lobby_messages(bytes));
+    }
+
+    /// The golden vectors are the seeds: each lobby fixture goes through the property, and both as one sequence.
+    #[test]
+    fn lobby_messages_hold_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut all: Vec<u8> = Vec::new();
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("lobby-") {
+                continue;
+            }
+            let text = fs::read(&path).expect("a fixture reads");
+            check_lobby_messages(&text);
+            all.extend_from_slice(&text);
+            seen += 1;
+        }
+        check_lobby_messages(&all);
+        assert_eq!(seen, 2, "the two lobby fixtures were found");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Epoch, Lobby, LobbyError, LobbyMessage, PlayerHandle, SessionId, Tick, TickSpan};
     use habilis_network::protocol::{AuthorKey, Nickname};
