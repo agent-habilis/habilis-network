@@ -1407,13 +1407,14 @@ async fn handle_shard(
     if !addressed_to_us(message, &context.our_pubkey) {
         return;
     }
+    // A reassembled body is an app body. The roster, the slice store and the other engine handlers run
+    // on the single frame and never on a logical one, so a shard of an engine kind has no handler and
+    // no push, and it is not buffered against the budget of its author. The kind of a group is the kind
+    // of its first shard, so the shard says what the logical frame is.
+    if route_of(&message.kind) != LogicalRoute::App {
+        return;
+    }
     if let Some(logical) = state.reassemble(message) {
-        // A reassembled body is an app body. The roster, the slice store and the other engine
-        // handlers run on the single frame and never on a logical one, so a shard of an
-        // engine kind has no handler and no push.
-        if route_of(&logical.kind) != LogicalRoute::App {
-            return;
-        }
         // The same gate the single-frame path runs, now on the reassembled body:
         // unseal a directed frame sealed to us or a mesh-key-sealed broadcast,
         // then validate the payload. Shared rather than restated, so a change to
@@ -6967,6 +6968,39 @@ mod first_contact_tests {
             assert!(
                 pushed.try_recv().is_err(),
                 "a reassembled presence reached the push subscriber"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A member that cuts a presence into shards cannot park bytes in the reassembly budget: the kind has no
+    /// handler for a reassembled body, so no shard of it is buffered.
+    #[test]
+    fn a_sharded_presence_parks_nothing_in_the_reassembly_budget() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let mut first = Message::new_left(&node.mesh, &nick("bob"));
+            first.shard = Some(Shard::new(group, 2).index(0));
+            let frame = first.sign(&author);
+            let mut app = Inert;
+            let mut state = fresh_state();
+
+            ingest(
+                frame.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert_eq!(
+                state.reassembly.size(),
+                (0, 0),
+                "a shard of a presence was buffered against the author budget"
             );
             node.endpoint.close().await;
         });
