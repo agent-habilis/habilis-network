@@ -363,7 +363,7 @@ impl Forwarder {
     /// the forward protocol; the acceptor does not check membership. The work that a stranger can make is bounded
     /// by the limit of forwards, and by the drop of a cell that has no next hop.
     pub(crate) fn handle_cell(&self, cell: Cell, from: UnderlayId) {
-        match CellFate::of(cell.hops_left, cell.dst == self.self_app_id) {
+        let hops_left = match CellFate::of(cell.hops_left, cell.dst == self.self_app_id) {
             CellFate::OverLimit => {
                 self.hop_limit.fetch_add(1, Ordering::Relaxed);
                 self.note_normal_drop("cell claims more forwards than the limit");
@@ -378,8 +378,8 @@ impl Forwarder {
                 self.note_normal_drop("cell has no forward left");
                 return;
             }
-            CellFate::Relay => {}
-        }
+            CellFate::Relay { hops_left } => hops_left,
+        };
         let from_app = {
             let topology = self.topology.read().expect("topology lock poisoned");
             topology.app_id_of(from)
@@ -387,7 +387,7 @@ impl Forwarder {
         match self.next_hop(cell.dst, from_app, HopBudget::relayed(cell.hops_left)) {
             NextHop::Forward(neighbor) => {
                 self.forwarded.fetch_add(1, Ordering::Relaxed);
-                self.enqueue(neighbor, cell.forwarded());
+                self.enqueue(neighbor, Cell { hops_left, ..cell });
             }
             NextHop::TurnedBack => {
                 self.turned_back.fetch_add(1, Ordering::Relaxed);

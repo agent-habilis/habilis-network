@@ -78,6 +78,9 @@ mod test_support;
 mod topology;
 mod underlay;
 
+#[cfg(kani)]
+mod proofs;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
