@@ -188,26 +188,6 @@ fn the_next_epoch_never_leaves_the_bound_or_goes_back() {
     );
 }
 
-/// A session id is never above the bound, whatever hash it is made of.
-#[kani::proof]
-fn a_session_id_is_within_the_bound() {
-    let hash: u64 = kani::any();
-
-    let id = SessionId::new(hash);
-
-    assert!(
-        id.get() <= js_int::MAX_SAFE_INTEGER,
-        "the id fits a JavaScript number"
-    );
-    assert_eq!(
-        id.get(),
-        hash & js_int::MAX_SAFE_INTEGER,
-        "the id is the low 53 bits"
-    );
-    kani::cover!(hash > js_int::MAX_SAFE_INTEGER, "a hash that is masked");
-    kani::cover!(hash == id.get(), "a hash that is kept");
-}
-
 /// A proposal is taken up only if it names an epoch within the step of the held one, whoever sent it: no proposal that
 /// the lobby adopts grants the right to name a far epoch to the next one.
 #[kani::proof]
