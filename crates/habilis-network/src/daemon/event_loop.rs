@@ -3127,12 +3127,13 @@ mod route_wake_tests {
                     multihop_handle().await,
                     multihop_handle().await,
                 );
+                // every link is named by both of its ends
                 assert!(
-                    me.feed_topology(via.link_vector(vec![(dst.app_id(), 1)])),
+                    me.feed_topology(via.link_vector(vec![(dst.app_id(), 1), (me.app_id(), 1)])),
                     "the route through the third peer is fed to the topology"
                 );
                 assert!(
-                    me.feed_topology(dst.link_vector(vec![])),
+                    me.feed_topology(dst.link_vector(vec![(me.app_id(), 1), (via.app_id(), 1)])),
                     "the route through the third peer is fed to the topology"
                 );
                 assert!(

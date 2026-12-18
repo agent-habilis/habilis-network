@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission::{Admission, Limits, Skew};
 use crate::app_id::{AppId, UnderlayId};
-use crate::graph::{Graph, Link};
+use crate::graph::{self, Graph, Link};
 use crate::hop_budget::HopBudget;
 use crate::link_metric::LinkMetric;
 use crate::next_hop;
@@ -131,6 +131,13 @@ impl LinkVector {
     }
 
     /// Whether the origin signed exactly these fields.
+    /// Whether this vector lists a usable link to `other`.
+    fn names_usably(&self, other: AppId) -> bool {
+        self.links
+            .iter()
+            .any(|(to, metric)| *to == other && metric.is_usable())
+    }
+
     fn is_signed_by_origin(&self) -> bool {
         let bytes = signing_bytes(&self.origin, self.seq, &self.underlay, &self.links);
         self.origin.get().verify(&bytes, &self.signature).is_ok()
@@ -409,15 +416,25 @@ impl Topology {
     }
 
     /// The directed, metric-weighted graph assembled from every held vector.
+    ///
+    /// A link `a -> b` is an edge only when both ends name it: the vector of `a` lists `b`, and the vector of `b`
+    /// lists `a` ([`graph::usable_link`]). A member that lists a link to a peer that does not list it back would draw
+    /// that peer's cells and drop them until its vector expires, so a lone claim adds no edge. A link comes up when
+    /// the second of the two vectors arrives, not the first.
     fn graph(&self) -> Graph {
         let mut graph = Graph::default();
         for vector in self.held() {
             for (neighbor, metric) in &vector.links {
-                graph.insert_link(Link {
-                    from: vector.origin,
-                    to: *neighbor,
-                    cost: *metric,
-                });
+                let named_back = self
+                    .vector_of(neighbor)
+                    .is_some_and(|other| other.names_usably(vector.origin));
+                if graph::usable_link(metric.is_usable(), named_back) {
+                    graph.insert_link(Link {
+                        from: vector.origin,
+                        to: *neighbor,
+                        cost: *metric,
+                    });
+                }
             }
         }
         graph
@@ -533,6 +550,40 @@ mod tests {
     fn ingest(store: &mut Topology, vector: LinkVector) -> bool {
         let wall = vector.seq;
         store.ingest_at(vector, Instant::now(), wall)
+    }
+
+    /// The links of a mesh whose members all name each other: every link `a -> b` that `b` does not name back gets
+    /// `b -> a` at the same cost, and a member that only others name gets a vector. A link is an edge only when
+    /// both ends name it, so a test that wants a link builds both ends.
+    fn symmetric(links: Vec<(AppId, Vec<(AppId, u32)>)>) -> Vec<(AppId, Vec<(AppId, u32)>)> {
+        let mut by_origin: Vec<(AppId, Vec<(AppId, u32)>)> = links;
+        let mut claims: Vec<(AppId, AppId, u32)> = Vec::new();
+        for (from, out) in &by_origin {
+            for (to, cost) in out {
+                claims.push((*from, *to, *cost));
+            }
+        }
+        for (from, to, cost) in claims {
+            let held = by_origin.iter().position(|(origin, _)| *origin == to);
+            let Some(entry) = held else {
+                by_origin.push((to, vec![(from, cost)]));
+                continue;
+            };
+            if !by_origin[entry].1.iter().any(|(named, _)| *named == from) {
+                by_origin[entry].1.push((from, cost));
+            }
+        }
+        by_origin
+    }
+
+    /// Ingest the vectors of a mesh whose members name each other (see `symmetric`).
+    fn ingest_symmetric(store: &mut Topology, links: Vec<(AppId, Vec<(AppId, u32)>)>) {
+        for (origin, out) in symmetric(links) {
+            assert!(
+                ingest(store, vector(origin, 1, &out)),
+                "a vector of the mesh is taken"
+            );
+        }
     }
 
     fn secs(count: u64) -> Duration {
@@ -813,6 +864,37 @@ mod tests {
         assert_eq!(store.view(na).edges.len(), 1, "its link is routed");
     }
 
+    /// A member that lists a link to a peer that does not list it back draws that peer's cells (its claim is the
+    /// only word for the link) and drops them until its vector expires: the link is taken when both ends name it.
+    #[test]
+    fn a_link_that_only_one_end_names_is_no_edge() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (us, liar, honest, dst) = (eid(1), eid(2), eid(3), eid(4));
+        let mut store = Topology::default();
+        let wall = 1_000_000;
+        // We reach both. The liar says it reaches `dst` at cost 1, and `dst` does not list it. The honest hop
+        // and `dst` list each other, at a dearer cost.
+        for origin in [
+            vector(us, wall, &[(liar, 1), (honest, 1)]),
+            vector(liar, wall, &[(us, 1), (dst, 1)]),
+            vector(honest, wall, &[(us, 1), (dst, 5)]),
+            vector(dst, wall, &[(honest, 5)]),
+        ] {
+            assert!(
+                store.ingest_at(origin, Instant::now(), wall),
+                "a vector is taken"
+            );
+        }
+
+        let hop = store.next_hop(us, dst, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN);
+
+        assert_eq!(
+            hop,
+            NextHop::Forward(honest),
+            "the link of the liar to a peer that does not name it back is no edge"
+        );
+    }
+
     /// The clock of a peer that runs ahead of ours stamps its last vector with a `seq` that the wall clock has not
     /// reached. The memory of its removal must last until the wall clock passes that `seq` by the max age, or any
     /// holder of the vector can replay it, and the peer that left is back in the graph.
@@ -994,10 +1076,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nb, nc, nd) = (eid(1), eid(2), eid(3), eid(4));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nb, 1)]));
-        ingest(&mut store, vector(nb, 1, &[(nc, 1)]));
-        ingest(&mut store, vector(nc, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nd, 1, &[]));
+        ingest_symmetric(
+            &mut store,
+            vec![
+                (na, vec![(nb, 1)]),
+                (nb, vec![(nc, 1)]),
+                (nc, vec![(nd, 1)]),
+                (nd, vec![]),
+            ],
+        );
         let none = HashSet::new();
         assert_eq!(
             store.next_hop(na, nd, &none, &HashSet::new(), HopBudget::ORIGIN),
@@ -1054,25 +1141,31 @@ mod tests {
         );
     }
 
-    /// The origin of a cell needs no vector of the destination: the next hop is a neighbor, and only a neighbor
-    /// has to be dialable. A neighbor that has no vector is no next hop.
+    /// A link is an edge only when both ends name it, so the destination has a vector of its own (it names the link
+    /// back), and a neighbor that has no vector cannot be dialed and is no next hop.
     #[test]
-    fn the_destination_needs_no_vector_and_a_neighbor_without_one_is_no_next_hop() {
+    fn a_member_with_no_vector_is_no_destination_and_no_next_hop() {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nb, nc) = (eid(1), eid(2), eid(3));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nb, 1)]));
-        ingest(&mut store, vector(nb, 1, &[(nc, 1)]));
-        // nc never advertised its own vector, so its underlay addr is unknown.
+        ingest_symmetric(&mut store, vec![(na, vec![(nb, 1)]), (nb, vec![(nc, 1)])]);
         assert_eq!(
             store.next_hop(na, nc, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nb),
-            "the destination needs no vector: nb is a neighbor with one"
+            "a destination that names its link back is reached through nb"
         );
         let mut alone = Topology::default();
         ingest(&mut alone, vector(na, 1, &[(nb, 1)]));
+        ingest(&mut alone, vector(nb, 1, &[(nc, 1)]));
         assert_eq!(
-            alone.next_hop(na, nb, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
+            alone.next_hop(na, nc, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
+            NextHop::Unreachable,
+            "a destination that has no vector names nothing back: its link is no edge"
+        );
+        let mut neighbor = Topology::default();
+        ingest(&mut neighbor, vector(na, 1, &[(nb, 1)]));
+        assert_eq!(
+            neighbor.next_hop(na, nb, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Unreachable,
             "a neighbor with no vector cannot be dialed, so it is no next hop"
         );
@@ -1083,10 +1176,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nb, nc, nd) = (eid(1), eid(2), eid(3), eid(4));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nb, 1), (nd, 1)]));
-        ingest(&mut store, vector(nb, 1, &[(nc, 1)]));
-        ingest(&mut store, vector(nc, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nd, 1, &[]));
+        ingest_symmetric(
+            &mut store,
+            vec![
+                (na, vec![(nb, 1), (nd, 1)]),
+                (nb, vec![(nc, 1)]),
+                (nc, vec![(nd, 1)]),
+                (nd, vec![]),
+            ],
+        );
         assert_eq!(
             store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nd),
@@ -1101,10 +1199,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nx, nh, nd) = (eid(1), eid(2), eid(3), eid(4));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nx, 1), (nh, 1)]));
-        ingest(&mut store, vector(nh, 1, &[(nx, 1)]));
-        ingest(&mut store, vector(nx, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nd, 1, &[]));
+        ingest_symmetric(
+            &mut store,
+            vec![
+                (na, vec![(nx, 1), (nh, 1)]),
+                (nh, vec![(nx, 1)]),
+                (nx, vec![(nd, 1)]),
+                (nd, vec![]),
+            ],
+        );
 
         assert_eq!(
             store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
@@ -1138,10 +1241,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nb, nc, nd) = (eid(1), eid(2), eid(3), eid(4));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nb, 1), (nc, 1)]));
-        ingest(&mut store, vector(nb, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nc, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nd, 1, &[]));
+        ingest_symmetric(
+            &mut store,
+            vec![
+                (na, vec![(nb, 1), (nc, 1)]),
+                (nb, vec![(nd, 1)]),
+                (nc, vec![(nd, 1)]),
+                (nd, vec![]),
+            ],
+        );
         let first = store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN);
         let NextHop::Forward(arm) = first else {
             panic!("a way exists: {first:?}");
@@ -1195,13 +1303,13 @@ mod tests {
     fn native_and_browser_routes(tab_cost: u32) -> (Topology, [AppId; 5]) {
         let [src, n1, n2, dst, tab] = [1, 2, 3, 4, 5].map(eid);
         let mut store = Topology::default();
-        for (origin, links) in [
+        for (origin, links) in symmetric(vec![
             (src, vec![(n1, NATIVE_COST), (tab, NATIVE_COST)]),
             (n1, vec![(n2, NATIVE_COST)]),
             (n2, vec![(dst, NATIVE_COST)]),
             (tab, vec![(dst, tab_cost)]),
             (dst, vec![]),
-        ] {
+        ]) {
             assert!(
                 ingest(&mut store, vector(origin, 1, &links)),
                 "a native and a browser vector are accepted together"
@@ -1251,12 +1359,12 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let [alice, bob, carol, tab] = [1, 2, 3, 4].map(eid);
         let mut store = Topology::default();
-        for (origin, links) in [
+        for (origin, links) in symmetric(vec![
             (alice, vec![(carol, NATIVE_COST), (tab, NATIVE_COST)]),
             (carol, vec![(bob, NATIVE_COST)]),
             (tab, vec![(bob, BROWSER_COST)]),
             (bob, vec![]),
-        ] {
+        ]) {
             assert!(
                 ingest(&mut store, vector(origin, 1, &links)),
                 "without the native route the route goes through the browser"
@@ -1313,12 +1421,12 @@ mod tests {
         // whatever those edges cost.
         for (name, cost) in [("native", NATIVE_COST), ("browser", BROWSER_COST)] {
             let mut store = Topology::default();
-            for (origin, links) in [
+            for (origin, links) in symmetric(vec![
                 (src, vec![(hop, cost), (other, cost)]),
                 (hop, vec![(dst, NATIVE_COST)]),
                 (other, vec![(hop, NATIVE_COST), (dst, 3 * NATIVE_COST)]),
                 (dst, vec![]),
-            ] {
+            ]) {
                 assert!(
                     ingest(&mut store, vector(origin, 1, &links)),
                     "the cost of a source changes no choice"
@@ -1410,9 +1518,10 @@ mod tests {
         links.entry(src).or_default().push((dear, 500));
         links.entry(dear).or_default().push((dst, 500));
         links.entry(dst).or_default();
-        for (origin, out) in &links {
+        let mesh = symmetric(links.into_iter().collect());
+        for (origin, out) in mesh {
             assert!(
-                ingest(&mut store, vector(*origin, 1, out.as_slice())),
+                ingest(&mut store, vector(origin, 1, &out)),
                 "every vector of the mesh is accepted"
             );
         }
