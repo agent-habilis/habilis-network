@@ -176,7 +176,8 @@ impl IdentityProof {
         )
     }
 
-    /// Parse the wire text of a proof. A wrong shape, length or digit gives `None`.
+    /// Parse the wire text of a proof. A wrong shape, length or digit gives `None`, and so does a text that is
+    /// not the canonical one of the proof it names (a run with a sign or a leading zero, capitals in the hex).
     #[must_use]
     pub fn decode(text: &str) -> Option<Self> {
         if text.len() > Self::MAX_TEXT_LEN {
@@ -188,11 +189,17 @@ impl IdentityProof {
             return None;
         }
         let identity: [u8; 32] = parse_hex(identity).ok()?.try_into().ok()?;
-        Some(Self {
-            identity: PublicKey::from_bytes(&identity).ok()?,
-            run: run.parse().ok()?,
-            signature: decode_sig(signature).ok()?,
-        })
+        let identity = PublicKey::from_bytes(&identity).ok()?;
+        let run: u64 = run.parse().ok()?;
+        let signature = decode_sig(signature).ok()?;
+        let proof = Self {
+            identity,
+            run,
+            signature,
+        };
+        // One proof has one text: a run that reads `+5` or `007`, or a key in capitals, is another text of the
+        // same proof, and the text that comes back is the one that was sent.
+        (proof.encode() == text).then_some(proof)
     }
 }
 
@@ -468,6 +475,9 @@ fn hex_nibble(byte: u8) -> Result<u8> {
 mod proofs;
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     /// A proof goes to the wire text and back, and bad text is refused.
     #[test]
@@ -498,6 +508,36 @@ mod tests {
                 "refused: {bad:?}"
             );
         }
+    }
+
+    /// One proof has one text: a run with a plus sign or a leading zero, and a key or a signature in capitals,
+    /// parsed to the same proof as the canonical text, so two texts named one proof.
+    #[test]
+    fn a_proof_has_one_text() {
+        let identity = Identity::generate();
+        let session = AuthorKey::from([7u8; 32]);
+        let proof = identity.prove(&session, "alice", "mesh", 5);
+        let text = proof.encode();
+        let parts: Vec<&str> = text.split(':').collect();
+        let (key, run, signature) = (parts[0], parts[1], parts[2]);
+        assert_eq!(run, "5", "the run of the proof is five");
+        let variants = [
+            format!("{key}:+5:{signature}"),
+            format!("{key}:05:{signature}"),
+            format!("{key}:005:{signature}"),
+            format!("{}:{run}:{signature}", key.to_uppercase()),
+            format!("{key}:{run}:{}", signature.to_uppercase()),
+        ];
+        for variant in variants {
+            assert!(
+                super::IdentityProof::decode(&variant).is_none(),
+                "another text of the same proof is refused: {variant}"
+            );
+        }
+        assert!(
+            super::IdentityProof::decode(&text).is_some(),
+            "the canonical text is read"
+        );
     }
 
     /// A proof names the session, the nickname, the mesh and the run: any other value fails.
@@ -536,23 +576,6 @@ mod tests {
             !super::verify_proof(&proof, &session, "a", "b\0c"),
             "the proof of one claim verified for another claim with the same bytes"
         );
-    }
-
-    /// The bytes that a proof signs are pinned: a change of this literal is a change of the wire format
-    /// (the proof of a `joined` frame), and it must be a decision named in the changelog.
-    #[test]
-    fn the_bytes_of_a_proof_are_pinned() {
-        let session = AuthorKey::from([7u8; 32]);
-        let bytes = super::proof_bytes(&session, "alice", "mesh", 3);
-        let hex = super::to_hex(&bytes);
-        let expected = concat!(
-            "686162696c69732d6d6573682f6964656e746974792d70726f6f662f7632", // the label, v2
-            "0707070707070707070707070707070707070707070707070707070707070707", // the session key
-            "00000005616c696365", // the length of the nickname, then `alice`
-            "000000046d657368",   // the length of the mesh, then `mesh`
-            "0000000000000003",   // the run
-        );
-        assert_eq!(hex, expected, "the signed bytes of a proof changed");
     }
 
     /// The identity key is the one a restarted member keeps: its seed round-trips, so the

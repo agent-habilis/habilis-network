@@ -1603,6 +1603,9 @@ fn build_page(sorted: &[DigestEntry], rows: usize, index: usize, total: usize) -
 mod proofs;
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     use super::{
         LocalDraft, PAGE_OVERHEAD_UNPROBED, SliceError, SliceIngest, SliceLimits, SliceStore,
