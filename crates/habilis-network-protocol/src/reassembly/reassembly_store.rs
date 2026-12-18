@@ -325,7 +325,10 @@ fn synthesize_logical(group: PartialGroup, group_id: &ShardGroup) -> Option<Auth
         body.push_str(slot);
     }
     let body = MessageBody::try_new(&body).ok()?;
-    let header = group.header?;
+    // A complete group has its shard 0, and the shard 0 that fills its slot sets the header in the same step.
+    let header = group
+        .header
+        .expect("a complete group has the header that its shard 0 set");
     Some(synthesize_from(&header, body, group_id))
 }
 
