@@ -1,5 +1,6 @@
 //! The wire form of a message as it is written: the JSON the sender puts on the wire.
 
+use habilis_network_util::js_int;
 use serde::Serialize;
 use std::fmt;
 
@@ -18,7 +19,7 @@ pub(super) struct WireOut<'message> {
     kind: &'message MessageKind,
     mesh: &'message MeshId,
     author: &'message Nickname,
-    #[serde(rename = "ts")]
+    #[serde(rename = "ts", with = "js_int::bounded_i64")]
     timestamp: i64,
     body: &'message MessageBody,
     #[serde(skip_serializing_if = "Option::is_none")]

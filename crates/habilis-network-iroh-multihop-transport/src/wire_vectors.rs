@@ -6,6 +6,7 @@
 
 use std::net::SocketAddr;
 
+use habilis_network_util::js_int;
 use iroh::SecretKey;
 use iroh_base::EndpointAddr;
 
@@ -208,6 +209,37 @@ fn the_bytes_a_link_vector_signature_covers_are_the_fixture() {
             "{file}: the domain label comes first, so a signature for anything else cannot be replayed"
         );
     }
+}
+
+/// A vector whose `seq` is one above the bound that a JSON integer holds exactly in `JavaScript`: the reader refuses it, the writer too.
+const SEQ_ABOVE_BOUND: &str = include_str!("../wire-vectors/link-vector-seq-above-bound.json");
+
+#[test]
+fn a_seq_above_the_bound_is_refused_by_the_reader_and_the_writer() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let read: Result<LinkVector, serde_json::Error> = serde_json::from_str(line(SEQ_ABOVE_BOUND));
+    let error = read.expect_err("a seq above the bound is refused");
+    assert!(
+        error.to_string().contains("9007199254740991"),
+        "the refusal names the bound: {error}"
+    );
+
+    let (_, _, underlay, _) = vector_fields();
+    let above = LinkVector::signed(
+        &secret(1),
+        js_int::MAX_SAFE_INTEGER + 1,
+        underlay.clone(),
+        Vec::new(),
+    );
+    assert!(
+        serde_json::to_string(&above).is_err(),
+        "the writer refuses it too"
+    );
+    let at = LinkVector::signed(&secret(1), js_int::MAX_SAFE_INTEGER, underlay, Vec::new());
+    assert!(
+        serde_json::to_string(&at).is_ok(),
+        "the bound itself is written"
+    );
 }
 
 /// The vector as gossip carries it: JSON, with its signature.

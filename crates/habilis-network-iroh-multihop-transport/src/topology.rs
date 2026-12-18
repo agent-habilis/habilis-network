@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use habilis_network_util::js_int;
 use iroh::{EndpointAddr, SecretKey};
 use iroh_base::Signature;
 use n0_future::time::{Duration, Instant, SystemTime};
@@ -35,12 +36,13 @@ pub(crate) const DEFAULT_VECTOR_MAX_AGE: Duration = Duration::from_secs(45);
 /// corrected clock passes that `seq`, for up to this bound. Only the origin does this to itself.
 pub(crate) const MAX_CLOCK_AHEAD: Duration = Duration::from_mins(10);
 
-/// Milliseconds since the Unix epoch: what a vector's `seq` counts.
+/// Milliseconds since the Unix epoch: what a vector's `seq` counts. A clock past the bound that a JSON integer holds exactly (a date
+/// 285 000 years out) reads as the bound, so no `seq` that this node makes is one that a reader refuses.
 pub(crate) fn wall_clock_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            js_int::saturating(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
         })
 }
 
@@ -74,6 +76,8 @@ pub(crate) const LINK_VECTOR_DOMAIN: &[u8] =
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkVector {
     pub(crate) origin: AppId,
+    /// The wall clock in milliseconds at the time of making: at most the bound of a JSON integer in `JavaScript`, which a reader refuses past.
+    #[serde(with = "js_int::bounded_u64")]
     pub(crate) seq: u64,
     /// How to reach this origin's multihop **underlay** endpoint. A hop with no
     /// advertised underlay address cannot be dialed, so any route through it is

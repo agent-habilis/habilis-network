@@ -23,7 +23,7 @@ use iroh_base::{PublicKey, SecretKey, Signature};
 use rand::RngCore;
 use sha2::Sha256;
 
-use crate::{AuthorKey, DedupKey, SymmetricKey};
+use crate::{AuthorKey, DedupKey, SymmetricKey, js_int};
 
 /// A per-peer signing identity — just the secret key. The nickname
 /// it speaks under is carried by the message `author` field and bound to
@@ -191,6 +191,10 @@ impl IdentityProof {
         let identity: [u8; 32] = parse_hex(identity).ok()?.try_into().ok()?;
         let identity = PublicKey::from_bytes(&identity).ok()?;
         let run: u64 = run.parse().ok()?;
+        // The run is a JSON integer in `JavaScript` too (a roster shows it): above 2^53 - 1 it is no run that a node made.
+        if run > js_int::MAX_SAFE_INTEGER {
+            return None;
+        }
         let signature = decode_sig(signature).ok()?;
         let proof = Self {
             identity,
@@ -510,6 +514,27 @@ mod tests {
         }
     }
 
+    /// The run of a proof is a JSON integer in `JavaScript` too: the bound is read, one above it is no proof.
+    #[test]
+    fn a_run_above_the_bound_is_no_proof() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let identity = Identity::from_seed(&[5; 32]);
+        let session = AuthorKey::from([6; 32]);
+        for (run, accepted) in [
+            (js_int::MAX_SAFE_INTEGER, true),
+            (js_int::MAX_SAFE_INTEGER + 1, false),
+            (u64::MAX, false),
+        ] {
+            let proof = identity.prove(&session, "alice", "mesh", run);
+
+            assert_eq!(
+                super::IdentityProof::decode(&proof.encode()).is_some(),
+                accepted,
+                "a run of {run}"
+            );
+        }
+    }
+
     /// One proof has one text: a run with a plus sign or a leading zero, and a key or a signature in capitals,
     /// parsed to the same proof as the canonical text, so two texts named one proof.
     #[test]
@@ -592,7 +617,7 @@ mod tests {
         );
     }
     use super::{Identity, decode_sig, dedup_key16, encode_hex, encode_pubkey, verify};
-    use crate::AuthorKey;
+    use crate::{AuthorKey, js_int};
 
     use crate::crypto;
     use std::fmt;

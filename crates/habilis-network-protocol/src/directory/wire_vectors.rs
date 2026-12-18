@@ -92,3 +92,18 @@ fn the_folder_and_the_table_name_the_same_files() {
     rows.sort();
     assert_eq!(files, rows, "the directory fixtures and the rows differ");
 }
+
+/// The count of peers of an ad is a JSON integer that `JavaScript` holds exactly: the bound is read, one above it is refused.
+#[test]
+fn a_peer_count_above_the_bound_is_refused() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let body = include_str!("../../wire-vectors/directory-ad-v1-body.json").trim_end();
+    let at_bound = body.replace(r#""peers":3"#, r#""peers":9007199254740991"#);
+    let above = body.replace(r#""peers":3"#, r#""peers":9007199254740992"#);
+
+    assert!(Ad::parse(&at_bound).is_some(), "the bound is read");
+    assert!(
+        Ad::parse(&above).is_none(),
+        "one above the bound is refused"
+    );
+}
