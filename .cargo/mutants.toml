@@ -24,6 +24,8 @@ exclude_globs = [
     "crates/habilis-network-wasm/**",
     # reason: the browser benchmark; only a browser runs it.
     "crates/habilis-network-bench-wasm/**",
+    # reason: cfg(kani) only, never built by cargo test, its mutants are configuration noise.
+    "crates/habilis-network-util/src/table/vec_table.rs",
     # reason: the WebRTC code that only the `web` (browser) build compiles.
     "crates/habilis-network-iroh-webrtc-transport/src/web/**",
     # reason: the WebRTC benchmark harness needs a live peer, which no unit test starts.
