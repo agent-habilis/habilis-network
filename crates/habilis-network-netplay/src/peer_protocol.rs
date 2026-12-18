@@ -331,15 +331,48 @@ impl<T: Config> PeerProtocol<T> {
     /// declared disconnected after [`DISCONNECT_TIMEOUT_TICKS`], instead of
     /// staying alive in a handshake that cannot finish.
     fn admit(&mut self, message: &Message<T::Input>, replies: &mut Vec<Message<T::Input>>) -> bool {
-        match self.remote_magic {
-            Some(known) if known != message.magic => {
+        let (kind, token_matches) = match &message.body {
+            Body::SyncRequest { .. } => (BodyKind::Request, false),
+            Body::SyncReply { token } => (BodyKind::Reply, *token == self.sync_token),
+            Body::Input(_)
+            | Body::InputAck { .. }
+            | Body::QualityReport { .. }
+            | Body::QualityReply { .. }
+            | Body::KeepAlive
+            | Body::Checksum { .. } => (BodyKind::Other, false),
+        };
+        match admission(
+            self.state,
+            self.remote_magic,
+            message.magic,
+            kind,
+            token_matches,
+        ) {
+            Admission::Take => true,
+            Admission::Latch => {
+                tracing::debug!(
+                    handle = self.handle.index(),
+                    remote_magic = message.magic,
+                    "latched the peer's session nonce"
+                );
+                self.remote_magic = Some(message.magic);
+                true
+            }
+            Admission::Answer => {
+                if let Body::SyncRequest { token } = &message.body {
+                    replies.push(self.wrap(Body::SyncReply { token: *token }));
+                }
+                false
+            }
+            Admission::Drop(Why::Gone) => false,
+            Admission::Drop(Why::ForeignMagic) => {
                 self.foreign_magic_drops = self.foreign_magic_drops.saturating_add(1);
                 // Powers of two: the drop that matters is the first one, and a
                 // wedged handshake produces thousands a second.
                 if self.foreign_magic_drops.is_power_of_two() {
                     tracing::debug!(
                         handle = self.handle.index(),
-                        expected = known,
+                        expected = self.remote_magic,
                         received = message.magic,
                         drops = self.foreign_magic_drops,
                         "dropped a packet from a foreign session"
@@ -347,49 +380,24 @@ impl<T: Config> PeerProtocol<T> {
                 }
                 false
             }
-            Some(_) => true,
-            None => match &message.body {
-                Body::SyncReply { token }
-                    if self.state == PeerState::Syncing && *token == self.sync_token =>
-                {
+            Admission::Drop(Why::StaleReply) => {
+                if let Body::SyncReply { token } = &message.body {
+                    self.note_stale_reply(*token);
+                }
+                false
+            }
+            Admission::Drop(Why::Unlatched) => {
+                self.unlatched_drops = self.unlatched_drops.saturating_add(1);
+                if self.unlatched_drops.is_power_of_two() {
                     tracing::debug!(
                         handle = self.handle.index(),
-                        remote_magic = message.magic,
-                        "latched the peer's session nonce"
+                        received = message.magic,
+                        drops = self.unlatched_drops,
+                        "dropped a packet before the peer answered this session's handshake"
                     );
-                    self.remote_magic = Some(message.magic);
-                    true
                 }
-                Body::SyncRequest { token } => {
-                    // A disconnected session can never latch, so an answer
-                    // would only start a handshake it cannot finish.
-                    if self.state == PeerState::Syncing {
-                        replies.push(self.wrap(Body::SyncReply { token: *token }));
-                    }
-                    false
-                }
-                Body::SyncReply { token } => {
-                    self.note_stale_reply(*token);
-                    false
-                }
-                Body::Input(_)
-                | Body::InputAck { .. }
-                | Body::QualityReport { .. }
-                | Body::QualityReply { .. }
-                | Body::KeepAlive
-                | Body::Checksum { .. } => {
-                    self.unlatched_drops = self.unlatched_drops.saturating_add(1);
-                    if self.unlatched_drops.is_power_of_two() {
-                        tracing::debug!(
-                            handle = self.handle.index(),
-                            received = message.magic,
-                            drops = self.unlatched_drops,
-                            "dropped a packet before the peer answered this session's handshake"
-                        );
-                    }
-                    false
-                }
-            },
+                false
+            }
         }
     }
 
@@ -527,6 +535,67 @@ enum Dropped {
     /// A first packet that starts past the input delay: a sender files its first real input at frame
     /// `delay`, so frames below the start would never arrive.
     PastDelay,
+}
+
+/// What a packet is, as far as admitting it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    /// A request of the handshake.
+    Request,
+    /// A reply of the handshake.
+    Reply,
+    /// Anything else.
+    Other,
+}
+
+/// Why a packet is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// The peer is disconnected: it is gone for this session, whatever its magic says.
+    Gone,
+    /// The packet is of another session than the one latched.
+    ForeignMagic,
+    /// A reply to a request other than the outstanding one.
+    StaleReply,
+    /// A packet other than a handshake before the peer answered this session's handshake.
+    Unlatched,
+}
+
+/// What a peer does with a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// The packet is of the peer's session: it is acted on, and it resets the silence.
+    Take,
+    /// The packet is the reply that this session asked for: the peer's nonce is latched, and the packet is taken.
+    Latch,
+    /// A request, answered while the handshake runs. It is no sign of life, so the silence is not reset.
+    Answer,
+    /// The packet is dropped, and the silence is not reset.
+    Drop(Why),
+}
+
+/// Which packets of which peer reach the session. A disconnected peer takes nothing, since a late input of it would
+/// land behind the window that the other peers ran on. Until the peer's nonce is latched only the reply to this
+/// session's own request counts, because the first packet to arrive can be a leftover from the peer's previous
+/// match; once it is latched, a packet of another nonce is foreign.
+fn admission(
+    state: PeerState,
+    remote_magic: Option<u32>,
+    magic: u32,
+    kind: BodyKind,
+    token_matches: bool,
+) -> Admission {
+    if state == PeerState::Disconnected {
+        return Admission::Drop(Why::Gone);
+    }
+    match (remote_magic, kind) {
+        (Some(known), _) if known != magic => Admission::Drop(Why::ForeignMagic),
+        (Some(_), _) => Admission::Take,
+        (None, BodyKind::Reply) if state == PeerState::Syncing && token_matches => Admission::Latch,
+        (None, BodyKind::Request) if state == PeerState::Syncing => Admission::Answer,
+        (None, BodyKind::Reply) => Admission::Drop(Why::StaleReply),
+        (None, BodyKind::Request | BodyKind::Other) => Admission::Drop(Why::Unlatched),
+    }
 }
 
 /// The `(frame, input)` pairs of `packet` that are not received yet, when the last frame received
@@ -874,5 +943,31 @@ mod tests {
             "a dropped packet is not a received frame"
         );
         assert_eq!(at.len(), 1, "a first packet at the delay is taken");
+    }
+
+    /// A peer that went quiet past the timeout is gone for this session. A packet of its session that arrives
+    /// later yields no input, which would land behind the window that the survivors have run on, and
+    /// does not reset the silence.
+    #[test]
+    fn a_disconnected_peer_yields_no_input_and_does_not_reset_its_silence() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        peer.state = PeerState::Disconnected;
+        peer.silent_ticks = 700;
+        let mut replies = Vec::new();
+
+        let (inputs, events) = peer.on_message(&input_packet(0, &[1, 2]), &mut replies);
+
+        assert!(
+            inputs.is_empty(),
+            "a disconnected peer yields no input, got {inputs:?}"
+        );
+        assert!(events.is_empty(), "and no event: {events:?}");
+        assert_eq!(peer.silent_ticks, 700, "its silence is not reset");
+        assert_eq!(
+            peer.received_through(),
+            None,
+            "and no frame counts as received"
+        );
     }
 }
