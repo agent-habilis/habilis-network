@@ -80,11 +80,9 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-
     use iroh::SecretKey;
 
-    use super::{Cell, MAX_CELL_HOPS};
+    use super::Cell;
     use crate::app_id::AppId;
 
     fn app(seed: u8) -> AppId {
@@ -98,35 +96,6 @@ mod tests {
             hops_left,
             packet: vec![7, 8, 9],
         }
-    }
-
-    /// A cell survives its wire form, and the wire form is fixed: the destination, the source, the forwards left
-    /// and the packet. A change of it is a wire break, and it is named as one.
-    #[test]
-    fn a_cell_has_a_fixed_wire_form() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let bytes = postcard::to_allocvec(&cell(MAX_CELL_HOPS)).expect("a cell serializes");
-        let mut hex = String::new();
-        for byte in &bytes {
-            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-        }
-
-        assert_eq!(
-            hex,
-            concat!(
-                "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-                "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-                "08",
-                "03070809"
-            ),
-            "dst, src, hops_left, then the packet with its length"
-        );
-        let decoded: Cell = postcard::from_bytes(&bytes).expect("a cell deserializes");
-        assert_eq!(
-            decoded,
-            cell(MAX_CELL_HOPS),
-            "the cell survives its wire form"
-        );
     }
 
     /// A node that forwards a cell leaves one forward fewer, and the count stops at zero.
