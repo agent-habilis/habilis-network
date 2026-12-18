@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use crate::slice_store::{self, Asked, Judged, Restamp};
+use crate::slice_store::{self, Admit, Asked, Judged, Restamp, Room};
 use habilis_network_util::consts::MAX_MESSAGE_SIZE;
 
 /// The winner rule on one frame: a higher version takes the slice and spends a token, a lower one is
@@ -313,4 +313,64 @@ fn a_pull_is_answered_with_at_most_a_page_of_held_distinct_keys() {
         count < limit && limit > 0 && count > 0,
         "an answer cut short by a key that is not held is reachable"
     );
+}
+
+/// The order of the checks of one frame: a frame that loses the winner rule is never full and never spends a token; a
+/// frame of a key that the store holds is never refused as full; only a new key meets the cap; and a token is spent
+/// only by a live frame that carries a new write.
+#[kani::proof]
+fn a_frame_that_loses_spends_nothing_and_only_a_new_key_meets_the_cap() {
+    let held_version: u64 = kani::any();
+    let held_hash: u8 = kani::any();
+    let version: u64 = kani::any();
+    let hash: u8 = kani::any();
+    let holds_key: bool = kani::any();
+    let authors: usize = kani::any();
+    let cap: usize = kani::any();
+    let live: bool = kani::any();
+    let held = if holds_key {
+        Some((held_version, held_hash))
+    } else {
+        None
+    };
+    let judged = slice_store::judge(held, (version, hash));
+    let admit = slice_store::admit(
+        judged,
+        Room {
+            holds_key,
+            authors,
+            cap,
+        },
+        live,
+    );
+    if let Admit::Full = admit {
+        assert!(
+            !holds_key && authors >= cap,
+            "a store refused a frame as full that it had room for"
+        );
+    }
+    if let Admit::Take { token: true } = admit {
+        assert!(
+            live && judged == (Judged::Take { is_new: true }),
+            "a token was spent by a resend or by a tie"
+        );
+    }
+    if let Judged::Take { .. } = judged {
+        assert!(
+            !holds_key || admit != Admit::Full,
+            "the frame of a held key was refused as full"
+        );
+    } else {
+        assert!(
+            admit != Admit::Full && admit != (Admit::Take { token: true }),
+            "a frame that loses was full or spent a token"
+        );
+    }
+    kani::cover!(admit == Admit::Full, "a new key at the cap");
+    kani::cover!(admit == (Admit::Take { token: true }), "a live new write");
+    kani::cover!(
+        admit == (Admit::Take { token: false }) && holds_key,
+        "a tie won by the lower hash, or a resend"
+    );
+    kani::cover!(admit == Admit::Stale, "a stale frame");
 }

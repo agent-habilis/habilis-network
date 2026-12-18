@@ -817,19 +817,31 @@ impl SliceStore {
         }
         let hash = frame.content_hash();
         let held_stamp = self.slices.get(&key).map(|held| (held.version, held.hash));
-        let is_new = match judge(held_stamp, (version, hash)) {
-            Judged::Take { is_new } => is_new,
-            Judged::Stale => return SliceIngest::Stale,
-            Judged::Duplicate => return SliceIngest::Duplicate,
-            Judged::Conflict => return SliceIngest::Conflict,
-        };
-        if !self.slices.contains_key(&key) && self.slices.len() >= self.limits.max_authors {
-            return SliceIngest::Refused(SliceError::TooManyAuthors {
-                limit: self.limits.max_authors,
-            });
-        }
-        if live && is_new && !self.take_token(&key, now, self.receive_burst()) {
-            return SliceIngest::Refused(SliceError::RateLimited);
+        let holds_key = held_stamp.is_some();
+        let admit = admit(
+            judge(held_stamp, (version, hash)),
+            Room {
+                holds_key,
+                authors: self.slices.len(),
+                cap: self.limits.max_authors,
+            },
+            live,
+        );
+        match admit {
+            Admit::Stale => return SliceIngest::Stale,
+            Admit::Duplicate => return SliceIngest::Duplicate,
+            Admit::Conflict => return SliceIngest::Conflict,
+            Admit::Full => {
+                return SliceIngest::Refused(SliceError::TooManyAuthors {
+                    limit: self.limits.max_authors,
+                });
+            }
+            Admit::Take { token: true } => {
+                if !self.take_token(&key, now, self.receive_burst()) {
+                    return SliceIngest::Refused(SliceError::RateLimited);
+                }
+            }
+            Admit::Take { token: false } => {}
         }
         let held = self.slices.get_mut(&key).map(|held| &mut held.value);
         // A version that names the root that this node holds whole keeps the value, so a sweep keeps its chunks.
@@ -954,8 +966,25 @@ impl SliceStore {
     ///
     /// [`SliceError::DraftMismatch`] when the channel, the key or the body differ,
     /// [`SliceError::StaleDraft`] when the slice moved on, and the refusal of
-    /// [`SliceStore::ingest`] for a frame past the cap.
+    /// [`SliceStore::ingest`] for a frame past the cap or a store with no place. A commit that fails gives the token of
+    /// its draft back.
     pub fn commit_local(
+        &mut self,
+        draft: LocalDraft,
+        frame: &Verified,
+        now: Instant,
+    ) -> Result<(), SliceError> {
+        let key = draft.key;
+        let result = self.commit_draft(draft, frame, now);
+        if result.is_err() {
+            // The draft paid a token for a write that did not happen.
+            self.refund_token(&key);
+        }
+        result
+    }
+
+    /// Keeps the frame of `draft`, and spends nothing.
+    fn commit_draft(
         &mut self,
         draft: LocalDraft,
         frame: &Verified,
@@ -981,12 +1010,7 @@ impl SliceStore {
                 }
                 Ok(())
             }
-            SliceIngest::Refused(error) => {
-                if matches!(error, SliceError::TooLarge { .. }) {
-                    self.refund_token(&key);
-                }
-                Err(error)
-            }
+            SliceIngest::Refused(error) => Err(error),
             SliceIngest::Duplicate | SliceIngest::Stale | SliceIngest::Conflict => {
                 Err(SliceError::StaleDraft)
             }
@@ -1095,7 +1119,8 @@ impl SliceStore {
     }
 
     /// Moves the slice of `key` into the pending set, for a key that lost its nickname and can return.
-    /// The slice comes back on `take_pending` when the key rejoins, and it expires with the pending TTL.
+    /// The slice comes back on `take_pending` when the key rejoins, and it expires with the pending TTL. The bucket of the
+    /// key goes with the slice, so a key that never returns leaves nothing behind.
     ///
     /// # Examples
     ///
@@ -1109,6 +1134,7 @@ impl SliceStore {
     /// assert!(store.view().is_empty());
     /// ```
     pub fn park(&mut self, key: &AuthorKey, now: Instant) {
+        self.buckets.remove(key);
         if let Some(slice) = self.slices.remove(key) {
             self.hold_pending(&slice.frame, slice.version, now);
         }
@@ -1479,6 +1505,56 @@ fn judge<Hash: Ord>(held: Option<(u64, Hash)>, incoming: (u64, Hash)) -> Judged 
             Ordering::Less => Judged::Take { is_new: false },
             Ordering::Greater => Judged::Conflict,
         },
+    }
+}
+
+/// What the store has room for: whether it holds the key of the frame, how many authors it holds, and its cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Room {
+    /// The store holds a slice of the key.
+    holds_key: bool,
+    /// The authors that the store holds.
+    authors: usize,
+    /// The most authors that the store holds.
+    cap: usize,
+}
+
+/// What a store does with a frame, after the winner rule and the author cap, and before any token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admit {
+    /// The held slice has a higher version.
+    Stale,
+    /// The frame is the held one.
+    Duplicate,
+    /// The versions tie and the held hash is the lower one.
+    Conflict,
+    /// The key is new and the store holds as many authors as its cap.
+    Full,
+    /// The frame takes the slice. `token` is whether it spends one token of its author: a live frame that carries a new
+    /// write does, and a resend or a tie won by a lower hash is the same write seen again, so it does not.
+    Take {
+        /// The take spends a token.
+        token: bool,
+    },
+}
+
+/// The order of the checks of one frame: the winner rule first, so a frame that loses changes nothing and spends
+/// nothing, then the author cap, which only a new key can meet (a frame of a held key replaces its slice), then the
+/// token.
+fn admit(judged: Judged, room: Room, live: bool) -> Admit {
+    match judged {
+        Judged::Stale => Admit::Stale,
+        Judged::Duplicate => Admit::Duplicate,
+        Judged::Conflict => Admit::Conflict,
+        Judged::Take { is_new } => {
+            if !room.holds_key && room.authors >= room.cap {
+                Admit::Full
+            } else {
+                Admit::Take {
+                    token: live && is_new,
+                }
+            }
+        }
     }
 }
 
@@ -3120,6 +3196,23 @@ mod tests {
         );
     }
 
+    /// A parked key that never returns leaves nothing but its pending frame, which expires: a bucket kept for it would
+    /// outlive the pending set, and a flood of keys that join and lose their nickname would grow the buckets without bound.
+    #[test]
+    fn park_removes_the_bucket_with_the_slice() {
+        let mut store = store();
+        let now = Instant::now();
+        store.ingest(&frame(key(1), 1, json!({})), true, now);
+        assert_eq!(store.bucket_count(), 1, "a live write must keep a bucket");
+        store.park(&key(1), now);
+        assert_eq!(store.authors(), 0, "park must remove the slice");
+        assert_eq!(store.bucket_count(), 0, "park must remove the bucket");
+        assert!(
+            store.take_pending(&key(1), now).is_some(),
+            "the slice of a parked key waits for its return"
+        );
+    }
+
     #[test]
     fn forget_removes_the_slice_and_the_bucket_and_refuses_the_key() {
         let mut store = store();
@@ -4099,6 +4192,33 @@ mod tests {
                 Err(SliceError::TooLarge { .. })
             ),
             "the frame with its real overhead must be refused at commit"
+        );
+        assert!(
+            store.prepare_local(&key(1), Map::new(), now).is_ok(),
+            "a refused commit must refund the only token"
+        );
+    }
+
+    /// A commit that the store refuses for any reason changes nothing, so the token of its draft comes back: a full
+    /// store refuses the first write of the own key, and each retry would burn one token.
+    #[test]
+    fn a_commit_of_a_full_store_refunds_the_token() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(1), 1, 1);
+        let mut store = SliceStore::new(Channel::Meta, limits, 0);
+        let now = Instant::now();
+        assert_eq!(
+            store.ingest(&frame(key(2), 1, json!({"a": 1})), false, now),
+            SliceIngest::Applied,
+            "another author fills the only place"
+        );
+        let draft = store
+            .prepare_local(&key(1), Map::new(), now)
+            .expect("the draft takes the only token");
+        let signed = frame_of(&draft, key(1));
+        assert_eq!(
+            store.commit_local(draft, &signed, now),
+            Err(SliceError::TooManyAuthors { limit: 1 }),
+            "a full store refuses a new author"
         );
         assert!(
             store.prepare_local(&key(1), Map::new(), now).is_ok(),
