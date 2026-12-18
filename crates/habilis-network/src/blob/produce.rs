@@ -32,11 +32,11 @@ use crate::protocol::meshes::LookupOpts;
 use crate::transport::PayloadPath;
 use crate::util::consts::MAX_BLOB_BYTES;
 
-use super::store::BlobStore;
+use super::store::{BlobEntry, BlobStore};
 use super::ticket::BlobTicket;
 use super::{
-    BAD_SECRET, BlobDigest, ContentId, DONE, HASH_LEN, RELAY_REFUSED_CODE, SECRET_LEN, TOO_SLOW,
-    UNKNOWN_BLOB, wait_online,
+    BlobDigest, ContentId, DONE, HASH_LEN, REFUSED, RELAY_REFUSED_CODE, SECRET_LEN, TOO_SLOW,
+    wait_online,
 };
 use std::fs::File;
 use tokio::fs::File as tokio_File;
@@ -326,8 +326,8 @@ async fn serve_connection(
 
 /// The fetch protocol, producer side. Reads the fixed 64-byte request
 /// (`sha256 ‖ secret`), authenticates against the addressed blob's secret, then
-/// streams `size ‖ <bytes>` from the spool file. A bad secret or unknown hash
-/// closes the connection with a coded reason.
+/// streams `size ‖ <bytes>` from the spool file. An unknown hash and a bad secret
+/// close the connection with the same coded reason.
 async fn serve_stream(
     connection: &Connection,
     mut send: SendStream,
@@ -353,19 +353,12 @@ async fn serve_stream(
     // Resolve under the lock, then release it before streaming from disk.
     let served = {
         let guard = store.lock().await;
-        match guard.get(&hash) {
-            None => None,
-            Some(entry) if ct_eq(token.as_bytes(), entry.secret.as_bytes()) => {
-                Some((entry.path.clone(), entry.size))
-            }
-            Some(_) => {
-                connection.close(BAD_SECRET.into(), b"bad secret");
-                return Ok(());
-            }
-        }
+        let spooled: Option<&BlobEntry> = guard.get(&hash);
+        let opened = spooled.filter(|entry| ct_eq(token.as_bytes(), entry.secret.as_bytes()));
+        opened.map(|entry| (entry.path.clone(), entry.size))
     };
     let Some((path, size)) = served else {
-        connection.close(UNKNOWN_BLOB.into(), b"unknown blob");
+        connection.close(REFUSED.into(), b"refused");
         return Ok(());
     };
 
