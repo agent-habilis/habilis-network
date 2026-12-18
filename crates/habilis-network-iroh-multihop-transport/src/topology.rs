@@ -516,7 +516,7 @@ mod fuzz {
             return;
         };
         let signed = vector.is_signed_by_origin();
-        let _ = signing_bytes(&vector.origin, vector.seq, &vector.underlay, &vector.links);
+        let _ = signing_bytes(&vector.origin, vector.seq.get(), &vector.underlay, &vector.links);
 
         let written = serde_json::to_vec(&vector).expect("a vector that was read serializes");
         let again: LinkVector =
@@ -524,7 +524,7 @@ mod fuzz {
         assert_eq!(again, vector, "a vector reads back as itself");
 
         let mut topology = Topology::with_max_age(Duration::from_secs(60));
-        let kept = topology.ingest_at(vector.clone(), Instant::now(), vector.seq);
+        let kept = topology.ingest_at(vector.clone(), Instant::now(), vector.seq.get());
         assert!(
             !kept || signed,
             "a topology kept a vector that its origin did not sign"
