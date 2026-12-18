@@ -15,7 +15,7 @@ mod daemon_state;
 mod free_guard;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub use daemon_record::DaemonRecord;
@@ -122,11 +122,19 @@ fn lock_file_of(entry: io::Result<fs::DirEntry>) -> Option<io::Result<PathBuf>> 
 /// # Errors
 /// The file cannot be read. A file that does not exist is [`io::ErrorKind::NotFound`]: no such member.
 pub fn read_record(lock_path: &Path) -> io::Result<Option<DaemonRecord>> {
-    let mut text = String::new();
-    File::open(lock_path)?
-        .take(RECORD_LIMIT)
-        .read_to_string(&mut text)?;
-    Ok(DaemonRecord::parse(&text))
+    record_in(&File::open(lock_path)?)
+}
+
+/// The record in the open lock `file`, read from its start; the position of the file does not move.
+///
+/// # Errors
+/// The file cannot be read.
+pub(crate) fn record_in(file: &File) -> io::Result<Option<DaemonRecord>> {
+    use std::os::unix::fs::FileExt as _;
+    let mut bytes: Vec<u8> = vec![0; usize::try_from(RECORD_LIMIT).unwrap_or(usize::MAX)];
+    let count = file.read_at(&mut bytes, 0)?;
+    bytes.truncate(count);
+    Ok(DaemonRecord::parse(&String::from_utf8_lossy(&bytes)))
 }
 
 /// Take the lock of `lock_path`, and wait for the daemon that holds it to end: the call returns when the daemon is

@@ -997,7 +997,7 @@ fn record_key_holder(lock: &mut File) -> Result<()> {
 /// earlier holder until the next holder writes its own, so the pid counts only when a process with that pid
 /// runs with the recorded start.
 #[cfg(all(unix, feature = "host"))]
-fn key_holder(lock: &File, _lock_path: &Path) -> Option<u32> {
+fn key_holder(lock: &File) -> Option<u32> {
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
     use std::os::unix::fs::FileExt as _;
@@ -1214,13 +1214,14 @@ pub(crate) fn hold_daemon_lock(
     }
 }
 
-/// The pid of the live daemon that the record in the lock file at `lock_path` names. The first start takes the lock
+/// The pid of the live daemon that the record in the held lock file `lock` names, read from the handle that was
+/// checked, with no second open of the path. The first start takes the lock
 /// before it writes its record, so for a moment the file holds the record of an earlier daemon: a pid that does not
 /// run now with the recorded start is not the holder, and the system may have given it to another process.
 #[cfg(all(unix, feature = "host"))]
-fn daemon_holder(_lock: &File, lock_path: &Path) -> Option<u32> {
+fn daemon_holder(lock: &File) -> Option<u32> {
     use super::registry::{self, DaemonRecord};
-    let written: Option<DaemonRecord> = registry::read_record(lock_path).ok().flatten();
+    let written: Option<DaemonRecord> = registry::record_in(lock).ok().flatten();
     let holder: Option<DaemonRecord> =
         written.filter(|line| matches!(line.state(), registry::DaemonState::Live));
     holder.map(|line| line.pid)
@@ -1242,13 +1243,13 @@ pub(crate) enum LockTry {
 /// Open the lock file at `lock_path` (made when it is missing) and try its lock once. `holder` reads the pid of the
 /// live holder from a lock file that is held.
 #[cfg(all(unix, feature = "host"))]
-fn try_lock_file(lock_path: &Path, holder: fn(&File, &Path) -> Option<u32>) -> Result<LockTry> {
+fn try_lock_file(lock_path: &Path, holder: fn(&File) -> Option<u32>) -> Result<LockTry> {
     let file = open_lock(lock_path)?;
     if try_lock(&file, lock_path)? {
         Ok(LockTry::Taken(file))
     } else {
         Ok(LockTry::Held {
-            holder: holder(&file, lock_path),
+            holder: holder(&file),
         })
     }
 }
