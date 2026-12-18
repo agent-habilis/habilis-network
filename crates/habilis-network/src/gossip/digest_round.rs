@@ -185,11 +185,10 @@ impl DigestRound {
         let Some(reading) = self.reading.get_mut(&channel) else {
             return;
         };
-        let next = reading.index + 1;
-        if next >= reading.total {
+        let Some(next) = next_page(reading.index, reading.total) else {
             self.reading.remove(&channel);
             return;
-        }
+        };
         reading.index = next;
         reading.asked = None;
         reading.next_at = now + DIGEST_SERVE_WINDOW / 4;
@@ -200,6 +199,12 @@ impl DigestRound {
     pub(crate) fn reading_count(&self) -> usize {
         self.reading.len()
     }
+}
+
+/// The page after `index` of a digest of `total` pages, or `None` when `index` was the last: the reading ends. The step
+/// is a checked sum, so a count near the top of `usize` ends the reading and never wraps.
+fn next_page(index: usize, total: usize) -> Option<usize> {
+    index.checked_add(1).filter(|next| *next < total)
 }
 
 impl DigestRound {
@@ -734,3 +739,6 @@ mod tests {
         assert!(!planned.contains(&stranger), "a stranger is not pulled");
     }
 }
+
+#[cfg(kani)]
+mod proofs;
