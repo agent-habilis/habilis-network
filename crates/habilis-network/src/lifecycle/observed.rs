@@ -30,11 +30,7 @@ impl Observed {
     pub(crate) fn refused() -> Self {
         Self {
             surfaceable: false,
-            update: membership_update::MembershipUpdate {
-                returned: false,
-                joined_new: false,
-                stale: true,
-            },
+            update: membership_update::MembershipUpdate::Stale,
         }
     }
 }
@@ -54,7 +50,7 @@ pub(crate) fn observe(
     let bounds = membership_update::FreshnessBounds::current();
     let proves = bounds.proves_presence(&message.kind, message.timestamp);
     let update = membership_update::compute_observed_proving(message, proves, state);
-    if !update.stale {
+    if !update.stale() {
         // The roster is keyed by author key. The nickname is the label that the key uses now. A
         // goodbye is not a rename: it can name any nickname, and the departure reads the one that
         // the roster recorded.
@@ -126,7 +122,7 @@ pub(crate) fn observe(
             }
         }
     }
-    if update.returned || update.joined_new {
+    if update.joined_new() {
         backfill::owe(state, key, Instant::now());
         // A key that enters the roster under a nickname whose dial hint was made by a key that is
         // not live (quiet, lapsed or pruned) does not inherit the hint: a directed send would
@@ -139,7 +135,7 @@ pub(crate) fn observe(
             state.forget_peer_endpoint(message.author.as_str());
         }
     }
-    membership_update::apply(&update, key, state);
+    membership_update::apply(update, key, state);
 
     // Join horizon: the node still relays everything (the backfill
     // keeps the mesh's set uniform), but a message stamped before we
@@ -151,7 +147,7 @@ pub(crate) fn observe(
     // with a slow clock stamps its frames before our join, and it is shown once a second live
     // frame proves that it sends now. A message is still shown only when its own stamp is past
     // the join horizon (`surfaceable`).
-    let sends_now = !update.stale
+    let sends_now = !update.stale()
         && message.timestamp < state.joined_at
         && membership_update::note_live_run(message, proves, state);
     let shown_peer = surfaceable || sends_now;
@@ -173,7 +169,7 @@ pub(crate) fn observe(
     // exactly-once instead. A durable frame (state, meta) of a peer we have not seen does not put
     // the peer in the roster, and an arrival for it would be a peer that the rows and the count
     // omit.
-    let entry = Entry::of(&update);
+    let entry = Entry::of(update);
     let step = Surfacing::of(SurfaceInput {
         entry,
         shown: shown_peer,
@@ -1292,7 +1288,7 @@ mod churn_red {
 
                 let replay = membership_update::compute_for(&last, &state);
                 assert!(
-                    replay.stale && !replay.returned,
+                    replay.stale() && !replay.returned(),
                     "{name}: a copy of the last frame returned the peer: {replay:?}"
                 );
                 let next = alive(&rig.mesh, &who, &peer, on_its_clock(Duration::ZERO));
@@ -3289,7 +3285,7 @@ mod churn_red {
         let joined = joined.sign(&new_run);
         let update = membership_update::compute_for(&joined, &state);
         assert!(
-            !update.stale && update.joined_new,
+            !update.stale() && update.joined_new(),
             "the first frame of a new key in the second of the old goodbye is stale: {update:?}"
         );
     }

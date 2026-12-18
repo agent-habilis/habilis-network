@@ -54,7 +54,7 @@ fn h5_a_pre_join_backlog_frame_adds_no_ghost_to_the_count() {
     for ghost in ["swift-cedar", "lost-heron", "calm-otter"] {
         let frame = chat(ghost, &Identity::generate(), before_join);
         let update = compute_for(&frame, &state);
-        apply(&update, frame.key(), &mut state);
+        apply(update, frame.key(), &mut state);
     }
 
     assert_eq!(

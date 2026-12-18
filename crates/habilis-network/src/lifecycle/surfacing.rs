@@ -21,13 +21,11 @@ pub(super) enum Entry {
 
 impl Entry {
     /// The entry that a membership update says. A return comes first: it is shown whatever else the update says.
-    pub(super) fn of(update: &MembershipUpdate) -> Self {
-        if update.returned {
-            Self::Returned
-        } else if update.stale {
-            Self::Stale
-        } else {
-            Self::Steady
+    pub(super) fn of(update: MembershipUpdate) -> Self {
+        match update {
+            MembershipUpdate::Returned => Self::Returned,
+            MembershipUpdate::Stale => Self::Stale,
+            MembershipUpdate::JoinedNew | MembershipUpdate::Present => Self::Steady,
         }
     }
 }

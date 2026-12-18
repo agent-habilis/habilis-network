@@ -5,7 +5,7 @@ use std::time::Duration;
 use habilis_network_protocol::{MessageKind, PresenceSubtype, UnixSecs};
 
 use crate::lifecycle::heartbeat::QUIET_TTL;
-use crate::lifecycle::membership_update::FreshnessBounds;
+use crate::lifecycle::membership_update::{FreshnessBounds, MembershipUpdate};
 
 /// A symbolic span, up to a year: the alive timeout of a configuration.
 fn any_timeout() -> Duration {
@@ -66,4 +66,43 @@ fn a_frame_proves_presence_only_inside_its_bound_and_never_far_ahead_or_left() {
         selector == 1 && !proves && !bounds.is_far_ahead(stamp),
         "a live frame that is too old"
     );
+}
+
+/// What an update says of the roster is one of four things, so the three flags can never disagree: a stale update changes
+/// nothing, a return is a roster change and is greeted like a newcomer, and only a return reads as returned.
+#[kani::proof]
+fn an_update_is_one_of_four_and_a_return_is_greeted_like_a_newcomer() {
+    let pick: u8 = kani::any();
+    let update = match pick % 4 {
+        0 => MembershipUpdate::Stale,
+        1 => MembershipUpdate::Returned,
+        2 => MembershipUpdate::JoinedNew,
+        _ => MembershipUpdate::Present,
+    };
+
+    assert!(
+        !(update.stale() && (update.returned() || update.joined_new())),
+        "a stale update changes no roster entry"
+    );
+    assert_eq!(
+        update.returned(),
+        update == MembershipUpdate::Returned,
+        "only a return reads as returned"
+    );
+    assert!(
+        !update.returned() || update.joined_new(),
+        "a peer that is back is greeted like a newcomer"
+    );
+    assert_eq!(
+        update.joined_new(),
+        matches!(
+            update,
+            MembershipUpdate::Returned | MembershipUpdate::JoinedNew
+        ),
+        "a newcomer or a return is a roster change, nothing else is"
+    );
+    kani::cover!(update == MembershipUpdate::Returned, "a return");
+    kani::cover!(update == MembershipUpdate::JoinedNew, "a newcomer");
+    kani::cover!(update == MembershipUpdate::Stale, "a stale update");
+    kani::cover!(update == MembershipUpdate::Present, "a peer in the roster");
 }

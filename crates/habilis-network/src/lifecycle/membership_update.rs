@@ -16,20 +16,39 @@ use std::time::Duration;
 /// Summary of how a newly received message changes our view of the
 /// sender's membership. Computed from the message kind + current state
 /// as a pure function; applied afterwards by the caller.
-#[derive(Debug, Clone)]
-pub(crate) struct MembershipUpdate {
-    /// The sender was in `quiet` (evicted as silent) and this
-    /// message proves they're back. Triggers `peer_return` output and
-    /// re-inclusion in `peers`.
-    pub returned: bool,
-    /// This is the first time we've seen this author. Gates the
-    /// state-file write and the `has joined` line (we suppress it
-    /// when `returned` — we print `came back` instead).
-    pub joined_new: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MembershipUpdate {
     /// The message proves no presence: a key that said goodbye signed it, or it is a copy of a
     /// frame of a quiet peer that does not prove the peer is back. It adds the sender to nothing
     /// and surfaces no arrival.
-    pub stale: bool,
+    Stale,
+    /// The sender was in `quiet` (evicted as silent) and this message proves they're back.
+    /// Triggers `peer_return` output and re-inclusion in `peers`. A peer that is back has lost
+    /// our address as a newcomer has, so it is greeted as one.
+    Returned,
+    /// This is the first time we've seen this author, and the message proves presence. Gates the
+    /// state-file write and the `has joined` line.
+    JoinedNew,
+    /// The sender is in the roster already, or the message adds it to nothing.
+    Present,
+}
+
+impl MembershipUpdate {
+    /// The message proves no presence.
+    pub(crate) fn stale(self) -> bool {
+        self == Self::Stale
+    }
+
+    /// The message brings a quiet peer back.
+    pub(crate) fn returned(self) -> bool {
+        self == Self::Returned
+    }
+
+    /// The message puts its sender in the roster as a newcomer or as a peer that is back: both are
+    /// greeted, owed the backfill and shown our `PeerInfo`.
+    pub(crate) fn joined_new(self) -> bool {
+        matches!(self, Self::Returned | Self::JoinedNew)
+    }
 }
 
 /// Our clock and the alive timeout, with the quiet TTL, that a frame stamp is read against, read once: a frame is judged against one
@@ -207,11 +226,7 @@ fn compute_proving(
     let quiet = state.quiet.contains(&key);
     let proves_return = proves && stamped_after_last_heard(key, timestamp, state);
     if quiet && !proves_return {
-        return MembershipUpdate {
-            returned: false,
-            joined_new: false,
-            stale: true,
-        };
+        return MembershipUpdate::Stale;
     }
     let known = state.peers.contains(&key);
     let unseen = match kind {
@@ -241,10 +256,12 @@ fn compute_proving(
     };
     // A first contact is an arrival only when the frame proves presence: an old durable frame
     // that a relay re-sends (a peer that left long ago, or after the quiet TTL) is no arrival.
-    MembershipUpdate {
-        returned: quiet,
-        joined_new: unseen && proves,
-        stale: false,
+    if quiet {
+        MembershipUpdate::Returned
+    } else if unseen && proves {
+        MembershipUpdate::JoinedNew
+    } else {
+        MembershipUpdate::Present
     }
 }
 
@@ -267,11 +284,7 @@ fn compute_for_proving(
     state: &EventLoopState,
 ) -> MembershipUpdate {
     if state.key_said_goodbye(message.key()) {
-        return MembershipUpdate {
-            returned: false,
-            joined_new: false,
-            stale: true,
-        };
+        return MembershipUpdate::Stale;
     }
     compute_proving(
         proves,
@@ -365,7 +378,7 @@ pub(crate) fn compute_observed_proving(
 ) -> MembershipUpdate {
     let update = compute_for_proving(proves, message, state);
     let key = message.key();
-    let steps_back: bool = update.stale
+    let steps_back: bool = update.stale()
         && state.quiet.contains(&key)
         && !state.key_said_goodbye(key)
         && proves
@@ -376,7 +389,7 @@ pub(crate) fn compute_observed_proving(
     }
     // A live peer steps its clock back too. Its frames stay behind the stamps on record and refresh
     // the sweep, but they would not set a nickname until they pass those stamps.
-    let live_steps_back: bool = !update.stale
+    let live_steps_back: bool = !update.stale()
         && state.peers.contains(&key)
         && proves
         && is_live_kind(&message.kind)
@@ -401,32 +414,29 @@ fn drop_stamps(key: AuthorKey, state: &mut EventLoopState) {
 pub(crate) fn leaves_sender_in_roster(message: &Verified, state: &EventLoopState) -> bool {
     let proves = FreshnessBounds::current().proves_presence(&message.kind, message.timestamp);
     let update = compute_for_proving(proves, message, state);
-    !update.stale && (update.joined_new || update.returned || state.peers.contains(&message.key()))
+    !update.stale() && (update.joined_new() || state.peers.contains(&message.key()))
 }
 
 /// Apply a membership update to the mutable state. Mirror of the
 /// pure `compute`: all side effects live here so tests of `compute`
 /// remain free of any mutation.
-pub(crate) fn apply(update: &MembershipUpdate, key: AuthorKey, state: &mut EventLoopState) {
-    if update.returned {
+pub(crate) fn apply(update: MembershipUpdate, key: AuthorKey, state: &mut EventLoopState) {
+    if update.returned() {
         state.quiet.remove(&key);
         // A peer that is back is not quiet any more: its old recency must not make the sweep read
         // it as a peer that outlived the quiet TTL.
         state.quiet_since.remove(&key);
         state.clock_evidence.quiet_aged.remove(&key);
-        state.peers.insert(key);
     }
-    if update.joined_new {
+    if update.joined_new() {
         state.peers.insert(key);
-    }
-    if update.returned || update.joined_new {
         state.promote_stored_proof(key);
         state.apply_pending_seal_key(key, Instant::now());
         state.write_peer_count();
         tracing::debug!(
             key = %key,
-            returned = update.returned,
-            joined_new = update.joined_new,
+            returned = update.returned(),
+            joined_new = update.joined_new(),
             peers = state.peers.len(),
             "roster changed"
         );
@@ -465,11 +475,11 @@ mod tests {
             &state,
         );
         assert!(
-            update.joined_new,
+            update.joined_new(),
             "a first message from a new author is joined_new"
         );
         assert!(
-            !update.returned,
+            !update.returned(),
             "a first message from a new author is not a return"
         );
     }
@@ -485,8 +495,8 @@ mod tests {
             UnixSecs::from(0),
             &state,
         );
-        assert!(!update.joined_new, "a known author is not joined_new");
-        assert!(!update.returned, "a known author is not a return");
+        assert!(!update.joined_new(), "a known author is not joined_new");
+        assert!(!update.returned(), "a known author is not a return");
     }
 
     #[test]
@@ -501,7 +511,7 @@ mod tests {
             UnixSecs::from(0),
             &state,
         );
-        assert!(!update.joined_new, "a left message is never joined_new");
+        assert!(!update.joined_new(), "a left message is never joined_new");
     }
 
     #[test]
@@ -516,11 +526,11 @@ mod tests {
             &state,
         );
         assert!(
-            update.returned,
+            update.returned(),
             "a message from a quiet peer marks it returned"
         );
         assert!(
-            update.joined_new,
+            update.joined_new(),
             "a message from a quiet peer is joined_new too"
         ); // not in peers yet
     }
@@ -539,7 +549,7 @@ mod tests {
             &state,
         );
         assert!(
-            update.joined_new,
+            update.joined_new(),
             "an alive frame from an unknown author is joined_new"
         );
     }
@@ -548,12 +558,8 @@ mod tests {
     fn apply_inserts_into_peers_on_joined_new() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        let update = MembershipUpdate {
-            returned: false,
-            joined_new: true,
-            stale: false,
-        };
-        apply(&update, test_key("swift-cedar"), &mut state);
+        let update = MembershipUpdate::JoinedNew;
+        apply(update, test_key("swift-cedar"), &mut state);
         assert!(
             state.peers.contains(&test_key("swift-cedar")),
             "applying a joined_new update inserts the peer"
@@ -565,12 +571,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
         state.quiet_for_test("swift-cedar");
-        let update = MembershipUpdate {
-            returned: true,
-            joined_new: false,
-            stale: false,
-        };
-        apply(&update, test_key("swift-cedar"), &mut state);
+        let update = MembershipUpdate::Returned;
+        apply(update, test_key("swift-cedar"), &mut state);
         assert!(
             !state.quiet.contains(&test_key("swift-cedar")),
             "applying a returned update removes the peer from quiet"
@@ -601,12 +603,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let key = test_key("swift-cedar");
         let (mut state, endpoint) = state_holding_a_proof_of(key);
-        let update = MembershipUpdate {
-            returned: false,
-            joined_new: true,
-            stale: false,
-        };
-        apply(&update, key, &mut state);
+        let update = MembershipUpdate::JoinedNew;
+        apply(update, key, &mut state);
         assert_eq!(
             state.proven_endpoints.trusted(&key),
             Some(endpoint),
@@ -620,12 +618,8 @@ mod tests {
         let key = test_key("swift-cedar");
         let (mut state, endpoint) = state_holding_a_proof_of(key);
         state.quiet.insert(key);
-        let update = MembershipUpdate {
-            returned: true,
-            joined_new: false,
-            stale: false,
-        };
-        apply(&update, key, &mut state);
+        let update = MembershipUpdate::Returned;
+        apply(update, key, &mut state);
         assert_eq!(
             state.proven_endpoints.trusted(&key),
             Some(endpoint),
@@ -676,12 +670,12 @@ mod tests {
         ] {
             let back = compute(&kind, test_key(who.as_str()), now, &state);
             assert!(
-                back.returned && !back.stale,
+                back.returned() && !back.stale(),
                 "{kind:?} sent after the silence"
             );
             let copy = compute(&kind, test_key(who.as_str()), before, &state);
             assert!(
-                copy.stale && !copy.returned && !copy.joined_new,
+                copy.stale() && !copy.returned() && !copy.joined_new(),
                 "{kind:?} sent before the silence"
             );
         }
@@ -709,7 +703,7 @@ mod tests {
             state.peer_stamp.insert(test_key(who.as_str()), stamp);
             let replay = compute(&alive, test_key(who.as_str()), stamp, &state);
             assert!(
-                replay.stale && !replay.returned,
+                replay.stale() && !replay.returned(),
                 "a replay of the last frame from a clock {clock}"
             );
         }
@@ -726,11 +720,11 @@ mod tests {
         let kind = MessageKind::PeerInfo;
         let stale_copy = compute(&kind, test_key(who.as_str()), old, &state);
         assert!(
-            !stale_copy.joined_new,
+            !stale_copy.joined_new(),
             "{kind:?} stamped 2 h ago made an arrival"
         );
         let fresh = compute(&kind, test_key(who.as_str()), UnixSecs::now(), &state);
-        assert!(fresh.joined_new, "{kind:?} stamped now is an arrival");
+        assert!(fresh.joined_new(), "{kind:?} stamped now is an arrival");
     }
 
     /// The clocks of two nodes differ, and the difference changes nothing: a replay is stale and a
@@ -754,7 +748,7 @@ mod tests {
             &state,
         );
         assert!(
-            ahead.stale && !ahead.returned,
+            ahead.stale() && !ahead.returned(),
             "a replay from a clock 30 s ahead"
         );
         state
@@ -767,7 +761,7 @@ mod tests {
             &state,
         );
         assert!(
-            behind.returned && !behind.stale,
+            behind.returned() && !behind.stale(),
             "a meta change from a clock 30 s behind"
         );
     }
@@ -791,7 +785,7 @@ mod tests {
             heard_at + Duration::from_secs(120),
             &state,
         );
-        assert!(replay.stale && !replay.returned, "{replay:?}");
+        assert!(replay.stale() && !replay.returned(), "{replay:?}");
     }
 
     /// Known limit. A peer that sends only a durable frame (a meta change, a peer info) from a clock
@@ -812,7 +806,7 @@ mod tests {
             UnixSecs::now() - Duration::from_secs(120),
             &state,
         );
-        assert!(update.returned && !update.stale, "{update:?}");
+        assert!(update.returned() && !update.stale(), "{update:?}");
     }
 
     /// A sender whose clock runs 120 s behind stamps every frame 120 s old on our clock. A live
@@ -836,7 +830,7 @@ mod tests {
             UnixSecs::now() - Duration::from_secs(120),
             &state,
         );
-        assert!(update.returned && !update.stale, "{update:?}");
+        assert!(update.returned() && !update.stale(), "{update:?}");
     }
 
     /// An instant 20 s before `at`: the next frame of a live peer comes one alive interval later.
@@ -871,7 +865,7 @@ mod tests {
                 let counted = index + 1;
                 if counted < STEP_BACK_FRAMES {
                     assert!(
-                        update.stale && !update.returned,
+                        update.stale() && !update.returned(),
                         "step {step:?}: frame {counted} of the run returned the peer"
                     );
                     // The next frame comes one alive interval later on our clock.
@@ -883,7 +877,7 @@ mod tests {
                     run.at = back_20_secs(run.at);
                 } else {
                     assert!(
-                        update.returned && !update.stale,
+                        update.returned() && !update.stale(),
                         "step {step:?}: the run of {STEP_BACK_FRAMES} frames did not return the peer: {update:?}"
                     );
                 }
@@ -914,7 +908,7 @@ mod tests {
                 &state,
             );
             assert!(
-                !far.joined_new,
+                !far.joined_new(),
                 "{kind:?} stamped 2 h ahead made an arrival"
             );
             let near = compute(
@@ -924,7 +918,7 @@ mod tests {
                 &state,
             );
             assert!(
-                near.joined_new,
+                near.joined_new(),
                 "{kind:?} stamped 50 min ahead is the clock of an honest peer"
             );
         }
@@ -946,7 +940,7 @@ mod tests {
         for repeat in 0..10 {
             let update = compute_observed(&one, &mut state);
             assert!(
-                update.stale && !update.returned,
+                update.stale() && !update.returned(),
                 "the same frame, seen {} times, returned the peer",
                 repeat + 1
             );
@@ -955,7 +949,7 @@ mod tests {
             let stamp = UnixSecs::now() + Duration::from_secs(index * 30);
             let update = compute_observed(&live_frame(&who, &by, stamp), &mut state);
             assert!(
-                update.stale && !update.returned,
+                update.stale() && !update.returned(),
                 "burst frame {index}, with no spacing, returned the peer"
             );
         }
@@ -973,7 +967,7 @@ mod tests {
             .insert(by.author_key(), UnixSecs::now() + Duration::from_hours(1));
         for index in 0..STEP_BACK_FRAMES + 3 {
             let update = compute_observed(&frames(&who, u64::from(index)), &mut state);
-            if update.returned {
+            if update.returned() {
                 return true;
             }
             if let Some(run) = state.clock_evidence.step_back.get_mut(&by.author_key()) {
@@ -1025,7 +1019,7 @@ mod tests {
             let stamp = UnixSecs::now() + Duration::from_secs(u64::from(index) * 30);
             let update = compute_observed(&live_frame(&who, &by, stamp), &mut state);
             assert!(
-                update.stale && !update.returned,
+                update.stale() && !update.returned(),
                 "replay {index} of a slow series returned the peer"
             );
             if let Some(run) = state.clock_evidence.step_back.get_mut(&by.author_key()) {
@@ -1052,7 +1046,7 @@ mod tests {
             let stamp = UnixSecs::now() + Duration::from_secs(u64::from(index) * 20);
             let update = compute_observed(&live_frame(&who, &by, stamp), &mut state);
             assert!(
-                update.stale && !update.returned,
+                update.stale() && !update.returned(),
                 "frame {index} of a key that said goodbye returned the peer"
             );
             if let Some(run) = state.clock_evidence.step_back.get_mut(&by.author_key()) {
@@ -1093,7 +1087,7 @@ mod tests {
         for (kind, stamp, frame) in frames {
             let update = compute_for(&frame, &state);
             assert!(
-                update.stale && !update.joined_new,
+                update.stale() && !update.joined_new(),
                 "{kind:?} stamped {stamp} of a key that said goodbye"
             );
         }
@@ -1114,7 +1108,7 @@ mod tests {
         joined.timestamp = at;
         let update = compute_for(&joined.sign(&Identity::generate()), &state);
         assert!(
-            !update.stale && update.joined_new,
+            !update.stale() && update.joined_new(),
             "a new key in the second of an old goodbye is an arrival: {update:?}"
         );
     }
@@ -1130,12 +1124,12 @@ mod tests {
         let mut state = fresh_state();
         let left = Message::new_left(&mesh, &who).sign(&leaver);
         assert!(
-            !compute_for(&left, &state).stale,
+            !compute_for(&left, &state).stale(),
             "the first goodbye of a key is not stale"
         );
         state.note_left(leaver.author_key());
         assert!(
-            compute_for(&left, &state).stale,
+            compute_for(&left, &state).stale(),
             "a copy of the goodbye is stale"
         );
     }
@@ -1153,12 +1147,15 @@ mod tests {
 
         let replay = Message::new_joined(&mesh, &who).sign(&leaver);
         let update = compute_for(&replay, &state);
-        assert!(update.stale && !update.joined_new, "a replay of the leaver");
+        assert!(
+            update.stale() && !update.joined_new(),
+            "a replay of the leaver"
+        );
 
         let newcomer = Message::new_joined(&mesh, &who).sign(&Identity::generate());
         let arrival = compute_for(&newcomer, &state);
         assert!(
-            !arrival.stale && arrival.joined_new,
+            !arrival.stale() && arrival.joined_new(),
             "another key takes the nickname"
         );
     }

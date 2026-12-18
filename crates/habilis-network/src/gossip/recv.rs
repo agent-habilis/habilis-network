@@ -649,7 +649,7 @@ pub(crate) async fn ingest_from(
         return;
     };
     let surfaceable = observed.surfaceable;
-    if observed.update.joined_new {
+    if observed.update.joined_new() {
         greet_new_peer(&verified, state, context).await;
     }
 
@@ -935,7 +935,7 @@ async fn dispatch_infra(
     match &message.kind {
         MessageKind::PeerInfo => {
             // A stale frame proves no presence: it registers no endpoint and starts no dial.
-            if !update.stale {
+            if !update.stale() {
                 handle_peer_info(message, state, context).await;
             }
             return ControlFlow::Break(());
@@ -1016,7 +1016,7 @@ async fn dispatch_infra(
             )
             .await;
             if matches!(subtype, PresenceSubtype::Alive | PresenceSubtype::Joined)
-                && !update.stale
+                && !update.stale()
                 && state.in_roster(&message.key())
             {
                 app.on_peer_sync(&message.key(), state, context).await;
@@ -1103,7 +1103,7 @@ async fn roster_gate(
             context.sink.emit(NodeEvent::Error(line));
         }
         let observed = lifecycle::observe(verified, state, context);
-        if observed.update.returned || observed.update.joined_new {
+        if observed.update.joined_new() {
             promote_pending(verified.key(), Instant::now(), state, app, context);
         }
         // The check before `observe` is pure. A quiet peer whose clock stepped back returns when `observe` completes
@@ -3313,11 +3313,7 @@ mod first_contact_tests {
             let started = TokioInstant::now();
             let window = started + Duration::from_secs(10);
             state.arm_ping_round(PingRound::new(&probe, started, window, None));
-            let update = MembershipUpdate {
-                returned: false,
-                joined_new: false,
-                stale: false,
-            };
+            let update = MembershipUpdate::Present;
 
             for run in &runs {
                 let pong =
@@ -5772,12 +5768,8 @@ mod first_contact_tests {
                 "the key of an unknown signer did not wait for its join"
             );
 
-            let joined = MembershipUpdate {
-                returned: false,
-                joined_new: true,
-                stale: false,
-            };
-            membership_update::apply(&joined, bob_key, &mut state);
+            let joined = MembershipUpdate::JoinedNew;
+            membership_update::apply(joined, bob_key, &mut state);
             assert_eq!(
                 state.seal_key_of(&bob_key),
                 Some(&bob.seal_public()),
@@ -6812,6 +6804,48 @@ mod first_contact_tests {
             assert!(
                 change_first.peerinfo_flood.is_none(),
                 "a state frame does not mark its author present"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A peer back from quiet has lost our address as a newcomer has, so its first frame floods our `PeerInfo`
+    /// whatever the kind of the frame: a fresh `State` frame brings a quiet peer back, and it is greeted.
+    #[test]
+    fn a_quiet_peer_that_returns_with_a_state_frame_is_greeted() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut app = Inert;
+            let peer = Identity::generate();
+            let key = peer.author_key();
+            let mut state = fresh_state();
+            state.quiet.insert(key);
+            state.quiet_since.insert(key, clock::Instant::now());
+            state.names.insert(key, nick("late"));
+            let change = Message::new_channel_event(
+                &node.mesh,
+                &nick("late"),
+                MessageBody::try_new(r#"{"version":1,"value":{}}"#).expect("a JSON body"),
+                Channel::State,
+            )
+            .sign(&peer);
+
+            ingest(
+                change.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert!(
+                state.peers.contains(&key),
+                "precondition: the state frame brought the quiet peer back"
+            );
+            assert!(
+                state.peerinfo_flood.is_some(),
+                "a quiet peer came back with a state frame and was not told our address"
             );
             node.endpoint.close().await;
         });
@@ -8210,11 +8244,7 @@ mod left_tests {
                 sink: &sink,
             };
             let message = Message::new_left(&mesh, &leaver).sign(&leaver_run);
-            let update = MembershipUpdate {
-                returned: false,
-                joined_new: false,
-                stale: false,
-            };
+            let update = MembershipUpdate::Present;
             let mut app = Inert;
             handle_presence(
                 PresenceEvent {

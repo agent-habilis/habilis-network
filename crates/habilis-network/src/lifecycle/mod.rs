@@ -981,7 +981,7 @@ mod departed_tests {
 
             let replay = Message::new_left(&mesh, &who).sign(&first_run);
             let observed = observe(&replay, &mut state, &context);
-            assert!(observed.update.stale, "a copy of a goodbye is not stale");
+            assert!(observed.update.stale(), "a copy of a goodbye is not stale");
             assert!(
                 !state.peers.contains(&second_key),
                 "a replayed goodbye of the first run returned the quiet second run"
@@ -1028,7 +1028,7 @@ mod departed_tests {
             let replay = Message::new_joined(&mesh, &who).sign(&departed);
             let observed = observe(&replay, &mut state, &context);
             assert!(
-                observed.update.stale,
+                observed.update.stale(),
                 "a stale frame of a departed key is stale"
             );
             assert!(

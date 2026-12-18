@@ -288,7 +288,7 @@ pub(crate) async fn handle_presence(
     }
     if subtype == PresenceSubtype::Left {
         end_session(message.key(), Goodbye::Signed(message), state, app, context).await;
-    } else if subtype == PresenceSubtype::Joined && !update.stale {
+    } else if subtype == PresenceSubtype::Joined && !update.stale() {
         // Every `joined` re-floods our `PeerInfo`, newcomer and rejoin
         // alike. A newcomer linked to the *rendezvous*, so no `NeighborUp`
         // fires on this loop to re-send it and our arrival flood predates
@@ -297,7 +297,7 @@ pub(crate) async fn handle_presence(
         // with no endpoint binding reads "unreachable" forever). Throttled
         // by `joined_refloods_peerinfo`.
         let now = Instant::now();
-        if state.joined_refloods_peerinfo(update.joined_new, now) {
+        if state.joined_refloods_peerinfo(update.joined_new(), now) {
             gossip::broadcast_peer_info(state, context).await;
             state.last_sent_at = now;
         }
@@ -315,7 +315,7 @@ pub(crate) async fn handle_presence(
         }
         let key = message.key();
         let step = Surfacing::of(SurfaceInput {
-            entry: Entry::of(update),
+            entry: Entry::of(*update),
             shown: surfaceable,
             proves: true,
             standing: standing_of(&key, state),
@@ -333,7 +333,7 @@ pub(crate) async fn handle_presence(
                 });
                 tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer joined (announced)");
             }
-            Surfacing::Return if !update.returned => {
+            Surfacing::Return if !update.returned() => {
                 show_return(key, &message.author, state, context);
             }
             Surfacing::Nothing | Surfacing::HoldBack | Surfacing::Return => {}
