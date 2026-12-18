@@ -63,3 +63,6 @@ pub(super) fn plan<Victim, Victims: IntoIterator<Item = (Victim, usize)>>(
         BudgetPlan::RefuseTotal
     }
 }
+
+#[cfg(kani)]
+mod proofs;

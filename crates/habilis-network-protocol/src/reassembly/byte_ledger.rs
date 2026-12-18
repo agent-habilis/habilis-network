@@ -65,3 +65,6 @@ impl<Map> ByteLedger<Map> {
             .hold(author, self.authors.held(&author) - bytes);
     }
 }
+
+#[cfg(kani)]
+mod proofs;
