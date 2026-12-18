@@ -9,6 +9,8 @@
 //! directions, then [`PeerState::Running`] for the match, then
 //! [`PeerState::Disconnected`] if the peer goes quiet past the timeout.
 
+use habilis_network::protocol::js_number::JsUint;
+
 use crate::config::Config;
 use crate::frame::Frame;
 use crate::input_queue::QUEUE_LEN;
@@ -82,9 +84,9 @@ pub(crate) enum PeerEvent {
         /// The frame that disagreed.
         frame: Frame,
         /// Our checksum.
-        local: u64,
+        local: JsUint,
         /// Theirs.
-        remote: u64,
+        remote: JsUint,
     },
 }
 
@@ -122,9 +124,9 @@ pub(crate) struct PeerProtocol<T: Config> {
     remote_advantage: i32,
     time_sync: TimeSync,
     /// Checksums we have advertised, so a mismatch can be attributed.
-    local_checksums: Vec<(Frame, u64)>,
+    local_checksums: Vec<(Frame, JsUint)>,
     /// Checksums of the peer for frames that we had not published yet, kept until we do.
-    remote_checksums: Vec<(Frame, u64)>,
+    remote_checksums: Vec<(Frame, JsUint)>,
     /// Desyncs found when our own checksum came after the peer's, until the next tick reports them.
     deferred: Vec<PeerEvent>,
     /// Packets discarded for carrying a foreign session nonce, sync replies
@@ -213,7 +215,7 @@ impl<T: Config> PeerProtocol<T> {
     ///
     /// Records as well as sends: the comparison happens on whichever side
     /// receives the *other's* value, so both need their own on file.
-    pub(crate) fn checksum_message(&mut self, frame: Frame, checksum: u64) -> Message<T::Input> {
+    pub(crate) fn checksum_message(&mut self, frame: Frame, checksum: JsUint) -> Message<T::Input> {
         self.local_checksums.push((frame, checksum));
         // Only recent frames can still be contested.
         if self.local_checksums.len() > CHECKSUMS_KEPT {
@@ -281,7 +283,7 @@ impl<T: Config> PeerProtocol<T> {
                         // Clamped to i8's range immediately above, so this
                         // conversion cannot fail.
                         frame_advantage: i8::try_from(advantage).unwrap_or(0),
-                        ping: u64::from(self.silent_ticks),
+                        ping: JsUint::from(self.silent_ticks),
                     }));
                 }
                 self.time_sync.advance(
@@ -635,7 +637,7 @@ enum Compare {
 }
 
 /// Compare our checksum of a frame, if we have published it, with the peer's.
-fn compare(ours: Option<u64>, theirs: u64) -> Compare {
+fn compare(ours: Option<JsUint>, theirs: JsUint) -> Compare {
     match ours {
         Some(value) if value == theirs => Compare::Match,
         Some(_) => Compare::Desync,
@@ -756,6 +758,7 @@ mod tests {
     use crate::player_handle::PlayerHandle;
     use crate::test_game::TestGame;
     use crate::transport::Message;
+    use habilis_network::protocol::js_number::JsUint;
 
     use crate::{test_game, transport};
 
@@ -1046,12 +1049,12 @@ mod tests {
             magic: 0x1111_2222,
             body: Body::Checksum {
                 frame: Frame::new(8),
-                checksum: 5,
+                checksum: JsUint::from(5),
             },
         };
 
         let (_, at_arrival) = peer.on_message(&theirs, &mut replies);
-        let _ = peer.checksum_message(Frame::new(8), 6);
+        let _ = peer.checksum_message(Frame::new(8), JsUint::from(6));
         let (_, at_tick) = peer.tick(Frame::new(9));
 
         assert!(at_arrival.is_empty(), "nothing to compare with yet");
@@ -1059,8 +1062,8 @@ mod tests {
             at_tick,
             vec![PeerEvent::Desync {
                 frame: Frame::new(8),
-                local: 6,
-                remote: 5
+                local: JsUint::from(6),
+                remote: JsUint::from(5)
             }],
             "the difference is reported when ours is published"
         );
@@ -1076,14 +1079,14 @@ mod tests {
             magic: 0x1111_2222,
             body: Body::Checksum {
                 frame: Frame::new(8),
-                checksum: 5,
+                checksum: JsUint::from(5),
             },
         };
 
-        let _ = first.checksum_message(Frame::new(8), 5);
+        let _ = first.checksum_message(Frame::new(8), JsUint::from(5));
         let (_, ours_first) = first.on_message(&theirs, &mut replies);
         let (_, theirs_first) = second.on_message(&theirs, &mut replies);
-        let _ = second.checksum_message(Frame::new(8), 5);
+        let _ = second.checksum_message(Frame::new(8), JsUint::from(5));
         let (_, after) = second.tick(Frame::new(9));
 
         assert!(

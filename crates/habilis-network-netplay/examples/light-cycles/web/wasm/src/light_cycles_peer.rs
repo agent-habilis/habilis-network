@@ -8,6 +8,7 @@ use crate::outcome_dto::outcome_dto;
 use crate::roster_entry_dto::RosterEntryDto;
 use crate::{MAX_CATCH_UP_TICKS, js_error, parse_dir};
 use habilis_network::embed::SilentSink;
+use habilis_network::protocol::js_number::JsUint;
 use habilis_network::protocol::{LookupOpts, MeshConfig, Nickname, TransportPolicy};
 use habilis_network::runtime::{
     Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_config, setup_mesh,
@@ -162,8 +163,8 @@ impl LightCyclesPeer {
             })
             .collect();
         let dto = HudDto {
-            match_number: snapshot.match_number,
-            present: snapshot.present,
+            match_number: JsUint::saturating(snapshot.match_number),
+            present: JsUint::saturating_usize(snapshot.present),
             waiting: snapshot.waiting,
             desynced: snapshot.desynced,
             syncing: snapshot.syncing,

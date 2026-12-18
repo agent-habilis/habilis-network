@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use habilis_network::protocol::js_int;
+use habilis_network::protocol::js_number::JsUint;
 
 use crate::config::Config;
 use crate::frame::{Frame, InputStatus};
@@ -43,7 +43,7 @@ pub struct StateCell<S>(Arc<Mutex<CellInner<S>>>);
 struct CellInner<S> {
     frame: Frame,
     state: Option<S>,
-    checksum: Option<u64>,
+    checksum: Option<JsUint>,
 }
 
 impl<S> Clone for StateCell<S> {
@@ -76,7 +76,7 @@ impl<S> fmt::Debug for StateCell<S> {
 
 /// The 53 bits of a checksum that the session compares and sends: the two 64-bit halves folded together by xor, then the low 53 bits, so a
 /// game whose hash sits in the high half still tells two states apart.
-fn fold_to_53_bits(checksum: u128) -> u64 {
+fn fold_to_53_bits(checksum: u128) -> JsUint {
     let [
         l0,
         l1,
@@ -97,7 +97,7 @@ fn fold_to_53_bits(checksum: u128) -> u64 {
     ] = checksum.to_le_bytes();
     let low = u64::from_le_bytes([l0, l1, l2, l3, l4, l5, l6, l7]);
     let high = u64::from_le_bytes([h0, h1, h2, h3, h4, h5, h6, h7]);
-    (low ^ high) & js_int::MAX_SAFE_INTEGER
+    JsUint::masked(low ^ high)
 }
 
 impl<S> StateCell<S> {
@@ -136,7 +136,7 @@ impl<S> StateCell<S> {
     /// # Panics
     /// If the cell's lock is poisoned.
     #[must_use]
-    pub fn checksum(&self) -> Option<u64> {
+    pub fn checksum(&self) -> Option<JsUint> {
         self.0.lock().expect("state cell lock poisoned").checksum
     }
 }
@@ -242,7 +242,8 @@ impl<T: Config> fmt::Debug for Request<T> {
 mod tests {
     use super::StateCell;
     use crate::frame::Frame;
-    use habilis_network::protocol::js_int;
+    use habilis_network::protocol::js_number;
+    use habilis_network::protocol::js_number::JsUint;
 
     /// Two checksums that differ only in the high 64 bits are two checksums once saved.
     #[test]
@@ -270,22 +271,34 @@ mod tests {
         cell.save(Frame::new(1), 0, Some(u128::from(u64::MAX)));
         assert_eq!(
             cell.checksum(),
-            Some(js_int::MAX_SAFE_INTEGER),
+            Some(JsUint::MAX),
             "a low half of all ones keeps 53 ones"
         );
 
         cell.save(Frame::new(1), 0, Some(u128::MAX));
-        assert_eq!(cell.checksum(), Some(0), "equal halves fold to nothing");
+        assert_eq!(
+            cell.checksum(),
+            Some(JsUint::ZERO),
+            "equal halves fold to nothing"
+        );
 
         cell.save(Frame::new(1), 0, Some((7_u128 << 64) | 5));
-        assert_eq!(cell.checksum(), Some(2), "the halves are xored");
+        assert_eq!(
+            cell.checksum(),
+            Some(JsUint::from(2)),
+            "the halves are xored"
+        );
 
         cell.save(
             Frame::new(1),
             0,
-            Some(u128::from(js_int::MAX_SAFE_INTEGER) + 1),
+            Some(u128::from(js_number::MAX_SAFE_INTEGER) + 1),
         );
-        assert_eq!(cell.checksum(), Some(0), "bit 53 of the fold is not kept");
+        assert_eq!(
+            cell.checksum(),
+            Some(JsUint::ZERO),
+            "bit 53 of the fold is not kept"
+        );
 
         cell.save(Frame::new(1), 0, None);
         assert_eq!(cell.checksum(), None, "no checksum stays none");

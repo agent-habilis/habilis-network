@@ -3,7 +3,7 @@
 use std::array;
 
 use crate::mesh::lobby::{Epoch, MAX_EPOCH_STEP, Proposal, SessionId};
-use habilis_network::protocol::js_int;
+use habilis_network::protocol::js_number;
 
 /// The most keys a proposal holds in a proof, and the keys a proof draws them from.
 const MOST_PLAYERS: usize = 3;
@@ -21,8 +21,8 @@ impl Owned {
     fn any() -> Self {
         Self {
             // A value of the wire: an epoch and a session id are at most the bound that a JavaScript number holds, and the wire refuses more.
-            epoch: kani::any_where(|epoch: &u64| *epoch <= js_int::MAX_SAFE_INTEGER),
-            session_id: kani::any_where(|id: &u64| *id <= js_int::MAX_SAFE_INTEGER),
+            epoch: kani::any_where(|epoch: &u64| *epoch <= js_number::MAX_SAFE_INTEGER),
+            session_id: kani::any_where(|id: &u64| *id <= js_number::MAX_SAFE_INTEGER),
             keys: array::from_fn(|_| kani::any_where(|key: &u8| *key < 3)),
             length: kani::any_where(|length: &usize| *length <= MOST_PLAYERS),
         }
@@ -167,23 +167,26 @@ fn the_next_epoch_never_leaves_the_bound_or_goes_back() {
 
     assert_eq!(
         epoch.get(),
-        number.min(js_int::MAX_SAFE_INTEGER),
+        number.min(js_number::MAX_SAFE_INTEGER),
         "an epoch above the bound is the last epoch"
     );
     assert!(next.get() >= epoch.get(), "an epoch never goes back");
     assert_eq!(
         next.get(),
-        if epoch.get() == js_int::MAX_SAFE_INTEGER {
-            js_int::MAX_SAFE_INTEGER
+        if epoch.get() == js_number::MAX_SAFE_INTEGER {
+            js_number::MAX_SAFE_INTEGER
         } else {
             epoch.get() + 1
         },
         "the next epoch is one more, and the last is followed by itself"
     );
-    kani::cover!(epoch.get() == js_int::MAX_SAFE_INTEGER, "the last epoch");
-    kani::cover!(epoch.get() < js_int::MAX_SAFE_INTEGER, "an ordinary epoch");
+    kani::cover!(epoch.get() == js_number::MAX_SAFE_INTEGER, "the last epoch");
     kani::cover!(
-        number > js_int::MAX_SAFE_INTEGER,
+        epoch.get() < js_number::MAX_SAFE_INTEGER,
+        "an ordinary epoch"
+    );
+    kani::cover!(
+        number > js_number::MAX_SAFE_INTEGER,
         "a number above the bound"
     );
 }
