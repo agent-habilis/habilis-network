@@ -128,30 +128,6 @@ mod wire_vectors;
 
 #[cfg(test)]
 mod tests {
-    /// The start of a process is an identity, not a counter: a start above the largest integer that `JavaScript` holds exactly is
-    /// refused when it is written and read as no record, and never saturated into the start of another process.
-    #[test]
-    fn a_start_above_the_largest_javascript_integer_is_refused_both_ways() {
-        let above = MAX_SAFE_INTEGER + 1;
-        let at_bound = record(7, MAX_SAFE_INTEGER);
-
-        let written = record(7, above).to_line();
-        let line = at_bound.to_line().expect("a start at the bound is written");
-        let past = line.replace("9007199254740991", "9007199254740992");
-
-        assert!(written.is_err(), "a start above the bound is not written");
-        assert_eq!(
-            DaemonRecord::parse(&line),
-            Some(at_bound),
-            "a start at the bound reads back"
-        );
-        assert_eq!(
-            DaemonRecord::parse(&past),
-            None,
-            "a start above the bound reads as no record"
-        );
-    }
-
     use std::io;
     use std::path::PathBuf;
     use std::process::{self, Command};
@@ -218,5 +194,29 @@ mod tests {
         assert_eq!(own, DaemonState::Live, "this process with its own start");
         assert_eq!(reused, DaemonState::Gone, "this pid with another start");
         assert_eq!(reaped, DaemonState::Gone, "the pid of a reaped child");
+    }
+
+    /// The start of a process is an identity, not a counter: a start above the largest integer that `JavaScript` holds exactly is
+    /// refused when it is written and read as no record, and never saturated into the start of another process.
+    #[test]
+    fn a_start_above_the_largest_javascript_integer_is_refused_both_ways() {
+        let above = MAX_SAFE_INTEGER + 1;
+        let at_bound = record(7, MAX_SAFE_INTEGER);
+
+        let written = record(7, above).to_line();
+        let line = at_bound.to_line().expect("a start at the bound is written");
+        let past = line.replace("9007199254740991", "9007199254740992");
+
+        assert!(written.is_err(), "a start above the bound is not written");
+        assert_eq!(
+            DaemonRecord::parse(&line),
+            Some(at_bound),
+            "a start at the bound reads back"
+        );
+        assert_eq!(
+            DaemonRecord::parse(&past),
+            None,
+            "a start above the bound reads as no record"
+        );
     }
 }
