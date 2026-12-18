@@ -28,7 +28,7 @@ pub struct RosterSnapshot {
     /// The members of the roster.
     pub peers: Vec<RosterEntry>,
     /// How many members there are.
-    #[serde(serialize_with = "js_int::saturating_usize::serialize")]
+    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
     pub count: usize,
     /// The member key of this node on this mesh, or `None` where there is no file to keep a key in.
     pub own_member: Option<AuthorKey>,

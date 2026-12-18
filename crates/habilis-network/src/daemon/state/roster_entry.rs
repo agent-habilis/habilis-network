@@ -41,7 +41,7 @@ pub struct RosterEntry {
     /// identity), and `key` is the key of one run.
     pub member: Option<AuthorKey>,
     /// Seconds since the member was last heard from.
-    #[serde(serialize_with = "js_int::saturating_option_u64::serialize")]
+    #[serde(serialize_with = "js_int::serialize_saturating_option_u64")]
     pub last_seen_secs_ago: Option<u64>,
     /// Whether the member has been silent past the alive timeout.
     pub quiet: bool,

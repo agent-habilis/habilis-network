@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::js_int;
+
 use super::DaemonState;
 use crate::protocol::{MeshId, Nickname};
 use crate::util::process;
@@ -46,6 +48,7 @@ pub struct DaemonRecord {
 #[derive(Serialize)]
 struct LineOut<'record> {
     pid: u32,
+    #[serde(with = "js_int::bounded_u64")]
     start: u64,
     mesh: &'record str,
     nickname: &'record str,
@@ -56,6 +59,7 @@ struct LineOut<'record> {
 #[derive(Deserialize)]
 struct LineIn {
     pid: u32,
+    #[serde(with = "js_int::bounded_u64")]
     start: u64,
     mesh: String,
     nickname: String,
@@ -124,11 +128,36 @@ mod wire_vectors;
 
 #[cfg(test)]
 mod tests {
+    /// The start of a process is an identity, not a counter: a start above the largest integer that `JavaScript` holds exactly is
+    /// refused when it is written and read as no record, and never saturated into the start of another process.
+    #[test]
+    fn a_start_above_the_largest_javascript_integer_is_refused_both_ways() {
+        let above = MAX_SAFE_INTEGER + 1;
+        let at_bound = record(7, MAX_SAFE_INTEGER);
+
+        let written = record(7, above).to_line();
+        let line = at_bound.to_line().expect("a start at the bound is written");
+        let past = line.replace("9007199254740991", "9007199254740992");
+
+        assert!(written.is_err(), "a start above the bound is not written");
+        assert_eq!(
+            DaemonRecord::parse(&line),
+            Some(at_bound),
+            "a start at the bound reads back"
+        );
+        assert_eq!(
+            DaemonRecord::parse(&past),
+            None,
+            "a start above the bound reads as no record"
+        );
+    }
+
     use std::io;
     use std::path::PathBuf;
     use std::process::{self, Command};
 
     use super::{DaemonRecord, DaemonState};
+    use crate::protocol::js_int::MAX_SAFE_INTEGER;
     use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
     use crate::util::process as system;
     use crate::util::process_start::ProcessStart;

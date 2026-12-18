@@ -26,10 +26,10 @@ pub struct Syncing {
     /// The root of the chunked value: the hex of the hash that the chunks hash to.
     pub root: String,
     /// The chunks that this node holds of the value. A fetch keeps none until it has all, so this is 0.
-    #[serde(serialize_with = "js_int::saturating_usize::serialize")]
+    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
     pub have: usize,
     /// The chunks that the value has.
-    #[serde(serialize_with = "js_int::saturating_usize::serialize")]
+    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
     pub of: usize,
     /// Why this node refused the bytes of the value, when it did. The pointer still waits, and a reader keeps seeing
     /// the last complete version. It is absent while the chunks are only on their way.

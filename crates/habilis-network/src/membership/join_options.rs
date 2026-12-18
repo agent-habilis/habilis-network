@@ -15,6 +15,8 @@ use crate::runtime::{
 use crate::util::tuning;
 use anyhow::Result;
 use serde::Deserialize;
+
+use crate::protocol::js_int;
 use tokio::sync::mpsc;
 
 use super::membership_app::{DEPARTURE_GRACE, INBOUND_CAP, Inbound, MembershipApp, Request};
@@ -88,6 +90,7 @@ pub struct JoinOptions {
     pub relay_urls: Vec<String>,
     /// Cap on the direct connections of the node, and the size of the gossip active view. An
     /// absent value is the engine default of 16. A number below 8, `0` too, is a setup error.
+    #[serde(with = "js_int::bounded_usize")]
     pub max_connections: usize,
     /// Where the node listens. Tests only: a node of the product listens on every interface. A
     /// test that runs on one machine keeps its members off the network with `Bind::Loopback`.
@@ -476,6 +479,23 @@ pub fn resolve_kind(
 
 #[cfg(test)]
 mod tests {
+    /// A browser hands the cap as a number: above the largest integer that `JavaScript` holds exactly it is no number the page
+    /// could have meant, and it is refused.
+    #[test]
+    fn a_cap_above_the_largest_javascript_integer_is_refused() {
+        let at_bound: serde_json::Result<JoinOptions> =
+            serde_json::from_str(r#"{"maxConnections":9007199254740991}"#);
+        let past: serde_json::Result<JoinOptions> =
+            serde_json::from_str(r#"{"maxConnections":9007199254740992}"#);
+
+        assert!(at_bound.is_ok(), "the bound itself is a number");
+        let refusal = past.expect_err("past the bound is refused");
+        assert!(
+            refusal.to_string().contains("9007199254740991"),
+            "the message names the bound: {refusal}"
+        );
+    }
+
     use crate::protocol::{LookupOpts, RelayChoice};
     use crate::runtime;
     use crate::util::tuning;

@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use iroh::EndpointId;
 use serde::Serialize;
 
+use crate::protocol::js_int;
+
 #[cfg(feature = "multihop")]
 use habilis_network_iroh_multihop_transport::{AppId, TopologyView};
 
@@ -29,16 +31,21 @@ pub struct TopologySnapshot {
     /// The endpoint id of this node, in hex, or `None` while the admission table does not know it.
     pub self_id: Option<String>,
     /// The cap on the direct connections of the node.
+    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
     pub max_connections: usize,
     /// The units of the ceiling now: a gossip neighbor, a session and a connection to one peer
     /// are one unit.
+    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
     pub direct_units: usize,
     /// How many units the count is over the ceiling by.
+    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
     pub over_ceiling: usize,
     /// The peers that the node holds a connection, a session or a gossip link to, units and extras
     /// together.
+    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
     pub connected_peers: usize,
     /// The cap on the connected peers in all.
+    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
     pub connected_cap: usize,
     /// Every peer that the node holds a connection, a session or a gossip link to.
     pub peers: Vec<PeerLink>,
@@ -176,6 +183,55 @@ impl EventLoopState {
 
 #[cfg(test)]
 mod tests {
+    /// The counts of the snapshot and the counters of its graph go to `JavaScript` as plain numbers: above the largest exact
+    /// integer they read as it.
+    #[test]
+    fn the_counts_above_the_largest_javascript_integer_serialize_as_the_bound() {
+        use crate::protocol::js_int::MAX_SAFE_INTEGER;
+        use crate::topology::{TopologyGraph, TopologySnapshot};
+
+        let snapshot = TopologySnapshot {
+            self_id: None,
+            max_connections: usize::MAX,
+            direct_units: usize::MAX,
+            over_ceiling: usize::MAX,
+            connected_peers: usize::MAX,
+            connected_cap: usize::MAX,
+            peers: Vec::new(),
+            graph: Some(TopologyGraph {
+                self_id: "aa".to_owned(),
+                edges: Vec::new(),
+                turned_back: u64::MAX,
+                no_next_hop: u64::MAX,
+                hop_limit: u64::MAX,
+                stuck: Vec::new(),
+            }),
+        };
+
+        let json = serde_json::to_value(&snapshot).expect("a snapshot serializes");
+
+        for field in [
+            "max_connections",
+            "direct_units",
+            "over_ceiling",
+            "connected_peers",
+            "connected_cap",
+        ] {
+            assert_eq!(
+                json[field],
+                serde_json::json!(MAX_SAFE_INTEGER),
+                "{field} saturates at the bound"
+            );
+        }
+        for field in ["turned_back", "no_next_hop", "hop_limit"] {
+            assert_eq!(
+                json["graph"][field],
+                serde_json::json!(MAX_SAFE_INTEGER),
+                "{field} saturates at the bound"
+            );
+        }
+    }
+
     use iroh::EndpointAddr;
 
     use crate::testing::{endpoint_id, fresh_state, nick};
