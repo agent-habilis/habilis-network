@@ -51,7 +51,8 @@ fn a_dial_needs_room_no_link_no_cooldown_no_block_and_no_deferral() {
     );
 }
 
-/// The two ends of a new pair with distinct ids, one first sighting each: exactly one defers, so one dials.
+/// The two ends of a new pair with distinct ids, one first sighting each: exactly one defers, the higher id.
+/// Whether the other end then dials depends on its links, so the cover shows a dial and the proof does not claim one.
 #[kani::proof]
 fn of_two_ends_on_a_first_sighting_exactly_one_defers() {
     let low: u8 = kani::any();
