@@ -1,6 +1,7 @@
 //! [`DiskStore`]: the backend that owns its chunks.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::iter::Enumerate;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -31,6 +32,58 @@ where
     }
 }
 
+/// The end of the name of a temp file that [`write_atomic`] makes: a hidden name that no chunk, map or table has.
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// The binds of the store, and how many times they changed: the count names the table that a flush writes.
+#[derive(Debug, Default)]
+struct BindTable {
+    binds: HashMap<String, Bind>,
+    version: u64,
+}
+
+impl BindTable {
+    /// The text of the table, one line for each bind.
+    fn text(&self) -> String {
+        let mut text = String::new();
+        for (key, bind) in &self.binds {
+            text.push_str(&bind.line(key));
+            text.push('\n');
+        }
+        text
+    }
+}
+
+/// Whether `name` is the name of a temp file of [`write_atomic`].
+fn is_temp_name(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    text.starts_with('.') && text.ends_with(TEMP_SUFFIX)
+}
+
+/// Remove the temp files that a write left when a crash cut it: in the root, in `maps`, and in each shard of `chunks`. A
+/// store has one owner at a time, so no write of another is in flight when it opens.
+fn remove_temp_files(root: &Path) {
+    let mut directories = vec![root.to_path_buf(), root.join("maps")];
+    if let Ok(shards) = fs::read_dir(root.join("chunks")) {
+        for shard in shards.flatten() {
+            directories.push(shard.path());
+        }
+    }
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if is_temp_name(&name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// The count of writes so far, which names the temp file of each.
 static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
 
@@ -52,7 +105,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
     // A name of its own for each write: two writes of one path must not share a temp file, or one truncates what the
     // other is writing and renames it short, or finds its temp file renamed away.
     let write = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
-    let temp: PathBuf = parent.join(format!(".{stem}.{}.{write}.tmp", process::id()));
+    let temp: PathBuf = parent.join(format!(".{stem}.{}.{write}{TEMP_SUFFIX}", process::id()));
     let written = (|| {
         let mut handle =
             fs::File::create(&temp).map_err(store(|| format!("creating {}", temp.display())))?;
@@ -83,7 +136,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
 #[derive(Debug)]
 pub struct DiskStore {
     root: PathBuf,
-    binds: Mutex<HashMap<String, Bind>>,
+    binds: Mutex<BindTable>,
+    /// The version of the table that the file holds. A flush takes it, so tables reach the file in the order of their versions
+    /// and no reader of a bind waits for the disk.
+    flushed: Mutex<u64>,
     /// The chunks taken while a reclamation pass was open.
     ledger: PassLedger,
 }
@@ -103,10 +159,12 @@ impl DiskStore {
         fs::create_dir_all(root.join("maps")).map_err(store(|| {
             format!("creating {}", root.join("maps").display())
         }))?;
+        remove_temp_files(&root);
         let binds = load_binds(&root.join("binds.tsv"));
         Ok(Self {
             root,
-            binds: Mutex::new(binds),
+            binds: Mutex::new(BindTable { binds, version: 0 }),
+            flushed: Mutex::new(0),
             ledger: PassLedger::default(),
         })
     }
@@ -144,15 +202,6 @@ impl DiskStore {
             }
         }
         found
-    }
-
-    fn flush_binds(&self, binds: &HashMap<String, Bind>) -> Result<(), ChunkError> {
-        let mut text = String::new();
-        for (key, bind) in binds {
-            text.push_str(&bind.line(key));
-            text.push('\n');
-        }
-        write_atomic(&self.root.join("binds.tsv"), text.as_bytes())
     }
 }
 
@@ -215,7 +264,10 @@ impl DiskStore {
             .binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?;
-        Ok(binds.get(&file.key).and_then(|bind| bind.root_for(file)))
+        Ok(binds
+            .binds
+            .get(&file.key)
+            .and_then(|bind| bind.root_for(file)))
     }
 
     fn put_now(&self, hash: ChunkHash, bytes: &[u8]) -> Result<(), ChunkError> {
@@ -244,14 +296,28 @@ impl DiskStore {
     }
 
     fn set_bind_now(&self, file: &FileId, root: Root) -> Result<(), ChunkError> {
-        // The flush is under the lock: two binds flush in the order that they were made, so the file never goes back to
-        // an older table.
-        let mut binds = self
-            .binds
+        // The table is copied to text under the lock of the binds, which a reader holds for no longer. The disk is written
+        // under the lock of the flush, in the order of the versions: a table that a later bind has written already holds
+        // this bind too, so it is not written again, and the file never goes back to an older table.
+        let (text, version) = {
+            let mut table = self
+                .binds
+                .lock()
+                .map_err(|_| ChunkError::Poisoned("bind"))?;
+            table.binds.insert(file.key.clone(), Bind::of(file, root));
+            table.version += 1;
+            (table.text(), table.version)
+        };
+        let mut flushed = self
+            .flushed
             .lock()
-            .map_err(|_| ChunkError::Poisoned("bind"))?;
-        binds.insert(file.key.clone(), Bind::of(file, root));
-        self.flush_binds(&binds)
+            .map_err(|_| ChunkError::Poisoned("bind flush"))?;
+        if *flushed >= version {
+            return Ok(());
+        }
+        write_atomic(&self.root.join("binds.tsv"), text.as_bytes())?;
+        *flushed = version;
+        Ok(())
     }
 
     fn sweep_except_now(&self, live: &Live) -> u64 {
@@ -356,9 +422,49 @@ mod tests {
 
     /// A chunk whose bytes depend on `seed`, long enough that a write is several system calls.
     fn chunk(seed: u8) -> Vec<u8> {
-        (0..(1u32 << 17))
-            .map(|at| u8::try_from(at % 251).unwrap_or(0).wrapping_mul(seed | 1))
-            .collect()
+        let mut bytes: Vec<u8> = Vec::new();
+        for at in 0..(1u32 << 17) {
+            let byte = u8::try_from(at % 251).unwrap_or(0);
+            bytes.push(byte.wrapping_mul(seed | 1));
+        }
+        bytes
+    }
+
+    /// A write that a crash interrupted leaves its temp file. Nothing else names it, so the store removes it when it opens, and
+    /// keeps every file that is not a temp file.
+    #[test]
+    fn opening_a_store_removes_the_temp_files_that_a_crash_left() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = scratch("stale-temp");
+        let store = DiskStore::open(&dir).expect("a store opens");
+        let bytes = chunk(5);
+        let hash = chunk_hash(&bytes);
+        store.put_now(hash, &bytes).expect("a put");
+        let hex = hash.to_hex();
+        let shard = dir.join("chunks").join(&hex[..2]);
+        let in_shard = shard.join(format!(".{hex}.99.7.tmp"));
+        let in_maps = dir.join("maps").join(".map.99.8.tmp");
+        let in_root = dir.join(".binds.tsv.99.9.tmp");
+        let leftovers = [in_shard, in_maps, in_root];
+        for leftover in &leftovers {
+            fs::write(leftover, b"torn").expect("a leftover is written");
+        }
+        drop(store);
+
+        let reopened = DiskStore::open(&dir).expect("a store reopens");
+        let mut remaining: Vec<bool> = Vec::new();
+        for leftover in &leftovers {
+            remaining.push(leftover.exists());
+        }
+        let kept = reopened.get_now(hash).expect("a read");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            remaining,
+            [false, false, false],
+            "a temp file of a crashed write is still there"
+        );
+        assert_eq!(kept, Some(bytes), "a chunk was removed with the temp files");
     }
 
     /// Several threads put one chunk while another reads it: a reader sees the whole chunk or none, never a short file
