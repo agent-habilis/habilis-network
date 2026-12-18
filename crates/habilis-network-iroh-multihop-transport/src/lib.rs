@@ -87,6 +87,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use habilis_network_util::js_int;
 use iroh::address_lookup::AddressLookup;
 use iroh::endpoint::transports::{CustomTransport, PathSelector};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
@@ -145,9 +146,10 @@ use tokio::sync::Notify;
 /// table that reads it.
 pub use habilis_network_iroh_transport_util::MULTIHOP_TRANSPORT_ID;
 
-/// The `seq` of the next link-vector: the wall clock, kept strictly above the last one made.
+/// The `seq` of the next link-vector: the wall clock, kept strictly above the last one made, and never above the largest integer that a
+/// JSON reader in `JavaScript` holds exactly (the wall clock reaches it in the year 287 396): there it stays.
 fn next_seq(now: u64, last: u64) -> u64 {
-    now.max(last.saturating_add(1))
+    js_int::saturating(now.max(last.saturating_add(1)))
 }
 
 /// The key of the underlay endpoint that belongs to the peer holding `app`.
