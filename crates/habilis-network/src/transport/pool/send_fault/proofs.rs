@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use crate::transport::pool::send_fault::{SendCause, SendFault, SendPhase};
+use crate::transport::send::SendVerdict;
 
 /// A symbolic phase.
 fn any_phase() -> SendPhase {
@@ -47,6 +48,12 @@ fn a_fault_is_committed_exactly_when_the_send_was() {
         matches!(fault, SendFault::NotTaken),
         kind == 2,
         "a peer that said no is the only cause of a frame that was not taken"
+    );
+    let verdict = SendVerdict::after_fault(Some(&fault), String::new());
+    assert_eq!(
+        matches!(verdict, SendVerdict::Unconfirmed(_)),
+        phase == SendPhase::Committed && kind < 2,
+        "a send is unconfirmed exactly when the fault was built in the committed phase and the peer did not say no"
     );
     kani::cover!(fault.committed(), "a committed fault");
     kani::cover!(!fault.committed() && kind < 2, "a fault before the commit");

@@ -59,7 +59,7 @@ impl SendVerdict {
     /// The verdict of a send that failed with `fault` (none for any other error, a dial that failed, say),
     /// for the `reason` that the error gives. The commit is the line: a fault after it is not confirmed, any
     /// other is certain.
-    fn after_fault(fault: Option<&SendFault>, reason: String) -> Self {
+    pub(crate) fn after_fault(fault: Option<&SendFault>, reason: String) -> Self {
         if fault.is_some_and(SendFault::committed) {
             Self::Unconfirmed(reason)
         } else {
