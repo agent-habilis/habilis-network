@@ -140,4 +140,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "binds-codec",
+        package: "habilis-network-chunks",
+        source: "crates/habilis-network-chunks/src/binds_codec.rs",
+        test: "binds_codec::fuzz::binds_hold_for_any_bytes",
+        max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
