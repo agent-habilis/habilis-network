@@ -15,8 +15,9 @@ use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::util::line_read::{self, LineRead};
 
+use std::time::Duration;
 use std::{fs, path};
-use tokio::io;
+use tokio::{io, time};
 /// Client-side: send an IPC command to the running server and return the raw JSON response.
 /// The base is checked first, and nothing connects under one that is not
 /// private to this user (see [`UnsafeRuntimeBase`]).
@@ -78,6 +79,10 @@ where
 /// and it leaves the socket. A socket file that no daemon listens on refuses the connect. Nothing is sent, and no
 /// file is made. A base that is absent, or that [`send`] would refuse, has no daemon that this process may reach.
 ///
+/// A connect that does not end in 1 s is a live daemon: only a listener holds a connect open. A refused
+/// connect cannot tell a listener whose queue of connects is full from no listener, so a daemon that is too busy to
+/// take a connect is seen as no daemon.
+///
 /// # Examples
 ///
 /// A start asks it before it writes a file, and a client asks it to tell a lost room from a daemon that is gone. The
@@ -104,8 +109,14 @@ pub async fn daemon_answers(base: &path::Path, mesh: &MeshId, nickname: &Nicknam
     let Ok(name) = listener::to_name(&path) else {
         return false;
     };
-    Stream::connect(name).await.is_ok()
+    match time::timeout(PROBE_WAIT, Stream::connect(name)).await {
+        Ok(connected) => connected.is_ok(),
+        Err(_elapsed) => true,
+    }
 }
+
+/// How long [`daemon_answers`] waits for its connect.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
 
 /// Client-side: send an IPC command to a specific socket path. `doctor` uses
 /// this to query each live daemon discovered under [`crate::util::runtime_base`] — a
