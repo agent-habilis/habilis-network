@@ -9,6 +9,7 @@ use crate::protocol::{
 };
 use uuid::Uuid;
 
+use super::surfacing::{Entry, SurfaceInput, Surfacing, show_return, standing_of};
 use super::{heartbeat, membership_update};
 
 use crate::util::clock::Instant;
@@ -158,67 +159,52 @@ pub(crate) fn observe(
     // A peer that returns with frames stamped before our join is back in the roster, and shown
     // when a run of its frames proves that it sends now. It is shown as returned: the operator
     // read "timed out" for it.
-    if update.returned && !shown_peer {
-        state.clock_evidence.returned_unshown.insert(key);
-    }
-    if update.returned && shown_peer {
-        state.clock_evidence.returned_unshown.remove(&key);
-        state.surfaced.insert(key);
-        state.write_peer_count();
-        context.sink.emit(NodeEvent::PeerReturn {
-            nickname: message.author.clone(),
-            key,
-        });
-        tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer returned");
-    }
-
-    // Make `joined` as reliable as membership. A peer's own `joined`
-    // presence is a one-shot broadcast that can be lost in the
-    // convergence window; `PeerInfo` is re-sent on every `NeighborUp`
-    // and flooded by receivers, so a peer first learned via *any*
-    // non-presence message reliably surfaces a `joined` here. The
-    // real `Presence::Joined` keeps its own emit + roster re-announce
-    // in `handle_presence`; gating on `!Presence` avoids a double.
     //
-    // Surfacing is gated on `surfaceable` + `surfaced`, NOT on
-    // `joined_new`: `joined_new` (the roster concept) is consumed by
-    // the *first* received message even when it is non-surfaceable
-    // pre-join backlog, so keying off it would swallow the legitimate
-    // arrival of a still-present peer whose first fresh message lands
-    // after some old relayed one. `!surfaced.contains` keeps
-    // this exactly-once instead.
-    // In the roster: a durable frame (state, meta) of a peer we have not seen does not put the
-    // peer there, and an arrival for it would be a peer that the rows and the count omit.
-    let in_roster = state.peers.contains(&key);
-    if shown_peer
-        && !update.returned
-        && !update.stale
-        && proves
-        && in_roster
-        && !state.surfaced.contains(&key)
-        // A real `joined` is surfaced by `handle_presence`, with its own id. Any other frame is
-        // not, an `alive` too: a peer whose `joined` was lost arrives on its first live frame.
-        && !matches!(
+    // Make `joined` as reliable as membership. A peer's own `joined` presence is a one-shot
+    // broadcast that can be lost in the convergence window; `PeerInfo` is re-sent on every
+    // `NeighborUp` and flooded by receivers, so a peer first learned via *any* non-presence message
+    // reliably surfaces a `joined` here. The real `Presence::Joined` keeps its own emit in
+    // `handle_presence`; skipping it here avoids a double.
+    //
+    // Surfacing is gated on `surfaceable` + `surfaced`, NOT on `joined_new`: `joined_new` (the
+    // roster concept) is consumed by the *first* received message even when it is non-surfaceable
+    // pre-join backlog, so keying off it would swallow the legitimate arrival of a still-present
+    // peer whose first fresh message lands after some old relayed one. `surfaced` keeps this
+    // exactly-once instead. A durable frame (state, meta) of a peer we have not seen does not put
+    // the peer in the roster, and an arrival for it would be a peer that the rows and the count
+    // omit.
+    let entry = Entry::of(&update);
+    let step = Surfacing::of(SurfaceInput {
+        entry,
+        shown: shown_peer,
+        proves,
+        standing: standing_of(&key, state),
+    });
+    // A real `joined` is surfaced by `handle_presence`, with its own id. Any other frame is not,
+    // an `alive` too: a peer whose `joined` was lost arrives on its first live frame.
+    let announced_later = entry == Entry::Steady
+        && matches!(
             message.kind,
             MessageKind::Presence {
                 subtype: PresenceSubtype::Joined
             }
-        )
-    {
-        state.surfaced.insert(key);
-        state.write_peer_count();
-        if state.clock_evidence.returned_unshown.remove(&key) {
-            context.sink.emit(NodeEvent::PeerReturn {
-                nickname: message.author.clone(),
-                key,
-            });
-            tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer returned");
-        } else {
+        );
+    match step {
+        Surfacing::HoldBack => {
+            state.clock_evidence.returned_unshown.insert(key);
+        }
+        Surfacing::Return if !announced_later => {
+            show_return(key, &message.author, state, context);
+        }
+        Surfacing::Arrive if !announced_later => {
+            state.surfaced.insert(key);
+            state.write_peer_count();
             context
                 .sink
                 .emit(synthetic_arrival(context.mesh, context.identity, message));
             tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer joined");
         }
+        Surfacing::Nothing | Surfacing::Return | Surfacing::Arrive => {}
     }
 
     Observed {
@@ -632,6 +618,53 @@ mod churn_red {
             assert_eq!(
                 arrivals, 1,
                 "four joined of one key are {arrivals} arrivals"
+            );
+            rig.endpoint.close().await;
+        });
+    }
+
+    /// A peer that returned with frames stamped before our join is in the roster and not shown: the
+    /// operator read "timed out" for it. The frame that shows it says that it returned, whether the frame
+    /// is an `alive` (observe) or a real `joined` (`handle_presence`): the two agree.
+    #[test]
+    fn a_joined_that_shows_a_returned_peer_reads_as_a_return() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let rig = Rig::new().await;
+            let context = rig.context();
+            let who = nick("swift-cedar");
+            let peer = Identity::generate();
+            let key = peer.author_key();
+            let mut state = fresh_state();
+            state.peers.insert(key);
+            state.names.insert(key, who.clone());
+            state.clock_evidence.returned_unshown.insert(key);
+            let mut app = Inert;
+            let mut joined = Message::new_joined(&rig.mesh, &who);
+            joined.timestamp = UnixSecs::now();
+            let joined = joined.sign(&peer);
+            assert!(
+                !state.mark_seen(&joined),
+                "the frame is new to the seen set"
+            );
+
+            let observed = observe(&joined, &mut state, &context);
+            handle_presence(
+                PresenceEvent {
+                    message: &joined,
+                    subtype: PresenceSubtype::Joined,
+                    update: &observed.update,
+                    surfaceable: observed.surfaceable,
+                },
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert_eq!(
+                rig.sink.lines(),
+                ["return swift-cedar".to_owned()],
+                "a peer that returned unshown was shown as a new arrival by its joined"
             );
             rig.endpoint.close().await;
         });

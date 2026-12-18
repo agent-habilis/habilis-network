@@ -9,6 +9,7 @@ use crate::transport::{self, MeshSender};
 use iroh::EndpointId;
 
 use super::membership_update;
+use super::surfacing::{Entry, SurfaceInput, Surfacing, show_return, standing_of};
 
 use crate::gossip;
 use crate::util::clock::Instant;
@@ -306,22 +307,36 @@ pub(crate) async fn handle_presence(
         // backlog, and not shown yet, is shown by its fresh `joined`: the roster entry is not an
         // arrival. A `joined` too old to prove presence does not put a peer in the roster, so it
         // shows none.
-        let in_roster = state.peers.contains(&message.key());
         // A `joined` that carries no proof admitted the session unproven: ask for the proof now, and not
         // at its next alive frame, which is 30 s or more away. The retry clock is the one of the alive
         // asks, so a session is asked as often as before, and earlier.
         if message.joined_proof().is_none() {
             ask_for_proof(message, state, context).await;
         }
-        if surfaceable && !update.returned && in_roster && state.surfaced.insert(message.key()) {
-            state.clock_evidence.returned_unshown.remove(&message.key());
-            state.write_peer_count();
-            context.sink.emit(NodeEvent::Presence {
-                message: Box::new(message.authored()),
-                peer: message.key(),
-                synthetic: false,
-            });
-            tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer joined (announced)");
+        let key = message.key();
+        let step = Surfacing::of(SurfaceInput {
+            entry: Entry::of(update),
+            shown: surfaceable,
+            proves: true,
+            standing: standing_of(&key, state),
+        });
+        // A `joined` that came back from quiet is shown by `observe`, as returned. One that shows a peer
+        // that returned unshown reads as returned too: the operator read "timed out" for it.
+        match step {
+            Surfacing::Arrive => {
+                state.surfaced.insert(key);
+                state.write_peer_count();
+                context.sink.emit(NodeEvent::Presence {
+                    message: Box::new(message.authored()),
+                    peer: key,
+                    synthetic: false,
+                });
+                tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer joined (announced)");
+            }
+            Surfacing::Return if !update.returned => {
+                show_return(key, &message.author, state, context);
+            }
+            Surfacing::Nothing | Surfacing::HoldBack | Surfacing::Return => {}
         }
     }
 }
