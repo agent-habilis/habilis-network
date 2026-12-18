@@ -149,6 +149,11 @@ async fn run_checked<Driver: NodeDriver>(
     #[cfg(feature = "host")]
     let (named_path, owned, _daemon_lock) =
         claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
+    // The chunk store opens before the signal handlers: a handler stays for the rest of the
+    // process once it is registered, so a start that failed on its store after the handlers would
+    // leave an embedder that goes on deaf to SIGTERM. The state file still comes after the
+    // handlers, so a signal while it exists takes the graceful shutdown that removes it.
+    let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
     let (quit_rx, owned) =
         take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
     #[cfg(feature = "host")]
@@ -157,7 +162,6 @@ async fn run_checked<Driver: NodeDriver>(
     let state_file = runtime.state_file.take();
     let started = Instant::now();
     let leave_label = leave_label(&mesh);
-    let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
     let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
         driver_channels(runtime.driver);
     let mut state: EventLoopState = initial_state(
