@@ -557,10 +557,11 @@ impl Slot {
         for logged in self.events.lock().iter() {
             // A required expectation takes the event before an optional one that matches it too, so that the default allowances
             // never hide that a test's own WARN did not come.
-            let place = expected
+            let required: Option<usize> = expected
                 .iter()
-                .position(|want| !want.optional && want.matches(logged))
-                .or_else(|| expected.iter().position(|want| want.matches(logged)));
+                .position(|want| !want.optional && want.matches(logged));
+            let place: Option<usize> =
+                required.or_else(|| expected.iter().position(|want| want.matches(logged)));
             let hit = place.and_then(|place| expected.get_mut(place));
             match hit {
                 Some(want) if logged.after.is_none() => want.seen = true,
