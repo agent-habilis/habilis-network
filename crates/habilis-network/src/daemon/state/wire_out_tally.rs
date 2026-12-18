@@ -479,6 +479,146 @@ pub(crate) fn app_frame_with_tag(tag: &str) -> Vec<u8> {
 #[cfg(kani)]
 mod proofs;
 
+/// The census reader of a frame as a fuzz target: it reads the bytes of a frame before any signature is checked, so it reads whatever a peer sends.
+#[cfg(test)]
+mod fuzz {
+    use std::fs;
+    use std::path::Path;
+
+    use super::{FrameClass, FrameShape, find_windows};
+    use crate::protocol::AppTag;
+
+    /// The property of the reader, for any bytes: it never panics; the wire size is the length of the frame; the body is within the frame; a frame that
+    /// names a tag is an app frame; and the reader that runs (a `memchr` search) and the plain one that the proofs run read the same shape.
+    fn check_census(bytes: &[u8]) {
+        let shape = FrameShape::of(bytes);
+        assert_eq!(shape.wire, bytes.len(), "the wire size is the whole frame");
+        assert!(shape.body <= bytes.len(), "the body lies within the frame");
+        if shape.tag.is_some() {
+            assert!(
+                matches!(shape.class, FrameClass::App | FrameClass::Shard),
+                "only an app frame, or a shard of one, has a tag"
+            );
+        }
+        let plain = FrameShape::of_with(bytes, find_windows);
+        assert_eq!(
+            (shape.class, shape.body, shape.tag),
+            (plain.class, plain.body, plain.tag),
+            "the two searches read the same shape"
+        );
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn census_reads_any_bytes_without_a_panic() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_census(bytes));
+    }
+
+    /// The golden message vectors are the seeds: every frame of them goes through the property, read from the crate that writes them.
+    #[test]
+    fn census_reads_the_golden_frames() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../habilis-network-protocol/wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("message-v18-") || path.extension().is_none_or(|ext| ext != "json")
+            {
+                continue;
+            }
+            let bytes = fs::read(&path).expect("a fixture reads");
+            check_census(bytes.strip_suffix(b"\n").unwrap_or(&bytes));
+            seen += 1;
+        }
+        assert!(seen >= 10, "the message fixtures were found: {seen}");
+    }
+
+    /// The wire types of the frames that the census tells apart, and the class that each is read as.
+    const KINDS: [(&str, FrameClass); 12] = [
+        ("app", FrameClass::App),
+        ("presence", FrameClass::Presence),
+        ("peerinfo", FrameClass::PeerInfo),
+        ("state", FrameClass::State),
+        ("meta", FrameClass::Meta),
+        ("linkstate", FrameClass::LinkState),
+        ("ping", FrameClass::PingPong),
+        ("pong", FrameClass::PingPong),
+        ("sliceroot", FrameClass::Repair),
+        ("slicepull", FrameClass::Repair),
+        ("slicepagerequest", FrameClass::Repair),
+        ("slicepage", FrameClass::Repair),
+    ];
+
+    /// The property of the reader on a frame as the serializer writes it, from arbitrary parts: a kind, a tag, a body (which can hold quotes,
+    /// backslashes and the keys of the envelope), whether a shard header follows the signature, and an `ext` text. The class is the one of the kind, or a shard; the
+    /// body is the length of the body as written; the tag of an app frame is its tag when the tag is a legal one; and an `ext` that imitates the envelope changes nothing.
+    fn check_frame(kind: u8, tag: &str, body: &str, shard: bool, ext: &str) {
+        let (wire_type, class) = KINDS[usize::from(kind) % KINDS.len()];
+        let tag_json = if class == FrameClass::App && AppTag::try_new(tag).is_ok() {
+            format!(r#""tag":"{tag}","#)
+        } else {
+            String::new()
+        };
+        let body_json = serde_json::to_string(body).expect("a string serializes");
+        let ext_json = serde_json::to_string(ext).expect("a string serializes");
+        let shard_json = if shard {
+            r#","shard":{"group":"g","index":0,"total":2}"#
+        } else {
+            ""
+        };
+        let frame = format!(
+            r#"{{"v":"18.0","id":"i","type":"{wire_type}",{tag_json}"mesh":"m","author":"a","ts":1,"body":{body_json},"pubkey":"ab","sig":"cd"{shard_json},"ext":{{"x":{ext_json}}}}}"#
+        );
+
+        let shape = FrameShape::of(frame.as_bytes());
+
+        assert_eq!(shape.wire, frame.len(), "the whole frame: {frame}");
+        assert_eq!(
+            shape.body,
+            body_json.len() - 2,
+            "the body as written: {frame}"
+        );
+        assert_eq!(
+            shape.class,
+            if shard { FrameClass::Shard } else { class },
+            "the class of the kind, or a shard: {frame}"
+        );
+        if class == FrameClass::App && !tag_json.is_empty() {
+            assert_eq!(shape.tag, Some(tag), "the tag of the app frame: {frame}");
+        }
+    }
+
+    /// Frames from parts, under the engine.
+    #[test]
+    fn census_reads_a_frame_from_its_parts() {
+        bolero::check!().with_iterations(0).with_type().for_each(
+            |parts: &(u8, String, String, bool, String)| {
+                let (kind, tag, body, shard, ext) = parts;
+                check_frame(*kind, tag, body, *shard, ext);
+            },
+        );
+    }
+
+    /// The cases that the structure is for: a body that holds the keys of the envelope, and an `ext` that does.
+    #[test]
+    fn census_reads_a_body_and_an_ext_that_imitate_the_envelope() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let imitation = r#"","pubkey":"x","sig":"y","shard":{"#;
+        for kind in 0..12u8 {
+            check_frame(kind, "app_msg", imitation, false, imitation);
+            check_frame(kind, "app_msg", "plain body", true, imitation);
+            check_frame(kind, "a", "q\"uote\\", false, "");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CLASS_COUNT, FrameClass, FrameShape, TagBytes, WireOut, by_class};

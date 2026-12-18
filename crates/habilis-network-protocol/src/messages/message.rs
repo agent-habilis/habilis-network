@@ -555,7 +555,8 @@ mod fuzz {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            if !name.starts_with("message-v18-") || !name.ends_with(".json") {
+            if !name.starts_with("message-v18-") || path.extension().is_none_or(|ext| ext != "json")
+            {
                 continue;
             }
             let bytes = fs::read(&path).expect("a fixture reads");

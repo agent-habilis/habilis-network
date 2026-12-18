@@ -1636,6 +1636,7 @@ version = "0.8.4"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bolero",
  "bs58",
  "bytes",
  "futures-util",

@@ -95,4 +95,22 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "census-bytes",
+        package: "habilis-network",
+        source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
+        test: "daemon::state::wire_out_tally::fuzz::census_reads_any_bytes_without_a_panic",
+        max_len: 4096,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
+        name: "census-frame",
+        package: "habilis-network",
+        source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
+        test: "daemon::state::wire_out_tally::fuzz::census_reads_a_frame_from_its_parts",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
