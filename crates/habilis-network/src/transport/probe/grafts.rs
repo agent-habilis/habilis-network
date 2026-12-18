@@ -56,15 +56,28 @@ pub(crate) enum LaneSession {
     Attached,
 }
 
+/// What `ensure_direct` reads of a peer. A struct with a name for each, so that a swap of the two bools cannot compile.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerFacts {
+    /// What the node knows of the direct path of the peer, if anything.
+    pub(crate) known: Option<DirectState>,
+    /// The relay may carry payload.
+    pub(crate) relay_allowed: bool,
+    /// Either end of the pair lacks IP, so the lane is the only direct path.
+    pub(crate) needs_webrtc: bool,
+    /// What the node holds of the `WebRTC` session of the peer.
+    pub(crate) session: LaneSession,
+}
+
 /// The decision of [`ensure_direct`] from the facts of a peer. `room` says whether the node has a place
 /// for a probe, and is read only when the plan reaches that question.
-pub(crate) fn direct_plan(
-    known: Option<DirectState>,
-    relay_allowed: bool,
-    needs_webrtc: bool,
-    session: LaneSession,
-    room: impl FnOnce() -> bool,
-) -> DirectPlan {
+pub(crate) fn direct_plan(facts: PeerFacts, room: impl FnOnce() -> bool) -> DirectPlan {
+    let PeerFacts {
+        known,
+        relay_allowed,
+        needs_webrtc,
+        session,
+    } = facts;
     if relay_allowed {
         return DirectPlan::GraftOnRelay;
     }
@@ -111,7 +124,13 @@ pub(crate) fn ensure_direct(
     // At its ceiling the node probes nobody: a probe evicts nobody, and a verdict that it did not
     // run is none. The alive tick asks again when a unit is free.
     let room = || state.unicast_pool.has_room_for_unprompted_dial(peer);
-    match direct_plan(known, relay_allowed, needs_webrtc, session, room) {
+    let facts = PeerFacts {
+        known,
+        relay_allowed,
+        needs_webrtc,
+        session,
+    };
+    match direct_plan(facts, room) {
         DirectPlan::GraftOnRelay => return true,
         DirectPlan::GraftProven => {
             state.direct.insert(peer, DirectState::Direct);
@@ -134,7 +153,14 @@ pub(crate) fn ensure_direct(
             }
             return false;
         }
-        DirectPlan::NoLane => return false,
+        DirectPlan::NoLane => {
+            tracing::debug!(
+                target: transport::LOG_TARGET,
+                %peer,
+                "a pair that needs the lane has no WebRTC handle to serve it: left alone"
+            );
+            return false;
+        }
         DirectPlan::NoRoom => {
             tracing::debug!(
                 target: transport::LOG_TARGET,
@@ -316,11 +342,17 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{DirectPlan, LaneSession, direct_plan};
+    use super::{DirectPlan, LaneSession, PeerFacts, direct_plan};
 
     #[test]
     fn a_lane_pair_with_no_webrtc_handle_is_not_made_to_wait_for_a_session_that_cannot_come() {
-        let plan = direct_plan(None, false, true, LaneSession::NoHandle, || true);
+        let facts = PeerFacts {
+            known: None,
+            relay_allowed: false,
+            needs_webrtc: true,
+            session: LaneSession::NoHandle,
+        };
+        let plan = direct_plan(facts, || true);
 
         assert_eq!(
             plan,

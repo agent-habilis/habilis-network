@@ -16,7 +16,7 @@ use crate::util::tuning;
 
 use super::{
     AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Preempted, Refusal,
-    RefusalBackoff, RoundEpoch, Sessions, Slot, sampler,
+    RefusalBackoff, RoundEpoch, Sessions, Side, Slot, sampler,
 };
 use tokio::sync::mpsc;
 
@@ -273,7 +273,12 @@ impl SignalAdmission {
             // the table keeps the hub as a shared trait object
             inner.hub = Some(Arc::new(handle.clone()));
         }
-        let epoch = inner.slot(peer).begin(outgoing);
+        let side = if outgoing {
+            Side::Offering
+        } else {
+            Side::Answering
+        };
+        let epoch = inner.slot(peer).begin(side);
         drop(inner);
         Ok(AdmissionGuard {
             admission: self.clone(),

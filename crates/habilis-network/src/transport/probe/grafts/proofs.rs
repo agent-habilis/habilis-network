@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use crate::daemon::state::DirectState;
-use crate::transport::probe::grafts::{self, DirectPlan, LaneSession};
+use crate::transport::probe::grafts::{self, DirectPlan, LaneSession, PeerFacts};
 
 /// The plan of `ensure_direct` for every reading of a peer. The relay carries payload: graft, no record.
 /// A pair that needs the lane is grafted when its session is attached and waits otherwise; any other pair is
@@ -20,8 +20,14 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
     let has_session = session == LaneSession::Attached;
     let has_room: bool = kani::any();
     let asked = Cell::new(false);
+    let facts = PeerFacts {
+        known,
+        relay_allowed,
+        needs_webrtc,
+        session,
+    };
 
-    let plan = grafts::direct_plan(known, relay_allowed, needs_webrtc, session, || {
+    let plan = grafts::direct_plan(facts, || {
         asked.set(true);
         has_room
     });

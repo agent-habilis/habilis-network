@@ -90,12 +90,7 @@ impl<T: Config> MeshTransport<T> {
     /// Take every lobby packet received since the last call, as
     /// `(sender public key, raw JSON)`.
     pub fn drain_lobby(&self) -> impl Iterator<Item = (AuthorKey, String)> {
-        let taken: VecDeque<(AuthorKey, String)> = self
-            .mailboxes
-            .lobby
-            .lock()
-            .map(|mut lobby| lobby.take())
-            .unwrap_or_default();
+        let taken: VecDeque<(AuthorKey, String)> = self.mailboxes.take_lobby();
         taken.into_iter()
     }
 
@@ -159,9 +154,6 @@ impl<T: Config<Address = AuthorKey>> Transport<T> for MeshTransport<T> {
     }
 
     fn receive_all(&mut self) -> Vec<(AuthorKey, Message<T::Input>)> {
-        let Ok(mut inbound) = self.mailboxes.inbound.lock() else {
-            return Vec::new();
-        };
-        inbound.take().into_iter().collect()
+        self.mailboxes.take_inbound()
     }
 }

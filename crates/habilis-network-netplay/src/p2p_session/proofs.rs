@@ -62,3 +62,39 @@ fn the_peers_confirm_the_lowest_frame_all_of_them_have() {
     );
     kani::cover!(confirmed == Confirmation::Everyone, "no live peer");
 }
+
+/// The frame due for a checksum is the highest multiple of the interval at or below the confirmed frame, and past
+/// what was published, and nothing is due when there is no such frame: so a frame is published once, and two ends
+/// that confirm different frames name frames from one set.
+#[kani::proof]
+fn the_frame_due_for_a_checksum_is_the_highest_multiple_past_the_last_published() {
+    let confirmed: i32 = kani::any_where(|frame: &i32| *frame >= -1 && *frame < 1000);
+    let published: i32 = kani::any_where(|frame: &i32| *frame >= -1 && *frame < 1000);
+    let every: i32 = kani::any_where(|every: &i32| *every >= 1 && *every <= 8);
+
+    let due = p2p_session::checksum_due(Frame::new(confirmed), Frame::new(published), every);
+
+    if let Some(frame) = due {
+        assert!(
+            frame.get() % every == 0,
+            "a due frame is a multiple of the interval"
+        );
+        assert!(frame.get() <= confirmed, "and is confirmed");
+        assert!(
+            confirmed - frame.get() < every,
+            "and is the highest such multiple"
+        );
+        assert!(frame.get() > published, "and is past what was published");
+    } else if confirmed >= 0 {
+        assert!(
+            confirmed - confirmed % every <= published,
+            "nothing is due only when the highest multiple is published already"
+        );
+    }
+    kani::cover!(due.is_some(), "a frame is due");
+    kani::cover!(
+        due.is_none() && confirmed >= 0,
+        "a frame is confirmed and nothing is due"
+    );
+    kani::cover!(confirmed == -1, "nothing is confirmed");
+}

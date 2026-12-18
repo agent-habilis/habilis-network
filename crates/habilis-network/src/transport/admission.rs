@@ -80,7 +80,7 @@ pub(crate) use refusal::Refusal;
 pub(crate) use refusal_backoff::RefusalBackoff;
 pub(crate) use round::Round;
 pub(crate) use round_epoch::RoundEpoch;
-pub(crate) use round_state::RoundState;
+pub(crate) use round_state::{RoundState, Side};
 pub(crate) use sessions::Sessions;
 pub use signal_admission::SignalAdmission;
 pub(crate) use slot::{Preempted, Slot};

@@ -33,7 +33,7 @@ enum Pace<Stamp = Instant> {
 #[cfg(feature = "multihop")]
 impl<Stamp> EarlyVector<Stamp>
 where
-    Stamp: Copy + PartialOrd + Add<Duration, Output = Stamp>,
+    Stamp: Copy + Ord + Add<Duration, Output = Stamp>,
 {
     pub(crate) fn new(gap: Duration) -> Self {
         Self {

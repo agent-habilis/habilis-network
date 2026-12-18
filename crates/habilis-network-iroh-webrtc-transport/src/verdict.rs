@@ -35,6 +35,27 @@ pub(crate) fn judge_state(phase: ConnectionPhase, disconnected_for_ms: Option<f6
     }
 }
 
+/// Since when a connection has been `disconnected`, after a reading at `now`: a connection that is not disconnected has no
+/// such time, one that just became disconnected has `now`, and one that stays so keeps the time it had. A recovery
+/// and a new disconnect are two disconnects, so the grace of the second starts over.
+#[cfg_attr(
+    all(feature = "web", not(feature = "native"), not(test)),
+    expect(
+        dead_code,
+        reason = "only the native driver keeps a disconnect across its polls"
+    )
+)]
+pub(crate) fn disconnected_since<Time: Copy>(
+    phase: ConnectionPhase,
+    since: Option<Time>,
+    now: Time,
+) -> Option<Time> {
+    match phase {
+        ConnectionPhase::Disconnected => Some(since.unwrap_or(now)),
+        ConnectionPhase::Healthy | ConnectionPhase::Dead => None,
+    }
+}
+
 /// What the watchdog does after it re-reads a session that it is waiting on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WatchStep {
@@ -77,7 +98,9 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{DISCONNECT_GRACE_MS, Verdict, WatchStep, judge_state, watch_step};
+    use super::{
+        DISCONNECT_GRACE_MS, Verdict, WatchStep, disconnected_since, judge_state, watch_step,
+    };
     use crate::connection_phase::ConnectionPhase;
 
     #[test]
@@ -204,5 +227,24 @@ mod tests {
             WatchStep::Remove,
             "a dead connection is removed"
         );
+    }
+
+    #[test]
+    fn a_disconnect_keeps_its_time_until_the_connection_recovers_and_then_starts_over() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        let first = disconnected_since(ConnectionPhase::Disconnected, None, 10);
+        let kept = disconnected_since(ConnectionPhase::Disconnected, first, 12);
+        let recovered = disconnected_since(ConnectionPhase::Healthy, kept, 13);
+        let again = disconnected_since(ConnectionPhase::Disconnected, recovered, 20);
+
+        assert_eq!(first, Some(10), "a new disconnect starts now");
+        assert_eq!(
+            kept,
+            Some(10),
+            "a reading of the same disconnect keeps its time"
+        );
+        assert_eq!(recovered, None, "a recovery clears it");
+        assert_eq!(again, Some(20), "a second disconnect starts its own grace");
     }
 }

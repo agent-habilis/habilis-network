@@ -39,16 +39,6 @@ pub(crate) struct Cell {
     pub(crate) packet: Vec<u8>,
 }
 
-impl Cell {
-    /// The cell as it leaves a node that forwards it: one forward fewer left.
-    pub(crate) fn forwarded(self) -> Self {
-        Self {
-            hops_left: self.hops_left.saturating_sub(1),
-            ..self
-        }
-    }
-}
-
 /// Write `cell` as a 4-byte big-endian length followed by its postcard body.
 pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()> {
     let bytes = postcard::to_allocvec(cell).context("serialize cell")?;
@@ -60,6 +50,27 @@ pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()>
     Ok(())
 }
 
+/// Why a length prefix is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum FrameLenError {
+    /// The length passes [`MAX_CELL_BYTES`].
+    TooLong(u32),
+    /// The length does not fit a `usize` on this target.
+    NotAddressable,
+}
+
+/// The length that a 4-byte big-endian prefix announces, refused when it passes [`MAX_CELL_BYTES`] or does not fit a `usize`:
+/// no cast, and no allocation before the check.
+pub(crate) fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameLenError> {
+    let announced = u32::from_be_bytes(prefix);
+    let len = usize::try_from(announced).map_err(|_| FrameLenError::NotAddressable)?;
+    if len > MAX_CELL_BYTES {
+        return Err(FrameLenError::TooLong(announced));
+    }
+    Ok(len)
+}
+
 /// Read one framed cell. A length above [`MAX_CELL_BYTES`] is refused before any allocation. The value of
 /// `hops_left` is not judged here: a node counts a cell above the limit and drops it, and keeps the connection.
 pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
@@ -67,10 +78,13 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
     recv.read_exact(&mut len_buf)
         .await
         .context("read cell length")?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_CELL_BYTES {
-        bail!("cell length {len} exceeds bound {MAX_CELL_BYTES}");
-    }
+    let len = match frame_len(len_buf) {
+        Ok(len) => len,
+        Err(FrameLenError::TooLong(announced)) => {
+            bail!("cell length {announced} exceeds bound {MAX_CELL_BYTES}")
+        }
+        Err(FrameLenError::NotAddressable) => bail!("cell length does not fit a usize"),
+    };
     let mut buffer = vec![0u8; len];
     recv.read_exact(&mut buffer)
         .await
@@ -78,37 +92,5 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
     postcard::from_bytes(&buffer).context("deserialize cell")
 }
 
-#[cfg(test)]
-mod tests {
-    use iroh::SecretKey;
-
-    use super::Cell;
-    use crate::app_id::AppId;
-
-    fn app(seed: u8) -> AppId {
-        AppId::new(SecretKey::from_bytes(&[seed; 32]).public())
-    }
-
-    fn cell(hops_left: u8) -> Cell {
-        Cell {
-            dst: app(1),
-            src: app(2),
-            hops_left,
-            packet: vec![7, 8, 9],
-        }
-    }
-
-    /// A node that forwards a cell leaves one forward fewer, and the count stops at zero.
-    #[test]
-    fn a_forwarded_cell_has_one_forward_fewer_and_the_count_stops_at_zero() {
-        let _guard = ::habilis_network_test_tracing::init();
-
-        assert_eq!(cell(5).forwarded().hops_left, 4, "one fewer");
-        assert_eq!(cell(0).forwarded().hops_left, 0, "the count stops at zero");
-        assert_eq!(
-            cell(5).forwarded().packet,
-            vec![7, 8, 9],
-            "the packet is not touched"
-        );
-    }
-}
+#[cfg(kani)]
+mod proofs;

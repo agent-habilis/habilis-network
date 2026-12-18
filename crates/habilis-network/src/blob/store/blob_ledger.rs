@@ -89,8 +89,9 @@ impl<Map: Entries> BlobLedger<Map> {
         }
     }
 
-    /// Registers `entry` under `key` as the newest blob, then removes the oldest blobs until the store fits
-    /// `budget`. Returns the blobs removed, so the caller unlinks their spool files.
+    /// Registers `entry` under `key`, which no blob holds (the store claims a spooled hash before it registers one), as
+    /// the newest blob, then removes the oldest blobs until the store fits `budget`. Returns the blobs removed, so the
+    /// caller unlinks their spool files.
     pub(super) fn register(
         &mut self,
         key: Map::Key,
@@ -100,8 +101,12 @@ impl<Map: Entries> BlobLedger<Map> {
         entry.set_seq(self.next_seq);
         self.next_seq += 1;
         let size = entry.size();
-        let replaced = self.entries.insert(key, entry).map_or(0, |old| old.size());
-        self.total_bytes = self.total_bytes - replaced + size;
+        let before = self.entries.insert(key, entry);
+        debug_assert!(
+            before.is_none(),
+            "a blob is registered under a key that no blob holds"
+        );
+        self.total_bytes += size;
         self.evict_to_budget(budget)
     }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::daemon::state::early_vector::EarlyVector;
 
 /// A moment of the proofs' clock, in seconds.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Tick(u8);
 
 impl Add<Duration> for Tick {
@@ -84,6 +84,14 @@ fn handling_the_due_change_starts_a_gap_that_ends_at_its_due_moment() {
     let inside: u8 = kani::any();
     kani::assume(inside >= sent_at && inside < sent_at + GAP);
     assert!(!pace.admit(Tick(inside)), "a change inside the gap is held");
+    assert!(
+        pace.due() == Some(Tick(sent_at + GAP)),
+        "the held change is due where the gap ends"
+    );
+    assert!(
+        pace.admit(Tick(sent_at + GAP)),
+        "the held change goes out at its due moment"
+    );
 
     pace.take_due();
 

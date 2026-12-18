@@ -13,6 +13,7 @@ use iroh::EndpointAddr;
 use n0_future::task;
 use tokio::sync::mpsc;
 
+use super::fetch_state::{FetchEntry, Refusal};
 use super::{ChunkClient, FetchError, keep_held};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
@@ -35,23 +36,12 @@ pub(crate) struct FetchDone {
     pub(crate) result: Result<Vec<u8>, FetchError>,
 }
 
-/// Why this node refused the bytes of a value, and whether another fetch can change that.
-#[derive(Debug, Clone, Copy)]
-struct Refusal {
-    reason: &'static str,
-    /// The refusal depends on the bytes alone, and the bytes of a root do not change, so no fetch is made again.
-    for_good: bool,
-}
-
 /// The fetches in flight, when a fetch that failed can start again, and the values that this node refused.
 #[derive(Debug)]
 pub(crate) struct Fetches {
     done: mpsc::UnboundedSender<FetchDone>,
-    /// The fetches in flight, with the bytes that each one will keep.
-    running: HashMap<Wanted, u64>,
-    retry_after: HashMap<Wanted, Instant>,
-    /// The values that came whole and that this node refused, for as long as their pointers wait.
-    refused: HashMap<Wanted, Refusal>,
+    /// The fetch of each value that runs, waits or was refused, for as long as its pointer waits.
+    entries: HashMap<Wanted, FetchEntry<Instant>>,
 }
 
 impl Fetches {
@@ -59,9 +49,7 @@ impl Fetches {
     pub(crate) fn new(done: mpsc::UnboundedSender<FetchDone>) -> Self {
         Self {
             done,
-            running: HashMap::new(),
-            retry_after: HashMap::new(),
-            refused: HashMap::new(),
+            entries: HashMap::new(),
         }
     }
 
@@ -72,21 +60,42 @@ impl Fetches {
         author: &AuthorKey,
         pointer: ChunkPointer,
     ) -> Option<&'static str> {
-        self.refused
+        self.entries
             .get(&(channel, *author, pointer))
+            .and_then(FetchEntry::refusal)
             .map(|refusal| refusal.reason)
     }
 
     /// How many fetches run, for the tests that check a pointer starts one.
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
-        self.running.len()
+        self.running_count()
+    }
+
+    /// How many fetches run.
+    fn running_count(&self) -> usize {
+        let running = self.entries.values().filter_map(FetchEntry::running_size);
+        running.count()
+    }
+
+    /// The entry of `name`, changed by `change`: a value that nothing is known of starts idle.
+    fn update(
+        &mut self,
+        name: Wanted,
+        change: impl FnOnce(FetchEntry<Instant>) -> FetchEntry<Instant>,
+    ) {
+        let entry = self.entries.remove(&name).unwrap_or_default();
+        self.entries.insert(name, change(entry));
     }
 
     /// The bytes that this node can still take for the chunks of fetched values: the budget, less what it holds
     /// whole and what the fetches in flight will keep.
     fn byte_room(&self, held: u64, budget: u64) -> u64 {
-        let in_flight: u64 = self.running.values().sum();
+        let in_flight: u64 = self
+            .entries
+            .values()
+            .filter_map(FetchEntry::running_size)
+            .sum();
         budget.saturating_sub(held).saturating_sub(in_flight)
     }
 
@@ -100,16 +109,13 @@ impl Fetches {
         size_of: impl Fn(&ChunkPointer) -> u64,
     ) -> Vec<(Channel, AuthorKey, ChunkPointer)> {
         let wanted: HashSet<Wanted> = waiting.iter().copied().collect();
-        self.retry_after.retain(|name, _| wanted.contains(name));
-        self.refused.retain(|name, _| wanted.contains(name));
-        let room = CHUNK_FETCHES_MAX.saturating_sub(self.running.len());
+        self.entries
+            .retain(|name, entry| wanted.contains(name) || entry.running_size().is_some());
+        let room = CHUNK_FETCHES_MAX.saturating_sub(self.running_count());
         let blocked = |name: &Wanted| {
-            let waits = self.retry_after.get(name).is_some_and(|after| now < *after);
-            let refused_for_good = self
-                .refused
+            self.entries
                 .get(name)
-                .is_some_and(|refusal| refusal.for_good);
-            self.running.contains_key(name) || waits || refused_for_good
+                .is_some_and(|entry| entry.blocked(now))
         };
         let names: Vec<Wanted> = waiting;
         select_due(names, room, byte_room, blocked, |name| size_of(&name.2))
@@ -171,10 +177,9 @@ pub(crate) fn start(state: &mut EventLoopState, context: &HandlerCtx<'_>, now: I
         let stored_size = state.chunks.stored_size(pointer);
         let client = ChunkClient::new(context.endpoint.clone());
         let done = state.fetches.done.clone();
-        state
-            .fetches
-            .running
-            .insert((channel, author, pointer), stored_size);
+        state.fetches.update((channel, author, pointer), |entry| {
+            entry.started(stored_size)
+        });
         task::spawn(async move {
             let result = client.fetch(&sources, pointer, stored_size).await;
             drop(done.send(FetchDone {
@@ -211,15 +216,14 @@ pub(crate) async fn finish(
         result,
     } = done;
     let name = (channel, author, pointer);
-    state.fetches.running.remove(&name);
+    state.fetches.update(name, FetchEntry::ended);
     let stored = match result {
         Ok(stored) => stored,
         Err(error) => {
             tracing::debug!(target: "habilis_network::gossip", %error, "a value was not fetched");
             state
                 .fetches
-                .retry_after
-                .insert(name, now + CHUNK_FETCH_RETRY);
+                .update(name, |entry| entry.failed(now + CHUNK_FETCH_RETRY));
             return;
         }
     };
@@ -236,15 +240,14 @@ pub(crate) async fn finish(
         tracing::warn!(target: "habilis_network::gossip", %error, "a fetched value was not kept in the chunk store");
         state
             .fetches
-            .retry_after
-            .insert(name, now + CHUNK_FETCH_RETRY);
+            .update(name, |entry| entry.failed(now + CHUNK_FETCH_RETRY));
         return;
     }
     let kept = state.docs.resolve_pointer(channel, &author, pointer, value);
     keep_held(state).await;
     match kept {
         Ok(true) => {
-            state.fetches.refused.remove(&name);
+            state.fetches.entries.remove(&name);
         }
         Ok(false) => return,
         Err(_) => {
@@ -272,19 +275,18 @@ fn refuse(
 ) {
     let (channel, author, _) = name;
     tracing::warn!(target: "habilis_network::gossip", reason = refusal.reason, "a fetched value was refused");
-    let first = state.fetches.refused.insert(name, refusal).is_none();
+    let mut first = false;
+    state.fetches.update(name, |entry| {
+        let (entry, is_first) = entry.refused(refusal, now + CHUNK_FETCH_REFUSED_RETRY);
+        first = is_first;
+        entry
+    });
     if first {
         context.sink.emit(NodeEvent::Info(format!(
             "the value of {} on the {channel:?} channel was refused: {}",
             String::from_utf8_lossy(&author.hex()),
             refusal.reason
         )));
-    }
-    if !refusal.for_good {
-        state
-            .fetches
-            .retry_after
-            .insert(name, now + CHUNK_FETCH_REFUSED_RETRY);
     }
 }
 
@@ -334,6 +336,7 @@ fn surface(state: &EventLoopState, context: &HandlerCtx<'_>, channel: Channel, a
 
 #[cfg(test)]
 mod tests {
+    use super::FetchEntry;
     use std::sync::Mutex;
     use std::{env, fs, io, process};
 
@@ -1051,9 +1054,9 @@ mod tests {
             "no more than the cap at once"
         );
         for (channel, author, pointer) in &first {
-            fetches
-                .running
-                .insert((*channel, *author, *pointer), pointer.size());
+            fetches.update((*channel, *author, *pointer), |entry| {
+                entry.started(pointer.size())
+            });
         }
         assert!(
             fetches
@@ -1062,7 +1065,7 @@ mod tests {
             "while the cap is full, no other fetch starts"
         );
         let (channel, author, pointer) = first[0];
-        fetches.running.remove(&(channel, author, pointer));
+        fetches.update((channel, author, pointer), FetchEntry::ended);
         assert_eq!(
             fetches
                 .due(waiting, now, u64::MAX, ChunkPointer::size)
@@ -1165,7 +1168,7 @@ mod tests {
             testing::test_key("author"),
             ChunkPointer::new(Root::from_bytes([1; 32]), 200, 0),
         );
-        fetches.running.insert(name, 200);
+        fetches.update(name, |entry| entry.started(200));
         assert_eq!(
             fetches.byte_room(300, 1_000),
             500,

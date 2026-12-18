@@ -323,9 +323,10 @@ const MAX_EPOCH_STEP: u64 = 8;
 /// Where a proposal came from, as the lobby knows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sender {
-    /// A peer in the roster: one that has said it is present, or this peer.
+    /// A player of the match this peer holds, or this peer. Presence is no claim: any key can say it is
+    /// present, so only the roster of the held match, which the peers of one match share, counts.
     Member,
-    /// A key that is not in the roster.
+    /// Any other key, including one that said it is present.
     Stranger,
 }
 
@@ -345,8 +346,10 @@ impl<Key: Ord> Proposal<'_, Key> {
     /// in it, and it outranks the held one; a stranger's proposal also names no epoch more than
     /// [`MAX_EPOCH_STEP`] past the held one. The rank is the epoch, and between proposals of one
     /// epoch the lower session id, and between those of one session id the lower roster, so the
-    /// rank is a total order and every peer that sees the same proposals settles on the same one in
-    /// whatever order they arrive.
+    /// rank is a total order. Proposals of members, which is all that a match's own players send, settle
+    /// on the same one in whatever order they arrive. The step bound of a stranger is measured from what
+    /// the peer holds, so strangers' proposals that are far apart can settle differently in two orders:
+    /// the bound keeps a stranger from setting the epoch far ahead, and does not make it agree.
     fn accepted_by(&self, me: &Key, held: Option<&Self>, sender: Sender) -> Option<usize> {
         let canonical = self.players.windows(2).all(|pair| pair[0] < pair[1]);
         if self.epoch == Epoch::ZERO || self.players.len() < 2 || !canonical {
@@ -501,9 +504,9 @@ impl Lobby {
     /// which measures staleness against it).
     ///
     /// A proposal that leaves this peer out is somebody else's match: it is ignored, and this peer
-    /// stays in the lobby with the match it held (if any). A proposal from a key that is not in the
-    /// roster is also ignored when it names an epoch more than `MAX_EPOCH_STEP` (eight) past the
-    /// held one.
+    /// stays in the lobby with the match it held (if any). A proposal from a key that is not a player of
+    /// the held match is also ignored when it names an epoch more than `MAX_EPOCH_STEP` (eight) past
+    /// the held one. Saying that a key is present does not make it a player.
     ///
     /// Unparseable packets are ignored rather than reported: a peer running
     /// a different version is not something this peer can act on.
@@ -526,7 +529,11 @@ impl Lobby {
                 session_id,
                 players,
             } => {
-                let sender = if self.present.contains_key(pubkey) {
+                let sender = if self
+                    .started
+                    .as_ref()
+                    .is_some_and(|held| held.players.contains(pubkey))
+                {
                     Sender::Member
                 } else {
                     Sender::Stranger
@@ -1182,7 +1189,8 @@ mod tests {
             &raw(&LobbyMessage::Present { nick: nick("two") }),
             Tick::new(0),
         );
-        // A member of the roster may name any epoch: a rematch is a member's act.
+        // A player of the held match may name any epoch: a rematch is a player's act.
+        lobby.on_message(&key(2), &start(1, 5, &[1, 2]), Tick::new(0));
         lobby.on_message(&key(2), &start(u64::MAX, 5, &[1, 2]), Tick::new(0));
 
         let proposal = lobby.propose();
@@ -1208,7 +1216,12 @@ mod tests {
             Tick::new(0),
         );
 
-        // Key 9 never said it was present, so it is no member of the roster.
+        // Key 9 is no player of a held match, and saying that it is present does not make it one.
+        lobby.on_message(
+            &key(9),
+            &raw(&LobbyMessage::Present { nick: nick("nine") }),
+            Tick::new(0),
+        );
         lobby.on_message(&key(9), &start(u64::MAX, 0, &[1, 2]), Tick::new(0));
         let proposal = lobby.propose();
 

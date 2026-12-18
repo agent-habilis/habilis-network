@@ -6,6 +6,7 @@ use crate::lifecycle::membership_update::{
     RUN_PACE_TOLERANCE, STEP_BACK_FRAMES, step_back_spacing, step_back_window,
 };
 use crate::lifecycle::run_step::{RunStep, Stamps};
+use habilis_network_util::unix_secs::UnixSecs;
 
 /// A symbolic span.
 fn any_span() -> Duration {
@@ -25,7 +26,13 @@ fn a_step_is_the_law_of_the_run_for_every_stamp_and_every_wait() {
     let next: i64 = kani::any();
     let waited = any_span();
 
-    let step = RunStep::of(Stamps { last, next }, waited);
+    let step = RunStep::of(
+        Stamps {
+            last: UnixSecs::from(last),
+            next: UnixSecs::from(next),
+        },
+        waited,
+    );
 
     if waited > step_back_window() {
         assert_eq!(

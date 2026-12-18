@@ -2,6 +2,7 @@
 
 use super::budget_plan::{self, BudgetPlan, Budgets, Held};
 use super::byte_ledger::ByteLedger;
+use super::group_rules::{self, GroupFacts, GroupFate, ShardFacts, ShardStep};
 use super::slot_map::{self, SlotFill, SlotMap};
 use super::{RepairTicket, ShardIngest};
 
@@ -12,9 +13,8 @@ use crate::messages::{Authored, Verified};
 use crate::{AuthorKey, Message, MessageBody, MessageId, MessageKind, ShardGroup};
 use habilis_network_util::clock::Instant;
 use habilis_network_util::consts::{
-    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_MAX_GROUP_LIFETIME,
-    REASSEMBLY_REPAIR_IDLE, REASSEMBLY_REPAIR_MAX_IDXS, REASSEMBLY_SLOT_MIN_CHARGE_BYTES,
-    REASSEMBLY_SLOT_OVERHEAD_BYTES, REASSEMBLY_STALE, REASSEMBLY_TOTAL_BUDGET_BYTES,
+    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_REPAIR_MAX_IDXS, REASSEMBLY_SLOT_MIN_CHARGE_BYTES,
+    REASSEMBLY_SLOT_OVERHEAD_BYTES, REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
 
 /// What one buffered shard costs against the byte budgets: its body plus the
@@ -60,12 +60,6 @@ pub(super) struct PartialGroup {
     created_at: Instant,
     /// When we last asked the author to re-send missing shards, if ever.
     last_repair: Option<Instant>,
-}
-
-impl PartialGroup {
-    fn is_complete(&self) -> bool {
-        self.slots.filled() as u64 == u64::from(self.total)
-    }
 }
 
 /// Groups are keyed by `(author key, group)`: only the signer fills its own slots, so a
@@ -118,19 +112,23 @@ impl ReassemblyStore {
         let key: GroupKey = (shard_msg.key(), shard.group.clone());
         let charge = slot_charge(shard_msg.body.as_str().len());
 
-        if let Some(group) = self.groups.get(&key) {
-            // A signer contradicting its own group header (different total or
-            // kind) is a crafted stream — drop the shard, keep the group.
-            if group.total != shard.total || group.kind != shard_msg.kind {
-                return ShardIngest::Dropped;
-            }
-            if group.slots.has(shard.index) {
-                // First-seen wins per idx. Deliberately NO liveness refresh: a
-                // resent duplicate is not progress, and refreshing on it would
-                // let an attacker keepalive a dead group forever.
-                return ShardIngest::Dropped;
-            }
-            if group.bytes + charge > REASSEMBLY_GROUP_MAX_BYTES {
+        let facts = self.groups.get(&key).map(|group| GroupFacts {
+            total: group.total,
+            kind: &group.kind,
+            bytes: group.bytes,
+        });
+        let slot_filled = self
+            .groups
+            .get(&key)
+            .is_some_and(|group| group.slots.has(shard.index));
+        let incoming = ShardFacts {
+            total: shard.total,
+            kind: &shard_msg.kind,
+            charge,
+        };
+        match group_rules::shard_step(facts, &incoming, slot_filled) {
+            ShardStep::Drop => return ShardIngest::Dropped,
+            ShardStep::EvictGroup => {
                 self.evict(&key);
                 tracing::warn!(
                     target: LOG_TARGET,
@@ -139,6 +137,7 @@ impl ReassemblyStore {
                 );
                 return ShardIngest::Dropped;
             }
+            ShardStep::Admit => {}
         }
 
         if !self.admit(&key, charge) {
@@ -182,16 +181,17 @@ impl ReassemblyStore {
         }
     }
 
-    /// Reap partial groups that made no progress for [`REASSEMBLY_STALE`]
-    /// or outlived [`REASSEMBLY_MAX_GROUP_LIFETIME`] outright (a trickle
+    /// Reap partial groups that made no progress for `REASSEMBLY_STALE`
+    /// or outlived `REASSEMBLY_MAX_GROUP_LIFETIME` outright (a trickle
     /// of one shard per idle window must not pin its bytes forever); returns
     /// how many were dropped (the prune tick warns when non-zero).
     pub fn sweep_stale(&mut self, now: Instant) -> usize {
         let stale: Vec<(GroupKey, PartialGroup)> = self
             .groups
             .extract_if(|_, group| {
-                now.duration_since(group.last_seen) >= REASSEMBLY_STALE
-                    || now.duration_since(group.created_at) >= REASSEMBLY_MAX_GROUP_LIFETIME
+                let idle = now.duration_since(group.last_seen);
+                let age = now.duration_since(group.created_at);
+                group_rules::group_fate(idle, age) != GroupFate::Keep
             })
             .collect();
         for (key, group) in &stale {
@@ -280,19 +280,14 @@ impl ReassemblyStore {
     }
 
     /// The groups that stalled long enough to ask their author for the missing shards, each at most
-    /// once per [`REASSEMBLY_REPAIR_IDLE`] window. Every group qualifies, a small one included: no log
+    /// once per `REASSEMBLY_REPAIR_IDLE` window. Every group qualifies, a small one included: no log
     /// keeps its shards, so the repair is their only heal.
     pub fn repair_tickets(&mut self, now: Instant) -> impl Iterator<Item = RepairTicket> {
         let mut tickets = Vec::new();
         for ((author, group_id), group) in &mut self.groups {
-            if group.is_complete() {
-                continue;
-            }
             let idle = now.duration_since(group.last_seen);
-            let asked_recently = group
-                .last_repair
-                .is_some_and(|at| now.duration_since(at) < REASSEMBLY_REPAIR_IDLE);
-            if idle < REASSEMBLY_REPAIR_IDLE || asked_recently {
+            let since_last = group.last_repair.map(|at| now.duration_since(at));
+            if !group_rules::repair_due(idle, since_last) {
                 continue;
             }
             group.last_repair = Some(now);
@@ -378,4 +373,12 @@ pub fn synthesize_from(header: &Verified, body: MessageBody, group_id: &ShardGro
     envelope.body = body;
     envelope.shard = None;
     Authored::new(envelope, header.key())
+}
+
+#[cfg(test)]
+impl PartialGroup {
+    /// Whether a slot of the group is still empty, for the tests: ingest frees a group the moment it is complete.
+    pub(super) fn lacks_a_shard(&self) -> bool {
+        (self.slots.filled() as u64) < u64::from(self.total)
+    }
 }

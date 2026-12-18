@@ -2,8 +2,9 @@
 
 use crate::beacon::Contest;
 
-/// Of two holders with two different ids exactly one yields, and no holder yields to itself: both
-/// compute the answer from the same two ids, so the contest always has a winner, and it never has two.
+/// Of two holders with two different ids exactly one yields, and it is the one with the HIGHER id: the lower member
+/// id keeps the rendezvous. No holder yields to itself. Both compute the answer from the same two ids, so the
+/// contest always has a winner, and it never has two.
 #[kani::proof]
 fn exactly_one_of_two_different_holders_yields() {
     let first: u8 = kani::any();
@@ -20,6 +21,16 @@ fn exactly_one_of_two_different_holders_yields() {
     }
     .own_yields();
 
+    assert_eq!(
+        first_yields,
+        first > second,
+        "the holder with the higher id yields"
+    );
+    assert_eq!(
+        second_yields,
+        second > first,
+        "the holder with the higher id yields"
+    );
     if first == second {
         assert!(
             !first_yields && !second_yields,

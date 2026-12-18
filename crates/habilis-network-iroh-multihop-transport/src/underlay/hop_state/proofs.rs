@@ -13,19 +13,19 @@ fn any_state() -> HopState<u8> {
     }
 }
 
-/// A step raises the gate generation exactly when the hop changes state: an admitted hop goes into wait, a
+/// A step raises the gate generation exactly when the hop changes state (a wait lasts the deadline when its age, `now - since`, reaches `stuck_after`): an admitted hop goes into wait, a
 /// wait that lasted the deadline goes into stuck, and nothing else moves; a stuck hop stays stuck.
 #[kani::proof]
 fn a_not_admitted_step_moves_exactly_when_the_state_changes() {
     let state = any_state();
     let now: u8 = kani::any();
-    let long_enough: bool = kani::any();
+    let stuck_after: u8 = kani::any();
 
-    let step = state.not_admitted(now, |_| long_enough);
+    let step = state.not_admitted(now, |since| now.saturating_sub(since) >= stuck_after);
 
     let expected_move = match state {
         HopState::Admit => true,
-        HopState::Wait { .. } => long_enough,
+        HopState::Wait { since } => now.saturating_sub(since) >= stuck_after,
         HopState::Stuck => false,
     };
     assert_eq!(

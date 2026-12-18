@@ -151,12 +151,7 @@ pub(crate) fn session_plan(facts: PairFacts) -> SessionPlan {
             SessionPlan::Leave(Leave::ProvenDirect)
         };
     }
-    if waits_for_the_offer(
-        facts.role == Role::Higher,
-        facts.frame_held,
-        facts.kind,
-        facts.proven,
-    ) {
+    if waits_for_the_offer(facts.role, facts.frame_held, facts.kind, facts.proven) {
         return SessionPlan::Leave(Leave::WaitsForTheOffer);
     }
     let reads_as_relay = reads_below_a_session(facts.kind, facts.proven);
@@ -262,12 +257,12 @@ pub(crate) fn reads_below_a_session(kind: Option<probe::PathKind>, proven: bool)
 /// is the only one that can see the direct path go, and nobody else would offer. A crossing
 /// is settled in favour of the lower id (see `WebRtcSignalAcceptor::accept`).
 pub(crate) fn waits_for_the_offer(
-    local_is_higher: bool,
+    role: Role,
     frame_held: bool,
     kind: Option<probe::PathKind>,
     proven: bool,
 ) -> bool {
-    local_is_higher && !frame_held && !proof_is_stale(kind, proven)
+    role == Role::Higher && !frame_held && !proof_is_stale(kind, proven)
 }
 
 /// Whether *this* node's rendezvous graft must wait for a data-channel

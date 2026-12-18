@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use habilis_network_util::unix_secs::UnixSecs;
+
 use super::membership_update::{
     RUN_PACE_TOLERANCE, STEP_BACK_FRAMES, step_back_spacing, step_back_window,
 };
@@ -21,9 +23,9 @@ pub(crate) enum RunStep {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Stamps {
     /// The frame that counted last.
-    pub(crate) last: i64,
+    pub(crate) last: UnixSecs,
     /// The frame that comes now.
-    pub(crate) next: i64,
+    pub(crate) next: UnixSecs,
 }
 
 impl RunStep {
@@ -33,8 +35,8 @@ impl RunStep {
     }
 
     /// The step for a frame stamped `stamps.next` (of the clock of its author) that comes `waited` after the
-    /// last frame that counted, which was stamped `stamps.last`. The gap of the stamps is a saturating difference, so no
-    /// stamp overflows it, and a stamp that goes back is a gap below the spacing.
+    /// last frame that counted, which was stamped `stamps.last`. The gap of the stamps is the exact span from the last
+    /// to the next, nothing for a stamp that goes back, which is a gap below the spacing.
     pub(crate) fn of(stamps: Stamps, waited: Duration) -> Self {
         if waited > step_back_window() {
             return Self::Restart;
@@ -42,10 +44,9 @@ impl RunStep {
         if waited < step_back_spacing() {
             return Self::Hold;
         }
-        let advanced = stamps.next.saturating_sub(stamps.last);
-        let waited_secs: i64 = i64::try_from(waited.as_secs()).unwrap_or(i64::MAX);
-        let at_our_pace = advanced.abs_diff(waited_secs) <= RUN_PACE_TOLERANCE.as_secs();
-        let spacing_secs: i64 = i64::try_from(step_back_spacing().as_secs()).unwrap_or(i64::MAX);
+        let advanced = stamps.next.since(stamps.last).as_secs();
+        let at_our_pace = advanced.abs_diff(waited.as_secs()) <= RUN_PACE_TOLERANCE.as_secs();
+        let spacing_secs = step_back_spacing().as_secs();
         if advanced < spacing_secs || !at_our_pace {
             Self::Restart
         } else {
