@@ -55,7 +55,6 @@ mod tests {
     use std::cell::RefCell;
     use std::env;
 
-    use tracing::level_filters::LevelFilter;
     use tracing::{Event, Subscriber, subscriber};
     use tracing_subscriber::layer::{Context, SubscriberExt};
     use tracing_subscriber::{EnvFilter, Layer};
@@ -122,18 +121,25 @@ mod tests {
         );
     }
 
-    /// With no `RUST_LOG`, a debug build logs at `info`, as the directives of a debug profile say, and not at the `error` of a release.
+    /// With no `RUST_LOG`, a debug build logs the info of a target that is not pinned, as the directives of a debug profile say,
+    /// and not at the `error` of a release. The pins raise their own targets in both, so only a target of nobody's shows the base.
     #[test]
     fn a_debug_build_filters_at_info_unless_the_environment_says_otherwise() {
         if env::var_os("RUST_LOG").is_some() {
             return;
         }
+        SEEN.with_borrow_mut(Vec::clear);
+        let stack = tracing_subscriber::registry()
+            .with(super::log_filter(""))
+            .with(Targets);
 
-        let hint = super::log_filter("").max_level_hint();
+        subscriber::with_default(stack, || {
+            tracing::info!(target: "some::other::crate", "an info of a target that no pin names");
+        });
 
         assert_eq!(
-            hint,
-            Some(LevelFilter::INFO),
+            SEEN.take(),
+            ["some::other::crate"],
             "a debug build must not take the release base"
         );
     }

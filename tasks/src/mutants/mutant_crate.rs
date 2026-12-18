@@ -31,7 +31,7 @@ pub(crate) struct MutantCrate {
     pub(crate) timeout: Duration,
     /// The seconds that one mutant takes at two jobs; the budget divides by it. Measured under mutation for transport-util (4.8) and
     /// util (1.9); estimated from one baseline build and test, not measured under mutation, for doc, chunks and netplay. Protocol
-    /// keeps its placeholder until its part measures it.
+    /// keeps its placeholder until its part measures it. Multihop (7, with topology.rs), webrtc (1) and logging (1) are measured at one job on a quiet machine, with the cold baseline build taken out.
     pub(crate) seconds_per_mutant: u64,
     /// What a missed mutant does.
     pub(crate) stage: Stage,
@@ -93,7 +93,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 10,
+        seconds_per_mutant: 7,
         stage: Stage::Report,
     },
     MutantCrate {
@@ -101,7 +101,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 5,
+        seconds_per_mutant: 1,
         stage: Stage::Report,
     },
     MutantCrate {
@@ -109,7 +109,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 2,
+        seconds_per_mutant: 1,
         stage: Stage::Report,
     },
 ];
