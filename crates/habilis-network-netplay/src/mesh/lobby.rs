@@ -320,7 +320,8 @@ pub struct StartedMatch {
 /// proposal of the last epoch, with a session id of 0, outranks every rematch that follows), and a start that makes its sender a
 /// player must not make the sender able to name one: no proposal grants that right. The limit that follows: a peer is started only by a proposal within a step of what it holds, so a newcomer that holds no match
 /// joins a lobby whose epoch is at most this step, or after the lobby restarts. A newcomer to a lobby that is further on is not started, and nothing in
-/// this layer can tell it the epoch with an authority: that would take a signed roster.
+/// this layer can tell it the epoch with an authority: that would take a signed roster. There is a third way in, which is slow: a newcomer that proposes again and again
+/// walks its own epoch up by one for each proposal, and is started when its epoch reaches what the others hold; it takes about as many proposals as the lobby has epochs.
 const MAX_EPOCH_STEP: u64 = 8;
 
 /// A match as it is proposed: the epoch, the tie-breaker and the roster.
