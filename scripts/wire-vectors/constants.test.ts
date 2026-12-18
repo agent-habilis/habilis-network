@@ -6,7 +6,7 @@ describe("G3: what the scan reads as wire", () => {
     const source = [
       'pub(crate) const UNICAST_ALPN: &[u8] = b"habilis-mesh/unicast/2";',
       "pub const WEBRTC_TRANSPORT_ID: u64 = 0x5752_5443;",
-      'pub const LOBBY_TAG: &str = "rb_lobby";',
+      'pub const LOBBY_TAG: &str = "rb_lobby_2";',
       "/// Fetch stream close code: the request named no blob.",
       "pub(crate) const REFUSED: u32 = 1;",
       "/// A limit.",
