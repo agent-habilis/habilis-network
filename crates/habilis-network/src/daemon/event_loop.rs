@@ -60,6 +60,7 @@ use n0_future::time::Instant as TokioInstant;
 use crate::{beacon, gossip, lifecycle};
 
 use super::app::NodeDriver;
+use super::claim_gate::ClaimGate;
 use super::cohost_arm::{
     CohostArm, apply_bind_outcome, apply_holder_answer_with_bind, arm_holder_probe,
     claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
@@ -1641,12 +1642,12 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // second copy of the id. Two frees in a row (the next reclaim tick
         // re-probes) cut those odds; a genuinely dead beacon costs one
         // extra probe round. This reason is read, not measured.
-        if !found_rival
-            && !self
-                .state
-                .rendezvous_flags
-                .contains(&RendezvousFlag::ProbeReadFree)
-        {
+        let previous_read_free = self
+            .state
+            .rendezvous_flags
+            .contains(&RendezvousFlag::ProbeReadFree);
+        let gate = ClaimGate::after(found_rival, previous_read_free);
+        if gate.keeps_free_reading() {
             self.state
                 .rendezvous_flags
                 .insert(RendezvousFlag::ProbeReadFree);
@@ -1654,7 +1655,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::ProbeReadFree);
-            if found_rival {
+            if gate == ClaimGate::StayPeer {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
                 note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
                 return;
