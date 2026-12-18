@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::chunk_pointer::{CHUNKS_KEY, ChunkPointer};
-use crate::pending_slices::PendingSlices;
+use crate::pending_slices::{Held, NodePending};
 use crate::slice_value::SliceValue;
 use crate::{structure, wire};
 
@@ -447,7 +447,7 @@ pub struct SliceStore {
     /// The gone keys, oldest first, with the time each one left.
     gone: VecDeque<(AuthorKey, Instant)>,
     /// The frames of authors that are not in the roster yet. They wait for [`SliceStore::take_pending`].
-    pending: PendingSlices,
+    pending: NodePending,
 }
 
 /// One held slice: its signed frame, its version, the hash of the frame, its value, and the
@@ -483,7 +483,7 @@ impl SliceStore {
     /// quotes of the empty JSON string. Use [`worst_frame_overhead`] only without a probe.
     #[must_use]
     pub fn new(channel: Channel, limits: SliceLimits, frame_overhead: usize) -> Self {
-        let pending = PendingSlices::new(limits.max_authors, tuning::alive_timeout());
+        let pending = NodePending::new(limits.max_authors, tuning::alive_timeout());
         Self {
             channel,
             key: None,
@@ -780,7 +780,7 @@ impl SliceStore {
         if self.is_gone(&key) {
             return Err(SliceError::GoneKey);
         }
-        self.pending.hold(frame, version, now);
+        self.hold_pending(frame, version, now);
         Ok(())
     }
 
@@ -1092,6 +1092,14 @@ impl SliceStore {
         self.slices.keys().copied()
     }
 
+    /// Puts `frame` in the pending set, and logs the key that the cap evicted for it.
+    fn hold_pending(&mut self, frame: &Verified, version: u64, now: Instant) {
+        let outcome = self.pending.hold(frame.key(), frame, version, now);
+        if outcome == (Held::New { evicted: true }) {
+            tracing::debug!(target: "habilis_network::gossip", "a held slice was evicted at the pending cap");
+        }
+    }
+
     /// Moves the slice of `key` into the pending set, for a key that lost its nickname and can return.
     /// The slice comes back on `take_pending` when the key rejoins, and it expires with the pending TTL.
     ///
@@ -1108,7 +1116,7 @@ impl SliceStore {
     /// ```
     pub fn park(&mut self, key: &AuthorKey, now: Instant) {
         if let Some(slice) = self.slices.remove(key) {
-            self.pending.hold(&slice.frame, slice.version, now);
+            self.hold_pending(&slice.frame, slice.version, now);
         }
     }
 
