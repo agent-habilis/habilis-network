@@ -1,6 +1,7 @@
 //! The policy of when a `WebRTC` session is wanted, kept, or detached.
 
 use super::lane_needs;
+use super::offer::Offer;
 use super::udp_transport::UdpTransport;
 use crate::daemon::handler_ctx::HandlerCtx;
 
@@ -50,6 +51,129 @@ pub(crate) fn wants_session(
     let udp_selected = kind == Some(probe::PathKind::Ip);
     let proven = proven && !proof_is_stale(kind, proven);
     pair_needs_lane || !(udp_selected || proven)
+}
+
+/// What this node reads of a pair when it considers a session with the peer. One value, read once, so that
+/// the whole decision is [`session_plan`] and the caller does what it says.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PairFacts {
+    /// The gate that stops a pair before any session is weighed.
+    pub(crate) gate: Gate,
+    /// Either end lacks IP, so the lane is the only direct path of the pair.
+    pub(crate) needs_lane: bool,
+    /// The selected path of the pair, if known.
+    pub(crate) kind: Option<probe::PathKind>,
+    /// The pair was proven direct.
+    pub(crate) proven: bool,
+    /// Which end of the pair this node is, by id.
+    pub(crate) role: Role,
+    /// A frame is held for the peer.
+    pub(crate) frame_held: bool,
+    /// Whether a session of the pair is attached.
+    pub(crate) session: Session,
+}
+
+/// The gate that stops a pair before any session is weighed. A pinned pair is first, then a cold one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum Gate {
+    /// The peer rides multihop and nothing else, at the ceiling that pinned it.
+    Pinned,
+    /// The pair is cold: no send yet (see `retry::held_back`).
+    HeldBack,
+    /// Neither: the pair is weighed.
+    Open,
+}
+
+/// Which end of a pair this node is. The lower id dials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum Role {
+    /// The lower id: it dials.
+    Lower,
+    /// The higher id: it waits to be dialled.
+    Higher,
+}
+
+/// Whether a session of a pair is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum Session {
+    /// A session is attached.
+    Attached,
+    /// No session is attached.
+    Absent,
+}
+
+/// Why a node leaves a pair alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leave {
+    /// The pair is pinned to multihop.
+    Pinned,
+    /// The pair is cold: it stays where it is until the next send.
+    HeldBack,
+    /// The pair is proven direct and no session is wanted.
+    ProvenDirect,
+    /// The higher id waits to be dialled, so that one offer crosses per pair.
+    WaitsForTheOffer,
+}
+
+/// What a node does about the session of a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionPlan {
+    /// Do nothing.
+    Leave(Leave),
+    /// UDP is selected for a pair that does not need the lane: no offer, and a session that is
+    /// attached is detached if the admission table reads UDP on every connection.
+    LeaveUnderUdp,
+    /// Offer a session. `demote` takes back the proof of a direct path that reads as the relay when no
+    /// session is attached, and `nudge` moves the connection that reads as the relay onto the session
+    /// that is attached.
+    Offer {
+        offer: Offer,
+        demote: bool,
+        nudge: bool,
+    },
+}
+
+/// The decision of a node about a session with a peer, from what it reads of the pair. Every gate that
+/// reads no shared state is here: the order of the gates is the order of this function.
+pub(crate) fn session_plan(facts: PairFacts) -> SessionPlan {
+    match facts.gate {
+        Gate::Pinned => return SessionPlan::Leave(Leave::Pinned),
+        Gate::HeldBack => return SessionPlan::Leave(Leave::HeldBack),
+        Gate::Open => {}
+    }
+    if !wants_session(facts.needs_lane, facts.kind, facts.proven) {
+        return if facts.kind == Some(probe::PathKind::Ip) {
+            SessionPlan::LeaveUnderUdp
+        } else {
+            SessionPlan::Leave(Leave::ProvenDirect)
+        };
+    }
+    if waits_for_the_offer(
+        facts.role == Role::Higher,
+        facts.frame_held,
+        facts.kind,
+        facts.proven,
+    ) {
+        return SessionPlan::Leave(Leave::WaitsForTheOffer);
+    }
+    let reads_as_relay = reads_below_a_session(facts.kind, facts.proven);
+    let attached = facts.session == Session::Attached;
+    let demote = reads_as_relay && !attached;
+    let offer = if facts.needs_lane {
+        Offer::Lane
+    } else if demote {
+        Offer::AfterLoss
+    } else {
+        Offer::UdpRace
+    };
+    SessionPlan::Offer {
+        offer,
+        demote,
+        nudge: reads_as_relay && attached,
+    }
 }
 
 /// Detach the session of `peer` when UDP is selected again for a pair that does not need the
