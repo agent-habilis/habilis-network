@@ -763,6 +763,25 @@ mod tests {
         );
     }
 
+    /// A refusal is reported again when a whole max age has passed since the last report, not a nanosecond before.
+    #[test]
+    fn a_refusal_is_reported_again_exactly_at_the_max_age() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut store = Topology::default();
+        let max_age = store.max_age;
+        let start = Instant::now();
+        assert!(store.should_report_skew(start), "the first is reported");
+
+        assert!(
+            !store.should_report_skew(start + max_age - Duration::from_nanos(1)),
+            "a nanosecond before the max age is silent"
+        );
+        assert!(
+            store.should_report_skew(start + max_age),
+            "the max age itself is reported"
+        );
+    }
+
     #[test]
     fn a_vector_refused_for_its_age_is_reported_once_per_max_age() {
         let _guard = ::habilis_network_test_tracing::init();

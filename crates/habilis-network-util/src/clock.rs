@@ -118,3 +118,22 @@ mod millis_saturating_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod unix_nanos_tests {
+    /// The clock reads a time after the year 2020, and a later read is not earlier.
+    #[test]
+    fn the_nanoseconds_since_the_epoch_are_a_real_time() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let first = super::unix_nanos();
+        let second = super::unix_nanos();
+        assert!(
+            first > 1_600_000_000_000_000_000,
+            "a clock before 2020: {first}"
+        );
+        assert!(
+            second >= first,
+            "the clock went back: {first} then {second}"
+        );
+    }
+}

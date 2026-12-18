@@ -416,7 +416,7 @@ Install once: `cargo install --locked cargo-mutants --version 27.1.0`. CI instal
 ### Run
 
 - `cargo task mutants` runs every listed crate, one at a time, with two jobs. `-p <crate>` narrows it, `--list` lists the mutants and runs none, `--shard k/n` runs one slice (zero-based `k`), and `-- <args>` goes to `cargo mutants`.
-- `cargo task mutants --changed` runs only the mutants of the lines that the diff against the merge base with `origin/main` touches. The pull request job runs this, with `--budget 11`: each crate runs the slice of its mutants that fits its share of 11 minutes, by `seconds_per_mutant` of the table, and says so.
+- `cargo task mutants --changed` runs only the mutants of the lines that the diff against the merge base with `origin/main` touches. The pull request job runs this, with `--budget 9`: the budget is a deadline from the start of the run. Each crate runs the slice of its mutants that fits the time left divided by the crates left, less a baseline allowance of two minutes for its unmutated build and test, by `seconds_per_mutant` of the table, and says so. A crate that starts after the deadline is skipped, and the summary says `skipped: budget spent`.
 - The job is report only (stage `Report`): a missed mutant never fails the pull request. The job summary has the counts of each crate, and `target/mutants/<crate>/mutants.out` is uploaded. A crate whose baseline is clean moves to stage `Gate` by one line in the table, and then a missed mutant fails its run. A timeout is reported and never fails.
 - The `Mutants` workflow runs every mutant in 8 shards by `workflow_dispatch`. It has no schedule.
 - Not part of `cargo task ci`: the gate must work without the tool.
@@ -438,7 +438,7 @@ A parser of bytes that arrive from outside has a fuzz target: a `bolero::check!`
 
 - Every harness sets `with_iterations(0)`. Under `cargo test` it replays the corpus and the crashes beside it (`__fuzz__/<test path>/corpus` and `crashes` next to the source file) and runs no random input, so a pull request pays milliseconds. Nothing runs the engine on a pull request.
 - `cargo task fuzz` lists the targets (`FUZZ_TARGETS` in `tasks/src/fuzz/fuzz_target.rs`: the harness, the longest input, the memory limits). `cargo task fuzz <name> --secs N` runs the libFuzzer engine; `.github/workflows/fuzz.yml` runs every target by hand. Install the tool with `cargo install --locked cargo-bolero --version 0.13.5 --no-default-features --features libfuzzer`.
-- The corpus of a target holds at most 1000 files and 256 KiB (a test refuses more). A person minimizes what a run grew (`cargo bolero reduce <test> --package <crate>`) and commits it; no bot commits.
+- The corpus of a target holds at most 2000 files and 256 KiB (a test refuses more). A person minimizes what a run grew (`cargo bolero reduce <test> --package <crate>`) and commits it; no bot commits.
 - A crash becomes a regression test: copy the minimized input to `crates/<crate>/fuzz-regressions/<target>/<short-name>.bin`, write a plain `#[test]` named after the bug that `include_bytes!` it and calls the property fn (it does not depend on bolero), see it fail, then fix. The input stays in the corpus too.
 - A new harness is a row of `FUZZ_TARGETS`, and a test refuses a `bolero::check!` that is not one.
 

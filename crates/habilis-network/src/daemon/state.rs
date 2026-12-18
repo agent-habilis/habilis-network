@@ -2923,15 +2923,54 @@ mod tests {
             Some(&DirectState::Direct),
             "the relay may not carry payload, so a relayed reading proves nothing"
         );
+    }
 
-        // With the relay allowed as transport the reading is real news: the
-        // peer is reachable, over the relay, and the lanes may use it.
+    /// The census reads every linked peer every 10 s, so it must never undo a probe verdict: with the relay allowed, a `Relay`
+    /// reading cannot tell which path iroh selected, and it was turning a probe-proven `Direct`, or a `Pending` with a probe in
+    /// flight, into `RelayOnly`. A reading fills a peer with no state, and promotes a relay-only link that punched a direct path.
+    #[test]
+    fn a_census_reading_never_overwrites_a_probe_verdict_with_the_relay_allowed() {
+        use crate::gossip::PathSummary;
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
         state.relay_transport = PayloadPath::RelayAllowed;
-        state.observe_path(endpoint_id(1), PathSummary::Relay);
+        state.direct.insert(endpoint_id(1), DirectState::Direct);
+        state.direct.insert(endpoint_id(2), DirectState::Pending);
+        state.direct.insert(endpoint_id(3), DirectState::RelayOnly);
+
+        for summary in [PathSummary::Relay, PathSummary::Mixed, PathSummary::Unknown] {
+            state.observe_path(endpoint_id(1), summary);
+            state.observe_path(endpoint_id(2), summary);
+        }
+        state.observe_path(endpoint_id(2), PathSummary::Direct);
+        state.observe_path(endpoint_id(3), PathSummary::Relay);
+        state.observe_path(endpoint_id(4), PathSummary::Relay);
+
         assert_eq!(
             state.direct.get(&endpoint_id(1)),
+            Some(&DirectState::Direct),
+            "a probe-proven direct peer survives a census tick that reads the relay"
+        );
+        assert_eq!(
+            state.direct.get(&endpoint_id(2)),
+            Some(&DirectState::Pending),
+            "a peer with a probe in flight is not overwritten by any reading"
+        );
+        assert_eq!(
+            state.direct.get(&endpoint_id(3)),
             Some(&DirectState::RelayOnly),
-            "a relay reading does not demote a proven peer"
+            "a relay reading confirms a relay-only link"
+        );
+        assert_eq!(
+            state.direct.get(&endpoint_id(4)),
+            Some(&DirectState::RelayOnly),
+            "a peer with no state takes the reading"
+        );
+        state.observe_path(endpoint_id(3), PathSummary::Direct);
+        assert_eq!(
+            state.direct.get(&endpoint_id(3)),
+            Some(&DirectState::Direct),
+            "a relay-only link that punched a direct path is promoted"
         );
     }
 

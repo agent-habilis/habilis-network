@@ -228,7 +228,9 @@ jobs:
   # Report only: it never fails the pull request, and `cargo task mutants` says what it found in the job summary. It runs
   # when the diff touches the `src/` of a crate in `MUTANT_CRATES` (tasks/src/mutants/mutant_crate.rs; a unit test of
   # that file refuses a crate that is missing from the paths below), and its first step ends the job in seconds when it
-  # does not. The budget makes each crate run the slice of its mutants that fits.
+  # does not. The budget is a deadline from the start of the run (9 of the 15 minutes: the rest is the checkout, the toolchain,
+  # the cache and the build of `tasks`): a crate that starts after it is skipped, and each crate runs the slice of its mutants that
+  # fits what is left, less its baseline build and test.
   mutants:
     name: Mutants (report only)
     if: github.event_name == 'pull_request'
@@ -252,6 +254,9 @@ jobs:
             crates/habilis-network-util/src/ \
             crates/habilis-network-chunks/src/ \
             crates/habilis-network-netplay/src/ \
+            crates/habilis-network-iroh-multihop-transport/src/ \
+            crates/habilis-network-iroh-webrtc-transport/src/ \
+            crates/habilis-network-logging/src/ \
             .cargo/mutants.toml | grep -q .; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -282,7 +287,7 @@ jobs:
 
       - name: Mutants of the changed lines
         if: steps.touched.outputs.run == 'true'
-        run: cargo task mutants --changed --budget 11
+        run: cargo task mutants --changed --budget 9
 
       - name: Keep the mutants.out directories
         if: always() && steps.touched.outputs.run == 'true'

@@ -163,3 +163,61 @@ mod tests {
         );
     }
 }
+
+/// The binding table as a fuzz target: a line of the file that records which root a file was hashed to, for any bytes.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fuzz {
+    use std::str;
+
+    use super::{bind_line, escape_key, parse_bind_line, unescape_key};
+
+    /// The property of a binding line, for any bytes.
+    ///
+    /// - A line that parses writes a line that parses to the same binding: size, mtime, root and key survive. The line itself may differ from
+    ///   the one read (a number written with a plus sign or leading zeros reads, and is written plain), and the property does not ask for equality of text.
+    /// - A key survives its escape, and the escaped key holds no tab and no newline, so it cannot split a line or a field.
+    fn check_binds(bytes: &[u8]) {
+        let Ok(text) = str::from_utf8(bytes) else {
+            return;
+        };
+        if let Some((file, root)) = parse_bind_line(text) {
+            let written = bind_line(&file.key, file.size, file.mtime, root);
+            let (again, again_root) =
+                parse_bind_line(&written).expect("a line that we write parses");
+            assert_eq!(again, file, "a binding survives its line");
+            assert_eq!(again_root, root, "the root survives the line");
+            assert!(!written.contains('\n'), "a line is one line");
+        }
+        let escaped = escape_key(text);
+        assert!(
+            !escaped.contains('\t') && !escaped.contains('\n'),
+            "an escaped key holds no tab and no newline"
+        );
+        assert_eq!(unescape_key(&escaped), text, "a key survives its escape");
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn binds_hold_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_binds(bytes));
+    }
+
+    /// Lines that read and lines that nearly do, as the first inputs of the target.
+    #[test]
+    fn binds_hold_for_lines_that_nearly_read() {
+        let root = "ab".repeat(32);
+        for text in [
+            format!("a\\tb\t7\t-3\t{root}"),
+            format!("plain\t+5\t007\t{root}"),
+            format!("\\\t1\t1\t{root}"),
+            format!("k\t1\t1\t{}", "AB".repeat(32)),
+            format!("k\t1\t1\t{root}\textra"),
+            "\t\t\t".to_owned(),
+            String::new(),
+        ] {
+            check_binds(text.as_bytes());
+        }
+    }
+}

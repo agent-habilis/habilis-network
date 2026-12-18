@@ -499,3 +499,71 @@ fn envelope_version(data: &[u8]) -> Option<String> {
     let version = envelope.get("v")?;
     version.as_str().map(str::to_owned)
 }
+
+/// The message envelope as a fuzz target.
+#[cfg(test)]
+mod fuzz {
+    use std::fs;
+    use std::path::Path;
+
+    use super::Message;
+
+    /// The property of a frame read from the wire, for any bytes: it parses or is refused, and never panics (a field of the parsed message has a
+    /// reading of its own, `canonical_bytes`, that must not either); a parsed shard is in bounds; and what the message writes, it reads again to the
+    /// same frame and the same signed bytes: the wire form is a fixed point of parse then write.
+    fn check_message(bytes: &[u8]) {
+        let Ok(message) = Message::parse(bytes) else {
+            return;
+        };
+        let canonical = message.canonical_bytes();
+        if let Some(shard) = &message.shard {
+            assert!(shard.in_bounds(), "a parsed shard is in bounds");
+        }
+        let Ok(written) = message.serialize() else {
+            return;
+        };
+        let again = Message::parse(&written).expect("a frame that is written is read again");
+        assert_eq!(
+            again.serialize().ok().as_deref(),
+            Some(written.as_slice()),
+            "parse then write is stable"
+        );
+        assert_eq!(
+            again.canonical_bytes(),
+            canonical,
+            "the signed bytes survive the round trip"
+        );
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn message_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_message(bytes));
+    }
+
+    /// The golden vectors are the seeds: every message fixture of the crate goes through the property.
+    #[test]
+    fn message_holds_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("message-v18-") || path.extension().is_none_or(|ext| ext != "json")
+            {
+                continue;
+            }
+            let bytes = fs::read(&path).expect("a fixture reads");
+            check_message(&bytes);
+            check_message(bytes.strip_suffix(b"\n").unwrap_or(&bytes));
+            seen += 1;
+        }
+        assert!(seen >= 10, "the message fixtures were found: {seen}");
+    }
+}

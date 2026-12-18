@@ -446,6 +446,9 @@ pub struct SliceStore {
     frame_overhead: usize,
     /// The bytes of a `SlicePage` frame that its rows do not fill, as `page_frame_overhead` measures them.
     page_overhead: usize,
+    /// The page overhead of the worst session of the mesh: its longest nickname. Another member's rows depend on its own
+    /// nickname, so the most pages that an honest digest has is counted with these rows, the fewest that any session has.
+    worst_page_overhead: usize,
     slices: HashMap<AuthorKey, Slice>,
     buckets: HashMap<AuthorKey, Bucket>,
     /// The gone keys, oldest first, with the time each one left.
@@ -494,6 +497,7 @@ impl SliceStore {
             limits,
             frame_overhead,
             page_overhead: frame_overhead + PAGE_OVERHEAD_UNPROBED,
+            worst_page_overhead: WORST_FRAME_OVERHEAD + PAGE_OVERHEAD_UNPROBED,
             slices: HashMap::new(),
             buckets: HashMap::new(),
             gone: VecDeque::new(),
@@ -507,6 +511,25 @@ impl SliceStore {
     pub fn with_page_overhead(mut self, page_overhead: usize) -> Self {
         self.page_overhead = page_overhead;
         self
+    }
+
+    /// Sets the page overhead of the worst session of the mesh, the one with the longest nickname, as `page_frame_overhead`
+    /// measures it. It bounds the pages of a digest that another member makes.
+    #[must_use]
+    pub fn with_worst_page_overhead(mut self, worst_page_overhead: usize) -> Self {
+        self.worst_page_overhead = worst_page_overhead;
+        self
+    }
+
+    /// The most pages that a digest of this store can have, whoever makes it: a store has at most `max_authors` keys, and the
+    /// rows of a page are the fewest that any session of the mesh has (the rows of the worst page overhead), and at least one
+    /// page, so that a digest of an empty store has one.
+    #[must_use]
+    pub fn most_pages(&self) -> usize {
+        self.limits
+            .max_authors
+            .div_ceil(rows_for(self.worst_page_overhead))
+            .max(1)
     }
 
     /// Sets the channel key of a passworded mesh. `None` keeps the bodies in plain JSON.
@@ -1143,6 +1166,23 @@ impl SliceStore {
     pub fn park(&mut self, key: &AuthorKey, now: Instant) {
         if let Some(slice) = self.slices.remove(key) {
             self.hold_pending(&slice.frame, slice.version, now);
+        }
+        self.drop_parked_buckets_past_the_cap();
+    }
+
+    /// Holds the buckets to the author cap: a bucket of a key that holds no slice (a parked key, or an author that has not written yet)
+    /// is dropped, the one that refilled longest ago first, until the count is at the cap. A key that holds a slice keeps its bucket.
+    fn drop_parked_buckets_past_the_cap(&mut self) {
+        while self.buckets.len() > self.limits.max_authors {
+            let parked = self
+                .buckets
+                .iter()
+                .filter(|(key, _)| !self.slices.contains_key(*key));
+            let Some((oldest, _)) = parked.min_by_key(|(_, bucket)| bucket.refilled) else {
+                return;
+            };
+            let oldest: AuthorKey = *oldest;
+            self.buckets.remove(&oldest);
         }
     }
 
@@ -1934,6 +1974,91 @@ mod tests {
         let pointer = ChunkPointer::new(Root::from_bytes([7; 32]), 100_000, 0);
         let value = pointer.to_value();
         (pointer, value)
+    }
+
+    /// A bucket earns a token for each whole interval that has passed, no token for a part of one, and keeps the part that it has waited: the
+    /// refill instant moves forward by the intervals that were counted.
+    #[test]
+    fn a_bucket_earns_a_token_per_whole_interval_and_keeps_the_part_of_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let limits = SliceLimits::new(3072, Duration::from_secs(10), 256, 3);
+        let mut store = SliceStore::new(Channel::Meta, limits, 0);
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let takes = |held: &mut SliceStore, secs: u64| {
+            held.prepare_local(&key(1), Map::new(), at(secs)).is_ok()
+        };
+        assert!(takes(&mut store, 0), "the first of three tokens");
+        assert!(takes(&mut store, 0), "the second");
+        assert!(takes(&mut store, 0), "the third");
+        assert!(!takes(&mut store, 0), "no fourth token at the same instant");
+        assert!(!takes(&mut store, 5), "half an interval earns no token");
+        assert!(
+            takes(&mut store, 25),
+            "two whole intervals earned two tokens"
+        );
+        assert!(
+            takes(&mut store, 30),
+            "the part of an interval that was waited counts: 5 s more make one"
+        );
+        assert!(takes(&mut store, 30), "one token of the two earned is left");
+        assert!(!takes(&mut store, 30), "and no more");
+    }
+
+    #[test]
+    fn held_keys_lists_the_authors_that_hold_a_slice_and_drops_a_released_one() {
+        let mut store = store();
+        assert_eq!(store.held_keys().count(), 0, "a new store holds no key");
+        apply(&mut store, &frame(key(1), 1, json!({})));
+        apply(&mut store, &frame(key(2), 1, json!({})));
+        let mut keys: Vec<AuthorKey> = store.held_keys().collect();
+        keys.sort_by_key(AuthorKey::hex);
+        assert_eq!(keys, [key(1), key(2)], "both authors are listed");
+        store.release(&key(1));
+        let left: Vec<AuthorKey> = store.held_keys().collect();
+        assert_eq!(left, [key(2)], "a released author is not listed");
+    }
+
+    #[test]
+    fn pointers_lists_the_pointers_that_the_store_holds() {
+        let mut store = store();
+        let (pointer, value) = pointer_value();
+        assert_eq!(store.pointers().count(), 0, "a new store holds no pointer");
+        apply(&mut store, &frame(key(1), 1, value));
+        apply(&mut store, &frame(key(2), 1, json!({"inline": true})));
+        let listed: Vec<ChunkPointer> = store.pointers().copied().collect();
+        assert_eq!(listed, [pointer], "only the pointer slice is listed");
+    }
+
+    /// A frame of exactly the slice cap is taken, and one byte more is refused: the cap is a size that fits, not one that is reached.
+    #[test]
+    fn a_frame_of_exactly_the_slice_cap_is_taken_and_one_byte_more_is_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let sample = frame(key(1), 1, json!({"a": 1}));
+        let size = sample.serialize().expect("a frame serializes").len();
+        let at_cap = SliceLimits {
+            slice_bytes: size,
+            ..SliceLimits::default()
+        };
+        let mut store = small_store(at_cap);
+        assert_eq!(
+            apply(&mut store, &sample),
+            SliceIngest::Applied,
+            "a frame of exactly the cap is taken"
+        );
+        let under_cap = SliceLimits {
+            slice_bytes: size - 1,
+            ..SliceLimits::default()
+        };
+        let mut tight = small_store(under_cap);
+        assert_eq!(
+            apply(&mut tight, &sample),
+            SliceIngest::Refused(SliceError::TooLarge {
+                bytes: size,
+                limit: size - 1
+            }),
+            "a frame one byte over the cap is refused"
+        );
     }
 
     #[test]
@@ -3260,6 +3385,30 @@ mod tests {
         );
     }
 
+    /// The buckets of parked keys are bounded by the author cap, as the slices are: past it the bucket that was refilled longest ago is
+    /// dropped, so a flood of keys that join and lose their nickname cannot grow the buckets with the time that a bucket takes to refill.
+    #[test]
+    fn the_buckets_of_parked_keys_are_capped_by_the_author_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let limits = SliceLimits::new(3072, Duration::from_secs(3600), 2, 1);
+        let mut store = small_store(limits);
+        let start = Instant::now();
+        for index in 1..=6_u8 {
+            let at = start + Duration::from_secs(u64::from(index));
+            assert_eq!(
+                store.ingest(&frame(key(index), 1, json!({})), true, at),
+                SliceIngest::Applied,
+                "a key that follows a parked one is applied"
+            );
+            store.park(&key(index), at);
+        }
+        assert!(
+            store.bucket_count() <= 2,
+            "six parked keys left {} buckets, past the cap of two",
+            store.bucket_count()
+        );
+    }
+
     /// A bucket that has refilled is the same as no bucket, so it is dropped when the store expires: a parked key that never returns
     /// leaves nothing behind, and a flood of keys that join and lose their nickname does not grow the buckets for ever.
     #[test]
@@ -4537,5 +4686,101 @@ mod tests {
             store.take_pending(&key(1), t0).is_none(),
             "a taken frame is not held again"
         );
+    }
+}
+
+/// The slice frame as a fuzz target: the body of a frame that a member sends for its slice, for any bytes.
+#[cfg(test)]
+mod fuzz {
+    use std::str;
+
+    use habilis_network_protocol::messages::Verified;
+    use habilis_network_protocol::{AuthorKey, Channel, MeshId, Message, MessageBody, Nickname};
+    use habilis_network_util::clock::Instant;
+
+    use super::{SliceIngest, SliceLimits, SliceStore, WORST_FRAME_OVERHEAD};
+
+    /// The property of a store that takes a frame, for any bytes as the body of the frame, with the frame cap and the value cap of the product.
+    ///
+    /// - Taking the frame never panics, and takes it by one of the answers: applied, stale, duplicate, conflict or refused.
+    /// - A frame that is refused changes nothing: no slice, no author. A frame that is applied makes a slice under its author whose version is the
+    ///   one that the body names, and whose view holds no more than the value cap.
+    /// - The same frame taken again is a duplicate, never a second slice, and its refusal, if it was refused, is the same.
+    fn check_slice_frame(bytes: &[u8]) {
+        let Ok(text) = str::from_utf8(bytes) else {
+            return;
+        };
+        let Ok(body) = MessageBody::try_new(text) else {
+            return;
+        };
+        let author = AuthorKey::from([3; 32]);
+        let frame = Verified::fixture_unchecked(
+            Message::new_channel_event(
+                &MeshId::from("fuzz"),
+                &Nickname::from("peer"),
+                body,
+                Channel::Meta,
+            ),
+            author,
+        );
+        let limits = SliceLimits::default();
+        let mut store = SliceStore::new(Channel::Meta, limits, WORST_FRAME_OVERHEAD);
+        let now = Instant::now();
+        let first = store.ingest(&frame, false, now);
+        match first {
+            SliceIngest::Applied => {
+                assert_eq!(store.authors(), 1, "an applied frame makes one slice");
+                assert!(store.version(&author).is_some(), "under its author");
+                let view = store.view();
+                let len = serde_json::to_string(&view).map_or(usize::MAX, |encoded| encoded.len());
+                assert!(
+                    len <= limits.max_value_bytes + 80,
+                    "the view of one slice is at most the value cap and its key"
+                );
+                assert_eq!(
+                    store.ingest(&frame, false, now),
+                    SliceIngest::Duplicate,
+                    "the same frame again is a duplicate"
+                );
+            }
+            SliceIngest::Refused(_) => {
+                assert_eq!(store.authors(), 0, "a refused frame leaves no slice");
+                assert!(store.version(&author).is_none(), "and no version");
+                assert_eq!(
+                    store.ingest(&frame, false, now),
+                    first,
+                    "a refusal is the same twice"
+                );
+            }
+            SliceIngest::Stale | SliceIngest::Duplicate | SliceIngest::Conflict => {
+                panic!("the first frame of an empty store cannot lose to a held one: {first:?}")
+            }
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn slice_frame_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_slice_frame(bytes));
+    }
+
+    /// Bodies of a slice that apply, and bodies that nearly do, as the first inputs of the target.
+    #[test]
+    fn slice_frame_holds_for_bodies_that_nearly_apply() {
+        for text in [
+            r#"{"version":1,"value":{}}"#,
+            r#"{"version":1,"value":null}"#,
+            r#"{"version":18446744073709551615,"value":{"a":[1,2,{"b":"c"}]}}"#,
+            r#"{"version":1,"value":{"$chunks":{"root":"00","size":1,"units":1}}}"#,
+            r#"{"version":1,"value":[]}"#,
+            r#"{"version":1,"value":{},"extra":true}"#,
+            r#"{"value":{}}"#,
+            r#"{"enc":1}"#,
+            "",
+        ] {
+            check_slice_frame(text.as_bytes());
+        }
     }
 }

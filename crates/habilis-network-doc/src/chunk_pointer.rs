@@ -156,3 +156,73 @@ mod tests {
         }
     }
 }
+
+/// The chunk pointer as a fuzz target: the value that a peer sends in place of a slice too large for a frame, for any bytes.
+#[cfg(test)]
+mod fuzz {
+    use habilis_network_chunks::Root;
+    use serde_json::Value;
+
+    use super::ChunkPointer;
+
+    /// The property of a pointer, for any bytes.
+    ///
+    /// - A JSON value that parses as a pointer parses again, to the same pointer, from the value that the pointer writes: one pointer, one value, so
+    ///   what the store keeps and what it sends agree.
+    /// - A pointer that the bytes build (a root, a size and a count of units) is the pointer that its value parses back to, field by field.
+    fn check_chunk_pointer(bytes: &[u8]) {
+        let parsed: serde_json::Result<Value> = serde_json::from_slice(bytes);
+        if let Ok(value) = parsed
+            && let Some(pointer) = ChunkPointer::parse(&value)
+        {
+            assert_eq!(
+                ChunkPointer::parse(&pointer.to_value()),
+                Some(pointer),
+                "a pointer that parses parses again from its own value"
+            );
+        }
+        if let Some((root, rest)) = bytes.split_first_chunk()
+            && let Some((size, rest)) = rest.split_first_chunk()
+            && let Some((units, _)) = rest.split_first_chunk()
+        {
+            let built = ChunkPointer::new(
+                Root::from_bytes(*root),
+                u64::from_le_bytes(*size),
+                u64::from_le_bytes(*units),
+            );
+            let back = ChunkPointer::parse(&built.to_value()).expect("a pointer of ours parses");
+            assert_eq!(back, built, "a built pointer is its own value, parsed");
+            assert_eq!(back.root(), built.root(), "the root");
+            assert_eq!(back.size(), built.size(), "the size");
+            assert_eq!(back.units(), built.units(), "the units");
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn chunk_pointer_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_chunk_pointer(bytes));
+    }
+
+    /// Values that are pointers, and values that nearly are, as the first inputs of the target.
+    #[test]
+    fn chunk_pointer_holds_for_values_that_nearly_are_pointers() {
+        let hex = "ab".repeat(32);
+        for text in [
+            format!(r#"{{"$chunks":{{"root":"{hex}","size":10,"units":2}}}}"#),
+            format!(r#"{{"$chunks":{{"root":"{hex}","size":10}}}}"#),
+            format!(
+                r#"{{"$chunks":{{"root":"{}","size":1,"units":1}}}}"#,
+                hex.to_uppercase()
+            ),
+            format!(r#"{{"$chunks":{{"root":"{hex}","size":10,"units":2}},"x":1}}"#),
+            r#"{"$chunks":1}"#.to_owned(),
+            "{}".to_owned(),
+            "[]".to_owned(),
+        ] {
+            check_chunk_pointer(text.as_bytes());
+        }
+    }
+}

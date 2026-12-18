@@ -1168,6 +1168,82 @@ mod lookup_tests {
         assert_eq!(two.as_urls().len(), 2, "the ladder lists its two urls");
     }
 
+    fn ladder_of(rungs: usize) -> LookupOpts {
+        let text: Vec<String> = (0..rungs)
+            .map(|rung| format!("https://r{rung}.example"))
+            .collect();
+        let ladder: RelayLadder = text.join(",").parse().expect("a list of valid relay URLs");
+        LookupOpts::new(RelayChoice::Custom(ladder.as_urls().to_vec()))
+    }
+
+    /// The ladder of the wire ceiling (16 rungs) validates and round-trips, and one rung more is refused both when it
+    /// is built and when it is read.
+    #[test]
+    fn a_ladder_at_the_wire_ceiling_is_accepted_and_one_more_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let full = ladder_of(16);
+        full.validate().expect("16 rungs are at the ceiling");
+        let mut bytes = Vec::new();
+        full.encode_into(&mut bytes);
+        let mut position = 0;
+        let back = LookupOpts::decode_from(&bytes, &mut position).expect("16 rungs decode");
+        assert_eq!(back, full, "the ladder comes back");
+
+        assert!(
+            ladder_of(17).validate().is_err(),
+            "17 rungs are over the ceiling"
+        );
+        let mut over = bytes.clone();
+        over[1] = 17;
+        let extra = b"https://r16.example";
+        over.extend_from_slice(
+            &u16::try_from(extra.len())
+                .expect("a short url")
+                .to_le_bytes(),
+        );
+        over.extend_from_slice(extra);
+        assert!(
+            LookupOpts::decode_from(&over, &mut 0).is_err(),
+            "a count of 17 is refused on the wire"
+        );
+    }
+
+    /// The wire of a custom ladder of one rung, given the text of its url.
+    fn wire_of_one_rung(url: &str) -> Vec<u8> {
+        let mut bytes = vec![0b1100, 1];
+        bytes.extend_from_slice(&u16::try_from(url.len()).expect("a short url").to_le_bytes());
+        bytes.extend_from_slice(url.as_bytes());
+        bytes
+    }
+
+    /// A relay url of 512 bytes is read, and one of 513 is refused, whatever it would parse to.
+    #[test]
+    fn a_relay_url_at_the_wire_ceiling_is_read_and_one_byte_more_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let prefix = "https://a.example/";
+        let at = format!("{prefix}{}", "p".repeat(512 - prefix.len()));
+        let over = format!("{at}p");
+        assert_eq!(at.len(), 512, "the url at the ceiling");
+
+        assert!(
+            LookupOpts::decode_from(&wire_of_one_rung(&at), &mut 0).is_ok(),
+            "512 bytes are read"
+        );
+        let at_rung: RelayLadder = at.parse().expect("a valid relay URL");
+        let over_rung: RelayLadder = over.parse().expect("a valid relay URL");
+        let built =
+            |rung: &RelayLadder| LookupOpts::new(RelayChoice::Custom(rung.as_urls().to_vec()));
+        built(&at_rung).validate().expect("512 bytes are built");
+        assert!(
+            built(&over_rung).validate().is_err(),
+            "513 bytes are refused"
+        );
+        assert!(
+            LookupOpts::decode_from(&wire_of_one_rung(&over), &mut 0).is_err(),
+            "513 bytes are refused"
+        );
+    }
+
     #[test]
     fn relay_ladder_rejects_empty_and_empty_entries() {
         let _guard = ::habilis_network_test_tracing::init();

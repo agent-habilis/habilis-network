@@ -165,6 +165,8 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::oneshot::error::TryRecvError;
+
     use super::Registry;
     use crate::code;
     use crate::hash::{ID_LEN, SECRET_LEN, StreamId, StreamSecret};
@@ -204,6 +206,35 @@ mod tests {
                 .err(),
             Some(code::UNKNOWN),
             "a wrong secret is told nothing about the stream"
+        );
+    }
+
+    #[test]
+    fn clearing_the_registry_abandons_every_waiting_producer_and_forgets_every_id() {
+        let registry = Registry::default();
+        let first = StreamId::from([3; ID_LEN]);
+        let second = StreamId::from([4; ID_LEN]);
+        let mut first_attached = registry.open(first, StreamSecret::from([1; SECRET_LEN]));
+        let mut second_attached = registry.open(second, StreamSecret::from([1; SECRET_LEN]));
+
+        registry.clear();
+
+        assert_eq!(
+            first_attached.try_recv().err(),
+            Some(TryRecvError::Closed),
+            "a waiting producer's attached ends when the registry is cleared"
+        );
+        assert_eq!(
+            second_attached.try_recv().err(),
+            Some(TryRecvError::Closed),
+            "every waiting producer is abandoned"
+        );
+        assert_eq!(
+            registry
+                .claim(&first, &StreamSecret::from([1; SECRET_LEN]))
+                .err(),
+            Some(code::UNKNOWN),
+            "a cleared id is no longer open"
         );
     }
 }

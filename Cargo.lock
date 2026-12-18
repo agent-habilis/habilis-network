@@ -1636,6 +1636,7 @@ version = "0.8.4"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bolero",
  "bs58",
  "bytes",
  "futures-util",
@@ -1691,6 +1692,7 @@ name = "habilis-network-chunks"
 version = "0.8.4"
 dependencies = [
  "blake3",
+ "bolero",
  "habilis-network-test-tracing",
  "js-sys",
  "num-traits",
@@ -1704,6 +1706,7 @@ dependencies = [
 name = "habilis-network-doc"
 version = "0.8.4"
 dependencies = [
+ "bolero",
  "bs58",
  "habilis-network-chunks",
  "habilis-network-protocol",

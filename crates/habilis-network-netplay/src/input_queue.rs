@@ -510,6 +510,56 @@ mod tests {
         );
     }
 
+    /// The oldest frame that the ring still holds moves with the head, whatever number of frames went past the ring: three
+    /// frames over the length drop exactly three, and the rest read back their own inputs.
+    #[test]
+    fn a_ring_that_wrapped_by_a_few_frames_drops_exactly_those_frames() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut queue = queue();
+        let length = i32::try_from(super::QUEUE_LEN).expect("the ring length fits an i32");
+        let span = length + 3;
+        for number in 0..span {
+            queue.add_input(Frame::new(number), TestInput(number));
+        }
+
+        assert!(
+            queue.confirmed(Frame::new(2)).is_none(),
+            "the third frame from the start is aged out"
+        );
+        assert_eq!(
+            queue.confirmed(Frame::new(3)),
+            Some(TestInput(3)),
+            "the oldest frame that is kept reads back its input"
+        );
+        assert_eq!(
+            queue.confirmed(Frame::new(span - 1)),
+            Some(TestInput(span - 1)),
+            "the newest frame reads back its input"
+        );
+    }
+
+    /// A delay that opens a gap as wide as the ring is filled, and one frame wider is refused.
+    #[test]
+    fn a_delay_as_wide_as_the_ring_is_filled_and_a_wider_one_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let length = i32::try_from(super::QUEUE_LEN).expect("the ring length fits an i32");
+        let mut as_wide = queue();
+        as_wide.set_frame_delay(super::QUEUE_LEN);
+        let mut wider = queue();
+        wider.set_frame_delay(super::QUEUE_LEN + 1);
+
+        assert_eq!(
+            as_wide.add_input(Frame::new(0), TestInput(5)),
+            Frame::new(length),
+            "a gap as wide as the ring is bridged"
+        );
+        assert_eq!(
+            wider.add_input(Frame::new(0), TestInput(5)),
+            Frame::NULL,
+            "a gap wider than the ring is refused"
+        );
+    }
+
     #[test]
     fn the_ring_ages_out_old_frames_instead_of_corrupting() {
         let _guard = ::habilis_network_test_tracing::init();

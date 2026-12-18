@@ -72,6 +72,10 @@ features = [
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
 
+# The fuzz targets are in-crate tests of the host; the browser build runs none.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+bolero.workspace = true
+
 [features]
 default = []
 # Browsers have no native BLAKE3 — `crypto.subtle` does not offer it — so wasm

@@ -213,6 +213,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_is_open_until_it_is_swept_or_dropped() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let store = InMemoryStore::default();
+
+        let dropped = store.start_marking();
+        assert_eq!(store.ledger().open_passes(), 1, "a started pass is open");
+        drop(dropped);
+        assert_eq!(store.ledger().open_passes(), 0, "a dropped pass is closed");
+
+        let swept = store.start_marking();
+        block_on(swept.sweep()).expect("a sweep");
+        assert_eq!(store.ledger().open_passes(), 0, "a swept pass is closed");
+    }
+
+    #[test]
     fn a_chunk_put_while_the_sweep_runs_survives_it() {
         block_on(a_chunk_put_while_the_sweep_runs_survives_it_body());
     }

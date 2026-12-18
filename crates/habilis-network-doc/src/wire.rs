@@ -254,3 +254,74 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs;
+
+/// The sealed channel body as a fuzz target: the text of a body that arrives for a slice, for any bytes.
+#[cfg(test)]
+mod fuzz {
+    use std::str;
+
+    use habilis_network_protocol::{MessageBody, SymmetricKey};
+
+    use super::{decrypt_body, encrypt_body};
+
+    /// The property of the opening of a body, for any bytes as the text.
+    ///
+    /// - Opening never panics, with a key and without one.
+    /// - Without a key a body is passed through as it is, unless it is a sealed envelope, which a node without a key cannot open.
+    /// - With a key a body is opened or refused: a body that is not a sealed envelope is refused, so cleartext never passes the encryption of a
+    ///   passworded mesh; and a body that the key opens is the plaintext that it was sealed from (checked by sealing the input and opening it).
+    fn check_sealed_body(bytes: &[u8]) {
+        let Ok(text) = str::from_utf8(bytes) else {
+            return;
+        };
+        let key = SymmetricKey::from([5; 32]);
+        let plain = decrypt_body(text, None);
+        if let Some(passed) = &plain {
+            assert_eq!(passed, text, "a body without a key passes as it is");
+        }
+        let with_key = decrypt_body(text, Some(&key));
+        if let Some(opened) = &with_key {
+            assert_ne!(
+                opened, text,
+                "a body opened with a key was an envelope, not the text"
+            );
+        }
+        if let Ok(body) = MessageBody::try_new(text) {
+            let sealed = encrypt_body(&body, &key).expect("a body seals");
+            assert_eq!(
+                decrypt_body(sealed.as_str(), Some(&key)).as_deref(),
+                Some(text),
+                "what is sealed is what is opened"
+            );
+            assert_eq!(
+                decrypt_body(sealed.as_str(), None),
+                None,
+                "a sealed body is not opened without a key"
+            );
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn sealed_body_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_sealed_body(bytes));
+    }
+
+    /// Plain bodies, envelopes that are cut or wrong, and an envelope of another tag, as the first inputs of the target.
+    #[test]
+    fn sealed_body_holds_for_envelopes_that_nearly_open() {
+        for text in [
+            "hello",
+            r#"{"k":"enc","d":""}"#,
+            r#"{"k":"enc","d":"3yZe7d"}"#,
+            r#"{"k":"enc"}"#,
+            r#"{"k":"plain","d":"x"}"#,
+            "{",
+            "",
+        ] {
+            check_sealed_body(text.as_bytes());
+        }
+    }
+}
