@@ -77,20 +77,31 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         seconds_per_mutant: 2,
         stage: Stage::Report,
     },
+    // Baseline at -j1: 267 mutants, 121 caught, 0 missed, 0 timeout, 146 unviable, 944 s (3.5 s each).
     MutantCrate {
         name: "habilis-network-chunks",
         features: None,
         test_args: &["--lib", "--test", "conformance"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 10,
+        seconds_per_mutant: 2, // measured at -j1, halved for -j2
         stage: Stage::Report,
     },
+    // Baseline at -j1 (the machine was loaded): 499 mutants, 226 caught, 57 missed, 1 timeout, 215 unviable, 3768 s (7.5 s each).
+    // The misses are in peer_protocol.rs (26), sync.rs (9), p2p_session.rs (8) and lobby.rs (5).
     MutantCrate {
         name: "habilis-network-netplay",
         features: None,
-        test_args: &["--lib"],
+        test_args: &[
+            "--lib",
+            "--test",
+            "peers",
+            "--test",
+            "determinism",
+            "--test",
+            "convergence",
+        ],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 5,
+        seconds_per_mutant: 4, // measured at -j1, halved for -j2
         stage: Stage::Report,
     },
     MutantCrate {

@@ -145,4 +145,6 @@ exclude_re = [
     "replace topic_mdns_only_for_test -> bool with false",
     # reason: test-only switch: off in production, and no hermetic unit test sets it (it is a process-global), so forcing it off changes nothing that a test reads here (tuning.rs directory_private_for_test).
     "replace directory_private_for_test -> bool with false",
+    # reason: equivalent: the bounds frame < tail_frame and frame > last_added_frame are checked again by the offset (try_from and offset >= length), so `||` and `&&` return the same value (input_queue.rs InputQueue::confirmed).
+    "input_queue.rs:\\d+:\\d+: replace \\|\\| with && in InputQueue<T, LEN>::confirmed",
 ]
