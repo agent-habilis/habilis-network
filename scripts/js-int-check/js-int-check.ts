@@ -3,6 +3,8 @@
 // u128, i128, usize or isize (also inside Option, Vec, a tuple or an array), because JSON writes the value as a number
 // that a JavaScript reader rounds above 2^53 - 1. The type is JsUint or JsInt (util::js_number), which refuses the
 // value. A field that never reaches JSON (a binary codec, say) says so on the line above: `// js-int: <reason>`.
+// A field with `#[serde(skip)]` (or both `skip_serializing` and `skip_deserializing`) never reaches JSON and needs no
+// comment. A type with a hand-written `impl Serialize` is out of scope: only the derives are read.
 // `js-int-check.test.ts` plants one case of each kind.
 //
 // Report mode (the default) prints the offending fields and exits 0, so the owners of the migration see what is left.
@@ -117,6 +119,11 @@ function attributesAbove(code: string[], raw: string[], index: number): { text: 
   return { text, top: i };
 }
 
+// Whether the attributes of a field keep it out of JSON: `skip`, or `skip_serializing` with `skip_deserializing`.
+function skipped(attributes: string): boolean {
+  return /serde\([^\]]*\bskip\b/.test(attributes) || (/\bskip_serializing\b/.test(attributes) && /\bskip_deserializing\b/.test(attributes));
+}
+
 // The `// js-int:` comment above a line, reading up over attributes and doc lines, or null.
 function allowAbove(raw: string[], code: string[], index: number): { reason: string } | null {
   let i = index - 1;
@@ -142,11 +149,11 @@ function allowAbove(raw: string[], code: string[], index: number): { reason: str
   }
 }
 
-// The line ranges of `#[cfg(test)]` items: a test module or function holds no wire type.
+// The line ranges of `#[cfg(test)]` and `#[cfg(kani)]` items: a test module, a proof or a test function holds no wire type.
 function testRanges(code: string[]): [number, number][] {
   const ranges: [number, number][] = [];
   for (let i = 0; i < code.length; i++) {
-    if (!/^\s*#\[cfg\(test\)\]/.test(code[i]!)) continue;
+    if (!/^\s*#\[cfg\((?:test|kani)\)\]/.test(code[i]!)) continue;
     let item = i + 1;
     while (item < code.length && /^\s*#\[/.test(code[item]!)) item++;
     if (item < code.length) ranges.push([i, itemEnd(code, item)]);
@@ -171,6 +178,7 @@ export function findProblems(files: { path: string; text: string }[]): Problem[]
         const body = code[line]!;
         const allow = allowAbove(raw, code, line === i ? i : line);
         if (RAW_INTEGER.test(body) && !/^\s*#\[/.test(body)) {
+          if (skipped(`${attributesAbove(code, raw, line).text} ${line === i ? "" : body}`)) continue;
           // The declaration line itself holds the type only for a one-line or tuple item; its name is not a field.
           const field = line === i ? body.slice(decl[0].length) : body;
           if (!RAW_INTEGER.test(field)) continue;

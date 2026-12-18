@@ -131,6 +131,35 @@ struct B { n: i64 }
     expect(found.map((p) => p.owner)).toEqual(["A", "B"]);
   });
 
+  test("a field that serde skips never reaches JSON and needs no comment", () => {
+    const found = problems(`#[derive(Serialize)]
+struct Row {
+    #[serde(skip)]
+    a: u64,
+    #[serde(skip_serializing, skip_deserializing)]
+    b: usize,
+    #[serde(skip_serializing)]
+    c: u64,
+    #[serde(rename = "d", skip)]
+    d: i64,
+}
+`);
+    expect(found.map((p) => p.line)).toEqual([8]);
+  });
+
+  test("a kani module and a test function hold no wire type, and a hand-written impl is out of scope", () => {
+    const found = problems(`#[cfg(kani)]
+mod proofs {
+    #[derive(Serialize)]
+    struct Probe { n: u64 }
+}
+
+struct Manual { n: u64 }
+impl Serialize for Manual {}
+`);
+    expect(found).toEqual([]);
+  });
+
   test("a test module holds no wire type", () => {
     const found = problems(`#[cfg(test)]
 mod tests {
