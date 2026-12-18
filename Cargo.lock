@@ -1669,6 +1669,7 @@ dependencies = [
  "noq-udp",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
