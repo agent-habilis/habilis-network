@@ -230,6 +230,9 @@ fn refuse(holder: &mut Source, error: FetchError) -> FetchError {
     error
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::slice;
