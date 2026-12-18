@@ -108,7 +108,7 @@ impl BlobServer {
         }
         // the accept loop and the server share the store
         let store = Arc::new(Mutex::new(BlobStore::try_new(spool_dir)?));
-        spawn_spool_walk(endpoint.clone(), Arc::clone(&store));
+        spawn_spool_walk(endpoint.clone(), Arc::clone(&store), limits.walk_ask);
         // the accept loop, its serve tasks and the server share the count
         let inflight = Arc::new(AtomicUsize::new(0));
         spawn_accept_loop(
@@ -242,19 +242,16 @@ impl BlobServer {
     }
 }
 
-/// How often the walk of the spool asks the wall clock whether a walk is due. A sleep of the machine stops the
-/// clock of a timer, so the timer only asks, and the wall clock decides.
-const WALK_ASK_EVERY: Duration = Duration::from_mins(1);
-
-/// Keeps the spool files of the blobs that this server registered fresh, once at the start and then each
-/// [`FOLDER_WALK_EVERY`](folder_walk::FOLDER_WALK_EVERY) of wall time, until the endpoint closes. A ticket names a
+/// Keeps the spool files of the blobs that this server registered fresh, once soon after the first registration and
+/// then each [`FOLDER_WALK_EVERY`](folder_walk::FOLDER_WALK_EVERY) of wall time, until the endpoint closes. It asks
+/// each `ask`. A ticket names a
 /// spooled blob for as long as the server runs, and a cleaner of old temp files deletes a file whose times are all 3
 /// days old. A file in the spool that the ledger does not name is the leftover of an earlier run, and is left to the
 /// cleaner. The walk lives here and not on the state refresh of the run: the app holds the server and names its
 /// spool, and the run holds neither.
-fn spawn_spool_walk(endpoint: Endpoint, store: Arc<Mutex<BlobStore>>) {
+fn spawn_spool_walk(endpoint: Endpoint, store: Arc<Mutex<BlobStore>>, ask: Duration) {
     tokio::spawn(async move {
-        let mut asks = time::interval(WALK_ASK_EVERY);
+        let mut asks = time::interval(ask);
         let mut walk = FolderWalk::default();
         let closed = endpoint.closed();
         tokio::pin!(closed);
@@ -263,16 +260,19 @@ fn spawn_spool_walk(endpoint: Endpoint, store: Arc<Mutex<BlobStore>>) {
                 () = &mut closed => break,
                 _ = asks.tick() => {}
             }
-            if walk.due(SystemTime::now()) {
-                touch_spooled(&store).await;
-            }
+            walk_spool(&mut walk, SystemTime::now(), &store).await;
         }
     });
 }
 
-/// Sets the access time of each spool file that the ledger of `store` names.
-async fn touch_spooled(store: &Mutex<BlobStore>) {
+/// Sets the access time of each spool file that the ledger of `store` names, when `walk` says that a walk is due at
+/// `now`. A ledger that names no blob is no walk: the first blob that the server registers gets its walk at the next
+/// ask, not an hour later.
+async fn walk_spool(walk: &mut FolderWalk, now: SystemTime, store: &Mutex<BlobStore>) {
     let spooled: Vec<PathBuf> = store.lock().await.spool_files();
+    if spooled.is_empty() || !walk.due(now) {
+        return;
+    }
     // Each touch is a blocking call, kept off the runtime.
     drop(
         task::spawn_blocking(move || {
@@ -529,6 +529,7 @@ mod tests {
     use crate::blob::store::{BlobStore, ContentMeta, NewSecret};
     use crate::blob::{BlobDigest, ContentId, HASH_LEN, SECRET_LEN};
     use crate::protocol::crypto::TicketSecret;
+    use crate::util::folder_walk::FolderWalk;
 
     const OLD: Duration = Duration::from_hours(96);
 
@@ -592,7 +593,7 @@ mod tests {
             backdate(&leftover);
 
             let shared = Mutex::new(store);
-            super::touch_spooled(&shared).await;
+            super::walk_spool(&mut FolderWalk::default(), SystemTime::now(), &shared).await;
 
             let registered_age = access_age(&registered);
             let leftover_age = access_age(&leftover);
