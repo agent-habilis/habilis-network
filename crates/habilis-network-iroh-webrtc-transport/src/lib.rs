@@ -81,6 +81,14 @@ mod registry;
 )]
 mod connection_phase;
 #[cfg_attr(
+    all(not(feature = "web"), not(test)),
+    expect(
+        dead_code,
+        reason = "the wait of the browser for ICE gathering; its tests still run"
+    )
+)]
+mod gather;
+#[cfg_attr(
     all(not(feature = "web"), not(feature = "native"), not(test)),
     expect(
         dead_code,
