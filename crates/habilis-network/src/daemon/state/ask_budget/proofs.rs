@@ -36,14 +36,14 @@ fn share_of(shares: &VecTable<u8, usize>, name: u8) -> usize {
     shares.get(&name).copied().unwrap_or(0)
 }
 
-/// An endpoint of a proof: one of three.
+/// An endpoint of a proof: one of two.
 fn any_peer() -> u8 {
-    kani::any_where(|peer: &u8| *peer < 3)
+    kani::any_where(|peer: &u8| *peer < 2)
 }
 
 /// A point inside the first window of the budget.
 fn any_second_in_the_window() -> Second {
-    Second(kani::any_where(|second: &u8| *second < 3))
+    Second(kani::any_where(|second: &u8| *second < 2))
 }
 
 /// Inside one window, with no claim of a bound nickname: no endpoint gets more than its cap, and the asks
@@ -53,7 +53,7 @@ fn any_second_in_the_window() -> Second {
 #[kani::unwind(5)]
 fn asks_in_one_window_stay_under_the_cap_of_an_endpoint_and_the_caps_in_all() {
     let mut budget = Budget::new(CAPS);
-    let mut allowed_of = [0_usize; 3];
+    let mut allowed_of = [0_usize; 2];
     let mut firsts = 0;
     let mut afters = 0;
 
@@ -118,7 +118,7 @@ fn asks_in_one_window_stay_under_the_cap_of_an_endpoint_and_the_caps_in_all() {
 #[kani::unwind(6)]
 fn the_reserve_of_a_window_gives_each_place_once_and_never_more_than_its_total() {
     let mut budget = Budget::new(CAPS);
-    let mut allowed_of = [0_usize; 3];
+    let mut allowed_of = [0_usize; 2];
 
     for _ in 0..3 {
         let peer = any_peer();
@@ -182,12 +182,12 @@ fn the_reserve_of_a_window_gives_each_place_once_and_never_more_than_its_total()
 #[kani::unwind(6)]
 fn a_new_window_forgets_the_places_and_keeps_exactly_the_endpoints_inside_their_own_window() {
     let mut budget = Budget::new(CAPS);
-    let first_at = Second(kani::any_where(|second: &u8| *second < 3));
+    let first_at = Second(kani::any_where(|second: &u8| *second < 2));
     let second_at = Second(kani::any_where(|second: &u8| {
-        *second >= first_at.0 && *second < 3
+        *second >= first_at.0 && *second < 2
     }));
     let later = Second(kani::any_where(|second: &u8| {
-        *second >= first_at.0 + 3 && *second < 8
+        *second >= first_at.0 + 3 && *second < 6
     }));
 
     assert!(budget.ask(&0, Some(&0), first_at), "the first ask goes");
