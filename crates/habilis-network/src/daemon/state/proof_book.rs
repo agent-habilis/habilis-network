@@ -1,7 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::marker::PhantomData;
 use std::time::Duration;
 
+use crate::table::Table;
 use crate::util::clock::Instant;
 
 /// The answers this node sends per minute. A request is cheap to send; an answer is one proof, so
@@ -18,27 +20,34 @@ fn answer_cap(cap: usize) -> usize {
 }
 
 #[derive(Debug)]
-pub(crate) struct ProofBook<K, V> {
+pub(crate) struct ProofBook<K, V, Held = HashMap<K, V>, Askers = HashMap<K, Instant>> {
     cap: usize,
-    held: HashMap<K, V>,
+    held: Held,
+    kinds: PhantomData<V>,
     // the sessions in the order their proofs came, oldest first; as long as `held`, so bounded by the cap
     order: VecDeque<K>,
     refused: u64,
     answers: Vec<Instant>,
     // the askers answered in the last window, as many as the cap at most; as long as `answers` is bounded by the rate
-    askers: HashMap<K, Instant>,
+    askers: Askers,
     answers_refused: u64,
 }
 
-impl<K: Eq + Hash + Clone, V> ProofBook<K, V> {
+impl<K, V, Held, Askers> ProofBook<K, V, Held, Askers>
+where
+    K: Eq + Hash + Clone,
+    Held: Table<K, V> + Default,
+    Askers: Table<K, Instant> + Default,
+{
     pub(crate) fn with_cap(cap: usize) -> Self {
         Self {
             cap,
-            held: HashMap::new(),
+            held: Held::default(),
+            kinds: PhantomData,
             order: VecDeque::new(),
             refused: 0,
             answers: Vec::new(),
-            askers: HashMap::new(),
+            askers: Askers::default(),
             answers_refused: 0,
         }
     }

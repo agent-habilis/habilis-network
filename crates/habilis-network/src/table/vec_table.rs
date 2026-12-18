@@ -31,6 +31,27 @@ impl<Key: PartialEq + Copy, Value: Copy> Table<Key, Value> for VecTable<Key, Val
         None
     }
 
+    fn get_mut(&mut self, key: &Key) -> Option<&mut Value> {
+        for slot in &mut self.slots {
+            if let Some((held, value)) = slot
+                && held == key
+            {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn iter<'table>(&'table self) -> impl Iterator<Item = (&'table Key, &'table Value)>
+    where
+        Key: 'table,
+        Value: 'table,
+    {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(key, value)| (key, value)))
+    }
+
     fn insert(&mut self, key: Key, value: Value) -> Option<Value> {
         let mut free = None;
         for (index, slot) in self.slots.iter_mut().enumerate() {
