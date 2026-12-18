@@ -438,7 +438,7 @@ A parser of bytes that arrive from outside has a fuzz target: a `bolero::check!`
 
 - Every harness sets `with_iterations(0)`. Under `cargo test` it replays the corpus and the crashes beside it (`__fuzz__/<test path>/corpus` and `crashes` next to the source file) and runs no random input, so a pull request pays milliseconds. Nothing runs the engine on a pull request.
 - `cargo task fuzz` lists the targets (`FUZZ_TARGETS` in `tasks/src/fuzz/fuzz_target.rs`: the harness, the longest input, the memory limits). `cargo task fuzz <name> --secs N` runs the libFuzzer engine; `.github/workflows/fuzz.yml` runs every target by hand. Install the tool with `cargo install --locked cargo-bolero --version 0.13.5 --no-default-features --features libfuzzer`.
-- The corpus of a target holds at most 1000 files and 256 KiB (a test refuses more). A person minimizes what a run grew (`cargo bolero reduce <test> --package <crate>`) and commits it; no bot commits.
+- The corpus of a target holds at most 2000 files and 256 KiB (a test refuses more). A person minimizes what a run grew (`cargo bolero reduce <test> --package <crate>`) and commits it; no bot commits.
 - A crash becomes a regression test: copy the minimized input to `crates/<crate>/fuzz-regressions/<target>/<short-name>.bin`, write a plain `#[test]` named after the bug that `include_bytes!` it and calls the property fn (it does not depend on bolero), see it fail, then fix. The input stays in the corpus too.
 - A new harness is a row of `FUZZ_TARGETS`, and a test refuses a `bolero::check!` that is not one.
 

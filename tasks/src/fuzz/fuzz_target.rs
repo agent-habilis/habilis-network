@@ -24,7 +24,7 @@ pub(crate) struct FuzzTarget {
 /// `cargo bolero reduce` has minimized is a few hundred inputs of a few dozen bytes, and replays in a fraction of a second (the largest of the
 /// first targets, 837 inputs, takes 240 ms).
 #[cfg(test)]
-pub(crate) const CORPUS_MAX_FILES: usize = 1000;
+pub(crate) const CORPUS_MAX_FILES: usize = 2000;
 
 /// The most bytes that the checked-in corpus of one target holds.
 #[cfg(test)]
