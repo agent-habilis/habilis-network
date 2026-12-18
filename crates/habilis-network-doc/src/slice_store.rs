@@ -34,6 +34,7 @@ use serde_json::{Map, Value, json};
 use crate::chunk_pointer::{CHUNKS_KEY, ChunkPointer};
 use crate::pending_slices::{Held, NodePending};
 use crate::slice_value::SliceValue;
+use crate::value_caps::ValueCaps;
 use crate::{structure, wire};
 
 /// The default time a key stays gone, after a signed goodbye or a replaced run. It must cover
@@ -708,11 +709,9 @@ impl SliceStore {
             return Err(SliceError::Malformed);
         }
         if body.value.get(CHUNKS_KEY).is_none() {
-            let bytes = body.value.to_string().len();
-            let limit = self.limits.max_value_bytes;
-            if bytes > limit {
-                return Err(SliceError::ValueTooLarge { bytes, limit });
-            }
+            // A frame fits MAX_MESSAGE_SIZE bytes, which hold fewer units than the unit cap (`MESSAGE_UNITS_BELOW_CAP`),
+            // so an inline value is checked by its bytes alone.
+            self.value_caps().verdict(body.value.to_string().len(), 0)?;
             return Ok((body.version, SliceValue::Inline(body.value)));
         }
         if body
@@ -737,19 +736,14 @@ impl SliceStore {
     /// check comes before any chunk is asked for. The caps are the same on every member, so every member refuses the
     /// same pointers.
     fn check_pointer(&self, pointer: ChunkPointer) -> Result<(), SliceError> {
-        let limit = self.limits.max_value_bytes;
         let bytes = usize::try_from(pointer.size()).unwrap_or(usize::MAX);
-        if bytes > limit {
-            return Err(SliceError::ValueTooLarge { bytes, limit });
-        }
         let units = usize::try_from(pointer.units()).unwrap_or(usize::MAX);
-        if units > tuning::SLICE_VALUE_UNITS_MAX {
-            return Err(SliceError::ValueTooComplex {
-                units,
-                limit: tuning::SLICE_VALUE_UNITS_MAX,
-            });
-        }
-        Ok(())
+        self.value_caps().verdict(bytes, units)
+    }
+
+    /// The caps of one value, in bytes and in structure units, which a writer and a receiver both apply.
+    fn value_caps(&self) -> ValueCaps {
+        ValueCaps::new(self.limits.max_value_bytes, tuning::SLICE_VALUE_UNITS_MAX)
     }
 
     /// Holds a frame of an author that is not in the roster yet, until [`SliceStore::take_pending`]
@@ -1280,19 +1274,8 @@ impl SliceStore {
         value: Value,
     ) -> Result<(u64, MessageBody, usize), SliceError> {
         let encoded = value.to_string();
-        if encoded.len() > self.limits.max_value_bytes {
-            return Err(SliceError::ValueTooLarge {
-                bytes: encoded.len(),
-                limit: self.limits.max_value_bytes,
-            });
-        }
         let units = structure::structure_units(encoded.as_bytes());
-        if units > tuning::SLICE_VALUE_UNITS_MAX {
-            return Err(SliceError::ValueTooComplex {
-                units,
-                limit: tuning::SLICE_VALUE_UNITS_MAX,
-            });
-        }
+        self.value_caps().verdict(encoded.len(), units)?;
         if value.get(CHUNKS_KEY).is_some() {
             return Err(SliceError::Reserved);
         }
