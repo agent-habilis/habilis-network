@@ -2,9 +2,8 @@
 
 use std::time::Duration;
 
-use crate::transport::pool::send_fault::{
-    AfterCause, BeforeCommit, CommitToken, SendCause, SendFault,
-};
+use crate::transport::pool::committed::Committed;
+use crate::transport::pool::send_fault::{AfterCause, BeforeCommit, SendCause, SendFault};
 use crate::transport::send::SendVerdict;
 
 /// A symbolic phase before the commit.
@@ -33,7 +32,7 @@ fn a_fault_is_committed_exactly_when_the_send_was() {
         } else {
             AfterCause::TimedOut(span)
         };
-        SendFault::after(CommitToken::new(), cause)
+        Committed::new(()).fault(cause)
     } else {
         let cause = match kind {
             0 => SendCause::Lost(String::new()),
