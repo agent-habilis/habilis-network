@@ -863,3 +863,34 @@ fn a_relay_url_spelled_other_than_its_canonical_text_is_refused() {
         );
     }
 }
+
+/// A config that `validate` refuses names a mesh whose id no one can read back: the id encodes, and the parse of
+/// it fails. `try_new` is the door of every mesh built in code, so it refuses such a config, where it used to
+/// build the mesh.
+#[test]
+fn a_config_that_no_id_can_carry_is_refused_when_the_mesh_is_built() {
+    let _guard = ::habilis_network_test_tracing::init();
+    // mDNS on, the relay lookup off, and a transport policy that has the relay carry payload: the relay is off.
+    let config = MeshConfig::new(
+        LookupOpts::loopback().mdns(true),
+        None,
+        None,
+        TransportPolicy::default(),
+    );
+    assert!(
+        config.validate().is_err(),
+        "the config is one that validate refuses"
+    );
+
+    let built = Mesh::try_new(dummy_seed(), dummy_name(), config.clone());
+    let topic = Mesh::for_topic("habilis-network", config);
+
+    assert!(
+        built.is_err(),
+        "try_new built a mesh whose id does not parse"
+    );
+    assert!(
+        topic.is_err(),
+        "for_topic built a mesh whose id does not parse"
+    );
+}
