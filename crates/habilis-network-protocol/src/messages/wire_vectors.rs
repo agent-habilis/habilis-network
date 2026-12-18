@@ -7,6 +7,8 @@
 
 use std::{fs, mem, str};
 
+use habilis_network_util::js_int;
+use habilis_network_util::unix_secs::UnixSecs;
 use serde_json::json;
 
 use super::{Channel, Message, MessageId, MessageKind, PresenceSubtype, Shard, ShardGroup};
@@ -408,6 +410,7 @@ fn the_folder_and_the_table_name_the_same_files() {
     for hash in HASHES {
         rows.push(hash.file.to_owned());
     }
+    rows.push(TIMESTAMP_ABOVE_BOUND_FILE.to_owned());
     rows.sort();
     assert_eq!(files, rows, "the message fixtures and the rows differ");
 }
@@ -619,6 +622,44 @@ fn each_kind_subtype_and_channel_has_its_fixture() {
             text.contains(&format!("\"channel\":\"{}\"", channel.label())),
             "{named} does not name the {} channel",
             channel.label()
+        );
+    }
+}
+
+/// The file of a message whose `ts` is one above the bound.
+const TIMESTAMP_ABOVE_BOUND_FILE: &str = "message-v18-timestamp-above-bound.json";
+
+/// A message whose `ts` is one above the bound that a JSON integer holds exactly in `JavaScript` is refused by the reader, and the writer
+/// refuses to make one; the bound itself, and its negative, are written and read.
+#[test]
+fn a_timestamp_above_the_bound_is_refused_both_ways() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let above = without_newline(include_str!(
+        "../../wire-vectors/message-v18-timestamp-above-bound.json"
+    ));
+    assert!(
+        Message::parse(above.as_bytes()).is_err(),
+        "a ts above the bound is refused"
+    );
+    let at_bound = above.replace("9007199254740992", "9007199254740991");
+    assert!(
+        Message::parse(at_bound.as_bytes()).is_ok(),
+        "the same message with a ts at the bound is read, so the refusal is the ts"
+    );
+
+    let bound = i64::try_from(js_int::MAX_SAFE_INTEGER).expect("the bound is an i64");
+    for (secs, written) in [
+        (bound, true),
+        (-bound, true),
+        (bound + 1, false),
+        (-bound - 1, false),
+    ] {
+        let mut message = Message::fixture(MessageKind::Ping, "");
+        message.timestamp = UnixSecs::from(secs);
+        assert_eq!(
+            message.serialize().is_ok(),
+            written,
+            "a ts of {secs}: written or refused"
         );
     }
 }
