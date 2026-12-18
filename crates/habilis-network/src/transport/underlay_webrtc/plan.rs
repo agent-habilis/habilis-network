@@ -146,3 +146,6 @@ pub(super) fn kept_underlays(
         .map(|(_, address)| address.id)
         .collect()
 }
+
+#[cfg(kani)]
+mod proofs;
