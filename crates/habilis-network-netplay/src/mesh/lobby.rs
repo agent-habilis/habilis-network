@@ -318,8 +318,9 @@ pub struct StartedMatch {
 /// for a few matches sees the lobby's epoch a few rematches on of the one it holds, so a small step must pass. Whoever
 /// sends it, a proposal that names a far epoch would otherwise be adopted and set the epoch for every peer that hears it (a
 /// proposal of the last epoch, with a session id of 0, outranks every rematch that follows), and a start that makes its sender a
-/// player must not make the sender able to name one: no proposal grants that right. A peer that is more than a step behind follows the next start
-/// within the step of what it holds, or joins a match that it proposes itself.
+/// player must not make the sender able to name one: no proposal grants that right. The limit that follows: a peer is started only by a proposal within a step of what it holds, so a newcomer that holds no match
+/// joins a lobby whose epoch is at most this step, or after the lobby restarts. A newcomer to a lobby that is further on is not started, and nothing in
+/// this layer can tell it the epoch with an authority: that would take a signed roster.
 const MAX_EPOCH_STEP: u64 = 8;
 
 /// A match as it is proposed: the epoch, the tie-breaker and the roster.
@@ -492,7 +493,8 @@ impl Lobby {
     ///
     /// A proposal that leaves this peer out is somebody else's match: it is ignored, and this peer
     /// stays in the lobby with the match it held (if any). A proposal that names an epoch more than `MAX_EPOCH_STEP` (eight) past
-    /// the held one is ignored, whoever sends it.
+    /// the held one is ignored, whoever sends it. A peer that holds no match counts from epoch zero, so a lobby that is
+    /// past `MAX_EPOCH_STEP` does not start it.
     ///
     /// Unparseable packets are ignored rather than reported: a peer running
     /// a different version is not something this peer can act on.
@@ -1194,6 +1196,31 @@ mod tests {
             lobby.started().map(|current| current.epoch),
             Some(Epoch::new(1)),
             "this peer's own proposal is the match it holds"
+        );
+    }
+
+    /// The limit that the bound has, pinned so that a change of it has to face it: a newcomer that holds no match is started by a proposal
+    /// up to `MAX_EPOCH_STEP`, and not by the announcement of a lobby that is at epoch 20.
+    #[test]
+    fn a_newcomer_is_not_started_by_a_lobby_that_is_past_the_step() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut newcomer = lobby_of(1);
+
+        newcomer.on_message(&key(2), &start(20, 5, &[1, 2]), Tick::new(0));
+        newcomer.on_message(&key(2), &start(21, 5, &[1, 2]), Tick::new(0));
+
+        assert!(
+            newcomer.started().is_none(),
+            "epoch 20 and the rematch at 21 are past the step of a peer that holds nothing"
+        );
+        newcomer.on_message(
+            &key(2),
+            &start(super::MAX_EPOCH_STEP, 5, &[1, 2]),
+            Tick::new(0),
+        );
+        assert!(
+            newcomer.started().is_some(),
+            "a lobby at the step starts it"
         );
     }
 
