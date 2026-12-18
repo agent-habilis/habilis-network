@@ -6,6 +6,8 @@
 
 use std::fs;
 
+use habilis_network_util::js_number::JsUint;
+
 use crate::AuthorKey;
 use crate::identity::{self, Identity, IdentityProof};
 
@@ -31,7 +33,7 @@ fn session() -> AuthorKey {
 
 /// The proof of the fixtures: `alice` proves the session as `alice-bot` on the mesh `test`, in run 5.
 fn proof() -> IdentityProof {
-    alice().prove(&session(), "alice-bot", "test", 5)
+    alice().prove(&session(), "alice-bot", "test", JsUint::from(5))
 }
 
 const ROWS: &[Row] = &[
@@ -43,7 +45,14 @@ const ROWS: &[Row] = &[
     Row {
         file: "identity-proof-v2-signed-bytes.hex",
         text: include_str!("../../wire-vectors/identity-proof-v2-signed-bytes.hex"),
-        value: || identity::encode_hex(&identity::proof_bytes(&session(), "alice-bot", "test", 5)),
+        value: || {
+            identity::encode_hex(&identity::proof_bytes(
+                &session(),
+                "alice-bot",
+                "test",
+                JsUint::from(5),
+            ))
+        },
     },
     Row {
         file: "identity-public-key.hex",

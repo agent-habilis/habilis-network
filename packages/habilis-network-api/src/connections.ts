@@ -5,8 +5,9 @@
 export const DEFAULT_MAX_CONNECTIONS = 16
 
 /**
- * Refuse a cap that is not a whole number of 0 or more. The wire has an unsigned 64-bit
- * field, so `-1` would wrap to 2^64-1. A cap under the engine minimum is the engine's error.
+ * Refuse a cap that is not a whole number of 0 or more, and at most 2^53 - 1 (`Number.MAX_SAFE_INTEGER`):
+ * the engine reads the cap as a JSON number and refuses one above that bound, and `-1` would wrap in an unsigned
+ * field. A cap under the engine minimum is the engine's error.
  */
 export function checkMaxConnections(value: number): number {
   if (!Number.isSafeInteger(value) || value < 0) {

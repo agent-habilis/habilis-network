@@ -3,6 +3,8 @@
 
 use std::fs;
 
+use habilis_network_util::js_number::JsUint;
+
 use super::ad::Ad;
 use super::directory_mesh;
 use crate::meshes::{LookupOpts, MeshId, MeshName};
@@ -38,7 +40,7 @@ const ROWS: &[Row] = &[
         value: || {
             let ad = Ad {
                 id: advertised(),
-                peers: 3,
+                peers: JsUint::from(3),
             };
             ad.to_body().as_str().to_owned()
         },
@@ -68,7 +70,7 @@ fn the_ad_body_reads_back_to_the_ad() {
     let row = &ROWS[1];
     let Ad { id, peers } = Ad::parse(text_of(row)).expect("the fixture is an ad");
     assert_eq!(id, advertised(), "id");
-    assert_eq!(peers, 3, "peers");
+    assert_eq!(peers, JsUint::from(3), "peers");
 }
 
 /// Every directory fixture of the folder is named by a row, and every row names a file that is there.
@@ -91,4 +93,19 @@ fn the_folder_and_the_table_name_the_same_files() {
     }
     rows.sort();
     assert_eq!(files, rows, "the directory fixtures and the rows differ");
+}
+
+/// The count of peers of an ad is a JSON integer that `JavaScript` holds exactly: the bound is read, one above it is refused.
+#[test]
+fn a_peer_count_above_the_bound_is_refused() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let body = include_str!("../../wire-vectors/directory-ad-v1-body.json").trim_end();
+    let at_bound = body.replace(r#""peers":3"#, r#""peers":9007199254740991"#);
+    let above = body.replace(r#""peers":3"#, r#""peers":9007199254740992"#);
+
+    assert!(Ad::parse(&at_bound).is_some(), "the bound is read");
+    assert!(
+        Ad::parse(&above).is_none(),
+        "one above the bound is refused"
+    );
 }
