@@ -192,12 +192,8 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
             }
         }
     }
-    // A quiet peer that did not come back within the TTL is gone for good.
-    let quiet_keys: Vec<AuthorKey> = state.quiet_since.keys();
-    let gone: Vec<AuthorKey> = quiet_keys
-        .into_iter()
-        .filter(|key| state.quiet_silence(key, now) > Some(QUIET_TTL))
-        .collect();
+    // A quiet peer that did not come back within the TTL lapses: it leaves the quiet set.
+    let gone: Vec<AuthorKey> = state.quiet_since.lapsed(now, QUIET_TTL);
     for key in gone {
         state.quiet.remove(&key);
         state.quiet_since.end(&key);
