@@ -14,6 +14,7 @@ use iroh_gossip::api::{ApiError, Event};
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag};
+use crate::gossip::body_seal::BodySeal;
 use crate::gossip::event::NodeEvent;
 use crate::lifecycle::membership_update::{self, MembershipUpdate};
 use crate::protocol::messages::{Authored, MessageBody, MessageError, Proof, Verified, WireFrame};
@@ -1676,39 +1677,33 @@ fn gate_and_decrypt<F: Proof>(
     context: &HandlerCtx<'_>,
     app: &dyn NodeApp,
 ) -> Gated {
-    if is_directed_content(&frame.kind) {
-        if !addressed_to_us(frame, &context.our_pubkey) {
-            // Relay: an opaque directed frame — forwarded, never validated, surfaced or
-            // retained. The engine cannot open it, so it has no classification, and an
-            // `App` kind without one is not pushed to the consumer.
-            return Gated::Pass {
-                class: None,
-                view: frame.authored(),
-            };
-        }
-        return gate_directed_to_us(frame, state, app);
-    }
-    // A broadcast app frame on a passworded mesh must arrive sealed with the
-    // mesh key: decrypt it so validation + surfacing see plaintext, rejecting an
-    // unsealed or unopenable body (cleartext can't slip past the guarantee). Only
-    // broadcast MSG is ever mesh-key sealed — a structural `App{to:None}` gate is
-    // behavior-identical to the former `is_app(MSG)` one.
-    if matches!(&frame.kind, MessageKind::App { to: None, .. }) && state.broadcast_key.is_some() {
-        let Some(body) = decrypt_broadcast(frame, state) else {
-            return Gated::Drop;
-        };
-        let view = frame.copy_with_body(body);
-        let Some(class) = gate_app_payload(&view, app) else {
-            return Gated::Drop;
-        };
+    if is_directed_content(&frame.kind) && !addressed_to_us(frame, &context.our_pubkey) {
+        // Relay: an opaque directed frame — forwarded, never validated, surfaced or
+        // retained. The engine cannot open it, so it has no classification, and an
+        // `App` kind without one is not pushed to the consumer.
         return Gated::Pass {
-            class: Some(class),
-            view,
+            class: None,
+            view: frame.authored(),
         };
     }
-    // Broadcast app / infra logical frames validate as they are. An infra kind has
-    // no app payload — it passes with `class: None`.
-    let view = frame.authored();
+    // The seal rule is the one the sender seals by (`BodySeal::of`). A tag of another kind has no
+    // seal. An opened body lives only in the view, and the frame that retention keeps is untouched.
+    let seal = if let MessageKind::App { to, tag, .. } = &frame.kind {
+        BodySeal::of(*to, app.seals(tag), state.broadcast_key.is_some())
+    } else {
+        BodySeal::Plain
+    };
+    let opened = match seal {
+        BodySeal::ToAddressee(_) => decrypt_directed(frame, state),
+        BodySeal::MeshKey => decrypt_broadcast(frame, state),
+        BodySeal::Plain => None,
+    };
+    let view = match (seal, opened) {
+        (BodySeal::Plain, _) => frame.authored(),
+        (_, Some(body)) => frame.copy_with_body(body),
+        (_, None) => return Gated::Drop,
+    };
+    // An infra frame has no app payload: it passes with `class: None`.
     match frame.kind.app_tag() {
         Some(_) => match gate_app_payload(&view, app) {
             Some(class) => Gated::Pass {
@@ -1718,39 +1713,6 @@ fn gate_and_decrypt<F: Proof>(
             None => Gated::Drop,
         },
         None => Gated::Pass { class: None, view },
-    }
-}
-
-/// Validate + decrypt a directed frame that's addressed to us (as opposed to
-/// one we're only relaying).
-fn gate_directed_to_us<F: Proof>(frame: &F, state: &EventLoopState, app: &dyn NodeApp) -> Gated {
-    // Whether the directed body is sealed is the app's call, by the tag, through the one rule that
-    // `app_frame` seals by (`NodeApp::seals`): an app's directed tags may arrive encrypted, but a
-    // consumer with its own data model may send plaintext directed bytes. The frame is
-    // signature-authenticated either way; a tag that does not seal means "not additionally
-    // encrypted". A directed frame of another kind has no tag and no seal.
-    let wire = frame.authored();
-    let seals = matches!(&frame.kind, MessageKind::App { tag, .. } if app.seals(tag));
-    if !seals {
-        // Plaintext directed body: the wire body is already the final body.
-        let Some(class) = gate_app_payload(&wire, app) else {
-            return Gated::Drop;
-        };
-        return Gated::Pass {
-            class: Some(class),
-            view: wire,
-        };
-    }
-    let Some(body) = decrypt_directed(frame, state) else {
-        return Gated::Drop;
-    };
-    let view = frame.copy_with_body(body);
-    let Some(class) = gate_app_payload(&view, app) else {
-        return Gated::Drop;
-    };
-    Gated::Pass {
-        class: Some(class),
-        view,
     }
 }
 

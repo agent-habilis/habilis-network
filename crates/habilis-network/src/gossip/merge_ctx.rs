@@ -15,6 +15,7 @@ use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{EventLoopState, PingRound};
 use crate::doc::wire;
 use crate::gossip::app::{AppFrameError, NodeApp};
+use crate::gossip::body_seal::BodySeal;
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::protocol::messages::{AppFrameParams, Verified, WireFrame, sole_addressee};
 use crate::protocol::{Channel, MeshId, Message, MessageBody, Nickname};
@@ -175,16 +176,20 @@ pub fn app_frame<App: NodeApp + ?Sized>(
     app: &App,
     mut params: AppFrameParams,
 ) -> Result<Verified, AppFrameError> {
-    match params.to {
-        Some(to) if app.seals(&params.tag) => {
+    match BodySeal::of(
+        params.to,
+        app.seals(&params.tag),
+        state.broadcast_key().is_some(),
+    ) {
+        BodySeal::ToAddressee(to) => {
             let seal = state
                 .seal_key_of(&to)
                 .ok_or(AppFrameError::NoSealKey { to })?;
             params.body = seal_error::seal_to_body(seal, params.body.as_str())
                 .map_err(|error| AppFrameError::Seal(Box::new(error)))?;
         }
-        None => params.body = seal_broadcast_body(state, &params.body)?,
-        Some(_) => {}
+        BodySeal::MeshKey => params.body = seal_broadcast_body(state, &params.body)?,
+        BodySeal::Plain => {}
     }
     Ok(Message::new_app(context.mesh, context.author, params).sign(context.identity))
 }
