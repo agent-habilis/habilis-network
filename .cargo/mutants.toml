@@ -77,4 +77,8 @@ exclude_re = [
     "habilis-network-stream/src/hash/mod.rs:\\d+:\\d+: replace \\| with \\^",
     # reason: the wipe of a password on drop is not observable in safe code: the memory is gone once the value has dropped, and `unsafe` is denied; the `zeroize` crate tests the wipe itself.
     "replace <impl Drop for Password>::drop with \\(\\)",
+    # reason: equivalent: the flag bits of the lookups (mdns bit 0, dht bit 1, the relay bits 2 and 3) are disjoint, so `|` and `^` build the same byte (lookup.rs flags_byte).
+    "replace \\| with \\^ in flags_byte",
+    # reason: equivalent: the masks of the known flags are made of distinct single bits, so `|` and `^` build the same mask (lookup.rs KNOWN_TRANSPORT_BITS and KNOWN_FEATURES).
+    "meshes/lookup.rs:\\d+:\\d+: replace \\| with \\^$",
 ]

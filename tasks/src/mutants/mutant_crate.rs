@@ -29,9 +29,10 @@ pub(crate) struct MutantCrate {
     pub(crate) test_args: &'static [&'static str],
     /// The longest that the tests of one mutant may run.
     pub(crate) timeout: Duration,
-    /// The seconds that one mutant takes at two jobs; the budget divides by it. Measured under mutation for transport-util (4.8) and
-    /// util (1.9); estimated from one baseline build and test, not measured under mutation, for doc, chunks and netplay. Protocol
-    /// keeps its placeholder until its part measures it.
+    /// The seconds that one mutant takes at two jobs; the budget divides by it. Measured under mutation for transport-util (4.8),
+    /// util (1.9) and protocol (10: shards 0 to 4 of 10, 537 mutants, 214 caught, 270 unviable, 53 missed that tests now kill or
+    /// the config excludes, on a loaded machine, so a quiet one is faster); estimated from one baseline build and test, not
+    /// measured under mutation, for doc, chunks and netplay.
     pub(crate) seconds_per_mutant: u64,
     /// What a missed mutant does.
     pub(crate) stage: Stage,
@@ -45,7 +46,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         features: None,
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
-        seconds_per_mutant: 30,
+        seconds_per_mutant: 10,
         stage: Stage::Report,
     },
     MutantCrate {
