@@ -1,0 +1,50 @@
+# cargo-mutants configuration. `cargo task mutants` runs it; `AGENTS.md` (## Mutants) says how.
+#
+# Every entry carries a `# reason:` line right above it: a unit test of `tasks/src/mutants.rs` refuses an entry without one.
+# An equivalent mutant is recorded here and nowhere else: one `exclude_re` entry per mutant or family, with the reason
+# (equivalent: why; log-only; proved exhaustively by Kani: which harness). No `#[mutants::skip]`: it would make the
+# `mutants` crate a regular dependency of every crate that uses it.
+
+exclude_globs = [
+    # reason: a Kani proof module is `#[cfg(kani)]`; `cargo test` never builds it, so each of its mutants would read as missed.
+    "**/proofs.rs",
+    # reason: test code; a mutant of a test says nothing about the code under test.
+    "**/tests.rs",
+    # reason: test code (the integration tests of a crate), and the integration tests are not run per mutant.
+    "**/tests/**",
+    # reason: the examples are programs, not library code, and no test of the crate runs them.
+    "**/examples/**",
+    # reason: a binary entry point is argument plumbing; its behavior is the end-to-end tests', which are not run per mutant.
+    "**/main.rs",
+    # reason: a test harness crate, not code that ships.
+    "crates/habilis-network-test-tracing/**",
+    # reason: the task runner is a developer tool with its own unit tests; it is not in the mutated crates.
+    "tasks/**",
+    # reason: the browser build; only a browser runs it, and `cargo test` cannot reach it.
+    "crates/habilis-network-wasm/**",
+    # reason: the browser benchmark; only a browser runs it.
+    "crates/habilis-network-bench-wasm/**",
+    # reason: the WebRTC code that only the `web` (browser) build compiles.
+    "crates/habilis-network-iroh-webrtc-transport/src/web/**",
+    # reason: the WebRTC benchmark harness needs a live peer, which no unit test starts.
+    "crates/habilis-network-iroh-webrtc-transport/src/bench*.rs",
+    # reason: the runtime directory is I/O on the real filesystem and on process identity; no hermetic unit test pins its branches.
+    "crates/habilis-network-util/src/runtime_dir.rs",
+    # reason: process probes read the operating system (pid, start time, usage); they have no hermetic test.
+    "crates/habilis-network-util/src/process*.rs",
+    # reason: the resident size is a libc call that returns whatever the machine says.
+    "crates/habilis-network-util/src/resident_memory.rs",
+    # reason: the rollback driver runs real sockets and timers; its tests are integration tests.
+    "crates/habilis-network-netplay/src/mesh/rollback_driver.rs",
+    # reason: the mailboxes are shared with the async driver, and only its integration tests race them.
+    "crates/habilis-network-netplay/src/mesh/mailboxes.rs",
+    # reason: the directory store is a filesystem backend; the conformance suite runs it, and a mutant of its I/O errors is not a decision.
+    "crates/habilis-network-chunks/src/fs/**",
+    # reason: the IndexedDB store compiles for wasm32 only.
+    "crates/habilis-network-chunks/src/idb_store.rs",
+]
+
+exclude_re = [
+    # reason: log-only text; the output of `Debug` and `Display` is for people, and no test pins its words.
+    "impl (fmt::)?(Debug|Display)",
+]
