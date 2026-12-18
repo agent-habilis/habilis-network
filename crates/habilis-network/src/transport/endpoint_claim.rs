@@ -43,3 +43,6 @@ impl<Stamp: Ord + Copy> EndpointClaim<Stamp> {
         Self::Take { stamp: kept }
     }
 }
+
+#[cfg(kani)]
+mod proofs;
