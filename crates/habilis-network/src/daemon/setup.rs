@@ -36,8 +36,9 @@ use crate::lookup;
 use crate::protocol::crypto::Password;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport};
 use crate::protocol::{MeshId, Nickname};
-use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 #[cfg(all(unix, feature = "host"))]
+use crate::util::js_number::JsUint;
+use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 use lookup::{
     ProbeAnswer, StoppableTask, add_peer_addr, build_mesh, relay_ladder, select_bootstrap_rung,
 };
