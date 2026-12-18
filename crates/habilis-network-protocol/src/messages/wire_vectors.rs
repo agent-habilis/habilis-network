@@ -7,7 +7,7 @@
 
 use std::{fs, mem, str};
 
-use habilis_network_util::js_int;
+use habilis_network_util::js_number::{JsUint, MAX_SAFE_INTEGER};
 use habilis_network_util::unix_secs::UnixSecs;
 use serde_json::json;
 
@@ -188,7 +188,7 @@ const ROWS: &[Row] = &[
             let kind = MessageKind::SlicePageRequest {
                 to: key_of_seed(4),
                 channel: Channel::Meta,
-                index: 3,
+                index: JsUint::from(3),
             };
             Message::fixture(kind, "{}")
         },
@@ -647,7 +647,7 @@ fn a_timestamp_above_the_bound_is_refused_both_ways() {
         "the same message with a ts at the bound is read, so the refusal is the ts"
     );
 
-    let bound = i64::try_from(js_int::MAX_SAFE_INTEGER).expect("the bound is an i64");
+    let bound = i64::try_from(MAX_SAFE_INTEGER).expect("the bound is an i64");
     for (secs, written) in [
         (bound, true),
         (-bound, true),

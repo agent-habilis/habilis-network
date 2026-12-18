@@ -23,7 +23,9 @@ use iroh_base::{PublicKey, SecretKey, Signature};
 use rand::RngCore;
 use sha2::Sha256;
 
-use crate::{AuthorKey, DedupKey, SymmetricKey, js_int};
+use habilis_network_util::js_number::JsUint;
+
+use crate::{AuthorKey, DedupKey, SymmetricKey};
 
 /// A per-peer signing identity — just the secret key. The nickname
 /// it speaks under is carried by the message `author` field and bound to
@@ -155,7 +157,7 @@ pub struct IdentityProof {
     /// The identity key that signed the proof.
     pub identity: PublicKey,
     /// The run counter of the session. A newer run of an identity supersedes the older ones.
-    pub run: u64,
+    pub run: JsUint,
     /// The identity's signature over the session, nickname, mesh and run.
     pub signature: Signature,
 }
@@ -192,10 +194,8 @@ impl IdentityProof {
         let identity = PublicKey::from_bytes(&identity).ok()?;
         let run: u64 = run.parse().ok()?;
         // The run is a number that a `JavaScript` reader of the proof text holds exactly (the digits go into a script as a number): above
-        // 2^53 - 1 it is no run that a node made, and `prove` never writes one.
-        if run > js_int::MAX_SAFE_INTEGER {
-            return None;
-        }
+        // 2^53 - 1 it is no run that a node made, and a `JsUint` cannot hold one.
+        let run = JsUint::new(run)?;
         let signature = decode_sig(signature).ok()?;
         let proof = Self {
             identity,
@@ -214,8 +214,8 @@ impl IdentityProof {
 ///
 /// # Panics
 /// If a string is longer than `u32::MAX` bytes: a nickname and a mesh id are far below it.
-fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: u64) -> Vec<u8> {
-    claim_bytes(session, nickname.as_bytes(), mesh.as_bytes(), run)
+fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: JsUint) -> Vec<u8> {
+    claim_bytes(session, nickname.as_bytes(), mesh.as_bytes(), run.get())
 }
 
 /// [`proof_bytes`] on the bytes of the two strings.
@@ -235,8 +235,7 @@ fn claim_bytes(session: &AuthorKey, nickname: &[u8], mesh: &[u8], run: u64) -> V
 }
 
 impl Identity {
-    /// Prove that `session` speaks as `nickname` on `mesh`, in run `run`. A run above 2^53 - 1 is the bound itself: the counter of runs stops there,
-    /// and the proof text that a reader accepts never holds more.
+    /// Prove that `session` speaks as `nickname` on `mesh`, in run `run`.
     ///
     /// # Panics
     /// If `nickname` or `mesh` is longer than `u32::MAX` bytes: a nickname and a mesh id are far below it.
@@ -246,10 +245,8 @@ impl Identity {
         session: &AuthorKey,
         nickname: &str,
         mesh: &str,
-        run: u64,
+        run: JsUint,
     ) -> IdentityProof {
-        // The run enters here: a counter that stops at the bound of a JSON integer, as the reader requires.
-        let run = js_int::saturating(run);
         IdentityProof {
             identity: self.public(),
             run,
@@ -492,7 +489,7 @@ mod tests {
     fn a_proof_round_trips_through_its_wire_text() {
         let identity = Identity::generate();
         let session = AuthorKey::from([7u8; 32]);
-        let proof = identity.prove(&session, "alice", "mesh", 12);
+        let proof = identity.prove(&session, "alice", "mesh", JsUint::from(12));
         let text = proof.encode();
         assert!(
             text.len() <= super::IdentityProof::MAX_TEXT_LEN,
@@ -503,7 +500,7 @@ mod tests {
             super::verify_proof(&back, &session, "alice", "mesh"),
             "the parsed proof verifies"
         );
-        assert_eq!(back.run, 12, "the run survives");
+        assert_eq!(back.run, JsUint::from(12), "the run survives");
         for bad in [
             "",
             "x",
@@ -518,35 +515,32 @@ mod tests {
         }
     }
 
-    /// The run of a proof stops at the bound of a JSON integer: the writer (`prove`) saturates a run above it, so the text that it writes is
-    /// one that the reader accepts, and a text that holds a run above the bound (written by another hand) is no proof.
+    /// The run of a proof is a `JsUint`: the writer cannot make one above 2^53 - 1, and the reader refuses a text that holds one.
     #[test]
-    fn a_run_stops_at_the_bound_in_the_writer_and_is_refused_above_it_by_the_reader() {
+    fn a_run_is_at_most_the_bound_in_a_proof_and_a_text_above_it_is_no_proof() {
         let _guard = ::habilis_network_test_tracing::init();
         let identity = Identity::from_seed(&[5; 32]);
         let session = AuthorKey::from([6; 32]);
-        for run in [
-            js_int::MAX_SAFE_INTEGER - 1,
-            js_int::MAX_SAFE_INTEGER,
-            js_int::MAX_SAFE_INTEGER + 1,
-            u64::MAX,
-        ] {
+        for run in [1, MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER] {
+            let run = JsUint::new(run).expect("a run within the bound");
             let proof = identity.prove(&session, "alice", "mesh", run);
 
             let read =
                 super::IdentityProof::decode(&proof.encode()).expect("a written proof reads");
-            assert_eq!(
-                read.run,
-                run.min(js_int::MAX_SAFE_INTEGER),
-                "a run of {run} is written as the run that stops at the bound"
-            );
+            assert_eq!(read.run, run, "the run survives");
         }
+        let saturated = JsUint::saturating(u64::MAX);
+        assert_eq!(
+            saturated.get(),
+            MAX_SAFE_INTEGER,
+            "a counter at the end of u64 is the bound"
+        );
 
-        let at_bound = identity.prove(&session, "alice", "mesh", js_int::MAX_SAFE_INTEGER);
+        let at_bound = identity.prove(&session, "alice", "mesh", saturated);
         let text = at_bound.encode();
         let above = text.replacen(
-            &js_int::MAX_SAFE_INTEGER.to_string(),
-            &(js_int::MAX_SAFE_INTEGER + 1).to_string(),
+            &MAX_SAFE_INTEGER.to_string(),
+            &(MAX_SAFE_INTEGER + 1).to_string(),
             1,
         );
         assert_ne!(above, text, "the text names the run");
@@ -562,7 +556,7 @@ mod tests {
     fn a_proof_has_one_text() {
         let identity = Identity::generate();
         let session = AuthorKey::from([7u8; 32]);
-        let proof = identity.prove(&session, "alice", "mesh", 5);
+        let proof = identity.prove(&session, "alice", "mesh", JsUint::from(5));
         let text = proof.encode();
         let parts: Vec<&str> = text.split(':').collect();
         let (key, run, signature) = (parts[0], parts[1], parts[2]);
@@ -591,7 +585,7 @@ mod tests {
     fn a_proof_binds_the_session_nickname_mesh_and_run() {
         let identity = Identity::generate();
         let session = AuthorKey::from([7u8; 32]);
-        let proof = identity.prove(&session, "alice", "mesh", 3);
+        let proof = identity.prove(&session, "alice", "mesh", JsUint::from(3));
         assert!(
             super::verify_proof(&proof, &session, "alice", "mesh"),
             "the proof verifies"
@@ -600,7 +594,10 @@ mod tests {
             !super::verify_proof(&proof, &session, "bob", "mesh"),
             "another nickname fails"
         );
-        let other_run = super::IdentityProof { run: 4, ..proof };
+        let other_run = super::IdentityProof {
+            run: JsUint::from(4),
+            ..proof
+        };
         assert!(
             !super::verify_proof(&other_run, &session, "alice", "mesh"),
             "another run fails"
@@ -613,7 +610,7 @@ mod tests {
     fn a_proof_does_not_verify_for_another_split_of_the_same_bytes() {
         let identity = Identity::generate();
         let session = AuthorKey::from([7u8; 32]);
-        let proof = identity.prove(&session, "a\0b", "c", 1);
+        let proof = identity.prove(&session, "a\0b", "c", JsUint::from(1));
         assert!(
             super::verify_proof(&proof, &session, "a\0b", "c"),
             "the proof verifies for its own claim"
@@ -638,7 +635,8 @@ mod tests {
         );
     }
     use super::{Identity, decode_sig, dedup_key16, encode_hex, encode_pubkey, verify};
-    use crate::{AuthorKey, js_int};
+    use crate::AuthorKey;
+    use habilis_network_util::js_number::{JsUint, MAX_SAFE_INTEGER};
 
     use crate::crypto;
     use std::fmt;
@@ -820,7 +818,12 @@ mod tests {
             "another seed shows another key on the same mesh"
         );
         let derived = node.for_mesh("mesh-a");
-        let proof = derived.prove(&node.for_mesh("session").author_key(), "n", "mesh-a", 1);
+        let proof = derived.prove(
+            &node.for_mesh("session").author_key(),
+            "n",
+            "mesh-a",
+            JsUint::from(1),
+        );
         assert_eq!(
             proof.identity.as_bytes(),
             first.as_bytes(),

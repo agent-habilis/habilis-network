@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MeshId, MessageBody, js_int};
+use habilis_network_util::js_number::JsUint;
+
+use crate::{MeshId, MessageBody};
 
 /// A directory advertisement: the advertised mesh's id plus its
 /// live peer count. The id already encodes the mesh name and
@@ -26,9 +28,9 @@ use crate::{MeshId, MessageBody, js_int};
 ///
 /// let text = mesh.to_string();
 /// let ad = Ad::parse(&format!(r#"{{"id":"{text}","peers":3}}"#)).expect("an ad reads");
-/// assert_eq!(ad.peers, 3);
+/// assert_eq!(ad.peers.get(), 3);
 /// let read = Ad::parse(ad.to_body().as_str()).expect("the body reads back");
-/// assert_eq!(read.peers, 3);
+/// assert_eq!(read.peers.get(), 3);
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -36,8 +38,7 @@ pub struct Ad {
     /// The mesh that this ad advertises.
     pub id: MeshId,
     /// How many members the mesh has, this advertiser included: at most 2^53 - 1, the largest integer that a `JavaScript` reader holds.
-    #[serde(with = "js_int::bounded_usize")]
-    pub peers: usize,
+    pub peers: JsUint,
 }
 
 impl Ad {

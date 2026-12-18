@@ -3,6 +3,8 @@
 
 use std::fs;
 
+use habilis_network_util::js_number::JsUint;
+
 use super::ad::Ad;
 use super::directory_mesh;
 use crate::meshes::{LookupOpts, MeshId, MeshName};
@@ -38,7 +40,7 @@ const ROWS: &[Row] = &[
         value: || {
             let ad = Ad {
                 id: advertised(),
-                peers: 3,
+                peers: JsUint::from(3),
             };
             ad.to_body().as_str().to_owned()
         },
@@ -68,7 +70,7 @@ fn the_ad_body_reads_back_to_the_ad() {
     let row = &ROWS[1];
     let Ad { id, peers } = Ad::parse(text_of(row)).expect("the fixture is an ad");
     assert_eq!(id, advertised(), "id");
-    assert_eq!(peers, 3, "peers");
+    assert_eq!(peers, JsUint::from(3), "peers");
 }
 
 /// Every directory fixture of the folder is named by a row, and every row names a file that is there.

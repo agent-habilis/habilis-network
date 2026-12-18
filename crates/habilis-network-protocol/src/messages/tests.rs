@@ -6,6 +6,7 @@ use crate::AuthorKey;
 use crate::messages::{MessageError, sole_addressee, wire_vectors};
 
 use crate::identity;
+use habilis_network_util::js_number::JsUint;
 fn nick(name: &str) -> Nickname {
     Nickname::from(name)
 }
@@ -164,8 +165,12 @@ fn a_joined_frame_carries_the_proof_in_its_body() {
     let member = identity::Identity::generate();
     let session = identity::Identity::generate();
     let author = nick("word-word");
-    let proof: identity::IdentityProof =
-        member.prove(&session.author_key(), author.as_ref(), sid().as_ref(), 3);
+    let proof: identity::IdentityProof = member.prove(
+        &session.author_key(),
+        author.as_ref(),
+        sid().as_ref(),
+        JsUint::from(3),
+    );
     let message = Message::new_joined_with_proof(&sid(), &author, &proof);
     let bytes = message
         .serialize()
@@ -1077,6 +1082,7 @@ mod slice_repair_kinds {
     use crate::digest::{DigestEntry, DigestPage, DigestRoot};
     use crate::identity::Identity;
     use crate::{Channel, ContentHash};
+    use habilis_network_util::js_number::JsUint;
 
     fn zero_hash() -> ContentHash {
         ContentHash::decode_hex(&"0".repeat(64)).expect("a hash")
@@ -1102,7 +1108,7 @@ mod slice_repair_kinds {
             MessageKind::SlicePageRequest {
                 to: key_of_seed(4),
                 channel: Channel::Meta,
-                index: 3,
+                index: JsUint::from(3),
             },
             MessageKind::SlicePage {
                 to: key_of_seed(4),

@@ -345,13 +345,13 @@ impl ProofExchange {
             .pending_held
             .iter()
             .filter(|(_, (_, kept))| kept.identity == member)
-            .map(|(held, (_, kept))| (*held, kept.run))
+            .map(|(held, (_, kept))| (*held, run_of(kept)))
             .collect();
         let own_lowest: Option<(AuthorKey, u64)> = own.iter().min_by_key(|(_, run)| *run).copied();
         if let Some((lowest, run)) = own_lowest
             && own.len() >= PENDING_PER_MEMBER
         {
-            if proof.run <= run {
+            if proof.run.get() <= run {
                 return;
             }
             self.pending_held.remove(&lowest);
@@ -383,7 +383,7 @@ impl ProofExchange {
             .book
             .iter()
             .filter(|(_, (_, held))| held.identity == member)
-            .map(|(_, (_, held))| held.run);
+            .map(|(_, (_, held))| run_of(held));
         runs.max().unwrap_or(0)
     }
 
@@ -540,14 +540,14 @@ impl ProofExchange {
         };
         let screen_facts = ScreenFacts {
             claimant,
-            proof_run: proof.run,
+            proof_run: proof.run.get(),
         };
         let mut member: Option<PublicKey> = None;
-        let pending_run = || self.pending_entry(session).map(|(_, kept)| kept.run);
+        let pending_run = || self.pending_entry(session).map(|(_, kept)| run_of(kept));
         let held_proof = || {
             let held = self.book.get(session);
             held.map(|(_, held)| HeldProof {
-                run: held.run,
+                run: held.run.get(),
                 is_copy: held.identity == proof.identity && held.signature == proof.signature,
             })
         };
@@ -587,7 +587,7 @@ impl ProofExchange {
             self.book
                 .iter()
                 .filter(|(held, entry)| others(held, entry))
-                .map(|(held, (_, other))| (*held, other.run, is_held(held)))
+                .map(|(held, (_, other))| (*held, run_of(other), is_held(held)))
                 .collect()
         } else {
             Vec::new()
@@ -599,7 +599,7 @@ impl ProofExchange {
         let placement_facts = PlacementFacts {
             claimant,
             member_holds_name: member.is_some(),
-            proof_run: proof.run,
+            proof_run: proof.run.get(),
             live_rival_run: live_runs.max(),
         };
         let placement = Placement::of(placement_facts, || self.highest_run_of(proof.identity));
@@ -703,6 +703,11 @@ impl ProofExchange {
 #[cfg(kani)]
 mod proofs;
 
+/// The run of a proof as the plain number that the gates compare: a proof holds it as a `JsUint`.
+fn run_of(proof: &IdentityProof) -> u64 {
+    proof.run.get()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::ask_budget::{
@@ -717,6 +722,7 @@ mod tests {
     use crate::protocol::{AuthorKey, MeshId, Nickname};
     use crate::util::clock::Instant;
     use crate::util::tuning::QUIET_CAP;
+    use habilis_network_util::js_number::JsUint;
     use iroh::SecretKey;
     use std::time::Duration;
 
@@ -740,13 +746,23 @@ mod tests {
             Identity::generate().author_key(),
         );
         let mut book = ProofExchange::with_cap(QUIET_CAP);
-        let held = holder.prove(&holder_session, nickname.as_ref(), mesh.as_ref(), 1);
+        let held = holder.prove(
+            &holder_session,
+            nickname.as_ref(),
+            mesh.as_ref(),
+            JsUint::from(1),
+        );
         assert!(
             book.accept(&holder_session, &nickname, &mesh, held, |_| true),
             "the holder binds the nickname"
         );
-        let mut forged = other.prove(&other_session, nickname.as_ref(), mesh.as_ref(), 1);
-        forged.run += 1;
+        let mut forged = other.prove(
+            &other_session,
+            nickname.as_ref(),
+            mesh.as_ref(),
+            JsUint::from(1),
+        );
+        forged.run = forged.run.saturating_add(1);
 
         let accepted = book.accept(&other_session, &nickname, &mesh, forged, |_| true);
 
@@ -804,7 +820,7 @@ mod tests {
             .map(|_| Identity::generate().author_key())
             .collect();
         for (run, session) in (1u64..).zip(&others) {
-            let proof = member.prove(session, "alice", mesh.as_ref(), run);
+            let proof = member.prove(session, "alice", mesh.as_ref(), JsUint::saturating(run));
             assert!(
                 !book.accept_live(session, &alice, &mesh, proof, false, |_| true),
                 "the proof of a sender that is not live was held active"
@@ -822,7 +838,7 @@ mod tests {
             let (holder, name) = (Identity::generate(), format!("holder{index}"));
             let nickname = Nickname::try_new(&name).expect("a nickname");
             let live = Identity::generate().author_key();
-            let held = holder.prove(&live, &name, mesh.as_ref(), 2);
+            let held = holder.prove(&live, &name, mesh.as_ref(), JsUint::from(2));
             assert!(
                 book.accept_live(&live, &nickname, &mesh, held, true, |_| true),
                 "the live session of {name} did not hold its proof"
@@ -831,7 +847,7 @@ mod tests {
                 .map(|_| Identity::generate().author_key())
                 .collect();
             for (run, session) in (3u64..).zip(&sessions) {
-                let proof = holder.prove(session, &name, mesh.as_ref(), run);
+                let proof = holder.prove(session, &name, mesh.as_ref(), JsUint::saturating(run));
                 assert!(
                     !book.accept_live(session, &nickname, &mesh, proof, false, |_| true),
                     "the proof of a sender that is not live was held active"
@@ -887,19 +903,19 @@ mod tests {
             Identity::generate().author_key(),
             Identity::generate().author_key(),
         );
-        let held = member.prove(&live, "alice", mesh.as_ref(), 3);
+        let held = member.prove(&live, "alice", mesh.as_ref(), JsUint::from(3));
         assert!(
             book.accept_live(&live, &alice, &mesh, held, true, |_| true),
             "the live session of the member holds its proof"
         );
 
-        let newer = member.prove(&pending, "alice", mesh.as_ref(), 9);
+        let newer = member.prove(&pending, "alice", mesh.as_ref(), JsUint::from(9));
         assert!(
             !book.accept_live(&pending, &alice, &mesh, newer, false, |_| true),
             "the proof of a sender that is not live was held active"
         );
-        let mut bad = other.prove(&forged, "alice", mesh.as_ref(), 1);
-        bad.run += 1;
+        let mut bad = other.prove(&forged, "alice", mesh.as_ref(), JsUint::from(1));
+        bad.run = bad.run.saturating_add(1);
         assert!(
             !book.accept_live(&forged, &alice, &mesh, bad, false, |_| true),
             "a forged proof was accepted"
@@ -959,13 +975,13 @@ mod tests {
         let member = Identity::generate();
         let alice = Nickname::try_new("alice").expect("a nickname");
         let live = Identity::generate().author_key();
-        let held = member.prove(&live, "alice", mesh.as_ref(), 41);
+        let held = member.prove(&live, "alice", mesh.as_ref(), JsUint::from(41));
         assert!(
             book.accept_live(&live, &alice, &mesh, held, true, |_| true),
             "the live session of the member did not hold its proof"
         );
         let real = Identity::generate().author_key();
-        let newer = member.prove(&real, "alice", mesh.as_ref(), 42);
+        let newer = member.prove(&real, "alice", mesh.as_ref(), JsUint::from(42));
         assert!(
             !book.accept_live(&real, &alice, &mesh, newer, false, |_| true),
             "the proof of a sender that is not live was held active"
@@ -973,7 +989,7 @@ mod tests {
 
         for run in 1..=40u64 {
             let past = Identity::generate().author_key();
-            let proof = member.prove(&past, "alice", mesh.as_ref(), run);
+            let proof = member.prove(&past, "alice", mesh.as_ref(), JsUint::saturating(run));
             book.accept_live(&past, &alice, &mesh, proof, false, |_| true);
         }
 
@@ -1004,14 +1020,14 @@ mod tests {
             (&insider, &mallory, "mallory", 5),
         ] {
             let live = Identity::generate().author_key();
-            let held = member.prove(&live, name, mesh.as_ref(), run);
+            let held = member.prove(&live, name, mesh.as_ref(), JsUint::saturating(run));
             assert!(
                 book.accept_live(&live, nickname, &mesh, held, true, |_| true),
                 "the live session of {name} did not hold its proof"
             );
         }
         let restart = Identity::generate().author_key();
-        let answer = victim.prove(&restart, "alice", mesh.as_ref(), 9);
+        let answer = victim.prove(&restart, "alice", mesh.as_ref(), JsUint::from(9));
         assert!(
             !book.accept_live(&restart, &alice, &mesh, answer, false, |_| true),
             "the proof of a sender that is not live was held active"
@@ -1019,7 +1035,7 @@ mod tests {
 
         for run in 6..66u64 {
             let own = Identity::generate().author_key();
-            let proof = insider.prove(&own, "mallory", mesh.as_ref(), run);
+            let proof = insider.prove(&own, "mallory", mesh.as_ref(), JsUint::saturating(run));
             book.accept_live(&own, &mallory, &mesh, proof, false, |_| true);
         }
 
@@ -1043,13 +1059,13 @@ mod tests {
         let member = Identity::generate();
         let alice = Nickname::try_new("alice").expect("a nickname");
         let live = Identity::generate().author_key();
-        let held = member.prove(&live, "alice", mesh.as_ref(), 3);
+        let held = member.prove(&live, "alice", mesh.as_ref(), JsUint::from(3));
         assert!(
             book.accept_live(&live, &alice, &mesh, held, true, |_| true),
             "the live session of the member did not hold its proof"
         );
         let real = Identity::generate().author_key();
-        let newest = member.prove(&real, "alice", mesh.as_ref(), 100);
+        let newest = member.prove(&real, "alice", mesh.as_ref(), JsUint::from(100));
         assert!(
             !book.accept_live(&real, &alice, &mesh, newest, false, |_| true),
             "the proof of a sender that is not live was held active"
@@ -1058,7 +1074,7 @@ mod tests {
         // 60 runs above the live one, all logged by an attacker: they all go to the class of the holder
         for run in 4..64u64 {
             let logged = Identity::generate().author_key();
-            let proof = member.prove(&logged, "alice", mesh.as_ref(), run);
+            let proof = member.prove(&logged, "alice", mesh.as_ref(), JsUint::saturating(run));
             book.accept_live(&logged, &alice, &mesh, proof, false, |_| true);
         }
 
@@ -1087,13 +1103,13 @@ mod tests {
                 let name = format!("member{index:02}");
                 let nickname = Nickname::try_new(&name).expect("a nickname");
                 let live = Identity::generate().author_key();
-                let held = member.prove(&live, &name, mesh.as_ref(), 3);
+                let held = member.prove(&live, &name, mesh.as_ref(), JsUint::from(3));
                 assert!(
                     book.accept_live(&live, &nickname, &mesh, held, true, |_| true),
                     "the live session of a member did not hold its proof"
                 );
                 let restart = Identity::generate().author_key();
-                let newest = member.prove(&restart, &name, mesh.as_ref(), 100);
+                let newest = member.prove(&restart, &name, mesh.as_ref(), JsUint::from(100));
                 book.accept_live(&restart, &nickname, &mesh, newest, false, |_| true);
                 restart
             })
@@ -1132,12 +1148,12 @@ mod tests {
             Identity::generate().author_key(),
             Identity::generate().author_key(),
         );
-        let held = member.prove(&live, "alice", mesh.as_ref(), 3);
+        let held = member.prove(&live, "alice", mesh.as_ref(), JsUint::from(3));
         assert!(
             book.accept_live(&live, &alice, &mesh, held, true, |_| true),
             "the live session of the member did not hold its proof"
         );
-        let answer = member.prove(&restart, "alice", mesh.as_ref(), 9);
+        let answer = member.prove(&restart, "alice", mesh.as_ref(), JsUint::from(9));
         assert!(
             !book.accept_live(&restart, &alice, &mesh, answer, false, |_| true),
             "the proof of a sender that is not live was held active"
@@ -1147,7 +1163,7 @@ mod tests {
             let session = Identity::generate().author_key();
             let name = format!("flood{index}");
             let nickname = Nickname::try_new(&name).expect("a nickname");
-            let proof = attacker.prove(&session, &name, mesh.as_ref(), 1);
+            let proof = attacker.prove(&session, &name, mesh.as_ref(), JsUint::from(1));
             book.accept_live(&session, &nickname, &mesh, proof, false, |_| true);
         }
 
@@ -1546,7 +1562,7 @@ mod tests {
         let nickname = Nickname::from("alice");
         let member = Identity::generate();
         let session = Identity::generate().author_key();
-        let proof = member.prove(&session, nickname.as_ref(), mesh.as_ref(), 1);
+        let proof = member.prove(&session, nickname.as_ref(), mesh.as_ref(), JsUint::from(1));
         let mut joiner = ProofExchange::with_cap(QUIET_CAP);
 
         let now = Instant::now();
@@ -1582,12 +1598,22 @@ mod tests {
             Identity::generate().author_key(),
         );
         let mut book = ProofExchange::with_cap(QUIET_CAP);
-        let first_proof = first.prove(&first_session, nickname.as_ref(), mesh.as_ref(), 1);
+        let first_proof = first.prove(
+            &first_session,
+            nickname.as_ref(),
+            mesh.as_ref(),
+            JsUint::from(1),
+        );
         assert!(
             book.accept(&first_session, &nickname, &mesh, first_proof, |_| false),
             "the proof of the first member is held while no session of it is in the roster"
         );
-        let second_proof = second.prove(&second_session, nickname.as_ref(), mesh.as_ref(), 1);
+        let second_proof = second.prove(
+            &second_session,
+            nickname.as_ref(),
+            mesh.as_ref(),
+            JsUint::from(1),
+        );
         assert!(
             book.accept(&second_session, &nickname, &mesh, second_proof, |key| {
                 *key == second_session
@@ -1712,7 +1738,7 @@ mod tests {
         let member = Identity::generate();
         let session = Identity::generate().author_key();
         let mut receiver = ProofExchange::with_cap(QUIET_CAP);
-        let proof = member.prove(&session, nickname.as_ref(), mesh.as_ref(), 3);
+        let proof = member.prove(&session, nickname.as_ref(), mesh.as_ref(), JsUint::from(3));
         assert!(
             receiver.accept(&session, &nickname, &mesh, proof, |_| true),
             "the first copy is held"
@@ -1732,7 +1758,7 @@ mod tests {
         let nickname = Nickname::from("alice");
         let member = Identity::generate();
         let session = Identity::generate().author_key();
-        let proof = member.prove(&session, nickname.as_ref(), mesh.as_ref(), 1);
+        let proof = member.prove(&session, nickname.as_ref(), mesh.as_ref(), JsUint::from(1));
         let mut receiver = ProofExchange::with_cap(QUIET_CAP);
         assert!(
             receiver.accept(&session, &nickname, &mesh, proof, |_| true),
@@ -1753,7 +1779,7 @@ mod tests {
         let mesh = MeshId::from("💬test");
         let member = Identity::generate();
         let session = Identity::generate().author_key();
-        let proof = member.prove(&session, "mallory", mesh.as_ref(), 1);
+        let proof = member.prove(&session, "mallory", mesh.as_ref(), JsUint::from(1));
         let mut receiver = ProofExchange::with_cap(QUIET_CAP);
         assert!(
             !receiver.accept(&session, &Nickname::from("alice"), &mesh, proof, |_| true),
@@ -1770,7 +1796,14 @@ mod tests {
         let member = Identity::generate();
         let session = Identity::generate().author_key();
         let mut receiver = ProofExchange::with_cap(QUIET_CAP);
-        let at = |run| member.prove(&session, nickname.as_ref(), mesh.as_ref(), run);
+        let at = |run| {
+            member.prove(
+                &session,
+                nickname.as_ref(),
+                mesh.as_ref(),
+                JsUint::saturating(run),
+            )
+        };
         assert!(
             receiver.accept(&session, &nickname, &mesh, at(5), |_| true),
             "run 5 is held"
@@ -1779,7 +1812,8 @@ mod tests {
             !receiver.accept(&session, &nickname, &mesh, at(5), |_| true),
             "a copy of the held proof is not held again"
         );
-        let rival = Identity::generate().prove(&session, nickname.as_ref(), mesh.as_ref(), 5);
+        let rival =
+            Identity::generate().prove(&session, nickname.as_ref(), mesh.as_ref(), JsUint::from(5));
         assert!(
             !receiver.accept(&session, &nickname, &mesh, rival, |_| true),
             "a tie from another member key is not held"
@@ -1793,7 +1827,11 @@ mod tests {
             "a higher run is held"
         );
         let held = receiver.proof_of(&session).expect("a proof is held");
-        assert_eq!(held.run, 6, "the held proof is the highest run");
+        assert_eq!(
+            held.run,
+            JsUint::from(6),
+            "the held proof is the highest run"
+        );
         assert_eq!(
             receiver.ties_refused(),
             2,
@@ -1816,7 +1854,12 @@ mod tests {
         let mut book = ProofExchange::with_cap(4);
         // The first member left: its session is not held, so the nickname is free for the second.
         for session in [old, new] {
-            let proof = Identity::generate().prove(&session, alice.as_ref(), mesh.as_ref(), 1);
+            let proof = Identity::generate().prove(
+                &session,
+                alice.as_ref(),
+                mesh.as_ref(),
+                JsUint::from(1),
+            );
             assert!(
                 book.accept(&session, &alice, &mesh, proof, |held| *held != old),
                 "the book has room"
@@ -1824,7 +1867,12 @@ mod tests {
         }
         for name in ["bob", "carol"] {
             let (nickname, session) = (Nickname::from(name), Identity::generate().author_key());
-            let proof = Identity::generate().prove(&session, nickname.as_ref(), mesh.as_ref(), 1);
+            let proof = Identity::generate().prove(
+                &session,
+                nickname.as_ref(),
+                mesh.as_ref(),
+                JsUint::from(1),
+            );
             assert!(
                 book.accept(&session, &nickname, &mesh, proof, |_| true),
                 "the book has room"
@@ -1833,7 +1881,8 @@ mod tests {
         assert_eq!(book.len(), 4, "the book is full");
 
         let (dave, session) = (Nickname::from("dave"), Identity::generate().author_key());
-        let proof = Identity::generate().prove(&session, dave.as_ref(), mesh.as_ref(), 1);
+        let proof =
+            Identity::generate().prove(&session, dave.as_ref(), mesh.as_ref(), JsUint::from(1));
         // The roster has a live session under each nickname, and the old session of alice is dead.
         let held = book.accept(&session, &dave, &mesh, proof, |held| *held != old);
 
@@ -1859,8 +1908,8 @@ mod tests {
             Identity::generate().author_key(),
         );
         let mut book = ProofExchange::with_cap(QUIET_CAP);
-        let first = member.prove(&old, alice.as_ref(), mesh.as_ref(), 1);
-        let second = member.prove(&new, alice.as_ref(), mesh.as_ref(), 2);
+        let first = member.prove(&old, alice.as_ref(), mesh.as_ref(), JsUint::from(1));
+        let second = member.prove(&new, alice.as_ref(), mesh.as_ref(), JsUint::from(2));
 
         assert!(
             book.accept(&old, &alice, &mesh, first, |_| true),
@@ -1895,8 +1944,8 @@ mod tests {
             Identity::generate().author_key(),
         );
         let mut book = ProofExchange::with_cap(QUIET_CAP);
-        let newer = member.prove(&new, alice.as_ref(), mesh.as_ref(), 5);
-        let older = member.prove(&old, alice.as_ref(), mesh.as_ref(), 4);
+        let newer = member.prove(&new, alice.as_ref(), mesh.as_ref(), JsUint::from(5));
+        let older = member.prove(&old, alice.as_ref(), mesh.as_ref(), JsUint::from(4));
 
         assert!(
             book.accept(&new, &alice, &mesh, newer, |_| true),
@@ -1923,7 +1972,12 @@ mod tests {
         let mut newest = None;
         for run in 1..=1100u64 {
             let session = Identity::generate().author_key();
-            let proof = member.prove(&session, alice.as_ref(), mesh.as_ref(), run);
+            let proof = member.prove(
+                &session,
+                alice.as_ref(),
+                mesh.as_ref(),
+                JsUint::saturating(run),
+            );
             assert!(
                 book.accept(&session, &alice, &mesh, proof, |_| true),
                 "the proof of run {run} is held"
@@ -1954,12 +2008,12 @@ mod tests {
             Identity::generate().author_key(),
         );
         let mut book = ProofExchange::with_cap(QUIET_CAP);
-        let high = member.prove(&dead, alice.as_ref(), mesh.as_ref(), 100);
+        let high = member.prove(&dead, alice.as_ref(), mesh.as_ref(), JsUint::from(100));
         assert!(
             book.accept(&dead, &alice, &mesh, high, |_| true),
             "run 100 is held"
         );
-        let low = member.prove(&new, alice.as_ref(), mesh.as_ref(), 1);
+        let low = member.prove(&new, alice.as_ref(), mesh.as_ref(), JsUint::from(1));
 
         let held = book.accept(&new, &alice, &mesh, low, |session| *session != dead);
 
@@ -1980,7 +2034,8 @@ mod tests {
         let mesh = MeshId::from("💬test");
         let alice = Nickname::from("alice");
         let session = Identity::generate().author_key();
-        let proof = Identity::generate().prove(&session, alice.as_ref(), mesh.as_ref(), 1);
+        let proof =
+            Identity::generate().prove(&session, alice.as_ref(), mesh.as_ref(), JsUint::from(1));
         let mut book = ProofExchange::with_cap(QUIET_CAP);
         assert!(
             book.accept(&session, &alice, &mesh, proof, |_| true),
