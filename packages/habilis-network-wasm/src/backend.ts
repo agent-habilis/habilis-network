@@ -6,6 +6,7 @@
  * `unicast` once a path is proven, say).
  */
 
+import { parseSafeJson } from 'habilis-network-api'
 import type { BackendOpen, BackendSink, Opener } from 'habilis-network-api'
 
 import type { HabilisNetworkWasmModule, MeshPeerHandle } from './module.ts'
@@ -25,9 +26,9 @@ type WireEvent =
   | { kind: 'ready' }
   | { kind: 'joined'; nick: string; key: string }
   | { kind: 'left'; nick: string; key: string }
+  /** `last_seen_secs_ago` is a whole number of seconds, at most 2^53 - 1: the engine saturates there. */
   | { kind: 'quiet'; nick: string; key: string; last_seen_secs_ago: number }
   | { kind: 'returned'; nick: string; key: string }
-  | { kind: 'fork'; nick: string; pubkey: string; seq: number }
   | { kind: 'state_changed'; channel: string; author: string; document: unknown; is_self: boolean }
   | { kind: 'info'; text: string }
   | { kind: 'error'; text: string }
@@ -55,7 +56,13 @@ export function openWasm(module: HabilisNetworkWasmModule, optsJson: string): Op
         if (json === undefined || json === null) {
           return
         }
-        const msg = JSON.parse(json) as WireMsg
+        let msg: WireMsg
+        try {
+          msg = parseSafeJson(json) as WireMsg
+        } catch (error) {
+          sink.failed(`unreadable message frame: ${String(error)}`)
+          continue
+        }
         sink.msg({ from: msg.nick, key: msg.key, text: msg.text, directed: msg.directed })
       }
     }
@@ -70,7 +77,13 @@ export function openWasm(module: HabilisNetworkWasmModule, optsJson: string): Op
           }
           return
         }
-        const event = JSON.parse(json) as WireEvent
+        let event: WireEvent
+        try {
+          event = parseSafeJson(json) as WireEvent
+        } catch (error) {
+          sink.failed(`unreadable event frame: ${String(error)}`)
+          continue
+        }
         switch (event.kind) {
           case 'ready':
             break
@@ -83,9 +96,6 @@ export function openWasm(module: HabilisNetworkWasmModule, optsJson: string): Op
           case 'returned':
             sink.event?.({ kind: event.kind, nick: event.nick, key: event.key })
             await pushRoster()
-            break
-          case 'fork':
-            sink.event?.({ kind: 'fork', nick: event.nick, pubkey: event.pubkey, seq: event.seq })
             break
           case 'state_changed':
             sink.state(JSON.stringify(event.document))

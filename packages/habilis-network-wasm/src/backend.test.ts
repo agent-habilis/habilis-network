@@ -166,6 +166,33 @@ describe('openWasm', () => {
     await opened.backend.close()
   })
 
+  test('a frame with an integer above 2^53 - 1 is a failure, and the loops go on', async () => {
+    const wasm = fake()
+    const failures: string[] = []
+    const msgs: BackendMsg[] = []
+    const extras: MeshEvent[] = []
+    const opened = await openWasm(wasm.module, '{}')({
+      msg: (msg) => msgs.push(msg),
+      roster: () => {},
+      state: () => {},
+      presence: () => {},
+      failed: (message) => failures.push(message),
+      closed: () => {},
+      event: (event) => extras.push(event),
+    })
+
+    wasm.events.put(JSON.stringify({ kind: 'quiet', nick: 'bob', key: KEY, last_seen_secs_ago: 0 }).replace(':0}', ':9007199254740992}'))
+    wasm.msgs.put('{"nick":"bob","key":"' + KEY + '","directed":false,"text":"x","n":18446744073709551615}')
+    wasm.events.put(JSON.stringify({ kind: 'quiet', nick: 'bob', key: KEY, last_seen_secs_ago: 9007199254740991 }))
+    wasm.msgs.put(JSON.stringify({ nick: 'bob', key: KEY, directed: false, text: 'ok' }))
+    await settle()
+
+    expect(failures.length).toBe(2)
+    expect(msgs).toEqual([{ from: 'bob', key: KEY, text: 'ok', directed: false }])
+    expect(extras).toEqual([{ kind: 'quiet', nick: 'bob', key: KEY }])
+    await opened.backend.close()
+  })
+
   test('a drained event queue closes the mesh; close() itself does not', async () => {
     const wasm = fake()
     const closes: string[] = []
