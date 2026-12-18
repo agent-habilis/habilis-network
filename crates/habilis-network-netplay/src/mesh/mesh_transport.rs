@@ -11,7 +11,8 @@ use crate::mesh::outbound::Outbound;
 use crate::mesh::rollback_driver;
 use crate::transport::{Message, Transport};
 
-use std::{fmt, mem};
+use std::collections::VecDeque;
+use std::fmt;
 /// A [`Transport`] over a habilis-network mesh.
 ///
 /// Addresses are peers' public keys — the signed identity on every frame,
@@ -89,12 +90,13 @@ impl<T: Config> MeshTransport<T> {
     /// Take every lobby packet received since the last call, as
     /// `(sender public key, raw JSON)`.
     pub fn drain_lobby(&self) -> impl Iterator<Item = (AuthorKey, String)> {
-        self.mailboxes
+        let taken: VecDeque<(AuthorKey, String)> = self
+            .mailboxes
             .lobby
             .lock()
-            .map(|mut lobby| mem::take(&mut *lobby))
-            .unwrap_or_default()
-            .into_iter()
+            .map(|mut lobby| lobby.take())
+            .unwrap_or_default();
+        taken.into_iter()
     }
 
     /// This peer's own public key, once the node's event loop has started.
@@ -160,6 +162,6 @@ impl<T: Config<Address = AuthorKey>> Transport<T> for MeshTransport<T> {
         let Ok(mut inbound) = self.mailboxes.inbound.lock() else {
             return Vec::new();
         };
-        inbound.drain(..).collect()
+        inbound.take().into_iter().collect()
     }
 }

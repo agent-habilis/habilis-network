@@ -145,16 +145,14 @@ impl<T: Config> NodeApp for RollbackDriver<T> {
         match tag {
             ROLLBACK_TAG => {
                 let decoded: Option<Message<T::Input>> = decode(frame.message.body.as_str());
-                if let Some(message) = decoded
-                    && let Ok(mut inbound) = self.mailboxes.inbound.lock()
-                {
-                    inbound.push_back((pubkey, message));
+                if let Some(message) = decoded {
+                    let _ = self.mailboxes.file_inbound(pubkey, message);
                 }
             }
             LOBBY_TAG => {
-                if let Ok(mut lobby) = self.mailboxes.lobby.lock() {
-                    lobby.push((pubkey, frame.message.body.as_str().to_owned()));
-                }
+                let _ = self
+                    .mailboxes
+                    .file_lobby(pubkey, frame.message.body.as_str().to_owned());
             }
             _ => {}
         }
