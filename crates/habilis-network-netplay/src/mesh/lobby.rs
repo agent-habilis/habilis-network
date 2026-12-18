@@ -314,6 +314,21 @@ pub struct StartedMatch {
     pub local_handle: PlayerHandle,
 }
 
+/// How many matches past the one held a proposal from outside the roster may name. A peer that was away
+/// for a few matches, or joined late, sees the lobby's epoch a few rematches on of the one it holds, so a
+/// small step must pass; a stranger who names a far epoch would otherwise set it for every peer that
+/// hears it (a proposal of the last epoch, with a session id of 0, outranks every rematch that follows).
+const MAX_EPOCH_STEP: u64 = 8;
+
+/// Where a proposal came from, as the lobby knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sender {
+    /// A peer in the roster: one that has said it is present, or this peer.
+    Member,
+    /// A key that is not in the roster.
+    Stranger,
+}
+
 /// A match as it is proposed: the epoch, the tie-breaker and the roster.
 #[derive(Debug, Clone, Copy)]
 struct Proposal<'players, Key> {
@@ -327,16 +342,23 @@ impl<Key: Ord> Proposal<'_, Key> {
     ///
     /// A proposal is taken up when it is a real match (counted from epoch 1, with a roster of at
     /// least two keys, sorted and with no key twice, because the position is the handle), `me` is
-    /// in it, and it outranks the held one. The rank is the epoch, and between proposals of one
+    /// in it, and it outranks the held one; a stranger's proposal also names no epoch more than
+    /// [`MAX_EPOCH_STEP`] past the held one. The rank is the epoch, and between proposals of one
     /// epoch the lower session id, and between those of one session id the lower roster, so the
     /// rank is a total order and every peer that sees the same proposals settles on the same one in
     /// whatever order they arrive.
-    fn accepted_by(&self, me: &Key, held: Option<&Self>) -> Option<usize> {
+    fn accepted_by(&self, me: &Key, held: Option<&Self>, sender: Sender) -> Option<usize> {
         let canonical = self.players.windows(2).all(|pair| pair[0] < pair[1]);
         if self.epoch == Epoch::ZERO || self.players.len() < 2 || !canonical {
             return None;
         }
         let handle = self.players.iter().position(|key| key == me)?;
+        let held_epoch = held.map_or(Epoch::ZERO, |current| current.epoch);
+        if sender == Sender::Stranger
+            && self.epoch.get() > held_epoch.get().saturating_add(MAX_EPOCH_STEP)
+        {
+            return None;
+        }
         match held {
             Some(current) if !self.outranks(current) => None,
             Some(_) | None => Some(handle),
@@ -498,7 +520,14 @@ impl Lobby {
                 epoch,
                 session_id,
                 players,
-            } => self.adopt(epoch, session_id, players),
+            } => {
+                let sender = if self.present.contains_key(pubkey) {
+                    Sender::Member
+                } else {
+                    Sender::Stranger
+                };
+                self.adopt(epoch, session_id, players, sender);
+            }
         }
     }
 
@@ -509,7 +538,13 @@ impl Lobby {
     /// its id may be higher; the id half breaks a tie between two peers
     /// proposing the same epoch at once. Every peer applies both rules to
     /// the same proposals, so they converge without a round trip.
-    fn adopt(&mut self, epoch: Epoch, session_id: SessionId, players: Vec<AuthorKey>) {
+    fn adopt(
+        &mut self,
+        epoch: Epoch,
+        session_id: SessionId,
+        players: Vec<AuthorKey>,
+        sender: Sender,
+    ) {
         let held = self.started.as_ref().map(|current| Proposal {
             epoch: current.epoch,
             session_id: current.session_id,
@@ -520,7 +555,8 @@ impl Lobby {
             session_id,
             players: &players,
         };
-        let Some(local_handle) = proposal.accepted_by(&self.my_pubkey, held.as_ref()) else {
+        let Some(local_handle) = proposal.accepted_by(&self.my_pubkey, held.as_ref(), sender)
+        else {
             return;
         };
         let local_handle = PlayerHandle::new(local_handle);
@@ -571,7 +607,7 @@ impl Lobby {
         let players: Vec<AuthorKey> = self.present.keys().copied().collect();
         let epoch = self.epoch.next();
         let session_id = session_id_for(&players, &self.my_pubkey, epoch);
-        self.adopt(epoch, session_id, players.clone());
+        self.adopt(epoch, session_id, players.clone(), Sender::Member);
         Ok(LobbyMessage::Start {
             epoch,
             session_id,
@@ -1136,16 +1172,74 @@ mod tests {
     fn a_proposal_after_the_last_epoch_is_a_proposal_not_an_overflow() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut lobby = lobby_of(1);
+        lobby.on_message(
+            &key(2),
+            &raw(&LobbyMessage::Present { nick: nick("two") }),
+            Tick::new(0),
+        );
+        // A member of the roster may name any epoch: a rematch is a member's act.
         lobby.on_message(&key(2), &start(u64::MAX, 5, &[1, 2]), Tick::new(0));
+
+        let proposal = lobby.propose();
+
+        assert_eq!(
+            proposal,
+            Ok(LobbyMessage::Start {
+                epoch: Epoch::new(u64::MAX),
+                session_id: session_id_for(&[key(1), key(2)], &key(1), Epoch::new(u64::MAX)),
+                players: vec![key(1), key(2)],
+            }),
+            "the next epoch after the last is the last, with this peer's own session id"
+        );
+    }
+
+    #[test]
+    fn a_stranger_far_ahead_does_not_wedge_the_lobby() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
         lobby.on_message(
             &key(2),
             &raw(&LobbyMessage::Present { nick: nick("two") }),
             Tick::new(0),
         );
 
+        // Key 9 never said it was present, so it is no member of the roster.
+        lobby.on_message(&key(9), &start(u64::MAX, 0, &[1, 2]), Tick::new(0));
         let proposal = lobby.propose();
 
-        assert!(proposal.is_ok(), "two players are present");
+        assert!(
+            matches!(proposal, Ok(LobbyMessage::Start { epoch, .. }) if epoch == Epoch::new(1)),
+            "a stranger's epoch is not the one the next match counts from, got {proposal:?}"
+        );
+        assert_eq!(
+            lobby.started().map(|current| current.epoch),
+            Some(Epoch::new(1)),
+            "this peer's own proposal is the match it holds"
+        );
+    }
+
+    #[test]
+    fn a_stranger_a_step_ahead_is_taken_up_and_one_past_the_step_is_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut near = lobby_of(1);
+        let mut far = lobby_of(1);
+
+        near.on_message(
+            &key(9),
+            &start(super::MAX_EPOCH_STEP, 5, &[1, 2]),
+            Tick::new(0),
+        );
+        far.on_message(
+            &key(9),
+            &start(super::MAX_EPOCH_STEP + 1, 5, &[1, 2]),
+            Tick::new(0),
+        );
+
+        assert!(
+            near.started().is_some(),
+            "a rematch a few matches on is taken up"
+        );
+        assert!(far.started().is_none(), "a stranger past the step is not");
     }
 
     #[test]
