@@ -18,6 +18,7 @@ interface RawEntry {
   nickname: string
   /** The author key, 64 lowercase hex digits. */
   key: string
+  /** Whole seconds, at most 2^53 - 1: the engine saturates there, and `parseRoster` refuses a larger integer. */
   last_seen_secs_ago: number | null
   quiet: boolean
   reach: Reach

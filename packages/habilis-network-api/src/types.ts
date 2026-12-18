@@ -96,7 +96,10 @@ export interface Peer {
   transport: Lane
   /** Heartbeat-evicted, but still known and still returnable. */
   quiet: boolean
-  /** Absent until the peer's first heartbeat is timed. */
+  /**
+   * Whole seconds since the peer was last heard from; at most 2^53 - 1, where the engine saturates. Absent until the
+   * peer's first heartbeat is timed.
+   */
   lastSeenSecsAgo?: number
 }
 
@@ -135,6 +138,9 @@ export interface StateDoc {
    * digits): the session key of the member, the same key as `Peer.key` and `Message.key`, not the
    * persistent member key that signs the proof of a session. Each member writes only its own slice,
    * and every member reads every slice.
+   *
+   * The engine writes no integer above 2^53 - 1 into JSON, and a document with one is refused (an `error` event).
+   * An app keeps its own integers below that bound too: `JSON.parse` would round a larger one.
    */
   readonly value: Record<string, Record<string, unknown>>
   /** Apply an RFC 7386 merge patch: set present keys, delete null keys, leave the rest. */

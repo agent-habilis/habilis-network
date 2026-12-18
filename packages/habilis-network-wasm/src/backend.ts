@@ -25,6 +25,7 @@ type WireEvent =
   | { kind: 'ready' }
   | { kind: 'joined'; nick: string; key: string }
   | { kind: 'left'; nick: string; key: string }
+  /** `last_seen_secs_ago` is a whole number of seconds, at most 2^53 - 1: the engine saturates there. */
   | { kind: 'quiet'; nick: string; key: string; last_seen_secs_ago: number }
   | { kind: 'returned'; nick: string; key: string }
   | { kind: 'state_changed'; channel: string; author: string; document: unknown; is_self: boolean }
