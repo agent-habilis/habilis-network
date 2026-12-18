@@ -1,6 +1,6 @@
 //! Kani proofs of what a frame shows of its sender, for every combination of its facts.
 
-use crate::lifecycle::surfacing::{Entry, Standing, SurfaceInput, Surfacing};
+use crate::lifecycle::surfacing::{Entry, Silence, Standing, SurfaceInput, Surfacing};
 
 /// A symbolic set of facts.
 fn any_input() -> SurfaceInput {
@@ -75,5 +75,38 @@ fn an_arrival_needs_a_new_peer_and_a_held_back_return_reads_as_a_return() {
     kani::cover!(
         step == Surfacing::Nothing && input.standing == Standing::NotInRoster,
         "a peer that is not in the roster shows nothing"
+    );
+}
+
+/// The silence sweep times a peer out exactly when its arrival or return was shown: a peer that was never shown
+/// (a ghost, or one whose return was held back) leaves silently, and a key that is not in the roster is left alone.
+#[kani::proof]
+fn a_silent_peer_times_out_exactly_when_it_was_shown() {
+    let standing = any_input().standing;
+
+    let silence = Silence::of(standing);
+
+    assert_eq!(
+        silence == Silence::Timeout,
+        standing == Standing::Surfaced,
+        "the operator reads a timeout exactly for a peer that was shown"
+    );
+    assert_eq!(
+        silence == Silence::Absent,
+        standing == Standing::NotInRoster,
+        "only a key outside the roster is left alone"
+    );
+    kani::cover!(silence == Silence::Timeout, "a shown peer times out");
+    kani::cover!(
+        silence == Silence::Ghost && standing == Standing::HeldBack,
+        "a held-back return leaves silently"
+    );
+    kani::cover!(
+        silence == Silence::Ghost && standing == Standing::New,
+        "a ghost leaves silently"
+    );
+    kani::cover!(
+        silence == Silence::Absent,
+        "a key that is not in the roster"
     );
 }

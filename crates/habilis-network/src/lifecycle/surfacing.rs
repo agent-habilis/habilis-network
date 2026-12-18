@@ -90,6 +90,29 @@ impl Surfacing {
     }
 }
 
+/// What the silence of a peer past the alive timeout does to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Silence {
+    /// The key is not in the roster: nothing to evict.
+    Absent,
+    /// A peer that was shown leaves the roster and is remembered as quiet, and the operator reads that it timed out.
+    Timeout,
+    /// A peer that was never shown leaves the roster silently: nobody saw it arrive, so nobody sees it leave.
+    Ghost,
+}
+
+impl Silence {
+    /// The step of the silence sweep for a key of this standing. The operator reads a timeout exactly for a peer
+    /// whose arrival (or return) was shown.
+    pub(super) fn of(standing: Standing) -> Self {
+        match standing {
+            Standing::NotInRoster => Self::Absent,
+            Standing::Surfaced => Self::Timeout,
+            Standing::New | Standing::HeldBack => Self::Ghost,
+        }
+    }
+}
+
 /// Show `key` as returned: it is shown from now on, and its return is no longer held back.
 pub(super) fn show_return(
     key: AuthorKey,

@@ -7,6 +7,7 @@ use crate::transport::MeshSender;
 
 use crate::daemon::state::EventLoopState;
 use crate::gossip::event::{NodeEvent, NodeSink};
+use crate::lifecycle::surfacing::{Silence, standing_of};
 use crate::protocol::{AuthorKey, MeshId, Message, Nickname, UnixSecs};
 use crate::util::clock::Instant;
 use iroh::EndpointId;
@@ -147,14 +148,17 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
         // peer was really heard.
         let seen = state.clock_evidence.heard.remove(&key).unwrap_or(forgiven);
         let age = now.duration_since(seen).as_secs();
-        if state.peers.remove(&key) {
+        let silence = Silence::of(standing_of(&key, state));
+        if silence != Silence::Absent {
+            state.peers.remove(&key);
             state.write_peer_count();
             let nick: Option<Nickname> = state.names.get(&key).cloned();
             // Remembered as a quiet peer, but no longer a holder: its flag was last said before it
             // went silent, and a crashed holder never says it again. The claim is the key's own;
             // another key on the same endpoint keeps its claim.
             state.rival_holders.remove(&key);
-            if state.surfaced.remove(&key) {
+            if silence == Silence::Timeout {
+                state.surfaced.remove(&key);
                 // A peer we knew went silent: a partition may have split the
                 // mesh, and the rendezvous is where its islands meet again. A
                 // node that let go of the rendezvous owes it one return. A node
