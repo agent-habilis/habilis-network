@@ -325,3 +325,53 @@ impl ChunkSource for DiskOrigin {
 pub fn max_read_window() -> u64 {
     CHUNK_BYTES
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+
+    use crate::CHUNK_BYTES_USIZE;
+
+    /// A reader that gives its parts one `read` at a time, and an empty part as an end of file:
+    /// a file that was read to its end and then grew.
+    struct Growing {
+        parts: VecDeque<Vec<u8>>,
+    }
+
+    impl io::Read for Growing {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let Some(mut part) = self.parts.pop_front() else {
+                return Ok(0);
+            };
+            let len = part.len().min(buffer.len());
+            buffer[..len].copy_from_slice(&part[..len]);
+            if len < part.len() {
+                self.parts.push_front(part.split_off(len));
+            }
+            Ok(len)
+        }
+    }
+
+    /// A file that grows after a short chunk was read to its end gives a row of what it held at
+    /// that end. The read stops at the short chunk, and the bytes that came after are not read:
+    /// a chunk after a short one would panic the builder.
+    #[test]
+    fn a_file_that_grows_after_its_short_last_chunk_is_read_up_to_that_chunk() {
+        let first = vec![1u8; CHUNK_BYTES_USIZE];
+        let short = vec![2u8; 100];
+        let grown = vec![3u8; 100];
+        let mut reader = Growing {
+            parts: VecDeque::from([first, short, Vec::new(), grown]),
+        };
+
+        let map = super::leaf_map(&mut reader).expect("the row of the file");
+
+        assert_eq!(
+            map.size(),
+            u64::try_from(CHUNK_BYTES_USIZE + 100).expect("a small size"),
+            "the row ends at the short chunk"
+        );
+        assert_eq!(map.leaves().len(), 2, "one full chunk and the short one");
+    }
+}
