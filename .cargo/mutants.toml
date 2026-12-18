@@ -49,4 +49,12 @@ exclude_globs = [
 exclude_re = [
     # reason: log-only text; the output of `Debug` and `Display` is for people, and no test pins its words.
     "impl (fmt::)?(Debug|Display)",
+    # reason: equivalent: flush on a file is a no-op in std, so returning Ok(()) changes no byte that any test can read.
+    "replace <impl Write for LogSink>::flush -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # reason: the process-global sink writes to stderr when the process ends without attaching; no hermetic test can install the global sink and read stderr.
+    "replace flush_pending_to_stderr with \\(\\)",
+    # reason: equivalent: a path cost equal to the known one rewrites the same value, so < and <= give the same distances (graph.rs bounded_distances).
+    "replace < with <= in bounded_distances",
+    # reason: equivalent: an equal key can only be the same neighbor, so < and <= pick the same next hop (next_hop.rs best_neighbor).
+    "replace < with <= in best_neighbor",
 ]
