@@ -208,6 +208,10 @@ impl<T: Config> PeerProtocol<T> {
 
     /// Queue one of our own inputs for delivery.
     pub(crate) fn send_input(&mut self, frame: Frame, input: T::Input) {
+        // A peer that is gone sends nothing, so nothing queued for it would ever be drained.
+        if self.state == PeerState::Disconnected {
+            return;
+        }
         self.pending.push((frame, input));
     }
 
@@ -303,12 +307,28 @@ impl<T: Config> PeerProtocol<T> {
         self.pending
             .retain(|(frame, _)| *frame > self.last_acked_frame);
         let start_frame = self.pending.first().map(|(frame, _)| *frame)?;
-        let inputs: Vec<T::Input> = self.pending.iter().map(|(_, input)| *input).collect();
-        Some(self.wrap(Body::Input(InputPacket {
-            start_frame,
-            ack_frame: self.ack_frame(),
-            inputs,
-        })))
+        // The oldest unacked inputs that fit one packet: a packet past the wire limit is dropped by the
+        // layer below and never arrives, and since the peer then never acks, the same packet would be
+        // built again for the rest of the match. What does not fit goes in the next one, once these are acked.
+        let mut count = self.pending.len();
+        loop {
+            let inputs: Vec<T::Input> = self
+                .pending
+                .iter()
+                .take(count)
+                .map(|(_, input)| *input)
+                .collect();
+            let message = self.wrap(Body::Input(InputPacket {
+                start_frame,
+                ack_frame: self.ack_frame(),
+                inputs,
+            }));
+            let size = serde_json::to_string(&message).map_or(0, |text| text.len());
+            if size <= INPUT_PACKET_BUDGET || count <= 1 {
+                return Some(message);
+            }
+            count = (count * INPUT_PACKET_BUDGET / size).clamp(1, count - 1);
+        }
     }
 
     /// The highest frame received contiguously, or `None` before the first.
@@ -569,6 +589,10 @@ enum Dropped {
     /// `delay`, so frames below the start would never arrive.
     PastDelay,
 }
+
+/// The most bytes of JSON that one input packet may take: the whole message that carries it must stay under
+/// the wire limit of one gossip message (3840 bytes), with its envelope, and a sealed body grows by a third.
+const INPUT_PACKET_BUDGET: usize = 2048;
 
 /// How many checksums of each side are kept for a comparison: only recent frames can still be contested.
 const CHECKSUMS_KEPT: usize = 64;
@@ -1081,6 +1105,69 @@ mod tests {
         assert!(
             ours_first.is_empty() && theirs_first.is_empty() && after.is_empty(),
             "no desync"
+        );
+    }
+
+    /// A peer that is gone for this session sends nothing, so an input queued for it is never drained: it would
+    /// grow by one a frame for the rest of the match.
+    #[test]
+    fn a_disconnected_peer_keeps_no_input_for_delivery() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        peer.state = PeerState::Disconnected;
+
+        for frame in 0..100 {
+            peer.send_input(Frame::new(frame), test_game::TestInput(frame));
+        }
+
+        assert!(
+            peer.pending.is_empty(),
+            "nothing is kept for a peer that is gone, got {}",
+            peer.pending.len()
+        );
+    }
+
+    /// Unacked inputs that do not fit one packet are sent oldest first in packets that do, so a long stall does not make a packet
+    /// the wire drops for ever.
+    #[test]
+    fn a_long_run_of_unacked_inputs_goes_out_in_packets_that_fit_the_wire() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        for frame in 0..2000 {
+            peer.send_input(Frame::new(frame), test_game::TestInput(frame));
+        }
+
+        let first = peer.input_message().expect("something is unacked");
+
+        let size = serde_json::to_string(&first)
+            .expect("a packet serializes")
+            .len();
+        assert!(
+            size <= super::INPUT_PACKET_BUDGET,
+            "the packet fits the budget: {size} bytes"
+        );
+        let Body::Input(packet) = &first.body else {
+            panic!("an input packet");
+        };
+        assert_eq!(
+            packet.start_frame,
+            Frame::new(0),
+            "it starts at the oldest unacked frame"
+        );
+        assert!(
+            packet.inputs.len() > 1,
+            "and carries several: {}",
+            packet.inputs.len()
+        );
+        peer.last_acked_frame = Frame::new(i32::try_from(packet.inputs.len()).expect("small") - 1);
+        let next = peer.input_message().expect("more is unacked");
+        let Body::Input(second) = &next.body else {
+            panic!("an input packet");
+        };
+        assert_eq!(
+            second.start_frame,
+            Frame::new(i32::try_from(packet.inputs.len()).expect("small")),
+            "the next packet continues after the ack"
         );
     }
 }
