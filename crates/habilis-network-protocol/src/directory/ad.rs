@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MeshId, MessageBody};
+use crate::{MeshId, MessageBody, js_int};
 
 /// A directory advertisement: the advertised mesh's id plus its
 /// live peer count. The id already encodes the mesh name and
@@ -35,7 +35,8 @@ use crate::{MeshId, MessageBody};
 pub struct Ad {
     /// The mesh that this ad advertises.
     pub id: MeshId,
-    /// How many members the mesh has, this advertiser included.
+    /// How many members the mesh has, this advertiser included: at most 2^53 - 1, the largest integer that a `JavaScript` reader holds.
+    #[serde(with = "js_int::bounded_usize")]
     pub peers: usize,
 }
 
@@ -45,8 +46,8 @@ impl Ad {
     /// control characters.
     ///
     /// # Panics
-    /// If `Ad` fails to serialize, or its JSON somehow carries a control
-    /// character. Neither is reachable for an `{id, peers}` object.
+    /// If `Ad` fails to serialize (`peers` above 2^53 - 1: a roster holds at most 1024 members), or its JSON somehow carries a control
+    /// character. Neither is reachable for an `{id, peers}` object that a mesh makes.
     #[must_use]
     pub fn to_body(&self) -> MessageBody {
         let json = serde_json::to_string(self).expect("Ad always serializes to JSON");
