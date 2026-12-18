@@ -17,23 +17,32 @@ pub(crate) enum RunStep {
     Advance,
 }
 
+/// The stamps of two live frames of one key, on the clock of its author, in seconds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stamps {
+    /// The frame that counted last.
+    pub(crate) last: i64,
+    /// The frame that comes now.
+    pub(crate) next: i64,
+}
+
 impl RunStep {
     /// The count of a run after an advance: one more, and no more than the frames that make a run ready.
     pub(crate) fn grown(count: u8) -> u8 {
         count.saturating_add(1).min(STEP_BACK_FRAMES)
     }
 
-    /// The step for a frame stamped `stamp` seconds (of the clock of its author) that comes `waited` after the
-    /// last frame that counted, which was stamped `last`. The gap of the stamps is a saturating difference, so no
+    /// The step for a frame stamped `stamps.next` (of the clock of its author) that comes `waited` after the
+    /// last frame that counted, which was stamped `stamps.last`. The gap of the stamps is a saturating difference, so no
     /// stamp overflows it, and a stamp that goes back is a gap below the spacing.
-    pub(crate) fn of(last: i64, stamp: i64, waited: Duration) -> Self {
+    pub(crate) fn of(stamps: Stamps, waited: Duration) -> Self {
         if waited > step_back_window() {
             return Self::Restart;
         }
         if waited < step_back_spacing() {
             return Self::Hold;
         }
-        let advanced = stamp.saturating_sub(last);
+        let advanced = stamps.next.saturating_sub(stamps.last);
         let waited_secs: i64 = i64::try_from(waited.as_secs()).unwrap_or(i64::MAX);
         let at_our_pace = advanced.abs_diff(waited_secs) <= RUN_PACE_TOLERANCE.as_secs();
         let spacing_secs: i64 = i64::try_from(step_back_spacing().as_secs()).unwrap_or(i64::MAX);

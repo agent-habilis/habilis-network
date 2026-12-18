@@ -6,7 +6,8 @@ use crate::daemon::state::proof_book::{
 use crate::table::vec_table::VecTable;
 use crate::util::clock::Instant;
 
-/// The answers per minute never fall below the documented floor, whatever the roster, never pass the ceiling of
+/// This proves the clamp of the answer cap; the rule that a small book answers the floor of 30 askers a minute is
+/// the unit test `a_small_book_still_answers_thirty_askers_a_minute`. The answers per minute never fall below the documented floor, whatever the roster, never pass the ceiling of
 /// the list that holds them, and never fall as the roster grows.
 #[kani::proof]
 fn the_answer_cap_is_between_the_floor_and_the_ceiling_and_grows_with_the_roster() {

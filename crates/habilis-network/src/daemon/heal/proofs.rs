@@ -28,11 +28,11 @@ fn a_resume_needs_the_wall_clock_ahead_of_the_monotonic_one_by_more_than_the_thr
             "a wall clock that did not pass the monotonic one is no suspend"
         );
     }
-    if let Some(ahead) = wall.checked_sub(mono) {
+    if let Some(limit) = mono.checked_add(threshold) {
         assert_eq!(
             resume,
-            ahead > threshold,
-            "a resume is a gap ahead of more than the threshold"
+            wall > limit,
+            "a resume is a wall clock past the monotonic one plus the threshold"
         );
     }
     kani::cover!(resume, "a suspend");

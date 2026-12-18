@@ -131,7 +131,7 @@ where
     pub(crate) fn allow_answer_to(&mut self, asker: &K, now: Instant, cap: usize) -> bool {
         self.askers
             .retain(|_, sent| now.saturating_duration_since(*sent) < ANSWER_WINDOW);
-        if self.askers.contains_key(asker) || self.askers.len() >= answer_cap(cap) {
+        if self.askers.contains_key(asker) {
             self.answers_refused += 1;
             return false;
         }

@@ -2,7 +2,8 @@
 
 use crate::daemon::state::socket_bytes::SocketBytes;
 
-/// The header bytes are between 28 and 48 for each datagram, for every reading of the counters, a skew included: no
+/// The header bytes are between 28 and 48 for each datagram, for every count of datagrams that fits a `u32` (a count
+/// that does not fit saturates the product, which the unit tests of the counters cover) and for every reading of the counters, a skew included: no
 /// bytes of `IPv4` at all, more `IPv6` bytes than bytes in all, or datagrams with no byte counted. No reading
 /// divides by zero or panics.
 #[kani::proof]

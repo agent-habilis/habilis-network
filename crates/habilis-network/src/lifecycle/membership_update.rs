@@ -6,7 +6,7 @@
 
 use crate::daemon::state::{EventLoopState, LiveRun};
 use crate::lifecycle::heartbeat;
-use crate::lifecycle::run_step::RunStep;
+use crate::lifecycle::run_step::{RunStep, Stamps};
 use crate::protocol::{AuthorKey, MessageKind, PresenceSubtype, UnixSecs, Verified};
 use crate::util::clock::Instant;
 use crate::util::tuning::{self, ALIVE_INTERVAL};
@@ -32,12 +32,11 @@ pub(crate) struct MembershipUpdate {
     pub stale: bool,
 }
 
-/// Our clock and the two spans that a frame stamp is read against, read once: a frame is judged against one
+/// Our clock and the alive timeout, with the quiet TTL, that a frame stamp is read against, read once: a frame is judged against one
 /// moment, not two reads of the clock on either side of a stamp bound.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FreshnessBounds {
     now: UnixSecs,
-    quiet_ttl: Duration,
     alive_timeout: Duration,
 }
 
@@ -49,22 +48,24 @@ impl FreshnessBounds {
 
     /// The bounds at `now`, with the quiet TTL and the alive timeout `alive_timeout`.
     pub(crate) fn at(now: UnixSecs, alive_timeout: Duration) -> Self {
-        Self {
-            now,
-            quiet_ttl: heartbeat::QUIET_TTL,
-            alive_timeout,
-        }
+        Self { now, alive_timeout }
     }
 
     /// Whether `timestamp` is ahead of our clock by more than the quiet TTL. That is no clock skew of an
-    /// honest peer: a signed frame like that would pass the lower bound of [`proves_presence`] for as
+    /// honest peer: a signed frame like that would pass the lower bound of `proves_presence` for as
     /// long as its stamp stays above it, and it would freeze any watermark that it moves.
     pub(crate) fn is_far_ahead(self, timestamp: UnixSecs) -> bool {
-        timestamp > self.now + self.quiet_ttl
+        timestamp > self.now + heartbeat::QUIET_TTL
     }
 
-    /// Whether a frame of `kind` stamped `timestamp` proves that its author is alive now (see
-    /// [`proves_presence`]).
+    /// Whether a frame proves that its author is alive now. A `left` never does. A frame of a live
+    /// kind does when it was stamped within the quiet TTL: after that time nothing remembers a silent
+    /// peer, so a relay can re-send its last frame as if it were news, and that frame is older than
+    /// the TTL. The bound is wide on purpose: a new peer with a slow clock still arrives on its first
+    /// live frame. A frame of any other kind (peer info, the durable state and meta slices) does only when it was stamped within one alive timeout: a relay or a backfill
+    /// answer re-sends stored frames of any author, a dead one too, and those are old. A frame
+    /// stamped within the timeout says that its author was alive within the timeout, which is all
+    /// that the timeout asks.
     pub(crate) fn proves_presence(self, kind: &MessageKind, timestamp: UnixSecs) -> bool {
         if self.is_far_ahead(timestamp) {
             return false;
@@ -78,7 +79,7 @@ impl FreshnessBounds {
                 subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
             }
             | MessageKind::Ping
-            | MessageKind::Pong { .. } => timestamp > self.now - self.quiet_ttl,
+            | MessageKind::Pong { .. } => timestamp > self.now - heartbeat::QUIET_TTL,
             MessageKind::PeerInfo
             | MessageKind::ProofRequest { .. }
             | MessageKind::State
@@ -91,18 +92,6 @@ impl FreshnessBounds {
             | _ => timestamp > self.now - self.alive_timeout,
         }
     }
-}
-
-/// Whether a frame proves that its author is alive now. A `left` never does. A frame of a live
-/// kind does when it was stamped within the quiet TTL: after that time nothing remembers a silent
-/// peer, so a relay can re-send its last frame as if it were news, and that frame is older than
-/// the TTL. The bound is wide on purpose: a new peer with a slow clock still arrives on its first
-/// live frame. A frame of any other kind (peer info, the durable state and meta slices) does only when it was stamped within one alive timeout: a relay or a backfill
-/// answer re-sends stored frames of any author, a dead one too, and those are old. A frame
-/// stamped within the timeout says that its author was alive within the timeout, which is all
-/// that the timeout asks.
-pub(crate) fn proves_presence(kind: &MessageKind, timestamp: UnixSecs) -> bool {
-    FreshnessBounds::current().proves_presence(kind, timestamp)
 }
 
 /// Whether a frame is of a kind that a peer sends only while it runs: an app message, an
@@ -188,7 +177,7 @@ fn note_step_back(key: AuthorKey, timestamp: UnixSecs, state: &mut EventLoopStat
 /// presence.
 ///
 /// One rule decides a return: a quiet peer is back only when the frame proves presence (see
-/// [`proves_presence`]) and is stamped after the newest frame heard from the peer (see
+/// [`FreshnessBounds::proves_presence`]) and is stamped after the newest frame heard from the peer (see
 /// [`stamped_after_last_heard`]). Any other frame of a quiet peer is stale (see
 /// [`MembershipUpdate::stale`]).
 #[cfg(test)]
@@ -199,7 +188,7 @@ pub(crate) fn compute(
     state: &EventLoopState,
 ) -> MembershipUpdate {
     compute_proving(
-        proves_presence(kind, timestamp),
+        FreshnessBounds::current().proves_presence(kind, timestamp),
         kind,
         key,
         timestamp,
@@ -207,7 +196,7 @@ pub(crate) fn compute(
     )
 }
 
-/// `compute` for a frame whose [`proves_presence`] the caller already read.
+/// `compute` for a frame whose [`FreshnessBounds::proves_presence`] the caller already read.
 fn compute_proving(
     proves: bool,
     kind: &MessageKind,
@@ -265,11 +254,11 @@ fn compute_proving(
 /// speaks again, and nothing else is needed to tell a replay of an old run from a new one.
 #[cfg(test)]
 pub(crate) fn compute_for(message: &Verified, state: &EventLoopState) -> MembershipUpdate {
-    let proves = proves_presence(&message.kind, message.timestamp);
+    let proves = FreshnessBounds::current().proves_presence(&message.kind, message.timestamp);
     compute_for_proving(proves, message, state)
 }
 
-/// `compute_for` for a frame whose [`proves_presence`] the caller already read: the receive path
+/// `compute_for` for a frame whose [`FreshnessBounds::proves_presence`] the caller already read: the receive path
 /// reads the clock once per frame, because two reads on either side of a stamp bound could
 /// disagree.
 fn compute_for_proving(
@@ -336,7 +325,13 @@ fn advance_run(
         return false;
     };
     let waited = now.duration_since(run.at);
-    match RunStep::of(run.last.as_secs(), timestamp.as_secs(), waited) {
+    match RunStep::of(
+        Stamps {
+            last: run.last.as_secs(),
+            next: timestamp.as_secs(),
+        },
+        waited,
+    ) {
         RunStep::Restart => {
             *run = start;
             false
@@ -358,11 +353,11 @@ fn advance_run(
 /// clock steps back drops its stamps the same way, so that its nickname follows its frames.
 #[cfg(test)]
 pub(crate) fn compute_observed(message: &Verified, state: &mut EventLoopState) -> MembershipUpdate {
-    let proves = proves_presence(&message.kind, message.timestamp);
+    let proves = FreshnessBounds::current().proves_presence(&message.kind, message.timestamp);
     compute_observed_proving(message, proves, state)
 }
 
-/// `compute_observed` for a frame whose [`proves_presence`] the receive path already read.
+/// `compute_observed` for a frame whose [`FreshnessBounds::proves_presence`] the receive path already read.
 pub(crate) fn compute_observed_proving(
     message: &Verified,
     proves: bool,
@@ -404,7 +399,7 @@ fn drop_stamps(key: AuthorKey, state: &mut EventLoopState) {
 /// that said goodbye) leaves nobody in it. Read before [`observe`](super::observe), it says what the roster
 /// will hold afterwards, with no change to the state.
 pub(crate) fn leaves_sender_in_roster(message: &Verified, state: &EventLoopState) -> bool {
-    let proves = proves_presence(&message.kind, message.timestamp);
+    let proves = FreshnessBounds::current().proves_presence(&message.kind, message.timestamp);
     let update = compute_for_proving(proves, message, state);
     !update.stale && (update.joined_new || update.returned || state.peers.contains(&message.key()))
 }

@@ -2,8 +2,10 @@
 
 use std::time::Duration;
 
-use crate::lifecycle::membership_update::{STEP_BACK_FRAMES, step_back_spacing, step_back_window};
-use crate::lifecycle::run_step::RunStep;
+use crate::lifecycle::membership_update::{
+    RUN_PACE_TOLERANCE, STEP_BACK_FRAMES, step_back_spacing, step_back_window,
+};
+use crate::lifecycle::run_step::{RunStep, Stamps};
 
 /// A symbolic span.
 fn any_span() -> Duration {
@@ -13,16 +15,17 @@ fn any_span() -> Duration {
     Duration::new(seconds, nanoseconds)
 }
 
-/// For every pair of stamps over the whole of `i64` and every wait, the step is one of the three and nothing
-/// overflows. A frame that waits past the window breaks the run, a frame that comes before the spacing leaves it,
-/// and a stamp that goes back breaks it, however far.
+/// For every pair of stamps over the whole of `i64` and every wait, the step is the law of the run, stated on exact
+/// numbers (no saturation): a frame past the window breaks the run, a frame before the spacing is held, and inside
+/// the window a frame advances the run exactly when its stamp is later than the last by at least the spacing and by
+/// the time that passed on our clock to within the tolerance (the pace of a live peer), and breaks it otherwise.
 #[kani::proof]
-fn a_step_is_total_over_every_stamp_and_every_wait() {
+fn a_step_is_the_law_of_the_run_for_every_stamp_and_every_wait() {
     let last: i64 = kani::any();
-    let stamp: i64 = kani::any();
+    let next: i64 = kani::any();
     let waited = any_span();
 
-    let step = RunStep::of(last, stamp, waited);
+    let step = RunStep::of(Stamps { last, next }, waited);
 
     if waited > step_back_window() {
         assert_eq!(
@@ -36,19 +39,37 @@ fn a_step_is_total_over_every_stamp_and_every_wait() {
             RunStep::Hold,
             "a frame inside the spacing counts for nothing"
         );
-    }
-    if waited >= step_back_spacing() && waited <= step_back_window() && stamp < last {
+    } else {
+        let advanced = i128::from(next) - i128::from(last);
+        let waited_secs = i128::from(waited.as_secs());
+        let spacing = i128::from(step_back_spacing().as_secs());
+        let tolerance = i128::from(RUN_PACE_TOLERANCE.as_secs());
+        let pace_gap = if advanced > waited_secs {
+            advanced - waited_secs
+        } else {
+            waited_secs - advanced
+        };
         assert_eq!(
-            step,
-            RunStep::Restart,
-            "a stamp that goes back breaks the run"
+            step == RunStep::Advance,
+            advanced >= spacing && pace_gap <= tolerance,
+            "a frame advances the run exactly when it is later by the spacing and at the pace of our clock"
         );
     }
     kani::cover!(step == RunStep::Advance, "a frame that advances the run");
     kani::cover!(step == RunStep::Hold, "a frame held");
     kani::cover!(
-        step == RunStep::Restart && waited >= step_back_spacing() && waited <= step_back_window(),
-        "a frame in its window that breaks the run by its stamp"
+        step == RunStep::Restart
+            && waited >= step_back_spacing()
+            && waited <= step_back_window()
+            && next < last,
+        "a stamp that goes back breaks the run"
+    );
+    kani::cover!(
+        step == RunStep::Restart
+            && waited >= step_back_spacing()
+            && waited <= step_back_window()
+            && next > last,
+        "a stamp that is later but off the pace breaks the run"
     );
 }
 
