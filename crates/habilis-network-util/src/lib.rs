@@ -51,6 +51,9 @@ pub use runtime_dir::{
 };
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     use super::{is_under_runtime_base, mesh_prefix, runtime_base_env_var};
     use std::ffi::OsStr;
