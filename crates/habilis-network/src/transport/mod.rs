@@ -38,6 +38,8 @@ pub(crate) mod proven_endpoints;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 pub(crate) mod redial;
 mod unicast_acceptor;
+#[cfg(test)]
+mod wire_vectors;
 // The JSEP exchange that fills `lookup::TransportHandles::webrtc`. Portable:
 // a browser peer negotiates with a CLI peer over the same envelope, and only
 // the backend behind it differs.
