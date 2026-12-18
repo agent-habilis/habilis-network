@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, process};
 
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, futimens, utimensat};
 use rustix::io::Errno;
@@ -26,9 +27,6 @@ pub(crate) const FOLDER_WALK_EVERY: Duration = Duration::from_hours(1);
 /// change and modification times are all 3 days old, and a read does not move the access time of a file that was
 /// read once after its last write. This is not [`OwnedFiles`](super::shutdown::OwnedFiles): those are the files that
 /// a clean end removes.
-///
-/// The lock of the counter, `<state>.run.lock`, is kept fresh and is not made again: a start opens it, or makes it,
-/// for the one step that allocates a run, and a live run does not use it after that step.
 #[derive(Debug, Default)]
 pub(crate) struct KeepFresh {
     /// The lock of the one live daemon, with its record: the registry finds this daemon by it, and a twin start
@@ -36,12 +34,10 @@ pub(crate) struct KeepFresh {
     daemon_lock: Option<DaemonLock>,
     /// Whether another daemon holds the lock file that the restore made for this daemon.
     standing: Standing,
-    /// The lock of the member key: a second start of the state file meets it.
-    key_lock: Option<KeptKeyLock>,
-    /// The member key, the run counter and the lock of the counter: a restart reads them to keep its identity.
-    state_paths: Vec<PathBuf>,
-    /// An open copy of the member key and of the run counter, from which the restore writes a file that is gone.
-    held_copies: Vec<HeldCopy>,
+    /// Whether the restore of the daemon lock fails.
+    daemon_lock_streak: Streak,
+    /// The files of the member key: a restart reads them to keep its identity.
+    member: Option<MemberFiles>,
     /// The chunk folder, whose chunks of a held value a peer fetches. A folder in it that is empty can go, because a
     /// write makes its folder again. The blob server keeps its own spool fresh.
     chunk_folder: Option<PathBuf>,
@@ -52,11 +48,36 @@ pub(crate) struct KeepFresh {
 /// Whether this daemon is the only holder of its lock files.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// This daemon holds the lock at the path of the lock file.
+    /// This daemon holds the lock at the path of the lock file, or no other live daemon holds it.
     #[default]
     Alone,
-    /// The lock file of this daemon was deleted, and another process holds the file that is at its path now.
+    /// The lock file of this daemon was deleted, and the file at its path now holds the lock of another live daemon.
     BesideTwin,
+}
+
+/// Whether a restore fails now. The first failure of a streak goes to the log as an error, and the next ones do not,
+/// because the refresh tries again each 10 s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Streak {
+    /// The last try worked, or there was none.
+    #[default]
+    Clear,
+    /// The last try failed, and the log has its error.
+    Failing,
+}
+
+/// The files of the member key of a state file.
+#[derive(Debug)]
+struct MemberFiles {
+    /// The lock of the member key: a second start of the state file meets it.
+    key_lock: Option<KeptKeyLock>,
+    /// The member key.
+    key: HeldCopy,
+    /// The run counter.
+    run: HeldCopy,
+    /// The lock of the run counter. It is kept fresh and is not made again: a start opens it, or makes it, for the
+    /// one step that allocates a run, and a live run does not use it after that step.
+    run_lock: PathBuf,
 }
 
 /// The lock of the member key, and the path of its file.
@@ -65,6 +86,7 @@ struct KeptKeyLock {
     // shared with the keys of the run, which hold the same lock until the restore makes a new one
     lock: Arc<KeyLock>,
     path: PathBuf,
+    streak: Streak,
 }
 
 /// A file of the member key, and the file that this run opened at its path. The open file keeps the bytes of a file
@@ -73,6 +95,7 @@ struct KeptKeyLock {
 struct HeldCopy {
     path: PathBuf,
     file: Option<File>,
+    streak: Streak,
 }
 
 impl KeepFresh {
@@ -85,25 +108,21 @@ impl KeepFresh {
         state: Option<&Path>,
         chunk_folder: Option<PathBuf>,
     ) -> Self {
-        let state_paths: Vec<PathBuf> = state.map_or_else(Vec::new, |state| {
-            ["key", "run", "run.lock"]
-                .into_iter()
-                .map(|extension| state.with_extension(extension))
-                .collect()
-        });
-        // The member key and the run counter: the lock of the counter is the third path, and it is not copied.
-        let copied = state_paths.iter().take(2);
-        let held_copies: Vec<HeldCopy> = copied.map(|path| HeldCopy::open(path.clone())).collect();
-        let key_lock: Option<KeptKeyLock> = key_lock.zip(state).map(|(lock, state)| KeptKeyLock {
-            lock,
-            path: state.with_extension("key.lock"),
+        let member: Option<MemberFiles> = state.map(|state| MemberFiles {
+            key_lock: key_lock.map(|lock| KeptKeyLock {
+                lock,
+                path: setup::key_lock_path(state),
+                streak: Streak::Clear,
+            }),
+            key: HeldCopy::open(setup::key_path(state)),
+            run: HeldCopy::open(setup::run_path(state)),
+            run_lock: setup::run_lock_path(state),
         });
         Self {
             daemon_lock,
             standing: Standing::Alone,
-            key_lock,
-            state_paths,
-            held_copies,
+            daemon_lock_streak: Streak::Clear,
+            member,
             chunk_folder,
             last_walk: None,
         }
@@ -112,15 +131,15 @@ impl KeepFresh {
     /// Makes each lock file and each file of the member key again when it is gone, then sets the access time of each
     /// file to now, and of each file in the chunk folder when the last walk is [`FOLDER_WALK_EVERY`] old.
     pub(crate) fn refresh(&mut self, now: Instant) {
-        self.restore();
-        let daemon_lock: Option<&File> = self.daemon_lock.as_ref().map(DaemonLock::file);
-        let key_lock: Option<&File> = self.key_lock.as_ref().map(|kept| kept.lock.file());
-        let held_locks = [daemon_lock, key_lock].into_iter().flatten();
-        for file in held_locks {
-            note_failure(None, futimens(file, &ACCESS_NOW));
+        self.restore_daemon_lock();
+        if let Some(member) = self.member.as_mut() {
+            member.restore();
         }
-        for path in &self.state_paths {
-            touch_access(path);
+        if let Some(lock) = self.daemon_lock.as_ref() {
+            note_failure(None, futimens(lock.file(), &ACCESS_NOW));
+        }
+        if let Some(member) = self.member.as_ref() {
+            member.touch();
         }
         let walk_due = self
             .last_walk
@@ -140,18 +159,9 @@ impl KeepFresh {
         self.standing == Standing::BesideTwin
     }
 
-    fn restore(&mut self) {
-        self.restore_daemon_lock();
-        // A file of the member key that another process locked is the key of that process: it is not written here.
-        if self.restore_key_lock() == Standing::Alone {
-            for copy in &mut self.held_copies {
-                copy.restore();
-            }
-        }
-    }
-
     /// Takes the daemon lock again on a new file when the file of the lock is gone or replaced, as a start takes it.
-    /// A lock file that another process holds is left: the next refresh tries again.
+    /// A lock file that another process holds is left: the next refresh tries again. It is a twin only when its
+    /// record names a live daemon that is not this one.
     fn restore_daemon_lock(&mut self) {
         let Some(lock) = self.daemon_lock.as_mut() else {
             return;
@@ -160,12 +170,24 @@ impl KeepFresh {
             match setup::take_daemon_lock(lock.claim()) {
                 Ok(LockTry::Taken(file)) => {
                     lock.replace_file(file);
+                    self.daemon_lock_streak = Streak::Clear;
                     tracing::info!(target: "habilis_network::lifecycle", path = %lock.claim().lock_path.display(), "the daemon lock file was gone, and the daemon made it again");
                     Standing::Alone
                 }
-                Ok(LockTry::Held(_)) => Standing::BesideTwin,
+                Ok(LockTry::Held { holder }) => {
+                    self.daemon_lock_streak = Streak::Clear;
+                    if holder.is_some_and(is_another_process) {
+                        Standing::BesideTwin
+                    } else {
+                        Standing::Alone
+                    }
+                }
                 Err(error) => {
-                    tracing::debug!(target: "habilis_network::lifecycle", %error, "the daemon lock file could not be made again");
+                    self.daemon_lock_streak.fail(
+                        &lock.claim().lock_path,
+                        &error,
+                        "the daemon lock file could not be made again",
+                    );
                     self.standing
                 }
             }
@@ -177,38 +199,87 @@ impl KeepFresh {
         }
         self.standing = standing;
     }
+}
 
-    /// Takes the lock of the member key again on a new file when its file is gone or replaced.
-    fn restore_key_lock(&mut self) -> Standing {
+/// Whether `pid` is a process other than this one.
+fn is_another_process(pid: u32) -> bool {
+    pid != process::id()
+}
+
+impl MemberFiles {
+    /// Makes the files of the member key again when they are gone. The key and the counter are written only while
+    /// this run holds the lock of the member key: the files of a key that another process locked are its own.
+    fn restore(&mut self) {
+        if self.holds_key_lock() {
+            self.key.restore();
+            self.run.restore();
+        }
+    }
+
+    fn touch(&self) {
+        if let Some(kept) = self.key_lock.as_ref() {
+            note_failure(None, futimens(kept.lock.file(), &ACCESS_NOW));
+        }
+        for path in [&self.key.path, &self.run.path, &self.run_lock] {
+            touch_access(path);
+        }
+    }
+
+    /// Whether this run holds the lock of the member key, after it takes the lock again on a new file when its file
+    /// is gone or replaced. A run with no lock of the member key holds no lock to lose.
+    fn holds_key_lock(&mut self) -> bool {
         let Some(kept) = self.key_lock.as_mut() else {
-            return Standing::Alone;
+            return true;
         };
         if !moved_away(kept.lock.file(), &kept.path) {
-            return Standing::Alone;
+            return true;
         }
         match setup::take_key_lock(&kept.path) {
             Ok(LockTry::Taken(file)) => {
                 // shared as the run shares the lock that it replaces
                 kept.lock = Arc::new(KeyLock::new(file));
-                Standing::Alone
+                kept.streak = Streak::Clear;
+                true
             }
-            Ok(LockTry::Held(_)) => Standing::BesideTwin,
+            Ok(LockTry::Held { .. }) => {
+                kept.streak = Streak::Clear;
+                false
+            }
             Err(error) => {
-                tracing::debug!(target: "habilis_network::lifecycle", %error, "the lock file of the member key could not be made again");
-                Standing::Alone
+                kept.streak.fail(
+                    &kept.path,
+                    &error,
+                    "the lock file of the member key could not be made again",
+                );
+                false
             }
         }
+    }
+}
+
+impl Streak {
+    /// Notes a failure of a restore, and logs it when it starts a streak.
+    fn fail(&mut self, path: &Path, error: &dyn fmt::Display, what: &str) {
+        if *self == Self::Clear {
+            tracing::error!(target: "habilis_network::lifecycle", path = %path.display(), %error, "{what}");
+        }
+        *self = Self::Failing;
     }
 }
 
 impl HeldCopy {
     fn open(path: PathBuf) -> Self {
         let file = open_kept(&path);
-        Self { path, file }
+        Self {
+            path,
+            file,
+            streak: Streak::Clear,
+        }
     }
 
     /// Writes the file again from the open copy when it is gone. A file that another write put at the path is the
-    /// newer one: the copy follows it, and it is not written over.
+    /// newer one: the copy follows it, and it is not written over. A file there that the copy cannot open keeps the
+    /// copy that the run has.
     fn restore(&mut self) {
         match fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -219,22 +290,29 @@ impl HeldCopy {
                     Ok(file) => {
                         tracing::info!(target: "habilis_network::lifecycle", path = %self.path.display(), "a file of the member key was gone, and the daemon made it again");
                         self.file = Some(file);
+                        self.streak = Streak::Clear;
                     }
-                    Err(write_error) => {
-                        tracing::debug!(target: "habilis_network::lifecycle", path = %self.path.display(), error = %write_error, "a file of the member key could not be made again");
-                    }
+                    Err(write_error) => self.streak.fail(
+                        &self.path,
+                        &write_error,
+                        "a file of the member key could not be made again",
+                    ),
                 }
             }
             Err(error) => {
-                tracing::debug!(target: "habilis_network::lifecycle", path = %self.path.display(), %error, "a file of the member key could not be read");
+                self.streak.fail(
+                    &self.path,
+                    &error,
+                    "a file of the member key could not be read",
+                );
             }
             Ok(_) => {
                 let moved = self
                     .file
                     .as_ref()
                     .is_none_or(|file| moved_away(file, &self.path));
-                if moved {
-                    self.file = open_kept(&self.path);
+                if moved && let Some(file) = open_kept(&self.path) {
+                    self.file = Some(file);
                 }
             }
         }
@@ -422,6 +500,24 @@ mod tests {
     fn lock_is_held(path: &Path) -> bool {
         let other = File::open(path).expect("the lock file is there");
         other.try_lock().is_err()
+    }
+
+    /// The line of a daemon record of the live process `pid`.
+    fn record_of(pid: u32, state: &Path) -> Vec<u8> {
+        use crate::daemon::registry::DaemonRecord;
+        use crate::util::process as system;
+        use crate::util::process_start::ProcessStart;
+        let ProcessStart::Live(start) = system::start_of(pid) else {
+            panic!("the start of pid {pid} could not be read");
+        };
+        let record = DaemonRecord::new(
+            pid,
+            start,
+            MeshId::from("abcdefghijkmnpqr"),
+            Nickname::from("nick"),
+            state.to_path_buf(),
+        );
+        record.to_line().expect("a record line").into_bytes()
     }
 
     fn pid_in_record(path: &Path) -> Option<u32> {
@@ -641,8 +737,13 @@ mod tests {
         let (lock, path) = daemon_lock_of(dir.path(), &state);
         let mut fresh = KeepFresh::new(Some(lock), None, None, None);
         fs::remove_file(&path).expect("the cleaner deletes the lock file");
+        let mut twin_process = process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("a process that stands for the twin");
         let twin = locked_file(&path);
-        fs::write(&path, b"the record of the twin\n").expect("the twin writes its record");
+        let twin_record = record_of(twin_process.id(), &state);
+        fs::write(&path, &twin_record).expect("the twin writes its record");
 
         fresh.refresh(Instant::now());
 
@@ -653,11 +754,13 @@ mod tests {
         );
         assert_eq!(
             fs::read(&path).expect("the lock file of the twin"),
-            b"the record of the twin\n",
+            twin_record,
             "the refresh wrote into the lock file of the twin"
         );
 
         drop(twin);
+        drop(twin_process.kill());
+        drop(twin_process.wait());
         fresh.refresh(Instant::now());
 
         assert_eq!(
@@ -666,6 +769,88 @@ mod tests {
             "the lock that the twin let go was not taken by the next refresh"
         );
         assert_eq!(fresh.standing, Standing::Alone, "the twin is gone");
+    }
+
+    // A held lock file is a twin only when its record names a live daemon that is not this one: a file that a start
+    // of this process holds, or one whose record names no live daemon, is no twin, and the end keeps its files.
+    #[test]
+    fn a_refresh_sees_no_twin_in_a_held_lock_file_with_no_live_record_of_another_daemon() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("lock-no-twin");
+        let state = dir.path().join("nick.state.json");
+        let (lock, path) = daemon_lock_of(dir.path(), &state);
+        let mut fresh = KeepFresh::new(Some(lock), None, None, None);
+        fs::remove_file(&path).expect("the cleaner deletes the lock file");
+        let holder = locked_file(&path);
+        fs::write(&path, b"no record of a daemon\n").expect("a line that is no record");
+
+        fresh.refresh(Instant::now());
+
+        drop(holder);
+        assert_eq!(
+            fresh.standing,
+            Standing::Alone,
+            "a held lock file with no live record of another daemon was taken for a twin"
+        );
+    }
+
+    // A key file that the copy cannot open (another mode, another owner) does not take the place of the copy: a
+    // cleaner that deletes it later leaves the copy to write the key again.
+    #[test]
+    fn a_refresh_keeps_its_copy_of_the_member_key_when_the_file_at_the_path_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("key-unopened");
+        let state = dir.path().join("nick.state.json");
+        let key = state.with_extension("key");
+        private_file(&key, b"the member key");
+        let mut fresh = KeepFresh::new(None, None, Some(&state), None);
+        fs::remove_file(&key).expect("the key file goes");
+        fs::write(&key, b"a file that others can read").expect("a file at the path");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("a mode for others");
+
+        fresh.refresh(Instant::now());
+        fs::remove_file(&key).expect("the cleaner deletes the file");
+        fresh.refresh(Instant::now());
+
+        assert_eq!(
+            fs::read(&key).ok(),
+            Some(b"the member key".to_vec()),
+            "the copy of the member key was lost to a file that it could not open"
+        );
+    }
+
+    // A lock of the member key that cannot be taken again does not let the restore write the key: the files of a key
+    // are written only while this run holds its lock.
+    #[test]
+    fn a_refresh_writes_no_member_key_while_the_lock_of_the_key_cannot_be_taken_again() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.allow_error(
+            "habilis_network::lifecycle",
+            "the lock file of the member key could not be made again",
+        );
+        let dir = TempDir::new("key-lock-fails");
+        let state = dir.path().join("nick.state.json");
+        let key = state.with_extension("key");
+        let key_lock = state.with_extension("key.lock");
+        private_file(&key, b"the member key");
+        let mut fresh = KeepFresh::new(
+            None,
+            // shared as the run shares it with its keys
+            Some(Arc::new(KeyLock::new(locked_file(&key_lock)))),
+            Some(&state),
+            None,
+        );
+        fs::remove_file(&key_lock).expect("the cleaner deletes the lock file");
+        fs::create_dir(&key_lock).expect("a folder where the lock file was");
+        fs::remove_file(&key).expect("the cleaner deletes the key");
+
+        fresh.refresh(Instant::now());
+
+        assert!(
+            !key.exists(),
+            "the restore wrote the member key while it could not take the lock of the key"
+        );
     }
 
     #[test]

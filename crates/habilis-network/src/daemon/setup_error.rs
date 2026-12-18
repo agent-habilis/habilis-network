@@ -61,6 +61,8 @@ pub enum SetupError {
         mesh: MeshId,
         /// The nickname of the live daemon.
         nickname: Nickname,
+        /// The pid of the live daemon, when its lock file names one.
+        pid: Option<u32>,
     },
     /// A cause no caller acts on. The text and the chain are the cause's own.
     Internal(Box<dyn Error + Send + Sync>),
@@ -93,10 +95,18 @@ impl fmt::Display for SetupError {
                 "max connections is {value}: the lowest value is {minimum} (the default is {})",
                 tuning::MAX_CONNECTIONS
             ),
-            Self::DaemonRuns { mesh, nickname } => write!(
-                formatter,
-                "a daemon of {nickname} on mesh {mesh} runs and answers on its control socket: use it, or leave it before a new start"
-            ),
+            Self::DaemonRuns {
+                mesh,
+                nickname,
+                pid,
+            } => {
+                let holder: String =
+                    pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
+                write!(
+                    formatter,
+                    "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder (pid {holder}): use it, or leave it before a new start, or use another nickname"
+                )
+            }
             Self::Internal(error) => fmt::Display::fmt(error.as_ref(), formatter),
         }
     }

@@ -708,6 +708,7 @@ async fn refuse_twin(
         return Err(SetupError::DaemonRuns {
             mesh: id,
             nickname: author.clone(),
+            pid: None,
         });
     }
     Ok(())
@@ -734,7 +735,7 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
     let Some(state) = state else {
         return Ok(identity::Identity::generate());
     };
-    let key_path = state.with_extension("key");
+    let key_path = key_path(state);
     let mut reading = OpenOptions::new();
     reading.read(true);
     match open_trusted_key_file(&key_path, &mut reading) {
@@ -846,7 +847,7 @@ fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Re
     let Some(state) = state else {
         return Ok(1);
     };
-    let run_path = state.with_extension("run");
+    let run_path = run_path(state);
     // The read of the counter and the write of the next one are one step: two starts of one state path
     // would otherwise read one count and publish one run. The lock is on a file of its own, because the
     // counter file is replaced by a rename; it is held until `run_lock` drops at the end of the call.
@@ -898,7 +899,7 @@ fn record_last_run(state: &Path, run: u64) {
     use std::os::unix::fs::FileExt as _;
     let mut writing = OpenOptions::new();
     writing.write(true);
-    let opened = open_trusted_key_file(&state.with_extension("key"), &mut writing);
+    let opened = open_trusted_key_file(&key_path(state), &mut writing);
     let file = match opened {
         Ok(file) => file,
         // No key file, no second record: a state path with no member key keeps the one counter file.
@@ -916,7 +917,7 @@ fn record_last_run(state: &Path, run: u64) {
 /// The last run that the member key file of `state` names, if it names one.
 #[cfg(all(unix, feature = "host"))]
 fn last_recorded_run(state: &Path) -> Option<u64> {
-    last_recorded_run_in(&state.with_extension("key"))
+    last_recorded_run_in(&key_path(state))
 }
 
 /// The last run that the key file at `key_path` names, if it names one.
@@ -963,7 +964,7 @@ fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
     match take_key_lock(&key_lock_path(state))? {
         // shared with every clone of the keys: the lock goes when the last one drops
         LockTry::Taken(lock) => Ok(Some(sync::Arc::new(KeyLock::new(lock)))),
-        LockTry::Held(lock) => Err(key_held_error(state, &lock)),
+        LockTry::Held { holder } => Err(key_held_error(state, holder)),
     }
 }
 
@@ -985,12 +986,12 @@ fn record_key_holder(lock: &mut File) -> Result<()> {
     Ok(())
 }
 
-/// The pid of the process that holds the key lock `lock`, or `unknown`. It is read from the checked handle of
+/// The pid of the live process that holds the key lock `lock`, if the lock file names one. It is read from the checked handle of
 /// the lock file, so no second open goes round the checks of [`open_lock`]. The file keeps the line of an
 /// earlier holder until the next holder writes its own, so the pid counts only when a process with that pid
 /// runs with the recorded start.
 #[cfg(all(unix, feature = "host"))]
-fn key_holder_pid(lock: &File) -> String {
+fn key_holder(lock: &File, _lock_path: &Path) -> Option<u32> {
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
     use std::os::unix::fs::FileExt as _;
@@ -1002,13 +1003,11 @@ fn key_holder_pid(lock: &File) -> String {
     let recorded_pid: Option<u32> = fields.next().and_then(|field| field.parse().ok());
     let recorded_start: Option<u64> = fields.next().and_then(|field| field.parse().ok());
     let (Some(holder), Some(start)) = (recorded_pid, recorded_start) else {
-        return "unknown".to_owned();
+        return None;
     };
     match process::start_of(holder) {
-        ProcessStart::Live(running) if running == start => holder.to_string(),
-        ProcessStart::Live(_) | ProcessStart::Gone | ProcessStart::Unknown(_) => {
-            "unknown".to_owned()
-        }
+        ProcessStart::Live(running) if running == start => Some(holder),
+        ProcessStart::Live(_) | ProcessStart::Gone | ProcessStart::Unknown(_) => None,
     }
 }
 
@@ -1095,10 +1094,28 @@ fn refuse_foreign_lock_file(lock: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The lock file of the member key of `state`.
+/// The lock of the member key of the state file `state`.
 #[cfg(all(unix, feature = "host"))]
-fn key_lock_path(state: &Path) -> PathBuf {
+pub(crate) fn key_lock_path(state: &Path) -> PathBuf {
     state.with_extension("key.lock")
+}
+
+/// The member key of the state file `state`: the seed, the start of the owner and the last run.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn key_path(state: &Path) -> PathBuf {
+    state.with_extension("key")
+}
+
+/// The run counter of the state file `state`.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn run_path(state: &Path) -> PathBuf {
+    state.with_extension("run")
+}
+
+/// The lock of the run counter of the state file `state`, held for the one step that allocates a run.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn run_lock_path(state: &Path) -> PathBuf {
+    state.with_extension("run.lock")
 }
 
 /// Open the lock file at `lock_path`, mode 0600.
@@ -1183,41 +1200,50 @@ pub(crate) fn hold_daemon_lock(
     };
     match take_daemon_lock(&claim)? {
         LockTry::Taken(file) => Ok(Some(DaemonLock::new(file, claim))),
-        LockTry::Held(_) => {
-            // The first start takes the lock before it writes its record, so for a moment the file holds the
-            // record of an earlier daemon: a pid that does not run now is not the holder, and the system may have
-            // given it to another process.
-            let written: Option<DaemonRecord> =
-                registry::read_record(&claim.lock_path).ok().flatten();
-            let holder: Option<DaemonRecord> =
-                written.filter(|line| matches!(line.state(), registry::DaemonState::Live));
-            let holder_pid: String =
-                holder.map_or_else(|| "unknown".to_owned(), |line| line.pid.to_string());
-            anyhow::bail!(
-                "another daemon already runs as {author} on mesh {mesh} in this runtime folder (pid {holder_pid}): use another nickname"
-            );
-        }
+        LockTry::Held { holder } => Err(anyhow::Error::from(SetupError::DaemonRuns {
+            mesh: mesh.clone(),
+            nickname: author.clone(),
+            pid: holder,
+        })),
     }
 }
 
-/// One try at a lock file: the file is the lock when it is taken, and the file of another holder when it is held.
+/// The pid of the live daemon that the record in the lock file at `lock_path` names. The first start takes the lock
+/// before it writes its record, so for a moment the file holds the record of an earlier daemon: a pid that does not
+/// run now with the recorded start is not the holder, and the system may have given it to another process.
+#[cfg(all(unix, feature = "host"))]
+fn daemon_holder(_lock: &File, lock_path: &Path) -> Option<u32> {
+    use super::registry::{self, DaemonRecord};
+    let written: Option<DaemonRecord> = registry::read_record(lock_path).ok().flatten();
+    let holder: Option<DaemonRecord> =
+        written.filter(|line| matches!(line.state(), registry::DaemonState::Live));
+    holder.map(|line| line.pid)
+}
+
+/// One try at a lock file.
 #[cfg(all(unix, feature = "host"))]
 #[derive(Debug)]
 pub(crate) enum LockTry {
     /// This process holds the lock of the file.
     Taken(File),
-    /// Another holder has the lock of the file.
-    Held(File),
+    /// Another open of the file holds the lock.
+    Held {
+        /// The pid of the live process that the file names as its holder, if it names one.
+        holder: Option<u32>,
+    },
 }
 
-/// Open the lock file at `lock_path` (made when it is missing) and try its lock once.
+/// Open the lock file at `lock_path` (made when it is missing) and try its lock once. `holder` reads the pid of the
+/// live holder from a lock file that is held.
 #[cfg(all(unix, feature = "host"))]
-fn try_lock_file(lock_path: &Path) -> Result<LockTry> {
+fn try_lock_file(lock_path: &Path, holder: fn(&File, &Path) -> Option<u32>) -> Result<LockTry> {
     let file = open_lock(lock_path)?;
     if try_lock(&file, lock_path)? {
         Ok(LockTry::Taken(file))
     } else {
-        Ok(LockTry::Held(file))
+        Ok(LockTry::Held {
+            holder: holder(&file, lock_path),
+        })
     }
 }
 
@@ -1231,7 +1257,7 @@ pub(crate) fn take_daemon_lock(claim: &super::daemon_lock::DaemonClaim) -> Resul
     use crate::util;
     use std::io::Write as _;
     util::ensure_parent_private(Some(&claim.base), &claim.lock_path)?;
-    let taken = try_lock_file(&claim.lock_path)?;
+    let taken = try_lock_file(&claim.lock_path, daemon_holder)?;
     if let LockTry::Taken(file) = &taken {
         // One truncate and one write under the lock.
         let mut record_file = file;
@@ -1247,7 +1273,7 @@ pub(crate) fn take_daemon_lock(claim: &super::daemon_lock::DaemonClaim) -> Resul
 /// The lock file cannot be used, or the line of the holder cannot be written.
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn take_key_lock(lock_path: &Path) -> Result<LockTry> {
-    let mut taken = try_lock_file(lock_path)?;
+    let mut taken = try_lock_file(lock_path, key_holder)?;
     if let LockTry::Taken(file) = &mut taken {
         record_key_holder(file)?;
     }
@@ -1264,11 +1290,12 @@ compile_error!(
 
 /// The error of a start that finds the member key held.
 #[cfg(all(unix, feature = "host"))]
-fn key_held_error(state: &Path, lock: &File) -> anyhow::Error {
+fn key_held_error(state: &Path, holder: Option<u32>) -> anyhow::Error {
+    let holder_pid: String = holder.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
     anyhow::anyhow!(
         "another daemon still runs on this state file and holds the member key {} (pid {}): wait for it to exit and retry, or use another nickname or --state-file",
-        state.with_extension("key").display(),
-        key_holder_pid(lock)
+        key_path(state).display(),
+        holder_pid
     )
 }
 
@@ -1321,7 +1348,7 @@ fn lock_run_counter_within(
     use std::fs::{self, TryLockError};
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::thread;
-    let lock_path = state.with_extension("run.lock");
+    let lock_path = run_lock_path(state);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false).mode(0o600);
     options.custom_flags(no_link_flags());
@@ -1329,7 +1356,7 @@ fn lock_run_counter_within(
     refuse_foreign_lock_file(&lock, &lock_path)?;
     // When the counter file was written last: a holder that lets go writes it, so a change is a start that made
     // progress, and the wait for it starts again.
-    let run_path = state.with_extension("run");
+    let run_path = run_path(state);
     // `symlink_metadata`: no link is followed. A link at the counter path moves only when it is replaced, and
     // another user cannot make progress by touching the file that the link points to.
     let moved = || {
@@ -1385,7 +1412,7 @@ fn write_run(state: &Path, run: u64) -> Result<()> {
     use std::fs::{self, File, OpenOptions};
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let run_path = state.with_extension("run");
+    let run_path = run_path(state);
     // A crash after the write and before the rename leaves the old counter, never a cut short one.
     let tmp_path = state.with_extension("run.tmp");
     let mut options = OpenOptions::new();
@@ -1474,7 +1501,7 @@ pub(crate) fn bind_to_owner(
     let (Some(state), Some(member)) = (state, keys.member.as_ref()) else {
         return keys;
     };
-    let key_path = state.with_extension("key");
+    let key_path = key_path(state);
     // The read takes the seed as well as the owner start, so the buffer wipes itself.
     let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(fs::read(&key_path).unwrap_or_default());
     let tail = bytes
@@ -1508,7 +1535,7 @@ pub(crate) fn bind_to_owner(
 #[cfg(all(unix, feature = "host"))]
 fn replace_member(keys: RunKeys, state: &Path, owner_start: u64) -> RunKeys {
     let member = identity::Identity::generate();
-    let key_path = state.with_extension("key");
+    let key_path = key_path(state);
     let seed = member.seed();
     let key_written = write_key_file(&key_path, seed.as_slice(), owner_start);
     let written = key_written.and_then(|()| write_run(state, 1));
@@ -2395,6 +2422,36 @@ mod tests {
         assert!(
             message.contains(&format!("pid {pid}")),
             "the error names the live holder: {message}"
+        );
+    }
+
+    /// A start that meets the held lock of a live daemon is refused with the same typed error as a start that meets
+    /// its socket: both say that a daemon of the nickname runs on the mesh in this runtime folder.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_meets_a_held_daemon_lock_is_refused_as_a_running_daemon() {
+        use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-held-daemon-runs");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([5u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("swift-cedar").expect("a nickname");
+        let held = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+            .expect("the first start takes the lock");
+
+        let error = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+            .expect_err("a held lock refuses the second start");
+
+        drop(held);
+        let refusal: Option<&super::SetupError> = error.downcast_ref();
+        assert!(
+            matches!(
+                refusal,
+                Some(super::SetupError::DaemonRuns { pid: Some(pid), .. }) if *pid == process::id()
+            ),
+            "a held lock is not refused as a running daemon that names its pid: {error:?}"
         );
     }
 
@@ -4983,10 +5040,26 @@ mod tests {
         });
     }
 
-    // The runtime folder keys the chunk folder, the control socket and the tracing log by mesh and
-    // nickname, so one runtime base holds one live daemon for each pair. A second start with
-    // another state file passes the lock of its state file, and it must not clear the chunk folder
-    // of the first.
+    /// The record line of a daemon that the live process `pid` stands for.
+    #[cfg(all(unix, feature = "host"))]
+    fn twin_record_line(pid: u32, base: &Path) -> String {
+        use crate::daemon::registry::DaemonRecord;
+        use crate::protocol::MeshId;
+        use crate::util::process as system;
+        use crate::util::process_start::ProcessStart;
+        let ProcessStart::Live(start) = system::start_of(pid) else {
+            panic!("the start of pid {pid} could not be read");
+        };
+        let record = DaemonRecord::new(
+            pid,
+            start,
+            MeshId::from("abcdefghijkmnpqr"),
+            Nickname::from("twin"),
+            base.join("twin.json"),
+        );
+        record.to_line().expect("a record line")
+    }
+
     // A cleaner deleted the lock file of a live daemon, and a twin start holds a new lock file at its path. The twin
     // bound the control socket at the same path and uses the same chunk folder, so the end of the first daemon must
     // leave them.
@@ -5032,12 +5105,20 @@ mod tests {
                 time::sleep(Duration::from_millis(20)).await;
             }
             fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
             let twin_lock = fs::File::create(&lock).expect("the twin makes a new lock file");
             twin_lock
                 .try_lock()
                 .expect("the twin holds the new lock file");
+            let twin_record = twin_record_line(twin_process.id(), &runtime_base);
+            fs::write(&lock, twin_record).expect("the twin writes its record");
 
             node.leave().await.expect("the first node leaves");
+            drop(twin_process.kill());
+            drop(twin_process.wait());
 
             assert!(
                 folder.exists(),
@@ -5046,6 +5127,10 @@ mod tests {
         });
     }
 
+    // The runtime folder keys the chunk folder, the control socket and the tracing log by mesh and
+    // nickname, so one runtime base holds one live daemon for each pair. A second start with
+    // another state file passes the lock of its state file, and it must not clear the chunk folder
+    // of the first.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_second_start_of_the_same_nickname_on_the_mesh_leaves_the_chunk_folder_of_the_first() {
