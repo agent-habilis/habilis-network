@@ -19,8 +19,6 @@ mod dedup_key;
 pub mod digest;
 pub mod directory;
 mod identifier;
-/// Integers that a `JavaScript` number holds exactly: the bound, and the `serde` helpers that keep a JSON integer under it.
-pub use habilis_network_util::js_int;
 mod newtype;
 mod topic_id;
 use topic_id as topic;
@@ -30,6 +28,9 @@ pub mod identity;
 /// the engine because `InviteTicket` is part of the join vocabulary a
 /// consumer speaks, and `resolver::JoinTarget` is defined in terms of it.
 pub mod invite;
+/// Integers that a JS number holds exactly: the bound, and the `serde` helpers that keep a JSON integer under it. It lives in the util crate, which the
+/// transport crates reach without the protocol.
+pub use habilis_network_util::js_int;
 pub mod meshes;
 pub mod messages;
 /// Nicknames: display labels for members. A nickname is not an identity.
