@@ -110,7 +110,7 @@ fn a_key_field_holds_the_digits_and_a_nul() {
     for slot in 0..hex.len() {
         assert_eq!(field[slot] as u8, hex[slot], "a digit is where it was put");
     }
-    kani::cover!(hex[0] == b'f', "an ordinary key");
+    kani::cover!(hex[0] != hex[1], "a key whose digits differ");
 }
 
 /// A buffer is accepted as a slice exactly when it is not NULL with bytes in it and its length is no

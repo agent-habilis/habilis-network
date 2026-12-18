@@ -205,7 +205,8 @@ unsafe fn copy_out(text: &str, buffer: *mut c_char, cap: usize) -> c_long {
 /// overflowing the caller's fixed array. The cut is the longest prefix of whole characters that
 /// leaves room for the NUL, so the field is always valid UTF-8.
 fn write_nick<const CAP: usize>(field: &mut [c_char; CAP], nick: &str) {
-    let take = text_prefix_len(nick, CAP - 1);
+    const { assert!(CAP > 0, "a field holds at least the NUL") };
+    let take = nick.floor_char_boundary(CAP - 1);
     let destination: *mut u8 = field.as_mut_ptr().cast();
     // SAFETY: `take < CAP` elements are written into an array of that size,
     // from a distinct Rust-owned allocation.
@@ -213,16 +214,6 @@ fn write_nick<const CAP: usize>(field: &mut [c_char; CAP], nick: &str) {
         ptr::copy_nonoverlapping(nick.as_ptr(), destination, take);
     }
     field[take] = 0;
-}
-
-/// The length in bytes of the longest prefix of `text` that is at most `most` bytes and ends between
-/// two characters.
-fn text_prefix_len(text: &str, most: usize) -> usize {
-    let mut take = text.len().min(most);
-    while !text.is_char_boundary(take) {
-        take -= 1;
-    }
-    take
 }
 
 /// Why `len` bytes at `buffer` cannot be read or written as one Rust slice, or `None` when they can:
