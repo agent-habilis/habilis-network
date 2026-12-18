@@ -854,4 +854,59 @@ mod tests {
             "a far faster path moves the selection"
         );
     }
+
+    /// Of paths with the same RTT the first is kept, and a faster one later takes over.
+    #[test]
+    fn the_first_of_equal_rtts_is_the_lowest_and_a_faster_later_one_wins() {
+        let ms = Duration::from_millis;
+        let equal = [(1_u8, Some(ms(10))), (2, Some(ms(10)))];
+        assert_eq!(
+            super::lowest_measured(equal.into_iter()),
+            Some(1),
+            "the first of two equal RTTs is the lowest"
+        );
+        let faster_later = [(1_u8, Some(ms(10))), (2, Some(ms(9)))];
+        assert_eq!(
+            super::lowest_measured(faster_later.into_iter()),
+            Some(2),
+            "a later path with a lower RTT is the lowest"
+        );
+        let unmeasured = [(1_u8, None), (2, None)];
+        assert_eq!(
+            super::lowest_measured(unmeasured.into_iter()),
+            Some(1),
+            "with no measure the first path is kept"
+        );
+    }
+
+    /// A path stays against one that is faster by less than the switching minimum, and goes against one that is faster by exactly it.
+    #[test]
+    fn a_path_goes_at_exactly_the_switching_minimum_and_stays_below_it() {
+        let kept = Duration::from_millis(50);
+        let min = super::RTT_SWITCHING_MIN;
+        let just_inside = kept.saturating_sub(min) + Duration::from_millis(1);
+        assert!(stays_at(kept, just_inside), "a gap below the minimum stays");
+        assert!(
+            !stays_at(kept, kept.saturating_sub(min)),
+            "a gap of exactly the minimum goes"
+        );
+    }
+
+    /// Without the test hooks nothing is blocked, for any rung and any path.
+    #[cfg(not(feature = "test-hooks"))]
+    #[test]
+    fn without_the_test_hooks_nothing_is_blocked() {
+        let local = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let remote = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        for rung in super::Rung::LADDER {
+            assert!(
+                !super::is_blocked(local, rung, None),
+                "{rung:?} is blocked with no hook"
+            );
+            assert!(
+                !super::is_blocked_to(local, rung, None, Some(remote)),
+                "{rung:?} to a remote is blocked with no hook"
+            );
+        }
+    }
 }
