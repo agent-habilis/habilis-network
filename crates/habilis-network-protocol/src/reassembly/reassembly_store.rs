@@ -112,15 +112,13 @@ impl ReassemblyStore {
         let key: GroupKey = (shard_msg.key(), shard.group.clone());
         let charge = slot_charge(shard_msg.body.as_str().len());
 
-        let facts = self.groups.get(&key).map(|group| GroupFacts {
+        let held = self.groups.get(&key);
+        let facts = held.map(|group| GroupFacts {
             total: group.total,
             kind: &group.kind,
             bytes: group.bytes,
         });
-        let slot_filled = self
-            .groups
-            .get(&key)
-            .is_some_and(|group| group.slots.has(shard.index));
+        let slot_filled = held.is_some_and(|group| group.slots.has(shard.index));
         let incoming = ShardFacts {
             total: shard.total,
             kind: &shard_msg.kind,
