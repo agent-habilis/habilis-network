@@ -71,7 +71,7 @@ pub use chunk_hash::{ChunkHash, Root, chunk_hash};
 pub use chunk_map::{ChunkMap, ChunkMapBuilder, chunk_count};
 pub use chunk_store::{ChunkSource, ChunkStore};
 pub use coverage::{Coverage, FileId};
-pub use marking::Marking;
+pub use marking::{Live, Marking};
 
 mod chunk_error;
 

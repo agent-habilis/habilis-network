@@ -12,14 +12,16 @@
 //! one at all, and a caller that needs `Send` gets it from the backend. Every
 //! lock below is taken and released without an await in between.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::iter::Enumerate;
 use std::sync::Mutex;
 use std::{future, slice};
 
 use crate::ChunkError;
 
-use crate::{ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Root, chunk_hash};
+use crate::{
+    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, Root, chunk_hash,
+};
 
 /// Poisoning is a panic in another thread, not a condition worth modelling
 /// separately at every call site.
@@ -168,7 +170,7 @@ impl InMemoryStore {
         Ok(())
     }
 
-    fn sweep_except_now(&self, live: &HashSet<ChunkHash>) -> Result<u64, ChunkError> {
+    fn sweep_except_now(&self, live: &Live) -> Result<u64, ChunkError> {
         let mut chunks = self
             .chunks
             .lock()
@@ -229,10 +231,7 @@ impl ChunkStore for InMemoryStore {
         future::ready(self.set_bind_now(file, root))
     }
 
-    fn sweep_except(
-        &self,
-        live: &HashSet<ChunkHash>,
-    ) -> impl Future<Output = Result<u64, ChunkError>> {
+    fn sweep_except(&self, live: &Live) -> impl Future<Output = Result<u64, ChunkError>> {
         future::ready(self.sweep_except_now(live))
     }
 

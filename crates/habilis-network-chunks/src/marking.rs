@@ -40,7 +40,31 @@ use crate::{ChunkError, ChunkHash, ChunkStore, Root};
 #[must_use = "a pass that is not swept reclaims nothing"]
 pub struct Marking<'store, Store> {
     store: &'store Store,
-    live: HashSet<ChunkHash>,
+    live: Live,
+}
+
+/// The chunks that a pass marked, which a sweep keeps. Only a [`Marking`] builds one, so a store cannot be swept
+/// with a set that no pass made: `sweep_except(&HashSet::new())`, which would delete every chunk, does not compile.
+///
+/// # Examples
+///
+/// The set has no constructor outside the crate.
+///
+/// ```compile_fail
+/// use habilis_network_chunks::Live;
+///
+/// let none = Live::default();
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Live(HashSet<ChunkHash>);
+
+impl Live {
+    /// Whether the pass marked `hash`.
+    #[must_use]
+    pub fn contains(&self, hash: &ChunkHash) -> bool {
+        self.0.contains(hash)
+    }
 }
 
 impl<'store, Store: ChunkStore> Marking<'store, Store> {
@@ -48,7 +72,7 @@ impl<'store, Store: ChunkStore> Marking<'store, Store> {
     pub(crate) fn new(store: &'store Store) -> Self {
         Self {
             store,
-            live: HashSet::new(),
+            live: Live(HashSet::new()),
         }
     }
 
@@ -68,7 +92,7 @@ impl<'store, Store: ChunkStore> Marking<'store, Store> {
                     .to_owned(),
             )
         })?;
-        self.live.extend(map.leaves().iter().copied());
+        self.live.0.extend(map.leaves().iter().copied());
         Ok(())
     }
 

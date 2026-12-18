@@ -1,6 +1,6 @@
 //! [`DiskStore`]: the backend that owns its chunks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::iter::Enumerate;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -10,7 +10,9 @@ use crate::ChunkError;
 use crate::binds_codec::{bind_line, parse_bind_line};
 use crate::row_codec::{decode_map, encode_map};
 
-use crate::{ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Root, chunk_hash};
+use crate::{
+    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, Root, chunk_hash,
+};
 
 use std::error;
 use std::io::ErrorKind;
@@ -245,7 +247,7 @@ impl DiskStore {
         self.flush_binds(&snapshot)
     }
 
-    fn sweep_except_now(&self, live: &HashSet<ChunkHash>) -> u64 {
+    fn sweep_except_now(&self, live: &Live) -> u64 {
         let mut dropped = 0u64;
         for hash in self.stored_chunks() {
             if live.contains(&hash) {
@@ -306,10 +308,7 @@ impl ChunkStore for DiskStore {
         future::ready(self.set_bind_now(file, root))
     }
 
-    fn sweep_except(
-        &self,
-        live: &HashSet<ChunkHash>,
-    ) -> impl Future<Output = Result<u64, ChunkError>> {
+    fn sweep_except(&self, live: &Live) -> impl Future<Output = Result<u64, ChunkError>> {
         future::ready(Ok(self.sweep_except_now(live)))
     }
 

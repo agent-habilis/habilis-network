@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, SeekFrom};
 use std::iter::Enumerate;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::{fs, future, slice};
 
 use super::disk_store::store;
@@ -47,7 +47,8 @@ struct Borrowed {
 /// ```
 #[derive(Debug, Default)]
 pub struct DiskOrigin {
-    files: Mutex<HashMap<Root, Borrowed>>,
+    // a read takes the row of a file out of the table to use it without the lock, and the row holds the whole chunk map
+    files: Mutex<HashMap<Root, Arc<Borrowed>>>,
     /// The reverse index that lets a bare `hash` find bytes it does not own.
     ///
     /// Load-bearing, and the reason this is not an ordinary content-addressed
@@ -130,11 +131,12 @@ impl DiskOrigin {
             .map_err(|_| ChunkError::Poisoned("file"))?
             .insert(
                 root,
-                Borrowed {
+                // the table and each read in flight hold the row
+                Arc::new(Borrowed {
                     path,
                     file: file.clone(),
                     map,
-                },
+                }),
             );
         self.binds
             .lock()
@@ -185,13 +187,14 @@ impl DiskOrigin {
             && (borrowed.file.mtime == 0 || mtime == borrowed.file.mtime)
     }
 
-    fn borrowed(&self, root: Root) -> Result<Option<Borrowed>, ChunkError> {
+    // the row is shared with the table, so a read does not copy the chunk map
+    fn borrowed(&self, root: Root) -> Result<Option<Arc<Borrowed>>, ChunkError> {
         Ok(self
             .files
             .lock()
             .map_err(|_| ChunkError::Poisoned("file"))?
             .get(&root)
-            .cloned())
+            .map(Arc::clone))
     }
 }
 
@@ -246,7 +249,7 @@ impl DiskOrigin {
     }
 
     fn map_now(&self, root: Root) -> Result<Option<ChunkMap>, ChunkError> {
-        Ok(self.borrowed(root)?.map(|borrowed| borrowed.map))
+        Ok(self.borrowed(root)?.map(|borrowed| borrowed.map.clone()))
     }
 
     fn coverage_now(&self, root: Root) -> Result<Coverage, ChunkError> {

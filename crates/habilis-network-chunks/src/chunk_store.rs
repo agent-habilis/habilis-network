@@ -1,7 +1,6 @@
-use std::collections::HashSet;
 use std::future::Future;
 
-use crate::{ChunkError, ChunkHash, ChunkMap, Coverage, FileId, Marking, Root};
+use crate::{ChunkError, ChunkHash, ChunkMap, Coverage, FileId, Live, Marking, Root};
 
 /// The read half: everything needed to *answer* for chunks.
 ///
@@ -170,10 +169,7 @@ pub trait ChunkStore: ChunkSource {
     ///
     /// # Errors
     /// Whatever the backend raises while it deletes.
-    fn sweep_except(
-        &self,
-        live: &HashSet<ChunkHash>,
-    ) -> impl Future<Output = Result<u64, ChunkError>>;
+    fn sweep_except(&self, live: &Live) -> impl Future<Output = Result<u64, ChunkError>>;
 
     /// Drop specific chunks, keeping everything else.
     ///

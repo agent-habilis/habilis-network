@@ -37,7 +37,9 @@ use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{IdbDatabase, IdbFactory, IdbRequest, IdbTransaction, IdbTransactionMode};
 
-use crate::{ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Root, chunk_hash};
+use crate::{
+    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, Root, chunk_hash,
+};
 use js_sys::{Reflect, Reflect as jssys_Reflect};
 
 /// Object store holding one record per chunk, keyed by its address.
@@ -583,7 +585,7 @@ impl ChunkStore for IdbStore {
         self.write(META, BINDS_KEY, text.as_bytes()).await
     }
 
-    async fn sweep_except(&self, live: &HashSet<ChunkHash>) -> Result<u64, ChunkError> {
+    async fn sweep_except(&self, live: &Live) -> Result<u64, ChunkError> {
         let stored = self.stored_addresses().await?;
         let kept = stored.into_iter().filter(|hash| !live.contains(hash));
         let doomed: Vec<String> = kept.map(|hash| hash.to_hex()).collect();
