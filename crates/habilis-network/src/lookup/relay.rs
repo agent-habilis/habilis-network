@@ -31,11 +31,11 @@ use std::time::Duration;
 use futures_util::future as future_util;
 use futures_util::stream::FuturesUnordered;
 use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
-use iroh::endpoint::{RelayStatus, presets};
+use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
-pub(crate) use client_identity::with_identity;
+pub(crate) use client_identity::endpoint_builder;
 pub use client_identity::{ClientIdentity, set_client_identity};
 pub use default_rung::DefaultRung;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
@@ -914,7 +914,7 @@ async fn relay_rung_reachable(
     if stop.as_ref().is_some_and(is_stopped) {
         return false;
     }
-    let Ok(endpoint) = Endpoint::builder(presets::Minimal)
+    let Ok(endpoint) = endpoint_builder()
         .relay_mode(probe_relay_mode(rung))
         .bind()
         .await

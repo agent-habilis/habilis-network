@@ -2,8 +2,8 @@
 
 use std::sync::OnceLock;
 
-use iroh::RelayUrl;
-use iroh::endpoint::Builder;
+use iroh::endpoint::{Builder, presets};
+use iroh::{Endpoint, RelayUrl};
 pub use iroh_relay::ClientIdentity;
 
 /// The domain of the relays that carry our identity. A host matches when it is this domain or a
@@ -44,15 +44,18 @@ fn identity_for(url: &RelayUrl) -> Option<ClientIdentity> {
     identity().filter(|_| is_our_relay(url))
 }
 
-/// `builder` that sends the identity of the process to each relay of ours it connects to, mapped
-/// or not. A dial to a relay that the address of a peer names but the relay map does not hold goes
-/// through the same rule as a relay of the map.
-pub(crate) fn with_identity(builder: Builder) -> Builder {
-    builder.relay_client_identity_fn(identity_for)
+/// The endpoint builder of the engine: the `Minimal` preset, and the identity of the process on
+/// each relay of ours that the endpoint connects to, mapped or not. A dial to a relay that the
+/// address of a peer names but the relay map does not hold goes through the same rule as a relay of
+/// the map. Every endpoint of the engine that can reach a relay starts from this builder, so a
+/// new one cannot forget the identity.
+pub(crate) fn endpoint_builder() -> Builder {
+    Endpoint::builder(presets::Minimal).relay_client_identity_fn(identity_for)
 }
 
-/// Whether the host of `url` is `agent-habilis.com` or one of its subdomains. A trailing dot and
-/// the case of the host do not matter.
+/// Whether `url` is an `https` URL whose host is `agent-habilis.com` or one of its subdomains. A
+/// trailing dot and the case of the host do not matter. An `http` URL never counts: the header
+/// would cross the network in clear text.
 pub(super) fn is_our_relay(url: &RelayUrl) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -62,10 +65,11 @@ pub(super) fn is_our_relay(url: &RelayUrl) -> bool {
         return true;
     }
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == OUR_RELAY_DOMAIN
+    let in_our_domain = host == OUR_RELAY_DOMAIN
         || host
             .strip_suffix(OUR_RELAY_DOMAIN)
-            .is_some_and(|rest| rest.ends_with('.'))
+            .is_some_and(|rest| rest.ends_with('.'));
+    url.scheme() == "https" && in_our_domain
 }
 
 #[cfg(not(test))]
@@ -149,7 +153,9 @@ mod tests {
     };
 
     use super::{ClientIdentity, test_override};
-    use crate::lookup::relay::{RENDEZVOUS_RELAY_LADDER_URLS, move_relay_in_place, one_rung_mode};
+    use crate::lookup::relay::{
+        RENDEZVOUS_RELAY_LADDER_URLS, move_relay_in_place, one_rung_mode, relay_rung_reachable,
+    };
 
     fn identity() -> ClientIdentity {
         ClientIdentity::new("agent-gossip", "0.21.0").expect("a valid identity")
@@ -159,7 +165,7 @@ mod tests {
         raw.parse().expect("a literal relay URL parses")
     }
 
-    /// **Only the hosts under `agent-habilis.com` are ours.**
+    /// **Only the `https` hosts under `agent-habilis.com` are ours.**
     #[test]
     fn the_allowlist_takes_our_hosts_and_nothing_else() {
         let ours = [
@@ -181,6 +187,8 @@ mod tests {
             "https://relay.habilis.network/",
             "https://example.com/",
             "http://127.0.0.1:3340/",
+            "http://nyc-relay1.agent-habilis.com/",
+            "http://agent-habilis.com:3340/",
         ];
         for raw in theirs {
             assert!(!super::is_our_relay(&url(raw)), "{raw} is not ours");
@@ -277,11 +285,11 @@ mod tests {
         ::habilis_network_test_tracing::run(guard, async {
             let (first, _first_server, first_recorder) = recording_relay().await;
             let (second, _second_server, second_recorder) = recording_relay().await;
-            let one_builder: Builder = super::with_identity(Endpoint::builder(presets::Minimal))
-                .relay_mode(one_rung_mode(Some(&first)));
+            let one_builder: Builder =
+                super::endpoint_builder().relay_mode(one_rung_mode(Some(&first)));
             let one = online(one_builder).await;
-            let other_builder: Builder = super::with_identity(Endpoint::builder(presets::Minimal))
-                .relay_mode(one_rung_mode(Some(&first)));
+            let other_builder: Builder =
+                super::endpoint_builder().relay_mode(one_rung_mode(Some(&first)));
             let other = online(other_builder).await;
             move_relay_in_place(&one, &first, &second).await;
             time::timeout(Duration::from_secs(15), async {
@@ -314,8 +322,8 @@ mod tests {
         let _unset = test_override::set(None);
         ::habilis_network_test_tracing::run(guard, async {
             let (relay, _server, recorder) = recording_relay().await;
-            let builder: Builder = super::with_identity(Endpoint::builder(presets::Minimal))
-                .relay_mode(one_rung_mode(Some(&relay)));
+            let builder: Builder =
+                super::endpoint_builder().relay_mode(one_rung_mode(Some(&relay)));
             let endpoint = online(builder).await;
             let agents = recorder.agents();
             assert!(!agents.is_empty(), "the relay saw a connect");
@@ -342,8 +350,8 @@ mod tests {
             .relay_mode(one_rung_mode(Some(&relay_a)))
             .alpns(vec![ALPN.to_vec()]);
         let producer = online(producer_builder).await;
-        let consumer_builder: Builder = super::with_identity(Endpoint::builder(presets::Minimal))
-            .relay_mode(one_rung_mode(Some(&relay_b)));
+        let consumer_builder: Builder =
+            super::endpoint_builder().relay_mode(one_rung_mode(Some(&relay_b)));
         let consumer = online(consumer_builder).await;
         let accepting = producer.clone();
         let accept = task::spawn(async move {
@@ -396,6 +404,27 @@ mod tests {
             assert!(
                 !agents.iter().any(carries_identity),
                 "no connect carries the identity: {agents:?}"
+            );
+        });
+    }
+
+    /// **A probe of a rung connects with the identity.**
+    ///
+    /// The walk of the ladder and the watch of the return probe each rung from a throwaway
+    /// endpoint, and the relay counts each of them as a client.
+    #[test]
+    fn a_probe_of_a_rung_connects_with_the_identity() {
+        let guard = ::habilis_network_test_tracing::init();
+        let _set = test_override::set(Some(identity()));
+        ::habilis_network_test_tracing::run(guard, async {
+            let (relay, _server, recorder) = recording_relay().await;
+            let reachable = relay_rung_reachable(&relay, Duration::from_secs(15), None).await;
+            assert!(reachable, "the probe reaches the relay");
+            let expected = Some("agent-gossip/0.21.0".to_owned());
+            let agents = recorder.agents();
+            assert!(
+                agents.contains(&expected),
+                "the probe of the rung carried the identity: {agents:?}"
             );
         });
     }
