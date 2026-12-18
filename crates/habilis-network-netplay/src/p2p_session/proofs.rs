@@ -72,7 +72,9 @@ fn the_frames_due_for_a_checksum_are_every_multiple_past_the_last_handled() {
     let published: i32 = kani::any_where(|frame: &i32| *frame >= -1 && *frame < 20);
     let every: i32 = kani::any_where(|every: &i32| *every >= 3 && *every <= 4);
 
-    let due = p2p_session::checksums_due(Frame::new(confirmed), Frame::new(published), every);
+    // A ring of four frames, so that the clamp to the ring is reached by a domain of twenty frames: removing it goes red.
+    let ring = 4usize;
+    let due = p2p_session::checksums_due(Frame::new(confirmed), Frame::new(published), every, ring);
 
     let mut previous: Option<i32> = None;
     for frame in &due {
@@ -85,6 +87,10 @@ fn the_frames_due_for_a_checksum_are_every_multiple_past_the_last_handled() {
             "and is a confirmed frame"
         );
         assert!(frame.get() > published, "and is past what was handled");
+        assert!(
+            i64::from(frame.get()) > i64::from(confirmed) - i64::try_from(ring).expect("small"),
+            "and is within the last ring of frames"
+        );
         if let Some(before) = previous {
             assert_eq!(
                 frame.get(),
@@ -101,14 +107,18 @@ fn the_frames_due_for_a_checksum_are_every_multiple_past_the_last_handled() {
         );
     } else if confirmed >= 0 {
         assert!(
-            confirmed - confirmed % every <= published,
-            "nothing is due only when the highest multiple was handled already"
+            confirmed - confirmed % every <= published
+                || i64::from(confirmed - confirmed % every)
+                    <= i64::from(confirmed) - i64::try_from(ring).expect("small"),
+            "nothing is due only when the highest multiple was handled already, or has left the ring"
         );
     }
     if let Some(first) = due.first() {
+        let after =
+            i64::from(published).max(i64::from(confirmed) - i64::try_from(ring).expect("small"));
         assert!(
-            first.get() - every <= published,
-            "the first is the first multiple past what was handled"
+            i64::from(first.get()) - i64::from(every) <= after,
+            "the first is the first multiple past what was handled and the ring"
         );
     }
     kani::cover!(due.len() >= 2, "a call that passes two multiples");
