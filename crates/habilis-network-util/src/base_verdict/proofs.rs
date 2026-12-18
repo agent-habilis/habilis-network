@@ -1,7 +1,7 @@
 //! Kani proofs of the verdict on a runtime base.
 
 use crate::base_verdict::{
-    BaseVerdict, CLIENT_FORBIDDEN_MODE, DAEMON_FORBIDDEN_MODE, base_verdict,
+    BaseVerdict, CLIENT_FORBIDDEN_MODE, Caller, DAEMON_FORBIDDEN_MODE, Inode, base_verdict,
 };
 
 /// For every inode and either caller: a base that is private has no forbidden bit, is a directory and is the user's, and the
@@ -15,7 +15,12 @@ fn a_private_base_is_a_directory_of_the_user_with_no_forbidden_bit() {
     let mode: u32 = kani::any();
     let forbidden: u32 = kani::any();
 
-    let verdict = base_verdict(is_dir, owner, uid, mode, forbidden);
+    let inode = Inode {
+        is_dir,
+        owner,
+        mode,
+    };
+    let verdict = base_verdict(inode, Caller { uid, forbidden });
 
     assert!(
         (verdict == BaseVerdict::Private) == (is_dir && owner == uid && mode & forbidden == 0),
@@ -32,8 +37,16 @@ fn a_private_base_is_a_directory_of_the_user_with_no_forbidden_bit() {
             "a directory of another user is a squat"
         );
     }
-    let by_daemon = base_verdict(is_dir, owner, uid, mode, DAEMON_FORBIDDEN_MODE);
-    let by_client = base_verdict(is_dir, owner, uid, mode, CLIENT_FORBIDDEN_MODE);
+    let daemon = Caller {
+        uid,
+        forbidden: DAEMON_FORBIDDEN_MODE,
+    };
+    let client = Caller {
+        uid,
+        forbidden: CLIENT_FORBIDDEN_MODE,
+    };
+    let by_daemon = base_verdict(inode, daemon);
+    let by_client = base_verdict(inode, client);
     if by_daemon == BaseVerdict::Private {
         assert!(
             by_client == BaseVerdict::Private,
