@@ -54,7 +54,7 @@ enum Standing {
     Holds,
     /// The lock file of this daemon is gone or replaced, and this daemon could not take the lock again: a process
     /// that no live record names as another daemon holds the file at the path, or the file could not be made. The
-    /// control socket at the path is not this daemon's to bind, and the end of the run still removes its files.
+    /// control socket and the chunk folder at the path are not this daemon's to bind or to remove.
     Lost,
     /// The lock file of this daemon is gone or replaced, and the file at its path holds the lock of another live
     /// daemon: the control socket and the chunk folder are that daemon's too.
@@ -162,12 +162,13 @@ impl KeepFresh {
         self.walk.due(now).then(|| folder.to_path_buf())
     }
 
-    /// Removes the files that the run made, at its end, unless another daemon holds the lock file at the path of the
-    /// lock of this daemon. That daemon bound the control socket at the same path, and uses the same chunk folder, so
-    /// the end of this daemon leaves them.
+    /// Removes the files that the run made, at its end, only while this daemon holds the lock file at the path of its
+    /// lock. The restore before it takes a lock file that no process holds. Another process that holds the lock can
+    /// be a twin, or a start of this nickname that has not written its record yet: it binds the control socket at the
+    /// same path and uses the same chunk folder, so the end of this daemon leaves them.
     pub(in crate::daemon) fn release(&mut self, owned: &OwnedFiles) {
         self.restore_daemon_lock();
-        if self.standing != Standing::BesideTwin {
+        if self.standing == Standing::Holds {
             owned.remove();
         }
     }
@@ -881,8 +882,46 @@ mod tests {
         );
     }
 
+    // A cleaner deleted the lock file, and a process that no live record names holds a new one: it can be a start of
+    // this nickname that has not written its record yet, and the socket and the chunk folder at the path can be its
+    // own. The end of this daemon leaves them.
+    #[test]
+    fn the_end_of_a_daemon_that_lost_its_lock_leaves_the_socket_and_the_chunk_folder() {
+        use crate::daemon::shutdown::OwnedFiles;
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = socket_base("kx");
+        let state = dir.path().join("nick.state.json");
+        let chunks = dir.path().join("nick.chunks");
+        fs::create_dir_all(&chunks).expect("a chunk folder");
+        let socket = dir.path().join("nick.ipc.sock");
+        let other = socket_of_another(&socket);
+        let (lock, path) = daemon_lock_of(dir.path(), &state);
+        let mut fresh = KeepFresh::new(Some(lock), None, None, None);
+        fs::remove_file(&path).expect("the cleaner deletes the lock file");
+        let holder = locked_file(&path);
+        let owned = OwnedFiles {
+            socket: Some(socket.clone()),
+            chunks: Some(chunks.clone()),
+        };
+
+        fresh.release(&owned);
+
+        let socket_stays = socket.exists();
+        let chunks_stay = chunks.exists();
+        drop(other);
+        drop(holder);
+        assert!(
+            socket_stays,
+            "the end of the daemon removed the socket at a path whose lock another process holds"
+        );
+        assert!(
+            chunks_stay,
+            "the end of the daemon removed the chunk folder at a path whose lock another process holds"
+        );
+    }
+
     // A held lock file is a twin only when its record names a live daemon that is not this one: a file that a start
-    // of this process holds, or one whose record names no live daemon, is no twin, and the end keeps its files.
+    // of this process holds, or one whose record names no live daemon, is no twin.
     #[test]
     fn a_refresh_sees_no_twin_in_a_held_lock_file_with_no_live_record_of_another_daemon() {
         let _guard = ::habilis_network_test_tracing::init();
