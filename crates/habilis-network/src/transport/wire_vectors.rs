@@ -52,7 +52,7 @@ fn bytes_of(fixture: &str) -> Vec<u8> {
         .collect()
 }
 
-/// A unicast frame opens with its length: four bytes, big endian. the value is above 2^24, so each byte tells its place.
+/// A unicast frame opens with its length: four bytes, big endian. The value is above 2^24, so each byte tells its place.
 #[test]
 fn the_unicast_length_is_four_bytes_big_endian() {
     let length = 0x0102_0304_usize;
