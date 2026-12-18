@@ -176,7 +176,8 @@ impl IdentityProof {
         )
     }
 
-    /// Parse the wire text of a proof. A wrong shape, length or digit gives `None`.
+    /// Parse the wire text of a proof. A wrong shape, length or digit gives `None`, and so does a text that is
+    /// not the canonical one of the proof it names (a run with a sign or a leading zero, capitals in the hex).
     #[must_use]
     pub fn decode(text: &str) -> Option<Self> {
         if text.len() > Self::MAX_TEXT_LEN {
@@ -188,11 +189,17 @@ impl IdentityProof {
             return None;
         }
         let identity: [u8; 32] = parse_hex(identity).ok()?.try_into().ok()?;
-        Some(Self {
-            identity: PublicKey::from_bytes(&identity).ok()?,
-            run: run.parse().ok()?,
-            signature: decode_sig(signature).ok()?,
-        })
+        let identity = PublicKey::from_bytes(&identity).ok()?;
+        let run: u64 = run.parse().ok()?;
+        let signature = decode_sig(signature).ok()?;
+        let proof = Self {
+            identity,
+            run,
+            signature,
+        };
+        // One proof has one text: a run that reads `+5` or `007`, or a key in capitals, is another text of the
+        // same proof, and the text that comes back is the one that was sent.
+        (proof.encode() == text).then_some(proof)
     }
 }
 
@@ -498,6 +505,36 @@ mod tests {
                 "refused: {bad:?}"
             );
         }
+    }
+
+    /// One proof has one text: a run with a plus sign or a leading zero, and a key or a signature in capitals,
+    /// parsed to the same proof as the canonical text, so two texts named one proof.
+    #[test]
+    fn a_proof_has_one_text() {
+        let identity = Identity::generate();
+        let session = AuthorKey::from([7u8; 32]);
+        let proof = identity.prove(&session, "alice", "mesh", 5);
+        let text = proof.encode();
+        let parts: Vec<&str> = text.split(':').collect();
+        let (key, run, signature) = (parts[0], parts[1], parts[2]);
+        assert_eq!(run, "5", "the run of the proof is five");
+        let variants = [
+            format!("{key}:+5:{signature}"),
+            format!("{key}:05:{signature}"),
+            format!("{key}:005:{signature}"),
+            format!("{}:{run}:{signature}", key.to_uppercase()),
+            format!("{key}:{run}:{}", signature.to_uppercase()),
+        ];
+        for variant in variants {
+            assert!(
+                super::IdentityProof::decode(&variant).is_none(),
+                "another text of the same proof is refused: {variant}"
+            );
+        }
+        assert!(
+            super::IdentityProof::decode(&text).is_some(),
+            "the canonical text is read"
+        );
     }
 
     /// A proof names the session, the nickname, the mesh and the run: any other value fails.
