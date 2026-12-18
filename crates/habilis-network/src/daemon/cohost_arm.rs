@@ -6,9 +6,9 @@
 //! mind while reading that file — nine functions spread across four claim
 //! sites, interleaved with the tick arms they have nothing to do with.
 
+use crate::daemon::state::RendezvousFlag;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
-use crate::daemon::state::{RendezvousFlag, Standing};
 use tokio::sync::oneshot;
 
 use iroh::EndpointId;
@@ -224,11 +224,7 @@ async fn maybe_cohost_inner(
             return;
         }
     }
-    if may_cohost(
-        arm.policy,
-        state.standing.contains(&Standing::Meshed),
-        arm.started,
-    ) {
+    if may_cohost(arm.policy, state.overlay.is_meshed(), arm.started) {
         // A member that keeps finding the rival probes less often; the reclaim window is not held back.
         let would_probe = arm.params.bind_ports.is_empty() && probes_before_claim(arm.policy);
         if would_probe && probe.is_none() && !state.probe_backoff.due(Instant::now()) {
@@ -864,7 +860,7 @@ mod tests {
     use super::{
         claims_at_startup, probes_before_claim, regrafts_rendezvous, rival_recheck_applies,
     };
-    use crate::daemon::state::Standing;
+    use crate::daemon::state::Overlay;
     use std::time::Duration;
 
     use crate::beacon::claim;
@@ -1623,7 +1619,7 @@ mod tests {
             };
 
             let mut state = fresh_state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             assert!(
                 state.reclaim_until.is_none(),
                 "no window is open before the tick"
@@ -1731,7 +1727,7 @@ mod tests {
         };
 
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         configure(&mut state);
         let (reports, mut arrivals) = mpsc::unbounded_channel();
         state.rungs = beacon::RungWatch::new(reports);
@@ -1924,7 +1920,7 @@ mod tests {
             };
 
             let mut state = fresh_state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             let (reports, mut arrivals) = mpsc::unbounded_channel();
             state.rungs = beacon::RungWatch::new(reports);
             let mut rendezvous = None;
@@ -2053,7 +2049,7 @@ mod tests {
             }
             other_endpoint.close().await;
             let mut state = testing::fresh_state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             let (reports, arrivals) = mpsc::unbounded_channel();
             state.rungs = beacon::RungWatch::new(reports);
             Self {
@@ -2562,7 +2558,7 @@ mod tests {
             };
 
             let mut state = fresh_state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             state.rendezvous_id = Some(params.id);
             let hub = lookup::build_webrtc_handle(endpoint.id());
             let held_round = state

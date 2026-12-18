@@ -5,7 +5,7 @@
 //! carries the generic transport primitives the app rides. Inbound dispatch
 //! lives in [`super::recv`].
 
-use crate::daemon::state::{Latch, PeerInfoFlood, RendezvousFlag, Standing};
+use crate::daemon::state::{Latch, PeerInfoFlood, RendezvousFlag};
 use std::fmt;
 
 use crate::transport::MeshSender;
@@ -111,7 +111,7 @@ pub async fn send_app(
     // decides whether the payload may go out (`payload_allowed_on`). Only a broadcast waits for
     // the overlay.
     let directed = sole_addressee(&frame.kind).is_some();
-    if directed || state.standing.contains(&Standing::Meshed) {
+    if directed || state.overlay.is_meshed() {
         // Directed vs. broadcast is decided inside `deliver` from the frame's
         // `to` — the same routing the application's send path rides. A directed
         // frame with no path comes back as an error for the caller to act on.
@@ -897,7 +897,7 @@ fn json_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::{farewell_targets, peer_info_json, wire};
-    use crate::daemon::state::{DirectState, EventLoopState};
+    use crate::daemon::state::{DirectState, EventLoopState, Overlay};
     use crate::protocol::identity::Identity;
     use crate::protocol::seal_error::SEAL_SYMMETRIC_OVERHEAD;
     use crate::protocol::{
@@ -1215,7 +1215,6 @@ mod tests {
             use iroh::endpoint::presets;
             use iroh_gossip::{net, proto};
 
-            use crate::daemon::state::Standing;
             use crate::gossip::event::SilentSink;
             use crate::gossip::{MergeCtx, StateMergeParams, broadcast_state_merge};
             use crate::protocol::Channel;
@@ -1238,7 +1237,7 @@ mod tests {
             drop(receiver);
 
             let mut state = fresh_state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             let mesh = MeshId::from("test");
             let author = nick("alice");
             let params = StateMergeParams::new(

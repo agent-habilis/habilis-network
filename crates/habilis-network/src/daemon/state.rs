@@ -19,6 +19,7 @@ mod direct_counts;
 mod direct_state;
 #[cfg(feature = "multihop")]
 mod early_vector;
+mod overlay;
 #[cfg(feature = "multihop")]
 mod parked_link_states;
 mod peer_info_flood;
@@ -33,6 +34,7 @@ mod syncing;
 mod test_drop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 mod test_hold;
+mod watchdog;
 
 use std::time::Duration;
 
@@ -70,6 +72,7 @@ pub(crate) use direct_state::DirectState;
 #[cfg(feature = "multihop")]
 pub(crate) use early_vector::EarlyVector;
 pub use key_of_error::KeyOfError;
+pub(crate) use overlay::Overlay;
 #[cfg(feature = "multihop")]
 pub(crate) use parked_link_states::ParkedLinkStates;
 pub(crate) use peer_info_flood::PeerInfoFlood;
@@ -106,7 +109,7 @@ mod tests {
         DirectCounts, DirectState, Duration, EndpointId, EventLoopState, KeyOfError, PingRound,
         Reach, RivalFlag,
     };
-    use crate::daemon::state::{PeerInfoFlood, RendezvousFlag, Standing};
+    use crate::daemon::state::{Overlay, PeerInfoFlood, RendezvousFlag, Standing};
     use crate::protocol::{
         AppFrameParams, AuthorKey, MeshId, Message, MessageBody, MessageId, Nickname, UnixSecs,
     };
@@ -2661,7 +2664,7 @@ mod tests {
     fn only_the_key_that_owns_the_hint_reads_its_lane() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let bob = endpoint_id(1);
         let (owner, quiet) = (test_key("bob"), test_key("bob#quiet"));
         for key in [owner, quiet] {
@@ -2949,7 +2952,7 @@ mod tests {
         use crate::transport::Lane;
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         // Known endpoint while meshed → unicast (the send path would dial it).
         state.peer_for_test("dialable");
         state.surfaced_for_test("dialable");
@@ -2987,7 +2990,7 @@ mod tests {
         // Unmeshed: the known endpoint is reached via the multihop transport (iroh
         // picks a direct path when meshed, else the multihop one), so the column
         // reads `multihop` rather than a direct `unicast`.
-        state.standing.remove(&Standing::Meshed);
+        state.overlay = Overlay::NeverMeshed;
         assert_eq!(
             lane(&state, "dialable"),
             Lane::Multihop,
@@ -3567,7 +3570,7 @@ mod tests {
         let (bob, roster) = (endpoint_id(1), 3);
         let after = tuning::silent_partition_after();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
 
         state.link(bob);
         let far = Instant::now() + after + Duration::from_secs(1);
@@ -3586,9 +3589,9 @@ mod tests {
             !state.silent_partition_due(0, far),
             "there is nobody to be apart from"
         );
-        state.standing.remove(&Standing::Meshed);
+        state.overlay = Overlay::NeverMeshed;
         assert!(!state.silent_partition_due(roster, far), "never meshed");
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
 
         // An unlink of a peer that was not linked leaves the clock where it was.
         state.unlink(endpoint_id(2));
@@ -3615,6 +3618,7 @@ mod tests {
         let roster = 3;
         let after = tuning::silent_partition_after();
         let mut state = fresh_state();
+        state.overlay = Overlay::Meshed;
         state.note_degraded();
         let healed_at = Instant::now();
 
@@ -3637,7 +3641,7 @@ mod tests {
         let (bob, roster) = (endpoint_id(1), 3);
         let after = tuning::silent_partition_after();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state.link(bob);
         state.unlink(bob);
         let began = Instant::now();
@@ -4156,18 +4160,18 @@ mod tests {
             "pre-mesh inbound never flips meshed"
         );
         assert!(
-            !state.standing.contains(&Standing::Meshed),
+            !state.overlay.is_meshed(),
             "meshed stays off while nothing is degraded"
         );
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         assert!(!state.note_inbound(now), "healthy meshed: no edge");
         assert!(
-            state.standing.contains(&Standing::Meshed),
+            state.overlay.is_meshed(),
             "a degraded node is meshed again by an inbound message"
         );
         state.note_degraded();
         assert!(
-            !state.standing.contains(&Standing::Meshed),
+            !state.overlay.is_meshed(),
             "the degraded state drops meshed again"
         );
         assert!(
@@ -4175,12 +4179,33 @@ mod tests {
             "degraded node heals on first inbound (caller flushes)"
         );
         assert!(
-            state.standing.contains(&Standing::Meshed),
+            state.overlay.is_meshed(),
             "an inbound message restores meshed"
         );
         assert!(
-            !state.standing.contains(&Standing::Degraded),
+            !state.overlay.is_degraded(),
             "an inbound message clears degraded"
+        );
+    }
+
+    /// A hard resume edge on a joiner that never meshed must not make it degraded: its first relayed inbound
+    /// frame would then read as the heal of a mesh it was never in, set `meshed`, and flush the buffered
+    /// outbound content into an overlay that cannot carry it yet.
+    #[test]
+    fn a_resume_edge_does_not_degrade_a_node_that_never_meshed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let now = Instant::now();
+
+        state.note_degraded();
+
+        assert!(
+            !state.note_inbound(now),
+            "the first inbound frame of a node that never meshed is not the heal of a degraded mesh"
+        );
+        assert!(
+            !state.overlay.is_meshed(),
+            "a node that never meshed stays unmeshed until its first real-peer link"
         );
     }
 
@@ -4312,7 +4337,7 @@ mod tests {
     fn the_peerinfo_refresh_is_due_after_the_period_of_the_roster_and_not_before() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let flooded = Instant::now();
         let after = |wait: Duration| flooded + wait;
         assert!(
@@ -4366,7 +4391,7 @@ mod tests {
             "no refresh was due at the period of 101 members"
         );
 
-        state.standing.remove(&Standing::Meshed);
+        state.overlay = Overlay::NeverMeshed;
         assert!(
             !state.peerinfo_refresh_due(after(grown)),
             "a node that is not meshed refreshed"

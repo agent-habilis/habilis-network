@@ -844,7 +844,7 @@ async fn advertise_links(
             return;
         }
     }
-    if !state.standing.contains(&Standing::Meshed) || state.multihop.is_none() {
+    if !state.overlay.is_meshed() || state.multihop.is_none() {
         return;
     }
     let handle = state.multihop.as_ref().expect("checked above");
@@ -1461,9 +1461,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         sweep_arm(&mut self.anchors, &mut self.state, self.parts.sink);
         let context = self.parts.handler_ctx(&self.sender);
         // The sweep is one more retry for a buffered broadcast that failed to send.
-        if self.state.standing.contains(&Standing::Meshed)
-            && !self.state.pending_outbound.is_empty()
-        {
+        if self.state.overlay.is_meshed() && !self.state.pending_outbound.is_empty() {
             gossip::flush_pending(&mut self.state, &context, "silence sweep").await;
         }
         // A `PeerInfo` that a member missed is repaired by no frame, only by the flood of its sender: send it again by period.
@@ -2367,7 +2365,7 @@ async fn read_ladder_while_unmeshed(
     holds_beacon: bool,
     endpoint: &Endpoint,
 ) {
-    let meshed = state.standing.contains(&Standing::Meshed);
+    let meshed = state.overlay.is_meshed();
     let reclaim_open = state
         .reclaim_until
         .is_some_and(|deadline| Instant::now() < deadline);
@@ -2912,7 +2910,7 @@ mod tests {
 
 #[cfg(all(test, feature = "host"))]
 mod route_wake_tests {
-    use crate::daemon::state::Standing;
+    use crate::daemon::state::Overlay;
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint::presets;
     use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
@@ -2946,7 +2944,7 @@ mod route_wake_tests {
         let mut state = node.state();
         let me = MultihopHandle::new(secret, underlay, config).expect("a handle");
         state.multihop = Some(me.clone());
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state
             .linked_endpoints
             .insert(SecretKey::generate().public());
@@ -3012,7 +3010,7 @@ mod route_wake_tests {
                 let node = LaneNode::start().await;
                 let context = node.context();
                 let mut state = node.state();
-                state.standing.insert(Standing::Meshed);
+                state.overlay = Overlay::Meshed;
                 let (first, second) = (
                     SecretKey::generate().public(),
                     SecretKey::generate().public(),

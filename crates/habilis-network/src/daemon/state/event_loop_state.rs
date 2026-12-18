@@ -5,8 +5,8 @@ use super::TestHold;
 use super::peer_info_flood::PeerInfoFlood;
 use super::{
     BeaconNote, DirectCounts, DirectState, IdleCounters, KeyOfError, Latch, MeshChunks,
-    MeshSecrets, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
-    Standing, StateInit, Syncing, key_of_error,
+    MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
+    Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -787,6 +787,8 @@ pub struct EventLoopState {
     pub(crate) joined_at: UnixSecs,
     /// The steps this member has reached on its way into the mesh.
     pub(crate) standing: BTreeSet<Standing>,
+    /// Whether the overlay carries traffic: never meshed, meshed, or degraded by a fault.
+    pub(crate) overlay: Overlay,
     /// The rendezvous facts this node holds, see [`RendezvousFlag`].
     pub(crate) rendezvous_flags: BTreeSet<RendezvousFlag>,
     /// When a node that let go of the rendezvous on purpose wants it again, although it holds
@@ -1167,6 +1169,7 @@ impl EventLoopState {
             last_sent_at: now,
             joined_at: UnixSecs::now(),
             standing: BTreeSet::from([Standing::GossipOpen]),
+            overlay: Overlay::NeverMeshed,
             rendezvous_flags: BTreeSet::from([RendezvousFlag::AnswersJsep]),
             rendezvous_return_due: None,
             rendezvous_comeback_until: None,
@@ -1717,7 +1720,7 @@ impl EventLoopState {
     /// lengthened by the spread that the last flood drew. No frame repairs a missed `PeerInfo`;
     /// only the flood of its sender does.
     pub(crate) fn peerinfo_refresh_due(&self, now: Instant) -> bool {
-        if !self.standing.contains(&Standing::Meshed) {
+        if !self.overlay.is_meshed() {
             return false;
         }
         let Some(flood) = self.peerinfo_flood else {
@@ -2203,7 +2206,7 @@ impl EventLoopState {
     /// [`silent_partition_after`](crate::util::tuning::silent_partition_after). A shorter gap is
     /// a heal on its way, or a link closed on purpose.
     pub(crate) fn silent_partition_due(&self, roster_len: usize, now: Instant) -> bool {
-        self.standing.contains(&Standing::Meshed)
+        self.overlay.is_meshed()
             && roster_len > 0
             && self.linked_endpoints.is_empty()
             && self.zero_links_since.is_some_and(|since| {
@@ -2551,18 +2554,18 @@ impl EventLoopState {
     /// A degraded node is excluded: its overlay is suspected dead, and the
     /// relay link alone is no proof it recovered.
     pub(crate) fn overlay_reachable(&self) -> bool {
-        self.standing.contains(&Standing::Meshed)
+        self.overlay.is_meshed()
             || (self.rendezvous_flags.contains(&RendezvousFlag::Linked)
-                && !self.standing.contains(&Standing::Degraded))
+                && !self.overlay.is_degraded())
     }
 
     /// Mark the mesh degraded: a fault path (starvation recovery, hard
-    /// resume edge) cleared `meshed`, so outbound user content buffers in
+    /// resume edge) found a meshed overlay suspect, so outbound user content buffers in
     /// `pending_outbound` instead of broadcasting into a dead overlay.
-    /// `note_inbound` undoes it on the first proof of live traffic.
+    /// `note_inbound` undoes it on the first proof of live traffic. A member that never meshed has no
+    /// overlay to suspect and stays as it is.
     pub(crate) fn note_degraded(&mut self) {
-        self.standing.remove(&Standing::Meshed);
-        self.standing.insert(Standing::Degraded);
+        self.overlay = self.overlay.faulted();
     }
 
     /// Record a verified inbound gossip message: refresh the starvation
@@ -2579,9 +2582,9 @@ impl EventLoopState {
         self.last_inbound_at = now;
         self.recovery_trips = 0;
         self.last_recovery_at = None;
-        if self.standing.contains(&Standing::Degraded) {
-            self.standing.remove(&Standing::Degraded);
-            self.standing.insert(Standing::Meshed);
+        let (overlay, healed) = self.overlay.inbound();
+        self.overlay = overlay;
+        if healed {
             // A node that held no link has had no unlink to start the gap that the census counts.
             // A gap that already runs keeps its start.
             if self.linked_endpoints.is_empty() {
@@ -2604,12 +2607,13 @@ impl EventLoopState {
         if !self.standing.contains(&Standing::Announced) || self.known_endpoints.is_empty() {
             return false;
         }
-        if now.duration_since(self.last_inbound_at) <= threshold {
-            return false;
-        }
-        let backoff = threshold.saturating_mul(1 << self.recovery_trips.min(3));
-        self.last_recovery_at
-            .is_none_or(|at| now.duration_since(at) > backoff)
+        let since_recovery = self.last_recovery_at.map(|at| now.duration_since(at));
+        watchdog::due(
+            now.duration_since(self.last_inbound_at),
+            since_recovery,
+            self.recovery_trips,
+            threshold,
+        )
     }
 
     /// Record that a starvation recovery ran at `now` (arms the backoff).
@@ -2665,7 +2669,7 @@ impl EventLoopState {
     /// Whether this member has meshed (has at least one gossip neighbour).
     #[must_use]
     pub fn is_meshed(&self) -> bool {
-        self.standing.contains(&Standing::Meshed)
+        self.overlay.is_meshed()
     }
 
     /// Whether the gossip topic is currently open for broadcast.

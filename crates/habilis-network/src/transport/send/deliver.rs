@@ -1,6 +1,5 @@
 //! The cross-plane send decision: deliver a message on the plane its addressing chooses.
 
-use crate::daemon::state::Standing;
 use anyhow::{Context, Result};
 use iroh::EndpointId;
 use tokio::sync::oneshot;
@@ -340,8 +339,7 @@ pub(crate) fn lane_for(key: &AuthorKey, state: &EventLoopState) -> Lane {
 /// Whether `key` is a known peer in our live gossip mesh — the signal that a
 /// *direct* unicast path is expected rather than a multihop one.
 fn directly_meshed(key: &AuthorKey, state: &EventLoopState) -> bool {
-    state.standing.contains(&Standing::Meshed)
-        && super::route::directed_endpoint(key, state).is_some()
+    state.overlay.is_meshed() && super::route::directed_endpoint(key, state).is_some()
 }
 
 /// Warm pooled connection first (steady state, no dial — an optimistic

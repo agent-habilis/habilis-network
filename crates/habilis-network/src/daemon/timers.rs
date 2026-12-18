@@ -3,7 +3,7 @@
 //! heartbeat. The `Alive`/sweep heartbeat ticks live in
 //! `lifecycle::heartbeat`; the gossip healer in `gossip::heal`.
 
-use crate::daemon::state::{CollectionSizes, Latch, Standing};
+use crate::daemon::state::{CollectionSizes, Latch};
 use std::time::Duration;
 
 use iroh::Endpoint;
@@ -97,7 +97,7 @@ pub(crate) async fn tick_state_refresh(
     // `RUST_LOG` surgery — and the arms being counted fire up to 150×/min,
     // which is far too often to afford a line each. Deltas, not totals: a
     // reader needs no arithmetic, and a rotated log cannot corrupt the series.
-    let meshed = state.standing.contains(&Standing::Meshed);
+    let meshed = state.overlay.is_meshed();
     let relay_transport = state.relay_transport.relay_allowed();
     let direct_units = state.webrtc_admission.direct_units();
     let over_ceiling = state.webrtc_admission.over_ceiling();
@@ -274,7 +274,7 @@ fn warn_silent_partition(state: &EventLoopState, roster_len: usize, link_len: us
         target: "habilis_network::lifecycle",
         roster_len,
         link_len,
-        meshed = state.standing.contains(&Standing::Meshed),
+        meshed = state.overlay.is_meshed(),
         "neighbor census: silent partition (meshed but zero peer links)"
     );
 }
@@ -412,7 +412,7 @@ fn warn_on_high_resident_memory(
 
 #[cfg(test)]
 mod tests {
-    use crate::daemon::state::Latch;
+    use crate::daemon::state::{Latch, Overlay};
     use crate::testing;
     use crate::util::unix_secs::UnixSecs;
 
@@ -425,7 +425,6 @@ mod tests {
     #[test]
     fn a_silent_partition_still_emits_the_census_reading() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use crate::daemon::state::Standing;
             use crate::util::clock::Instant;
             use crate::util::tuning;
             use iroh::endpoint::presets;
@@ -438,7 +437,7 @@ mod tests {
                 .expect("bind a local endpoint");
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let mut state = testing::fresh_state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             state.peers.insert(testing::test_key("somebody"));
             let long_ago = Instant::now()
                 .checked_sub(tuning::silent_partition_after() * 2)

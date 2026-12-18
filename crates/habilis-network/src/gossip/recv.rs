@@ -6,7 +6,7 @@
 //! layer never touches the peer roster directly — it calls into
 //! `lifecycle::observe` and dispatches by kind.
 
-use crate::daemon::state::{Arrival, FrameShape, RendezvousFlag, Standing};
+use crate::daemon::state::{Arrival, FrameShape, Overlay, RendezvousFlag, Standing};
 use std::ops::ControlFlow;
 
 use bytes::Bytes;
@@ -60,8 +60,7 @@ async fn mesh_on_first_link(
     app: &mut dyn NodeApp,
     context: &HandlerCtx<'_>,
 ) {
-    state.standing.insert(Standing::Meshed);
-    state.standing.remove(&Standing::Degraded);
+    state.overlay = Overlay::Meshed;
     flush_pending(state, context, "first real-peer link up").await;
     // Re-publish anything whose value depends on being meshed
     // (the app's card dial hint); see `NodeApp::on_meshed`.
@@ -170,14 +169,13 @@ pub(crate) async fn handle_gossip_event(
                 // A broadcast that failed to send across a gap in the links waits for the next
                 // link: `meshed` stays set through the gap, so the first-link edge below does not
                 // come again, and a `PeerInfo` may not either.
-                if state.standing.contains(&Standing::Meshed) && !state.pending_outbound.is_empty()
-                {
+                if state.overlay.is_meshed() && !state.pending_outbound.is_empty() {
                     flush_pending(state, context, "link up").await;
                 }
                 // First link to a *real* peer: now (and only now) can
                 // user content actually be delivered. Flush anything
                 // buffered while we were unmeshed, in order.
-                if !state.standing.contains(&Standing::Meshed) {
+                if !state.overlay.is_meshed() {
                     mesh_on_first_link(state, app, context).await;
                 }
                 // The vector names the address of our underlay, and a neighbor that holds it
@@ -2176,7 +2174,7 @@ mod arms_reclaim_tests {
 
 #[cfg(test)]
 mod first_contact_tests {
-    use crate::daemon::state::{RendezvousFlag, Standing};
+    use crate::daemon::state::{Overlay, RendezvousFlag};
     use crate::gossip::merge_ctx;
     use crate::lifecycle;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
@@ -2706,7 +2704,7 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             state.relay_transport = PayloadPath::DirectOnly;
             let (bob, eid) = (test_key("bob"), endpoint_id(7));
             state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
@@ -2755,7 +2753,7 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            state.standing.remove(&Standing::Meshed);
+            state.overlay = Overlay::NeverMeshed;
             state.relay_transport = PayloadPath::DirectOnly;
             state.local_udp_transport = UdpTransport::Present;
             let (bob, eid) = (test_key("bob"), endpoint_id(7));
@@ -2829,7 +2827,7 @@ mod first_contact_tests {
                 let node = Node::spawn().await;
                 let context = node.context();
                 let mut state = fresh_state();
-                state.standing.insert(Standing::Meshed);
+                state.overlay = Overlay::Meshed;
                 state.relay_transport = PayloadPath::DirectOnly;
                 let (bob, eid) = (test_key("bob"), endpoint_id(7));
                 state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
@@ -2904,7 +2902,7 @@ mod first_contact_tests {
                     .spawn();
                 lookup::add_peer_addr(&lookup::address_book(&node.endpoint), bob.addr());
                 let mut state = fresh_state();
-                state.standing.insert(Standing::Meshed);
+                state.overlay = Overlay::Meshed;
                 state.relay_transport = PayloadPath::DirectOnly;
                 state.unicast_pool = UnicastPool::new(node.endpoint.clone(), false);
                 state.names.insert(test_key("bob"), nick("bob"));
@@ -2947,7 +2945,7 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            state.standing.remove(&Standing::Meshed);
+            state.overlay = Overlay::NeverMeshed;
             let frame = Message::new_joined(&node.mesh, &node.author).sign(&Identity::generate());
 
             let sent = ops::send_app(&mut state, &context, frame).await;
@@ -2974,7 +2972,7 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             let twin = nick("twin");
             let (first, second) = (test_key("twin#first"), test_key("twin#second"));
             for key in [first, second] {
@@ -3024,7 +3022,7 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            state.standing.remove(&Standing::Meshed);
+            state.overlay = Overlay::NeverMeshed;
             let twin = nick("twin");
             let (first, second) = (test_key("twin#first"), test_key("twin#second"));
             for key in [first, second] {
@@ -3065,7 +3063,7 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            state.standing.remove(&Standing::Meshed);
+            state.overlay = Overlay::NeverMeshed;
             let (quiet, hinted, stranger) =
                 (test_key("quiet"), test_key("hinted"), test_key("stranger"));
             state.names.insert(quiet, nick("quiet"));
@@ -3151,10 +3149,7 @@ mod first_contact_tests {
             let mut state = fresh_state();
             feed(Event::NeighborUp(endpoint_id(1)), &mut state, &context).await;
             feed(Event::NeighborDown(endpoint_id(1)), &mut state, &context).await;
-            assert!(
-                state.standing.contains(&Standing::Meshed),
-                "the gap does not clear meshed"
-            );
+            assert!(state.overlay.is_meshed(), "the gap does not clear meshed");
             let frame = Message::new_joined(&node.mesh, &node.author).sign(&Identity::generate());
             let bytes = frame.serialize().expect("serialize");
             assert!(
@@ -8105,7 +8100,6 @@ mod link_state_tests {
 /// that, routes keep running through a peer that left until its vector ages out.
 #[cfg(all(test, feature = "host"))]
 mod left_tests {
-    use crate::daemon::state::Standing;
     use iroh::EndpointAddr;
     use iroh_gossip::net::Gossip;
 
@@ -8300,10 +8294,7 @@ mod left_tests {
 
             let mut state = fresh_state();
             state.multihop = Some(handle.clone());
-            assert!(
-                !state.standing.contains(&Standing::Meshed),
-                "the node is not meshed"
-            );
+            assert!(!state.overlay.is_meshed(), "the node is not meshed");
 
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let topic = gossip

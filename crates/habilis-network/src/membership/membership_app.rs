@@ -1816,8 +1816,8 @@ mod tests {
         MSG_TAG, MembershipApp, MessageBody, Messaging, Nickname, Request, mpsc, msg_body,
         msg_fits, parse_key, recipient_key, transport,
     };
+    use crate::daemon::state::Overlay;
     #[cfg(feature = "host")]
-    use crate::daemon::state::Standing;
     #[cfg(feature = "host")]
     use crate::gossip::app::{InboundApp, NodeApp};
     use crate::protocol::{AuthorKey, Identity, Lookup, MeshConfig, MeshId, Message, RelayLadder};
@@ -2092,7 +2092,7 @@ mod tests {
             let node = LaneNode::start().await;
             let context = node.context();
             let mut state = node.state();
-            state.standing.remove(&Standing::Meshed);
+            state.overlay = Overlay::NeverMeshed;
             let (first, second) = (test_key("twin#first"), test_key("twin#second"));
             for key in [first, second] {
                 state.names.insert(key, Nickname::from("twin"));
@@ -2151,7 +2151,7 @@ mod tests {
             let node = LaneNode::start().await;
             let context = node.context();
             let mut state = node.state();
-            state.standing.insert(Standing::Meshed);
+            state.overlay = Overlay::Meshed;
             let (inbound, _queue) = mpsc::channel(1);
             let mut app = MembershipApp::new(inbound);
 

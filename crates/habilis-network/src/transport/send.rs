@@ -29,7 +29,7 @@ pub use send_error::SendError;
 #[cfg(test)]
 #[cfg(test)]
 mod tests {
-    use crate::daemon::state::Standing;
+    use crate::daemon::state::Overlay;
     use crate::testing::{endpoint_id, fresh_state, nick, test_key};
     use crate::transport::UdpTransport;
 
@@ -71,7 +71,7 @@ mod tests {
     /// once linked on a lookup-only mesh, so a directed frame is sendable.
     fn state_knowing_bob() -> (EventLoopState, EndpointId) {
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let bob = endpoint_id(1);
         state.names.insert(test_key("bob"), nick("bob"));
         state.bind_peer_endpoint(test_key("bob"), nick("bob"), iroh::EndpointAddr::new(bob));
@@ -110,7 +110,7 @@ mod tests {
     /// unproven until a direct path is shown, and a send to it asks for the session itself.
     fn state_knowing_a_lane_bob() -> (EventLoopState, EndpointId) {
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state.local_udp_transport = UdpTransport::Present;
         let bob = endpoint_id(1);
         state.names.insert(test_key("bob"), nick("bob"));
@@ -159,7 +159,7 @@ mod tests {
     fn a_send_to_the_second_key_of_a_nickname_marks_its_session_wanted() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state.local_udp_transport = UdpTransport::Present;
         let (first, second) = (test_key("bob#first"), test_key("bob#second"));
         let (first_endpoint, second_endpoint) = (endpoint_id(1), endpoint_id(2));
@@ -362,7 +362,7 @@ mod tests {
     /// pool wired to `endpoint`.
     fn state_with_pool(endpoint: &iroh::Endpoint, bob_addr: iroh::EndpointAddr) -> EventLoopState {
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
         state.direct.insert(bob_addr.id, DirectState::Direct);
         lookup::add_peer_addr(&lookup::address_book(endpoint), bob_addr.clone());
@@ -986,7 +986,7 @@ mod tests {
     fn known_peer_while_unmeshed_still_takes_unicast() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mut state, bob) = state_knowing_bob();
-        state.standing.remove(&Standing::Meshed);
+        state.overlay = Overlay::NeverMeshed;
         assert_eq!(
             route(&directed_msg(), &state),
             Route::Unicast(bob),
@@ -1009,7 +1009,7 @@ mod tests {
     fn a_directed_message_to_either_key_of_a_nickname_of_two_live_keys_takes_its_own_route() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let (first, second) = (test_key("bob#first"), test_key("bob#second"));
         let (first_endpoint, second_endpoint) = (endpoint_id(1), endpoint_id(2));
         for key in [first, second] {
@@ -1045,7 +1045,7 @@ mod tests {
     fn a_key_with_no_hint_of_its_own_follows_the_endpoint_that_it_proved() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let (first, second) = (test_key("bob#first"), test_key("bob#second"));
         let proven = endpoint_id(3);
         for key in [first, second] {
@@ -1093,7 +1093,7 @@ mod tests {
     fn a_key_does_not_follow_the_hint_of_another_key_of_its_nickname() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let dead = endpoint_id(1);
         let (owner, live) = (test_key("bob#owner"), test_key("bob#live"));
         for key in [owner, live] {
@@ -1125,7 +1125,7 @@ mod tests {
     fn a_send_to_the_old_key_of_a_restarted_process_does_not_reach_the_new_key() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let (old, new) = (test_key("bob#old"), test_key("bob#new"));
         let endpoint = endpoint_id(7);
         for key in [old, new] {
@@ -1170,7 +1170,7 @@ mod tests {
     fn directed_message_with_unknown_endpoint_is_undeliverable() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed); // meshed, but we hold no endpoint for bob
+        state.overlay = Overlay::Meshed; // meshed, but we hold no endpoint for bob
         assert_eq!(
             route(&directed_msg(), &state),
             Route::Undeliverable,
@@ -1182,7 +1182,7 @@ mod tests {
     fn rendezvous_addressee_is_never_a_directed_target() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let rendezvous = endpoint_id(9);
         state.rendezvous_id = Some(rendezvous);
         // bob's advertised endpoint *is* the rendezvous pseudo-node.
@@ -1460,7 +1460,7 @@ mod tests {
     fn lane_is_multihop_for_a_known_but_unmeshed_peer() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mut state, _) = state_knowing_bob();
-        state.standing.remove(&Standing::Meshed);
+        state.overlay = Overlay::NeverMeshed;
         assert_eq!(
             lane_for(&test_key("bob"), &state),
             Lane::Multihop,
