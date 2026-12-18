@@ -200,6 +200,13 @@ fn a_page_has_a_row_and_fits_one_message() {
             "the rows and the overhead fit one message"
         );
     }
+    // The page is as long as it can be: one more row would not fit the message, unless the one row owed is all it has.
+    if rows > 1 {
+        assert!(
+            (rows + 1) * slice_store::PAGE_ROW + overhead > MAX_MESSAGE_SIZE,
+            "a page holds fewer rows than fit one message"
+        );
+    }
     kani::cover!(rows > 1, "a page of many rows is reachable");
     kani::cover!(rows == 1, "a page of the one owed row is reachable");
 }
@@ -293,17 +300,31 @@ fn a_pull_is_answered_with_at_most_a_page_of_held_distinct_keys() {
         count += 1;
     }
 
-    assert!(count <= limit, "no more than one page");
-    for at in 0..count {
-        assert_eq!(
-            u8::from(holds_odd),
-            answered[at] % 2,
-            "only a key that the store holds"
-        );
-        for before in 0..at {
-            assert!(answered[before] != answered[at], "no frame twice");
+    // The reference: the first `limit` distinct names in the order that they were asked, each answered if it is held.
+    let mut seen_mask = 0_u8;
+    let mut asked_names = 0_usize;
+    let mut expected = [0_u8; 3];
+    let mut expected_count = 0_usize;
+    for key in keys {
+        if seen_mask & (1 << key) != 0 {
+            continue;
+        }
+        if asked_names == limit {
+            break;
+        }
+        seen_mask |= 1 << key;
+        asked_names += 1;
+        if u8::from(holds_odd) == key % 2 {
+            expected[expected_count] = key;
+            expected_count += 1;
         }
     }
+    // The reference holds each held name once and no more than the limit, so equality says that the answer is at most a
+    // page of held distinct keys, in the order asked.
+    assert!(
+        count == expected_count && answered == expected,
+        "the answer is not the held frames of the first limit distinct names, in the order asked"
+    );
     kani::cover!(
         count == 0 && limit > 0,
         "a pull of keys that are not held is reachable"
