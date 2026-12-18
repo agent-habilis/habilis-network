@@ -1,7 +1,6 @@
 //! Kani proofs of how a peer takes up the input packets of the wire.
 
 use crate::frame::Frame;
-use crate::input_queue::QUEUE_LEN;
 use crate::peer_protocol::{self, Dropped};
 use crate::transport::InputPacket;
 
@@ -22,32 +21,33 @@ fn an_input_packet_of_any_frame_takes_up_contiguous_frames_after_the_last_receiv
         inputs: inputs[..length].to_vec(),
     };
 
-    let outcome = peer_protocol::take_up(Frame::new(received), &packet);
+    let delay: usize = kani::any_where(|delay: &usize| *delay < 8);
+    let outcome = peer_protocol::take_up(Frame::new(received), &packet, delay);
 
     let count = i64::try_from(length).expect("a length is small");
-    let ring = i64::try_from(QUEUE_LEN).expect("the ring length is small");
+    let delay_frames = i64::try_from(delay).expect("the delay is small");
     let past_the_last = i64::from(start) + count - 1 > i64::from(i32::MAX);
-    let past_the_ring = received == -1 && i64::from(start) > ring;
+    let past_the_delay = received == -1 && i64::from(start) > delay_frames;
     let leaves_a_hole = received != -1 && i64::from(start) > i64::from(received) + 1;
     match &outcome {
         Err(Dropped::Hole) => assert!(
             leaves_a_hole,
             "only a run past the next frame leaves a hole"
         ),
-        Err(Dropped::PastRing) => assert!(
-            past_the_ring && !leaves_a_hole,
-            "only a first packet past the input ring is refused for it"
+        Err(Dropped::PastDelay) => assert!(
+            past_the_delay && !leaves_a_hole,
+            "only a first packet past the input delay is refused for it"
         ),
         Err(Dropped::PastLastFrame) => {
             assert!(
-                past_the_last && !leaves_a_hole && !past_the_ring,
+                past_the_last && !leaves_a_hole && !past_the_delay,
                 "only a run past the last frame is refused for it"
             );
         }
         Ok(taken) => {
             assert!(
-                !leaves_a_hole && !past_the_last && !past_the_ring,
-                "a taken packet leaves no hole, fits, and starts inside the ring"
+                !leaves_a_hole && !past_the_last && !past_the_delay,
+                "a taken packet leaves no hole, fits, and a first one starts at or before the delay"
             );
             let mut previous = i64::from(received);
             for (frame, _) in taken {
@@ -91,7 +91,7 @@ fn an_input_packet_of_any_frame_takes_up_contiguous_frames_after_the_last_receiv
         "a run past the last frame"
     );
     kani::cover!(
-        matches!(outcome, Err(Dropped::PastRing)),
-        "a first packet past the ring"
+        matches!(outcome, Err(Dropped::PastDelay)),
+        "a first packet past the delay"
     );
 }

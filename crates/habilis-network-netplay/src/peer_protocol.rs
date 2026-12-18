@@ -11,7 +11,6 @@
 
 use crate::config::Config;
 use crate::frame::Frame;
-use crate::input_queue::QUEUE_LEN;
 use crate::player_handle::PlayerHandle;
 use crate::time_sync::{TimeSync, frame_advantage};
 use crate::transport::{Body, InputPacket, Message};
@@ -107,6 +106,8 @@ pub(crate) struct PeerProtocol<T: Config> {
     /// Ticks since the outstanding sync request went out, so it is resent on
     /// a cadence rather than every tick. `0` means "send one now".
     since_sync_request: u32,
+    /// The input delay of the session, which the peers share: the frame that a first packet may start at, at most.
+    input_delay: usize,
     /// Highest frame we have a real input from this peer for.
     last_received_frame: Frame,
     /// Highest frame *they* have acked from us — everything past this is
@@ -149,8 +150,14 @@ impl<T: Config> fmt::Debug for PeerProtocol<T> {
 }
 
 impl<T: Config> PeerProtocol<T> {
-    pub(crate) fn new(address: T::Address, handle: PlayerHandle, magic: u32) -> Self {
+    pub(crate) fn new(
+        address: T::Address,
+        handle: PlayerHandle,
+        magic: u32,
+        input_delay: usize,
+    ) -> Self {
         Self {
+            input_delay,
             address,
             handle,
             state: PeerState::Syncing,
@@ -445,7 +452,7 @@ impl<T: Config> PeerProtocol<T> {
                 // packet legitimately starts above zero. That is not a hole:
                 // our own queue fills the same frames the same way through
                 // the same code path, so both sides agree on them.
-                match take_up(self.last_received_frame, packet) {
+                match take_up(self.last_received_frame, packet, self.input_delay) {
                     Err(Dropped::Hole) => {
                         tracing::trace!(
                             handle = self.handle.index(),
@@ -455,11 +462,11 @@ impl<T: Config> PeerProtocol<T> {
                         );
                         return (inputs, events);
                     }
-                    Err(Dropped::PastRing) => {
+                    Err(Dropped::PastDelay) => {
                         tracing::trace!(
                             handle = self.handle.index(),
                             start_frame = packet.start_frame.get(),
-                            "dropped a first input packet that starts past the input ring"
+                            "dropped a first input packet that starts past the input delay"
                         );
                         return (inputs, events);
                     }
@@ -517,9 +524,9 @@ enum Dropped {
     Hole,
     /// Its run of inputs goes past the last frame number.
     PastLastFrame,
-    /// A first packet that starts more than a ring of frames past frame 0: the input queue drops it,
-    /// so it must not count as received.
-    PastRing,
+    /// A first packet that starts past the input delay: a sender files its first real input at frame
+    /// `delay`, so frames below the start would never arrive.
+    PastDelay,
 }
 
 /// The `(frame, input)` pairs of `packet` that are not received yet, when the last frame received
@@ -537,14 +544,15 @@ enum Dropped {
 fn take_up<Input: Copy>(
     last_received: Frame,
     packet: &InputPacket<Input>,
+    input_delay: usize,
 ) -> Result<Vec<(Frame, Input)>, Dropped> {
     if last_received != Frame::NULL && packet.start_frame > last_received + 1 {
         return Err(Dropped::Hole);
     }
     if last_received == Frame::NULL
-        && i64::from(packet.start_frame.get()) > i64::try_from(QUEUE_LEN).unwrap_or(i64::MAX)
+        && i64::from(packet.start_frame.get()) > i64::try_from(input_delay).unwrap_or(i64::MAX)
     {
-        return Err(Dropped::PastRing);
+        return Err(Dropped::PastDelay);
     }
     let count = i64::try_from(packet.inputs.len()).unwrap_or(i64::MAX);
     let last = i64::from(packet.start_frame.get()).saturating_add(count) - 1;
@@ -638,7 +646,7 @@ mod tests {
     }
 
     fn syncing_peer() -> PeerProtocol<TestGame> {
-        PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234)
+        PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234, 0)
     }
 
     /// How many sync requests one tick produced.
@@ -839,24 +847,32 @@ mod tests {
         );
     }
 
-    /// A first packet is exempt from the hole check, so a peer picks its frame; a frame more than a ring
-    /// past the start is one that the input queue drops, and the peer must not count it as received.
+    /// A first packet is exempt from the hole check only up to the input delay of the session, which is the frame
+    /// that a sender files its first real input at; a frame past it leaves frames that never arrive, and the peer
+    /// must not count it as received.
     #[test]
-    fn a_first_packet_far_past_the_ring_is_dropped_not_received() {
+    fn a_first_packet_past_the_input_delay_is_dropped_and_one_at_it_is_taken() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut peer = running_peer();
+        let mut late = running_peer();
+        late.input_delay = 3;
+        let mut on_time = running_peer();
+        on_time.input_delay = 3;
         let mut replies = Vec::new();
 
-        let (inputs, _) = peer.on_message(&input_packet(1_000_000, &[1]), &mut replies);
+        let (far, _) = late.on_message(&input_packet(100, &[1]), &mut replies);
+        let (past, _) = late.on_message(&input_packet(4, &[1]), &mut replies);
+        let (at, _) = on_time.on_message(&input_packet(3, &[1]), &mut replies);
 
         assert!(
-            inputs.is_empty(),
-            "nothing is handed on from a frame the ring cannot hold"
+            far.is_empty(),
+            "a frame far past the delay is dropped, though the ring holds it"
         );
+        assert!(past.is_empty(), "a frame one past the delay is dropped");
         assert_eq!(
-            peer.received_through(),
+            late.received_through(),
             None,
             "a dropped packet is not a received frame"
         );
+        assert_eq!(at.len(), 1, "a first packet at the delay is taken");
     }
 }

@@ -156,7 +156,7 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             .map(|(index, address)| (PlayerHandle::new(index), address));
         let peers: Vec<PeerProtocol<T>> = handles
             .filter(|(handle, _)| *handle != local_handle)
-            .map(|(handle, address)| PeerProtocol::new(address, handle, magic))
+            .map(|(handle, address)| PeerProtocol::new(address, handle, magic, input_delay))
             .collect();
         Ok(Self {
             sync: Sync::new(num_players, max_prediction, input_delay, local_handle),
@@ -327,9 +327,10 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
 
     /// Supply this peer's input for the current frame.
     ///
-    /// Safe to call repeatedly for the same frame — the latest value wins,
-    /// which is what makes retrying after a declined `advance_frame`
-    /// straightforward.
+    /// Safe to call repeatedly for the same frame, which is what makes retrying
+    /// after a declined `advance_frame` straightforward. The value that `advance_frame` filed
+    /// for the frame is the one that stands: a later call replaces the input only until the
+    /// frame has been tried once, and then it is the input of the next frame.
     ///
     /// # Errors
     /// Never currently; the signature returns `Result` so that a future
@@ -378,6 +379,9 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
         let current = self.sync.current_frame();
         if self.filed_at != Some(current) {
             let frame = self.sync.file_local_input(self.local_handle, input)?;
+            // `filed_at` is set even when the queue dropped the input (a frame it already holds, which
+            // peers have had in an earlier packet): a drop is the same on a retry, so there is nothing
+            // to file or send again.
             self.filed_at = Some(current);
             if frame != Frame::NULL {
                 for peer in &mut self.peers {
