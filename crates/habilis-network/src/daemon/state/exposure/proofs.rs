@@ -59,6 +59,9 @@ fn each_step_reports_what_it_names_and_an_unsurface_leaves_a_held_back_return() 
             if entry == Some(Shown::HeldBack) {
                 assert_eq!(next, entry, "an unsurface leaves a held-back return");
             }
+            if entry == Some(Shown::Surfaced) {
+                assert_eq!(next, None, "a peer that leaves is no longer shown");
+            }
         }
     }
     kani::cover!(
