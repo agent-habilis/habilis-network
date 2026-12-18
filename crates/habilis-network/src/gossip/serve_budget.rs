@@ -1,6 +1,7 @@
 //! How many slice answers this node sends in a window, per endpoint and in all.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 
 use habilis_network_protocol::Channel;
 use habilis_network_util::clock::Instant;
@@ -9,43 +10,97 @@ use habilis_network_util::tuning::{
 };
 use iroh::EndpointId;
 
+use crate::table::Table;
+
 /// The answers that this node gives to slice pulls and page requests in one window.
 ///
 /// A pull and a page request both count. The count is per endpoint, the connection that the answer
 /// goes to. The endpoint is proven by TLS, and a signing key costs nothing to make, so a key would let
 /// one peer take every answer of a window. A request over the budget gets no answer, and the asker asks
 /// again at its next tick.
-#[derive(Debug, Default)]
-pub(crate) struct ServeBudget {
+///
+/// The slot of a count, the stamp of the window and the table are parameters (the defaults are the real ones), so
+/// that a proof runs the same code on small integers and an array.
+#[derive(Debug)]
+pub(crate) struct ServeBudget<
+    Slot = (EndpointId, Channel),
+    Stamp = Instant,
+    Counts = HashMap<(EndpointId, Channel), usize>,
+> {
     /// When the current window began. `None` before the first answer.
-    window_start: Option<Instant>,
+    window_start: Option<Stamp>,
     /// The answers in this window, in all.
     global: usize,
     /// The answers in this window, per endpoint and channel.
-    per_endpoint: HashMap<(EndpointId, Channel), usize>,
+    per_endpoint: Counts,
+    kinds: PhantomData<Slot>,
+}
+
+impl<Slot, Stamp, Counts: Default> Default for ServeBudget<Slot, Stamp, Counts> {
+    fn default() -> Self {
+        Self {
+            window_start: None,
+            global: 0,
+            per_endpoint: Counts::default(),
+            kinds: PhantomData,
+        }
+    }
+}
+
+/// How many answers a window holds: for one endpoint on one channel, and in all.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServeLimits {
+    /// The most answers for one endpoint on one channel.
+    pub(crate) per_slot: usize,
+    /// The most answers in all.
+    pub(crate) in_all: usize,
+}
+
+impl<Slot, Stamp, Counts> ServeBudget<Slot, Stamp, Counts>
+where
+    Slot: Copy,
+    Stamp: Copy,
+    Counts: Table<Slot, usize>,
+{
+    /// [`ServeBudget::admit`] for any slot and stamp. `window_over` says whether a window that began at a stamp has
+    /// ended.
+    pub(crate) fn admit_with(
+        &mut self,
+        slot: Slot,
+        stamp: Stamp,
+        limits: ServeLimits,
+        window_over: impl FnOnce(Stamp) -> bool,
+    ) -> bool {
+        if self.window_start.is_none_or(window_over) {
+            self.window_start = Some(stamp);
+            self.global = 0;
+            self.per_endpoint.clear();
+        }
+        if self.global >= limits.in_all {
+            return false;
+        }
+        let spent = self.per_endpoint.get(&slot).copied().unwrap_or(0);
+        if spent >= limits.per_slot {
+            return false;
+        }
+        self.per_endpoint.insert(slot, spent + 1);
+        self.global += 1;
+        true
+    }
 }
 
 impl ServeBudget {
     /// Spends one answer for `endpoint` on `channel` at `now`, if the window has room for it.
     pub(crate) fn admit(&mut self, endpoint: EndpointId, channel: Channel, now: Instant) -> bool {
-        let window_over = self
-            .window_start
-            .is_none_or(|start| now.duration_since(start) >= DIGEST_SERVE_WINDOW);
-        if window_over {
-            self.window_start = Some(now);
-            self.global = 0;
-            self.per_endpoint.clear();
-        }
-        if self.global >= DIGEST_SERVES_GLOBAL {
-            return false;
-        }
-        let spent = self.per_endpoint.entry((endpoint, channel)).or_insert(0);
-        if *spent >= DIGEST_SERVES_PER_WINDOW {
-            return false;
-        }
-        *spent += 1;
-        self.global += 1;
-        true
+        self.admit_with(
+            (endpoint, channel),
+            now,
+            ServeLimits {
+                per_slot: DIGEST_SERVES_PER_WINDOW,
+                in_all: DIGEST_SERVES_GLOBAL,
+            },
+            |start| now.duration_since(start) >= DIGEST_SERVE_WINDOW,
+        )
     }
 }
 
@@ -130,3 +185,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

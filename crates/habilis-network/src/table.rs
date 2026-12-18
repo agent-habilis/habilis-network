@@ -32,6 +32,9 @@ pub(crate) trait Table<Key, Value> {
     /// How many keys have a value.
     fn len(&self) -> usize;
 
+    /// Drop every entry.
+    fn clear(&mut self);
+
     /// Keep the entries that `keep` says yes to.
     fn retain(&mut self, keep: impl FnMut(&Key, &mut Value) -> bool);
 }
@@ -63,6 +66,10 @@ impl<Key: Eq + Hash, Value> Table<Key, Value> for HashMap<Key, Value> {
 
     fn len(&self) -> usize {
         HashMap::len(self)
+    }
+
+    fn clear(&mut self) {
+        HashMap::clear(self);
     }
 
     fn retain(&mut self, keep: impl FnMut(&Key, &mut Value) -> bool) {

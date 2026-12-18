@@ -92,6 +92,12 @@ impl<Key: PartialEq + Copy, Value: Copy> Table<Key, Value> for VecTable<Key, Val
         count
     }
 
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+    }
+
     fn retain(&mut self, mut keep: impl FnMut(&Key, &mut Value) -> bool) {
         for slot in &mut self.slots {
             if let Some((key, value)) = slot
