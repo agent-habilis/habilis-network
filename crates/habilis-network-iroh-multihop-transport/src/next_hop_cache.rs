@@ -202,6 +202,45 @@ mod tests {
         assert_eq!(calls.get(), 2, "the value was computed again");
     }
 
+    /// Below its cap the cache keeps every entry: a destination asked again is a hit, and only the entry that finds the map full
+    /// starts it again.
+    #[test]
+    fn a_cache_below_its_cap_keeps_what_it_holds_and_a_full_one_starts_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let key = CacheKey {
+            topology: 1,
+            gate: 1,
+        };
+        let mut cache: NextHopCache = NextHopCache::with_cap(3);
+        let calls = Cell::new(0);
+        for seed in 1..=3 {
+            ask(&mut cache, key, id(seed), NextHop::Unreachable, &calls);
+        }
+        assert_eq!(calls.get(), 3, "three destinations, three computations");
+
+        for seed in 1..=3 {
+            ask(&mut cache, key, id(seed), NextHop::Unreachable, &calls);
+        }
+        assert_eq!(
+            calls.get(),
+            3,
+            "a cache at its cap still answers the entries it holds"
+        );
+
+        ask(&mut cache, key, id(4), NextHop::Unreachable, &calls);
+        assert_eq!(
+            cache.hops.len(),
+            1,
+            "a new entry at the cap starts the map again"
+        );
+        ask(&mut cache, key, id(1), NextHop::Unreachable, &calls);
+        assert_eq!(
+            calls.get(),
+            5,
+            "an entry dropped by the restart is computed again"
+        );
+    }
+
     /// A flood of destinations that do not exist cannot grow the cache past its cap: past it the map starts again,
     /// and a destination asked again is computed again.
     #[test]
