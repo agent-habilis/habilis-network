@@ -11,7 +11,8 @@ use crate::binds_codec::{bind_line, parse_bind_line};
 use crate::row_codec::{decode_map, encode_map};
 
 use crate::{
-    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, Root, chunk_hash,
+    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, PassLedger, Root,
+    chunk_hash,
 };
 
 use std::error;
@@ -73,6 +74,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
 pub struct DiskStore {
     root: PathBuf,
     binds: Mutex<HashMap<String, (u64, i64, Root)>>,
+    /// The chunks taken while a reclamation pass was open.
+    ledger: PassLedger,
 }
 
 impl DiskStore {
@@ -94,6 +97,7 @@ impl DiskStore {
         Ok(Self {
             root,
             binds: Mutex::new(binds),
+            ledger: PassLedger::default(),
         })
     }
 
@@ -292,7 +296,15 @@ impl ChunkSource for DiskStore {
 }
 
 impl ChunkStore for DiskStore {
-    fn put(&self, hash: ChunkHash, bytes: &[u8]) -> impl Future<Output = Result<(), ChunkError>> {
+    fn ledger(&self) -> &PassLedger {
+        &self.ledger
+    }
+
+    fn put_chunk(
+        &self,
+        hash: ChunkHash,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<(), ChunkError>> {
         future::ready(self.put_now(hash, bytes))
     }
 

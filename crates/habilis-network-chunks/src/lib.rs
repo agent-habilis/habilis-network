@@ -65,6 +65,7 @@ mod chunk_map;
 mod chunk_store;
 mod coverage;
 mod marking;
+mod pass_ledger;
 mod row_codec;
 
 pub use chunk_hash::{ChunkHash, Root, chunk_hash};
@@ -72,6 +73,7 @@ pub use chunk_map::{ChunkMap, ChunkMapBuilder, chunk_count};
 pub use chunk_store::{ChunkSource, ChunkStore};
 pub use coverage::{Coverage, FileId};
 pub use marking::{Live, Marking};
+pub use pass_ledger::PassLedger;
 
 mod chunk_error;
 

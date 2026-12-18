@@ -20,7 +20,8 @@ use std::{future, slice};
 use crate::ChunkError;
 
 use crate::{
-    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, Root, chunk_hash,
+    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, PassLedger, Root,
+    chunk_hash,
 };
 
 /// Poisoning is a panic in another thread, not a condition worth modelling
@@ -43,6 +44,8 @@ pub struct InMemoryStore {
     maps: Mutex<HashMap<Root, ChunkMap>>,
     /// `key -> (size, mtime, root)`, the version gate.
     binds: Mutex<HashMap<String, (u64, i64, Root)>>,
+    /// The chunks taken while a reclamation pass was open.
+    ledger: PassLedger,
 }
 
 impl InMemoryStore {
@@ -215,7 +218,15 @@ impl ChunkSource for InMemoryStore {
 }
 
 impl ChunkStore for InMemoryStore {
-    fn put(&self, hash: ChunkHash, bytes: &[u8]) -> impl Future<Output = Result<(), ChunkError>> {
+    fn ledger(&self) -> &PassLedger {
+        &self.ledger
+    }
+
+    fn put_chunk(
+        &self,
+        hash: ChunkHash,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<(), ChunkError>> {
         future::ready(self.put_now(hash, bytes))
     }
 

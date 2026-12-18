@@ -38,9 +38,11 @@ use crate::{ChunkError, ChunkHash, ChunkStore, Root};
 /// ```
 #[derive(Debug)]
 #[must_use = "a pass that is not swept reclaims nothing"]
-pub struct Marking<'store, Store> {
+pub struct Marking<'store, Store: ChunkStore> {
     store: &'store Store,
     live: Live,
+    /// The number of this pass in the ledger of the store.
+    id: u64,
 }
 
 /// The chunks that a pass marked, which a sweep keeps. Only a [`Marking`] builds one, so a store cannot be swept
@@ -57,22 +59,38 @@ pub struct Marking<'store, Store> {
 /// ```
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct Live(HashSet<ChunkHash>);
+pub struct Live {
+    marked: HashSet<ChunkHash>,
+    /// The chunks that the store took after the pass began: in no marked root yet, and not garbage.
+    taken: HashSet<ChunkHash>,
+}
 
 impl Live {
-    /// Whether the pass marked `hash`.
+    /// Whether a sweep keeps a chunk: it was marked, or the store took it after the pass began. Every other chunk is
+    /// garbage of an earlier time.
+    #[must_use]
+    pub(crate) fn keeps(marked: bool, taken_since_start: bool) -> bool {
+        marked || taken_since_start
+    }
+
+    /// Whether the sweep keeps `hash`: the pass marked it, or the store took it while the pass was open.
     #[must_use]
     pub fn contains(&self, hash: &ChunkHash) -> bool {
-        self.0.contains(hash)
+        Self::keeps(self.marked.contains(hash), self.taken.contains(hash))
     }
 }
 
 impl<'store, Store: ChunkStore> Marking<'store, Store> {
-    /// A pass over `store` with nothing marked yet. [`ChunkStore::start_marking`] is the way in.
+    /// A pass over `store` with nothing marked yet. [`ChunkStore::start_marking`] is the way in. The store notes every
+    /// chunk that it takes from now on, so the sweep keeps it.
     pub(crate) fn new(store: &'store Store) -> Self {
         Self {
             store,
-            live: Live(HashSet::new()),
+            live: Live {
+                marked: HashSet::new(),
+                taken: HashSet::new(),
+            },
+            id: store.ledger().begin(),
         }
     }
 
@@ -92,7 +110,7 @@ impl<'store, Store: ChunkStore> Marking<'store, Store> {
                     .to_owned(),
             )
         })?;
-        self.live.0.extend(map.leaves().iter().copied());
+        self.live.marked.extend(map.leaves().iter().copied());
         Ok(())
     }
 
@@ -100,7 +118,18 @@ impl<'store, Store: ChunkStore> Marking<'store, Store> {
     ///
     /// # Errors
     /// Whatever the backend raises while it deletes.
-    pub async fn sweep(self) -> Result<u64, ChunkError> {
+    pub async fn sweep(mut self) -> Result<u64, ChunkError> {
+        self.live.taken = self.store.ledger().finish(self.id);
         self.store.sweep_except(&self.live).await
     }
 }
+
+impl<Store: ChunkStore> Drop for Marking<'_, Store> {
+    /// A pass that is dropped, or swept, is no longer open: the ledger stops noting for it.
+    fn drop(&mut self) {
+        self.store.ledger().finish(self.id);
+    }
+}
+
+#[cfg(kani)]
+mod proofs;

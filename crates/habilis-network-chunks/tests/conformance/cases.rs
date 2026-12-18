@@ -531,6 +531,48 @@ async fn a_sweep_with_no_marks_clears_everything(harness: &impl Harness) {
     );
 }
 
+/// A pass marks what is stored when it looks, and a chunk that a writer stores after the pass began is in no marked
+/// root yet: the sweep must keep it, and still drop the unmarked chunk that was stored before the pass.
+async fn a_chunk_put_during_a_pass_survives_its_sweep(harness: &impl Harness) {
+    let store = harness.store();
+    let kept_bytes = body(1024, 21);
+    let early_bytes = body(1024, 22);
+    let late_bytes = body(1024, 23);
+    let (kept, early, late) = (
+        ChunkMap::build(&kept_bytes),
+        ChunkMap::build(&early_bytes),
+        ChunkMap::build(&late_bytes),
+    );
+    for (map, bytes) in [(&kept, &kept_bytes), (&early, &early_bytes)] {
+        store.put_map(map).await.expect("put_map");
+        store
+            .put(map.leaf(0).expect("one"), bytes)
+            .await
+            .expect("put");
+    }
+
+    let mut pass = store.start_marking();
+    pass.mark(kept.root()).await.expect("mark");
+    store
+        .put(late.leaf(0).expect("one"), &late_bytes)
+        .await
+        .expect("put during the pass");
+    let dropped = pass.sweep().await.expect("sweep");
+
+    assert_eq!(
+        dropped, 1,
+        "only the chunk stored before the pass is dropped"
+    );
+    assert!(
+        store.has(late.leaf(0).expect("one")).await.expect("has"),
+        "a chunk stored during the pass was swept"
+    );
+    assert!(
+        !store.has(early.leaf(0).expect("one")).await.expect("has"),
+        "an unmarked chunk stored before the pass survived"
+    );
+}
+
 /// The case a reference count would get wrong and mark-and-sweep gets right for
 /// free: a chunk two files share survives a pass that marks only one of them.
 async fn a_shared_chunk_survives_a_sweep_that_marks_only_one_owner(harness: &impl Harness) {
@@ -953,6 +995,13 @@ mod mem {
     }
 
     #[test]
+    fn a_chunk_put_during_a_pass_survives_its_sweep() {
+        block_on(super::a_chunk_put_during_a_pass_survives_its_sweep(
+            &MemHarness(InMemoryStore::new()),
+        ));
+    }
+
+    #[test]
     fn a_shared_chunk_survives_a_sweep_that_marks_only_one_owner() {
         block_on(
             super::a_shared_chunk_survives_a_sweep_that_marks_only_one_owner(&MemHarness(
@@ -1136,6 +1185,13 @@ mod fs_store {
     #[test]
     fn a_sweep_with_no_marks_clears_everything() {
         block_on(super::a_sweep_with_no_marks_clears_everything(
+            &FsHarness::new(),
+        ));
+    }
+
+    #[test]
+    fn a_chunk_put_during_a_pass_survives_its_sweep() {
+        block_on(super::a_chunk_put_during_a_pass_survives_its_sweep(
             &FsHarness::new(),
         ));
     }

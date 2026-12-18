@@ -26,6 +26,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::iter::Enumerate;
 use std::slice;
+use std::sync::Arc;
 
 use crate::ChunkError;
 use crate::binds_codec::{bind_line, parse_bind_line};
@@ -38,7 +39,8 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{IdbDatabase, IdbFactory, IdbRequest, IdbTransaction, IdbTransactionMode};
 
 use crate::{
-    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, Root, chunk_hash,
+    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, PassLedger, Root,
+    chunk_hash,
 };
 use js_sys::{Reflect, Reflect as jssys_Reflect};
 
@@ -181,6 +183,9 @@ fn version_of(db: &IdbDatabase) -> u32 {
 #[derive(Debug, Clone)]
 pub struct IdbStore {
     db: IdbDatabase,
+    /// The chunks taken while a reclamation pass was open, shared by the clones of the store.
+    // the clones of the handle share one ledger
+    ledger: Arc<PassLedger>,
 }
 
 impl IdbStore {
@@ -240,7 +245,10 @@ impl IdbStore {
             return Self::open_at(&factory, name, next).await;
         }
 
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            ledger: Arc::default(),
+        })
     }
 
     /// Open at an explicit version, creating whatever stores are absent.
@@ -272,7 +280,10 @@ impl IdbStore {
                 "{name} is missing its object stores even after an upgrade"
             )));
         }
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            ledger: Arc::default(),
+        })
     }
 
     /// Adopt an existing database, **without creating one**.
@@ -554,7 +565,11 @@ impl ChunkSource for IdbStore {
 }
 
 impl ChunkStore for IdbStore {
-    async fn put(&self, hash: ChunkHash, bytes: &[u8]) -> Result<(), ChunkError> {
+    fn ledger(&self) -> &PassLedger {
+        &self.ledger
+    }
+
+    async fn put_chunk(&self, hash: ChunkHash, bytes: &[u8]) -> Result<(), ChunkError> {
         let actual = chunk_hash(bytes);
         if actual != hash {
             return Err(ChunkError::Malformed(format!(
