@@ -3,7 +3,7 @@
 use iroh::endpoint::{ReadExactError, RecvStream, SendStream, WriteError};
 
 use super::committed::Committed;
-use super::send_fault::{SendCause, SendFault, SendPhase};
+use super::send_fault::{BeforeCommit, SendCause, SendFault};
 use super::uncommitted_stream::UncommittedStream;
 use crate::transport::unicast_acceptor::HELD;
 
@@ -30,8 +30,8 @@ impl OutgoingFrame {
     /// before the first byte.
     pub(super) async fn write(&mut self, bytes: &[u8]) -> Result<(), SendFault> {
         let Ok(length) = u32::try_from(bytes.len()) else {
-            return Err(SendFault::at(
-                SendPhase::Writing,
+            return Err(SendFault::before(
+                BeforeCommit::Writing,
                 SendCause::Lost("the frame is longer than its length can name".to_owned()),
             ));
         };
@@ -39,7 +39,7 @@ impl OutgoingFrame {
             .write(&length.to_be_bytes(), bytes)
             .await
             .map_err(|error: WriteError| {
-                SendFault::at(SendPhase::Writing, SendCause::Lost(error.to_string()))
+                SendFault::before(BeforeCommit::Writing, SendCause::Lost(error.to_string()))
             })
     }
 

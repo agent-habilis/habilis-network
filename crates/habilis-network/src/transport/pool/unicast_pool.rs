@@ -4,7 +4,7 @@ use super::in_flight_dial::InFlightDial;
 use super::outgoing_frame::OutgoingFrame;
 use super::plan_release::PlanRelease;
 use super::registration::Registration;
-use super::send_fault::{SendCause, SendFault, SendPhase};
+use super::send_fault::{AfterCause, BeforeCommit, SendCause, SendFault};
 use super::timeouts::{
     AT_CEILING, COOLDOWN_REFUSED, DIAL_FAILURE_COOLDOWN, DIAL_TIMEOUT, PATH_SELECT_TIMEOUT,
     PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
@@ -1347,11 +1347,11 @@ pub(super) async fn send_one(
     let deadline = PoolInstant::now() + SEND_TIMEOUT;
     let (stream, held) = match time::timeout(SEND_TIMEOUT, connection.open_bi()).await {
         Ok(opened) => opened.map_err(|error| {
-            SendFault::at(SendPhase::Opening, SendCause::Lost(error.to_string()))
+            SendFault::before(BeforeCommit::Opening, SendCause::Lost(error.to_string()))
         })?,
         Err(_) => {
-            return Err(SendFault::at(
-                SendPhase::Opening,
+            return Err(SendFault::before(
+                BeforeCommit::Opening,
                 SendCause::TimedOut(SEND_TIMEOUT),
             ));
         }
@@ -1361,8 +1361,8 @@ pub(super) async fn send_one(
     match time::timeout(left_to_write, frame.write(bytes)).await {
         Ok(written) => written?,
         Err(_) => {
-            return Err(SendFault::at(
-                SendPhase::Writing,
+            return Err(SendFault::before(
+                BeforeCommit::Writing,
                 SendCause::TimedOut(SEND_TIMEOUT),
             ));
         }
@@ -1374,8 +1374,8 @@ pub(super) async fn send_one(
         Ok(Ok(())) => {}
         Ok(Err(error)) => return Err(fault_of_held(&error)),
         Err(_) => {
-            return Err(SendFault::at(
-                SendPhase::AwaitingHeld,
+            return Err(SendFault::before(
+                BeforeCommit::AwaitingHeld,
                 SendCause::TimedOut(SEND_ANSWER_TIMEOUT),
             ));
         }
@@ -1383,16 +1383,10 @@ pub(super) async fn send_one(
     let mut committed = frame.commit()?;
     match time::timeout(SEND_ANSWER_TIMEOUT, committed.delivered()).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(SendFault::at(
-            SendPhase::Committed,
-            SendCause::Lost(error.to_string()),
-        )),
+        Ok(Err(error)) => Err(committed.fault(AfterCause::Lost(error.to_string()))),
         Err(_) => {
             committed.stop();
-            Err(SendFault::at(
-                SendPhase::Committed,
-                SendCause::TimedOut(SEND_ANSWER_TIMEOUT),
-            ))
+            Err(committed.fault(AfterCause::TimedOut(SEND_ANSWER_TIMEOUT)))
         }
     }
 }
@@ -1409,7 +1403,7 @@ fn fault_of_held(error: &ReadExactError) -> SendFault {
     } else {
         SendCause::Lost(error.to_string())
     };
-    SendFault::at(SendPhase::AwaitingHeld, cause)
+    SendFault::before(BeforeCommit::AwaitingHeld, cause)
 }
 
 /// Whether the connection is the cause of a failed send, the only cause that a second send on a
