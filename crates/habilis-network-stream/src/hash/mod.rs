@@ -91,9 +91,9 @@ mod tests {
         }
     }
 
-    /// The bytes of a hash minted by the code at the base commit. A change
-    /// here is a wire change: tokens of this shape exist outside the code.
-    const GOLDEN: &str = "JNa7ZgZwvMzW441NiDGTgK654QRhVajAbdBBcye6WJ3gqu3uyqWdEZZAUNs5cyu9H6FsPMQhkgfib2UHxLsS7a3Xq8jURe1VErA8rdM3UdgvXdmQH74aYiQHPj6hFUCK8dkMb5eFCLZy8D3f3cYXiScH5c7Uk23z4gfeoEbH3ZPX2DSk8niKsyZG1C2mtWdpeMuYQc5f4ytXUKRb5vPHyKrKT4BKPSjA3rK";
+    /// The text of a hash. A change here is a wire change: tokens of this shape exist outside the code. The file has no
+    /// final newline, so it is the token.
+    const GOLDEN: &str = include_str!("../../wire-vectors/stream-hash.txt");
 
     #[test]
     fn encode_matches_the_golden_string() {
@@ -138,12 +138,13 @@ mod tests {
     #[test]
     fn header_bytes_are_the_id_then_the_secret() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut expected = vec![1; ID_LEN];
-        expected.extend_from_slice(&[2; SECRET_LEN]);
+        let fixture = include_str!("../../wire-vectors/stream-open-header.hex").trim_end();
+        let header = sample(TransportPolicy::default()).header_bytes();
+        let hex: Vec<String> = header.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(
-            sample(TransportPolicy::default()).header_bytes().as_slice(),
-            expected.as_slice(),
-            "the header bytes are the id then the secret"
+            hex.concat(),
+            fixture,
+            "the header differs from wire-vectors/stream-open-header.hex"
         );
     }
 
