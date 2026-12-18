@@ -467,3 +467,6 @@ async fn hash_file(path: PathBuf) -> Result<(BlobDigest, u64)> {
     .await
     .context("blob hash task panicked")?
 }
+
+#[cfg(kani)]
+mod proofs;
