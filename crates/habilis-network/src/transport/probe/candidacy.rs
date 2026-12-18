@@ -30,7 +30,14 @@ impl Hold {
     ];
 
     fn bit(self) -> u8 {
-        1 << (self as u8)
+        match self {
+            Self::Rendezvous => 0b00_0001,
+            Self::Linked => 0b00_0010,
+            Self::Pending => 0b00_0100,
+            Self::Cooldown => 0b00_1000,
+            Self::Blocked => 0b01_0000,
+            Self::NotDirect => 0b10_0000,
+        }
     }
 
     fn name(self) -> &'static str {
@@ -106,19 +113,26 @@ pub(crate) enum Pass {
 
 impl Pass {
     fn filters(self) -> Holds {
-        let (linked, pending, cooldown, blocked, direct) = match self {
-            Self::Fill => (true, false, true, true, false),
-            Self::Join => (true, false, false, false, true),
-            Self::Retry { distrust_links } => (!distrust_links, true, true, true, false),
-        };
-        Holds::holding([
-            (Hold::Rendezvous, true),
-            (Hold::Linked, linked),
-            (Hold::Pending, pending),
-            (Hold::Cooldown, cooldown),
-            (Hold::Blocked, blocked),
-            (Hold::NotDirect, direct),
-        ])
+        match self {
+            Self::Fill => Holds::holding([
+                (Hold::Rendezvous, true),
+                (Hold::Linked, true),
+                (Hold::Cooldown, true),
+                (Hold::Blocked, true),
+            ]),
+            Self::Join => Holds::holding([
+                (Hold::Rendezvous, true),
+                (Hold::Linked, true),
+                (Hold::NotDirect, true),
+            ]),
+            Self::Retry { distrust_links } => Holds::holding([
+                (Hold::Rendezvous, true),
+                (Hold::Linked, !distrust_links),
+                (Hold::Pending, true),
+                (Hold::Cooldown, true),
+                (Hold::Blocked, true),
+            ]),
+        }
     }
 }
 

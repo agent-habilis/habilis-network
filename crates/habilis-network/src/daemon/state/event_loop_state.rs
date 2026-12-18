@@ -2737,8 +2737,10 @@ impl EventLoopState {
     pub(crate) fn retain_refused_endpoint(&mut self, key: AuthorKey, endpoint: EndpointAddr) {
         let id = endpoint.id;
         // The oldest key goes out for a new one at the cap, and its endpoint is released.
-        if let Some(oldest) = self.refused_keys.insert_evicting(key) {
-            self.release_refused_endpoint(&oldest);
+        if let Some(oldest) = self.refused_keys.insert_evicting(key)
+            && let Some(address) = self.refused_endpoints.remove(&oldest)
+        {
+            self.release_if_unowned(address.id);
         }
         let displaced = self.refused_endpoints.insert(key, endpoint);
         if let Some(old) = displaced
