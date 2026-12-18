@@ -32,3 +32,6 @@ impl Turn {
         self != Self::Wait
     }
 }
+
+#[cfg(kani)]
+mod proofs;
