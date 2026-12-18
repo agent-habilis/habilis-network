@@ -4,7 +4,7 @@
 use std::borrow::Borrow;
 use std::hash::Hash;
 
-use crate::bounded_fifo_set::{FifoCore, Members, Order};
+use crate::bounded_fifo_set::{FifoCore, Members, Order, Placed};
 
 /// The items a proof uses: `0..ITEMS`.
 const ITEMS: usize = 4;
@@ -231,4 +231,55 @@ fn the_members_and_the_age_order_stay_the_same_set_within_the_capacity() {
     }
     kani::cover!(core.members.len() == room && room > 1, "the set fills up");
     kani::cover!(core.members.len() == 0, "the set ends empty");
+}
+
+/// An insert reports the item that it evicted: exactly the oldest, and only when the set was full and the item
+/// was new. An item that was removed and inserted again holds one place, the newest, so it is not the next
+/// one evicted.
+#[kani::proof]
+#[kani::unwind(8)]
+fn an_insert_reports_the_oldest_it_evicted_and_a_reinserted_item_is_the_newest() {
+    let capacity: usize = kani::any_where(|capacity: &usize| *capacity <= 3);
+    let mut core: FifoCore<u8, Flags, Line> = FifoCore::new(capacity, Flags::new(), Line::new());
+    let room = capacity.max(1);
+    for _ in 0..3 {
+        let item: u8 = kani::any_where(|item: &u8| usize::from(*item) < ITEMS);
+        core.insert(item);
+    }
+    let gone: u8 = kani::any_where(|item: &u8| usize::from(*item) < ITEMS);
+    core.remove(&gone);
+    core.insert(gone);
+    assert_eq!(
+        core.order.items[core.order.length - 1],
+        gone,
+        "an item that is removed and inserted again is the newest, with no older place"
+    );
+    let oldest_before = core.order.front().copied();
+    let was_full = core.order.length == room;
+    let item: u8 = kani::any_where(|item: &u8| usize::from(*item) < ITEMS);
+    let was_present = core.members.contains(&item);
+
+    let placed = core.place(item);
+
+    match placed {
+        Placed::Present => assert!(was_present, "an item is present only if it was held"),
+        Placed::Added => assert!(
+            !was_present && !was_full,
+            "an add with no eviction needs room and a new item"
+        ),
+        Placed::Evicted(out) => {
+            assert!(
+                !was_present && was_full,
+                "an eviction needs a full set and a new item"
+            );
+            assert_eq!(Some(out), oldest_before, "the item that goes is the oldest");
+            assert!(
+                !core.members.contains(&out),
+                "the evicted item is no longer held"
+            );
+        }
+    }
+    kani::cover!(matches!(placed, Placed::Evicted(_)), "an eviction");
+    kani::cover!(placed == Placed::Added, "an add with room");
+    kani::cover!(placed == Placed::Present, "a repeat");
 }

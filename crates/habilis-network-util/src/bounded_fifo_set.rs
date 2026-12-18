@@ -51,6 +51,30 @@ impl<T: Clone + Eq + Hash> BoundedFifoSet<T> {
         self.core.insert(item)
     }
 
+    /// Insert `item` and return the item that this evicted, if any. An item that is already present
+    /// changes nothing and evicts nothing. The caller that owns state for each item releases the state
+    /// of the evicted one.
+    ///
+    /// # Examples
+    ///
+    /// The oldest item comes back when a full set takes a new one.
+    ///
+    /// ```
+    /// use habilis_network_util::bounded_fifo_set::BoundedFifoSet;
+    ///
+    /// let mut set = BoundedFifoSet::new(2);
+    /// assert_eq!(set.insert_evicting(1), None);
+    /// assert_eq!(set.insert_evicting(2), None);
+    /// assert_eq!(set.insert_evicting(2), None);
+    /// assert_eq!(set.insert_evicting(3), Some(1));
+    /// ```
+    pub fn insert_evicting(&mut self, item: T) -> Option<T> {
+        match self.core.place(item) {
+            Placed::Evicted(oldest) => Some(oldest),
+            Placed::Present | Placed::Added => None,
+        }
+    }
+
     /// Remove `item`, keeping the eviction queue consistent. `true` if present.
     pub fn remove<Query>(&mut self, item: &Query) -> bool
     where
@@ -172,6 +196,17 @@ impl<Item> Order<Item> for VecDeque<Item> {
     }
 }
 
+/// What an insert did to the set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Placed<Item> {
+    /// The item was held already: nothing changed.
+    Present,
+    /// The item was added, and there was room.
+    Added,
+    /// The item was added, and the oldest item went out for it.
+    Evicted(Item),
+}
+
 /// The rules of the set, over any membership and age structure: the capacity clamp, the insert that
 /// evicts the oldest, and the remove that keeps both halves in step.
 #[derive(Debug, Clone)]
@@ -197,16 +232,21 @@ impl<Item: Clone + Eq + Hash, Set: Members<Item>, Queue: Order<Item>> FifoCore<I
     }
 
     fn insert(&mut self, item: Item) -> bool {
+        !matches!(self.place(item), Placed::Present)
+    }
+
+    fn place(&mut self, item: Item) -> Placed<Item> {
         if !self.members.insert(item.clone()) {
-            return false;
+            return Placed::Present;
         }
         self.order.push_back(item);
         if self.order.len() > self.capacity
             && let Some(oldest) = self.order.pop_front()
         {
             self.members.remove(&oldest);
+            return Placed::Evicted(oldest);
         }
-        true
+        Placed::Added
     }
 
     fn contains<Query>(&self, item: &Query) -> bool
