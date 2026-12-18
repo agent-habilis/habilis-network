@@ -15,6 +15,7 @@
 //! difference between a suite anyone can run and one only its author can.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use xshell::Shell;
@@ -27,6 +28,7 @@ mod ffi;
 mod gate;
 mod kani;
 mod matrix;
+mod mutants;
 mod scope;
 mod selection;
 mod util;
@@ -98,6 +100,26 @@ enum Task {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Run cargo-mutants over the crates of `MUTANT_CRATES`: the tests that a change leaves green.
+    ///
+    /// Not part of `ci`, which must work without cargo-mutants. With `--changed` only the mutants of the lines that the
+    /// diff touches run, as the CI job does. Arguments after `--` go to `cargo mutants`, for example `-- --jobs 4`.
+    Mutants {
+        #[command(flatten)]
+        scope: Scope,
+        /// Only list the mutants that would run, and run none.
+        #[arg(long)]
+        list: bool,
+        /// Run one slice of the mutants, `k/n` (zero-based `k`).
+        #[arg(long, value_name = "K/N")]
+        shard: Option<String>,
+        /// Run a slice of the mutants of each crate that fits this many minutes in all, by the measured seconds per mutant.
+        #[arg(long, value_name = "MINUTES")]
+        budget: Option<u64>,
+        /// Extra arguments for `cargo mutants`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Build the C ABI staticlib and diff its exports against `habilis_network.h`.
     Ffi,
     /// Build habilis-network-wasm and emit its JS glue into packages/habilis-network-wasm/wasm.
@@ -163,6 +185,26 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
                 return Ok(());
             };
             kani::run(sh, &scope, &args)
+        }
+        Task::Mutants {
+            scope,
+            list,
+            shard,
+            budget,
+            args,
+        } => {
+            let in_diff = scope.is_changed();
+            let Some(scope) = scope.resolve(sh)? else {
+                return Ok(());
+            };
+            let options = mutants::Options {
+                list,
+                shard,
+                in_diff,
+                budget: budget.map(Duration::from_mins),
+                extra: args,
+            };
+            mutants::run(sh, &scope, &options)
         }
         Task::Ffi => ffi::run(sh),
         Task::BuildWasm => wasm::build_peer(sh),

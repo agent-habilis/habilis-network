@@ -1,0 +1,89 @@
+//! The crates under mutation and how the tests of each run.
+
+use std::time::Duration;
+
+/// What a missed mutant does to the run of its crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// A missed mutant is reported, and the run passes.
+    Report,
+    /// A missed mutant fails the run. A crate moves here once its baseline is clean.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no crate is at the gate yet: a clean baseline moves a crate here by one line"
+        )
+    )]
+    Gate,
+}
+
+/// One crate under mutation and how its tests run.
+#[derive(Debug)]
+pub(crate) struct MutantCrate {
+    /// The package name.
+    pub(crate) name: &'static str,
+    /// The features that the mutated build and its tests need, comma separated.
+    pub(crate) features: Option<&'static str>,
+    /// The arguments of `cargo test` for one mutant: the unit tests, and the named binaries that are hermetic.
+    pub(crate) test_args: &'static [&'static str],
+    /// The longest that the tests of one mutant may run.
+    pub(crate) timeout: Duration,
+    /// The seconds that one mutant takes at two jobs, measured by the baseline; the budget divides by it.
+    pub(crate) seconds_per_mutant: u64,
+    /// What a missed mutant does.
+    pub(crate) stage: Stage,
+}
+
+/// The crates that run under mutation. Tier 1: the hermetic unit tests are fast and the logic is dense. A crate joins the list
+/// in the commit that brings its baseline.
+pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
+    MutantCrate {
+        name: "habilis-network-protocol",
+        features: None,
+        test_args: &["--lib"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 30,
+        stage: Stage::Report,
+    },
+    MutantCrate {
+        name: "habilis-network-doc",
+        features: None,
+        test_args: &["--lib"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 30,
+        stage: Stage::Report,
+    },
+    MutantCrate {
+        name: "habilis-network-iroh-transport-util",
+        features: None,
+        test_args: &["--lib"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 30,
+        stage: Stage::Report,
+    },
+    MutantCrate {
+        name: "habilis-network-util",
+        features: None,
+        test_args: &["--lib"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 30,
+        stage: Stage::Report,
+    },
+    MutantCrate {
+        name: "habilis-network-chunks",
+        features: None,
+        test_args: &["--lib", "--test", "conformance"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 30,
+        stage: Stage::Report,
+    },
+    MutantCrate {
+        name: "habilis-network-netplay",
+        features: None,
+        test_args: &["--lib"],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 30,
+        stage: Stage::Report,
+    },
+];
