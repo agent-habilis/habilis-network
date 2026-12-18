@@ -26,6 +26,8 @@ exclude_globs = [
     "crates/habilis-network-bench-wasm/**",
     # reason: cfg(kani) only, never built by cargo test, its mutants are configuration noise.
     "crates/habilis-network-util/src/table/vec_table.rs",
+    # reason: compiled only with the test-hooks feature that the engine loopback tests drive; this crate's unit tests build without it.
+    "crates/habilis-network-iroh-transport-util/src/rung/hooks.rs",
     # reason: the WebRTC code that only the `web` (browser) build compiles.
     "crates/habilis-network-iroh-webrtc-transport/src/web/**",
     # reason: the WebRTC benchmark harness needs a live peer, which no unit test starts.
