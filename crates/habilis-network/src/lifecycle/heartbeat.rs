@@ -217,6 +217,14 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
         .filter(|key| state.quiet_silence(key, now) > Some(QUIET_TTL));
     let gone: Vec<AuthorKey> = too_old.copied().collect();
     for key in gone {
+        // A peer that is gone for good is not re-dialed when this node loses its links
+        // (`rebridge_known`, the resubscribe): its endpoint leaves the known endpoints, unless a
+        // link to it is live again. Its dial hint stays for its return (habilis-network#69).
+        if let Some(address) = state.address_of(&key)
+            && !state.linked_endpoints.contains(&address.id)
+        {
+            state.known_endpoints.remove(&address.id);
+        }
         state.quiet.remove(&key);
         state.quiet_since.remove(&key);
         state.clock_evidence.quiet_aged.remove(&key);
@@ -822,6 +830,60 @@ mod tests {
         assert!(
             state.clock_evidence.lapsed_quiet.contains(&again),
             "the key that lapsed last survives the cap, since an older key is dropped first"
+        );
+    }
+
+    /// A peer that is quiet for more than the quiet TTL is gone for good: no path dials it any
+    /// more (habilis-network#69). It leaves the known endpoints, which `rebridge_known` and the
+    /// resubscribe dial when this node has no link, and the member addresses, which the fill of the
+    /// active view and the probes dial. Its dial hint stays for its return. A peer quiet for less
+    /// than the TTL may still come back, and keeps all three.
+    #[test]
+    fn a_peer_quiet_past_the_ttl_is_dialed_by_no_path_and_keeps_its_hint() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let long_gone = Instant::now()
+            .checked_sub(QUIET_TTL + Duration::from_secs(60))
+            .expect("the monotonic clock has run past the quiet TTL since boot");
+        let recent = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("the monotonic clock has run past 60 s since boot");
+        let gone = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let away = iroh::SecretKey::from_bytes(&[10; 32]).public();
+        for (name, heard, endpoint) in [
+            ("swift-cedar", long_gone, gone),
+            ("lost-heron", recent, away),
+        ] {
+            state.quiet_for_test(name);
+            state.quiet_since.insert(test_key(name), heard);
+            state.bind_peer_endpoint(
+                test_key(name),
+                nick(name),
+                iroh::EndpointAddr::new(endpoint),
+            );
+            state.known_endpoints.insert(endpoint);
+        }
+
+        tick_sweep(&mut state, &SilentSink);
+
+        let dialed: Vec<iroh::EndpointId> = state
+            .member_addresses()
+            .iter()
+            .map(|address| address.id)
+            .collect();
+        assert!(
+            !state.known_endpoints.contains(&gone) && !dialed.contains(&gone),
+            "a peer quiet past the TTL is not dialed: known {}, member addresses {dialed:?}",
+            state.known_endpoints.contains(&gone)
+        );
+        assert_eq!(
+            state.peer_endpoints.get("swift-cedar"),
+            Some(&iroh::EndpointAddr::new(gone)),
+            "it keeps its dial hint for its return"
+        );
+        assert!(
+            state.known_endpoints.contains(&away) && dialed.contains(&away),
+            "a peer quiet for a minute is still dialed"
         );
     }
 

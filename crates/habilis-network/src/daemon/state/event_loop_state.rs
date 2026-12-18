@@ -1974,9 +1974,11 @@ impl EventLoopState {
             .then_some(address)
     }
 
-    /// The dial address of each member of the roster: one for each key that is a peer, quiet or
-    /// lapsed, as [`address_of`](Self::address_of) gives it, and the hint of a nickname that no key
-    /// of the roster uses yet. A nickname is a label that two live keys can share, so a list
+    /// The dial address of each member of the roster: one for each key that is a peer or quiet,
+    /// as [`address_of`](Self::address_of) gives it, and the hint of a nickname that no key of the
+    /// roster uses yet. A lapsed key (quiet past the quiet TTL) keeps its hint for its return, but
+    /// it is not dialed: a peer that is gone for good would be dialed for ever, at an address that
+    /// another program can own by then (habilis-network#69). A nickname is a label that two live keys can share, so a list
     /// by nickname holds one row where the roster holds two members. Two members never share an
     /// endpoint here: a row appears once for each endpoint.
     pub(crate) fn member_addresses(&self) -> Vec<EndpointAddr> {
@@ -1994,9 +1996,16 @@ impl EventLoopState {
     }
 
     /// The rows of [`Self::member_addresses`] before the removal of repeats: the address of each
-    /// key of the roster, then the hint of each nickname that no key owns yet.
+    /// key that is not lapsed, then the hint of each nickname that no key owns yet.
     fn member_address_stream(&self) -> impl Iterator<Item = EndpointAddr> + '_ {
-        let by_key = self.names.keys().filter_map(|key| self.address_of(key));
+        // A lapsed key that came back is a peer again, and it is dialed.
+        let gone_for_good = |key: &AuthorKey| {
+            self.clock_evidence.lapsed_quiet.contains(key)
+                && !self.peers.contains(key)
+                && !self.quiet.contains(key)
+        };
+        let dialed = self.names.keys().filter(move |key| !gone_for_good(key));
+        let by_key = dialed.filter_map(|key| self.address_of(key));
         let unowned = self
             .peer_endpoints
             .iter()
