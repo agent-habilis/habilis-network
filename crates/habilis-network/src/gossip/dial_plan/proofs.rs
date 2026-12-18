@@ -26,7 +26,7 @@ fn any_facts(own: u8, peer: u8) -> DialFacts<u8> {
 
 /// A dial happens only for a peer that is not linked, with room for a link, off cooldown and not blocked.
 #[kani::proof]
-fn a_dial_needs_room_no_link_no_cooldown_and_no_block() {
+fn a_dial_needs_room_no_link_no_cooldown_no_block_and_no_deferral() {
     let own: u8 = kani::any();
     let peer: u8 = kani::any();
     let facts = any_facts(own, peer);
@@ -47,7 +47,7 @@ fn a_dial_needs_room_no_link_no_cooldown_and_no_block() {
     kani::cover!(plan == DialPlan::Defer, "a deferral");
     kani::cover!(
         plan == DialPlan::Hold && facts.link == LinkRoom::Linked,
-        "a held peer that is already linked"
+        "a peer that is held because it is already linked"
     );
 }
 

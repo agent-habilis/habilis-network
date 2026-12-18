@@ -2004,6 +2004,12 @@ async fn handle_peer_info(
     // `PeerInfo` yet), the next re-receipt past the relink cooldown dials from
     // this side after all. The rendezvous is exempt — it returned above — so
     // the bootstrap link is never subject to this.
+    // Negotiate a direct WebRTC session alongside the graft, never in front of
+    // it. Blocking the graft on the session deadlocks mesh formation — see the
+    // note on `negotiate_session`.
+    webrtc::negotiate_session::negotiate_session(state, context, peer_id, peer_addr.clone());
+    // The facts of the plan are read after it, as the graft was decided after it: the negotiation can move
+    // the direct state of the pair, and the plan reads the links, the cooldown and the backoff.
     let below = state.linked_endpoints.len()
         < peer_info_graft_below(context.max_connections, state.member_addresses().len() + 1);
     let link = if state.linked_endpoints.contains(&peer_id) {
@@ -2037,10 +2043,6 @@ async fn handle_peer_info(
     // and *asks* the gossip actor to graft it. Until the link
     // materializes, each post-cooldown re-receipt retries the dial —
     // the healer's per-peer backstop.
-    // Negotiate a direct WebRTC session alongside the graft, never in front of
-    // it. Blocking the graft on the session deadlocks mesh formation — see the
-    // note on `negotiate_session`.
-    webrtc::negotiate_session::negotiate_session(state, context, peer_id, peer_addr.clone());
     // No `rendezvous_wanted` gate on this graft: `peer_id` is never the
     // rendezvous here, which returned above.
     if plan == DialPlan::Dial {
