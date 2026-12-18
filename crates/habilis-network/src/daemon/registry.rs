@@ -131,10 +131,22 @@ pub fn read_record(lock_path: &Path) -> io::Result<Option<DaemonRecord>> {
 /// The file cannot be read.
 pub(crate) fn record_in(file: &File) -> io::Result<Option<DaemonRecord>> {
     use std::os::unix::fs::FileExt as _;
-    let mut bytes: Vec<u8> = vec![0; usize::try_from(RECORD_LIMIT).unwrap_or(usize::MAX)];
-    let count = file.read_at(&mut bytes, 0)?;
-    bytes.truncate(count);
-    Ok(DaemonRecord::parse(&String::from_utf8_lossy(&bytes)))
+    // A record is some 200 bytes: one read of this buffer gets it, and a longer one takes more reads.
+    let mut part = [0u8; 512];
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut offset: u64 = 0;
+    while offset < RECORD_LIMIT {
+        let count = file.read_at(&mut part, offset)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&part[..count]);
+        offset = offset.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+    }
+    bytes.truncate(usize::try_from(RECORD_LIMIT).unwrap_or(usize::MAX));
+    let text = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(DaemonRecord::parse(&text))
 }
 
 /// Take the lock of `lock_path`, and wait for the daemon that holds it to end: the call returns when the daemon is
@@ -201,6 +213,43 @@ mod tests {
         let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
         let nickname = Nickname::try_new("swift-cedar").expect("a nickname");
         DaemonRecord::new(4242, 7, id, nickname, PathBuf::from("/tmp/state.json"))
+    }
+
+    /// A lock file whose bytes are not UTF-8 is an error of the read, not a file with no record.
+    #[test]
+    fn a_lock_file_that_is_not_utf8_is_an_error_of_the_read() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-utf8");
+        let path = dir.path().join("nick.lock");
+        fs::write(&path, [0xff, 0xfe, b'{']).expect("bytes that are not UTF-8");
+
+        let read = super::record_in(&fs::File::open(&path).expect("the lock file"));
+
+        assert!(
+            matches!(&read, Err(error) if error.kind() == io::ErrorKind::InvalidData),
+            "bytes that are not UTF-8 were read as a file with no record: {read:?}"
+        );
+    }
+
+    /// A record longer than one read of the buffer is read whole.
+    #[test]
+    fn a_record_longer_than_one_read_is_read_whole() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-long");
+        let path = dir.path().join("nick.lock");
+        let long_state = PathBuf::from(format!("/tmp/{}/state.json", "d".repeat(900)));
+        let mut record = a_record();
+        record.state_file = long_state.clone();
+        fs::write(&path, record.to_line().expect("a line")).expect("the record");
+
+        let read = super::record_in(&fs::File::open(&path).expect("the lock file"));
+
+        let state_file: Option<PathBuf> = read.expect("a read").map(|found| found.state_file);
+        assert_eq!(
+            state_file,
+            Some(long_state),
+            "a long record was cut at the size of one read"
+        );
     }
 
     /// The registry lists the regular files of the locks folder, and no link and no folder.
