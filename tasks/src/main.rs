@@ -25,6 +25,7 @@ mod bench;
 mod dev;
 mod e2e;
 mod ffi;
+mod fuzz;
 mod gate;
 mod kani;
 mod matrix;
@@ -120,6 +121,22 @@ enum Task {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// List the fuzz targets, or fuzz one of them with the libFuzzer engine of `cargo bolero`.
+    ///
+    /// Not part of `ci`, which must work without cargo-bolero: the harnesses are `#[test]`s, and `cargo test` replays their corpus. With
+    /// `--changed` only the targets of the crates that the diff touches run.
+    Fuzz {
+        #[command(flatten)]
+        scope: Scope,
+        /// The target to fuzz (see the list that no argument prints).
+        target: Option<String>,
+        /// How long one target runs, in seconds.
+        #[arg(long)]
+        secs: Option<u64>,
+        /// Fuzz every target, one after the other (with no target, the task only lists them).
+        #[arg(long, conflicts_with = "target")]
+        all: bool,
+    },
     /// Build the C ABI staticlib and diff its exports against `habilis_network.h`.
     Ffi,
     /// Build habilis-network-wasm and emit its JS glue into packages/habilis-network-wasm/wasm.
@@ -205,6 +222,20 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
                 extra: args,
             };
             mutants::run(sh, &scope, &options)
+        }
+        Task::Fuzz {
+            scope,
+            target,
+            secs,
+            all,
+        } => {
+            let changed = scope.is_changed();
+            let Some(scope) = scope.resolve(sh)? else {
+                return Ok(());
+            };
+            // `--changed` runs the targets of the crates that changed: it asks for a run as a name does.
+            let secs = secs.or_else(|| (changed || all).then_some(60));
+            fuzz::run(sh, &scope, target.as_deref(), secs)
         }
         Task::Ffi => ffi::run(sh),
         Task::BuildWasm => wasm::build_peer(sh),
