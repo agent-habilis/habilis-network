@@ -483,8 +483,8 @@ pub enum Farewell {
 /// "you changed shared state" event (nor race into a `fetch_messages` long-poll).
 ///
 /// # Errors
-/// Unrepresentable merge, a slice too large for one frame, a write past the rate
-/// limit, or a broadcast refusal.
+/// Unrepresentable merge, a slice too large for one frame, or a write past the rate
+/// limit. A write that is committed is `Ok`: a frame that gossip refuses waits in the outbound buffer.
 ///
 /// # Examples
 ///
@@ -636,16 +636,21 @@ pub(crate) async fn commit_and_send(
             is_self: true,
         });
     }
+    // The write is committed, so the call is `Ok` whatever becomes of the frame: a retry is a merge
+    // that changes nothing and sends nothing. A frame that gossip refuses waits for the next flush,
+    // like a frame that finds no gossip path yet.
     if state.overlay_reachable() {
-        context
-            .sender
-            .broadcast(bytes)
-            .await
-            .map_err(|error| transport::SendError::internal(anyhow::anyhow!("{error}")))?;
-    } else {
-        // No gossip path yet: buffer until we mesh. The frame is also the slice of this node, so a
-        // newcomer that meets us gets it from the backfill.
-        state.pending_outbound.push((signed, bytes));
+        match context.sender.broadcast(bytes.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(target: "habilis_network::gossip", %error, "gossip refused the frame of a committed write; buffered for the next flush");
+            }
+        }
+    }
+    // Buffered until we mesh. The frame is also the slice of this node, so a newcomer that meets us
+    // gets it from the backfill, and the digest round carries it to a peer that missed it.
+    if !state.pending_outbound.push((signed, bytes)) {
+        tracing::warn!(target: "habilis_network::gossip", "pending outbound buffer full; the frame of a committed write is left to the digest round");
     }
     Ok(())
 }
@@ -1195,6 +1200,68 @@ mod tests {
                 node.close().await;
             },
         );
+    }
+
+    /// A write that the gossip sender refuses after the commit is still a write: the slice is in the
+    /// store, so the call answers `Ok`, and the frame waits in the outbound buffer for the next flush.
+    /// A retry could not send it, because a merge that changes nothing sends nothing.
+    #[test]
+    fn a_broadcast_that_gossip_refuses_after_the_commit_leaves_the_frame_buffered() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use iroh::endpoint::presets;
+            use iroh_gossip::{net, proto};
+
+            use crate::daemon::state::Standing;
+            use crate::gossip::event::SilentSink;
+            use crate::gossip::{MergeCtx, StateMergeParams, broadcast_state_merge};
+            use crate::protocol::Channel;
+            use crate::transport::MeshSender;
+
+            let node = iroh::Endpoint::builder(presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind()
+                .await
+                .expect("bind a loopback endpoint");
+            let gossip = net::Gossip::builder().spawn(node.clone());
+            let topic = gossip
+                .subscribe(proto::TopicId::from_bytes([9u8; 32]), vec![])
+                .await
+                .expect("subscribe to a peerless topic");
+            let (gossip_sender, receiver) = topic.split();
+            let sender = MeshSender::new(gossip_sender);
+            // The topic is closed: its sender refuses a broadcast.
+            gossip.shutdown().await.expect("shut gossip down");
+            drop(receiver);
+
+            let mut state = fresh_state();
+            state.standing.insert(Standing::Meshed);
+            let mesh = MeshId::from("test");
+            let author = nick("alice");
+            let params = StateMergeParams::new(
+                MergeCtx {
+                    mesh: &mesh,
+                    author: &author,
+                    sender: &sender,
+                    sink: &SilentSink,
+                },
+                Channel::State,
+                serde_json::json!({"a": 1}),
+            )
+            .surface(false);
+
+            let written = broadcast_state_merge(&mut state, params).await;
+
+            assert!(
+                written.is_ok(),
+                "a committed write answered with an error: {written:?}"
+            );
+            assert_eq!(
+                state.pending_outbound.len(),
+                1,
+                "the frame that gossip refused is not waiting for the next flush"
+            );
+            node.close().await;
+        });
     }
 
     #[test]
