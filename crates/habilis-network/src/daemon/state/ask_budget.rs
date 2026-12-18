@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use crate::util::moment::Moment;
 use crate::util::table::Table;
+#[cfg(kani)]
+use crate::util::table::vec_table::VecTable;
 
 /// The proof requests that one endpoint gets, for each `ASK_BUDGET_WINDOW`. A peer that makes fresh session keys
 /// (they are free) sets off one ask for each key to its own endpoint: each ask is a signature and a task that
@@ -329,5 +331,35 @@ where
     oldest.map(|(peer, _)| peer.clone())
 }
 
+#[cfg(any(test, kani))]
+mod second;
+
+#[cfg(test)]
+mod exhaustive;
+
 #[cfg(kani)]
 mod proofs;
+
+/// The caps of a proof or an exhaustive test: small, and a window of 3 seconds.
+#[cfg(any(test, kani))]
+const SMALL_CAPS: Caps = Caps {
+    per_endpoint: 2,
+    in_all: 2,
+    first_in_all: 2,
+    first_bound: 2,
+    per_nickname: 1,
+    endpoints_max: 2,
+    reserve_endpoints_max: 2,
+    window: Duration::from_secs(3),
+};
+
+/// The tables of a proof are vectors, which Kani unrolls, and the tables of a test are the maps of production.
+#[cfg(kani)]
+type Tabled<Key, Value> = VecTable<Key, Value>;
+#[cfg(all(test, not(kani)))]
+type Tabled<Key, Value> = HashMap<Key, Value>;
+
+/// The budget of a proof or an exhaustive test: endpoints and nicknames are bytes, the clock is a count of seconds.
+#[cfg(any(test, kani))]
+type SmallBudget =
+    AskBudget<u8, u8, second::Second, Tabled<u8, (second::Second, usize)>, Tabled<u8, usize>>;
