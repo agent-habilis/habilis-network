@@ -1,6 +1,8 @@
 //! Kani proofs of the rollback window: a trace over the model of the ring in `saved_states`, not of
 //! `Sync::adjust_simulation`, which runs it with the rest of the session.
 
+use std::num::NonZeroUsize;
+
 use crate::frame::Frame;
 use crate::saved_states;
 
@@ -9,6 +11,8 @@ const MAX_PREDICTION: usize = 1;
 /// The window as a frame count, the type the frames of the proof have.
 const WINDOW: i32 = 1;
 const CELLS: usize = MAX_PREDICTION + 2;
+/// The cells of the ring as the type that `place` takes: a ring is never empty.
+const RING: NonZeroUsize = NonZeroUsize::MIN.saturating_add(MAX_PREDICTION + 1);
 
 /// Saving the frames in order, with a rollback at any step that saves the last few frames again: no
 /// frame is held by two cells, a re-save reuses the cell it had without moving the ring, and every
@@ -36,7 +40,7 @@ fn the_window_holds_every_frame_it_reaches_once_and_a_re_save_reuses_its_cell() 
             let held_before = frames.iter().position(|held| *held == Frame::new(frame));
 
             let (slot, next_head) =
-                saved_states::place(frames.iter().copied(), head, Frame::new(frame));
+                saved_states::place(frames.iter().copied(), RING, head, Frame::new(frame));
             frames[slot] = Frame::new(frame);
 
             match held_before {
@@ -78,7 +82,7 @@ fn the_null_frame_takes_the_next_cell_and_is_never_matched() {
     let frames = [Frame::NULL; CELLS];
     let head: usize = kani::any_where(|head: &usize| *head < CELLS);
 
-    let (slot, next_head) = saved_states::place(frames.iter().copied(), head, Frame::NULL);
+    let (slot, next_head) = saved_states::place(frames.iter().copied(), RING, head, Frame::NULL);
 
     assert_eq!(slot, head, "the null frame goes to the next free cell");
     assert_eq!(next_head, (head + 1) % CELLS, "the ring moves on");
