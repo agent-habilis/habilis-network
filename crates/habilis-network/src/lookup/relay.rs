@@ -1067,6 +1067,9 @@ async fn monitor_relay_less(
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::{

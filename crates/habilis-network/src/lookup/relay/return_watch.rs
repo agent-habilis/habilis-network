@@ -6,13 +6,34 @@ use n0_future::time::Instant;
 
 /// The lower rungs that a member homed on a later rung can return to, each with the time since
 /// which it answered every probe round.
-#[derive(Debug, Default)]
-pub(super) struct ReturnWatch {
-    answering: Vec<(RelayUrl, Instant)>,
-    last_round: Option<Instant>,
+#[derive(Debug)]
+pub(super) struct ReturnWatch<Rung = RelayUrl, Time = Instant> {
+    answering: Vec<(Rung, Time)>,
+    last_round: Option<Time>,
 }
 
-impl ReturnWatch {
+impl<Rung, Time> Default for ReturnWatch<Rung, Time> {
+    fn default() -> Self {
+        Self {
+            answering: Vec::new(),
+            last_round: None,
+        }
+    }
+}
+
+/// A point of time that the watch compares: the time that a round ended at.
+pub(super) trait Moment: Copy {
+    /// The time from `earlier` to `self`, nothing if `earlier` is later.
+    fn elapsed_since(self, earlier: Self) -> Duration;
+}
+
+impl Moment for Instant {
+    fn elapsed_since(self, earlier: Self) -> Duration {
+        self.duration_since(earlier)
+    }
+}
+
+impl<Rung: Clone + PartialEq, Time: Moment> ReturnWatch<Rung, Time> {
     /// Note the rungs below the home that answered the probe round at `now`, lowest first. Returns
     /// the lowest rung that answered every round for `hold`. A rung that misses a round starts its
     /// own wait again, and only its own: a rung that flaps does not hold back a steady one. A round
@@ -20,14 +41,14 @@ impl ReturnWatch {
     /// rungs in the gap (the member slept, or its task stalled), so the gap is no evidence.
     pub(super) fn observe(
         &mut self,
-        answered: &[RelayUrl],
-        now: Instant,
+        answered: &[Rung],
+        now: Time,
         hold: Duration,
         max_gap: Duration,
-    ) -> Option<RelayUrl> {
+    ) -> Option<Rung> {
         let last_round = self.last_round.replace(now);
         let mut previous = mem::take(&mut self.answering);
-        if last_round.is_some_and(|last| now.duration_since(last) > max_gap) {
+        if last_round.is_some_and(|last| now.elapsed_since(last) > max_gap) {
             previous.clear();
         }
         for rung in answered {
@@ -38,10 +59,13 @@ impl ReturnWatch {
         let (held_rung, _) = self
             .answering
             .iter()
-            .find(|(_, since)| now.duration_since(*since) >= hold)?;
+            .find(|(_, since)| now.elapsed_since(*since) >= hold)?;
         Some(held_rung.clone())
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
