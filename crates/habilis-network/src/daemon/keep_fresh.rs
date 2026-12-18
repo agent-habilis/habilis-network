@@ -327,18 +327,32 @@ fn open_kept(path: &Path) -> Option<File> {
     setup::open_trusted_key_file(path, &mut reading).ok()
 }
 
-/// Makes the file at `path` with the bytes of `copy`, private to this user, and gives it open. The path must be
-/// free: a file that another write put there in the meantime stays.
+/// Makes the file at `path` with the bytes of `copy`, private to this user, and gives it open. The bytes go into a
+/// temp file in the same folder first, which is synced, then linked to `path`: a reader of `path` sees the whole file
+/// or none, and a crash leaves no cut short key. The link refuses a file that another write put at `path` in the
+/// meantime, and that file stays. The folder is synced after, so the new name lasts a power loss.
 fn write_again(path: &Path, copy: &File) -> io::Result<File> {
     let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let mut reader = copy;
     reader.seek(SeekFrom::Start(0))?;
     reader.read_to_end(&mut bytes)?;
+    let folder: &Path = match path.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        Some(_) | None => Path::new("."),
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp: PathBuf = folder.join(format!(".{name}.restore-{}", process::id()));
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true).mode(0o600);
-    let mut file = options.custom_flags(setup::no_link_flags()).open(path)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
+    let mut file = options.custom_flags(setup::no_link_flags()).open(&temp)?;
+    let linked: io::Result<()> = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::hard_link(&temp, path));
+    let removed: io::Result<()> = fs::remove_file(&temp);
+    linked?;
+    removed?;
+    File::open(folder)?.sync_all()?;
     Ok(file)
 }
 
@@ -500,6 +514,10 @@ mod tests {
     fn lock_is_held(path: &Path) -> bool {
         let other = File::open(path).expect("the lock file is there");
         other.try_lock().is_err()
+    }
+
+    fn name_of(entry: &fs::DirEntry) -> String {
+        entry.file_name().to_string_lossy().into_owned()
     }
 
     /// The line of a daemon record of the live process `pid`.
@@ -893,6 +911,16 @@ mod tests {
         assert_eq!(
             mode, 0o600,
             "the member key that was made again is not private"
+        );
+        let entries = fs::read_dir(dir.path()).expect("the state folder");
+        let mut left: Vec<String> = entries
+            .map(|entry| name_of(&entry.expect("an entry")))
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["nick.state.key", "nick.state.key.lock", "nick.state.run"],
+            "the restore left a temp file in the state folder"
         );
         assert!(
             key_lock.exists() && lock_is_held(&key_lock),
