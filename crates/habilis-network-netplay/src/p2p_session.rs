@@ -415,24 +415,21 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     /// optional, and purely diagnostic — but it is the *only* thing that
     /// turns a silent divergence into a reported one.
     pub fn publish_checksum(&mut self) {
-        let Some(frame) = checksum_due(
-            self.sync.last_confirmed_frame(),
-            self.last_checksum_frame,
-            CHECKSUM_EVERY,
-        ) else {
-            return;
-        };
-        let Some(cell) = self.sync.saved_state(frame) else {
-            return;
-        };
-        let Some(checksum) = cell.checksum() else {
-            return;
-        };
-        self.last_checksum_frame = frame;
-
-        for peer in &mut self.peers {
-            let message = peer.checksum_message(frame, checksum);
-            self.transport.send_to(&message, &peer.address);
+        let confirmed = self.sync.last_confirmed_frame();
+        let due = checksums_due(confirmed, self.last_checksum_frame, CHECKSUM_EVERY);
+        for frame in due {
+            // A frame whose state left the ring cannot be published, and is not waited for.
+            self.last_checksum_frame = frame;
+            let Some(cell) = self.sync.saved_state(frame) else {
+                continue;
+            };
+            let Some(checksum) = cell.checksum() else {
+                continue;
+            };
+            for peer in &mut self.peers {
+                let message = peer.checksum_message(frame, checksum);
+                self.transport.send_to(&message, &peer.address);
+            }
         }
     }
 }
@@ -442,15 +439,28 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
 /// share 8 and 12.
 const CHECKSUM_EVERY: i32 = 4;
 
-/// The frame to publish a checksum for, when the last frame confirmed is `confirmed` and the last one
-/// published is `published`: the highest multiple of `every` at or below `confirmed`, when it is past what
-/// was published.
-fn checksum_due(confirmed: Frame, published: Frame, every: i32) -> Option<Frame> {
+/// The frames to publish a checksum for, oldest first, when the last frame confirmed is `confirmed` and the last one
+/// handled is `published`: every multiple of `every` past `published` and at or below `confirmed` that can still be in the ring. A caller that
+/// confirms several frames at once, eight on one end and seven on the other, still names the frames of the other end, which a single
+/// highest multiple would not: A at 8, 16, 24 and B at 7, 15, 23 share none.
+fn checksums_due(confirmed: Frame, published: Frame, every: i32) -> Vec<Frame> {
+    let mut due = Vec::new();
     if confirmed == Frame::NULL || every <= 0 {
-        return None;
+        return due;
     }
-    let due = Frame::new(confirmed.get() - confirmed.get() % every);
-    (due > published).then_some(due)
+    let ring: i32 = i32::try_from(QUEUE_LEN).unwrap_or(i32::MAX);
+    let oldest_in_ring = confirmed.get().saturating_sub(ring);
+    let after: i32 = published.get().max(oldest_in_ring);
+    let mut frame = if after < 0 {
+        0
+    } else {
+        (after / every + 1) * every
+    };
+    while frame <= confirmed.get() {
+        due.push(Frame::new(frame));
+        frame += every;
+    }
+    due
 }
 
 /// What the live peers' input confirms.
@@ -484,7 +494,7 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{P2PSession, checksum_due};
+    use super::{P2PSession, checksums_due};
     use crate::frame::Frame;
     use crate::player_handle::PlayerHandle;
     use crate::rollback_error::RollbackError;
@@ -532,36 +542,47 @@ mod tests {
         );
     }
 
+    /// Two ends that confirm eight frames at a call, one of them a frame behind the other, still name frames in common: each frame that a call
+    /// passes is published, not only the highest multiple.
     #[test]
-    fn two_ends_that_confirm_different_frames_publish_a_frame_in_common() {
+    fn two_ends_that_confirm_several_frames_at_a_call_publish_frames_in_common() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut left = Frame::NULL;
-        let mut right = Frame::NULL;
         let mut published_left = Vec::new();
         let mut published_right = Vec::new();
+        let mut left = Frame::NULL;
+        let mut right = Frame::NULL;
 
-        for confirmed in [10, 12, 14] {
-            if let Some(due) = checksum_due(Frame::new(confirmed), left, 4) {
+        for confirmed in [8, 16, 24] {
+            for due in checksums_due(Frame::new(confirmed), left, 4) {
                 left = due;
-                published_left.push(due);
+                published_left.push(due.get());
             }
         }
-        for confirmed in [11, 13, 15] {
-            if let Some(due) = checksum_due(Frame::new(confirmed), right, 4) {
+        for confirmed in [7, 15, 23] {
+            for due in checksums_due(Frame::new(confirmed), right, 4) {
                 right = due;
-                published_right.push(due);
+                published_right.push(due.get());
             }
         }
 
-        assert_eq!(published_left, [Frame::new(8), Frame::new(12)], "one end");
         assert_eq!(
-            published_right,
-            [Frame::new(8), Frame::new(12)],
-            "the other end names the same frames"
+            published_left,
+            [0, 4, 8, 12, 16, 20, 24],
+            "one end names every multiple it passed"
         );
         assert_eq!(
-            checksum_due(Frame::NULL, Frame::NULL, 4),
-            None,
+            published_right,
+            [0, 4, 8, 12, 16, 20],
+            "the other end names the ones it passed"
+        );
+        assert!(
+            published_left
+                .iter()
+                .any(|frame| published_right.contains(frame)),
+            "the two share frames"
+        );
+        assert!(
+            checksums_due(Frame::NULL, Frame::NULL, 4).is_empty(),
             "nothing confirmed, nothing due"
         );
     }
