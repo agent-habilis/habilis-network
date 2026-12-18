@@ -133,3 +133,6 @@ impl<Map: Entries> BlobLedger<Map> {
         evicted
     }
 }
+
+#[cfg(kani)]
+mod proofs;
