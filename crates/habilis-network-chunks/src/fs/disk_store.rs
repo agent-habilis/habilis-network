@@ -431,8 +431,8 @@ mod tests {
     use std::future::Future;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::task::{Context, Poll, Waker};
-    use std::time::Duration;
     use std::{env, fs, process, thread};
 
     use super::{DiskStore, load_binds};
@@ -470,10 +470,21 @@ mod tests {
         }
     }
 
+    /// What the writer of the race below reports to the check of the sweep, which waits for the first one.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Report {
+        /// The put noted its chunk, and the gate is held against it: it waits for the delete.
+        Waits,
+        /// The put noted its chunk, and the gate was free: it wrote the chunk.
+        Wrote,
+    }
+
     /// A put that rewrites a chunk that is on disk and in no marked root, while the sweep stands between its check and its
     /// delete, must not lose the chunk: the put noted it and returned, so the sweep may not delete it. Without the gate the put
-    /// renames the chunk in at that moment and the delete removes the new file. The check here runs the put on another thread
-    /// and gives it time: with the gate it waits for the delete and writes after it.
+    /// renames the chunk in at that moment and the delete removes the new file. The writer is the put of the trait, by hand
+    /// (note, then write), and it reports, with no clock: `Waits` when the gate is held against it (it would block), `Wrote` when
+    /// the gate was free and it wrote at once. The check waits for that report, so the sweep deletes only after the put reached
+    /// its write, in both outcomes.
     #[test]
     fn a_chunk_rewritten_between_the_check_and_the_delete_of_the_sweep_is_still_there() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -483,14 +494,32 @@ mod tests {
         let hash = chunk_hash(&bytes);
         block_on(store.put_chunk(hash, &bytes)).expect("the chunk is on disk before the pass");
         let pass = store.start_marking();
+        let (report, reported): (Sender<Report>, Receiver<Report>) = mpsc::channel();
 
         let returned = thread::scope(|scope| {
             let mut writer = None;
             let deleted: bool = store
                 .delete_unless_kept(hash, || {
-                    writer = Some(scope.spawn(|| block_on(store.put(hash, &bytes)).is_ok()));
-                    // The check says the chunk is garbage: no pass noted it yet. The put gets time to note and write.
-                    thread::sleep(Duration::from_millis(300));
+                    // The check says the chunk is garbage: no pass noted it yet.
+                    writer = Some(scope.spawn(|| {
+                        store.ledger().note(hash);
+                        let gate_is_held = store.chunk_gate.try_read().is_err();
+                        report
+                            .send(if gate_is_held {
+                                Report::Waits
+                            } else {
+                                Report::Wrote
+                            })
+                            .expect("the check waits for the report");
+                        block_on(store.put_chunk(hash, &bytes)).is_ok()
+                    }));
+                    let first = reported.recv().expect("the writer reports");
+                    // The gate is held by this step, so the put waits. With no gate the put was free to write.
+                    assert_eq!(
+                        first,
+                        Report::Waits,
+                        "the put was not held back by the sweep"
+                    );
                     false
                 })
                 .expect("the step");
