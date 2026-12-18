@@ -1937,6 +1937,48 @@ mod tests {
     }
 
     #[test]
+    fn pointers_lists_the_pointers_that_the_store_holds() {
+        let mut store = store();
+        let (pointer, value) = pointer_value();
+        assert_eq!(store.pointers().count(), 0, "a new store holds no pointer");
+        apply(&mut store, &frame(key(1), 1, value));
+        apply(&mut store, &frame(key(2), 1, json!({"inline": true})));
+        let listed: Vec<ChunkPointer> = store.pointers().copied().collect();
+        assert_eq!(listed, [pointer], "only the pointer slice is listed");
+    }
+
+    /// A frame of exactly the slice cap is taken, and one byte more is refused: the cap is a size that fits, not one that is reached.
+    #[test]
+    fn a_frame_of_exactly_the_slice_cap_is_taken_and_one_byte_more_is_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let sample = frame(key(1), 1, json!({"a": 1}));
+        let size = sample.serialize().expect("a frame serializes").len();
+        let at_cap = SliceLimits {
+            slice_bytes: size,
+            ..SliceLimits::default()
+        };
+        let mut store = small_store(at_cap);
+        assert_eq!(
+            apply(&mut store, &sample),
+            SliceIngest::Applied,
+            "a frame of exactly the cap is taken"
+        );
+        let under_cap = SliceLimits {
+            slice_bytes: size - 1,
+            ..SliceLimits::default()
+        };
+        let mut tight = small_store(under_cap);
+        assert_eq!(
+            apply(&mut tight, &sample),
+            SliceIngest::Refused(SliceError::TooLarge {
+                bytes: size,
+                limit: size - 1
+            }),
+            "a frame one byte over the cap is refused"
+        );
+    }
+
+    #[test]
     fn ingest_applies_a_pointer_slice_and_keeps_the_pointer() {
         let mut store = store();
         let (pointer, value) = pointer_value();
