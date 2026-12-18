@@ -43,12 +43,11 @@ pub(crate) fn tick_prune(state: &mut EventLoopState, sink: &dyn NodeSink) {
 ///
 /// Also logs a neighbor census: `meshed` yet zero peer links while the
 /// roster is non-empty is the silent-partition signature, surfaced at
-/// `warn` for post-freeze diagnosis. At `debug` it also classifies each
-/// live peer link `direct`/`relay`/`mixed` (see
-/// [`crate::net::conn_path`]) — this periodic reading is the
+/// `warn` for post-freeze diagnosis. It classifies each live peer link
+/// `direct`/`relay`/`mixed` (see [`crate::net::conn_path`]) at every log level, and
+/// the reading refreshes the routing state of the link: this periodic reading is the
 /// representative one (post hole-punch upgrade), unlike the `NeighborUp`
-/// snapshot which skews `relay`. Gated on `debug` being live so the
-/// per-peer `remote_info` round-trips are skipped at the default level.
+/// snapshot which skews `relay`. At `debug` it also logs the census of the paths.
 ///
 /// Takes `&mut` because it also drains [`IdleCounters`]
 /// onto the census line — this tick is the reporting interval for them.
@@ -157,14 +156,9 @@ pub(crate) async fn tick_state_refresh(
     let join_phase = in_join_phase(state.joined_at, unix_secs::UnixSecs::now());
     log_wire_census(&idle, &reading.wire_out, socket, &gossip_msgs, join_phase);
 
-    // The per-peer conn classification feeds only the DEBUG census
-    // below, and each `conn_path` is a `remote_info` actor round-trip.
-    // `lifecycle` is pinned to `info` by default, so skip the whole loop
-    // unless DEBUG is actually live — otherwise the tick pays N
-    // round-trips every interval for output the subscriber discards.
-    if !tracing::enabled!(target: "habilis_network::lifecycle", tracing::Level::DEBUG) {
-        return;
-    }
+    // The per-peer classification is read at every level, because the reading moves the routing (see
+    // `observe_path`): the debug lines below are the only thing that the level gates. Each `conn_path` is a
+    // `remote_info` actor round-trip, paid once for each linked peer at each interval.
     let (mut direct, mut relay, mut other) = (0usize, 0usize, 0usize);
     let linked: Vec<_> = state.linked_endpoints.iter().copied().collect();
     for peer_id in linked {
@@ -456,6 +450,56 @@ mod tests {
             assert!(
                 logs.contains("mesh census"),
                 "the census reading comes with the warning: {logs}"
+            );
+        });
+    }
+
+    /// An endpoint on the loopback, with no relay, that accepts `alpn`.
+    async fn loopback_endpoint(alpn: &[u8]) -> iroh::Endpoint {
+        use iroh::endpoint::presets;
+        let builder =
+            iroh::Endpoint::builder(presets::Minimal).relay_mode(iroh::RelayMode::Disabled);
+        let builder = builder.alpns(vec![alpn.to_vec()]);
+        builder.bind().await.expect("bind a loopback endpoint")
+    }
+
+    /// The reading of the path of a linked peer feeds the routing, not the log: a link that was relayed at `NeighborUp` and
+    /// punched a direct path since is read as direct by the census tick, whether or not the DEBUG census is on.
+    #[test]
+    fn the_census_tick_refreshes_the_direct_reading_with_debug_logs_off() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::state::DirectState;
+            use iroh_gossip::net::Gossip;
+            const ALPN: &[u8] = b"habilis-test/census";
+            // Only errors are captured: DEBUG is off for the target of the census.
+            let (_captured, _scoped) = testing::LogCapture::start(tracing::Level::ERROR);
+            let ours = loopback_endpoint(ALPN).await;
+            let theirs = loopback_endpoint(ALPN).await;
+            let accepting = theirs.clone();
+            let accepted = tokio::spawn(async move {
+                let incoming = accepting.accept().await.expect("an incoming connection");
+                let connection = incoming.await.expect("accepted");
+                connection.closed().await;
+            });
+            let connection = ours
+                .connect(theirs.addr(), ALPN)
+                .await
+                .expect("connect over loopback");
+            let gossip = Gossip::builder().spawn(ours.clone());
+            let mut state = testing::fresh_state();
+            state.linked_endpoints.insert(theirs.id());
+
+            super::tick_state_refresh(&mut state, &ours, &gossip).await;
+
+            let read = state.direct.get(&theirs.id()).copied();
+            connection.close(0u8.into(), b"done");
+            accepted.abort();
+            ours.close().await;
+            theirs.close().await;
+            assert_eq!(
+                read,
+                Some(DirectState::Direct),
+                "the census tick did not read the direct path of a linked peer with the debug logs off"
             );
         });
     }
