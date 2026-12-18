@@ -140,7 +140,7 @@ iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/a
 #
 # The fork is upstream v0.103.0 with our iroh pins and no other change: this
 # crate also sits between us and iroh.
-iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "4c748e5b9706f801c29feb5a94cf8cebd68eb797", default-features = false, features = ["net"] }
+iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "b38f78669a679e9eab33bb60153b3c407965ce58", default-features = false, features = ["net"] }
 # Named directly by both custom transports: `RecvMeta` appears in the
 # `CustomEndpoint::poll_recv` signature. This is the quinn fork iroh runs on,
 # and it resolves to the same crates.io release iroh itself depends on.
