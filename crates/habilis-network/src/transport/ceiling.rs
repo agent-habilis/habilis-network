@@ -229,10 +229,24 @@ fn over_after(units: usize, evicted: usize, cap: usize) -> usize {
     units.saturating_sub(evicted).saturating_sub(cap)
 }
 
-/// Whether a unit is free under `cap`: the units that count, the units reserved for dials in flight and the
-/// `spoken_for` of a caller leave room for one more. The sum saturates, so a huge count never wraps to a free unit.
-fn unit_is_free(units: usize, reserved: usize, spoken_for: usize, cap: usize) -> bool {
-    units.saturating_add(reserved).saturating_add(spoken_for) < cap
+/// The units that are taken or spoken for: those that count, those reserved for dials in flight, and the
+/// `spoken_for` of a caller.
+#[derive(Debug, Clone, Copy)]
+struct UnitClaims {
+    units: usize,
+    reserved: usize,
+    spoken_for: usize,
+}
+
+impl UnitClaims {
+    /// Whether a unit is free under `cap`: the claims leave room for one more. The sum saturates, so a huge
+    /// count never wraps to a free unit.
+    fn leave_room_under(self, cap: usize) -> bool {
+        self.units
+            .saturating_add(self.reserved)
+            .saturating_add(self.spoken_for)
+            < cap
+    }
 }
 
 /// Where a batch eviction stops: ninety percent of the ceiling, rounded up. `cap - cap / 10` is that number, and
@@ -402,7 +416,7 @@ impl Ceiling {
         if self.holds(peer) || !self.evicts || self.rendezvous == Some(peer) {
             return DialPlan::Direct;
         }
-        if unit_is_free(self.units(), self.reserved.len(), 0, self.cap) {
+        if self.claims(0).leave_room_under(self.cap) {
             self.reserved.insert(peer);
             return DialPlan::Direct;
         }
@@ -427,7 +441,7 @@ impl Ceiling {
         self.holds(peer)
             || !self.evicts
             || self.rendezvous == Some(peer)
-            || unit_is_free(self.units(), self.reserved.len(), extra, self.cap)
+            || self.claims(extra).leave_room_under(self.cap)
     }
 
     /// [`Self::has_room`], and a free unit is reserved for the dial, under the same lock, so that
@@ -503,7 +517,17 @@ impl Ceiling {
         pinned.map(|(peer, _)| *peer).collect()
     }
 
-    /// The limit `2C` on all the connections of the node: direct, pinned, and inbound above `C`.
+    /// The claims on the units now, with `spoken_for` more.
+    fn claims(&self, spoken_for: usize) -> UnitClaims {
+        UnitClaims {
+            units: self.units(),
+            reserved: self.reserved.len(),
+            spoken_for,
+        }
+    }
+
+    /// The limit `2C` on all the connections of the node: direct, pinned, and inbound above `C`. The rendezvous
+    /// holds an extra connection that takes no unit, so the connections can be one above `2C` while it is held.
     pub(crate) fn total_cap(&self) -> usize {
         self.cap.saturating_mul(2)
     }
@@ -514,7 +538,7 @@ impl Ceiling {
     }
 
     /// The least recently used extra connections (pinned, or inbound above `C`) beyond `2C`. A direct
-    /// unit is bound by `C`, and a gossip neighbor, a busy peer, the newcomer, and a peer that
+    /// unit is bound by `C`, and a gossip neighbor, a busy peer, the rendezvous, the newcomer, and a peer that
     /// `evicted` names already never go.
     fn trim_total(
         &self,
@@ -729,7 +753,7 @@ impl Ceiling {
     }
 
     /// The peers that `pool` accepts, in the order of rule 3, without a busy peer, a gossip
-    /// neighbor or `newcomer`.
+    /// neighbor, the rendezvous or `newcomer`.
     fn candidates(
         &self,
         now: Instant,

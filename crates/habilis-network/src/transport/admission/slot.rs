@@ -6,7 +6,7 @@ use n0_future::task::AbortHandle;
 use super::{Round, RoundEpoch};
 
 /// Everything held under one peer. `Abort` is the handle that cancels the task of a round, and `Conn` is the weak
-/// handle of a connection.
+/// handle of a connection; each is a parameter so that a proof can build a slot without the handles of the network.
 #[derive(Debug, Clone)]
 pub(crate) struct Slot<Abort = AbortHandle, Conn = WeakConnectionHandle> {
     /// The signalling round that holds the negotiation slot.

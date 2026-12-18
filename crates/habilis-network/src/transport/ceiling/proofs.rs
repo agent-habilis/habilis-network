@@ -2,25 +2,29 @@
 
 use crate::transport::ceiling::{self, Entry, Quic, Session};
 
-/// The target of a batch is ninety percent of the cap rounded up, as the old product said it where that
-/// product fits, and it never passes the cap and never overflows.
+/// The target of a batch is ninety percent of the cap rounded up, and it never passes the cap and never overflows. The
+/// round-up is stated without a division: the target is the least number whose ten times is at least nine times the
+/// cap, so it is the number that the old product `(cap * 9).div_ceil(10)` gave where that product fits.
 #[kani::proof]
 fn the_batch_target_is_ninety_percent_rounded_up_and_never_overflows() {
     let cap: usize = kani::any();
 
     let target = ceiling::batch_target(cap);
 
+    let cap_wide = u128::try_from(cap).expect("a usize fits a u128");
+    let target_wide = u128::try_from(target).expect("a usize fits a u128");
     assert!(
         target <= cap,
         "a batch never evicts below nothing or keeps more than the cap"
     );
-    if let Some(product) = cap.checked_mul(9) {
-        assert_eq!(
-            target,
-            product.div_ceil(10),
-            "it is the target that the product (cap * 9) divided by ten, rounded up, gave"
-        );
-    }
+    assert!(
+        10 * target_wide >= 9 * cap_wide,
+        "the target is at least ninety percent of the cap"
+    );
+    assert!(
+        target == 0 || 10 * (target_wide - 1) < 9 * cap_wide,
+        "and the least such number: one less is under ninety percent"
+    );
     kani::cover!(
         cap.checked_mul(9).is_none(),
         "a cap whose product with 9 overflows"
@@ -46,7 +50,8 @@ fn any_entry() -> Entry {
     }
 }
 
-/// An entry that an admission may evict, from the units or from the extras, is not a gossip neighbor, not a
+/// This pins the rule `evictable` that the candidates of an admission are filtered by; that the loop over the entries
+/// runs it is shown by the unit tests of the ceiling. An entry that an admission may evict, from the units or from the extras, is not a gossip neighbor, not a
 /// busy peer and not the rendezvous: a neighbor is a unit that no admission takes back, a busy peer is left to
 /// finish, and the rendezvous is held for ever, as a unit never and as an extra not either.
 #[kani::proof]
@@ -113,7 +118,12 @@ fn a_free_unit_keeps_units_and_reservations_within_the_cap() {
     let spoken_for: usize = kani::any();
     let cap: usize = kani::any();
 
-    let free = ceiling::unit_is_free(units, reserved, spoken_for, cap);
+    let free = ceiling::UnitClaims {
+        units,
+        reserved,
+        spoken_for,
+    }
+    .leave_room_under(cap);
 
     let exact = u128::try_from(units).expect("a usize fits a u128")
         + u128::try_from(reserved).expect("a usize fits a u128")
