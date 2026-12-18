@@ -129,6 +129,12 @@ fn only_a_connected_latched_peer_takes_a_packet_and_only_the_awaited_reply_latch
             "a packet is taken only from a latched nonce that it carries"
         );
     }
+    if remote == Some(magic) && state != PeerState::Disconnected {
+        assert!(
+            verdict == Admission::Take,
+            "a matching latched nonce on a live peer is taken, whatever the kind of the packet"
+        );
+    }
     if verdict == Admission::Latch {
         assert!(
             remote.is_none()

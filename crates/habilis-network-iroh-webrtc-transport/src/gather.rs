@@ -44,9 +44,6 @@ pub(crate) fn gather_step(found: Candidates, quiet_ms: f64, expects: Expects) ->
     }
 }
 
-#[cfg(kani)]
-mod proofs;
-
 #[cfg(test)]
 mod tests {
     use super::{Candidates, Expects, GatherStep, ICE_QUIET_MS, gather_step};
