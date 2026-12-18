@@ -1,5 +1,6 @@
 mod collection_sizes;
 mod event_loop_state;
+mod exposure;
 
 mod ask_budget;
 mod gossip_msgs;
@@ -52,6 +53,7 @@ pub(crate) use event_loop_state::{ChannelDocs, LiveRun};
 pub(crate) use event_loop_state::{PENDING_SEAL_KEY_TTL, PENDING_SEAL_KEYS_CAP};
 
 pub(crate) use collection_sizes::CollectionSizes;
+pub(crate) use exposure::Exposure;
 pub(crate) use gossip_msgs::{GossipMsgs, by_variant, gossip_msgs_delta};
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use idle_counters::note_ppid_wake;
@@ -1381,7 +1383,7 @@ mod tests {
         for (key, name) in [(first, "bob"), (second, "bob"), (lonely, "lonely")] {
             state.names.insert(key, nick(name));
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
         }
         state.bind_peer_endpoint(first, nick("bob"), iroh::EndpointAddr::new(first_endpoint));
         state.retain_refused_endpoint(second, iroh::EndpointAddr::new(second_endpoint));
@@ -2617,7 +2619,7 @@ mod tests {
         for key in [owner, other] {
             state.names.insert(key, nick("bob"));
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
         }
         state.bind_peer_endpoint(owner, nick("bob"), iroh::EndpointAddr::new(linked));
 
@@ -2641,7 +2643,7 @@ mod tests {
         for key in [first, second] {
             state.names.insert(key, nick("twin"));
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
         }
 
         let json = serde_json::to_value(state.roster_snapshot()).expect("a roster serializes");
@@ -2673,7 +2675,7 @@ mod tests {
             state.names.insert(key, nick("bob"));
         }
         state.peers.insert(owner);
-        state.surfaced.insert(owner);
+        state.exposure.surface(owner);
         state.quiet.insert(quiet);
         state.bind_peer_endpoint(owner, nick("bob"), iroh::EndpointAddr::new(bob));
         state.direct.insert(bob, DirectState::Direct);
@@ -2704,7 +2706,7 @@ mod tests {
         for key in [test_key("twin#first"), test_key("twin#second")] {
             state.names.insert(key, nick("twin"));
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
         }
         state.quiet_for_test("gone");
         // One live key and one quiet key under one nickname are one member.
@@ -2749,7 +2751,7 @@ mod tests {
             state.names.insert(key, nick("bob"));
             state.peers.insert(key);
         }
-        state.surfaced.insert(shown);
+        state.exposure.surface(shown);
 
         let snapshot = state.roster_snapshot();
         let addressed: Vec<&str> = snapshot.addressees().map(Nickname::as_str).collect();
@@ -4461,7 +4463,7 @@ mod tests {
         receiver.note_joined_proof(&joined, &mesh, &nick("reader"), claimant_enters);
         receiver.peers.insert(key);
         receiver.names.insert(key, nick(shown));
-        receiver.surfaced.insert(key);
+        receiver.exposure.surface(key);
         (receiver, key)
     }
 

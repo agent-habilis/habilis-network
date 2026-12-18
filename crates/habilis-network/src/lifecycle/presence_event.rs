@@ -214,7 +214,7 @@ pub(crate) async fn end_session(
     if !matches!(goodbye, Goodbye::Refused(_)) {
         state.note_left(key);
     }
-    let was_surfaced = state.surfaced.contains(&key);
+    let was_surfaced = state.exposure.is_surfaced(&key);
     // The roster knows the key by the nickname it recorded, and a goodbye can name any
     // nickname. `forget_key` drops the record, so read it first.
     let recorded = state.names.get(&key);
@@ -265,7 +265,7 @@ pub(crate) fn show_again(
     state: &EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
-    if state.surfaced.contains(&key) {
+    if state.exposure.is_surfaced(&key) {
         context.sink.emit(rearrival(key, nickname, context));
     }
 }
@@ -324,7 +324,7 @@ pub(crate) async fn handle_presence(
         // that returned unshown reads as returned too: the operator read "timed out" for it.
         match step {
             Surfacing::Arrive => {
-                state.surfaced.insert(key);
+                state.exposure.surface(key);
                 state.write_peer_count();
                 context.sink.emit(NodeEvent::Presence {
                     message: Box::new(message.authored()),

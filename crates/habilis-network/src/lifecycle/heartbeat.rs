@@ -158,7 +158,7 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
             // another key on the same endpoint keeps its claim.
             state.rival_holders.remove(&key);
             if silence == Silence::Timeout {
-                state.surfaced.remove(&key);
+                state.exposure.unsurface(&key);
                 // A peer we knew went silent: a partition may have split the
                 // mesh, and the rendezvous is where its islands meet again. A
                 // node that let go of the rendezvous owes it one return. A node
@@ -254,10 +254,7 @@ fn prune_per_key_state(state: &mut EventLoopState) {
         .live_run
         .retain(|key, _| is_peer(key) || is_quiet(key));
     state.clock_evidence.heard.retain(|key, _| is_peer(key));
-    state
-        .clock_evidence
-        .returned_unshown
-        .retain(|key| is_peer(key));
+    state.exposure.retain_held_back(is_peer);
     let lapsed = &state.clock_evidence.lapsed_quiet;
     let in_roster = |key: &AuthorKey| is_peer(key) || is_quiet(key) || lapsed.contains(key);
     state.names.retain(|key, _| in_roster(key));
@@ -508,7 +505,7 @@ mod tests {
         for key in [older, survivor] {
             state.names.insert(key, twin.clone());
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
             state.last_seen.insert(key, Instant::now());
         }
         state.unicast_pool.note_addr(&held);
@@ -1351,7 +1348,7 @@ mod tests {
             "a swept surfaced peer goes quiet"
         );
         assert!(
-            !state.surfaced.contains(&test_key("swift-cedar")),
+            !state.exposure.is_surfaced(&test_key("swift-cedar")),
             "a swept surfaced peer is no longer surfaced"
         );
     }

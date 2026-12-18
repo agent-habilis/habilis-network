@@ -74,7 +74,7 @@ impl CollectionSizes {
         sizes.last_seen = state.last_seen.len();
         sizes.peer_endpoints = state.peer_endpoints.len();
         sizes.quiet_since = state.quiet_since.len();
-        sizes.surfaced = state.surfaced.len();
+        sizes.surfaced = state.exposure.surfaced_len();
         sizes.direct = state.direct.len();
         sizes.linked_endpoints = state.linked_endpoints.len();
         sizes.graft_backoff = state.graft_backoff.len();

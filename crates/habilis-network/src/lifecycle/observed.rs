@@ -191,13 +191,13 @@ pub(crate) fn observe(
         );
     match step {
         Surfacing::HoldBack => {
-            state.clock_evidence.returned_unshown.insert(key);
+            state.exposure.hold_back(key);
         }
         Surfacing::Return if !announced_later => {
             show_return(key, &message.author, state, context);
         }
         Surfacing::Arrive if !announced_later => {
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
             state.write_peer_count();
             context
                 .sink
@@ -489,7 +489,7 @@ mod churn_red {
             "the frame is new to the seen set"
         );
         assert!(
-            state.surfaced.contains(&state.key_named(who.as_str())),
+            state.exposure.is_surfaced(&state.key_named(who.as_str())),
             "the victim arrived"
         );
 
@@ -637,7 +637,7 @@ mod churn_red {
             let mut state = fresh_state();
             state.peers.insert(key);
             state.names.insert(key, who.clone());
-            state.clock_evidence.returned_unshown.insert(key);
+            state.exposure.hold_back(key);
             let mut app = Inert;
             let mut joined = Message::new_joined(&rig.mesh, &who);
             joined.timestamp = UnixSecs::now();
@@ -1212,7 +1212,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             assert!(
-                state.surfaced.contains(&state.key_named(who.as_str())),
+                state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "the peer is shown"
             );
             let silent = Instant::now()
@@ -1457,7 +1457,7 @@ mod churn_red {
                 );
             }
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "a burst of old frames showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1496,7 +1496,7 @@ mod churn_red {
                 heard_ago(&mut state, &who, Duration::from_secs(5));
             }
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "frames 5 s apart showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1542,7 +1542,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "two keys under one nickname showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1587,7 +1587,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "two replayed frames 15 s apart showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1625,7 +1625,7 @@ mod churn_red {
                 heard_ago(&mut state, &who, Duration::from_secs(15));
             }
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "stamps that outrun our clock showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -2034,7 +2034,7 @@ mod churn_red {
             state.clock_evidence.live_run.insert(gone_key, record);
             for key in [kept_key, gone_key] {
                 state.clock_evidence.heard.insert(key, Instant::now());
-                state.clock_evidence.returned_unshown.insert(key);
+                state.exposure.hold_back(key);
             }
 
             tick_sweep(&mut state, &rig.sink);
@@ -2047,8 +2047,8 @@ mod churn_red {
             assert!(
                 state.clock_evidence.heard.contains_key(&kept_key)
                     && !state.clock_evidence.heard.contains_key(&gone_key)
-                    && state.clock_evidence.returned_unshown.contains(&kept_key)
-                    && !state.clock_evidence.returned_unshown.contains(&gone_key),
+                    && state.exposure.is_held_back(&kept_key)
+                    && !state.exposure.is_held_back(&gone_key),
                 "the heard marks and the unshown returns do not follow the roster"
             );
             rig.endpoint.close().await;
@@ -2093,7 +2093,7 @@ mod churn_red {
                 state.key_named(hidden.as_str()),
             );
             assert!(
-                state.surfaced.contains(&shown_key) && !state.surfaced.contains(&hidden_key),
+                state.exposure.is_surfaced(&shown_key) && !state.exposure.is_surfaced(&hidden_key),
                 "the setup needs one shown peer and one hidden peer"
             );
             let live = state.live_nicknames();
@@ -2194,7 +2194,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             let key = state.key_named(who.as_str());
-            assert!(state.surfaced.contains(&key), "the peer was not shown");
+            assert!(state.exposure.is_surfaced(&key), "the peer was not shown");
 
             let before_join = state.joined_at - Duration::from_hours(1);
             say_goodbye_at(&peer, &who, before_join, &rig, &mut state, &mut app).await;
@@ -2233,7 +2233,7 @@ mod churn_red {
                     receive(&durable, &mut state, &context),
                     "the frame is new to the seen set"
                 );
-                let shown = state.surfaced.contains(&state.key_named(who.as_str()));
+                let shown = state.exposure.is_surfaced(&state.key_named(who.as_str()));
                 let in_roster = state.peers.contains(&state.key_named(who.as_str()));
                 assert!(
                     !shown,
@@ -2254,7 +2254,7 @@ mod churn_red {
                 );
                 assert_eq!(
                     state.member_count(),
-                    1 + state.surfaced.len(),
+                    1 + state.exposure.surfaced_len(),
                     "{name}: a shown arrival is not counted"
                 );
 
@@ -2265,7 +2265,7 @@ mod churn_red {
                 );
                 let key = state.key_named(who.as_str());
                 assert!(
-                    state.surfaced.contains(&key) && state.peers.contains(&key),
+                    state.exposure.is_surfaced(&key) && state.peers.contains(&key),
                     "{name}: the live frame did not show the peer"
                 );
             }
@@ -2346,7 +2346,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             let key = peer.author_key();
-            assert!(state.surfaced.contains(&key), "the peer was not shown");
+            assert!(state.exposure.is_surfaced(&key), "the peer was not shown");
             let silent = Instant::now()
                 .checked_sub(alive_timeout() + Duration::from_secs(10))
                 .expect("the monotonic clock has run past the alive timeout since boot");
@@ -2549,7 +2549,7 @@ mod churn_red {
             );
             let known_key = state.key_named(who.as_str());
             assert!(
-                state.peers.contains(&known_key) && !state.surfaced.contains(&known_key),
+                state.peers.contains(&known_key) && !state.exposure.is_surfaced(&known_key),
                 "the setup needs a peer that is known and not shown"
             );
 
@@ -3108,7 +3108,7 @@ mod churn_red {
                 "the late left of the old run removed the new run from the roster"
             );
             assert!(
-                state.surfaced.contains(&new_run.author_key()),
+                state.exposure.is_surfaced(&new_run.author_key()),
                 "the late left of the old run un-surfaced the new run"
             );
             assert!(

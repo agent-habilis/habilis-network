@@ -120,8 +120,7 @@ pub(super) fn show_return(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
-    state.clock_evidence.returned_unshown.remove(&key);
-    state.surfaced.insert(key);
+    state.exposure.surface(key);
     state.write_peer_count();
     context.sink.emit(NodeEvent::PeerReturn {
         nickname: nickname.clone(),
@@ -134,9 +133,9 @@ pub(super) fn show_return(
 pub(super) fn standing_of(key: &AuthorKey, state: &EventLoopState) -> Standing {
     if !state.peers.contains(key) {
         Standing::NotInRoster
-    } else if state.surfaced.contains(key) {
+    } else if state.exposure.is_surfaced(key) {
         Standing::Surfaced
-    } else if state.clock_evidence.returned_unshown.contains(key) {
+    } else if state.exposure.is_held_back(key) {
         Standing::HeldBack
     } else {
         Standing::New

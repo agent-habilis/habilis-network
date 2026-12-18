@@ -227,7 +227,7 @@ mod departed_tests {
             let second_key = Identity::generate().author_key();
             state.names.insert(second_key, who.clone());
             state.peers.insert(second_key);
-            state.surfaced.insert(second_key);
+            state.exposure.surface(second_key);
             let replay = membership_update::compute_for(&left, &state);
             handle_presence(
                 PresenceEvent {
@@ -246,7 +246,7 @@ mod departed_tests {
                 "a replayed goodbye of the first run removed the second run"
             );
             assert!(
-                state.surfaced.contains(&second_key),
+                state.exposure.is_surfaced(&second_key),
                 "a replayed goodbye of the first run un-surfaced the second run"
             );
             endpoint.close().await;
@@ -281,7 +281,7 @@ mod departed_tests {
             let mut state = fresh_state();
             state.names.insert(leaver.author_key(), who.clone());
             state.peers.insert(leaver.author_key());
-            state.surfaced.insert(leaver.author_key());
+            state.exposure.surface(leaver.author_key());
             let left = Message::new_left(&mesh, &who).sign(&leaver);
             let update = membership_update::compute_for(&left, &state);
             handle_presence(
@@ -577,7 +577,7 @@ mod departed_tests {
             let mut state = fresh_state();
             state.names.insert(run.author_key(), recorded.clone());
             state.peers.insert(run.author_key());
-            state.surfaced.insert(run.author_key());
+            state.exposure.surface(run.author_key());
 
             let left = Message::new_left(&mesh, &nick("lost-heron")).sign(&run);
             let observed = observe(&left, &mut state, &context);

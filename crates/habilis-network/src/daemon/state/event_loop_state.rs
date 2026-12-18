@@ -4,7 +4,7 @@ use super::TestDrop;
 use super::TestHold;
 use super::peer_info_flood::PeerInfoFlood;
 use super::{
-    BeaconNote, DirectCounts, DirectState, IdleCounters, KeyOfError, Latch, MeshChunks,
+    BeaconNote, DirectCounts, DirectState, Exposure, IdleCounters, KeyOfError, Latch, MeshChunks,
     MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
     Standing, StateInit, Syncing, key_of_error, watchdog,
 };
@@ -484,9 +484,6 @@ pub(crate) struct ClockEvidence {
     /// in one frame. A run of frames of one key, each a time after the one before on both clocks
     /// and at the pace of our clock, shows that the peer sends now.
     pub(crate) live_run: HashMap<AuthorKey, LiveRun>,
-    /// The peers that came back from quiet and are not shown yet, because every frame so far is
-    /// stamped before our join. When the peer is shown, it is shown as returned.
-    pub(crate) returned_unshown: HashSet<AuthorKey>,
     /// The real last-heard instant of each peer. The stall forgiveness moves the eviction mark
     /// (`last_seen`) and leaves this one, which the roster reports.
     pub(crate) heard: HashMap<AuthorKey, Instant>,
@@ -512,7 +509,6 @@ impl Default for ClockEvidence {
         Self {
             step_back: HashMap::new(),
             live_run: HashMap::new(),
-            returned_unshown: HashSet::new(),
             heard: HashMap::new(),
             quiet_aged: HashMap::new(),
             suspends: SuspendLedger::default(),
@@ -761,11 +757,12 @@ pub struct EventLoopState {
     /// `peer_return`). Gates departure surfacing so a peer whose
     /// join we never showed never produces a `went quiet` / `has left`
     /// line — keeps the join-horizon view symmetric. The roster (`peers`)
-    /// stays complete for the backfill and membership; `surfaced ⊆ peers`
-    /// governs what the operator/agent is shown: the rows of the roster
-    /// snapshot hold the peers in `surfaced` and the quiet peers, and
-    /// `member_count` counts only the peers in `surfaced`.
-    pub(crate) surfaced: HashSet<AuthorKey>,
+    /// stays complete for the backfill and membership; the shown peers
+    /// govern what the operator/agent is shown: the rows of the roster
+    /// snapshot hold the shown peers and the quiet peers, and
+    /// `member_count` counts only the shown peers. A peer that came back from quiet with
+    /// frames stamped before our join is held back, and shown as returned when a frame shows it.
+    pub(crate) exposure: Exposure,
     /// Last time we broadcast anything. Lets idle daemons suppress
     /// their `Alive` keepalive when they're already chatty.
     pub(crate) last_sent_at: Instant,
@@ -1155,7 +1152,7 @@ impl EventLoopState {
             peer_stamp: HashMap::new(),
             clock_evidence: ClockEvidence::default(),
             left_keys: Goodbyes::default(),
-            surfaced: HashSet::new(),
+            exposure: Exposure::default(),
             last_sent_at: now,
             joined_at: UnixSecs::now(),
             standing: BTreeSet::from([Standing::GossipOpen]),
@@ -1277,7 +1274,7 @@ impl EventLoopState {
         let shown = self
             .peers
             .iter()
-            .filter(|peer| self.surfaced.contains(*peer));
+            .filter(|peer| self.exposure.is_surfaced(peer));
         shown.count() + 1
     }
 
@@ -1323,7 +1320,10 @@ impl EventLoopState {
         };
         let lane = |key: &AuthorKey| transport::lane_for(key, self);
         let member_of = |key: &AuthorKey, nick: &Nickname| self.proofs.member_of(key, nick);
-        let shown = self.peers.iter().filter(|key| self.surfaced.contains(*key));
+        let shown = self
+            .peers
+            .iter()
+            .filter(|key| self.exposure.is_surfaced(key));
         // One row per key: two live keys under one nickname are two rows.
         let mut peers: Vec<RosterEntry> = shown
             .filter_map(|key| {
@@ -1884,11 +1884,10 @@ impl EventLoopState {
         self.quiet.remove(&key);
         self.quiet_since.remove(&key);
         self.clock_evidence.quiet_aged.remove(&key);
-        self.surfaced.remove(&key);
+        self.exposure.forget(&key);
         self.clock_evidence.step_back.remove(&key);
         self.clock_evidence.live_run.remove(&key);
         self.clock_evidence.heard.remove(&key);
-        self.clock_evidence.returned_unshown.remove(&key);
         self.clock_evidence.lapsed_quiet.remove(&key);
         self.proven_endpoints.forget_trust(&key);
         self.seal_keys.remove(&key);
@@ -3075,7 +3074,7 @@ impl EventLoopState {
 
     pub(crate) fn surfaced_for_test(&mut self, nickname: &str) {
         let key = self.name_key(nickname);
-        self.surfaced.insert(key);
+        self.exposure.surface(key);
     }
 
     pub(crate) fn quiet_for_test(&mut self, nickname: &str) {

@@ -10032,7 +10032,7 @@ mod dedup_counter_tests {
         let alice_session = Identity::generate();
         let mut initial = fresh_state();
         initial.peers.insert(intruder_session.author_key());
-        initial.surfaced.insert(intruder_session.author_key());
+        initial.exposure.surface(intruder_session.author_key());
         initial
             .names
             .insert(intruder_session.author_key(), nick("alice"));
@@ -10069,7 +10069,7 @@ mod dedup_counter_tests {
         let mut initial = fresh_state();
         for session in [&alice_session, &intruder_session] {
             initial.peers.insert(session.author_key());
-            initial.surfaced.insert(session.author_key());
+            initial.exposure.surface(session.author_key());
             initial.names.insert(session.author_key(), nick("alice"));
         }
         let events = PresenceOrder::default();
@@ -10106,7 +10106,7 @@ mod dedup_counter_tests {
         let mut initial = fresh_state();
         for session in [&alice_session, &intruders[0], &intruders[1]] {
             initial.peers.insert(session.author_key());
-            initial.surfaced.insert(session.author_key());
+            initial.exposure.surface(session.author_key());
             initial.names.insert(session.author_key(), nick("alice"));
         }
         let events = PresenceOrder::default();
@@ -10769,7 +10769,7 @@ mod dedup_counter_tests {
         let mesh = MeshId::from("test");
         let mut initial = fresh_state();
         initial.peers.insert(old.author_key());
-        initial.surfaced.insert(old.author_key());
+        initial.exposure.surface(old.author_key());
         initial.names.insert(old.author_key(), nick("alice"));
         let first = alice.prove(&old.author_key(), "alice", mesh.as_ref(), 1);
         assert!(
