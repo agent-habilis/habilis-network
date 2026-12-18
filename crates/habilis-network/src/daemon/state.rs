@@ -1,6 +1,7 @@
 mod collection_sizes;
 mod event_loop_state;
 
+mod ask_budget;
 mod gossip_msgs;
 mod idle_counters;
 mod key_of_error;
