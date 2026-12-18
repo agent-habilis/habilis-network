@@ -49,6 +49,16 @@ fn a_target_never_outlives_its_stamp_and_only_its_refusal_clears_it() {
         JoinAsk::Never,
         "with no stamp there is nothing to aim"
     );
+    if let JoinAsk::Asked { at, .. } = ask {
+        assert_eq!(
+            ask.aimed(peer),
+            JoinAsk::Asked {
+                at,
+                target: Some(peer)
+            },
+            "an aim keeps the stamp and replaces the target"
+        );
+    }
     let (after, cleared) = ask.refused_by(peer);
     match ask {
         JoinAsk::Asked {

@@ -42,6 +42,16 @@ fn the_host_never_releases_and_nobody_releases_before_the_visit_has_lasted() {
             "a member that lets go wants the rendezvous only for a return that is owed"
         );
     }
+    // The converse: a member that holds the link, has not let go, does not host, has links enough and has stayed its dwell
+    // does let go. A rule that never released would pass the other direction.
+    if facts.linked
+        && !facts.released
+        && !facts.hosts
+        && facts.links >= facts.release_links
+        && facts.dwell_until.is_none_or(|until| now >= until)
+    {
+        assert!(release, "a member that has done its visit lets go");
+    }
     kani::cover!(release, "a member lets go");
     kani::cover!(
         !release && facts.linked && !facts.hosts && facts.links >= facts.release_links,

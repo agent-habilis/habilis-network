@@ -21,6 +21,8 @@ use anyhow::Result;
 
 #[cfg(all(unix, feature = "host"))]
 use super::daemon_lock::DaemonLock;
+#[cfg(all(unix, feature = "host"))]
+use super::key_file::{KeyFile, RUN_AT};
 use super::key_lock::KeyLock;
 use super::setup_error::SetupError;
 use iroh::{Endpoint, RelayUrl};
@@ -795,11 +797,12 @@ fn write_key_file(key_path: &Path, seed: &[u8], owner_start: u64) -> Result<()> 
     options.write(true).create(true).truncate(false).mode(0o600);
     let mut file = open_trusted_key_file(key_path, &mut options)?;
     file.set_len(0)?;
-    file.write_all(seed)?;
-    file.write_all(&owner_start.to_le_bytes())?;
-    if let Some(last_run) = last_run {
-        file.write_all(&last_run.to_le_bytes())?;
-    }
+    let contents = KeyFile {
+        seed,
+        owner_start,
+        last_run,
+    };
+    file.write_all(&contents.encode())?;
     Ok(())
 }
 
@@ -876,7 +879,7 @@ fn record_last_run(state: &Path, run: u64) {
             return;
         }
     };
-    if let Err(error) = file.write_all_at(&run.to_le_bytes(), 40) {
+    if let Err(error) = file.write_all_at(&run.to_le_bytes(), u64::try_from(RUN_AT).unwrap_or(40)) {
         tracing::warn!(target: "habilis_network::lifecycle", %error, "the last run could not be recorded in the key file");
     }
 }
@@ -897,7 +900,8 @@ fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
     // Only the 8 bytes of the counter are read: the seed in the first 32 bytes never enters this process's
     // heap through a buffer that is not wiped.
     let mut counter = [0u8; 8];
-    file.read_exact_at(&mut counter, 40).ok()?;
+    file.read_exact_at(&mut counter, u64::try_from(RUN_AT).ok()?)
+        .ok()?;
     Some(u64::from_le_bytes(counter))
 }
 
@@ -1397,10 +1401,7 @@ pub(crate) fn bind_to_owner(
     let key_path = state.with_extension("key");
     // The read takes the seed as well as the owner start, so the buffer wipes itself.
     let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(fs::read(&key_path).unwrap_or_default());
-    let tail = bytes
-        .get(32..40)
-        .and_then(|tail| <[u8; 8]>::try_from(tail).ok());
-    let held = tail.map(u64::from_le_bytes);
+    let held = KeyFile::parse(&bytes).map(|file| file.owner_start);
     match (owner_start, held) {
         (Some(start), Some(held)) if held == start => keys,
         (Some(start), _) if keys.member_new => {

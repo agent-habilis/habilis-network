@@ -24,33 +24,34 @@ pub(crate) enum SendFault {
     TimedOutAfterCommit(Duration),
 }
 
-/// How far a unicast send had got when it failed. The phase is the phase of the SENDER, and the commit, the finish
-/// of the stream, is the line between the phases that are certain and the one that is not.
+/// How far a unicast send had got when it failed, before the commit. The commit, the finish of the stream, is the line
+/// between the faults that are certain and the ones that are not, and a phase after it is not here: only the
+/// [`Committed`](super::committed::Committed) frame builds a fault of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SendPhase {
+pub(super) enum BeforeCommit {
     /// A stream is being opened.
     Opening,
     /// The length and the frame are being written, uncommitted.
     Writing,
     /// The frame is written and the peer is being waited for to hold it.
     AwaitingHeld,
-    /// The stream is finished: the peer can have taken the frame, and the sender waits for its end.
-    Committed,
+    /// The stream is being finished, which is the commit.
+    Finishing,
 }
 
-impl SendPhase {
+impl BeforeCommit {
     /// The step that a wait of this phase was on.
     fn step(self) -> &'static str {
         match self {
             Self::Opening => "no stream was opened",
             Self::Writing => "the peer read nothing",
             Self::AwaitingHeld => "the peer did not hold the frame",
-            Self::Committed => "the peer did not end the frame",
+            Self::Finishing => "the stream was not finished",
         }
     }
 }
 
-/// Why a unicast send failed, apart from how far it had got.
+/// Why a unicast send failed before the commit.
 #[derive(Debug)]
 pub(super) enum SendCause {
     /// The connection ended, or its stream failed, for this reason.
@@ -61,19 +62,45 @@ pub(super) enum SendCause {
     SaidNo,
 }
 
+/// Why a unicast send failed after the commit. The peer cannot say no after it: it held the frame before.
+#[derive(Debug)]
+pub(super) enum AfterCause {
+    /// The connection ended, or its stream failed, for this reason.
+    Lost(String),
+    /// The wait for the end of the peer ended after this long.
+    TimedOut(Duration),
+}
+
+/// The proof that a frame was committed. Only a [`Committed`](super::committed::Committed) holds one, so no fault that
+/// the sender cannot be sure of is built before the commit.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CommitToken(());
+
+impl CommitToken {
+    /// The token of a frame that was just committed.
+    pub(super) fn new() -> Self {
+        Self(())
+    }
+}
+
 impl SendFault {
-    /// The fault of a send that failed for `cause` in `phase`: the only place that tells a fault before the commit
-    /// from one after it, so no fault is committed unless the send was.
-    pub(super) fn at(phase: SendPhase, cause: SendCause) -> Self {
-        match (phase, cause) {
-            (_, SendCause::SaidNo) => Self::NotTaken,
-            (SendPhase::Committed, SendCause::Lost(why)) => Self::LostAfterCommit(why),
-            (_, SendCause::Lost(why)) => Self::LostBeforeCommit(why),
-            (SendPhase::Committed, SendCause::TimedOut(after)) => Self::TimedOutAfterCommit(after),
-            (_, SendCause::TimedOut(after)) => Self::TimedOutBeforeCommit {
+    /// The fault of a send that failed for `cause` in `phase`, before the commit: certain, the peer never takes the frame.
+    pub(super) fn before(phase: BeforeCommit, cause: SendCause) -> Self {
+        match cause {
+            SendCause::SaidNo => Self::NotTaken,
+            SendCause::Lost(why) => Self::LostBeforeCommit(why),
+            SendCause::TimedOut(after) => Self::TimedOutBeforeCommit {
                 step: phase.step(),
                 after,
             },
+        }
+    }
+
+    /// The fault of a send that failed for `cause` after the commit: not certain, the peer can have taken the frame.
+    pub(super) fn after(_committed: CommitToken, cause: AfterCause) -> Self {
+        match cause {
+            AfterCause::Lost(why) => Self::LostAfterCommit(why),
+            AfterCause::TimedOut(after) => Self::TimedOutAfterCommit(after),
         }
     }
 

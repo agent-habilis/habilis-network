@@ -1,3 +1,5 @@
+//! What the decisions about the visit of this member to the rendezvous read, and the two decisions.
+
 /// What the decisions about the visit of this member to the rendezvous read: the facts about the rendezvous
 /// link and the three times of a visit, with the count of links to other members. The decisions are pure
 /// functions of it, and the caller passes the clock.
