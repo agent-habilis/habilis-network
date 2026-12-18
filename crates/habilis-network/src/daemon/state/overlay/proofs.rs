@@ -72,4 +72,5 @@ fn a_degraded_member_is_healed_once_by_the_first_inbound_message() {
     );
     assert!(!healed_second, "the second message heals nothing");
     assert_eq!(second, Overlay::Meshed, "the member stays meshed");
+    kani::cover!(healed_first && !healed_second, "a member healed once");
 }

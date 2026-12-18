@@ -17,3 +17,6 @@ pub(crate) fn due(
     let backoff = threshold.saturating_mul(1 << trips.min(MAX_BACKOFF_DOUBLINGS));
     silence > threshold && since_recovery.is_none_or(|ago| ago > backoff)
 }
+
+#[cfg(kani)]
+mod proofs;

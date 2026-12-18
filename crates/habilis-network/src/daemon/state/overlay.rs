@@ -42,3 +42,6 @@ impl Overlay {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;
