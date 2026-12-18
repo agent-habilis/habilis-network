@@ -106,3 +106,6 @@ impl<Time: Ord + Copy> FetchEntry<Time> {
         )
     }
 }
+
+#[cfg(kani)]
+mod proofs;
