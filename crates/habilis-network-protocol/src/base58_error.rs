@@ -152,6 +152,9 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::{fs, str};
+
     use super::{decode, encode, take_array};
 
     #[test]
@@ -261,5 +264,72 @@ mod tests {
         let mut position = usize::MAX;
         let taken: Option<[u8; 4]> = take_array(&bytes, &mut position);
         assert_eq!(taken, None, "a huge cursor does not overflow the take");
+    }
+
+    /// The property of `Base58Check`, for any bytes at all. The same function is the body of the fuzz target and of the test that runs the
+    /// fixtures through it, so the corpus and the golden vectors are held to one rule.
+    ///
+    /// - A payload survives `encode` then `decode`.
+    /// - The bytes read as text either decode, and then `encode` writes the same text back (one text for one payload), or are refused with
+    ///   an error that names what was asked.
+    /// - `take_array` reads the next `N` bytes and moves the cursor by `N`, or reads nothing and leaves it where it was.
+    fn check_base58(bytes: &[u8]) {
+        let written = encode(bytes);
+        assert_eq!(
+            decode(&written, "payload").as_deref(),
+            Ok(bytes),
+            "a payload survives encode and decode"
+        );
+
+        if let Ok(read) = str::from_utf8(bytes) {
+            match decode(read, "token") {
+                Ok(payload) => assert_eq!(
+                    encode(&payload),
+                    read,
+                    "a text that decodes is the text that its payload encodes to"
+                ),
+                Err(error) => assert!(
+                    error.to_string().contains("token"),
+                    "the error names what was decoded: {error}"
+                ),
+            }
+        }
+
+        let mut position = 0;
+        let first: Option<[u8; 4]> = take_array(bytes, &mut position);
+        assert_eq!(
+            position,
+            if first.is_some() { 4 } else { 0 },
+            "the cursor moves by the width, or not at all"
+        );
+        assert_eq!(
+            first.is_some(),
+            bytes.len() >= 4,
+            "four bytes are read when there are four"
+        );
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn base58_check_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_base58(bytes));
+    }
+
+    /// The golden vectors are the seeds of the target: every fixture of the crate goes through the property, as the bytes of the
+    /// file and as its text with the newline off.
+    #[test]
+    fn base58_check_holds_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let bytes = fs::read(entry.expect("an entry").path()).expect("a fixture reads");
+            check_base58(&bytes);
+            check_base58(bytes.strip_suffix(b"\n").unwrap_or(&bytes));
+            seen += 1;
+        }
+        assert!(seen > 10, "the fixtures were found: {seen}");
     }
 }

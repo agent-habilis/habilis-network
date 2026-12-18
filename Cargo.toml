@@ -195,6 +195,9 @@ libc = "0.2"
 rustix = { version = "1.1", features = ["process", "param", "fs"] }
 # Shared dev-deps (unit and integration tests).
 proptest = "1.6"
+# Coverage-guided fuzzing: a harness is a plain #[test] in its crate. Under `cargo test` it replays the corpus and the crashes that are
+# checked in (no random input: each harness sets `with_iterations(0)`); `cargo task fuzz` runs the libFuzzer engine.
+bolero = "0.13"
 
 # Note: there is NO `rust_2021_idioms` group. `rust_2018_idioms` is the only
 # idioms group and is still correct on edition 2021 (it bundles
@@ -327,6 +330,15 @@ opt-level = 3
 # the staticlib is byte-for-byte what it was. The cdylib grows ~1.7 MB.
 [profile.release.package.habilis-network-ffi]
 strip = "none"
+
+# The profile that `cargo bolero` builds a fuzz target with: optimized, one codegen unit (the tool warns about more), and the checks of a
+# debug build kept, since a fuzzer that does not see an overflow or a failed assert finds less.
+[profile.fuzz]
+inherits = "release"
+codegen-units = 1
+debug-assertions = true
+overflow-checks = true
+lto = false
 
 # NOTE: there is deliberately **no `[patch.crates-io]` block** in this workspace,
 # and no consumer of it has one either. Every fork rides a dependency edge

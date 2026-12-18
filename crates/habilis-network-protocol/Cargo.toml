@@ -60,6 +60,7 @@ zeroize = "1"
 [dev-dependencies]
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 proptest.workspace = true
+bolero.workspace = true
 
 # The browser needs every generation of `getrandom` in the graph told which
 # backend to use — they arrive through `rand`, `uuid` and `iroh-base`, and each
