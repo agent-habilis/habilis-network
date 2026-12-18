@@ -15,6 +15,7 @@ use iroh_gossip::api::{ApiError, Event};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag};
 use crate::gossip::body_seal::BodySeal;
+use crate::gossip::dial_plan::{DialFacts, DialPlan, LinkRoom};
 use crate::gossip::event::NodeEvent;
 use crate::lifecycle::membership_update::{self, MembershipUpdate};
 use crate::protocol::messages::{Authored, MessageBody, MessageError, Proof, Verified, WireFrame};
@@ -2051,8 +2052,24 @@ async fn handle_peer_info(
     // `PeerInfo` yet), the next re-receipt past the relink cooldown dials from
     // this side after all. The rendezvous is exempt — it returned above — so
     // the bootstrap link is never subject to this.
-    let defer_first_dial = first_sighting && context.endpoint.id() > peer_id;
-    if defer_first_dial {
+    let below = state.linked_endpoints.len()
+        < peer_info_graft_below(context.max_connections, state.member_addresses().len() + 1);
+    let link = if state.linked_endpoints.contains(&peer_id) {
+        LinkRoom::Linked
+    } else if below {
+        LinkRoom::Open
+    } else {
+        LinkRoom::Full
+    };
+    let plan = DialPlan::of(&DialFacts {
+        first_sighting,
+        own: context.endpoint.id(),
+        peer: peer_id,
+        link,
+        on_cooldown: state.relink_on_cooldown(peer_id, now),
+        blocked: state.graft_blocked(peer_id, now),
+    });
+    if plan == DialPlan::Defer {
         // The deferral starts the relink cooldown, as a dial would: a copy of
         // this `PeerInfo` right after it is not a first sighting, and without
         // the cooldown it would dial after all.
@@ -2074,14 +2091,7 @@ async fn handle_peer_info(
     webrtc::negotiate_session::negotiate_session(state, context, peer_id, peer_addr.clone());
     // No `rendezvous_wanted` gate on this graft: `peer_id` is never the
     // rendezvous here, which returned above.
-    let below = state.linked_endpoints.len()
-        < peer_info_graft_below(context.max_connections, state.member_addresses().len() + 1);
-    if !defer_first_dial
-        && below
-        && !state.linked_endpoints.contains(&peer_id)
-        && !state.relink_on_cooldown(peer_id, now)
-        && !state.graft_blocked(peer_id, now)
-    {
+    if plan == DialPlan::Dial {
         state.note_relink(peer_id, now);
         lookup::add_peer_addr(&state.address_book, peer_addr.clone());
         state.unicast_pool.note_addr(&peer_addr);

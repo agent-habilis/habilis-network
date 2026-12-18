@@ -13,6 +13,7 @@ use iroh_gossip::proto;
 pub(crate) mod app;
 pub(crate) mod backfill;
 mod body_seal;
+mod dial_plan;
 pub(crate) mod digest_round;
 pub(crate) mod event;
 pub(crate) mod heal;
