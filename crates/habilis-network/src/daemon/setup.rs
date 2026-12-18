@@ -38,7 +38,7 @@ use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport}
 use crate::protocol::{MeshId, Nickname};
 use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 #[cfg(all(unix, feature = "host"))]
-use habilis_network_util::js_int;
+use habilis_network_util::js_number::JsUint;
 use lookup::{
     ProbeAnswer, StoppableTask, add_peer_addr, build_mesh, relay_ladder, select_bootstrap_rung,
 };
@@ -826,7 +826,7 @@ fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Re
     let run_lock = lock_run_counter(state, cancel)?;
     let run = match read_run_file(&run_path) {
         Ok(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-            Ok(last) => js_int::saturating(u64::from_le_bytes(last).saturating_add(1)),
+            Ok(last) => JsUint::saturating(u64::from_le_bytes(last).saturating_add(1)).get(),
             Err(_) => counter_lost(state),
         },
         // No counter, but a member key from an earlier start: the counter was deleted. Peers hold
@@ -1340,7 +1340,7 @@ fn counter_lost(state: &Path) -> u64 {
     use crate::protocol::UnixSecs;
     let clock = u64::try_from(UnixSecs::now().as_secs()).unwrap_or(1).max(1);
     let run = last_recorded_run(state).map_or(clock, |last| clock.max(last.saturating_add(1)));
-    let run = js_int::saturating(run);
+    let run = JsUint::saturating(run).get();
     tracing::warn!(target: "habilis_network::lifecycle", new_run = run, "run counter file is unreadable, so its old run is unknown; the count restarts from the clock");
     run
 }
@@ -2166,7 +2166,7 @@ mod tests {
     #[cfg(all(unix, feature = "host"))]
     use crate::protocol::AuthorKey;
     #[cfg(all(unix, feature = "host"))]
-    use habilis_network_util::js_int;
+    use habilis_network_util::js_number::MAX_SAFE_INTEGER;
     use std::path::{Path, PathBuf};
     #[cfg(all(unix, feature = "host"))]
     use std::thread;
@@ -2766,21 +2766,13 @@ mod tests {
     fn the_run_number_stops_at_the_bound_of_a_json_integer() {
         let dir = TempDir::new("habilis-run-bound");
         let state = dir.path().join("session.json");
-        for held in [
-            js_int::MAX_SAFE_INTEGER - 1,
-            js_int::MAX_SAFE_INTEGER,
-            u64::MAX,
-        ] {
+        for held in [MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER, u64::MAX] {
             fs::write(state.with_extension("run"), held.to_le_bytes()).expect("a counter file");
 
             let run = super::next_run(Some(&state), false, &super::NEVER_CANCELLED)
                 .expect("a run number");
 
-            assert_eq!(
-                run,
-                js_int::MAX_SAFE_INTEGER,
-                "a counter at {held} gives the bound"
-            );
+            assert_eq!(run, MAX_SAFE_INTEGER, "a counter at {held} gives the bound");
         }
     }
 
