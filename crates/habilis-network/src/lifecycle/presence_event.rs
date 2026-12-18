@@ -299,6 +299,9 @@ pub(crate) async fn handle_presence(
         if state.joined_refloods_peerinfo(update.enters_roster(), now) {
             gossip::broadcast_peer_info(state, context).await;
             state.last_sent_at = now;
+        } else if update.enters_roster() {
+            // A burst of newcomers: the flood that serves the rest is paid at the end of the window.
+            state.defer_peerinfo();
         }
         // Suppress "has joined" when we already printed "came back" from the quiet check, or
         // when this `joined` predates our own join (relayed backlog). Gated on `surfaced`: a

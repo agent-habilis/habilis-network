@@ -3506,6 +3506,43 @@ mod tests {
         );
     }
 
+    // A burst of newcomers in one window: the first few are owed our address at once, the rest wait for the end of the window,
+    // when the flood that the loop defers serves them together. A member that mints keys makes no more floods than that.
+    #[test]
+    fn a_burst_of_newcomers_gets_a_few_floods_and_the_rest_are_deferred_to_the_window_end() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut state = fresh_state();
+
+        let mut floods = 0;
+        for index in 0..40u64 {
+            let now = start + Duration::from_millis(index);
+            if state.joined_refloods_peerinfo(true, now) {
+                state.peerinfo_flood = Some(PeerInfoFlood::at(now));
+                floods += 1;
+            } else {
+                state.defer_peerinfo();
+            }
+        }
+        assert_eq!(
+            floods, 4,
+            "a window holds the burst of its newcomers and no more"
+        );
+        assert!(
+            !state.take_deferred_peerinfo(start + Duration::from_secs(1)),
+            "the deferred flood is not due inside the window"
+        );
+        let later = start + RELINK_COOLDOWN + Duration::from_secs(1);
+        assert!(
+            state.take_deferred_peerinfo(later),
+            "one flood serves the deferred newcomers when the window ends"
+        );
+        assert!(
+            state.joined_refloods_peerinfo(true, later),
+            "a new window gives a newcomer its flood again"
+        );
+    }
+
     #[test]
     fn joined_refloods_peerinfo_once_per_window() {
         let _guard = ::habilis_network_test_tracing::init();

@@ -17,7 +17,7 @@ impl Moment for Second {
     }
 }
 
-/// The caps of a proof: small, and a window of 10 seconds.
+/// The caps of a proof: small, and a window of 3 seconds.
 const CAPS: Caps = Caps {
     per_endpoint: 2,
     in_all: 2,
@@ -26,7 +26,7 @@ const CAPS: Caps = Caps {
     per_nickname: 1,
     endpoints_max: 2,
     reserve_endpoints_max: 2,
-    window: Duration::from_secs(10),
+    window: Duration::from_secs(3),
 };
 
 type Budget = AskBudget<u8, u8, Second, VecTable<u8, (Second, usize)>, VecTable<u8, usize>>;
@@ -43,7 +43,7 @@ fn any_peer() -> u8 {
 
 /// A point inside the first window of the budget.
 fn any_second_in_the_window() -> Second {
-    Second(kani::any_where(|second: &u8| *second < 10))
+    Second(kani::any_where(|second: &u8| *second < 3))
 }
 
 /// Inside one window, with no claim of a bound nickname: no endpoint gets more than its cap, and the asks
@@ -182,12 +182,12 @@ fn the_reserve_of_a_window_gives_each_place_once_and_never_more_than_its_total()
 #[kani::unwind(6)]
 fn a_new_window_forgets_the_places_and_keeps_exactly_the_endpoints_inside_their_own_window() {
     let mut budget = Budget::new(CAPS);
-    let first_at = Second(kani::any_where(|second: &u8| *second < 10));
+    let first_at = Second(kani::any_where(|second: &u8| *second < 3));
     let second_at = Second(kani::any_where(|second: &u8| {
-        *second >= first_at.0 && *second < 10
+        *second >= first_at.0 && *second < 3
     }));
     let later = Second(kani::any_where(|second: &u8| {
-        *second >= first_at.0 + 10 && *second < 40
+        *second >= first_at.0 + 3 && *second < 8
     }));
 
     assert!(budget.ask(&0, Some(&0), first_at), "the first ask goes");

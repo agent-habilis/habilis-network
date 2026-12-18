@@ -105,9 +105,9 @@ fn announce_varying_bytes(frames: &[Vec<u8>]) -> usize {
 }
 
 /// The unmeshed minute sends no membership, document or other frame. The bytes of the data frames
-/// and of the keepalives are exact: 15 runs gave the same line. The bytes of the 5 `PeerInfo` frames
+/// and of the keepalives are exact: 15 runs gave the same line. The bytes of the 4 `PeerInfo` frames
 /// are the fixed part of each frame plus its own address and seal key text, which the host and the
-/// key decide: `varying_bytes` is the sum over the 5 frames. A change to the wire form moves them.
+/// key decide: `varying_bytes` is the sum over the 4 frames (the burst of a window: the fifth arrival is deferred). A change to the wire form moves them.
 fn assert_no_other_frame_and_exact_bytes(counter: &WireCounter, varying_bytes: usize) {
     for class in [
         FrameClass::Membership,
@@ -120,7 +120,7 @@ fn assert_no_other_frame_and_exact_bytes(counter: &WireCounter, varying_bytes: u
             "the unmeshed minute sent a {class:?} frame: {counter}"
         );
     }
-    let announce = 5 * ANNOUNCE_FIXED_BYTES + varying_bytes;
+    let announce = 4 * ANNOUNCE_FIXED_BYTES + varying_bytes;
     for (class, bytes) in [
         (FrameClass::Data, 4655),
         (FrameClass::Announce, announce),
@@ -234,10 +234,16 @@ fn wire_cost_of_one_minute_with_5_peers() {
             0,
             "this node announced its own joined again for an arrival: {counter}"
         );
+        // The first four arrivals of a window get a dial hint at once, and the fifth waits for the end of the window: the
+        // alive arm of the loop pays one flood for the arrivals that were deferred, which this test does not run.
         assert_eq!(
             counter.frames(FrameClass::Announce),
-            5,
-            "each arrival needs exactly one PeerInfo dial hint: {counter}"
+            4,
+            "the burst of a window gets one PeerInfo dial hint each: {counter}"
+        );
+        assert!(
+            state.take_deferred_peerinfo(Instant::now() + Duration::from_secs(60)),
+            "the fifth arrival is owed a flood at the end of the window"
         );
         assert_eq!(
             counter.frames(FrameClass::Alive),

@@ -1785,9 +1785,13 @@ async fn greet_new_peer(message: &Verified, state: &mut EventLoopState, context:
             subtype: PresenceSubtype::Joined
         }
     ) {
-        tracing::debug!(target: "habilis_network::gossip", author = %message.author, "flooded our address on a new peer's first frame");
-        broadcast_peer_info(state, context).await;
-        state.last_sent_at = Instant::now();
+        if state.newcomer_may_flood(now) {
+            tracing::debug!(target: "habilis_network::gossip", author = %message.author, "flooded our address on a new peer's first frame");
+            broadcast_peer_info(state, context).await;
+            state.last_sent_at = Instant::now();
+        } else {
+            state.defer_peerinfo();
+        }
     }
 }
 
@@ -6941,6 +6945,38 @@ mod first_contact_tests {
             assert!(
                 admitted.overlay.is_meshed(),
                 "an admitted frame does not heal the degraded overlay"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A burst of `joined` frames of fresh keys is a burst of newcomers, and each one used to make this node broadcast its
+    /// address again: a member that mints keys made every member flood once for each. The newcomer that needs our address gets
+    /// it, but the floods of one window are bounded.
+    #[test]
+    fn a_burst_of_joined_from_fresh_keys_floods_our_address_a_bounded_number_of_times() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut app = Inert;
+            let mut state = fresh_state();
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            let burst = 40;
+
+            for index in 0..burst {
+                let name = nick(&format!("mint-{index}"));
+                let joined = Message::new_joined(&node.mesh, &name).sign(&Identity::generate());
+                ingest(wire(&joined), &mut state, &mut app, &context).await;
+            }
+
+            let floods = node.sender.broadcast_frames().len();
+            assert!(
+                state.peers.len() >= burst,
+                "precondition: every fresh key joined the roster"
+            );
+            assert!(
+                floods <= 4,
+                "{burst} fresh keys made this node broadcast its address {floods} times in one burst"
             );
             node.endpoint.close().await;
         });
