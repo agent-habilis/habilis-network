@@ -364,6 +364,15 @@ impl SignalAdmission {
         self.lock().pace.forget(&peer);
     }
 
+    /// Whether an offer of this node to `peer` holds the slot: the round is open, and a fresh offer of
+    /// the peer crosses it.
+    pub(crate) fn is_offering_to(&self, peer: EndpointId) -> bool {
+        self.lock()
+            .slots
+            .get(&peer)
+            .is_some_and(|slot| slot.state.is_offering())
+    }
+
     /// The peer offers a session while this node's own offer to it runs: give ours up, so that the
     /// peer's offer is answered. Returns whether an offer was given up. A round that answers is
     /// never given up.

@@ -1431,6 +1431,138 @@ mod tests {
         builder.bind().await.expect("bind endpoint with relay")
     }
 
+    /// A hub that holds no session: the stand-in that lets a test open an offer round on a node
+    /// whose real hub already holds a session of the peer, the state of a crossed pair.
+    #[derive(Clone)]
+    struct NoSessions;
+
+    impl transport::admission::Sessions for NoSessions {
+        fn has_session(&self, _peer: &EndpointId) -> bool {
+            false
+        }
+        fn live_peers(&self) -> Vec<EndpointId> {
+            Vec::new()
+        }
+        fn detach(&self, _peer: &EndpointId) -> bool {
+            false
+        }
+    }
+
+    const DETACH_LINE: &str = "detached a half-dead session on a fresh offer";
+
+    /// What the server shows after the second offer of the client.
+    struct SecondOffer {
+        /// The second dial of the client attached a session.
+        dial_ok: bool,
+        /// The first session ended, or the hub of the server no longer holds it.
+        old_session_ended: bool,
+        /// A connection opened after the second offer rides the session path.
+        new_session_carries: bool,
+        /// The server logged the detach of a half-dead session.
+        detach_logged: bool,
+    }
+
+    /// The server holds a session of the client, with a connection of the client open on it, and a
+    /// second offer of the client arrives. `own_round` opens an offer round of the server to the
+    /// client first. The connection that rides the first session is the identity of that session:
+    /// it ends when the session ends.
+    async fn second_offer_with_a_session(own_round: bool) -> SecondOffer {
+        let (server, server_hub) = endpoint_with_lookup().await;
+        let admission = SignalAdmission::new(MAX_CONNECTIONS);
+        let router = serve(&server, &server_hub, &admission);
+        let (client, client_hub) = endpoint_with_lookup().await;
+        let book = lookup::address_book(&client);
+        let dial = || async {
+            dial_signal::dial_signal_with(
+                &client,
+                &book,
+                server.addr(),
+                &client_hub,
+                quick(),
+                IceProfile { host_only: true },
+            )
+            .await
+            .is_ok()
+        };
+        assert!(dial().await, "the first round must attach a session");
+        assert!(until(|| server_hub.has_session(&client.id())).await);
+        web_rtc_signal_acceptor::register_session_addr(&book, server.id());
+        let connect = || async {
+            time::timeout(
+                Duration::from_secs(10),
+                client.connect(EndpointAddr::new(server.id()), NUDGE_ALPN),
+            )
+            .await
+            .expect("a bare-id dial must not hang")
+            .expect("a bare-id dial rides the session")
+        };
+        let session_ended = server_hub.session_ended();
+        let mut ended = std::pin::pin!(session_ended.notified());
+        ended.as_mut().enable();
+        let round = own_round.then(|| {
+            admission
+                .try_admit_offer(client.id(), &NoSessions)
+                .expect("an offer round of the server to the client")
+        });
+        let dial_ok = dial().await;
+        drop(round);
+        // A detached session rings the wake: give that a few seconds to show.
+        let rang = time::timeout(Duration::from_secs(5), ended).await.is_ok();
+        let old_session_ended = rang || !server_hub.has_session(&client.id());
+        let mut new_session_carries = false;
+        if dial_ok {
+            let fresh: Connection = connect().await;
+            new_session_carries = super::super::payload_path::selected_is_direct(&fresh);
+            fresh.close(0u32.into(), b"done");
+        }
+        let detach_logged = habilis_network_test_tracing::captured_logs().contains(DETACH_LINE);
+        router.shutdown().await.expect("shutdown");
+        server.close().await;
+        client.close().await;
+        SecondOffer {
+            dial_ok,
+            old_session_ended,
+            new_session_carries,
+            detach_logged,
+        }
+    }
+
+    /// A fresh offer of a peer that holds a session is proof that its half is gone, unless our own
+    /// offer to it is in flight: then the two offers cross, both halves are alive, and the glare
+    /// rule decides. Detaching first would kill the live session of the other side.
+    #[test]
+    fn a_crossing_offer_does_not_detach_the_session_of_its_peer() {
+        let guard = habilis_network_test_tracing::init_capturing("habilis_network=debug");
+        habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let shown = second_offer_with_a_session(true).await;
+            assert!(
+                !shown.old_session_ended,
+                "the first session must stay: a crossing offer is a glare, not a dead half"
+            );
+            assert!(!shown.detach_logged, "the server logged a detach");
+        });
+    }
+
+    /// The other branch stays: with no round of ours in flight a fresh offer of a peer that holds a
+    /// session means that its half is gone. The old session is detached and the new one attaches.
+    #[test]
+    fn a_fresh_offer_with_no_round_of_ours_replaces_a_half_dead_session() {
+        let guard = habilis_network_test_tracing::init_capturing("habilis_network=debug");
+        habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let shown = second_offer_with_a_session(false).await;
+            assert!(shown.dial_ok, "the new session attaches");
+            assert!(
+                shown.old_session_ended,
+                "the old session must end: its half is gone"
+            );
+            assert!(
+                shown.new_session_carries,
+                "the new session carries a connection"
+            );
+            assert!(shown.detach_logged, "the server logged the detach");
+        });
+    }
+
     /// The real join order: the graft is attempted *before* any session
     /// exists — the gate holds the relayed connection for its deadline and
     /// closes it — and only then does the session attach. The re-graft after
