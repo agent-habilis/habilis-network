@@ -191,7 +191,8 @@ impl IdentityProof {
         let identity: [u8; 32] = parse_hex(identity).ok()?.try_into().ok()?;
         let identity = PublicKey::from_bytes(&identity).ok()?;
         let run: u64 = run.parse().ok()?;
-        // The run is a JSON integer in `JavaScript` too (a roster shows it): above 2^53 - 1 it is no run that a node made.
+        // The run is a number that a `JavaScript` reader of the proof text holds exactly (the digits go into a script as a number): above
+        // 2^53 - 1 it is no run that a node made, and `prove` never writes one.
         if run > js_int::MAX_SAFE_INTEGER {
             return None;
         }
@@ -234,7 +235,8 @@ fn claim_bytes(session: &AuthorKey, nickname: &[u8], mesh: &[u8], run: u64) -> V
 }
 
 impl Identity {
-    /// Prove that `session` speaks as `nickname` on `mesh`, in run `run`.
+    /// Prove that `session` speaks as `nickname` on `mesh`, in run `run`. A run above 2^53 - 1 is the bound itself: the counter of runs stops there,
+    /// and the proof text that a reader accepts never holds more.
     ///
     /// # Panics
     /// If `nickname` or `mesh` is longer than `u32::MAX` bytes: a nickname and a mesh id are far below it.
@@ -246,6 +248,8 @@ impl Identity {
         mesh: &str,
         run: u64,
     ) -> IdentityProof {
+        // The run enters here: a counter that stops at the bound of a JSON integer, as the reader requires.
+        let run = js_int::saturating(run);
         IdentityProof {
             identity: self.public(),
             run,
@@ -514,25 +518,42 @@ mod tests {
         }
     }
 
-    /// The run of a proof is a JSON integer in `JavaScript` too: the bound is read, one above it is no proof.
+    /// The run of a proof stops at the bound of a JSON integer: the writer (`prove`) saturates a run above it, so the text that it writes is
+    /// one that the reader accepts, and a text that holds a run above the bound (written by another hand) is no proof.
     #[test]
-    fn a_run_above_the_bound_is_no_proof() {
+    fn a_run_stops_at_the_bound_in_the_writer_and_is_refused_above_it_by_the_reader() {
         let _guard = ::habilis_network_test_tracing::init();
         let identity = Identity::from_seed(&[5; 32]);
         let session = AuthorKey::from([6; 32]);
-        for (run, accepted) in [
-            (js_int::MAX_SAFE_INTEGER, true),
-            (js_int::MAX_SAFE_INTEGER + 1, false),
-            (u64::MAX, false),
+        for run in [
+            js_int::MAX_SAFE_INTEGER - 1,
+            js_int::MAX_SAFE_INTEGER,
+            js_int::MAX_SAFE_INTEGER + 1,
+            u64::MAX,
         ] {
             let proof = identity.prove(&session, "alice", "mesh", run);
 
+            let read =
+                super::IdentityProof::decode(&proof.encode()).expect("a written proof reads");
             assert_eq!(
-                super::IdentityProof::decode(&proof.encode()).is_some(),
-                accepted,
-                "a run of {run}"
+                read.run,
+                run.min(js_int::MAX_SAFE_INTEGER),
+                "a run of {run} is written as the run that stops at the bound"
             );
         }
+
+        let at_bound = identity.prove(&session, "alice", "mesh", js_int::MAX_SAFE_INTEGER);
+        let text = at_bound.encode();
+        let above = text.replacen(
+            &js_int::MAX_SAFE_INTEGER.to_string(),
+            &(js_int::MAX_SAFE_INTEGER + 1).to_string(),
+            1,
+        );
+        assert_ne!(above, text, "the text names the run");
+        assert!(
+            super::IdentityProof::decode(&above).is_none(),
+            "a run above the bound is no proof"
+        );
     }
 
     /// One proof has one text: a run with a plus sign or a leading zero, and a key or a signature in capitals,
