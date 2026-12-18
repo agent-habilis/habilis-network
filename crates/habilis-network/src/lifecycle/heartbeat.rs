@@ -996,6 +996,22 @@ mod tests {
             state.known_endpoints.contains(&endpoint),
             "the key that came back is re-bridged again"
         );
+
+        // A key whose hint is the rendezvous comes back without making it a known endpoint.
+        let rendezvous = iroh::SecretKey::from_bytes(&[16; 32]).public();
+        let holder = test_key("calm-otter");
+        state.rendezvous_id = Some(rendezvous);
+        state.name_key("calm-otter");
+        state.bind_peer_endpoint(
+            holder,
+            nick("calm-otter"),
+            iroh::EndpointAddr::new(rendezvous),
+        );
+        apply(&arrival, holder, &mut state);
+        assert!(
+            !state.known_endpoints.contains(&rendezvous),
+            "the rendezvous is never a known endpoint"
+        );
     }
 
     /// A peer that is silent for more than the quiet TTL and then sends again comes back as an
