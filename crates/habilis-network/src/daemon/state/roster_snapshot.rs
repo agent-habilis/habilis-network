@@ -5,7 +5,7 @@ use crate::protocol::{AuthorKey, Nickname};
 
 use serde::Serialize;
 
-use crate::protocol::js_int;
+use crate::util::js_number::JsUint;
 
 /// Live peer roster: every known peer (active + quiet) sorted
 /// most-recently-seen first, plus `count == peers.len() + 1` (the
@@ -28,8 +28,7 @@ pub struct RosterSnapshot {
     /// The members of the roster.
     pub peers: Vec<RosterEntry>,
     /// How many members there are.
-    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
-    pub count: usize,
+    pub count: JsUint,
     /// The member key of this node on this mesh, or `None` where there is no file to keep a key in.
     pub own_member: Option<AuthorKey>,
     /// The nickname of every live peer, shown or not, one entry per key. A peer that is not shown
@@ -86,6 +85,7 @@ impl RosterSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use crate::util::js_number::JsUint;
     use serde_json::json;
 
     use super::RosterSnapshot;
@@ -101,14 +101,14 @@ mod tests {
             key: AuthorKey::from([1; 32]),
             nickname: Nickname::try_new("bob").expect("a nickname"),
             member: None,
-            last_seen_secs_ago: Some(u64::MAX),
+            last_seen_secs_ago: Some(JsUint::saturating(u64::MAX)),
             quiet: false,
             reach: Reach::Direct,
             transport: Lane::Unicast,
         };
         let snapshot = RosterSnapshot {
             peers: vec![entry],
-            count: usize::MAX,
+            count: JsUint::saturating_usize(usize::MAX),
             own_member: None,
             live: Vec::new(),
         };

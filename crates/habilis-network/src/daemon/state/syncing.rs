@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::protocol::js_int;
+use crate::util::js_number::JsUint;
 
 /// One author whose new version is not whole yet: the slice names a value, and the chunks of the value are on their
 /// way. A reader keeps seeing the last complete version of the author, and none if the pointer is its first version.
@@ -26,11 +26,9 @@ pub struct Syncing {
     /// The root of the chunked value: the hex of the hash that the chunks hash to.
     pub root: String,
     /// The chunks that this node holds of the value. A fetch keeps none until it has all, so this is 0.
-    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
-    pub have: usize,
+    pub have: JsUint,
     /// The chunks that the value has.
-    #[serde(serialize_with = "js_int::serialize_saturating_usize")]
-    pub of: usize,
+    pub of: JsUint,
     /// Why this node refused the bytes of the value, when it did. The pointer still waits, and a reader keeps seeing
     /// the last complete version. It is absent while the chunks are only on their way.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,8 +40,8 @@ impl Syncing {
         Self {
             key,
             root,
-            have,
-            of,
+            have: JsUint::saturating_usize(have),
+            of: JsUint::saturating_usize(of),
             refused: None,
         }
     }

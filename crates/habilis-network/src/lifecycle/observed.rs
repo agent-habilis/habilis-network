@@ -249,6 +249,7 @@ fn arrival_id(key: AuthorKey, stamp: UnixSecs) -> MessageId {
 /// were red on f7cd9bbc for the reason in their names (see the PR).
 #[cfg(all(test, feature = "host"))]
 mod churn_red {
+    use crate::util::js_number::JsUint;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -1138,7 +1139,7 @@ mod churn_red {
             );
             let snapshot = state.roster_snapshot();
             assert_eq!(
-                snapshot.peers.len() + 1,
+                JsUint::saturating_usize(snapshot.peers.len() + 1),
                 snapshot.count,
                 "the rows of the roster and the count disagree: {:?}",
                 snapshot.peers
@@ -1152,7 +1153,7 @@ mod churn_red {
             let shown = state.roster_snapshot();
             assert!(listed(&state), "a shown peer is a row of the roster");
             assert_eq!(
-                shown.peers.len() + 1,
+                JsUint::saturating_usize(shown.peers.len() + 1),
                 shown.count,
                 "the rows of the roster and the count disagree: {:?}",
                 shown.peers

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use habilis_network_protocol::js_int::MAX_SAFE_INTEGER;
+use habilis_network_util::js_number::MAX_SAFE_INTEGER;
 use habilis_network_util::moment::Moment;
 
 use crate::slice_store::{self, Admit, Asked, Judged, Restamp, Room};
