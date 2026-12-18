@@ -474,6 +474,22 @@ impl NodeApp for Probe {
                 copy.message = &sent;
                 self.inner.on_app_frame(copy, state, context).await;
             }
+            // A frame of the tag that the first version of the wire used: no longer ours, so it is not classified valid and nothing files it.
+            let old = AppTag::try_new("rb_input").expect("a valid tag");
+            let payload = r#"{"magic":7,"body":{"SyncRequest":{"token":3}}}"#;
+            let body = MessageBody::try_new(payload).expect("a valid body");
+            let params = AppFrameParams::new(old, Some(context.our_pubkey), None, body);
+            let sent = ops::app_frame(state, context, self, params)
+                .expect("the frame is built")
+                .authored();
+            assert_eq!(
+                self.inner.classify(&sent),
+                AppClass::NONE,
+                "a frame of the old tag is not ours"
+            );
+            let mut copy = frame.clone();
+            copy.message = &sent;
+            self.inner.on_app_frame(copy, state, context).await;
             self.injected.store(true, Ordering::SeqCst);
         }
         self.inner.on_app_frame(frame, state, context).await
