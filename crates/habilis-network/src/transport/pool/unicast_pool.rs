@@ -24,6 +24,8 @@ use bytes::Bytes;
 use iroh::endpoint::{Connection, ReadError, ReadExactError};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::time::Instant as PoolInstant;
+
+use super::hold::Hold;
 use tokio::sync::{Mutex, watch};
 
 #[cfg(test)]
@@ -62,18 +64,6 @@ impl fmt::Debug for UnicastPool {
 /// that lets it go on.
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 type OutcomeHold = (EndpointId, oneshot::Sender<()>, oneshot::Receiver<()>);
-
-/// Why a pooled connection is held, which decides when it closes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::transport::pool) enum Hold {
-    /// A send opened or used it: it closes after the idle timeout.
-    Used,
-    /// A direct-path probe opened it and is still running.
-    Probing,
-    /// The probe ended at this time and no send has taken the connection since:
-    /// it closes after the probe hold.
-    Probed(PoolInstant),
-}
 
 /// A pooled connection and when a send last used it.
 #[derive(Debug, Clone)]
@@ -632,23 +622,20 @@ impl UnicastPool {
                 };
                 let now = PoolInstant::now();
                 inner.conns.lock().await.retain(|eid, pooled| {
-                    let idle = match pooled.hold {
-                        Hold::Probed(ended) => {
-                            now.saturating_duration_since(ended) >= inner.probe_hold
-                        }
-                        Hold::Used | Hold::Probing => {
-                            let table = inner.admission.get();
-                            let extra: bool = table.is_some_and(|admission| {
-                                admission.is_pinned(*eid) || admission.is_extra(*eid)
-                            });
-                            let idle = if extra {
-                                inner.idle.min(inner.pinned_idle)
-                            } else {
-                                inner.idle
-                            };
-                            now.saturating_duration_since(pooled.last_used) >= idle
+                    let table = inner.admission.get();
+                    let window = || {
+                        let extra: bool = table.is_some_and(|admission| {
+                            admission.is_pinned(*eid) || admission.is_extra(*eid)
+                        });
+                        if extra {
+                            inner.idle.min(inner.pinned_idle)
+                        } else {
+                            inner.idle
                         }
                     };
+                    let idle = pooled
+                        .hold
+                        .is_idle(now, pooled.last_used, inner.probe_hold, window);
                     if idle {
                         let local: String = inner.endpoint.as_ref().map_or_else(String::new, |endpoint| {
                             endpoint.id().fmt_short().to_string()
@@ -1090,7 +1077,7 @@ impl UnicastPool {
         if let Some(pooled) = self.inner.conns.lock().await.get_mut(&eid)
             && pooled.hold == Hold::Probing
         {
-            pooled.hold = Hold::Probed(PoolInstant::now());
+            pooled.hold = pooled.hold.probe_ended(PoolInstant::now());
         }
     }
 
