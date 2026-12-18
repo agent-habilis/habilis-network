@@ -2510,7 +2510,8 @@ impl EventLoopState {
     }
 
     /// Record a `conn_path` reading for `peer`; a reading that proves nothing
-    /// leaves what was known — a probe verdict or a gated link — in place.
+    /// leaves what was known — a probe verdict or a gated link — in place. The reading never downgrades what is known
+    /// (see [`DirectState::after_reading`]): it fills a peer with no state and promotes a relay-only link to direct.
     ///
     /// When the relay is lookup only, a `Relay` reading is one of those: the
     /// lanes never ride the relay, so what admitted this peer was the accept
@@ -2522,7 +2523,11 @@ impl EventLoopState {
         if !self.relay_transport.relay_allowed() && summary == gossip::PathSummary::Relay {
             return;
         }
-        if let Some(state) = DirectState::classify(summary) {
+        let known = self.direct.get(&peer).copied();
+        let reading = DirectState::classify(summary);
+        if let Some(state) = DirectState::after_reading(known, reading)
+            && known != Some(state)
+        {
             self.direct.insert(peer, state);
         }
     }

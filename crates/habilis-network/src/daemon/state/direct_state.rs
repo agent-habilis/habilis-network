@@ -28,4 +28,16 @@ impl DirectState {
             PathSummary::Mixed | PathSummary::Unknown => None,
         }
     }
+
+    /// What a census reading makes of what is known. A reading fills a peer that has no state, and it promotes a
+    /// relay-only link to direct (a path punched since). It never changes a probe verdict or a probe in flight: `Direct`
+    /// stays direct, and a `Pending` peer waits for its probe, whatever the census read. `conn_path` cannot see which of
+    /// several paths iroh selected, so a `Relay` reading is no news about a peer that was proven.
+    pub(crate) fn after_reading(known: Option<Self>, reading: Option<Self>) -> Option<Self> {
+        match (known, reading) {
+            (None, reading) => reading,
+            (Some(Self::RelayOnly), Some(Self::Direct)) => Some(Self::Direct),
+            (known, _) => known,
+        }
+    }
 }
