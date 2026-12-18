@@ -92,6 +92,10 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         source: "crates/habilis-network-doc/src/structure.rs",
         test: "structure::fuzz::units_hold_for_any_bytes",
         max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
         name: "message",
         package: "habilis-network-protocol",
         source: "crates/habilis-network-protocol/src/messages/message.rs",
@@ -106,6 +110,10 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         source: "crates/habilis-network-doc/src/chunk_pointer.rs",
         test: "chunk_pointer::fuzz::chunk_pointer_holds_for_any_bytes",
         max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
         name: "census-bytes",
         package: "habilis-network",
         source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
@@ -119,6 +127,11 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         package: "habilis-network-doc",
         source: "crates/habilis-network-doc/src/slice_store.rs",
         test: "slice_store::fuzz::slice_frame_holds_for_any_bytes",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
         name: "census-frame",
         package: "habilis-network",
         source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
