@@ -35,3 +35,6 @@ impl Bind {
         binds_codec::bind_line(key, self.size, self.mtime, self.root)
     }
 }
+
+#[cfg(kani)]
+mod proofs;
