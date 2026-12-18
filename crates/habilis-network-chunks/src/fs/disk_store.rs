@@ -7,9 +7,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, future, process, slice};
 
-use crate::ChunkError;
-use crate::binds_codec::{bind_line, parse_bind_line};
+use crate::bind::Bind;
 use crate::row_codec::{decode_map, encode_map};
+use crate::{ChunkError, binds_codec};
 
 use crate::{
     ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, PassLedger, Root,
@@ -83,7 +83,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
 #[derive(Debug)]
 pub struct DiskStore {
     root: PathBuf,
-    binds: Mutex<HashMap<String, (u64, i64, Root)>>,
+    binds: Mutex<HashMap<String, Bind>>,
     /// The chunks taken while a reclamation pass was open.
     ledger: PassLedger,
 }
@@ -146,17 +146,17 @@ impl DiskStore {
         found
     }
 
-    fn flush_binds(&self, binds: &HashMap<String, (u64, i64, Root)>) -> Result<(), ChunkError> {
+    fn flush_binds(&self, binds: &HashMap<String, Bind>) -> Result<(), ChunkError> {
         let mut text = String::new();
-        for (key, (size, mtime, root)) in binds {
-            text.push_str(&bind_line(key, *size, *mtime, *root));
+        for (key, bind) in binds {
+            text.push_str(&bind.line(key));
             text.push('\n');
         }
         write_atomic(&self.root.join("binds.tsv"), text.as_bytes())
     }
 }
 
-fn load_binds(path: &Path) -> HashMap<String, (u64, i64, Root)> {
+fn load_binds(path: &Path) -> HashMap<String, Bind> {
     let mut binds = HashMap::new();
     let Ok(text) = fs::read_to_string(path) else {
         return binds;
@@ -165,8 +165,8 @@ fn load_binds(path: &Path) -> HashMap<String, (u64, i64, Root)> {
         // A malformed row costs that row, not the whole table: losing one
         // binding means re-hashing one file, losing the table means re-hashing
         // the tree.
-        if let Some((file, root)) = parse_bind_line(line) {
-            binds.insert(file.key, (file.size, file.mtime, root));
+        if let Some((file, root)) = binds_codec::parse_bind_line(line) {
+            binds.insert(file.key.clone(), Bind::of(&file, root));
         }
     }
     binds
@@ -215,13 +215,7 @@ impl DiskStore {
             .binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?;
-        let Some((size, mtime, root)) = binds.get(&file.key) else {
-            return Ok(None);
-        };
-        if *size != file.size || *mtime != file.mtime {
-            return Ok(None);
-        }
-        Ok(Some(*root))
+        Ok(binds.get(&file.key).and_then(|bind| bind.root_for(file)))
     }
 
     fn put_now(&self, hash: ChunkHash, bytes: &[u8]) -> Result<(), ChunkError> {
@@ -256,7 +250,7 @@ impl DiskStore {
             .binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?;
-        binds.insert(file.key.clone(), (file.size, file.mtime, root));
+        binds.insert(file.key.clone(), Bind::of(file, root));
         self.flush_binds(&binds)
     }
 

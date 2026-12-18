@@ -9,6 +9,7 @@ use std::{fs, future, slice};
 
 use super::disk_store::store;
 use crate::ChunkError;
+use crate::bind::Bind;
 
 use crate::{
     CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkHash, ChunkMap, ChunkMapBuilder, ChunkSource, Coverage,
@@ -56,7 +57,7 @@ pub struct DiskOrigin {
     /// offset, so the source must be able to get from an address back to a
     /// place on disk.
     locations: Mutex<HashMap<ChunkHash, Vec<(Root, usize)>>>,
-    binds: Mutex<HashMap<String, (u64, i64, Root)>>,
+    binds: Mutex<HashMap<String, Bind>>,
 }
 
 impl DiskOrigin {
@@ -141,7 +142,7 @@ impl DiskOrigin {
         self.binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?
-            .insert(file.key.clone(), (file.size, file.mtime, root));
+            .insert(file.key.clone(), Bind::of(file, root));
         Ok(root)
     }
 
@@ -271,13 +272,7 @@ impl DiskOrigin {
             .binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?;
-        let Some((size, mtime, root)) = binds.get(&file.key) else {
-            return Ok(None);
-        };
-        if *size != file.size || *mtime != file.mtime {
-            return Ok(None);
-        }
-        Ok(Some(*root))
+        Ok(binds.get(&file.key).and_then(|bind| bind.root_for(file)))
     }
 }
 
