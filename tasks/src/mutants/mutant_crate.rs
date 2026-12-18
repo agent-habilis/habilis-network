@@ -83,7 +83,15 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
     MutantCrate {
         name: "habilis-network-netplay",
         features: None,
-        test_args: &["--lib"],
+        test_args: &[
+            "--lib",
+            "--test",
+            "peers",
+            "--test",
+            "determinism",
+            "--test",
+            "convergence",
+        ],
         timeout: Duration::from_mins(2),
         seconds_per_mutant: 5,
         stage: Stage::Report,
