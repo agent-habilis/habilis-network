@@ -1,4 +1,8 @@
 use std::fs::File;
+use std::mem;
+use std::path::PathBuf;
+
+use super::registry::DaemonRecord;
 
 /// The lock of the one live daemon of a nickname on a mesh in a runtime base, held for as long as the daemon runs.
 ///
@@ -11,12 +15,37 @@ use std::fs::File;
 pub(crate) struct DaemonLock {
     // The lock belongs to the open file, so the file is held until the drop unlocks it.
     file: File,
+    claim: DaemonClaim,
+}
+
+/// What a run needs to take the daemon lock again when a cleaner of old temp files deleted its file: the runtime
+/// base, the path of the lock file, and the record of the run.
+#[derive(Debug, Clone)]
+pub(crate) struct DaemonClaim {
+    /// The runtime base, whose locks folder holds the lock file.
+    pub(crate) base: PathBuf,
+    /// The lock file.
+    pub(crate) lock_path: PathBuf,
+    /// The record of this daemon, written into the lock file under the lock.
+    pub(crate) record: DaemonRecord,
 }
 
 impl DaemonLock {
-    /// Wrap the lock file, which holds the lock already.
-    pub(crate) fn new(file: File) -> Self {
-        Self { file }
+    /// Wrap the lock file, which holds the lock already, with the claim that took it.
+    pub(crate) fn new(file: File, claim: DaemonClaim) -> Self {
+        Self { file, claim }
+    }
+
+    /// The claim that took the lock.
+    pub(crate) fn claim(&self) -> &DaemonClaim {
+        &self.claim
+    }
+
+    /// Hold the lock of `file` in place of the lock of the old file. The old file is unlocked, so a copy of its
+    /// descriptor in a child does not keep a lock on a file that no path names.
+    pub(crate) fn replace_file(&mut self, file: File) {
+        let old = mem::replace(&mut self.file, file);
+        drop(old.unlock());
     }
 
     /// The lock file, to write the record of the daemon under the lock, or for a copy of its descriptor in a test.

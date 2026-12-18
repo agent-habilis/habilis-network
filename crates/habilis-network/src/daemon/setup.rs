@@ -770,7 +770,10 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
 /// on the path, so a link or a file that is put at the path between a check and the open cannot slip through. A
 /// missing file is `NotFound`; a file that fails a check is `PermissionDenied`.
 #[cfg(all(unix, feature = "host"))]
-fn open_trusted_key_file(key_path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+pub(crate) fn open_trusted_key_file(
+    key_path: &Path,
+    options: &mut OpenOptions,
+) -> io::Result<File> {
     use rustix::io::Errno;
     use rustix::process::geteuid;
     use std::io::{Error, ErrorKind};
@@ -806,7 +809,7 @@ fn open_trusted_key_file(key_path: &Path, options: &mut OpenOptions) -> io::Resu
 /// that it points to. `NONBLOCK`: an open of a FIFO with no peer waits for one, and a regular file ignores the
 /// flag.
 #[cfg(all(unix, feature = "host"))]
-fn no_link_flags() -> i32 {
+pub(crate) fn no_link_flags() -> i32 {
     use rustix::fs::OFlags;
     i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0)
 }
@@ -957,14 +960,10 @@ fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
             folder.display()
         );
     }
-    let lock_path = key_lock_path(state);
-    let mut lock = open_lock(&lock_path)?;
-    if try_lock(&lock, &lock_path)? {
-        record_key_holder(&mut lock)?;
+    match take_key_lock(&key_lock_path(state))? {
         // shared with every clone of the keys: the lock goes when the last one drops
-        Ok(Some(sync::Arc::new(KeyLock::new(lock))))
-    } else {
-        Err(key_held_error(state, &lock))
+        LockTry::Taken(lock) => Ok(Some(sync::Arc::new(KeyLock::new(lock)))),
+        LockTry::Held(lock) => Err(key_held_error(state, &lock)),
     }
 }
 
@@ -1140,7 +1139,7 @@ fn try_lock(lock: &File, lock_path: &Path) -> Result<bool> {
 /// named by the mesh and the nickname alone, so two daemons of one pair, with two state files, would clear the files
 /// of each other; a lock on the state file does not keep them apart, as each has its own. The lock file stays in the
 /// locks folder when the run ends, and nothing removes it: a lock file that is removed leaves a race between a start
-/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process, and
+/// that holds the old file and a start that makes a new one. A cleaner of old temp files can still delete it under a live daemon: the state refresh then takes the lock again on a new file ([`KeepFresh`](super::keep_fresh::KeepFresh)). An OS lock on the descriptor goes with the process, and
 /// the [`DaemonLock`] unlocks when it drops, so a child of the daemon does not keep it. The try is one and does not
 /// wait: a start that meets a held lock fails at once and names the holder. A restart after a leave meets no holder,
 /// because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)). `state_file` is the state
@@ -1156,33 +1155,14 @@ pub(crate) fn hold_daemon_lock(
     author: &Nickname,
     state_file: Option<&Path>,
 ) -> Result<Option<DaemonLock>> {
+    use super::daemon_lock::DaemonClaim;
     use super::registry::{self, DaemonRecord};
-    use crate::util;
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
-    use std::io::Write as _;
     use std::{path, process as std_process};
     let Some(base) = base else {
         return Ok(None);
     };
-    let lock_path = registry::daemon_lock_path(base, mesh, author);
-    util::ensure_parent_private(Some(base), &lock_path)?;
-    let file = open_lock(&lock_path)?;
-    if !try_lock(&file, &lock_path)? {
-        // The first start takes the lock before it writes its record, so for a moment the file holds the
-        // record of an earlier daemon: a pid that does not run now is not the holder, and the system may have
-        // given it to another process.
-        let holder: Option<DaemonRecord> = registry::read_record(&lock_path)
-            .ok()
-            .flatten()
-            .filter(|record| matches!(record.state(), registry::DaemonState::Live));
-        let pid = holder.map_or_else(|| "unknown".to_owned(), |record| record.pid.to_string());
-        anyhow::bail!(
-            "another daemon already runs as {author} on mesh {mesh} in this runtime folder (pid {pid}): use another nickname"
-        );
-    }
-    // Held from here, so that a start that fails below unlocks too.
-    let lock = DaemonLock::new(file);
     let pid = std_process::id();
     let ProcessStart::Live(start) = process::start_of(pid) else {
         anyhow::bail!("the start of this process (pid {pid}) could not be read");
@@ -1196,11 +1176,82 @@ pub(crate) fn hold_daemon_lock(
         author.clone(),
         path::absolute(state_path)?,
     );
-    // One truncate and one write under the lock. The file is never replaced: a new file would not carry the lock.
-    let mut record_file = lock.file();
-    record_file.set_len(0)?;
-    record_file.write_all(record.to_line()?.as_bytes())?;
-    Ok(Some(lock))
+    let claim = DaemonClaim {
+        base: base.to_path_buf(),
+        lock_path: registry::daemon_lock_path(base, mesh, author),
+        record,
+    };
+    match take_daemon_lock(&claim)? {
+        LockTry::Taken(file) => Ok(Some(DaemonLock::new(file, claim))),
+        LockTry::Held(_) => {
+            // The first start takes the lock before it writes its record, so for a moment the file holds the
+            // record of an earlier daemon: a pid that does not run now is not the holder, and the system may have
+            // given it to another process.
+            let written: Option<DaemonRecord> =
+                registry::read_record(&claim.lock_path).ok().flatten();
+            let holder: Option<DaemonRecord> =
+                written.filter(|line| matches!(line.state(), registry::DaemonState::Live));
+            let holder_pid: String =
+                holder.map_or_else(|| "unknown".to_owned(), |line| line.pid.to_string());
+            anyhow::bail!(
+                "another daemon already runs as {author} on mesh {mesh} in this runtime folder (pid {holder_pid}): use another nickname"
+            );
+        }
+    }
+}
+
+/// One try at a lock file: the file is the lock when it is taken, and the file of another holder when it is held.
+#[cfg(all(unix, feature = "host"))]
+#[derive(Debug)]
+pub(crate) enum LockTry {
+    /// This process holds the lock of the file.
+    Taken(File),
+    /// Another holder has the lock of the file.
+    Held(File),
+}
+
+/// Open the lock file at `lock_path` (made when it is missing) and try its lock once.
+#[cfg(all(unix, feature = "host"))]
+fn try_lock_file(lock_path: &Path) -> Result<LockTry> {
+    let file = open_lock(lock_path)?;
+    if try_lock(&file, lock_path)? {
+        Ok(LockTry::Taken(file))
+    } else {
+        Ok(LockTry::Held(file))
+    }
+}
+
+/// Take the daemon lock of `claim` and write its record into the lock file, as a start does and as a run does when a
+/// cleaner deleted the file. The locks folder is made when it is missing. The file is never replaced: a new file would
+/// not carry the lock, and the registry lists every file of the locks folder, so no temp file is made there.
+/// # Errors
+/// The folder or the lock file cannot be used, or the record cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn take_daemon_lock(claim: &super::daemon_lock::DaemonClaim) -> Result<LockTry> {
+    use crate::util;
+    use std::io::Write as _;
+    util::ensure_parent_private(Some(&claim.base), &claim.lock_path)?;
+    let taken = try_lock_file(&claim.lock_path)?;
+    if let LockTry::Taken(file) = &taken {
+        // One truncate and one write under the lock.
+        let mut record_file = file;
+        record_file.set_len(0)?;
+        record_file.write_all(claim.record.to_line()?.as_bytes())?;
+    }
+    Ok(taken)
+}
+
+/// Take the lock of the member key at `lock_path` and write this process into it, as a start does and as a run does
+/// when a cleaner deleted the file.
+/// # Errors
+/// The lock file cannot be used, or the line of the holder cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn take_key_lock(lock_path: &Path) -> Result<LockTry> {
+    let mut taken = try_lock_file(lock_path)?;
+    if let LockTry::Taken(file) = &mut taken {
+        record_key_holder(file)?;
+    }
+    Ok(taken)
 }
 
 /// The lock is an OS lock of a file, and the host feature builds on a unix system only (the process
@@ -4965,6 +5016,65 @@ mod tests {
     // nickname, so one runtime base holds one live daemon for each pair. A second start with
     // another state file passes the lock of its state file, and it must not clear the chunk folder
     // of the first.
+    // A cleaner deleted the lock file of a live daemon, and a twin start holds a new lock file at its path. The twin
+    // bound the control socket at the same path and uses the same chunk folder, so the end of the first daemon must
+    // leave them.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_daemon_whose_lock_file_a_twin_holds_leaves_the_chunk_folder_at_its_end() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.allow_warn(
+            "habilis_network::lifecycle",
+            "another daemon of this nickname holds a new one",
+        );
+        ::habilis_network_test_tracing::run(guard, async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-holds-lock");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            let deadline = time::Instant::now() + Duration::from_secs(10);
+            while !(folder.exists() && lock.exists()) && time::Instant::now() < deadline {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let twin_lock = fs::File::create(&lock).expect("the twin makes a new lock file");
+            twin_lock
+                .try_lock()
+                .expect("the twin holds the new lock file");
+
+            node.leave().await.expect("the first node leaves");
+
+            assert!(
+                folder.exists(),
+                "the end of the first daemon removed the chunk folder that its twin uses"
+            );
+        });
+    }
+
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_second_start_of_the_same_nickname_on_the_mesh_leaves_the_chunk_folder_of_the_first() {

@@ -550,6 +550,19 @@ fn owned_files(
     }
 }
 
+/// Whether another daemon of this nickname holds the lock file that a cleaner deleted under this daemon. That daemon
+/// bound the control socket at the same path and uses the same chunk folder, so this daemon leaves them at its end.
+#[cfg(feature = "host")]
+fn beside_twin(state: &mut EventLoopState) -> bool {
+    state.keep_fresh.beside_twin()
+}
+
+/// A daemon with no files has no lock file to lose.
+#[cfg(not(feature = "host"))]
+fn beside_twin(_state: &mut EventLoopState) -> bool {
+    false
+}
+
 /// The files of this run that the state refresh keeps fresh: the daemon lock, the files of the member key, and the
 /// folders whose files a peer fetches.
 #[cfg(feature = "host")]
@@ -1190,7 +1203,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         super::cohost_arm::wait_for_prober_closes(self.prober_closes).await;
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
-        if outcome.is_ok() {
+        if outcome.is_ok() && !beside_twin(&mut self.state) {
             self.owned_files.remove();
         }
         match outcome {
