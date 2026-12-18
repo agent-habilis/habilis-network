@@ -20,9 +20,11 @@ pub(crate) struct FuzzTarget {
     pub(crate) malloc_mb: u32,
 }
 
-/// The most files that the checked-in corpus of one target holds: replay is a part of `cargo test`, so its cost is capped.
+/// The most files that the checked-in corpus of one target holds: replay is a part of `cargo test`, so its cost is capped. A corpus that
+/// `cargo bolero reduce` has minimized is a few hundred inputs of a few dozen bytes, and replays in a fraction of a second (the largest of the
+/// first targets, 837 inputs, takes 240 ms).
 #[cfg(test)]
-pub(crate) const CORPUS_MAX_FILES: usize = 200;
+pub(crate) const CORPUS_MAX_FILES: usize = 1000;
 
 /// The most bytes that the checked-in corpus of one target holds.
 #[cfg(test)]
