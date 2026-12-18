@@ -35,7 +35,10 @@ const PROOF_CRATES: &[&str] = &[
 ];
 
 /// The features that a proof crate needs, as `(crate, feature)`: its proofs sit behind them.
-const PROOF_FEATURES: &[(&str, &str)] = &[("habilis-network-iroh-webrtc-transport", "native")];
+const PROOF_FEATURES: &[(&str, &str)] = &[
+    ("habilis-network", "blob,multihop"),
+    ("habilis-network-iroh-webrtc-transport", "native"),
+];
 
 /// How to get `cargo kani`, printed when the subcommand is missing.
 const INSTALL: &str = "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup";
