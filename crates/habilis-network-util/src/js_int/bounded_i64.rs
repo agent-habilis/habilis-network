@@ -1,7 +1,7 @@
 //! An `i64` that serializes and deserializes only when its magnitude is at most [`MAX_SAFE_INTEGER`], for `#[serde(with = "js_int::bounded_i64")]`.
 //!
 //! ```
-//! use habilis_network_protocol::js_int;
+//! use habilis_network_util::js_int;
 //! use serde::{Deserialize, Serialize};
 //!
 //! #[derive(Debug, PartialEq, Serialize, Deserialize)]
