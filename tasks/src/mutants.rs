@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use xshell::{Shell, cmd};
@@ -33,6 +33,10 @@ const INSTALL: &str = "cargo install --locked cargo-mutants --version 27.1.0";
 
 /// The workers that one run uses: the docs advise starting at two or three, and a four-core runner cannot do more.
 const JOBS: &str = "2";
+
+/// What a crate costs before its first mutant: cargo-mutants builds the unmutated tree and runs its tests once (minutes on a cold
+/// cache), and the share of the budget counts only the mutants. A slice is sized to the share minus this.
+const BASELINE_ALLOWANCE: Duration = Duration::from_mins(2);
 
 /// What a run of cargo-mutants says by its exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,11 +80,32 @@ fn selected(packages: &[String]) -> Vec<&'static MutantCrate> {
         .collect()
 }
 
-/// The slice `(k, n)` of `count` mutants that fits `share`, or `None` when all of them fit: the run takes `count` times the
-/// seconds of one mutant, and a slice of `1/n` takes the `n`th of it.
+/// What is left of `budget` after `elapsed`.
+fn time_left(budget: Duration, elapsed: Duration) -> Duration {
+    budget.saturating_sub(elapsed)
+}
+
+/// The share of the time that is left for each of the `crates_left` crates that have not run, this one included. A crate that
+/// ends early leaves its time to the next ones, because the next call divides what is left.
+fn share_of_left(left: Duration, crates_left: usize) -> Duration {
+    left / u32::try_from(crates_left.max(1)).unwrap_or(u32::MAX)
+}
+
+/// Whether a crate that has this share starts at all: with a budget, a share of nothing means that the deadline has passed.
+fn budget_spent(share: Option<Duration>) -> bool {
+    share.is_some_and(|share| share.is_zero())
+}
+
+/// The slice `(k, n)` of `count` mutants that fits `share`, or `None` when all of them fit. The run of a crate costs its baseline
+/// ([`BASELINE_ALLOWANCE`]) and then `count` times the seconds of one mutant; a slice of `1/n` takes the `n`th of the mutants.
+/// A share that the baseline eats still runs one mutant.
 fn slice_for(count: u64, seconds_per_mutant: u64, share: Duration) -> Option<(u64, u64)> {
     let needed = count.saturating_mul(seconds_per_mutant);
-    let available = share.as_secs().max(1);
+    let available = share
+        .saturating_sub(BASELINE_ALLOWANCE)
+        .as_secs()
+        .max(seconds_per_mutant)
+        .max(1);
     if needed <= available {
         return None;
     }
@@ -162,9 +187,21 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, options: &Options) -> TaskOutcome {
     );
     let mut summary = String::new();
     let mut failed = Vec::new();
-    for krate in &crates {
+    let started = Instant::now();
+    for (done, krate) in crates.iter().enumerate() {
+        // The budget is a deadline from the start of the run: a crate that starts after it is skipped, and the share of each
+        // crate is what is left divided by the crates left.
+        let time = options
+            .budget
+            .map(|budget| share_of_left(time_left(budget, started.elapsed()), crates.len() - done));
+        if budget_spent(time) && !options.list {
+            let line = format!("{}: skipped: budget spent", krate.name);
+            output::caution("Skipping", &line);
+            let _ = writeln!(summary, "- {line}");
+            continue;
+        }
         let out = work.join(krate.name);
-        let shard = shard_of(sh, krate, options, diff.as_deref(), &out, crates.len())?;
+        let shard = shard_of(sh, krate, options, diff.as_deref(), &out, time)?;
         let args = mutants_args(krate, options, diff.as_deref(), shard.as_deref(), &out);
         let status = Command::new("cargo")
             .args(&args)
@@ -195,12 +232,12 @@ fn shard_of(
     options: &Options,
     diff: Option<&Path>,
     out: &Path,
-    crates: usize,
+    share: Option<Duration>,
 ) -> Result<Option<String>, Box<dyn Error>> {
     if options.shard.is_some() {
         return Ok(options.shard.clone());
     }
-    let Some(budget) = options.budget else {
+    let Some(share) = share else {
         return Ok(None);
     };
     let listing = Options {
@@ -213,7 +250,6 @@ fn shard_of(
     let args = mutants_args(krate, &listing, diff, None, out);
     let listed = cmd!(sh, "cargo {args...}").quiet().read()?;
     let count = u64::try_from(listed.lines().count()).unwrap_or(u64::MAX);
-    let share = budget / u32::try_from(crates).unwrap_or(1);
     let Some((first, total)) = slice_for(count, krate.seconds_per_mutant, share) else {
         return Ok(None);
     };
@@ -273,7 +309,10 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::{MUTANT_CRATES, Options, Outcome, Stage, mutants_args, selected, slice_for};
+    use super::{
+        BASELINE_ALLOWANCE, MUTANT_CRATES, Options, Outcome, Stage, budget_spent, mutants_args,
+        selected, share_of_left, slice_for, time_left,
+    };
 
     /// The configuration that cargo-mutants reads.
     const CONFIG: &str = include_str!("../../.cargo/mutants.toml");
@@ -432,7 +471,8 @@ mod tests {
 
     #[test]
     fn a_run_that_does_not_fit_the_budget_takes_the_slice_that_does() {
-        let share = Duration::from_mins(5);
+        // The share is 5 minutes plus the baseline allowance, so 5 minutes of mutants fit.
+        let share = Duration::from_mins(5) + BASELINE_ALLOWANCE;
         assert_eq!(
             slice_for(10, 30, share),
             None,
@@ -449,5 +489,102 @@ mod tests {
             "630 s in 300 s: a third, rounded up"
         );
         assert_eq!(slice_for(0, 30, share), None, "no mutants");
+    }
+
+    #[test]
+    fn the_baseline_of_a_crate_is_taken_from_its_share() {
+        let share = Duration::from_mins(5);
+
+        assert_eq!(
+            slice_for(10, 30, share),
+            Some((0, 2)),
+            "300 s of mutants do not fit the 180 s that remain after the baseline allowance"
+        );
+        assert_eq!(
+            slice_for(6, 30, share),
+            None,
+            "180 s of mutants fit exactly"
+        );
+    }
+
+    #[test]
+    fn a_share_that_the_baseline_eats_still_runs_one_mutant() {
+        let share = Duration::from_mins(1);
+
+        assert_eq!(
+            slice_for(5, 30, share),
+            Some((0, 5)),
+            "five slices of one mutant each: the share is below the baseline"
+        );
+        assert_eq!(slice_for(1, 30, share), None, "one mutant always fits");
+        assert_eq!(
+            slice_for(5, 30, Duration::ZERO),
+            Some((0, 5)),
+            "an empty share still runs a mutant"
+        );
+    }
+
+    #[test]
+    fn what_is_left_of_the_budget_never_goes_below_zero() {
+        let budget = Duration::from_mins(9);
+
+        assert_eq!(
+            time_left(budget, Duration::from_mins(4)),
+            Duration::from_mins(5),
+            "the time left is the budget minus the time spent"
+        );
+        assert_eq!(
+            time_left(budget, Duration::from_mins(9)),
+            Duration::ZERO,
+            "a budget spent to the second is spent"
+        );
+        assert_eq!(
+            time_left(budget, Duration::from_mins(20)),
+            Duration::ZERO,
+            "a run that overran has nothing left, not a negative"
+        );
+    }
+
+    #[test]
+    fn a_crate_that_ends_early_leaves_its_time_to_the_next_ones() {
+        let budget = Duration::from_mins(9);
+
+        let first = share_of_left(time_left(budget, Duration::ZERO), 3);
+        let second = share_of_left(time_left(budget, Duration::from_mins(1)), 2);
+        let last = share_of_left(time_left(budget, Duration::from_mins(2)), 1);
+
+        assert_eq!(
+            first,
+            Duration::from_mins(3),
+            "three crates share nine minutes"
+        );
+        assert_eq!(
+            second,
+            Duration::from_mins(4),
+            "the first took one minute of its three: the other two share eight"
+        );
+        assert_eq!(
+            last,
+            Duration::from_mins(7),
+            "the last crate gets all that is left"
+        );
+        assert_eq!(
+            share_of_left(Duration::from_mins(6), 0),
+            Duration::from_mins(6),
+            "no crate left divides by one, not by zero"
+        );
+    }
+
+    #[test]
+    fn a_crate_is_skipped_only_when_there_is_a_budget_and_none_of_it_is_left() {
+        assert!(
+            budget_spent(Some(Duration::ZERO)),
+            "the deadline has passed: skipped"
+        );
+        assert!(
+            !budget_spent(Some(Duration::from_secs(1))),
+            "a second left: the crate runs"
+        );
+        assert!(!budget_spent(None), "no budget means no deadline");
     }
 }
