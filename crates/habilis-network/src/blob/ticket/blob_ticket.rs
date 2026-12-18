@@ -171,3 +171,58 @@ impl BlobTicket {
         })
     }
 }
+
+/// The blob ticket as a fuzz target.
+#[cfg(test)]
+mod fuzz {
+    use std::path::Path;
+    use std::{fs, str};
+
+    use super::BlobTicket;
+    use crate::protocol::base58check;
+
+    /// The property of a blob ticket, for any bytes: the bytes as text decode or are refused, and the bytes as the framed body under a valid
+    /// checksum (the checksum would otherwise keep nearly every input out of the parser) decode or are refused, never a panic. A ticket
+    /// that decodes writes a text that decodes to the same ticket again, and a text that decodes is the text that its ticket writes, apart
+    /// from the whitespace around it: one ticket has one text.
+    fn check_blob_ticket(bytes: &[u8]) {
+        if let Ok(read) = str::from_utf8(bytes)
+            && let Ok(ticket) = BlobTicket::decode(read)
+        {
+            check_one_text(&ticket, read.trim());
+        }
+        let text = base58check::encode(bytes);
+        if let Ok(ticket) = BlobTicket::decode(&text) {
+            check_one_text(&ticket, &text);
+        }
+    }
+
+    fn check_one_text(ticket: &BlobTicket, read: &str) {
+        let written = ticket.encode();
+        let again = BlobTicket::decode(&written).expect("a ticket that is written is read again");
+        assert_eq!(again.encode(), written, "write, read, write is stable");
+        assert_eq!(
+            written, read,
+            "a text that decodes is the text of its ticket"
+        );
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn blob_ticket_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_blob_ticket(bytes));
+    }
+
+    /// The golden vector is the seed, as its text and as its body.
+    #[test]
+    fn blob_ticket_holds_for_the_golden_vector() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let text = text.trim_end();
+        check_blob_ticket(text.as_bytes());
+        check_blob_ticket(&base58check::decode(text, "fixture").expect("a fixture is a ticket"));
+    }
+}

@@ -9,6 +9,8 @@ pub(crate) struct FuzzTarget {
     pub(crate) package: &'static str,
     /// The source file of the harness, from the root of the workspace.
     pub(crate) source: &'static str,
+    /// The cargo features that the harness needs, comma-separated, or empty: the blob code is behind `blob`.
+    pub(crate) features: &'static str,
     /// The test path of the harness inside its crate (`module::tests::name`), which names its corpus folder.
     pub(crate) test: &'static str,
     /// The longest input, in bytes: the target reads an identifier or a frame, so a long input only costs time.
@@ -35,6 +37,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "base58",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/base58_error.rs",
         test: "base58_error::tests::base58_check_holds_for_any_bytes",
         max_len: 256,
@@ -44,6 +47,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "mesh-id",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/meshes/locked_mesh.rs",
         test: "meshes::locked_mesh::fuzz::mesh_id_holds_for_any_bytes",
         max_len: 512,
@@ -53,6 +57,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "mesh-config",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/meshes/lookup.rs",
         test: "meshes::lookup::fuzz::mesh_config_holds_for_any_bytes",
         max_len: 512,
@@ -62,6 +67,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "invite",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/invite/invite_ticket.rs",
         test: "invite::invite_ticket::fuzz::invite_holds_for_any_bytes",
         max_len: 1024,
@@ -71,6 +77,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "proof-text",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/identity.rs",
         test: "identity::fuzz::proof_text_holds_for_any_bytes",
         max_len: 256,
@@ -80,6 +87,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "seals",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/seal_error.rs",
         test: "seal_error::fuzz::seals_hold_for_any_bytes",
         max_len: 1024,
@@ -89,6 +97,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "message",
         package: "habilis-network-protocol",
+        features: "",
         source: "crates/habilis-network-protocol/src/messages/message.rs",
         test: "messages::message::fuzz::message_holds_for_any_bytes",
         max_len: 4096,
@@ -98,6 +107,7 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "census-bytes",
         package: "habilis-network",
+        features: "",
         source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
         test: "daemon::state::wire_out_tally::fuzz::census_reads_any_bytes_without_a_panic",
         max_len: 4096,
@@ -107,8 +117,19 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "census-frame",
         package: "habilis-network",
+        features: "",
         source: "crates/habilis-network/src/daemon/state/wire_out_tally.rs",
         test: "daemon::state::wire_out_tally::fuzz::census_reads_a_frame_from_its_parts",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
+    FuzzTarget {
+        name: "blob-ticket",
+        package: "habilis-network",
+        features: "blob",
+        source: "crates/habilis-network/src/blob/ticket/blob_ticket.rs",
+        test: "blob::ticket::blob_ticket::fuzz::blob_ticket_holds_for_any_bytes",
         max_len: 1024,
         rss_mb: 1024,
         malloc_mb: 128,
