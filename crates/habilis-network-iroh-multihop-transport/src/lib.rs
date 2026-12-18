@@ -87,7 +87,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use habilis_network_util::js_int;
+use habilis_network_util::js_number::JsUint;
 use iroh::address_lookup::AddressLookup;
 use iroh::endpoint::transports::{CustomTransport, PathSelector};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
@@ -148,8 +148,8 @@ pub use habilis_network_iroh_transport_util::MULTIHOP_TRANSPORT_ID;
 
 /// The `seq` of the next link-vector: the wall clock, kept strictly above the last one made, and never above the largest integer that a
 /// JSON reader in `JavaScript` holds exactly (the wall clock reaches it in the year 287 396): there it stays.
-fn next_seq(now: u64, last: u64) -> u64 {
-    js_int::saturating(now.max(last.saturating_add(1)))
+fn next_seq(now: u64, last: u64) -> JsUint {
+    JsUint::saturating(now.max(last.saturating_add(1)))
 }
 
 /// The key of the underlay endpoint that belongs to the peer holding `app`.
@@ -769,7 +769,7 @@ impl MultihopHandle {
             .inner
             .last_seq
             .update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-                next_seq(now, last)
+                next_seq(now, last).get()
             });
         let seq = next_seq(now, previous);
         drop(advertised);
@@ -860,6 +860,8 @@ pub fn underlay_path_selector(underlay_id: UnderlayId) -> Arc<dyn PathSelector> 
 
 #[cfg(test)]
 mod tests {
+    use habilis_network_util::js_number::JsUint;
+
     use std::time::Duration;
 
     use iroh::endpoint::presets;
@@ -1120,7 +1122,7 @@ mod tests {
             let their_underlay = iroh::EndpointAddr::new(underlay_secret(&other).public());
             let vector = crate::LinkVector::signed(
                 &other,
-                topology::wall_clock_ms(),
+                JsUint::saturating(topology::wall_clock_ms()),
                 their_underlay.clone(),
                 Vec::new(),
             );
@@ -1204,7 +1206,7 @@ mod tests {
                 .expect("a member of the mesh");
             let _ = handle.feed_topology(crate::LinkVector::signed(
                 node,
-                topology::wall_clock_ms(),
+                JsUint::saturating(topology::wall_clock_ms()),
                 iroh::EndpointAddr::new(underlay_secret(node).public()),
                 links,
             ));
@@ -1521,7 +1523,7 @@ mod tests {
             ] {
                 let _ = handle.feed_topology(crate::LinkVector::signed(
                     node,
-                    topology::wall_clock_ms(),
+                    JsUint::saturating(topology::wall_clock_ms()),
                     with_relay(node),
                     links,
                 ));

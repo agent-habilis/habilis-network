@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 
-use habilis_network_util::js_int;
+use habilis_network_util::js_number::{JsUint, MAX_SAFE_INTEGER};
 use iroh::SecretKey;
 use iroh_base::EndpointAddr;
 
@@ -215,7 +215,7 @@ fn the_bytes_a_link_vector_signature_covers_are_the_fixture() {
 const SEQ_ABOVE_BOUND: &str = include_str!("../wire-vectors/link-vector-seq-above-bound.json");
 
 #[test]
-fn a_seq_above_the_bound_is_refused_by_the_reader_and_the_writer() {
+fn a_seq_above_the_bound_is_refused_by_the_reader() {
     let _guard = ::habilis_network_test_tracing::init();
     let read: Result<LinkVector, serde_json::Error> = serde_json::from_str(line(SEQ_ABOVE_BOUND));
     let error = read.expect_err("a seq above the bound is refused");
@@ -224,18 +224,19 @@ fn a_seq_above_the_bound_is_refused_by_the_reader_and_the_writer() {
         "the refusal names the bound: {error}"
     );
 
+    // No writer can make one: the seq is a `JsUint`, which holds nothing above the bound.
     let (_, _, underlay, _) = vector_fields();
-    let above = LinkVector::signed(
+    let at = LinkVector::signed(
         &secret(1),
-        js_int::MAX_SAFE_INTEGER + 1,
-        underlay.clone(),
+        JsUint::saturating(u64::MAX),
+        underlay,
         Vec::new(),
     );
-    assert!(
-        serde_json::to_string(&above).is_err(),
-        "the writer refuses it too"
+    assert_eq!(
+        at.seq.get(),
+        MAX_SAFE_INTEGER,
+        "the end of u64 is the bound, and the bound is written"
     );
-    let at = LinkVector::signed(&secret(1), js_int::MAX_SAFE_INTEGER, underlay, Vec::new());
     assert!(
         serde_json::to_string(&at).is_ok(),
         "the bound itself is written"
@@ -252,7 +253,7 @@ const VECTORS: &[Row<LinkVector>] = &[Row {
             .into_iter()
             .map(|(id, metric)| (id, metric.get()))
             .collect();
-        LinkVector::signed(&secret(1), seq, underlay, links)
+        LinkVector::signed(&secret(1), JsUint::saturating(seq), underlay, links)
     },
 }];
 

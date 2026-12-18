@@ -1,6 +1,6 @@
 //! The wire form of a message as it is written: the JSON the sender puts on the wire.
 
-use habilis_network_util::js_int;
+use habilis_network_util::js_number::JsInt;
 use serde::Serialize;
 use std::fmt;
 
@@ -19,8 +19,8 @@ pub(super) struct WireOut<'message> {
     kind: &'message MessageKind,
     mesh: &'message MeshId,
     author: &'message Nickname,
-    #[serde(rename = "ts", with = "js_int::bounded_i64")]
-    timestamp: i64,
+    #[serde(rename = "ts")]
+    timestamp: JsInt,
     body: &'message MessageBody,
     #[serde(skip_serializing_if = "Option::is_none")]
     pubkey: Option<HexOut<'message>>,
@@ -55,10 +55,17 @@ pub(super) struct Wire<'message>(pub(super) &'message Message);
 
 impl Serialize for Wire<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+
         let message = self.0;
         let signer = message.signer.as_ref();
         let sig_bytes = signer.map(|signed| signed.signature.to_bytes());
-        let timestamp = message.timestamp.as_secs();
+        let seconds = message.timestamp.as_secs();
+        let timestamp = JsInt::new(seconds).ok_or_else(|| {
+            S::Error::custom(format!(
+                "a timestamp of {seconds} is not an integer that JavaScript holds exactly"
+            ))
+        })?;
         let pubkey = signer.map(|signed| HexOut(signed.key.as_bytes()));
         WireOut {
             version: &message.version,

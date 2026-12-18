@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use habilis_network_util::js_int;
+use habilis_network_util::js_number::JsUint;
 use iroh::{EndpointAddr, SecretKey};
 use iroh_base::Signature;
 use n0_future::time::{Duration, Instant, SystemTime};
@@ -39,11 +39,11 @@ pub(crate) const MAX_CLOCK_AHEAD: Duration = Duration::from_mins(10);
 /// Milliseconds since the Unix epoch: what a vector's `seq` counts. A clock past the bound that a JSON integer holds exactly (a date
 /// 285 000 years out) reads as the bound, so no `seq` that this node makes is one that a reader refuses.
 pub(crate) fn wall_clock_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| {
-            js_int::saturating(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-        })
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let millis = since.map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    });
+    JsUint::saturating(millis).get()
 }
 
 /// What a link-vector signature covers, so a signature made for anything else
@@ -77,8 +77,7 @@ pub(crate) const LINK_VECTOR_DOMAIN: &[u8] =
 pub struct LinkVector {
     pub(crate) origin: AppId,
     /// The wall clock in milliseconds at the time of making: at most the bound of a JSON integer in `JavaScript`, which a reader refuses past.
-    #[serde(with = "js_int::bounded_u64")]
-    pub(crate) seq: u64,
+    pub(crate) seq: JsUint,
     /// How to reach this origin's multihop **underlay** endpoint. A hop with no
     /// advertised underlay address cannot be dialed, so any route through it is
     /// dropped.
@@ -110,7 +109,7 @@ impl LinkVector {
     #[must_use]
     pub fn signed(
         secret: &SecretKey,
-        seq: u64,
+        seq: JsUint,
         underlay: EndpointAddr,
         links: Vec<(AppId, u32)>,
     ) -> Self {
@@ -119,7 +118,7 @@ impl LinkVector {
             .into_iter()
             .map(|(id, cost)| (id, LinkMetric::new(cost)))
             .collect();
-        let signature = secret.sign(&signing_bytes(&origin, seq, &underlay, &links));
+        let signature = secret.sign(&signing_bytes(&origin, seq.get(), &underlay, &links));
         Self {
             origin,
             seq,
@@ -144,7 +143,7 @@ impl LinkVector {
     }
 
     fn is_signed_by_origin(&self) -> bool {
-        let bytes = signing_bytes(&self.origin, self.seq, &self.underlay, &self.links);
+        let bytes = signing_bytes(&self.origin, self.seq.get(), &self.underlay, &self.links);
         self.origin.get().verify(&bytes, &self.signature).is_ok()
     }
 }
@@ -190,7 +189,7 @@ impl Default for Topology {
 
 impl Sequenced for LinkVector {
     fn seq(&self) -> u64 {
-        self.seq
+        self.seq.get()
     }
 }
 
@@ -249,7 +248,7 @@ impl Topology {
         if !vector.is_signed_by_origin() {
             return false;
         }
-        let skew_ms = wall_ms.abs_diff(vector.seq);
+        let skew_ms = wall_ms.abs_diff(vector.seq.get());
         let limits = Limits {
             max_age: self.max_age,
             max_ahead: MAX_CLOCK_AHEAD,
@@ -258,8 +257,8 @@ impl Topology {
             held.underlay == vector.underlay && held.links == vector.links
         });
         let admission = Admission::of(
-            vector.seq,
-            Skew::between(vector.seq, wall_ms),
+            vector.seq.get(),
+            Skew::between(vector.seq.get(), wall_ms),
             limits,
             standing,
         );
@@ -503,6 +502,8 @@ mod tests {
 
     use std::collections::{HashMap, HashSet};
 
+    use habilis_network_util::js_number::JsUint;
+
     use super::{LinkVector, Topology};
     use crate::app_id::{AppId, UnderlayId};
     use crate::cell::MAX_CELL_HOPS;
@@ -543,6 +544,7 @@ mod tests {
     }
 
     fn vector(origin: AppId, seq: u64, links: &[(AppId, u32)]) -> LinkVector {
+        let seq = JsUint::new(seq).expect("a test seq within the bound");
         LinkVector::signed(
             &secret_of(origin),
             seq,
@@ -553,7 +555,7 @@ mod tests {
 
     /// Ingest a vector as if it arrived when its own clock said it was made.
     fn ingest(store: &mut Topology, vector: LinkVector) -> bool {
-        let wall = vector.seq;
+        let wall = vector.seq.get();
         store.ingest_at(vector, Instant::now(), wall)
     }
 
@@ -1117,7 +1119,7 @@ mod tests {
         for (origin, underlay) in [(alice, alice_underlay), (bob, bob_underlay)] {
             let signed = LinkVector::signed(
                 &secret_of(origin),
-                1,
+                JsUint::from(1),
                 EndpointAddr::new(underlay.get()),
                 Vec::new(),
             );

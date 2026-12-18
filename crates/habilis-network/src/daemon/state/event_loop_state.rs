@@ -3132,7 +3132,7 @@ impl EventLoopState {
             &self.identity.author_key(),
             nickname.as_ref(),
             mesh.as_ref(),
-            run,
+            JsUint::saturating(run),
         ))
     }
 
@@ -3419,7 +3419,7 @@ impl EventLoopState {
             .proofs
             .proof_for(&key, own)
             .filter(|proof| proof.identity == ours)
-            .map(|proof| proof.run);
+            .map(|proof| proof.run.get());
         if let OwnRunGate::Superseded(run) =
             own_run_gate(self.run, self.newest_own_run_seen, proved)
         {
@@ -3437,7 +3437,7 @@ impl EventLoopState {
             .proofs
             .proof_for_admission(key, own)
             .filter(|proof| Some(proof.identity) == ours)
-            .map(|proof| proof.run);
+            .map(|proof| proof.run.get());
         own_run_gate(self.run, self.newest_own_run_seen, proved_run) != OwnRunGate::Refuse
     }
 

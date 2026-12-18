@@ -722,6 +722,8 @@ async fn dial_with_retry(underlay: &Endpoint, dst: &EndpointAddr) -> Option<Conn
 
 #[cfg(test)]
 mod tests {
+    use habilis_network_util::js_number::JsUint;
+
     use super::{Arc, Delivered, Duration, Forwarder, MAX_WRITERS, Ordering, TransportAddr};
     use crate::app_id::{AppId, UnderlayId};
     use crate::cell::{Cell, MAX_CELL_HOPS};
@@ -857,7 +859,12 @@ mod tests {
         links: &[(AppId, u32)],
     ) {
         let app = SecretKey::from_bytes(&[node; 32]);
-        let vector = LinkVector::signed(&app, seq, address.clone(), links.to_vec());
+        let vector = LinkVector::signed(
+            &app,
+            JsUint::saturating(seq),
+            address.clone(),
+            links.to_vec(),
+        );
         let mut table = forwarder.topology.write().expect("topology lock poisoned");
         table.ingest(vector);
     }
@@ -1111,20 +1118,20 @@ mod tests {
             for (node, next) in ring {
                 let own = LinkVector::signed(
                     &node.app_secret,
-                    topology::wall_clock_ms(),
+                    JsUint::saturating(topology::wall_clock_ms()),
                     node.underlay_addr.clone(),
                     vec![(next.hop.app_id, 1)],
                 );
                 // the next one names the link back, and the destination, which names the next one back
                 let theirs = LinkVector::signed(
                     &next.app_secret,
-                    topology::wall_clock_ms(),
+                    JsUint::saturating(topology::wall_clock_ms()),
                     next.underlay_addr.clone(),
                     vec![(destination, 1), (node.hop.app_id, 1)],
                 );
                 let beyond = LinkVector::signed(
                     &SecretKey::from_bytes(&[50; 32]),
-                    topology::wall_clock_ms(),
+                    JsUint::saturating(topology::wall_clock_ms()),
                     underlay_of(50),
                     vec![(next.hop.app_id, 1)],
                 );
@@ -1341,7 +1348,7 @@ mod tests {
         fn learns(&self, other: &RelayNode) {
             let vector = LinkVector::signed(
                 &other.app_secret,
-                topology::wall_clock_ms(),
+                JsUint::saturating(topology::wall_clock_ms()),
                 other.underlay_addr.clone(),
                 Vec::new(),
             );

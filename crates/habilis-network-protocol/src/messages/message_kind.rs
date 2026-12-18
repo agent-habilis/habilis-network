@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{AppTag, Channel, CorrId, MessageId, PresenceSubtype};
 use crate::digest::{DigestPage, DigestRoot};
-use crate::{AuthorKey, js_int};
+use habilis_network_util::js_number::JsUint;
+
+use crate::AuthorKey;
 
 /// Message kind — the frame's routing discriminator. The engine owns the
 /// infrastructure kinds (presence, peer-info, ping/pong, channel
@@ -103,8 +105,7 @@ pub enum MessageKind {
         /// The channel of the digest.
         channel: Channel,
         /// The index of the page, from zero: at most 2^53 - 1, the largest integer that a `JavaScript` reader holds.
-        #[serde(with = "js_int::bounded_usize")]
-        index: usize,
+        index: JsUint,
     },
     /// One page of the digest of one channel, the answer to a [`SlicePageRequest`](MessageKind::SlicePageRequest).
     SlicePage {

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use habilis_network_iroh_multihop_transport::{
     AppId, CostRefresh, HandleConfig, LinkVector, MultihopHandle, underlay_secret,
 };
+use habilis_network_util::js_number::JsUint;
 use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
@@ -181,7 +182,7 @@ fn vector_at(
         .duration_since(UNIX_EPOCH)
         .expect("after the epoch");
     let seq = u64::try_from(since_epoch.as_millis()).expect("fits");
-    LinkVector::signed(secret, seq, underlay, app_links(links))
+    LinkVector::signed(secret, JsUint::saturating(seq), underlay, app_links(links))
 }
 
 /// `links` with each end as an application id.
