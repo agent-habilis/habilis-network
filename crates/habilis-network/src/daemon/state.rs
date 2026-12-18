@@ -4681,7 +4681,8 @@ mod tests {
     /// A confirmed departure (`Left` / `Replaced`) clears reconnect state immediately even while the
     /// gossip link is still draining, so `NeighborDown` 500ms later cannot regraft or relay-race
     /// back to the dead endpoint. A quiet silence prune (`release_unbound_endpoint`) keeps
-    /// `known_endpoints` intact for partition recovery.
+    /// `known_endpoints` intact for partition recovery, for as long as the peer is quiet: the sweep
+    /// drops the endpoint once the key lapses after the quiet TTL (habilis-network#69).
     #[test]
     fn a_confirmed_departure_clears_reconnect_state_while_linked_and_a_quiet_prune_keeps_known_endpoints()
      {
