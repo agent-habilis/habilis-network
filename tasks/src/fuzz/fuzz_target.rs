@@ -75,4 +75,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "seals",
+        package: "habilis-network-protocol",
+        source: "crates/habilis-network-protocol/src/seal_error.rs",
+        test: "seal_error::fuzz::seals_hold_for_any_bytes",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];

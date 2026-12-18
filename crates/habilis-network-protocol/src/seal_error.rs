@@ -418,6 +418,95 @@ mod proofs;
 #[cfg(test)]
 mod wire_vectors;
 
+/// The sealed forms as a fuzz target: a symmetric blob, a directed envelope, and what a seal gives back.
+#[cfg(test)]
+mod fuzz {
+    use std::path::Path;
+    use std::{fs, str};
+
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    use super::{open_symmetric, seal_symmetric, seal_to_body, unseal_from_body};
+    use crate::crypto::SymmetricKey;
+    use crate::messages::MessageBody;
+
+    /// The property of the sealed forms, for any bytes.
+    ///
+    /// - A blob of any bytes is opened or refused, and never panics; the bytes sealed and opened come back.
+    /// - The bytes as the text of a sealed body are opened or refused, and never panic.
+    /// - The bytes as a plain text, when the wire takes them as a body, are sealed to a key and opened by its secret to the same text.
+    ///
+    /// The keys are fixed, so the property is the same function on every run; the nonce of a seal is random, which is why no fixture of a seal is
+    /// compared by bytes here.
+    fn check_seals(bytes: &[u8]) {
+        let key = SymmetricKey::from_bytes([3u8; 32]);
+        let _ = open_symmetric(&key, bytes);
+        let blob_opened = open_symmetric(&key, &seal_symmetric(&key, bytes)).ok();
+        assert_eq!(
+            blob_opened.as_deref(),
+            Some(bytes),
+            "a blob that is sealed opens to what was sealed"
+        );
+
+        let secret = StaticSecret::from([7u8; 32]);
+        if let Ok(text) = str::from_utf8(bytes)
+            && let Ok(body) = MessageBody::try_new(text)
+        {
+            let _ = unseal_from_body(&secret, &body);
+            if let Ok(sealed) = seal_to_body(&PublicKey::from(&secret), text) {
+                let body_opened = unseal_from_body(&secret, &sealed).ok();
+                assert_eq!(
+                    body_opened.as_deref(),
+                    Some(text),
+                    "a body that is sealed to a key opens with its secret to the same text"
+                );
+            }
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn seals_hold_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_seals(bytes));
+    }
+
+    /// The golden vectors are the seeds: every seal fixture goes through the property as the bytes of the file, as its text and as its hex.
+    #[test]
+    fn seals_hold_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("seal-") {
+                continue;
+            }
+            let bytes = fs::read(&path).expect("a fixture reads");
+            check_seals(&bytes);
+            let text = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+            check_seals(text);
+            if path.extension().is_some_and(|extension| extension == "hex") {
+                let mut raw = Vec::new();
+                for pair in text.chunks(2) {
+                    raw.push(
+                        u8::from_str_radix(str::from_utf8(pair).expect("hex"), 16)
+                            .expect("a hex digit"),
+                    );
+                }
+                check_seals(&raw);
+            }
+            seen += 1;
+        }
+        assert!(seen >= 2, "the seal fixtures were found: {seen}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
