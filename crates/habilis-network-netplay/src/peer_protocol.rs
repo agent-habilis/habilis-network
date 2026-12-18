@@ -304,24 +304,34 @@ impl<T: Config> PeerProtocol<T> {
         // layer below and never arrives, and since the peer then never acks, the same packet would be
         // built again for the rest of the match. What does not fit goes in the next one, once these are acked.
         let mut count = self.pending.len();
+        // A short run is sent whole and not measured: the measure is a serialization of the whole message, and a peer that is up to date has a run of a
+        // few inputs on every tick. An input of a game that is up to `INPUT_PACKET_BUDGET / UNMEASURED_RUN` bytes of JSON (about 250) still fits.
+        if count <= UNMEASURED_RUN {
+            return Some(self.input_packet(start_frame, count));
+        }
         loop {
-            let inputs: Vec<T::Input> = self
-                .pending
-                .iter()
-                .take(count)
-                .map(|(_, input)| *input)
-                .collect();
-            let message = self.wrap(Body::Input(InputPacket {
-                start_frame,
-                ack_frame: self.ack_frame(),
-                inputs,
-            }));
+            let message = self.input_packet(start_frame, count);
             let size = serde_json::to_string(&message).map_or(0, |text| text.len());
             if size <= INPUT_PACKET_BUDGET || count <= 1 {
                 return Some(message);
             }
             count = (count * INPUT_PACKET_BUDGET / size).clamp(1, count - 1);
         }
+    }
+
+    /// The input packet of the oldest `count` unacked inputs, which start at `start_frame`.
+    fn input_packet(&self, start_frame: Frame, count: usize) -> Message<T::Input> {
+        let inputs: Vec<T::Input> = self
+            .pending
+            .iter()
+            .take(count)
+            .map(|(_, input)| *input)
+            .collect();
+        self.wrap(Body::Input(InputPacket {
+            start_frame,
+            ack_frame: self.ack_frame(),
+            inputs,
+        }))
     }
 
     /// The highest frame received contiguously, or `None` before the first.
@@ -586,6 +596,9 @@ enum Dropped {
 /// The most bytes of JSON that one input packet may take: the whole message that carries it must stay under
 /// the wire limit of one gossip message (3840 bytes), with its envelope, and a sealed body grows by a third.
 const INPUT_PACKET_BUDGET: usize = 2048;
+
+/// A run of this many unacked inputs or fewer is sent without being measured against [`INPUT_PACKET_BUDGET`].
+const UNMEASURED_RUN: usize = 8;
 
 /// How many checksums of each side are kept for a comparison: only recent frames can still be contested.
 const CHECKSUMS_KEPT: usize = 64;
@@ -1179,6 +1192,30 @@ mod tests {
             second.start_frame,
             Frame::new(i32::try_from(packet.inputs.len()).expect("small")),
             "the next packet continues after the ack"
+        );
+    }
+
+    /// A run of eight unacked inputs or fewer is one packet with all of them, and the oldest nine-or-more that do not fit are cut as before.
+    #[test]
+    fn a_short_run_of_unacked_inputs_is_sent_whole() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut peer = running_peer();
+        for frame in 0..super::UNMEASURED_RUN {
+            peer.send_input(
+                Frame::new(i32::try_from(frame).expect("small")),
+                test_game::TestInput(7),
+            );
+        }
+
+        let message = peer.input_message().expect("something is unacked");
+
+        let Body::Input(packet) = &message.body else {
+            panic!("an input packet");
+        };
+        assert_eq!(
+            packet.inputs.len(),
+            super::UNMEASURED_RUN,
+            "all of the short run"
         );
     }
 }
