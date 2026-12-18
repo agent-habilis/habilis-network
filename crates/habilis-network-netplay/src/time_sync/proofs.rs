@@ -1,6 +1,8 @@
 //! Kani proofs of the pace correction.
 
 use crate::frame::Frame;
+use std::array;
+
 use crate::time_sync;
 
 /// The advantage of two frames is the exact span, for every pair, the extremes included.
@@ -27,7 +29,7 @@ fn the_advantage_of_two_frames_is_their_span_without_overflow() {
 #[kani::proof]
 #[kani::unwind(42)]
 fn a_window_total_cannot_overflow() {
-    let samples: [i32; time_sync::WINDOW] = std::array::from_fn(|_| kani::any());
+    let samples: [i32; time_sync::WINDOW] = array::from_fn(|_| kani::any());
 
     let total = time_sync::sum(&samples);
 

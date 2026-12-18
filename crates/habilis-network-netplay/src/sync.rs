@@ -98,7 +98,8 @@ impl<T: Config> Sync<T> {
     /// How many frames we have simulated that are not confirmed: the frames after the last confirmed
     /// one, up to the one before the current frame. Each of them ran on a guess for at least one
     /// player, and a rollback may have to redo it.
-    pub(crate) fn frames_ahead(&self) -> usize {
+    #[cfg(test)]
+    fn frames_ahead(&self) -> usize {
         frames_ahead(self.current_frame, self.last_confirmed_frame)
     }
 

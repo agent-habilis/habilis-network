@@ -5,6 +5,8 @@ use crate::saved_states;
 
 /// The prediction window of the proofs, so the ring holds three cells.
 const MAX_PREDICTION: usize = 1;
+/// The window as a frame count, the type the frames of the proof have.
+const WINDOW: i32 = 1;
 const CELLS: usize = MAX_PREDICTION + 2;
 
 /// Saving the frames in order, with a rollback at any step that saves the last few frames again: no
@@ -16,7 +18,7 @@ fn the_window_holds_every_frame_it_reaches_once_and_a_re_save_reuses_its_cell() 
     let mut frames = [Frame::NULL; CELLS];
     let mut head = 0usize;
     let rollback_at: i32 = kani::any_where(|step: &i32| *step >= 0 && *step < 4);
-    let back: i32 = kani::any_where(|back: &i32| *back >= 0 && *back <= MAX_PREDICTION as i32);
+    let back: i32 = kani::any_where(|back: &i32| *back >= 0 && *back <= WINDOW);
 
     for current in 0..4i32 {
         // A rollback to `from` saves the frames from there up to the current one again.
@@ -25,7 +27,7 @@ fn the_window_holds_every_frame_it_reaches_once_and_a_re_save_reuses_its_cell() 
         } else {
             current
         };
-        for step in 0..=MAX_PREDICTION as i32 {
+        for step in 0..=WINDOW {
             let frame = from + step;
             if frame > current {
                 continue;
@@ -51,7 +53,7 @@ fn the_window_holds_every_frame_it_reaches_once_and_a_re_save_reuses_its_cell() 
             assert_eq!(holders, 1, "one cell holds the frame");
         }
 
-        for step in 0..=MAX_PREDICTION as i32 + 1 {
+        for step in 0..=WINDOW + 1 {
             let frame = current - step;
             if frame >= 0 {
                 assert!(

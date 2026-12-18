@@ -500,6 +500,10 @@ impl Lobby {
     /// Fold in a packet from `pubkey`, seen at `now` (see [`Self::expire`],
     /// which measures staleness against it).
     ///
+    /// A proposal that leaves this peer out is somebody else's match: it is ignored, and this peer
+    /// stays in the lobby with the match it held (if any). A proposal from a key that is not in the
+    /// roster is also ignored when it names an epoch more than [`MAX_EPOCH_STEP`] past the held one.
+    ///
     /// Unparseable packets are ignored rather than reported: a peer running
     /// a different version is not something this peer can act on.
     pub fn on_message(&mut self, pubkey: &AuthorKey, raw: &str, now: Tick) {
@@ -533,11 +537,11 @@ impl Lobby {
 
     /// Accept a proposal, unless an existing one already outranks it.
     ///
-    /// Rank is `(epoch, then lower session id)`. The epoch half retires
+    /// Rank is `(epoch, then lower session id, then lower roster)`. The epoch half retires
     /// the previous match outright, so a rematch is adopted even though
     /// its id may be higher; the id half breaks a tie between two peers
-    /// proposing the same epoch at once. Every peer applies both rules to
-    /// the same proposals, so they converge without a round trip.
+    /// proposing the same epoch at once, and the roster breaks a tie of ids, which a sender chooses. Every
+    /// peer applies the rules to the same proposals, so they converge without a round trip.
     fn adopt(
         &mut self,
         epoch: Epoch,
@@ -1257,6 +1261,23 @@ mod tests {
         assert_eq!(
             first_roster, second_roster,
             "the order the proposals arrive in does not decide the roster"
+        );
+    }
+
+    #[test]
+    fn a_match_that_leaves_this_peer_out_is_ignored_and_the_held_match_stays() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+        lobby.on_message(&key(2), &start(1, 5, &[1, 2]), Tick::new(0));
+
+        lobby.on_message(&key(2), &start(2, 5, &[2, 3]), Tick::new(0));
+
+        assert_eq!(
+            lobby
+                .started()
+                .map(|current| (current.epoch, current.players.clone())),
+            Some((Epoch::new(1), vec![key(1), key(2)])),
+            "a later match of two other peers does not replace the one this peer plays"
         );
     }
 }

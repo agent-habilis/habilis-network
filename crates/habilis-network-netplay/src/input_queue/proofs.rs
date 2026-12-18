@@ -36,10 +36,10 @@ fn a_first_input_at_any_frame_is_filed_within_the_ring_or_dropped() {
 
     let filed = queue.add_input(Frame::new(number), input);
 
-    let target = i64::from(number) + delay as i64;
+    let target = i64::from(number) + i64::try_from(delay).expect("a delay is small");
     if filed == Frame::NULL {
         assert!(
-            target > LEN as i64,
+            target > i64::try_from(LEN).expect("the ring length is small"),
             "only a gap wider than the ring is dropped"
         );
         assert_eq!(queue.length, 0, "a dropped input leaves the ring empty");
@@ -76,10 +76,16 @@ fn a_first_input_at_any_frame_is_filed_within_the_ring_or_dropped() {
 /// with the input that was added for it, the older ones aging out, and a frame before the ring is not
 /// known.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(10)]
 fn consecutive_inputs_are_confirmed_as_added_until_they_age_out_of_the_ring() {
     let first: i32 = kani::any_where(|number: &i32| (0..=2).contains(number));
-    let inputs: [u8; 3] = [kani::any(), kani::any(), kani::any()];
+    let inputs: [u8; 5] = [
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    ];
     let mut queue = Queue::new();
 
     let mut frame = first;
@@ -93,7 +99,7 @@ fn consecutive_inputs_are_confirmed_as_added_until_they_age_out_of_the_ring() {
         frame += 1;
     }
 
-    let last = first + 2;
+    let last = first + 4;
     assert_eq!(
         queue.last_added_frame(),
         Frame::new(last),
@@ -101,13 +107,13 @@ fn consecutive_inputs_are_confirmed_as_added_until_they_age_out_of_the_ring() {
     );
     assert_eq!(
         queue.length,
-        (last as usize + 1).min(LEN),
+        (usize::try_from(last).expect("a frame is not negative") + 1).min(LEN),
         "the ring holds the frames so far, up to its length"
     );
     let indexed_inputs: Enumerate<slice::Iter<'_, u8>> = inputs.iter().enumerate();
     for (offset, input) in indexed_inputs {
-        let number = first + offset as i32;
-        let live = last - number < LEN as i32;
+        let number = first + i32::try_from(offset).expect("an offset is small");
+        let live = last - number < i32::try_from(LEN).expect("the ring length is small");
         assert_eq!(
             queue.confirmed(Frame::new(number)),
             live.then_some(*input),
@@ -121,4 +127,8 @@ fn consecutive_inputs_are_confirmed_as_added_until_they_age_out_of_the_ring() {
     );
     kani::cover!(first == 2, "the ring wraps");
     kani::cover!(first == 0, "the ring does not wrap");
+    kani::cover!(
+        queue.confirmed(Frame::new(first)).is_none(),
+        "the first frame has aged out"
+    );
 }

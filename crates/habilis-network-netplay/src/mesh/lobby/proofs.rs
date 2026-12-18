@@ -140,6 +140,13 @@ fn a_proposal_that_is_taken_up_is_a_real_match_with_the_handle_of_the_peer() {
             "the handle is the position of the peer"
         );
     }
+    kani::cover!(
+        handle.is_none()
+            && owned.length >= 2
+            && owned.epoch >= 1
+            && !owned.keys[..owned.length].contains(&me),
+        "a match that leaves this peer out"
+    );
     kani::cover!(handle.is_some(), "a proposal is taken up");
     kani::cover!(
         handle.is_none() && owned.length >= 2,

@@ -18,16 +18,17 @@ fn the_frames_ahead_are_the_simulated_frames_after_the_confirmed_one() {
     let (current, confirmed) = any_position();
 
     let ahead = sync::frames_ahead(current, confirmed);
+    let ahead_count = i64::try_from(ahead).expect("a frame count fits an i64");
 
     let simulated_after = i64::from(current.get()) - i64::from(confirmed.get()) - 1;
     assert_eq!(
-        ahead as i64,
+        ahead_count,
         simulated_after.max(0),
         "the frames after the confirmed one and before the current one"
     );
     if confirmed == Frame::NULL {
         assert_eq!(
-            ahead as i64,
+            ahead_count,
             i64::from(current.get()),
             "with nothing confirmed every simulated frame counts"
         );
@@ -60,7 +61,7 @@ fn a_frame_runs_when_it_leaves_at_most_the_allowed_frames_unconfirmed() {
     let unconfirmed_after = (i64::from(current.get()) - i64::from(confirmed.get())).max(0);
     assert_eq!(
         runs,
-        unconfirmed_after <= max_prediction as i64,
+        unconfirmed_after <= i64::try_from(max_prediction).expect("a window fits an i64"),
         "the frame runs when the unconfirmed frames, with it, are within the allowed"
     );
     if max_prediction == 0 {
