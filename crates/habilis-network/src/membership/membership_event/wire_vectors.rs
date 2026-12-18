@@ -9,6 +9,7 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::MembershipEvent;
+use crate::util::js_number::JsUint;
 
 /// The events of the fixtures, one for each variant, from fixed inputs.
 fn events() -> [MembershipEvent; 8] {
@@ -30,7 +31,7 @@ fn events() -> [MembershipEvent; 8] {
         MembershipEvent::Quiet {
             nick: "bob".to_owned(),
             key: key.clone(),
-            last_seen_secs_ago: 95,
+            last_seen_secs_ago: JsUint::from(95),
         },
         MembershipEvent::Returned {
             nick: "bob".to_owned(),

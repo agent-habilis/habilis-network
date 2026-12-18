@@ -36,6 +36,7 @@ use crate::lookup;
 use crate::protocol::crypto::Password;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport};
 use crate::protocol::{MeshId, Nickname};
+use crate::util::js_number::JsUint;
 use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 #[cfg(all(unix, feature = "host"))]
 use habilis_network_util::js_int;
@@ -1164,6 +1165,11 @@ pub(crate) fn hold_daemon_lock(
     let ProcessStart::Live(start) = process::start_of(pid) else {
         anyhow::bail!("the start of this process (pid {pid}) could not be read");
     };
+    let Some(start) = JsUint::new(start) else {
+        anyhow::bail!(
+            "the start of this process (pid {pid}) is above 2^53 - 1, which the record cannot hold"
+        );
+    };
     let state_path =
         state_file.map_or_else(|| default_state_path(base, mesh, author), Path::to_path_buf);
     let record = DaemonRecord::new(
@@ -2165,6 +2171,7 @@ mod tests {
     use crate::daemon::state::RunKeys;
     #[cfg(all(unix, feature = "host"))]
     use crate::protocol::AuthorKey;
+    use crate::util::js_number::JsUint;
     #[cfg(all(unix, feature = "host"))]
     use habilis_network_util::js_int;
     use std::path::{Path, PathBuf};
@@ -2251,7 +2258,13 @@ mod tests {
         child.kill().expect("the child is stopped");
         child.wait().expect("the child is reaped");
         let state = dir.path().join("state.json");
-        let record = DaemonRecord::new(pid, start, id.clone(), author.clone(), state);
+        let record = DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            id.clone(),
+            author.clone(),
+            state,
+        );
         let lock_path = registry::daemon_lock_path(dir.path(), &id, &author);
         util::ensure_parent_private(Some(dir.path()), &lock_path).expect("a private folder");
         let mut first = super::open_lock(&lock_path).expect("a lock file");
@@ -2301,7 +2314,13 @@ mod tests {
             panic!("the start of this process (pid {pid}) could not be read");
         };
         let state = dir.path().join("state.json");
-        let record = DaemonRecord::new(pid, start, id.clone(), author.clone(), state);
+        let record = DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            id.clone(),
+            author.clone(),
+            state,
+        );
         let lock_path = registry::daemon_lock_path(dir.path(), &id, &author);
         util::ensure_parent_private(Some(dir.path()), &lock_path).expect("a private folder");
         let mut first = super::open_lock(&lock_path).expect("a lock file");

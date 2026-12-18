@@ -48,7 +48,8 @@ use anyhow::Result;
 
 use crate::daemon::key_lock::KeyLock;
 use crate::protocol::meshes::MeshName;
-use crate::protocol::{AuthorKey, MeshId, Nickname, js_int};
+use crate::protocol::{AuthorKey, MeshId, Nickname};
+use crate::util::js_number::JsUint;
 use crate::util::unix_secs;
 
 use crate::util;
@@ -269,11 +270,13 @@ impl StateFile {
         }
         obj.insert("ready".into(), ready.into());
         // A count that a status line reads as a JSON number: above the largest exact integer it reads as that integer.
-        let peer_count = js_int::saturating(u64::try_from(peer_count).unwrap_or(u64::MAX));
-        obj.insert("peer_count".into(), peer_count.into());
+        obj.insert(
+            "peer_count".into(),
+            serde_json::json!(JsUint::saturating_usize(peer_count)),
+        );
         // A clock past the bound (a date 285 000 years out) reads as the bound: a reader in JavaScript holds the integer exactly.
-        let updated = js_int::saturating(u64::try_from(now.as_secs()).unwrap_or(0));
-        obj.insert("last_updated".into(), updated.into());
+        let updated = JsUint::saturating(u64::try_from(now.as_secs()).unwrap_or(0));
+        obj.insert("last_updated".into(), serde_json::json!(updated));
         let mut json = serde_json::to_vec(&obj).map_err(io::Error::other)?;
         json.push(b'\n');
         Ok(json)
@@ -560,9 +563,9 @@ pub fn read_snapshot(path: &Path) -> Result<Option<ReadySnapshot>, StateFileErro
             path: path.to_path_buf(),
             what: "bool field `ready`",
         })?;
-    let seconds: Option<u64> = value["last_updated"].as_u64();
+    let seconds: Option<JsUint> = value["last_updated"].as_u64().and_then(JsUint::new);
     let last_updated = seconds
-        .filter(|seconds| *seconds <= js_int::MAX_SAFE_INTEGER)
+        .map(JsUint::get)
         .ok_or_else(|| StateFileError::MissingField {
             path: path.to_path_buf(),
             what: "integer field `last_updated` of at most 2^53 - 1",
@@ -623,7 +626,8 @@ mod tests {
     }
 
     use super::{MeshId, MeshName, Nickname, StateFile};
-    use crate::protocol::{AuthorKey, js_int};
+    use crate::protocol::AuthorKey;
+    use crate::util::js_number::MAX_SAFE_INTEGER;
     use crate::util::unix_secs::UnixSecs;
 
     fn author() -> AuthorKey {
@@ -1386,7 +1390,7 @@ mod tests {
             &name("cool-team"),
             &author(),
         );
-        let bound = i64::try_from(js_int::MAX_SAFE_INTEGER).expect("the bound is an i64");
+        let bound = i64::try_from(MAX_SAFE_INTEGER).expect("the bound is an i64");
 
         for (secs, written) in [
             (1_776_720_604, 1_776_720_604),

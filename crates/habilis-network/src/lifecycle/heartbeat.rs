@@ -334,6 +334,7 @@ mod tests {
     use crate::testing::{fresh_state, nick, test_key};
     use crate::transport::probe::PathKind;
     use crate::util::jitter::Spread;
+    use crate::util::js_number::JsUint;
     use std::collections::HashSet;
 
     use super::{
@@ -1551,6 +1552,7 @@ mod tests {
             .find(|entry| entry.nickname.as_str() == "swift-cedar");
         let secs: u64 = found
             .and_then(|entry| entry.last_seen_secs_ago)
+            .map(JsUint::get)
             .expect("the peer is in the roster with a recency");
         assert!(
             secs >= 100,
@@ -1582,7 +1584,8 @@ mod tests {
         assert!(entry.quiet, "evicted peer is marked quiet");
         let secs = entry
             .last_seen_secs_ago
-            .expect("quiet peer reports real recency, not null");
+            .expect("quiet peer reports real recency, not null")
+            .get();
         assert!(
             secs >= tuning::alive_timeout().as_secs(),
             "recency reflects the actual silence age, got {secs}s"
