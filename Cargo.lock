@@ -1691,6 +1691,7 @@ name = "habilis-network-chunks"
 version = "0.8.4"
 dependencies = [
  "blake3",
+ "bolero",
  "habilis-network-test-tracing",
  "js-sys",
  "num-traits",

@@ -122,4 +122,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "coverage",
+        package: "habilis-network-chunks",
+        source: "crates/habilis-network-chunks/src/coverage.rs",
+        test: "coverage::fuzz::coverage_holds_for_any_bytes",
+        max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
