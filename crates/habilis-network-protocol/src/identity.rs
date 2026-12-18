@@ -216,8 +216,7 @@ fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: u64) -> Vec
 /// [`proof_bytes`] on the bytes of the two strings.
 fn claim_bytes(session: &AuthorKey, nickname: &[u8], mesh: &[u8], run: u64) -> Vec<u8> {
     const LABEL: &[u8] = b"habilis-mesh/identity-proof/v2";
-    let capacity = LABEL.len() + 32 + 4 + nickname.len() + 4 + mesh.len() + 8;
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut bytes = Vec::new();
     bytes.extend_from_slice(LABEL);
     bytes.extend_from_slice(session.as_bytes());
     for text in [nickname, mesh] {
@@ -508,6 +507,29 @@ mod tests {
                 "refused: {bad:?}"
             );
         }
+    }
+
+    /// The longest text of a proof is the one of the largest run, and the cap is its length: the cap is no shorter than
+    /// a real text, which a proof of the largest run decodes from, and a text one digit longer is refused.
+    #[test]
+    fn the_cap_of_the_text_is_the_length_of_the_longest_proof() {
+        let identity = Identity::generate();
+        let session = AuthorKey::from([7u8; 32]);
+        let proof = identity.prove(&session, "alice", "mesh", u64::MAX);
+        let text = proof.encode();
+
+        assert_eq!(super::IdentityProof::MAX_TEXT_LEN, 214, "64 + 20 + 128 + 2");
+        assert_eq!(
+            text.len(),
+            super::IdentityProof::MAX_TEXT_LEN,
+            "the longest text"
+        );
+        let back = super::IdentityProof::decode(&text).expect("the text of the largest run parses");
+        assert_eq!(back.run, u64::MAX, "the run survives");
+        assert!(
+            super::IdentityProof::decode(&format!("{text}0")).is_none(),
+            "one digit more is refused"
+        );
     }
 
     /// One proof has one text: a run with a plus sign or a leading zero, and a key or a signature in capitals,
