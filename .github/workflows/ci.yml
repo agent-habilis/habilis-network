@@ -28,7 +28,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # The whole history: the wire-vectors step diffs the pull request against its base.
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       # The style scripts under scripts/ are TypeScript.
       - uses: oven-sh/setup-bun@v2
@@ -115,6 +118,14 @@ jobs:
           bun test scripts/naming/naming.test.ts
           bun scripts/naming/naming.ts
 
+      # A fixture under wire-vectors/ is named by its crate's table, and a pull request that edits or deletes one
+      # adds a line to WIRE-CHANGES.md that names it.
+      - name: Wire vectors
+        env:
+          WIRE_VECTORS_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: |
+          bun test scripts/wire-vectors/wire-vectors.test.ts
+          bun scripts/wire-vectors/wire-vectors.ts
       # A doc paragraph starts each sentence with a capital, a digit or a code span (D5).
       - name: Doc sentence case
         run: |

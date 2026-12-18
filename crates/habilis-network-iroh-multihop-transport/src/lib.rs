@@ -77,6 +77,8 @@ mod staleness;
 mod test_support;
 mod topology;
 mod underlay;
+#[cfg(test)]
+mod wire_vectors;
 
 #[cfg(kani)]
 mod proofs;
