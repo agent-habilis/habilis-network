@@ -46,13 +46,18 @@ pub(crate) struct KeepFresh {
     socket_streak: Streak,
 }
 
-/// Whether this daemon is the only holder of its lock files.
+/// Whether this daemon holds the lock at the path of its lock file.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// This daemon holds the lock at the path of the lock file, or no other live daemon holds it.
+    /// This daemon holds the lock at the path of its lock file, or it has no lock file.
     #[default]
-    Alone,
-    /// The lock file of this daemon was deleted, and the file at its path now holds the lock of another live daemon.
+    Holds,
+    /// The lock file of this daemon is gone or replaced, and this daemon could not take the lock again: a process
+    /// that no live record names as another daemon holds the file at the path, or the file could not be made. The
+    /// control socket at the path is not this daemon's to bind, and the end of the run still removes its files.
+    Lost,
+    /// The lock file of this daemon is gone or replaced, and the file at its path holds the lock of another live
+    /// daemon: the control socket and the chunk folder are that daemon's too.
     BesideTwin,
 }
 
@@ -121,7 +126,7 @@ impl KeepFresh {
         });
         Self {
             daemon_lock,
-            standing: Standing::Alone,
+            standing: Standing::Holds,
             daemon_lock_streak: Streak::Clear,
             member,
             chunk_folder,
@@ -144,7 +149,7 @@ impl KeepFresh {
         if let Some(member) = self.member.as_mut() {
             member.restore();
         }
-        if self.standing == Standing::Alone {
+        if self.standing == Standing::Holds {
             self.restore_socket();
         }
         if let Some(lock) = self.daemon_lock.as_ref() {
@@ -162,7 +167,7 @@ impl KeepFresh {
     /// the end of this daemon leaves them.
     pub(in crate::daemon) fn release(&mut self, owned: &OwnedFiles) {
         self.restore_daemon_lock();
-        if self.standing == Standing::Alone {
+        if self.standing != Standing::BesideTwin {
             owned.remove();
         }
     }
@@ -180,14 +185,14 @@ impl KeepFresh {
                     lock.replace_file(file);
                     self.daemon_lock_streak = Streak::Clear;
                     tracing::info!(target: "habilis_network::lifecycle", path = %lock.claim().lock_path.display(), "the daemon lock file was gone, and the daemon made it again");
-                    Standing::Alone
+                    Standing::Holds
                 }
                 Ok(LockTry::Held { holder }) => {
                     self.daemon_lock_streak = Streak::Clear;
                     if holder.is_some_and(is_another_process) {
                         Standing::BesideTwin
                     } else {
-                        Standing::Alone
+                        Standing::Lost
                     }
                 }
                 Err(error) => {
@@ -196,13 +201,17 @@ impl KeepFresh {
                         &error,
                         "the daemon lock file could not be made again",
                     );
-                    self.standing
+                    if self.standing == Standing::BesideTwin {
+                        Standing::BesideTwin
+                    } else {
+                        Standing::Lost
+                    }
                 }
             }
         } else {
-            Standing::Alone
+            Standing::Holds
         };
-        if standing == Standing::BesideTwin && self.standing == Standing::Alone {
+        if standing == Standing::BesideTwin && self.standing != Standing::BesideTwin {
             tracing::warn!(target: "habilis_network::lifecycle", path = %lock.claim().lock_path.display(), "the daemon lock file was gone, and another daemon of this nickname holds a new one: this daemon leaves the control socket and the chunk folder at its end");
         }
         self.standing = standing;
@@ -413,6 +422,7 @@ fn note_failure(path: Option<&Path>, result: Result<(), Errno>) {
 mod tests {
     use std::fs::{self, File, Metadata};
     use std::os::unix::fs as unix_fs;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
@@ -423,9 +433,11 @@ mod tests {
 
     use super::{KeepFresh, Standing};
     use crate::daemon::daemon_lock::DaemonLock;
+    use crate::daemon::kept_socket::KeptSocket;
     use crate::daemon::key_lock::KeyLock;
     use crate::daemon::{registry, setup};
     use crate::protocol::{MeshId, Nickname};
+    use crate::transport::ipc;
     use crate::util::folder_walk;
 
     /// Older than the 3 days after which the cleaner deletes a file.
@@ -739,7 +751,7 @@ mod tests {
         assert!(lock_is_held(&path), "the lock file at the path is not held");
         assert_eq!(
             fresh.standing,
-            Standing::Alone,
+            Standing::Holds,
             "a file that nobody held is no twin"
         );
     }
@@ -787,7 +799,7 @@ mod tests {
             Some(process::id()),
             "the lock that the twin let go was not taken by the next refresh"
         );
-        assert_eq!(fresh.standing, Standing::Alone, "the twin is gone");
+        assert_eq!(fresh.standing, Standing::Holds, "the twin is gone");
     }
 
     // A cleaner deleted the lock file, and a twin start holds a new one and bound its socket at the same path. The end
@@ -864,7 +876,7 @@ mod tests {
         drop(holder);
         assert_eq!(
             fresh.standing,
-            Standing::Alone,
+            Standing::Lost,
             "a held lock file with no live record of another daemon was taken for a twin"
         );
     }
@@ -928,26 +940,46 @@ mod tests {
         );
     }
 
+    /// A private runtime base for a socket test, with a short path: a socket path has a limit of some 100 bytes.
+    fn socket_base(tag: &str) -> TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new(tag);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .expect("a private runtime base");
+        dir
+    }
+
+    /// The control socket of `nick` on the test mesh under `base`, bound as a run binds it.
+    fn kept_socket_under(base: &Path) -> KeptSocket {
+        KeptSocket::bind(
+            base,
+            &MeshId::from("abcdefghijkmnpqr"),
+            &Nickname::from("nick"),
+            Box::new(|listener| tokio::spawn(hold_listener(listener))),
+        )
+        .expect("the control socket is bound")
+    }
+
+    /// The device and the inode of the file at `path`.
+    fn file_id_of(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(path).expect("a file at the path");
+        (meta.dev(), meta.ino())
+    }
+
+    /// Binds a socket at `path` for another process, and gives its listener.
+    fn socket_of_another(path: &Path) -> UnixListener {
+        drop(fs::remove_file(path));
+        UnixListener::bind(path).expect("another process binds the path")
+    }
+
     // A cleaner deleted the socket file under a live daemon: its listener answers nobody, and a client finds no
     // daemon. The refresh binds the socket again.
     #[test]
     fn a_refresh_binds_the_control_socket_again_when_its_file_is_gone() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use crate::daemon::kept_socket::KeptSocket;
-            use crate::transport::ipc;
-            use std::os::unix::fs::PermissionsExt as _;
-            let dir = TempDir::new("ks");
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
-                .expect("a private runtime base");
-            let mesh = MeshId::from("abcdefghijkmnpqr");
-            let author = Nickname::from("nick");
-            let socket = KeptSocket::bind(
-                dir.path(),
-                &mesh,
-                &author,
-                Box::new(|listener| tokio::spawn(hold_listener(listener))),
-            )
-            .expect("the control socket is bound");
+            let dir = socket_base("ks");
+            let socket = kept_socket_under(dir.path());
             let path = socket.path().to_path_buf();
             let mut fresh = KeepFresh::default();
             fresh.keep_socket(Some(socket));
@@ -955,11 +987,128 @@ mod tests {
 
             fresh.refresh(SystemTime::now());
 
-            let answers = ipc::daemon_answers(dir.path(), &mesh, &author).await;
+            let mesh = MeshId::from("abcdefghijkmnpqr");
+            let answers = ipc::daemon_answers(dir.path(), &mesh, &Nickname::from("nick")).await;
             drop(fresh);
             assert!(
                 answers,
                 "no daemon answers at the socket path after the refresh"
+            );
+        });
+    }
+
+    // A file that is not the socket of this daemon took its path: the refresh binds the socket again.
+    #[test]
+    fn a_refresh_binds_the_control_socket_again_when_another_file_replaced_it() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = socket_base("kr");
+            let socket = kept_socket_under(dir.path());
+            let path = socket.path().to_path_buf();
+            let mut fresh = KeepFresh::default();
+            fresh.keep_socket(Some(socket));
+            fs::remove_file(&path).expect("the socket file goes");
+            fs::write(&path, b"a regular file").expect("another file at the path");
+
+            fresh.refresh(SystemTime::now());
+
+            let mesh = MeshId::from("abcdefghijkmnpqr");
+            let answers = ipc::daemon_answers(dir.path(), &mesh, &Nickname::from("nick")).await;
+            drop(fresh);
+            assert!(
+                answers,
+                "the refresh left a regular file in the place of the socket"
+            );
+        });
+    }
+
+    // A socket file that is still the one the listener bound is not bound again: a second bind would drop the
+    // connections that the first one queued.
+    #[test]
+    fn a_refresh_does_not_bind_an_intact_control_socket_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = socket_base("ki");
+            let socket = kept_socket_under(dir.path());
+            let path = socket.path().to_path_buf();
+            let before = file_id_of(&path);
+            let mut fresh = KeepFresh::default();
+            fresh.keep_socket(Some(socket));
+
+            fresh.refresh(SystemTime::now());
+
+            let after = file_id_of(&path);
+            drop(fresh);
+            assert_eq!(before, after, "the refresh bound an intact socket again");
+        });
+    }
+
+    // A cleaner deleted the lock file, and a process that no live record names holds a new one: it can be a start of
+    // this nickname that has not written its record yet. The socket at the path is not this daemon's to take.
+    #[test]
+    fn a_refresh_does_not_bind_the_socket_while_a_process_with_no_live_record_holds_the_lock() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = socket_base("kn");
+            let state = dir.path().join("nick.state.json");
+            let (lock, lock_path) = daemon_lock_of(dir.path(), &state);
+            let socket = kept_socket_under(dir.path());
+            let path = socket.path().to_path_buf();
+            let mut fresh = KeepFresh::new(Some(lock), None, None, None);
+            fresh.keep_socket(Some(socket));
+            fs::remove_file(&lock_path).expect("the cleaner deletes the lock file");
+            let holder = locked_file(&lock_path);
+            let other = socket_of_another(&path);
+            let other_id = file_id_of(&path);
+
+            fresh.refresh(SystemTime::now());
+
+            let after = file_id_of(&path);
+            drop(fresh);
+            drop(other);
+            drop(holder);
+            assert_eq!(
+                after, other_id,
+                "the refresh took the socket path from the process that holds the lock"
+            );
+        });
+    }
+
+    // A twin holds the lock file and bound its own socket at the path: the refresh leaves that socket.
+    #[test]
+    fn a_refresh_does_not_bind_the_socket_beside_a_twin() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn(
+            "habilis_network::lifecycle",
+            "another daemon of this nickname holds a new one",
+        );
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = socket_base("kw");
+            let state = dir.path().join("nick.state.json");
+            let (lock, lock_path) = daemon_lock_of(dir.path(), &state);
+            let socket = kept_socket_under(dir.path());
+            let path = socket.path().to_path_buf();
+            let mut fresh = KeepFresh::new(Some(lock), None, None, None);
+            fresh.keep_socket(Some(socket));
+            fs::remove_file(&lock_path).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
+            let twin = locked_file(&lock_path);
+            fs::write(&lock_path, record_of(twin_process.id(), &state))
+                .expect("the twin writes its record");
+            let twin_socket = socket_of_another(&path);
+            let twin_id = file_id_of(&path);
+
+            fresh.refresh(SystemTime::now());
+
+            let after = file_id_of(&path);
+            drop(fresh);
+            drop(twin_socket);
+            drop(twin);
+            drop(twin_process.kill());
+            drop(twin_process.wait());
+            assert_eq!(
+                after, twin_id,
+                "the refresh took the socket path from the twin"
             );
         });
     }
