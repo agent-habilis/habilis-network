@@ -16,7 +16,7 @@ use crate::util::tuning;
 use anyhow::Result;
 use serde::Deserialize;
 
-use crate::protocol::js_int;
+use crate::util::js_number::JsUint;
 use tokio::sync::mpsc;
 
 use super::membership_app::{DEPARTURE_GRACE, INBOUND_CAP, Inbound, MembershipApp, Request};
@@ -90,8 +90,7 @@ pub struct JoinOptions {
     pub relay_urls: Vec<String>,
     /// Cap on the direct connections of the node, and the size of the gossip active view. An
     /// absent value is the engine default of 16. A number below 8, `0` too, is a setup error.
-    #[serde(with = "js_int::bounded_usize")]
-    pub max_connections: usize,
+    pub max_connections: JsUint,
     /// Where the node listens. Tests only: a node of the product listens on every interface. A
     /// test that runs on one machine keeps its members off the network with `Bind::Loopback`.
     #[cfg(feature = "iroh-test-utils")]
@@ -110,7 +109,7 @@ impl Default for JoinOptions {
             lookup: Vec::new(),
             transport: Vec::new(),
             relay_urls: Vec::new(),
-            max_connections: tuning::MAX_CONNECTIONS,
+            max_connections: JsUint::saturating_usize(tuning::MAX_CONNECTIONS),
             #[cfg(feature = "iroh-test-utils")]
             bind: Bind::default(),
         }
@@ -190,7 +189,7 @@ impl JoinOptions {
     /// Set the cap on the direct connections of the node.
     #[must_use]
     pub fn max_connections(mut self, max_connections: usize) -> Self {
-        self.max_connections = max_connections;
+        self.max_connections = JsUint::saturating_usize(max_connections);
         self
     }
 }
@@ -320,8 +319,9 @@ pub async fn join<S: NodeSink + 'static>(
     let transports = TransportOpts::default();
     #[cfg(feature = "iroh-test-utils")]
     let transports = transports.bind(options.bind);
+    let cap: usize = options.max_connections.to_usize().unwrap_or(usize::MAX);
     let params = SetupParams::new(author, sink)
-        .max_connections(options.max_connections)
+        .max_connections(cap)
         .transports(transports);
     let config = setup_mesh(kind, params).await?;
 
@@ -481,6 +481,7 @@ pub fn resolve_kind(
 mod tests {
     use crate::protocol::{LookupOpts, RelayChoice};
     use crate::runtime;
+    use crate::util::js_number::JsUint;
     use crate::util::tuning;
 
     use super::{JoinOptions, Lookup, MeshConfig, SetupKind, Transport, resolve_kind};
@@ -566,17 +567,21 @@ mod tests {
         let absent: JoinOptions = serde_json::from_str("{}").expect("an empty object parses");
         assert_eq!(
             absent.max_connections,
-            tuning::MAX_CONNECTIONS,
+            JsUint::saturating_usize(tuning::MAX_CONNECTIONS),
             "an absent maxConnections is the default"
         );
         assert_eq!(
             JoinOptions::default().max_connections,
-            tuning::MAX_CONNECTIONS,
+            JsUint::saturating_usize(tuning::MAX_CONNECTIONS),
             "the default holds the default cap"
         );
         let zero: JoinOptions =
             serde_json::from_str(r#"{"maxConnections":0}"#).expect("an explicit 0 parses");
-        assert_eq!(zero.max_connections, 0, "an explicit 0 is not replaced");
+        assert_eq!(
+            zero.max_connections,
+            JsUint::from(0),
+            "an explicit 0 is not replaced"
+        );
     }
 
     /// The interop assertion. A browser resolving `topic` and a terminal calling

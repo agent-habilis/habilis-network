@@ -24,7 +24,7 @@ struct Row {
     /// The relay ladder.
     relay_urls: &'static [&'static str],
     /// The cap on the connections.
-    max_connections: usize,
+    max_connections: u64,
 }
 
 /// The rows, in the order of the folder.
@@ -101,7 +101,8 @@ fn each_fixture_decodes_to_its_options() {
         assert_eq!(transport, row.transport, "{}: transport", row.file);
         assert_eq!(relay_urls, row.relay_urls, "{}: relay_urls", row.file);
         assert_eq!(
-            max_connections, row.max_connections,
+            max_connections.get(),
+            row.max_connections,
             "{}: max_connections",
             row.file
         );
