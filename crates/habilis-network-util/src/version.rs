@@ -93,3 +93,19 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod build_string_tests {
+    use super::{VERSION, build_string};
+
+    /// Nothing registers a stamp in the unit tests of this crate, so the build string is the engine's own version.
+    #[test]
+    fn the_build_string_is_the_engine_version_when_no_stamp_is_registered() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            build_string(),
+            VERSION,
+            "the fallback is the version of the engine"
+        );
+    }
+}

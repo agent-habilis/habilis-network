@@ -131,3 +131,25 @@ mod tests {
         assert_eq!(queue.take().len(), 10, "never exceeds capacity");
     }
 }
+
+#[cfg(test)]
+mod count_tests {
+    use super::BoundedQueue;
+
+    /// The count of a queue, whether it is empty and the room that it has left each follow its pushes.
+    #[test]
+    fn the_length_the_emptiness_and_the_room_follow_the_pushes() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut queue = BoundedQueue::new(3);
+        assert!(queue.is_empty(), "a new queue is empty");
+        assert_eq!(queue.len(), 0, "no item");
+        assert_eq!(queue.remaining(), 3, "all the room");
+        assert!(queue.push(10u8), "the first push fits");
+        assert!(!queue.is_empty(), "one item is not empty");
+        assert_eq!(queue.len(), 1, "one item");
+        assert_eq!(queue.remaining(), 2, "two places left");
+        assert!(queue.push(11), "the second push fits");
+        assert_eq!(queue.len(), 2, "two items");
+        assert_eq!(queue.remaining(), 1, "one place left");
+    }
+}
