@@ -31,7 +31,8 @@ export type {
   MeshBackend,
   Opener,
 } from './backend.ts'
-export { parseSafeJson } from './json.ts'
+export { assertSafeNumbers, assertSendablePatch, parseSafeJson } from './json.ts'
+export type { IsAppValue, JsonPath } from './json.ts'
 export { openMesh } from './mesh.ts'
 export { parseRoster, rosterPresence } from './roster.ts'
 export { DEFAULT_CAPACITY, Fanout } from './fanout.ts'

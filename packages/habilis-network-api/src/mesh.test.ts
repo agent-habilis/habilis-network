@@ -37,6 +37,8 @@ interface Fake {
   readonly sent: { to: string | null; text: string }[]
   readonly sentToKey: { key: string; text: string }[]
   closes: number
+  /** The patches that reached the backend. */
+  readonly merged: string[]
   /** What the next `stateMerge` resolves with. */
   nextState: string
 }
@@ -47,9 +49,11 @@ async function fake(
   let captured: BackendSink | undefined
   const sent: Fake['sent'] = []
   const sentToKey: Fake['sentToKey'] = []
+  const merged: string[] = []
   const handle = {
     sent,
     sentToKey,
+    merged,
     closes: 0,
     nextState: options.state ?? '{}',
   } as Fake & { mesh: Mesh; sink: BackendSink }
@@ -70,7 +74,10 @@ async function fake(
           sentToKey.push({ key, text })
           return Promise.resolve()
         },
-        stateMerge: () => Promise.resolve(handle.nextState),
+        stateMerge: (patchJson) => {
+          merged.push(patchJson)
+          return Promise.resolve(handle.nextState)
+        },
         close: () => {
           handle.closes += 1
           return Promise.resolve()
@@ -232,14 +239,38 @@ describe('presence', () => {
 })
 
 describe('state', () => {
-  test('a state document with an integer above 2^53 - 1 is an error and the old one survives', async () => {
+  test('the numbers of an app are not checked: a float of any size is a value', async () => {
     const { mesh, sink } = await fake({ state: `{"${ANA}":{"a":1}}` })
-    const events = drain(mesh.events(), 2)
-    sink.state(`{"${ANA}":{"a":18446744073709551615}}`)
+    const changes = drain(mesh.state.changes(), 1)
+    sink.state(`{"${ANA}":{"nanos":1766000000000000000,"big":1e300,"edge":9007199254740992.0}}`)
 
-    const [, second] = await events
-    expect(second?.kind).toBe('error')
-    expect(mesh.state.value).toEqual({ [ANA]: { a: 1 } })
+    expect(await changes).toEqual([{ [ANA]: { nanos: 1766000000000000000, big: 1e300, edge: 9007199254740992 } }])
+  })
+
+  test('a patch that JSON would write as an integer token above 2^53 - 1 is refused, and nothing is sent', async () => {
+    const handle = await fake({ state: '{}' })
+    handle.nextState = '{}'
+    for (const bad of [2 ** 53, -(2 ** 53), 1e20, 2 ** 60]) {
+      await expect(handle.mesh.state.merge({ n: bad })).rejects.toThrow(RangeError)
+    }
+    await expect(handle.mesh.state.merge({ deep: { list: [1, { n: 2 ** 53 }] } })).rejects.toThrow('deep.list.1.n')
+    expect(handle.merged).toEqual([])
+  })
+
+  test('a patch with a NaN, an infinity or a BigInt is refused: null would delete the key', async () => {
+    const handle = await fake({ state: '{}' })
+    await expect(handle.mesh.state.merge({ n: Number.NaN })).rejects.toThrow(RangeError)
+    await expect(handle.mesh.state.merge({ n: Number.POSITIVE_INFINITY })).rejects.toThrow(RangeError)
+    await expect(handle.mesh.state.merge({ n: 10n })).rejects.toThrow(TypeError)
+    expect(handle.merged).toEqual([])
+  })
+
+  test('a patch of safe integers, fractions and floats of 1e21 or more goes through', async () => {
+    const handle = await fake({ state: '{}' })
+    handle.nextState = `{"${ANA}":{"n":1}}`
+    await handle.mesh.state.merge({ a: Number.MAX_SAFE_INTEGER, b: -Number.MAX_SAFE_INTEGER, c: 1.5, d: 1e21, e: 1e300 })
+
+    expect(handle.merged.length).toBe(1)
   })
 
   test('merge resolves before the value is readable back', async () => {

@@ -7,13 +7,16 @@
  */
 
 import { parseSafeJson } from 'habilis-network-api'
-import type { BackendOpen, BackendSink, Opener } from 'habilis-network-api'
+import type { BackendOpen, BackendSink, JsonPath, Opener } from 'habilis-network-api'
 
 import type { HabilisNetworkWasmModule, MeshPeerHandle } from './module.ts'
 
 /** How often the roster is re-read between events. Dedup is upstream: an
  * identical document is discarded on a string compare before any parse. */
 const ROSTER_POLL_MS = 500
+
+/** The document of a `state_changed` event is the app's: the engine fields around it are checked, it is not. */
+const isStateDocument = (path: JsonPath): boolean => path.length === 1 && path[0] === 'document'
 
 interface WireMsg {
   nick: string
@@ -79,7 +82,7 @@ export function openWasm(module: HabilisNetworkWasmModule, optsJson: string): Op
         }
         let event: WireEvent
         try {
-          event = parseSafeJson(json) as WireEvent
+          event = parseSafeJson(json, isStateDocument) as WireEvent
         } catch (error) {
           sink.failed(`unreadable event frame: ${String(error)}`)
           continue
