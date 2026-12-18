@@ -318,13 +318,10 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
             .peers
             .iter()
             .filter(|peer| peer.state() != PeerState::Disconnected);
-        let Some(confirmed) = live.map(PeerProtocol::last_received_frame).min() else {
-            // No live peers: everything we have simulated is confirmed.
-            self.sync.confirm_through(self.sync.current_frame());
-            return;
-        };
-        if confirmed != Frame::NULL {
-            self.sync.confirm_through(confirmed);
+        match confirmation(live.map(PeerProtocol::received_through)) {
+            Confirmation::Everyone => self.sync.confirm_through(self.sync.current_frame()),
+            Confirmation::Through(frame) => self.sync.confirm_through(frame),
+            Confirmation::Nothing => {}
         }
     }
 
@@ -426,6 +423,33 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
         }
     }
 }
+
+/// What the live peers' input confirms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    /// No peer is live: everything simulated is confirmed.
+    Everyone,
+    /// Every live peer has input through this frame.
+    Through(Frame),
+    /// A live peer has sent no input yet, so no frame is confirmed.
+    Nothing,
+}
+
+/// What the live peers confirm, given the frame that each has input through (`None` before its first
+/// input): the lowest of them when all have one.
+fn confirmation(received: impl Iterator<Item = Option<Frame>>) -> Confirmation {
+    let mut lowest: Option<Frame> = None;
+    for through in received {
+        let Some(frame) = through else {
+            return Confirmation::Nothing;
+        };
+        lowest = Some(lowest.map_or(frame, |held| held.min(frame)));
+    }
+    lowest.map_or(Confirmation::Everyone, Confirmation::Through)
+}
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

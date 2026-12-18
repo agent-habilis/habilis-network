@@ -179,8 +179,9 @@ impl<T: Config> PeerProtocol<T> {
         self.state
     }
 
-    pub(crate) fn last_received_frame(&self) -> Frame {
-        self.last_received_frame
+    /// The last frame received, or `None` before the first input arrived.
+    pub(crate) fn received_through(&self) -> Option<Frame> {
+        (self.last_received_frame != Frame::NULL).then_some(self.last_received_frame)
     }
 
     /// How many frames to skip so this peer can catch up; `0` to keep going.
@@ -853,8 +854,8 @@ mod tests {
             "nothing is handed on from a frame the ring cannot hold"
         );
         assert_eq!(
-            peer.last_received_frame(),
-            Frame::NULL,
+            peer.received_through(),
+            None,
             "a dropped packet is not a received frame"
         );
     }
