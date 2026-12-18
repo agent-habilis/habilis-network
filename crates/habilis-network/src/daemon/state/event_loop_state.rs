@@ -2526,8 +2526,7 @@ impl EventLoopState {
             return;
         }
         let known = self.direct.get(&peer).copied();
-        let reading = DirectState::classify(summary);
-        if let Some(state) = DirectState::after_reading(known, reading)
+        if let Some(state) = DirectState::after_reading(known, summary)
             && known != Some(state)
         {
             self.direct.insert(peer, state);
