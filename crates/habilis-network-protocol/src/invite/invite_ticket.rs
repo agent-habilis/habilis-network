@@ -359,6 +359,77 @@ mod proofs;
 #[cfg(test)]
 mod wire_vectors;
 
+/// The invite ticket as a fuzz target: the text of a ticket, and the bytes of one under a valid checksum.
+#[cfg(test)]
+mod fuzz {
+    use std::path::Path;
+    use std::{fs, str};
+
+    use super::InviteTicket;
+    use crate::base58check;
+
+    /// The property of an invite ticket, for any bytes.
+    ///
+    /// - The bytes as text decode, or are refused; a text that decodes is the text that its ticket encodes to, apart from the whitespace around it,
+    ///   which `decode` trims and says so.
+    /// - The bytes as the framed body under a valid checksum (the checksum would otherwise keep nearly every input out of the parser) decode, or are
+    ///   refused; a body that decodes is the body that its ticket encodes to: no byte of slack in a field, a length or a flag.
+    /// - A ticket that is decoded redeems with no password, or is refused, and never panics: a ticket with a password is refused before its
+    ///   stretch, which is Argon2id and out of the loop.
+    fn check_invite(bytes: &[u8]) {
+        if let Ok(read) = str::from_utf8(bytes)
+            && let Ok(ticket) = InviteTicket::decode(read)
+        {
+            assert_eq!(
+                ticket.encode(),
+                read.trim(),
+                "a text that decodes is the text of its ticket"
+            );
+        }
+        let text = base58check::encode(bytes);
+        if let Ok(ticket) = InviteTicket::decode(&text) {
+            assert_eq!(
+                ticket.encode(),
+                text,
+                "a body that decodes is the body of its ticket"
+            );
+            let _ = ticket.redeem(None);
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn invite_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_invite(bytes));
+    }
+
+    /// The golden vectors are the seeds: every invite fixture goes through the property as its text and as its body.
+    #[test]
+    fn invite_holds_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("invite-v2-signed") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("a fixture reads");
+            let text = text.trim_end();
+            check_invite(text.as_bytes());
+            check_invite(&base58check::decode(text, "fixture").expect("a fixture is a ticket"));
+            seen += 1;
+        }
+        assert!(seen >= 2, "the invite fixtures were found: {seen}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

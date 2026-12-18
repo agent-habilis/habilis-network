@@ -57,4 +57,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "invite",
+        package: "habilis-network-protocol",
+        source: "crates/habilis-network-protocol/src/invite/invite_ticket.rs",
+        test: "invite::invite_ticket::fuzz::invite_holds_for_any_bytes",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
