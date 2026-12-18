@@ -107,6 +107,8 @@ pub use habilis_network_iroh_transport_util::{Rung, expected_rung};
 pub use web_rtc_preferred::{block_ip_paths, block_ip_to, block_rung, block_rung_to};
 mod signal_envelope;
 mod signal_error;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod wire_vectors;
 
 pub use address::{WEBRTC_TRANSPORT_ID, custom_addr, parse_custom_addr};
 pub use consts::{DATA_CHANNEL_LABEL, DEFAULT_STUN_HOSTS};
