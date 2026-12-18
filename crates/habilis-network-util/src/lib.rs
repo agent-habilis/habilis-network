@@ -9,6 +9,7 @@ pub mod bounded_queue;
 // Gated with its only caller, the engine's IPC listener: line framing over a
 // unix socket / named pipe, which a browser has no equivalent of. `async-io` is
 // also the crate's only tokio user.
+pub mod bijection;
 pub mod clock;
 pub mod consts;
 pub mod cooldown;
