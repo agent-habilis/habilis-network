@@ -15,6 +15,7 @@ pub mod consts;
 pub mod cooldown;
 pub mod jitter;
 pub mod js_int;
+pub mod js_number;
 #[cfg(feature = "async-io")]
 pub mod line_read;
 pub mod log_config;

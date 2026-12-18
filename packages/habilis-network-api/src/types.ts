@@ -139,11 +139,16 @@ export interface StateDoc {
    * persistent member key that signs the proof of a session. Each member writes only its own slice,
    * and every member reads every slice.
    *
-   * The engine writes no integer above 2^53 - 1 into JSON, and a document with one is refused (an `error` event).
-   * An app keeps its own integers below that bound too: `JSON.parse` would round a larger one.
+   * The values are the apps': the engine refuses an integer above 2^53 - 1 in one (at a write and at ingest), because
+   * `JSON.parse` would round it. A float of any size is fine.
    */
   readonly value: Record<string, Record<string, unknown>>
-  /** Apply an RFC 7386 merge patch: set present keys, delete null keys, leave the rest. */
+  /**
+   * Apply an RFC 7386 merge patch: set present keys, delete null keys, leave the rest.
+   *
+   * The promise rejects, and nothing is sent, when the patch holds an integer of 2^53 or more (written as an integer
+   * token, which the engine refuses), a NaN or an infinity (written as `null`, a deletion), or a BigInt.
+   */
   merge(patch: Record<string, unknown>): Promise<void>
   changes(signal?: AbortSignal): AsyncIterable<Record<string, Record<string, unknown>>>
 }
