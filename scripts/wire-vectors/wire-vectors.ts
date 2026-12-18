@@ -3,6 +3,8 @@
 // `wire-vectors/`, and the crate's `wire_vectors.rs` tables hold one row for each. Two rules are checked here:
 //   G1  A pull request that MODIFIES or DELETES a fixture adds a line to WIRE-CHANGES.md that names it. A new
 //       fixture needs no line.
+//   G3  Every wire constant, label and postcard call of a crate that has fixtures is named by a table or by a line of `not-wire.txt`
+//       (constants.ts).
 //   G4  Every fixture is named by a `wire_vectors.rs` table of its crate (any module under src/), and every fixture a table names exists.
 // `wire-vectors.test.ts` plants a case of each kind.
 
@@ -10,6 +12,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { checkConstants } from "./constants.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const VECTORS = /^crates\/[^/]+\/wire-vectors\/[^/]+$/;
@@ -119,4 +123,11 @@ function checkChanges(): number {
   return missing.length;
 }
 
-if (import.meta.main) process.exit(checkTables() + checkChanges() > 0 ? 1 : 0);
+// G3: a wire constant, a label or a postcard call that no table names and no line of not-wire.txt allows.
+function checkWireConstants(): number {
+  const problems = checkConstants(ROOT);
+  for (const { crate, problem } of problems) console.log(`wire-vectors: crates/${crate}: ${problem}`);
+  return problems.length;
+}
+
+if (import.meta.main) process.exit(checkTables() + checkChanges() + checkWireConstants() > 0 ? 1 : 0);
