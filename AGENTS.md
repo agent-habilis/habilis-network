@@ -486,6 +486,7 @@ A newtype is a struct with one field that gives a primitive a domain meaning. Th
 - A struct row destructures every field, so a new field fails to compile until its vector has it.
 - A registry enum that crosses the wire has a test fn with a full match from each variant to its fixture, so a new variant fails to compile until it has one.
 - There is no bless switch. A failing row prints the bytes it got, and the author pastes them in.
+- No `.json` fixture holds an integer above 2^53 - 1 (the largest integer that a JavaScript reader holds exactly), unless its name says that it is refused: `above-bound` or `refused` in the name. `scripts/wire-vectors/` fails CI otherwise.
 - A pull request that edits or deletes a fixture adds a line to `WIRE-CHANGES.md` naming the file and saying why. `scripts/wire-vectors/` fails CI otherwise. A new fixture needs no line.
 
 ### Where a bare primitive stays

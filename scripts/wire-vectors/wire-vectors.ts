@@ -3,6 +3,8 @@
 // `wire-vectors/`, and the crate's `wire_vectors.rs` tables hold one row for each. Two rules are checked here:
 //   G1  A pull request that MODIFIES or DELETES a fixture adds a line to WIRE-CHANGES.md that names it. A new
 //       fixture needs no line.
+//   G2  No `.json` fixture holds an integer above 2^53 - 1 (Number.MAX_SAFE_INTEGER, in absolute value): a JavaScript reader would round it. A fixture
+//       whose name says that it is refused (`above-bound` or `refused` in the name) is the one place where such a number is pinned.
 //   G3  Every wire constant, label and postcard call of a crate that has fixtures is named by a table or by a line of `not-wire.txt`
 //       (constants.ts).
 //   G4  Every fixture is named by a `wire_vectors.rs` table of its crate (any module under src/), and every fixture a table names exists.
@@ -57,6 +59,57 @@ export function tableProblems(files: string[], source: string): { orphans: strin
     orphans: files.filter((file) => !named.has(file)).sort(),
     dead: [...named].filter((file) => !held.has(file)).sort(),
   };
+}
+
+const MAX_SAFE = 9007199254740991n;
+
+// The integer tokens of a JSON text that are above 2^53 - 1 in absolute value, as written. Strings are skipped (a hex hash is a string, not a number), and a
+// number with a fraction or an exponent is not an integer token.
+export function unsafeIntegers(text: string): string[] {
+  const found: string[] = [];
+  let at = 0;
+  while (at < text.length) {
+    const char = text[at] ?? "";
+    if (char === '"') {
+      at++;
+      while (at < text.length && text[at] !== '"') at += text[at] === "\\" ? 2 : 1;
+      at++;
+    } else if (char === "-" || (char >= "0" && char <= "9")) {
+      const start = at;
+      at++;
+      while (at < text.length && /[0-9.eE+-]/.test(text[at] ?? "")) at++;
+      const token = text.slice(start, at);
+      if (/^-?[0-9]+$/.test(token)) {
+        const magnitude = BigInt(token.replace("-", ""));
+        if (magnitude > MAX_SAFE) found.push(token);
+      }
+    } else {
+      at++;
+    }
+  }
+  return found;
+}
+
+// The fixtures that say in their name that they are refused: the one place where an unsafe integer is pinned.
+export function isRefusalFixture(file: string): boolean {
+  return /above-bound|refused/.test(file);
+}
+
+// G2: a `.json` fixture with an integer above the bound, that is not a refusal fixture.
+function checkSafeIntegers(): number {
+  let problems = 0;
+  const crates = readdirSync(path.join(ROOT, "crates"), { withFileTypes: true }).filter((entry) => entry.isDirectory());
+  for (const crate of crates) {
+    const dir = path.join(ROOT, "crates", crate.name, "wire-vectors");
+    if (!existsSync(dir)) continue;
+    for (const file of readdirSync(dir).filter((name) => name.endsWith(".json") && !isRefusalFixture(name))) {
+      for (const token of unsafeIntegers(readFileSync(path.join(dir, file), "utf8"))) {
+        console.log(`wire-vectors: crates/${crate.name}/wire-vectors/${file} holds the integer ${token}, above 2^53 - 1, which JavaScript cannot read exactly (G2). Name a refusal fixture \`-above-bound\` or \`-refused\`.`);
+        problems++;
+      }
+    }
+  }
+  return problems;
 }
 
 function git(args: string[]): string {
@@ -130,4 +183,4 @@ function checkWireConstants(): number {
   return problems.length;
 }
 
-if (import.meta.main) process.exit(checkTables() + checkChanges() + checkWireConstants() > 0 ? 1 : 0);
+if (import.meta.main) process.exit(checkTables() + checkChanges() + checkSafeIntegers() + checkWireConstants() > 0 ? 1 : 0);

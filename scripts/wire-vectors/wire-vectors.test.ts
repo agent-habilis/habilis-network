@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { addedLines, changedFixtures, tableProblems, unnamed } from "./wire-vectors.ts";
+import { addedLines, changedFixtures, isRefusalFixture, tableProblems, unnamed, unsafeIntegers } from "./wire-vectors.ts";
 
 const FIXTURE = "crates/habilis-network-iroh-multihop-transport/wire-vectors/cell-forward2.hex";
 
@@ -48,5 +48,30 @@ describe("G4: the table and the folder agree", () => {
 
   test("a folder and a table that agree have no problem", () => {
     expect(tableProblems(["cell-forward2.hex", "message-v18-left.json"], table)).toEqual({ orphans: [], dead: [] });
+  });
+});
+
+describe("G2: no integer above 2^53 - 1 in a fixture", () => {
+  test("the bound itself and a small number are safe, one above it is not", () => {
+    expect(unsafeIntegers('{"a":9007199254740991,"b":-9007199254740991,"c":3}')).toEqual([]);
+    expect(unsafeIntegers('{"a":9007199254740992}')).toEqual(["9007199254740992"]);
+    expect(unsafeIntegers('{"a":-9007199254740992}')).toEqual(["-9007199254740992"]);
+    expect(unsafeIntegers("[18446744073709551615, 340282366920938463463374607431768211455]")).toEqual([
+      "18446744073709551615",
+      "340282366920938463463374607431768211455",
+    ]);
+  });
+
+  test("a string is not a number, and a number with a fraction or an exponent is not an integer token", () => {
+    expect(unsafeIntegers('{"hash":"00000000000000000000000000000000000000000000000000000000000000ff","id":"9007199254740993"}')).toEqual([]);
+    expect(unsafeIntegers('{"a":1.5e300,"b":9007199254740993.0}')).toEqual([]);
+    expect(unsafeIntegers('{"quote":"a \\" 9007199254740993 \\"","n":9007199254740993}')).toEqual(["9007199254740993"]);
+  });
+
+  test("a fixture that says it is refused may hold one", () => {
+    expect(isRefusalFixture("link-vector-seq-above-bound.json")).toBe(true);
+    expect(isRefusalFixture("message-v18-timestamp-above-bound.json")).toBe(true);
+    expect(isRefusalFixture("digest-version-refused.json")).toBe(true);
+    expect(isRefusalFixture("message-v18-ping.json")).toBe(false);
   });
 });
