@@ -180,3 +180,23 @@ fn a_version_past_the_bound_is_refused_both_ways() {
         );
     }
 }
+
+/// A page count and a page index are JS numbers too: a value above the largest integer that one holds is a refusal of the wire, not a wrap on a
+/// 32-bit target.
+#[test]
+fn a_count_past_the_bound_is_refused() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let huge = MAX_SAFE_INTEGER + 1;
+    let root = format!(
+        r#"{{"root":"{}","total":{huge}}}"#,
+        ContentHash::of(b"root")
+    );
+    let root_parsed: Result<DigestRoot, _> = serde_json::from_str(&root);
+    assert!(root_parsed.is_err(), "a root of 2^53 pages does not parse");
+    let total_text = page_text_at(1).replacen(r#""total":1"#, &format!(r#""total":{huge}"#), 1);
+    let total_parsed: Result<DigestPage, _> = serde_json::from_str(&total_text);
+    assert!(total_parsed.is_err(), "a page of 2^53 total does not parse");
+    let index_text = page_text_at(1).replacen(r#""index":0"#, &format!(r#""index":{huge}"#), 1);
+    let index_parsed: Result<DigestPage, _> = serde_json::from_str(&index_text);
+    assert!(index_parsed.is_err(), "a page at index 2^53 does not parse");
+}

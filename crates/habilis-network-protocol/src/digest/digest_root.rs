@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::DigestError;
-use crate::ContentHash;
+use crate::{ContentHash, js_int};
 
 /// The root of a store's digest: the hash of every entry, and the number of pages, at least one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +53,7 @@ impl DigestRoot {
 #[serde(deny_unknown_fields)]
 struct RootWire {
     root: String,
+    #[serde(with = "js_int::bounded_usize")]
     total: usize,
 }
 

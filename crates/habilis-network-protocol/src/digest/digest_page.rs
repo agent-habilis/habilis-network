@@ -155,7 +155,9 @@ impl DigestPage {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageWire {
+    #[serde(with = "js_int::bounded_usize")]
     index: usize,
+    #[serde(with = "js_int::bounded_usize")]
     total: usize,
     first_key: String,
     end_key: Option<String>,

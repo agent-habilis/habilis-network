@@ -4,10 +4,11 @@
 //! below [`MAX_SAFE_INTEGER`]. A counter stops or saturates at the bound, never at the end of its Rust type. A hash that names something is masked to
 //! the bound. A reader refuses a value above it. Honest values below the bound keep the same bytes.
 //!
-//! The `serde` helpers [`bounded_u64`] and [`bounded_i64`] go on a field with `#[serde(with = "...")]`.
+//! The `serde` helpers [`bounded_u64`], [`bounded_usize`] and [`bounded_i64`] go on a field with `#[serde(with = "...")]`.
 
 pub mod bounded_i64;
 pub mod bounded_u64;
+pub mod bounded_usize;
 
 /// The largest integer that a `JavaScript` number holds exactly: 2^53 - 1, `Number.MAX_SAFE_INTEGER`.
 ///
