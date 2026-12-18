@@ -5,6 +5,8 @@ use crate::protocol::crypto::TicketSecret;
 
 use crate::blob::ContentId;
 
+use super::blob_ledger::Spooled;
+
 /// One spooled blob: the metadata the fetch path needs, plus the spool path to
 /// stream from. No bytes are held.
 #[derive(Debug, Clone)]
@@ -31,4 +33,18 @@ pub(crate) struct BlobEntry {
     /// Monotonic order of the last registration or claim, for oldest-first
     /// eviction under disk pressure.
     pub(super) seq: u64,
+}
+
+impl Spooled for BlobEntry {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
+    }
 }
