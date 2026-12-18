@@ -387,6 +387,18 @@ fn a_frame_that_loses_spends_nothing_and_only_a_new_key_meets_the_cap() {
             "a frame that loses was full or spent a token"
         );
     }
+    if judged == (Judged::Take { is_new: true }) && live && (holds_key || authors < cap) {
+        assert!(
+            admit == (Admit::Take { token: true }),
+            "a live new write with room did not take a token"
+        );
+    }
+    if !holds_key && authors >= cap && matches!(judged, Judged::Take { .. }) {
+        assert!(
+            admit == Admit::Full,
+            "a new key at the cap was not refused as full"
+        );
+    }
     kani::cover!(admit == Admit::Full, "a new key at the cap");
     kani::cover!(admit == (Admit::Take { token: true }), "a live new write");
     kani::cover!(
