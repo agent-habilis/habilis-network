@@ -5,6 +5,8 @@ use crate::protocol::{AuthorKey, Nickname};
 
 use serde::Serialize;
 
+use crate::protocol::js_int;
+
 /// Live peer roster: every known peer (active + quiet) sorted
 /// most-recently-seen first, plus `count == peers.len() + 1` (the
 /// `+1` is self — same definition as the statusline `peer_count`).
@@ -26,6 +28,7 @@ pub struct RosterSnapshot {
     /// The members of the roster.
     pub peers: Vec<RosterEntry>,
     /// How many members there are.
+    #[serde(serialize_with = "js_int::saturating_usize::serialize")]
     pub count: usize,
     /// The member key of this node on this mesh, or `None` where there is no file to keep a key in.
     pub own_member: Option<AuthorKey>,
@@ -78,5 +81,49 @@ impl RosterSnapshot {
             .collect();
         shared.sort_by_key(|nickname| nickname.as_str());
         shared.into_iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::RosterSnapshot;
+    use crate::daemon::state::{Reach, RosterEntry};
+    use crate::protocol::js_int::MAX_SAFE_INTEGER;
+    use crate::protocol::{AuthorKey, Nickname};
+    use crate::transport::Lane;
+
+    /// The count and the age of a member go to `JavaScript` as plain numbers: above the largest exact integer they read as it.
+    #[test]
+    fn a_count_and_an_age_above_the_largest_javascript_integer_serialize_as_the_bound() {
+        let entry = RosterEntry {
+            key: AuthorKey::from([1; 32]),
+            nickname: Nickname::try_new("bob").expect("a nickname"),
+            member: None,
+            last_seen_secs_ago: Some(u64::MAX),
+            quiet: false,
+            reach: Reach::Direct,
+            transport: Lane::Unicast,
+        };
+        let snapshot = RosterSnapshot {
+            peers: vec![entry],
+            count: usize::MAX,
+            own_member: None,
+            live: Vec::new(),
+        };
+
+        let json = serde_json::to_value(&snapshot).expect("a roster serializes");
+
+        assert_eq!(
+            json["count"],
+            json!(MAX_SAFE_INTEGER),
+            "the count saturates at the bound"
+        );
+        assert_eq!(
+            json["peers"][0]["last_seen_secs_ago"],
+            json!(MAX_SAFE_INTEGER),
+            "the age saturates at the bound"
+        );
     }
 }

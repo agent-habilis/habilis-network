@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use crate::protocol::js_int;
+
 /// One author whose new version is not whole yet: the slice names a value, and the chunks of the value are on their
 /// way. A reader keeps seeing the last complete version of the author, and none if the pointer is its first version.
 /// Serialized directly into the `syncing` list of the state reads.
@@ -24,8 +26,10 @@ pub struct Syncing {
     /// The root of the chunked value: the hex of the hash that the chunks hash to.
     pub root: String,
     /// The chunks that this node holds of the value. A fetch keeps none until it has all, so this is 0.
+    #[serde(serialize_with = "js_int::saturating_usize::serialize")]
     pub have: usize,
     /// The chunks that the value has.
+    #[serde(serialize_with = "js_int::saturating_usize::serialize")]
     pub of: usize,
     /// Why this node refused the bytes of the value, when it did. The pointer still waits, and a reader keeps seeing
     /// the last complete version. It is absent while the chunks are only on their way.
@@ -60,6 +64,7 @@ mod tests {
     use crate::chunk_fetch::fixtures;
     use crate::protocol::Channel;
     use crate::protocol::identity::Identity;
+    use crate::protocol::js_int::MAX_SAFE_INTEGER;
     use crate::testing;
 
     /// A pointer to a value of `chunks` chunks, with no chunk behind it.
@@ -129,6 +134,25 @@ mod tests {
             state.raw_view(Channel::State).get(&hex),
             Some(&pointer.to_value()),
             "the raw view must show the slice as signed, with its pointer"
+        );
+    }
+
+    /// The chunk counts go to `JavaScript` as plain numbers: above the largest exact integer they read as that integer.
+    #[test]
+    fn the_chunk_counts_above_the_largest_javascript_integer_serialize_as_the_bound() {
+        let syncing = Syncing::new("aa".repeat(32), "bb".repeat(32), usize::MAX, usize::MAX);
+
+        let json = serde_json::to_value(&syncing).expect("a syncing value serializes");
+
+        assert_eq!(
+            json["have"],
+            serde_json::json!(MAX_SAFE_INTEGER),
+            "have saturates at the bound"
+        );
+        assert_eq!(
+            json["of"],
+            serde_json::json!(MAX_SAFE_INTEGER),
+            "of saturates at the bound"
         );
     }
 }
