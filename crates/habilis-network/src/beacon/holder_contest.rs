@@ -246,7 +246,7 @@ mod tests {
     /// After the two holders have yielded, nobody holds the rendezvous and both start clean: the
     /// higher id yields at once, the lower id claims again `CLAIMS_BEFORE_YIELD` times against a relay that
     /// still serves the higher id's claim and then yields too, and each holder is at the start state, so
-    /// the first member that reads the rendezvous free claims it with no memory of the contest.
+    /// a holder that reads the beacon gone for UNKNOWN_BEFORE_CLAIM answers claims it, with no memory of the contest.
     #[test]
     fn after_both_holders_yield_each_starts_clean_and_the_contest_has_no_memory() {
         let (low, high) = (1_u8, 2_u8);
@@ -279,6 +279,11 @@ mod tests {
                     "a holder that yielded starts with no memory of the contest"
                 );
             }
+            assert_eq!(
+                state.on_answer(own, WhoAnswer::Unknown(Cause::NoFrame)),
+                ContestAction::ClaimAgain,
+                "the next answer that reads the beacon gone makes the holder claim it"
+            );
         }
     }
 
