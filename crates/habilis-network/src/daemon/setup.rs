@@ -1498,6 +1498,16 @@ pub(crate) fn default_chunks_path(base: &Path, mesh: &MeshId, author: &Nickname)
     util::mesh_runtime_dir(base, mesh.as_str()).join(format!("{author}.chunks"))
 }
 
+/// The folders of a node whose files a peer fetches, which the run keeps fresh: its chunk folder, and its blob spool
+/// `<runtime base>/<mesh folder>/<nickname>.blobs`, where the CLI spools the files that its tickets name.
+#[cfg(feature = "host")]
+pub(crate) fn fetched_folders(base: &Path, mesh: &MeshId, author: &Nickname) -> [PathBuf; 2] {
+    use crate::util;
+    let blobs: PathBuf =
+        util::mesh_runtime_dir(base, mesh.as_str()).join(format!("{author}.blobs"));
+    [default_chunks_path(base, mesh, author), blobs]
+}
+
 /// The keys of this run, under the state path that [`keys_state_path`] gives. `mesh` is the mesh id and the
 /// nickname of this member.
 async fn run_keys_for(
@@ -2707,6 +2717,24 @@ mod tests {
     /// A restarted member keeps its identity: the same state file gives the same key, and a
     /// missing file gives a new one.
     #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_fetched_folders_of_a_node_are_its_chunk_folder_and_its_blob_spool() {
+        use crate::protocol::MeshId;
+        use crate::util;
+        let base = Path::new("/base");
+        let mesh = MeshId::from("mesh");
+        let author = Nickname::from("nick");
+        let folder = util::mesh_runtime_dir(base, mesh.as_str());
+
+        let fetched: Vec<PathBuf> = super::fetched_folders(base, &mesh, &author).into();
+
+        assert_eq!(
+            fetched,
+            vec![folder.join("nick.chunks"), folder.join("nick.blobs")],
+            "a peer fetches the files of both folders, so the cleaner must not take them"
+        );
+    }
+
     #[test]
     fn a_restart_keeps_its_identity() {
         let dir = TempDir::new("habilis-identity");

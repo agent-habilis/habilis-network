@@ -58,7 +58,7 @@ pub(crate) async fn tick_state_refresh(
 ) {
     state.write_peer_count();
     #[cfg(feature = "host")]
-    state.keep_fresh.refresh();
+    state.keep_fresh.refresh(Instant::now());
     let roster_len = state.peers.len();
     let link_len = state.linked_endpoints.len();
 
@@ -502,7 +502,7 @@ mod tests {
                 .expect("bind a local endpoint");
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let mut state = testing::fresh_state();
-            state.keep_fresh = KeepFresh::new(None, None, Some(&state_path), None);
+            state.keep_fresh = KeepFresh::new(None, None, Some(&state_path), Vec::new());
 
             super::tick_state_refresh(&mut state, &endpoint, &gossip).await;
 

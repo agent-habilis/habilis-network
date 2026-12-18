@@ -3,12 +3,18 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, futimens, utimensat};
 use rustix::io::Errno;
 
 use super::daemon_lock::DaemonLock;
 use super::key_lock::KeyLock;
+use crate::util::clock::Instant;
+
+/// How often a refresh walks the folders whose files a peer fetches. A walk touches each file of the folders, up to
+/// some 16 thousand, and the cleaner takes a file only after 3 days, so once an hour is enough.
+const FOLDER_WALK_EVERY: Duration = Duration::from_hours(1);
 
 /// The files that a live run keeps fresh on each state refresh. A cleaner of the temp folder deletes a file whose
 /// times are all old: the macOS `tmp_cleaner` takes a regular file whose access, change and modification times are
@@ -24,20 +30,22 @@ pub(crate) struct KeepFresh {
     key_lock: Option<Arc<KeyLock>>,
     /// The member key, the run counter and the lock of the counter: a restart reads them to keep its identity.
     state_paths: Vec<PathBuf>,
-    /// The chunk folder: a peer fetches the chunks of a held value from its files. A folder in it that is
-    /// empty can go, because a write makes its folder again.
-    chunks: Option<PathBuf>,
+    /// The folders whose files a peer fetches: the chunk folder (the chunks of a held value) and the blob spool
+    /// (the files that a ticket names). A folder in them that is empty can go, because a write makes its folder again.
+    fetched_folders: Vec<PathBuf>,
+    /// When a refresh walked the fetched folders last. `None` before the first walk.
+    last_walk: Option<Instant>,
 }
 
 impl KeepFresh {
     /// The files of a run: its locks, the files of the member key under `state` (the path that the keys live
-    /// under), and its chunk folder.
+    /// under), and the folders whose files a peer fetches.
     pub(crate) fn new(
         daemon_lock: Option<DaemonLock>,
         // shared with the keys of the run, which hold the same lock
         key_lock: Option<Arc<KeyLock>>,
         state: Option<&Path>,
-        chunks: Option<PathBuf>,
+        fetched_folders: Vec<PathBuf>,
     ) -> Self {
         let state_paths: Vec<PathBuf> = state.map_or_else(Vec::new, |state| {
             ["key", "run", "run.lock"]
@@ -49,12 +57,14 @@ impl KeepFresh {
             daemon_lock,
             key_lock,
             state_paths,
-            chunks,
+            fetched_folders,
+            last_walk: None,
         }
     }
 
-    /// Sets the access time of each file to now. A file that is gone stays gone: it is not made here.
-    pub(crate) fn refresh(&self) {
+    /// Sets the access time of each file to now, and of each file in the fetched folders when the last walk is
+    /// [`FOLDER_WALK_EVERY`] old. A file that is gone stays gone: it is not made here.
+    pub(crate) fn refresh(&mut self, now: Instant) {
         let daemon_lock: Option<&File> = self.daemon_lock.as_ref().map(DaemonLock::file);
         let key_lock: Option<&File> = self.key_lock.as_deref().map(KeyLock::file);
         let held_locks = [daemon_lock, key_lock].into_iter().flatten();
@@ -64,8 +74,14 @@ impl KeepFresh {
         for path in &self.state_paths {
             touch_access(path);
         }
-        if let Some(chunks) = self.chunks.as_deref() {
-            touch_files_under(chunks);
+        let walk_due = self
+            .last_walk
+            .is_none_or(|last| now.saturating_duration_since(last) >= FOLDER_WALK_EVERY);
+        if walk_due {
+            for folder in &self.fetched_folders {
+                touch_files_under(folder);
+            }
+            self.last_walk = Some(now);
         }
     }
 }
@@ -134,6 +150,7 @@ mod tests {
     use super::KeepFresh;
     use crate::daemon::daemon_lock::DaemonLock;
     use crate::daemon::key_lock::KeyLock;
+    use crate::util::clock::Instant;
 
     /// Older than the 3 days after which the cleaner deletes a file.
     const OLD: Duration = Duration::from_hours(96);
@@ -222,19 +239,19 @@ mod tests {
         for path in &kept[2..] {
             fs::write(path, b"x").expect("a kept file");
         }
-        let fresh = KeepFresh::new(
+        let mut fresh = KeepFresh::new(
             Some(DaemonLock::new(locked_file(&daemon_lock))),
             // shared as the run shares it with its keys
             Some(Arc::new(KeyLock::new(locked_file(&key_lock)))),
             Some(&state),
-            Some(chunks),
+            vec![chunks],
         );
         for path in &kept {
             backdate(path);
         }
         let modified: Vec<SystemTime> = kept.iter().map(|path| modified_of(path)).collect();
 
-        fresh.refresh();
+        fresh.refresh(Instant::now());
 
         let with_times = kept.iter().zip(modified);
         for (path, before) in with_times {
@@ -260,9 +277,9 @@ mod tests {
         let dir = TempDir::new("gone");
         let state = dir.path().join("nick.state.json");
         let chunks = dir.path().join("nick.chunks");
-        let fresh = KeepFresh::new(None, None, Some(&state), Some(chunks));
+        let mut fresh = KeepFresh::new(None, None, Some(&state), vec![chunks]);
 
-        fresh.refresh();
+        fresh.refresh(Instant::now());
 
         let entries = fs::read_dir(dir.path()).expect("the folder");
         let left: Vec<PathBuf> = entries
@@ -284,15 +301,53 @@ mod tests {
         unix_fs::symlink(&target, state.with_extension("key")).expect("a link at the key");
         unix_fs::symlink(&outside, chunks.join("chunks")).expect("a link in the chunk folder");
         backdate(&target);
-        let fresh = KeepFresh::new(None, None, Some(&state), Some(chunks));
+        let mut fresh = KeepFresh::new(None, None, Some(&state), vec![chunks]);
 
-        fresh.refresh();
+        fresh.refresh(Instant::now());
 
         let accessed = times_of(&target).accessed().expect("an access time");
         assert!(
             age(accessed) > Duration::from_hours(72),
             "a refresh went through a link and moved the access time of {}",
             target.display()
+        );
+    }
+
+    #[test]
+    fn a_refresh_walks_the_fetched_folders_once_an_hour_and_the_member_key_at_each_tick() {
+        let dir = TempDir::new("hour");
+        let state = dir.path().join("nick.state.json");
+        let key = state.with_extension("key");
+        let blobs = dir.path().join("nick.blobs");
+        let spooled = blobs.join("0");
+        fs::create_dir_all(&blobs).expect("a blob spool");
+        fs::write(&key, b"x").expect("a member key");
+        fs::write(&spooled, b"x").expect("a spooled blob");
+        let mut fresh = KeepFresh::new(None, None, Some(&state), vec![blobs]);
+        let start = Instant::now();
+        fresh.refresh(start);
+        backdate(&key);
+        backdate(&spooled);
+
+        fresh.refresh(start + Duration::from_mins(59));
+
+        let key_age = age(times_of(&key).accessed().expect("an access time"));
+        let blob_age = age(times_of(&spooled).accessed().expect("an access time"));
+        assert!(
+            key_age < Duration::from_mins(1),
+            "each tick refreshes the member key, which is {key_age:?} old"
+        );
+        assert!(
+            blob_age > Duration::from_hours(72),
+            "a walk 59 min after the last one touched the spool: up to 16k files each 10 s"
+        );
+
+        fresh.refresh(start + Duration::from_hours(1));
+
+        let walked_age = age(times_of(&spooled).accessed().expect("an access time"));
+        assert!(
+            walked_age < Duration::from_mins(1),
+            "the walk an hour after the last one left the spooled blob {walked_age:?} old"
         );
     }
 }

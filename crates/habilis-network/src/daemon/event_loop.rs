@@ -551,22 +551,22 @@ fn owned_files(
 }
 
 /// The files of this run that the state refresh keeps fresh: the daemon lock, the files of the member key, and the
-/// chunk folder.
+/// folders whose files a peer fetches.
 #[cfg(feature = "host")]
 fn keep_fresh(
     daemon_lock: Option<DaemonLock>,
     mesh: &MeshSpec,
     runtime: &RuntimeConfig,
 ) -> KeepFresh {
-    let chunks: Option<path::PathBuf> = runtime
-        .runtime_base
-        .as_deref()
-        .map(|base| setup::default_chunks_path(base, &mesh.mesh, &mesh.author));
+    let fetched_folders: Vec<path::PathBuf> = match runtime.runtime_base.as_deref() {
+        Some(base) => setup::fetched_folders(base, &mesh.mesh, &mesh.author).into(),
+        None => Vec::new(),
+    };
     KeepFresh::new(
         daemon_lock,
         mesh.keys.key_lock.clone(),
         mesh.keys.keys_state.as_deref(),
-        chunks,
+        fetched_folders,
     )
 }
 
