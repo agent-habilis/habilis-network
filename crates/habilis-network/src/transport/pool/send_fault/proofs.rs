@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use crate::transport::pool::committed::Committed;
 use crate::transport::pool::send_fault::{AfterCause, BeforeCommit, SendCause, SendFault};
 use crate::transport::send::SendVerdict;
 
@@ -32,7 +31,10 @@ fn a_fault_is_committed_exactly_when_the_send_was() {
         } else {
             AfterCause::TimedOut(span)
         };
-        Committed::new(()).fault(cause)
+        match cause {
+            AfterCause::Lost(why) => SendFault::LostAfterCommit(why),
+            AfterCause::TimedOut(after) => SendFault::TimedOutAfterCommit(after),
+        }
     } else {
         let cause = match kind {
             0 => SendCause::Lost(String::new()),
