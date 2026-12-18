@@ -117,7 +117,7 @@ pub(crate) fn observe(
             }
         }
     }
-    if update.joined_new() {
+    if update.enters_roster() {
         backfill::owe(state, key, Instant::now());
         // A key that enters the roster under a nickname whose dial hint was made by a key that is
         // not live (quiet, lapsed or pruned) does not inherit the hint: a directed send would
@@ -157,7 +157,7 @@ pub(crate) fn observe(
     // reliably surfaces a `joined` here. The real `Presence::Joined` keeps its own emit in
     // `handle_presence`; skipping it here avoids a double.
     //
-    // Surfacing is gated on `surfaceable` + `surfaced`, NOT on `joined_new`: `joined_new` (the
+    // Surfacing is gated on `surfaceable` + `surfaced`, NOT on `enters_roster`: `enters_roster` (the
     // roster concept) is consumed by the *first* received message even when it is non-surfaceable
     // pre-join backlog, so keying off it would swallow the legitimate arrival of a still-present
     // peer whose first fresh message lands after some old relayed one. `surfaced` keeps this
@@ -3319,7 +3319,7 @@ mod churn_red {
         let joined = joined.sign(&new_run);
         let update = membership_update::compute_for(&joined, &state);
         assert!(
-            !update.stale() && update.joined_new(),
+            !update.stale() && update.enters_roster(),
             "the first frame of a new key in the second of the old goodbye is stale: {update:?}"
         );
     }

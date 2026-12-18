@@ -663,7 +663,7 @@ pub(crate) async fn ingest_from(
         flush_pending(state, context, "inbound traffic resumed").await;
     }
     let surfaceable = observed.surfaceable;
-    if observed.update.joined_new() {
+    if observed.update.enters_roster() {
         greet_new_peer(&verified, state, context).await;
     }
 
@@ -1106,7 +1106,7 @@ async fn roster_gate(
             context.sink.emit(NodeEvent::Error(line));
         }
         let observed = lifecycle::observe(verified, state, context);
-        if observed.update.joined_new() {
+        if observed.update.enters_roster() {
             promote_pending(verified.key(), Instant::now(), state, app, context);
         }
         // The check before `observe` is pure. A quiet peer whose clock stepped back returns when `observe` completes

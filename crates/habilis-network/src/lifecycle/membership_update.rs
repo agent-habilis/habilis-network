@@ -46,7 +46,7 @@ impl MembershipUpdate {
 
     /// The message puts its sender in the roster as a newcomer or as a peer that is back: both are
     /// greeted, owed the backfill and shown our `PeerInfo`.
-    pub(crate) fn joined_new(self) -> bool {
+    pub(crate) fn enters_roster(self) -> bool {
         matches!(self, Self::Returned | Self::JoinedNew)
     }
 }
@@ -466,7 +466,7 @@ fn drop_stamps(key: AuthorKey, state: &mut EventLoopState) {
 pub(crate) fn leaves_sender_in_roster(message: &Verified, state: &EventLoopState) -> bool {
     let proves = FreshnessBounds::current().proves_presence(&message.kind, message.timestamp);
     let update = compute_for_proving(proves, message, state);
-    !update.stale() && (update.joined_new() || state.peers.contains(&message.key()))
+    !update.stale() && (update.enters_roster() || state.peers.contains(&message.key()))
 }
 
 /// Apply a membership update to the mutable state. Mirror of the
@@ -479,7 +479,7 @@ pub(crate) fn apply(update: MembershipUpdate, key: AuthorKey, state: &mut EventL
         // it as a peer that outlived the quiet TTL.
         state.quiet_since.end(&key);
     }
-    if update.joined_new() {
+    if update.enters_roster() {
         state.peers.insert(key);
         state.promote_stored_proof(key);
         state.apply_pending_seal_key(key, Instant::now());
@@ -487,7 +487,7 @@ pub(crate) fn apply(update: MembershipUpdate, key: AuthorKey, state: &mut EventL
         tracing::debug!(
             key = %key,
             returned = update.returned(),
-            joined_new = update.joined_new(),
+            enters_roster = update.enters_roster(),
             peers = state.peers.len(),
             "roster changed"
         );
@@ -526,7 +526,7 @@ mod tests {
             &state,
         );
         assert!(
-            update.joined_new(),
+            update.enters_roster(),
             "a first message from a new author is joined_new"
         );
         assert!(
@@ -546,7 +546,7 @@ mod tests {
             UnixSecs::from(0),
             &state,
         );
-        assert!(!update.joined_new(), "a known author is not joined_new");
+        assert!(!update.enters_roster(), "a known author is not joined_new");
         assert!(!update.returned(), "a known author is not a return");
     }
 
@@ -562,7 +562,10 @@ mod tests {
             UnixSecs::from(0),
             &state,
         );
-        assert!(!update.joined_new(), "a left message is never joined_new");
+        assert!(
+            !update.enters_roster(),
+            "a left message is never joined_new"
+        );
     }
 
     #[test]
@@ -581,7 +584,7 @@ mod tests {
             "a message from a quiet peer marks it returned"
         );
         assert!(
-            update.joined_new(),
+            update.enters_roster(),
             "a message from a quiet peer is joined_new too"
         ); // not in peers yet
     }
@@ -600,7 +603,7 @@ mod tests {
             &state,
         );
         assert!(
-            update.joined_new(),
+            update.enters_roster(),
             "an alive frame from an unknown author is joined_new"
         );
     }
@@ -726,7 +729,7 @@ mod tests {
             );
             let copy = compute(&kind, test_key(who.as_str()), before, &state);
             assert!(
-                copy.stale() && !copy.returned() && !copy.joined_new(),
+                copy.stale() && !copy.returned() && !copy.enters_roster(),
                 "{kind:?} sent before the silence"
             );
         }
@@ -771,11 +774,11 @@ mod tests {
         let kind = MessageKind::PeerInfo;
         let stale_copy = compute(&kind, test_key(who.as_str()), old, &state);
         assert!(
-            !stale_copy.joined_new(),
+            !stale_copy.enters_roster(),
             "{kind:?} stamped 2 h ago made an arrival"
         );
         let fresh = compute(&kind, test_key(who.as_str()), UnixSecs::now(), &state);
-        assert!(fresh.joined_new(), "{kind:?} stamped now is an arrival");
+        assert!(fresh.enters_roster(), "{kind:?} stamped now is an arrival");
     }
 
     /// The clocks of two nodes differ, and the difference changes nothing: a replay is stale and a
@@ -959,7 +962,7 @@ mod tests {
                 &state,
             );
             assert!(
-                !far.joined_new(),
+                !far.enters_roster(),
                 "{kind:?} stamped 2 h ahead made an arrival"
             );
             let near = compute(
@@ -969,7 +972,7 @@ mod tests {
                 &state,
             );
             assert!(
-                near.joined_new(),
+                near.enters_roster(),
                 "{kind:?} stamped 50 min ahead is the clock of an honest peer"
             );
         }
@@ -1138,7 +1141,7 @@ mod tests {
         for (kind, stamp, frame) in frames {
             let update = compute_for(&frame, &state);
             assert!(
-                update.stale() && !update.joined_new(),
+                update.stale() && !update.enters_roster(),
                 "{kind:?} stamped {stamp} of a key that said goodbye"
             );
         }
@@ -1159,7 +1162,7 @@ mod tests {
         joined.timestamp = at;
         let update = compute_for(&joined.sign(&Identity::generate()), &state);
         assert!(
-            !update.stale() && update.joined_new(),
+            !update.stale() && update.enters_roster(),
             "a new key in the second of an old goodbye is an arrival: {update:?}"
         );
     }
@@ -1199,14 +1202,14 @@ mod tests {
         let replay = Message::new_joined(&mesh, &who).sign(&leaver);
         let update = compute_for(&replay, &state);
         assert!(
-            update.stale() && !update.joined_new(),
+            update.stale() && !update.enters_roster(),
             "a replay of the leaver"
         );
 
         let newcomer = Message::new_joined(&mesh, &who).sign(&Identity::generate());
         let arrival = compute_for(&newcomer, &state);
         assert!(
-            !arrival.stale() && arrival.joined_new(),
+            !arrival.stale() && arrival.enters_roster(),
             "another key takes the nickname"
         );
     }

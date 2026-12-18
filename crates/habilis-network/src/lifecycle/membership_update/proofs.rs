@@ -83,7 +83,7 @@ fn an_update_is_one_of_four_and_a_return_is_greeted_like_a_newcomer() {
     };
 
     assert!(
-        !(update.stale() && (update.returned() || update.joined_new())),
+        !(update.stale() && (update.returned() || update.enters_roster())),
         "a stale update changes no roster entry"
     );
     assert_eq!(
@@ -92,11 +92,11 @@ fn an_update_is_one_of_four_and_a_return_is_greeted_like_a_newcomer() {
         "only a return reads as returned"
     );
     assert!(
-        !update.returned() || update.joined_new(),
+        !update.returned() || update.enters_roster(),
         "a peer that is back is greeted like a newcomer"
     );
     assert_eq!(
-        update.joined_new(),
+        update.enters_roster(),
         matches!(
             update,
             MembershipUpdate::Returned | MembershipUpdate::JoinedNew

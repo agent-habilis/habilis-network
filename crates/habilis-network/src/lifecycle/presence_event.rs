@@ -296,7 +296,7 @@ pub(crate) async fn handle_presence(
         // with no endpoint binding reads "unreachable" forever). Throttled
         // by `joined_refloods_peerinfo`.
         let now = Instant::now();
-        if state.joined_refloods_peerinfo(update.joined_new(), now) {
+        if state.joined_refloods_peerinfo(update.enters_roster(), now) {
             gossip::broadcast_peer_info(state, context).await;
             state.last_sent_at = now;
         }
