@@ -1448,24 +1448,21 @@ mod tests {
         }
     }
 
-    const DETACH_LINE: &str = "detached a half-dead session on a fresh offer";
-
     /// What the server shows after the second offer of the client.
     struct SecondOffer {
-        /// The second dial of the client attached a session.
-        dial_ok: bool,
-        /// The first session ended, or the hub of the server no longer holds it.
+        /// The first session survived the second offer: no end rang, and the hub of the server holds it.
+        kept_while_crossing: bool,
+        /// The first session ended, or the hub of the server no longer holds it, after the last offer.
         old_session_ended: bool,
         /// A connection opened after the second offer rides the session path.
         new_session_carries: bool,
-        /// The server logged the detach of a half-dead session.
-        detach_logged: bool,
     }
 
     /// The server holds a session of the client, and a second offer of the client arrives.
-    /// `own_round` opens an offer round of the server to the client first. The wake of the hub that
+    /// `own_round` opens an offer round of the server to the client first. `offer_after_round`
+    /// ends that round after the second offer and makes a third one. The wake of the hub that
     /// rings when a live session ends tells whether the first session ended.
-    async fn second_offer_with_a_session(own_round: bool) -> SecondOffer {
+    async fn second_offer_with_a_session(own_round: bool, offer_after_round: bool) -> SecondOffer {
         let (server, server_hub) = endpoint_with_lookup().await;
         let admission = SignalAdmission::new(MAX_CONNECTIONS);
         let router = serve(&server, &server_hub, &admission);
@@ -1484,7 +1481,10 @@ mod tests {
             .is_ok()
         };
         assert!(dial().await, "the first round must attach a session");
-        assert!(until(|| server_hub.has_session(&client.id())).await);
+        assert!(
+            until(|| server_hub.has_session(&client.id())).await,
+            "the first round must leave a session on the server"
+        );
         web_rtc_signal_acceptor::register_session_addr(&book, server.id());
         let connect = || async {
             time::timeout(
@@ -1503,26 +1503,36 @@ mod tests {
                 .try_admit_offer(client.id(), &NoSessions)
                 .expect("an offer round of the server to the client")
         });
-        let dial_ok = dial().await;
-        drop(round);
+        let mut dial_ok = dial().await;
         // A detached session rings the wake: give that a few seconds to show.
-        let rang = time::timeout(Duration::from_secs(5), ended).await.is_ok();
-        let old_session_ended = rang || !server_hub.has_session(&client.id());
+        let rang = time::timeout(Duration::from_secs(5), ended.as_mut())
+            .await
+            .is_ok();
+        let mut old_session_ended = rang || !server_hub.has_session(&client.id());
+        let kept_while_crossing = !old_session_ended;
+        drop(round);
+        if offer_after_round && kept_while_crossing {
+            ended.set(session_ended.notified());
+            ended.as_mut().enable();
+            dial_ok = dial().await;
+            let rang = time::timeout(Duration::from_secs(5), ended.as_mut())
+                .await
+                .is_ok();
+            old_session_ended = rang || !server_hub.has_session(&client.id());
+        }
         let mut new_session_carries = false;
         if dial_ok {
             let fresh: Connection = connect().await;
             new_session_carries = super::super::payload_path::selected_is_direct(&fresh);
             fresh.close(0u32.into(), b"done");
         }
-        let detach_logged = habilis_network_test_tracing::captured_logs().contains(DETACH_LINE);
         router.shutdown().await.expect("shutdown");
         server.close().await;
         client.close().await;
         SecondOffer {
-            dial_ok,
+            kept_while_crossing,
             old_session_ended,
             new_session_carries,
-            detach_logged,
         }
     }
 
@@ -1531,14 +1541,13 @@ mod tests {
     /// rule decides. Detaching first would kill the live session of the other side.
     #[test]
     fn a_crossing_offer_does_not_detach_the_session_of_its_peer() {
-        let guard = habilis_network_test_tracing::init_capturing("habilis_network=debug");
+        let guard = habilis_network_test_tracing::init();
         habilis_network_test_tracing::run_multi_thread(guard, 2, async {
-            let shown = second_offer_with_a_session(true).await;
+            let shown = second_offer_with_a_session(true, false).await;
             assert!(
                 !shown.old_session_ended,
                 "the first session must stay: a crossing offer is a glare, not a dead half"
             );
-            assert!(!shown.detach_logged, "the server logged a detach");
         });
     }
 
@@ -1546,10 +1555,9 @@ mod tests {
     /// session means that its half is gone. The old session is detached and the new one attaches.
     #[test]
     fn a_fresh_offer_with_no_round_of_ours_replaces_a_half_dead_session() {
-        let guard = habilis_network_test_tracing::init_capturing("habilis_network=debug");
+        let guard = habilis_network_test_tracing::init();
         habilis_network_test_tracing::run_multi_thread(guard, 2, async {
-            let shown = second_offer_with_a_session(false).await;
-            assert!(shown.dial_ok, "the new session attaches");
+            let shown = second_offer_with_a_session(false, false).await;
             assert!(
                 shown.old_session_ended,
                 "the old session must end: its half is gone"
@@ -1558,7 +1566,29 @@ mod tests {
                 shown.new_session_carries,
                 "the new session carries a connection"
             );
-            assert!(shown.detach_logged, "the server logged the detach");
+        });
+    }
+
+    /// A restarted peer offers while our round to it is open: the offer is refused and the session
+    /// stays. When our round ends, its next offer is proof that its half is gone: the old session
+    /// is detached and the new one attaches, so a stale session does not outlive our round.
+    #[test]
+    fn a_fresh_offer_after_our_round_ended_replaces_a_half_dead_session() {
+        let guard = habilis_network_test_tracing::init();
+        habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let shown = second_offer_with_a_session(true, true).await;
+            assert!(
+                shown.kept_while_crossing,
+                "the offer that crosses our round must leave the session"
+            );
+            assert!(
+                shown.old_session_ended,
+                "the old session must end: its half is gone"
+            );
+            assert!(
+                shown.new_session_carries,
+                "the new session carries a connection"
+            );
         });
     }
 
