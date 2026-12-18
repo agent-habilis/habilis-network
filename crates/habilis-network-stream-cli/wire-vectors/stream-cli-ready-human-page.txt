@@ -1,0 +1,3 @@
+hash habilis-stream-fixture
+open https://example.org/read#habilis-stream-fixture
+* waiting for a reader
