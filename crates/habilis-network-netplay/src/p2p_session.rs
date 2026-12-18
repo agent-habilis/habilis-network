@@ -456,7 +456,9 @@ fn checksum_due(confirmed: Frame, published: Frame, every: i32) -> Option<Frame>
 /// What the live peers' input confirms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
-    /// No peer is live: everything simulated is confirmed.
+    /// No peer is live: everything simulated is confirmed. A peer that is gone yields no input, so the frames
+    /// simulated for it stand as they were guessed: no real input will ever contradict them, and nothing is left
+    /// to roll back to before the current frame.
     Everyone,
     /// Every live peer has input through this frame.
     Through(Frame),

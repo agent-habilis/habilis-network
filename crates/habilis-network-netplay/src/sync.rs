@@ -234,10 +234,10 @@ impl<T: Config> Sync<T> {
     fn adjust_simulation(&mut self, seek_to: Frame, requests: &mut Vec<Request<T>>) {
         let resume_at = self.current_frame;
         let Some(cell) = self.saved_states.by_frame(seek_to) else {
-            // Nothing to roll back to. Only reachable if `max_prediction` was
-            // exceeded without stalling, which `add_local_input` prevents.
+            // Nothing to roll back to. The gate (`may_simulate`) keeps every frame that can be mispredicted in the ring
+            // (`target_is_saved`), and a peer that is gone yields no input, so this is not reachable.
             debug_assert!(
-                false,
+                !target_is_saved(resume_at, seek_to, self.max_prediction + 2),
                 "rollback target {seek_to} is outside the saved window"
             );
             return;
@@ -285,6 +285,14 @@ fn frames_ahead(current: Frame, confirmed: Frame) -> usize {
 fn may_simulate(current: Frame, confirmed: Frame, max_prediction: usize) -> bool {
     let adds_one = usize::from(current > confirmed);
     frames_ahead(current, confirmed) + adds_one <= max_prediction
+}
+
+/// Whether the state of `seek_to` is still in a ring of `cells` saved states, when the next frame to simulate is `current`: a
+/// state is saved before its frame is simulated, so the ring holds the last `cells` frames up to the one before
+/// `current`, and a miss at a frame after `current` has no state to load either.
+fn target_is_saved(current: Frame, seek_to: Frame, cells: usize) -> bool {
+    let back = i64::from(current.get()) - i64::from(seek_to.get());
+    seek_to != Frame::NULL && back >= 0 && back < i64::try_from(cells).unwrap_or(i64::MAX)
 }
 
 /// The last confirmed frame after a confirmation through `reported`, when the next frame to simulate
