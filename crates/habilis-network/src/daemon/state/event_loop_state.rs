@@ -1988,6 +1988,18 @@ impl EventLoopState {
         addresses
     }
 
+    /// Whether `endpoint` is the address of a key that lapsed (quiet past the quiet TTL) and is
+    /// neither a peer nor quiet again: a peer that is gone for good, which no path dials.
+    pub(crate) fn lapsed_endpoint(&self, endpoint: EndpointId) -> bool {
+        self.clock_evidence.lapsed_quiet.iter().any(|key| {
+            !self.peers.contains(key)
+                && !self.quiet.contains(key)
+                && self
+                    .address_of(key)
+                    .is_some_and(|address| address.id == endpoint)
+        })
+    }
+
     /// The dial address of the member whose endpoint is `endpoint`, if the roster has one. It
     /// builds no list: the walk stops at the first row that names the endpoint.
     pub(crate) fn member_address_of(&self, endpoint: EndpointId) -> Option<EndpointAddr> {
