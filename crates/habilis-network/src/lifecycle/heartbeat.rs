@@ -259,18 +259,16 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
 /// A lapsed key keeps its dial hint for its return. The cost: a node with no link for more than the
 /// quiet TTL comes back only through the rendezvous.
 fn prune_known_endpoints(state: &mut EventLoopState) {
-    let used: HashSet<EndpointId> = state
-        .peers
-        .iter()
-        .chain(state.quiet.iter())
-        .filter_map(|key| state.address_of(key))
-        .map(|address| address.id)
-        .collect();
+    let quiet = state.quiet.iter();
+    let live_keys = state.peers.iter().chain(quiet);
+    let addresses = live_keys.filter_map(|key| state.address_of(key));
+    let used: HashSet<EndpointId> = addresses.map(|address| address.id).collect();
     let linked = &state.linked_endpoints;
+    let kept = |endpoint: &EndpointId| linked.contains(endpoint) || used.contains(endpoint);
     let unused = state
         .known_endpoints
         .iter()
-        .filter(|endpoint| !linked.contains(*endpoint) && !used.contains(*endpoint));
+        .filter(|endpoint| !kept(endpoint));
     let gone: Vec<EndpointId> = unused.copied().collect();
     for endpoint in gone {
         state.known_endpoints.remove(&endpoint);
