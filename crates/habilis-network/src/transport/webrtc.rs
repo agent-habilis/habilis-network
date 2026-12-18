@@ -1462,10 +1462,9 @@ mod tests {
         detach_logged: bool,
     }
 
-    /// The server holds a session of the client, with a connection of the client open on it, and a
-    /// second offer of the client arrives. `own_round` opens an offer round of the server to the
-    /// client first. The connection that rides the first session is the identity of that session:
-    /// it ends when the session ends.
+    /// The server holds a session of the client, and a second offer of the client arrives.
+    /// `own_round` opens an offer round of the server to the client first. The wake of the hub that
+    /// rings when a live session ends tells whether the first session ended.
     async fn second_offer_with_a_session(own_round: bool) -> SecondOffer {
         let (server, server_hub) = endpoint_with_lookup().await;
         let admission = SignalAdmission::new(MAX_CONNECTIONS);
