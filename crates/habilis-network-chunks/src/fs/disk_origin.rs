@@ -5,7 +5,7 @@ use std::io::{Read as _, SeekFrom};
 use std::iter::Enumerate;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::{fs, future, slice};
+use std::{fs, future, io, slice};
 
 use super::disk_store::store;
 use crate::ChunkError;
@@ -16,6 +16,41 @@ use crate::{
 };
 
 use std::time;
+
+/// The leaf row of what `reader` gives, read once, one chunk at a time.
+///
+/// A chunk shorter than [`CHUNK_BYTES`] ends the read: it is the end of the file when it was
+/// read. A file that grows after that point gives more bytes to a next read, and a chunk after a
+/// short one would break the row (`ChunkMapBuilder::push` refuses it). The caller compares the
+/// size of the row with the size the file was described with.
+fn leaf_map(reader: &mut impl io::Read) -> Result<ChunkMap, ChunkError> {
+    let mut builder = ChunkMapBuilder::new();
+    let mut buffer = vec![0u8; CHUNK_BYTES_USIZE];
+    loop {
+        let mut filled = 0usize;
+        // `read` may return short without being at EOF, and a short read
+        // treated as a chunk boundary would produce addresses nobody else
+        // computes. Fill the buffer before hashing.
+        while filled < buffer.len() {
+            let read = reader
+                .read(&mut buffer[filled..])
+                .map_err(store(|| "read a file for hashing"))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            break;
+        }
+        builder.push(&buffer[..filled]);
+        if filled < buffer.len() {
+            break;
+        }
+    }
+    Ok(builder.finish())
+}
+
 /// One file this origin serves, where it sits.
 #[derive(Debug, Clone)]
 struct Borrowed {
@@ -78,31 +113,7 @@ impl DiskOrigin {
         let path = path.as_ref().to_path_buf();
         let mut handle =
             fs::File::open(&path).map_err(store(|| format!("opening {}", path.display())))?;
-        let mut builder = ChunkMapBuilder::new();
-        let mut buffer = vec![0u8; CHUNK_BYTES_USIZE];
-        loop {
-            let mut filled = 0usize;
-            // `read` may return short without being at EOF, and a short read
-            // treated as a chunk boundary would produce addresses nobody else
-            // computes. Fill the buffer before hashing.
-            while filled < buffer.len() {
-                let read = handle
-                    .read(&mut buffer[filled..])
-                    .map_err(store(|| "read a file for hashing"))?;
-                if read == 0 {
-                    break;
-                }
-                filled += read;
-            }
-            if filled == 0 {
-                break;
-            }
-            builder.push(&buffer[..filled]);
-            if filled < buffer.len() {
-                break;
-            }
-        }
-        let map = builder.finish();
+        let map = leaf_map(&mut handle)?;
         if map.size() != file.size {
             return Err(ChunkError::Malformed(format!(
                 "{} is {} bytes but was described as {}; it changed while being read",
