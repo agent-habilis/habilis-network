@@ -104,4 +104,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "signal-envelope",
+        package: "habilis-network-iroh-webrtc-transport",
+        source: "crates/habilis-network-iroh-webrtc-transport/src/signal_envelope.rs",
+        test: "signal_envelope::fuzz::signal_envelope_holds_for_any_bytes",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];

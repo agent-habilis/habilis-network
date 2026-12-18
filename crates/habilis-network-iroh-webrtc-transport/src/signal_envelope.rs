@@ -114,3 +114,73 @@ impl SignalEnvelope {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fuzz {
+    use std::fs;
+    use std::path::Path;
+
+    use iroh_base::EndpointId;
+
+    use super::SignalEnvelope;
+
+    /// What the reader of a signal envelope must hold for any bytes: a text that parses is judged without a panic, the endpoint that it claims
+    /// (the sender writes it, so it is any text) parses or is refused and never panics, an endpoint that parses prints back to a text that
+    /// parses to the same endpoint, and the envelope writes and reads back to the same text.
+    fn check_signal_envelope(bytes: &[u8]) {
+        let read: Result<SignalEnvelope, serde_json::Error> = serde_json::from_slice(bytes);
+        let Ok(envelope) = read else {
+            return;
+        };
+        if let Ok(endpoint) = envelope.claimed_endpoint() {
+            let printed: Result<EndpointId, _> = endpoint.to_string().parse();
+            assert_eq!(
+                printed.ok(),
+                Some(endpoint),
+                "a claimed endpoint prints back to itself"
+            );
+        }
+        let written =
+            serde_json::to_string(&envelope).expect("an envelope that was read serializes");
+        let again: SignalEnvelope =
+            serde_json::from_str(&written).expect("an envelope that was written reads back");
+        assert_eq!(
+            serde_json::to_string(&again).expect("an envelope serializes"),
+            written,
+            "the text of an envelope is a fixed point"
+        );
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn signal_envelope_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_signal_envelope(bytes));
+    }
+
+    /// The golden vectors are the seeds: every envelope fixture goes through the property, whole and cut at each byte.
+    #[test]
+    fn signal_envelope_holds_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("signal-envelope-") {
+                continue;
+            }
+            let text = fs::read(&path).expect("a fixture reads");
+            check_signal_envelope(&text);
+            for end in 0..text.len() {
+                check_signal_envelope(&text[..end]);
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 3, "the three envelope fixtures were found");
+    }
+}

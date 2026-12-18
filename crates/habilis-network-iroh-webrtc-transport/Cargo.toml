@@ -147,6 +147,8 @@ tokio = { workspace = true, features = ["io-util"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-std"] }
 serde_json.workspace = true
+# The fuzz target of the signal envelope, which replays its corpus under `cargo test`.
+bolero.workspace = true
 habilis-network-util = { path = "../habilis-network-util" }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
