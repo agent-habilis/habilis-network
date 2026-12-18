@@ -2,7 +2,7 @@
 //! that evicts peers we've stopped hearing from. Part of the
 //! lifecycle subsystem (it drives `peer_timeout` / the roster).
 
-use crate::daemon::state::{PendingSuspend, RendezvousFlag};
+use crate::daemon::state::RendezvousFlag;
 use crate::transport::MeshSender;
 
 use crate::daemon::state::EventLoopState;
@@ -75,15 +75,10 @@ pub(crate) fn note_suspend(state: &mut EventLoopState, missed: Duration) {
     if missed <= alive_timeout() {
         return;
     }
-    let now = Instant::now();
-    let pending = match state.clock_evidence.suspend {
-        Some(before) if now.duration_since(before.at) <= alive_timeout() => PendingSuspend {
-            missed: before.missed.saturating_add(missed),
-            at: before.at,
-        },
-        _ => PendingSuspend { missed, at: now },
-    };
-    state.clock_evidence.suspend = Some(pending);
+    state
+        .clock_evidence
+        .suspends
+        .note(Instant::now(), missed, alive_timeout());
 }
 
 /// A live frame stamped within one alive timeout of our wall clock shows that our clock agrees with
@@ -97,18 +92,14 @@ pub(crate) fn note_suspend(state: &mut EventLoopState, missed: Duration) {
 /// Limit: with no live peer after a wake, nothing vouches, and a quiet peer stays past one hour of
 /// real silence until the monotonic clock has run that hour (at most `QUIET_CAP` stay).
 pub(crate) fn confirm_suspend(state: &mut EventLoopState, stamp: UnixSecs) {
-    let Some(pending) = state.clock_evidence.suspend else {
-        return;
-    };
-    if Instant::now().duration_since(pending.at) > alive_timeout() {
-        state.clock_evidence.suspend = None;
-        return;
-    }
     let ahead: u64 = UnixSecs::now().as_secs().abs_diff(stamp.as_secs());
-    if ahead <= alive_timeout().as_secs() {
-        state.clock_evidence.suspend = None;
-        state.clock_evidence.confirmed_suspends.push(pending);
-        age_quiet_peers(state, pending.missed);
+    let agrees = ahead <= alive_timeout().as_secs();
+    let confirmed = state
+        .clock_evidence
+        .suspends
+        .confirm(Instant::now(), agrees, alive_timeout());
+    if let Some(missed) = confirmed {
+        age_quiet_peers(state, missed);
     }
 }
 
@@ -127,11 +118,7 @@ fn age_quiet_peers(state: &mut EventLoopState, missed: Duration) {
 /// heard, once: a suspend that came while it was quiet aged it already, and one that came before
 /// it was heard is not part of its silence.
 fn age_by_suspends_since(state: &mut EventLoopState, key: AuthorKey, heard: Instant) {
-    let confirmed = &state.clock_evidence.confirmed_suspends;
-    let later = confirmed.iter().filter(|suspend| suspend.at > heard);
-    let missed: Duration = later.fold(Duration::ZERO, |sum, suspend| {
-        sum.saturating_add(suspend.missed)
-    });
+    let missed = state.clock_evidence.suspends.missed_since(heard);
     if missed.is_zero() {
         return;
     }
@@ -237,10 +224,7 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
         .clock_evidence
         .quiet_aged
         .retain(|key, _| quiet.contains(key));
-    state
-        .clock_evidence
-        .confirmed_suspends
-        .retain(|suspend| now.duration_since(suspend.at) <= QUIET_TTL);
+    state.clock_evidence.suspends.prune(now, QUIET_TTL);
     // A holder that went quiet ends a nickname clash: the live key that it shadowed binds now.
     state.rebind_refused_endpoints();
     prune_per_key_state(state);
@@ -363,9 +347,7 @@ fn drop_orphaned_endpoint_state(state: &mut EventLoopState) {
 
 #[cfg(test)]
 mod tests {
-    use crate::daemon::state::{
-        DirectState, EventLoopState, LiveRun, PendingSuspend, RendezvousFlag,
-    };
+    use crate::daemon::state::{DirectState, EventLoopState, LiveRun, RendezvousFlag};
     use crate::lifecycle;
     use crate::testing::{fresh_state, nick, test_key};
     use crate::transport::probe::PathKind;
@@ -376,6 +358,7 @@ mod tests {
         AuthorKey, Instant, QUIET_TTL, confirm_suspend, forgive_stall, note_suspend, tick_sweep,
     };
     use crate::gossip::event::SilentSink;
+    use crate::lifecycle::suspend_ledger::Suspend;
     use crate::util::tuning;
     use std::time::Duration;
 
@@ -867,7 +850,7 @@ mod tests {
         let first_gap_at = Instant::now()
             .checked_sub(Duration::from_secs(80))
             .expect("the monotonic clock has run past 80 s since boot");
-        state.clock_evidence.suspend = Some(PendingSuspend {
+        state.clock_evidence.suspends.pending = Some(Suspend {
             missed: Duration::from_hours(1),
             at: first_gap_at,
         });
@@ -876,7 +859,8 @@ mod tests {
 
         let pending = state
             .clock_evidence
-            .suspend
+            .suspends
+            .pending
             .expect("the second gap is noted");
         assert_eq!(pending.missed, Duration::from_hours(2), "both gaps add up");
         assert_eq!(

@@ -2773,7 +2773,8 @@ mod tests {
         super::sweep_arm(&mut anchors, &mut state, &SilentSink);
         let pending = state
             .clock_evidence
-            .suspend
+            .suspends
+            .pending
             .as_mut()
             .expect("the sweep noted the stretch");
         pending.at = pending

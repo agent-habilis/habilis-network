@@ -46,7 +46,7 @@ use crate::util::clock;
 use crate::util::tuning;
 
 pub use event_loop_state::EventLoopState;
-pub(crate) use event_loop_state::{ChannelDocs, LiveRun, PendingSuspend};
+pub(crate) use event_loop_state::{ChannelDocs, LiveRun};
 #[cfg(test)]
 pub(crate) use event_loop_state::{PENDING_SEAL_KEY_TTL, PENDING_SEAL_KEYS_CAP};
 

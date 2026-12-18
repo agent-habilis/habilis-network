@@ -33,6 +33,7 @@ use crate::daemon::state_file::StateFile;
 use crate::gossip::digest_round::DigestRound;
 use crate::gossip::outstanding_pulls::OutstandingPulls;
 use crate::gossip::serve_budget::ServeBudget;
+use crate::lifecycle::suspend_ledger::SuspendLedger;
 use crate::protocol::identity::{Identity, IdentityProof, verify_proof};
 use crate::protocol::meshes::Mesh;
 use crate::protocol::messages::{Authored, Message, Verified, WireFrame};
@@ -77,14 +78,6 @@ pub(crate) struct LiveRun {
     pub(crate) last: UnixSecs,
     pub(crate) at: Instant,
     pub(crate) count: u8,
-}
-
-/// A stretch of time that the wall clock counted and the monotonic clock did not, seen by the
-/// sweep, and not yet vouched for by a peer. See `heartbeat::note_suspend`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PendingSuspend {
-    pub(crate) missed: Duration,
-    pub(crate) at: Instant,
 }
 
 /// The keys that said goodbye, in two bounded sets. Any key can sign a goodbye, so the goodbyes of
@@ -501,11 +494,8 @@ pub(crate) struct ClockEvidence {
     /// to each quiet peer. A span, not a moved `Instant`: an `Instant` cannot go back past the
     /// origin of its clock, and a browser clock starts at the page load.
     pub(crate) quiet_aged: HashMap<AuthorKey, Duration>,
-    /// Wall-clock time that the monotonic clock missed, until a live peer vouches for it.
-    pub(crate) suspend: Option<PendingSuspend>,
-    /// The suspends that a live peer vouched for, kept for one quiet TTL. A peer that was active
-    /// then and goes quiet later is older by each suspend that came after it was last heard.
-    pub(crate) confirmed_suspends: Vec<PendingSuspend>,
+    /// The stretches that the wall clock counted and the monotonic clock did not. See `SuspendLedger`.
+    pub(crate) suspends: SuspendLedger<Instant>,
     /// The peers that left `quiet` after the quiet TTL. Their dial hint stays, because a peer that
     /// is silent for an hour and then sends again has no reason to send a `PeerInfo`: its links did
     /// not change. Bounded FIFO (cap `QUIET_CAP`), so the hints of one-shot nicknames cannot grow
@@ -525,8 +515,7 @@ impl Default for ClockEvidence {
             returned_unshown: HashSet::new(),
             heard: HashMap::new(),
             quiet_aged: HashMap::new(),
-            suspend: None,
-            confirmed_suspends: Vec::new(),
+            suspends: SuspendLedger::default(),
             lapsed_quiet: BoundedFifoSet::new(QUIET_CAP),
             name_stamp: HashMap::new(),
         }
