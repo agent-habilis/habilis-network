@@ -268,3 +268,89 @@ impl ChunkMapBuilder {
 
 #[cfg(kani)]
 mod proofs;
+
+/// The chunk map builder as a fuzz target: a streaming build against the batch build of the same bytes.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fuzz {
+    use super::{ChunkMap, ChunkMapBuilder};
+    use crate::CHUNK_BYTES_USIZE;
+    use crate::row_codec::{decode_map, encode_map};
+
+    /// The property of a build, for any bytes: the first byte says how many whole chunks the data runs to, and the rest is tiled to that length plus a tail,
+    /// so that a few hundred bytes of input reach a map of several chunks.
+    ///
+    /// - A builder fed the chunks in order gives the map that `build` gives for the same bytes: the root, the size and the leaves.
+    /// - Every leaf verifies its chunk and no other; the range of a chunk and the chunks of a range agree; the row of the map reads back to it.
+    fn check_build(bytes: &[u8]) {
+        let Some((chunks, pattern)) = bytes.split_first() else {
+            return;
+        };
+        if pattern.is_empty() {
+            return;
+        }
+        let whole = usize::from(chunks % 4);
+        let tail = pattern.len();
+        let total = whole * CHUNK_BYTES_USIZE + tail;
+        let tiled = pattern.iter().copied().cycle();
+        let data: Vec<u8> = tiled.take(total).collect();
+
+        let batch = ChunkMap::build(&data);
+        let mut builder = ChunkMapBuilder::new();
+        for chunk in data.chunks(CHUNK_BYTES_USIZE) {
+            builder.push(chunk);
+        }
+        let streamed = builder.finish();
+        assert_eq!(
+            streamed.root(),
+            batch.root(),
+            "the same bytes have the same root"
+        );
+        assert_eq!(
+            streamed.size(),
+            batch.size(),
+            "the same bytes have the same size"
+        );
+        assert_eq!(
+            streamed.leaves(),
+            batch.leaves(),
+            "the same bytes have the same leaves"
+        );
+
+        for (index, chunk) in data.chunks(CHUNK_BYTES_USIZE).enumerate() {
+            assert!(
+                batch.verify(index, chunk),
+                "a chunk verifies against its leaf"
+            );
+            let range = batch.range_of(index);
+            assert_eq!(
+                batch.index_at(range.start),
+                index,
+                "the start of a chunk is in it"
+            );
+            let covered = batch.indices_for(range.start, range.end - range.start);
+            assert_eq!(
+                covered,
+                index..index + 1,
+                "the range of a chunk covers that chunk only"
+            );
+        }
+        let read = decode_map(&encode_map(&batch)).expect("the row of a map reads back");
+        assert_eq!(read, batch, "a map reads back from its row");
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn build_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_build(bytes));
+    }
+
+    /// A single chunk, an exact chunk and a chunk and a tail, as the first inputs of the target.
+    #[test]
+    fn build_holds_for_a_few_chunk_counts() {
+        for input in [vec![0, 1], vec![0, 1, 2, 3], vec![1, 9], vec![3, 5, 6]] {
+            check_build(&input);
+        }
+    }
+}

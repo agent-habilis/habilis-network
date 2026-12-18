@@ -149,4 +149,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "chunk-map-build",
+        package: "habilis-network-chunks",
+        source: "crates/habilis-network-chunks/src/chunk_map.rs",
+        test: "chunk_map::fuzz::build_holds_for_any_bytes",
+        max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
