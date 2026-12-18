@@ -69,7 +69,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
     },
     MutantCrate {
         name: "habilis-network-util",
-        features: None,
+        features: Some("host"),
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
         seconds_per_mutant: 2,

@@ -1583,4 +1583,16 @@ mod getter_tests {
             "the chunk store holds 256 MiB"
         );
     }
+
+    /// The log file rotates at `10 MiB`, so the logs of a member take at most twice that on disk.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_log_file_rotates_at_ten_mebibytes() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_eq!(
+            super::LOG_FILE_MAX_BYTES,
+            10 * MIB,
+            "the log file cap is 10 MiB"
+        );
+    }
 }
