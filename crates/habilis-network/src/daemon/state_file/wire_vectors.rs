@@ -10,7 +10,8 @@ use std::{env, fs, process};
 use serde_json::{Map, Value, json};
 
 use super::{MeshId, MeshName, Nickname, StateFile};
-use crate::protocol::{AuthorKey, js_int};
+use crate::protocol::AuthorKey;
+use crate::util::js_number::MAX_SAFE_INTEGER;
 use crate::util::unix_secs::UnixSecs;
 
 /// A fixture file and the state file that it holds.
@@ -216,7 +217,7 @@ fn a_peer_count_above_the_largest_javascript_integer_is_written_as_the_bound() {
     let decoded: Map<String, Value> = serde_json::from_slice(&bytes).expect("a state file is JSON");
     assert_eq!(
         decoded["peer_count"],
-        json!(js_int::MAX_SAFE_INTEGER),
+        json!(MAX_SAFE_INTEGER),
         "the count saturates at the bound"
     );
 }
