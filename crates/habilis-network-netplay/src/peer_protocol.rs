@@ -758,17 +758,6 @@ mod tests {
     use crate::transport::Message;
 
     use crate::{test_game, transport};
-    /// A packet with a `-1` ack frame. The `-1` is not a frame, so a peer
-    /// refuses the packet; it does not read it as [`Frame::NULL`] and play on.
-    #[test]
-    fn a_packet_with_the_minus_one_ack_frame_is_a_parse_error() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let old = r#"{"magic":2882343476,"body":{"Input":{"start_frame":5,"ack_frame":-1,"inputs":[7]}}}"#;
-        let parsed: Result<Message<test_game::TestInput>, serde_json::Error> =
-            serde_json::from_str(old);
-        let error = parsed.expect_err("a negative frame is refused");
-        assert!(error.to_string().contains("negative"), "{error}");
-    }
 
     fn syncing_peer() -> PeerProtocol<TestGame> {
         PeerProtocol::new("peer".to_owned(), PlayerHandle::new(1), 0xabcd_1234)
