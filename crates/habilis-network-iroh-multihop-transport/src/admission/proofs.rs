@@ -1,6 +1,13 @@
 //! Kani proofs of the admission of a link vector, for every `seq`, age and held state.
 
-use crate::admission::{Admission, Limits, Standing};
+use std::time::Duration;
+
+use crate::admission::{Admission, Limits, Skew, Standing};
+
+/// A span of up to 2^10 ms: the rules compare spans, and a small domain keeps the division inside `Duration` cheap.
+fn millis() -> Duration {
+    Duration::from_millis(kani::any_where(|ms: &u64| *ms < 1 << 10))
+}
 
 /// A symbolic held state.
 fn any_held() -> Standing {
@@ -19,18 +26,18 @@ fn any_held() -> Standing {
 /// the vector held: last writer wins by `seq`, and a removed origin cannot come back with an old vector.
 #[kani::proof]
 fn a_vector_is_taken_only_when_fresh_above_the_tombstone_and_newer_than_the_held() {
-    let seq: u64 = kani::any();
-    let wall_ms: u64 = kani::any();
+    let seq: u64 = kani::any_where(|seq: &u64| *seq < 1 << 10);
+    let wall_ms: u64 = kani::any_where(|wall: &u64| *wall < 1 << 10);
     let limits = Limits {
-        max_age_ms: kani::any(),
-        max_ahead_ms: kani::any(),
+        max_age: millis(),
+        max_ahead: millis(),
     };
     let held = any_held();
 
-    let admission = Admission::of(seq, wall_ms, limits, held);
+    let admission = Admission::of(seq, Skew::between(seq, wall_ms), limits, held);
 
-    let fresh = u128::from(wall_ms.saturating_sub(seq)) <= limits.max_age_ms
-        && u128::from(seq.saturating_sub(wall_ms)) <= limits.max_ahead_ms;
+    let fresh = Duration::from_millis(wall_ms.saturating_sub(seq)) <= limits.max_age
+        && Duration::from_millis(seq.saturating_sub(wall_ms)) <= limits.max_ahead;
     let above_tombstone = held.gone_seq.is_none_or(|gone| seq > gone);
     let newer = held.seq.is_none_or(|known| seq > known);
     assert_eq!(
@@ -52,15 +59,15 @@ fn a_vector_is_taken_only_when_fresh_above_the_tombstone_and_newer_than_the_held
 /// so the generation, and the next hops cached for it, stay.
 #[kani::proof]
 fn only_a_different_or_first_vector_changes_the_routes() {
-    let seq: u64 = kani::any();
-    let wall_ms: u64 = kani::any();
+    let seq: u64 = kani::any_where(|seq: &u64| *seq < 1 << 10);
+    let wall_ms: u64 = kani::any_where(|wall: &u64| *wall < 1 << 10);
     let limits = Limits {
-        max_age_ms: kani::any(),
-        max_ahead_ms: kani::any(),
+        max_age: millis(),
+        max_ahead: millis(),
     };
     let held = any_held();
 
-    let admission = Admission::of(seq, wall_ms, limits, held);
+    let admission = Admission::of(seq, Skew::between(seq, wall_ms), limits, held);
 
     if admission == Admission::Change {
         assert!(

@@ -18,7 +18,7 @@ impl Sequenced for u64 {
 }
 
 /// One origin, held or gone, never both: a vector with the time that a newer one last arrived for its origin,
-/// or the highest `seq` of an origin that was removed with the time of the removal.
+/// or the highest `seq` of an origin that was removed, with the time of the removal on our monotonic clock.
 #[derive(Debug)]
 pub(crate) enum OriginState<Vector, Time> {
     /// The vector held, and when a newer one last arrived.
@@ -30,10 +30,13 @@ pub(crate) enum OriginState<Vector, Time> {
     },
     /// The origin was removed or expired. A vector at or below `seq` is refused until the wall clock has left
     /// `seq` more than the max age behind: from then on such a vector is refused for its skew, so the memory is
-    /// no longer needed.
+    /// no longer needed. It is kept at least one max age after the removal on the monotonic clock too, so a step
+    /// of our wall clock forward cannot forget it at once.
     Gone {
         /// The highest `seq` held for the origin when it was removed.
         seq: u64,
+        /// When it was removed.
+        at: Time,
     },
 }
 
@@ -57,11 +60,11 @@ impl<Vector: Sequenced, Time> OriginState<Vector, Time> {
         }
     }
 
-    /// When a newer vector last arrived, if the origin is held.
-    pub(crate) fn received(&self) -> Option<&Time> {
+    /// When the state began: a newer vector last arrived, or the origin was removed.
+    pub(crate) fn since(&self) -> &Time {
         match self {
-            Self::Held { received, .. } => Some(received),
-            Self::Gone { .. } => None,
+            Self::Held { received, .. } => received,
+            Self::Gone { at, .. } => at,
         }
     }
 
@@ -82,26 +85,32 @@ impl<Vector: Sequenced, Time> OriginState<Vector, Time> {
         }
     }
 
-    /// The state that removing the origin leaves: only a held origin is removed, and it is remembered with its
-    /// `seq`.
-    pub(crate) fn removed(&self) -> Option<Self> {
-        self.vector().map(|vector| Self::Gone { seq: vector.seq() })
+    /// The state that removing the origin at `at` leaves: only a held origin is removed, and it is remembered with
+    /// its `seq`.
+    pub(crate) fn removed(&self, at: Time) -> Option<Self> {
+        self.vector().map(|vector| Self::Gone {
+            seq: vector.seq(),
+            at,
+        })
     }
 
-    /// What the clocks ask of a state, under `max_age`. A vector is stale when no newer one arrived for `age`.
-    /// The memory of a removal is stale when the wall clock `wall_ms` is more than the max age past its `seq`:
-    /// the boundary of both is the one of [`Staleness`].
+    /// What the clocks ask of a state, under `max_age`. `age` is the time on the monotonic clock since the state
+    /// began. A vector is stale when no newer one arrived for `age`. The memory of a removal is stale when `age` is
+    /// more than the max age and the wall clock `wall_ms` is more than the max age past its `seq` too: each clock
+    /// can say no on its own, so a step of the wall clock either way never forgets it early. The boundary of all
+    /// three is the one of [`Staleness`].
     pub(crate) fn expiry(&self, age: Duration, wall_ms: u64, max_age: Duration) -> Expiry {
+        let stale = Staleness::of(age, max_age);
         match self {
-            Self::Held { .. } => match Staleness::of(age, max_age) {
+            Self::Held { .. } => match stale {
                 Staleness::Fresh => Expiry::Keep,
                 Staleness::Stale => Expiry::Remove,
             },
-            Self::Gone { seq } => {
+            Self::Gone { seq, .. } => {
                 let behind = Duration::from_millis(wall_ms.saturating_sub(*seq));
-                match Staleness::of(behind, max_age) {
-                    Staleness::Fresh => Expiry::Keep,
-                    Staleness::Stale => Expiry::Forget,
+                match (stale, Staleness::of(behind, max_age)) {
+                    (Staleness::Stale, Staleness::Stale) => Expiry::Forget,
+                    (Staleness::Fresh | Staleness::Stale, _) => Expiry::Keep,
                 }
             }
         }
