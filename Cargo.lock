@@ -1850,6 +1850,7 @@ dependencies = [
 name = "habilis-network-stream"
 version = "0.8.4"
 dependencies = [
+ "bolero",
  "bytes",
  "habilis-network",
  "habilis-network-test-tracing",

@@ -134,4 +134,14 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "stream-hash",
+        package: "habilis-network-stream",
+        features: "",
+        source: "crates/habilis-network-stream/src/hash/stream_hash.rs",
+        test: "hash::stream_hash::fuzz::stream_hash_holds_for_any_bytes",
+        max_len: 1024,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];

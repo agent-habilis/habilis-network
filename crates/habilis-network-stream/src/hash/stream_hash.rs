@@ -219,3 +219,55 @@ impl FromStr for StreamHash {
 
 #[cfg(kani)]
 mod proofs;
+
+/// The stream hash as a fuzz target.
+#[cfg(test)]
+mod fuzz {
+    use std::path::Path;
+    use std::{fs, str};
+
+    use super::StreamHash;
+    use habilis_network::protocol::base58check;
+
+    /// The property of a stream hash, for any bytes: the bytes as text and as the framed body under a valid checksum (the checksum would
+    /// otherwise keep nearly every input out of the parser) decode or are refused, and never panic. A hash that decodes is the text that its
+    /// value writes, apart from the whitespace around it: one stream hash has one text.
+    fn check_stream_hash(bytes: &[u8]) {
+        if let Ok(read) = str::from_utf8(bytes)
+            && let Ok(hash) = StreamHash::decode(read)
+        {
+            assert_eq!(
+                hash.encode(),
+                read.trim(),
+                "a text that decodes is the text of its hash"
+            );
+        }
+        let text = base58check::encode(bytes);
+        if let Ok(hash) = StreamHash::decode(&text) {
+            assert_eq!(
+                hash.encode(),
+                text,
+                "a body that decodes is the body of its hash"
+            );
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn stream_hash_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_stream_hash(bytes));
+    }
+
+    /// The golden vector is the seed, as its text and as its body.
+    #[test]
+    fn stream_hash_holds_for_the_golden_vector() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let text = text.trim_end();
+        check_stream_hash(text.as_bytes());
+        check_stream_hash(&base58check::decode(text, "fixture").expect("a fixture is a hash"));
+    }
+}
