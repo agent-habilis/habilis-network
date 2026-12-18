@@ -19,6 +19,8 @@ mod dedup_key;
 pub mod digest;
 pub mod directory;
 mod identifier;
+/// Integers that a JavaScript number holds exactly: the bound, and the `serde` helpers that keep a JSON integer under it.
+pub mod js_int;
 mod newtype;
 mod topic_id;
 use topic_id as topic;
