@@ -285,7 +285,7 @@ mod tests {
 
     use super::{graft_one, isolated_tick, next_fill, retry_candidates_at};
     use crate::daemon::handler_ctx::HandlerCtx;
-    use crate::daemon::state::{DirectState, EventLoopState};
+    use crate::daemon::state::{DirectState, EventLoopState, JoinAsk};
     use crate::gossip::event::CountingSink;
     use crate::protocol::identity::Identity;
     use crate::protocol::{MeshId, Nickname};
@@ -564,7 +564,7 @@ mod tests {
 
             graft_one(&mut state, &context, address, now).await;
 
-            let fell_back = state.join_fallback_at.is_some();
+            let fell_back = state.join_ask != JoinAsk::Never;
             node.endpoint.close().await;
             assert!(
                 fell_back,

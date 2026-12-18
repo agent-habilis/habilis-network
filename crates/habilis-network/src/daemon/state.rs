@@ -5,6 +5,7 @@ mod exposure;
 mod ask_budget;
 mod gossip_msgs;
 mod idle_counters;
+mod join_ask;
 mod key_of_error;
 mod latch;
 mod mesh_chunks;
@@ -58,6 +59,7 @@ pub(crate) use gossip_msgs::{GossipMsgs, by_variant, gossip_msgs_delta};
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use idle_counters::note_ppid_wake;
 pub(crate) use idle_counters::{IdleCounters, note_sampler_wake};
+pub(crate) use join_ask::JoinAsk;
 pub(crate) use latch::Latch;
 pub(crate) use mesh_chunks::MeshChunks;
 pub(crate) use mesh_secrets::MeshSecrets;

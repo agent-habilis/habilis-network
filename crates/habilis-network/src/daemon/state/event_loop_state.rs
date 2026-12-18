@@ -4,9 +4,9 @@ use super::TestDrop;
 use super::TestHold;
 use super::peer_info_flood::PeerInfoFlood;
 use super::{
-    BeaconNote, DirectCounts, DirectState, Exposure, IdleCounters, KeyOfError, Latch, MeshChunks,
-    MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
-    Standing, StateInit, Syncing, key_of_error, watchdog,
+    BeaconNote, DirectCounts, DirectState, Exposure, IdleCounters, JoinAsk, KeyOfError, Latch,
+    MeshChunks, MeshSecrets, Overlay, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry,
+    RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -643,12 +643,10 @@ pub struct EventLoopState {
     pub(crate) links_short: usize,
     /// The G of the last `note_link_count`, so that a link transition can refresh the count.
     link_cap: Option<usize>,
-    /// When a graft last fell back to a `Join` for a starved node.
-    pub(crate) join_fallback_at: Option<Instant>,
-    /// The peer that the last starved `Join` went to, kept beside the stamp above: the stamp is
-    /// cleared when that peer closes the dial as relay-only, because a `Join` that reached nobody
-    /// causes no churn and must not cost the node its next one.
-    pub(crate) join_target: Option<EndpointId>,
+    /// The last graft that fell back to a `Join` for a starved node, and the peer that it went to. The stamp
+    /// is cleared when that peer closes the dial as relay-only, because a `Join` that reached nobody causes no
+    /// churn and must not cost the node its next one.
+    pub(crate) join_ask: JoinAsk<Instant, EndpointId>,
     /// The peers that refused a `Neighbor` request, and the wait before they are asked again.
     pub(crate) graft_backoff: graft_backoff::GraftBackoff,
     /// The lane peers that a frame is held for, and since when. Such a peer is offered a
@@ -1127,8 +1125,7 @@ impl EventLoopState {
             link_cap: None,
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             redials: redial::Redials::default(),
-            join_fallback_at: None,
-            join_target: None,
+            join_ask: JoinAsk::Never,
             graft_backoff: graft_backoff::GraftBackoff::default(),
             lane_wanted: HashMap::new(),
             regraft_at: HashMap::new(),
@@ -1580,18 +1577,14 @@ impl EventLoopState {
     pub(crate) fn starved_join_due(&mut self, now: Instant) -> bool {
         let due = self.starved_join_ready(now);
         if due {
-            self.join_fallback_at = Some(now);
-            // The target of the Join before this one does not belong to this stamp.
-            self.join_target = None;
+            self.join_ask = JoinAsk::stamp(now);
         }
         due
     }
 
-    /// The `Join` that [`Self::starved_join_due`] stamped goes to `peer`. The stamp and the target
-    /// are written only here and there, in that order, so a target never outlives its stamp: the
-    /// stamp clears the target of the previous `Join` when it is written.
+    /// The `Join` that [`Self::starved_join_due`] stamped goes to `peer`.
     pub(crate) fn note_join_target(&mut self, peer: EndpointId) {
-        self.join_target = Some(peer);
+        self.join_ask = self.join_ask.aimed(peer);
     }
 
     /// `peer` closed a gossip link that we dialed with the relay-refused code: the pair has no
@@ -1615,11 +1608,8 @@ impl EventLoopState {
             Some(DirectState::RelayOnly) => "ignored: relay-only",
             None => "ignored: unknown",
         };
-        let stamp_cleared = self.join_target == Some(peer);
-        if stamp_cleared {
-            self.join_target = None;
-            self.join_fallback_at = None;
-        }
+        let (join_ask, stamp_cleared) = self.join_ask.refused_by(peer);
+        self.join_ask = join_ask;
         probe::RefusalEffect {
             outcome,
             stamp_cleared,
@@ -1643,8 +1633,8 @@ impl EventLoopState {
                 .below_target_since
                 .is_some_and(|since| now.duration_since(since) >= window);
         let waited = self
-            .join_fallback_at
-            .is_none_or(|at| now.duration_since(at) >= window);
+            .join_ask
+            .waited(now, window, |now, at| now.duration_since(at));
         let stuck = self.links_short >= 2 || refused;
         starved && waited && stuck
     }
