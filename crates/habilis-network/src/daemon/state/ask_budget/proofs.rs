@@ -20,7 +20,7 @@ impl Moment for Second {
 /// The caps of a proof: small, and a window of 10 seconds.
 const CAPS: Caps = Caps {
     per_endpoint: 2,
-    in_all: 3,
+    in_all: 2,
     first_in_all: 2,
     first_bound: 2,
     per_nickname: 1,
@@ -64,6 +64,12 @@ fn asks_in_one_window_stay_under_the_cap_of_an_endpoint_and_the_caps_in_all() {
 
         let went = budget.ask(&peer, None, any_second_in_the_window());
 
+        if went && counted_before > 0 {
+            assert!(
+                firsts + afters < CAPS.in_all,
+                "an ask after the first goes only while the asks of the window are under the cap in all"
+            );
+        }
         if went {
             allowed_of[usize::from(peer)] += 1;
             if counted_before == 0 {
