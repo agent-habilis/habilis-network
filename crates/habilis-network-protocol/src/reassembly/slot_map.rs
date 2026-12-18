@@ -56,7 +56,7 @@ pub(super) fn fill_slot<Slots: SlotMap>(
         return SlotFill::Duplicate;
     }
     slots.put(index, body);
-    if slots.filled() as u64 == u64::from(total) {
+    if u64::try_from(slots.filled()) == Ok(u64::from(total)) {
         SlotFill::Complete
     } else {
         SlotFill::Buffered

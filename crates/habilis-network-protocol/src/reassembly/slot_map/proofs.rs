@@ -35,6 +35,7 @@ impl SlotMap for ArrayMap {
 #[kani::unwind(6)]
 fn a_group_completes_exactly_when_the_last_missing_index_arrives() {
     let total: u32 = kani::any_where(|total: &u32| (2..=4).contains(total));
+    let total_len = usize::try_from(total).unwrap_or(usize::MAX);
     let mut slots = ArrayMap {
         held: [
             if kani::any() { Some(kani::any()) } else { None },
@@ -48,7 +49,7 @@ fn a_group_completes_exactly_when_the_last_missing_index_arrives() {
             .held
             .iter()
             .enumerate()
-            .all(|(at, slot)| slot.is_none() || at < total as usize),
+            .all(|(at, slot)| slot.is_none() || at < total_len),
     );
     let index: u32 = kani::any_where(|index: &u32| *index <= 5);
     let before = slots.held;
@@ -56,7 +57,7 @@ fn a_group_completes_exactly_when_the_last_missing_index_arrives() {
 
     let fill = slot_map::fill_slot(&mut slots, total, index, "z");
 
-    let all_below_total_filled = (0..total as usize).all(|at| slots.held[at].is_some());
+    let all_below_total_filled = (0..total_len).all(|at| slots.held[at].is_some());
     assert_eq!(
         fill == SlotFill::Complete,
         index < total && !was_filled && all_below_total_filled,
@@ -73,7 +74,7 @@ fn a_group_completes_exactly_when_the_last_missing_index_arrives() {
             .held
             .iter()
             .enumerate()
-            .all(|(at, slot)| slot.is_none() || at < total as usize),
+            .all(|(at, slot)| slot.is_none() || at < total_len),
         "no slot at or past the total is ever filled"
     );
     kani::cover!(fill == SlotFill::Complete, "completion is reachable");
