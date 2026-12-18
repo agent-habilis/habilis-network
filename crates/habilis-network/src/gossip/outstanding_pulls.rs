@@ -1,29 +1,154 @@
 //! The slice pulls that this node sent and that wait for an answer.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 
 use habilis_network_protocol::{AuthorKey, Channel};
 use habilis_network_util::clock::Instant;
 use habilis_network_util::tuning::{DIGEST_PULL_TTL, DIGEST_PULLS_OPEN};
 use iroh::EndpointId;
 
+use crate::table::Table;
+
 /// The pulls of this node, keyed by the holder endpoint, the channel and the author of the slice
 /// that was asked for. A frame that answers a pull skips the duplicate gate and takes no token.
-#[derive(Debug, Default)]
-pub(crate) struct OutstandingPulls {
-    pulls: HashMap<(EndpointId, Channel, AuthorKey), Instant>,
+///
+/// The key, the stamp of a pull and the two tables are parameters (the defaults are the real ones), so that a
+/// proof runs the same code on small integers and arrays.
+#[derive(Debug)]
+pub(crate) struct OutstandingPulls<
+    Holder = EndpointId,
+    Rest = (Channel, AuthorKey),
+    Stamp = Instant,
+    Pulls = HashMap<(Holder, Rest), Stamp>,
+    Open = HashMap<Holder, usize>,
+> {
+    pulls: Pulls,
     /// The open pulls of each holder, in all channels, kept beside `pulls` so that the cap is read in one step.
-    open: HashMap<EndpointId, usize>,
+    open: Open,
+    kinds: PhantomData<(Holder, Rest, Stamp)>,
 }
 
-/// Gives back the room of one pull of `holder`.
-fn release(open: &mut HashMap<EndpointId, usize>, holder: EndpointId) {
-    if let Some(count) = open.get_mut(&holder) {
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            open.remove(&holder);
+impl<Holder, Rest, Stamp, Pulls: Default, Open: Default> Default
+    for OutstandingPulls<Holder, Rest, Stamp, Pulls, Open>
+{
+    fn default() -> Self {
+        Self {
+            pulls: Pulls::default(),
+            open: Open::default(),
+            kinds: PhantomData,
         }
     }
+}
+
+/// Gives back the room of one pull of `holder`: the count goes down by one, and a count of zero is no entry.
+fn release<Holder, Open>(open: &mut Open, holder: Holder)
+where
+    Holder: Copy,
+    Open: Table<Holder, usize>,
+{
+    let Some(count) = open.get(&holder).copied() else {
+        return;
+    };
+    let left = count.saturating_sub(1);
+    if left == 0 {
+        open.remove(&holder);
+    } else {
+        open.insert(holder, left);
+    }
+}
+
+impl<Holder: Copy, Rest: Copy, Stamp: Copy, Pulls, Open>
+    OutstandingPulls<Holder, Rest, Stamp, Pulls, Open>
+where
+    Pulls: Table<(Holder, Rest), Stamp>,
+    Open: Table<Holder, usize>,
+{
+    /// [`OutstandingPulls::register`] for any key and stamp. `expired` says whether a pull that was asked at a stamp
+    /// is past its time to live, and `total_cap` is the most pulls the table holds in all.
+    pub(crate) fn register_with(
+        &mut self,
+        pull: (Holder, Rest),
+        stamp: Stamp,
+        limits: PullLimits,
+        expired: impl Fn(&Stamp) -> bool,
+    ) -> bool {
+        let (holder, _) = pull;
+        if self.pulls.get(&pull).is_some_and(&expired) {
+            self.pulls.remove(&pull);
+            release(&mut self.open, holder);
+        }
+        let open = self.open.get(&holder).copied().unwrap_or(0);
+        if open >= limits.per_holder || self.pulls.len() >= limits.in_all {
+            return false;
+        }
+        if self.pulls.insert(pull, stamp).is_none() {
+            self.open.insert(holder, open + 1);
+        }
+        true
+    }
+
+    /// [`OutstandingPulls::take`] for any key and stamp.
+    pub(crate) fn take_with(
+        &mut self,
+        pull: (Holder, Rest),
+        expired: impl FnOnce(&Stamp) -> bool,
+    ) -> bool {
+        let Some(asked) = self.pulls.remove(&pull) else {
+            return false;
+        };
+        release(&mut self.open, pull.0);
+        !expired(&asked)
+    }
+
+    /// [`OutstandingPulls::expire`] for any key and stamp.
+    pub(crate) fn expire_with(&mut self, expired: impl Fn(&Stamp) -> bool) {
+        let open = &mut self.open;
+        self.pulls.retain(|(holder, _), asked| {
+            let live = !expired(asked);
+            if !live {
+                release(open, *holder);
+            }
+            live
+        });
+    }
+}
+
+#[cfg(kani)]
+impl<Holder: Copy, Rest: Copy, Stamp: Copy, Pulls, Open>
+    OutstandingPulls<Holder, Rest, Stamp, Pulls, Open>
+where
+    Pulls: Table<(Holder, Rest), Stamp>,
+    Open: Table<Holder, usize>,
+{
+    /// The count of open pulls that the table keeps for `holder`, for the proofs.
+    pub(super) fn open_of(&self, holder: Holder) -> usize {
+        self.open.get(&holder).copied().unwrap_or(0)
+    }
+
+    /// Whether the entry of `holder` in the counts, if there is one, is above zero, for the proofs.
+    pub(super) fn open_entry_is_positive(&self, holder: Holder) -> bool {
+        self.open.get(&holder).is_none_or(|count| *count > 0)
+    }
+
+    /// Whether the pull is held, for the proofs.
+    pub(super) fn holds(&self, pull: (Holder, Rest)) -> bool {
+        self.pulls.get(&pull).is_some()
+    }
+
+    /// How many pulls are held, for the proofs.
+    pub(super) fn len(&self) -> usize {
+        self.pulls.len()
+    }
+}
+
+/// How many pulls the table holds: for one holder, and in all.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PullLimits {
+    /// The most open pulls of one holder.
+    pub(crate) per_holder: usize,
+    /// The most open pulls in all.
+    pub(crate) in_all: usize,
 }
 
 impl OutstandingPulls {
@@ -39,29 +164,21 @@ impl OutstandingPulls {
         now: Instant,
         cap: usize,
     ) -> bool {
-        let slot = (holder, channel, author);
-        if self
-            .pulls
-            .get(&slot)
-            .is_some_and(|asked| now.duration_since(*asked) >= DIGEST_PULL_TTL)
-        {
-            self.pulls.remove(&slot);
-            release(&mut self.open, holder);
-        }
-        let open = self.open.get(&holder).copied().unwrap_or(0);
-        if open >= cap || self.pulls.len() >= DIGEST_PULLS_OPEN {
-            return false;
-        }
-        if self.pulls.insert((holder, channel, author), now).is_none() {
-            *self.open.entry(holder).or_insert(0) += 1;
-        }
-        true
+        self.register_with(
+            (holder, (channel, author)),
+            now,
+            PullLimits {
+                per_holder: cap,
+                in_all: DIGEST_PULLS_OPEN,
+            },
+            |asked| now.duration_since(*asked) >= DIGEST_PULL_TTL,
+        )
     }
 
     /// Whether the pull of `author` on `channel` is open for `holder`, for the tests. It does not take the pull.
     #[cfg(test)]
     pub(crate) fn is_open(&self, holder: EndpointId, channel: Channel, author: AuthorKey) -> bool {
-        self.pulls.contains_key(&(holder, channel, author))
+        self.pulls.contains_key(&(holder, (channel, author)))
     }
 
     /// Takes the pull of `author` on `channel` from `holder`, if it is still open at `now`.
@@ -72,23 +189,14 @@ impl OutstandingPulls {
         author: AuthorKey,
         now: Instant,
     ) -> bool {
-        let Some(asked) = self.pulls.remove(&(holder, channel, author)) else {
-            return false;
-        };
-        release(&mut self.open, holder);
-        now.duration_since(asked) < DIGEST_PULL_TTL
+        self.take_with((holder, (channel, author)), |asked| {
+            now.duration_since(*asked) >= DIGEST_PULL_TTL
+        })
     }
 
     /// Drops the pulls that are older than [`DIGEST_PULL_TTL`] at `now`.
     pub(crate) fn expire(&mut self, now: Instant) {
-        let open = &mut self.open;
-        self.pulls.retain(|(holder, _, _), asked| {
-            let live = now.duration_since(*asked) < DIGEST_PULL_TTL;
-            if !live {
-                release(open, *holder);
-            }
-            live
-        });
+        self.expire_with(|asked| now.duration_since(*asked) >= DIGEST_PULL_TTL);
     }
 }
 
@@ -151,7 +259,7 @@ mod tests {
             let entries = pulls
                 .pulls
                 .keys()
-                .filter(|(held, _, _)| *held == holder)
+                .filter(|(held, _)| *held == holder)
                 .count();
             assert_eq!(
                 pulls.open.get(&holder).copied().unwrap_or(0),
@@ -241,3 +349,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

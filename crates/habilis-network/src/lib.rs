@@ -42,6 +42,7 @@ pub(crate) mod daemon;
 pub(crate) mod gossip;
 pub(crate) mod lifecycle;
 pub(crate) mod lookup;
+pub(crate) mod table;
 
 // Extracted leaf crates. Each owns one dependency the engine would otherwise
 // carry unconditionally, such as tracing-subscriber, and each depends only
