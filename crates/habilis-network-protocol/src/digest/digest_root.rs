@@ -81,19 +81,6 @@ mod tests {
     use crate::digest::DigestError;
 
     #[test]
-    fn a_digest_root_has_the_golden_wire_form() {
-        let zeros = "0".repeat(64);
-        let root = DigestRoot::new(ContentHash::decode_hex(&zeros).expect("a hash"), 2)
-            .expect("a root with two pages");
-        let text = serde_json::to_string(&root).expect("a root must serialize");
-        assert_eq!(
-            text,
-            format!(r#"{{"root":"{zeros}","total":2}}"#),
-            "the root wire form changed"
-        );
-    }
-
-    #[test]
     fn a_digest_root_round_trips_through_its_wire_form() {
         let root = DigestRoot::new(ContentHash::of(b"root"), 1).expect("a root with one page");
         let text = serde_json::to_string(&root).expect("a root must serialize");

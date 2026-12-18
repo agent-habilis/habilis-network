@@ -20,7 +20,7 @@ use crate::app_id::AppId;
 /// A cell exceeding this many bytes is refused — a corrupt/hostile length prefix
 /// must never drive an unbounded allocation. A QUIC datagram is a few kilobytes
 /// and the header of a cell is under a hundred bytes, so this is still ample headroom.
-const MAX_CELL_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CELL_BYTES: usize = 64 * 1024;
 
 /// How many times a cell may be forwarded: the bound on a loop between nodes whose tables disagree, and on the
 /// work that one cell can make. A cell made here starts with this value, and a node that gets a cell with a
@@ -42,10 +42,10 @@ pub(crate) struct Cell {
 /// Write `cell` as a 4-byte big-endian length followed by its postcard body.
 pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()> {
     let bytes = postcard::to_allocvec(cell).context("serialize cell")?;
-    let len = u32::try_from(bytes.len()).context("cell too large to frame")?;
-    send.write_all(&len.to_be_bytes())
-        .await
-        .context("write cell length")?;
+    let Ok(prefix) = frame_prefix(bytes.len()) else {
+        bail!("cell of {} bytes is too large to frame", bytes.len());
+    };
+    send.write_all(&prefix).await.context("write cell length")?;
     send.write_all(&bytes).await.context("write cell body")?;
     Ok(())
 }
@@ -69,6 +69,16 @@ pub(crate) fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameLenError> {
         return Err(FrameLenError::TooLong(announced));
     }
     Ok(len)
+}
+
+/// The 4-byte big-endian prefix that announces a body of `len` bytes, refused when `len` passes [`MAX_CELL_BYTES`]: the inverse of
+/// [`frame_len`].
+pub(crate) fn frame_prefix(len: usize) -> Result<[u8; 4], FrameLenError> {
+    let announced = u32::try_from(len).map_err(|_| FrameLenError::NotAddressable)?;
+    if len > MAX_CELL_BYTES {
+        return Err(FrameLenError::TooLong(announced));
+    }
+    Ok(announced.to_be_bytes())
 }
 
 /// Read one framed cell. A length above [`MAX_CELL_BYTES`] is refused before any allocation. The value of

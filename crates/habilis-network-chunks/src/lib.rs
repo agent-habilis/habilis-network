@@ -68,6 +68,8 @@ mod coverage;
 mod marking;
 mod pass_ledger;
 mod row_codec;
+#[cfg(test)]
+mod wire_vectors;
 
 pub use chunk_hash::{ChunkHash, Root, chunk_hash};
 pub use chunk_map::{ChunkMap, ChunkMapBuilder, chunk_count};

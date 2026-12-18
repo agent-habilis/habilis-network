@@ -72,3 +72,5 @@ pub fn ct_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
 
 #[cfg(kani)]
 mod proofs;
+#[cfg(test)]
+mod wire_vectors;

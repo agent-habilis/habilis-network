@@ -111,12 +111,12 @@ impl DiskStore {
         })
     }
 
-    fn chunk_path(&self, hash: ChunkHash) -> PathBuf {
+    pub(super) fn chunk_path(&self, hash: ChunkHash) -> PathBuf {
         let hex = hash.to_hex();
         self.root.join("chunks").join(&hex[..2]).join(&hex)
     }
 
-    fn map_path(&self, root: Root) -> PathBuf {
+    pub(super) fn map_path(&self, root: Root) -> PathBuf {
         self.root.join("maps").join(root.to_hex())
     }
 
@@ -147,8 +147,11 @@ impl DiskStore {
     }
 
     fn flush_binds(&self, binds: &HashMap<String, Bind>) -> Result<(), ChunkError> {
+        // In the order of the keys: a `HashMap` iterates in an order of its own, and two stores with the same bindings would write two files.
+        let mut rows: Vec<(&String, &Bind)> = binds.iter().collect();
+        rows.sort_unstable_by(|left, right| left.0.cmp(right.0));
         let mut text = String::new();
-        for (key, bind) in binds {
+        for (key, bind) in rows {
             text.push_str(&bind.line(key));
             text.push('\n');
         }
@@ -363,6 +366,32 @@ mod tests {
 
     /// Several threads put one chunk while another reads it: a reader sees the whole chunk or none, never a short file
     /// under the name that claims to address it.
+    /// The table is written in the order of its keys, so two stores with the same bindings write the same file. A `HashMap` iterates in an order of its
+    /// own, which differs from one map to the next.
+    #[test]
+    fn the_binds_file_lists_its_bindings_in_the_order_of_their_keys() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = scratch("binds-order");
+        let store = DiskStore::open(&dir).expect("opens");
+        for number in (0..20).rev() {
+            let file = FileId::new(format!("file-{number:02}"), 10, 20);
+            store
+                .set_bind_now(&file, Root::from_bytes([9; 32]))
+                .expect("a bind");
+        }
+
+        let text = fs::read_to_string(dir.join("binds.tsv")).expect("the table is written");
+
+        let mut keys: Vec<&str> = Vec::new();
+        for row in text.lines() {
+            keys.push(row.split('\t').next().unwrap_or(""));
+        }
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted, "the rows are in the order of their keys");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn concurrent_puts_of_one_chunk_never_leave_a_torn_file_under_its_hash() {
         let _guard = ::habilis_network_test_tracing::init();

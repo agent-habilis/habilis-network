@@ -46,7 +46,8 @@ pub(crate) fn wall_clock_ms() -> u64 {
 
 /// What a link-vector signature covers, so a signature made for anything else
 /// with the same key can never be replayed as one.
-const LINK_VECTOR_DOMAIN: &[u8] = b"habilis-network-iroh-multihop-transport link-vector v1\0";
+pub(crate) const LINK_VECTOR_DOMAIN: &[u8] =
+    b"habilis-network-iroh-multihop-transport link-vector v1\0";
 
 /// One peer's advertised view of its **own** outbound links plus how to dial its
 /// multihop underlay — the gossiped payload. `seq` orders successive vectors
@@ -84,7 +85,7 @@ pub struct LinkVector {
     pub(crate) signature: Signature,
 }
 
-fn signing_bytes(
+pub(crate) fn signing_bytes(
     origin: &AppId,
     seq: u64,
     underlay: &EndpointAddr,

@@ -119,56 +119,6 @@ mod tests {
         );
     }
 
-    /// The bytes of a ticket minted by the code at the base commit. A change
-    /// here is a wire change: tokens of this shape exist outside the code.
-    const GOLDEN: &str = "7uoCFwgsTez8XFb4njvMAMtE2vJeBnmBrmZUx5yWRCWRQLMdHteB1NQfJibHEK1WioE5QiSF1L29xXB7Jz1Q6z65hGReoUL4qgUyMJ8FijN6j5dJoGV4Z6HZ7iHiabPLdgWqXbLdBMpo7d1DKBM99xrYT79PaLDPMCAtbwHF13yJQ99G9G9LNVeEaaYs9b1Jdex66d8drD2vYGnZvoeJo2dyennE6g8TTVCogg6xvo4ev6RKcaTVLaipT1a6XzUVQg2S";
-
-    #[test]
-    fn encode_matches_the_golden_string() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            sample(false).encode(),
-            GOLDEN,
-            "the encoding matches the golden string"
-        );
-    }
-
-    #[test]
-    fn decode_of_the_golden_string_gives_the_same_fields() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let decoded = BlobTicket::decode(GOLDEN).expect("decode");
-        let expected = sample(false);
-        assert_eq!(
-            decoded.address, expected.address,
-            "the decoded address matches the golden address"
-        );
-        assert_eq!(
-            decoded.secret.as_bytes(),
-            expected.secret.as_bytes(),
-            "the decoded secret matches the golden secret"
-        );
-        assert_eq!(
-            decoded.sha256, expected.sha256,
-            "the decoded hash matches the golden hash"
-        );
-        assert_eq!(
-            decoded.size, expected.size,
-            "the decoded size matches the golden size"
-        );
-        assert_eq!(
-            decoded.lookups, expected.lookups,
-            "the decoded lookups match the golden lookups"
-        );
-        assert_eq!(
-            decoded.password, expected.password,
-            "the decoded password flag matches the golden flag"
-        );
-        assert_eq!(
-            decoded.relay_transport, expected.relay_transport,
-            "the decoded relay transport matches the golden flag"
-        );
-    }
-
     #[test]
     fn password_flag_round_trips() {
         let _guard = ::habilis_network_test_tracing::init();

@@ -16,6 +16,10 @@ mod hash;
 mod node;
 mod produce;
 mod read;
+#[cfg(test)]
+mod row;
+#[cfg(test)]
+mod wire_vectors;
 
 pub use error::{HashError, StreamError};
 pub use hash::{ID_LEN, SECRET_LEN, StreamHash, StreamId, StreamSecret};

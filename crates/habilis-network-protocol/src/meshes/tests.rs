@@ -459,11 +459,6 @@ fn golden_passwordless_id_and_topic_are_pinned() {
     // the topic and holds the id.
     let mesh = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::public_preset())
         .expect("the fixture seed, name and public config form a valid mesh");
-    assert_eq!(
-        mesh.to_string(),
-        "DqrLWcbLaiVzMV2mvqefxWxWmgLCYmGWAK5jCxeTgFqc6dk1MQrfiqayqqpWMQ",
-        "the passwordless id is pinned to its golden text"
-    );
     let topic =
         crypto::derive_topic_id(Keying::Wire(mesh.seed()), mesh.name(), &mesh.config_bytes());
     assert_eq!(
@@ -481,11 +476,6 @@ fn golden_passworded_mesh_id_topic_and_rendezvous_are_pinned() {
     let mut mesh = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::public_preset())
         .expect("the fixture seed, name and public config form a valid mesh");
     mesh.set_password(Password::new("hunter2".to_owned()));
-    assert_eq!(
-        mesh.to_string(),
-        "Xts3MujFJ6LPpDwNyubQmyofWgxZkrhDTx3ohPc8iYvUxpTMyBg1yWJ986wbKXUwQjZfV8Qk9EQcrdUsPTD8k",
-        "the passworded mesh id is pinned to its golden text"
-    );
     assert_eq!(
         format!("{:?}", mesh.topic_id()),
         "TopicId(e9d7266e95ed12b667a35cc6587f2fd3752cd7f5bb4769ed058f932d4a935a59)",
@@ -862,4 +852,35 @@ fn a_relay_url_spelled_other_than_its_canonical_text_is_refused() {
             "the spelling {url} decoded to the config of the canonical one: {decoded:?}"
         );
     }
+}
+
+/// A config that `validate` refuses names a mesh whose id no one can read back: the id encodes, and the parse of
+/// it fails. `try_new` is the door of every mesh built in code, so it refuses such a config, where it used to
+/// build the mesh.
+#[test]
+fn a_config_that_no_id_can_carry_is_refused_when_the_mesh_is_built() {
+    let _guard = ::habilis_network_test_tracing::init();
+    // mDNS on, the relay lookup off, and a transport policy that has the relay carry payload: the relay is off.
+    let config = MeshConfig::new(
+        LookupOpts::loopback().mdns(true),
+        None,
+        None,
+        TransportPolicy::default(),
+    );
+    assert!(
+        config.validate().is_err(),
+        "the config is one that validate refuses"
+    );
+
+    let built = Mesh::try_new(dummy_seed(), dummy_name(), config.clone());
+    let topic = Mesh::for_topic("habilis-network", config);
+
+    assert!(
+        built.is_err(),
+        "try_new built a mesh whose id does not parse"
+    );
+    assert!(
+        topic.is_err(),
+        "for_topic built a mesh whose id does not parse"
+    );
 }
