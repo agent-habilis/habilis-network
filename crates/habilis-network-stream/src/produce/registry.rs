@@ -8,9 +8,12 @@ use habilis_network::protocol;
 use tokio::sync::oneshot;
 
 use crate::code;
-use crate::hash::{StreamId, StreamSecret};
+use crate::hash::{SECRET_LEN, StreamId, StreamSecret};
 
 use std::{fmt, sync};
+/// What a claim of an id that is not open is compared with, so that it does the work of one that is.
+const NO_SECRET: [u8; SECRET_LEN] = [0; SECRET_LEN];
+
 /// A consumer, admitted: the connection and the half the producer writes.
 pub(super) struct Link {
     pub(super) connection: Connection,
@@ -88,11 +91,15 @@ impl Registry {
         secret: &StreamSecret,
     ) -> Result<oneshot::Sender<Link>, u32> {
         let mut entries = self.entries();
-        let entry: Option<(bool, &mut Option<oneshot::Sender<Link>>)> =
-            entries.get_mut(id).map(|entry| {
-                let secret_ok = protocol::ct_eq(secret.as_bytes(), entry.secret.as_bytes());
-                (secret_ok, &mut entry.waiting)
-            });
+        // The secret is compared whether or not the id is open, against a fixed secret on a miss, so the work of a claim
+        // does not tell an id that is not open from a secret that is wrong.
+        let expected = entries
+            .get(id)
+            .map_or(&NO_SECRET, |entry| entry.secret.as_bytes());
+        let secret_ok = protocol::ct_eq(secret.as_bytes(), expected);
+        let entry: Option<(bool, &mut Option<oneshot::Sender<Link>>)> = entries
+            .get_mut(id)
+            .map(|entry| (secret_ok, &mut entry.waiting));
         claim_slot(entry)
     }
 }
@@ -118,3 +125,48 @@ impl fmt::Debug for Link {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::Registry;
+    use crate::code;
+    use crate::hash::{ID_LEN, SECRET_LEN, StreamId, StreamSecret};
+
+    #[test]
+    fn a_claim_of_an_id_that_is_not_open_is_unknown_even_with_the_fixed_secret() {
+        let registry = Registry::default();
+        let id = StreamId::from([1; ID_LEN]);
+        let zero = StreamSecret::from([0; SECRET_LEN]);
+
+        assert_eq!(
+            registry.claim(&id, &zero).err(),
+            Some(code::UNKNOWN),
+            "the secret that an unknown id is compared with must not open it"
+        );
+    }
+
+    #[test]
+    fn a_claim_with_the_right_secret_takes_the_slot_once() {
+        let registry = Registry::default();
+        let id = StreamId::from([2; ID_LEN]);
+        let secret = StreamSecret::from([7; SECRET_LEN]);
+        let _attached = registry.open(id, StreamSecret::from([7; SECRET_LEN]));
+
+        assert!(
+            registry.claim(&id, &secret).is_ok(),
+            "the right secret is admitted"
+        );
+        assert_eq!(
+            registry.claim(&id, &secret).err(),
+            Some(code::TAKEN),
+            "the slot is taken once"
+        );
+        assert_eq!(
+            registry
+                .claim(&id, &StreamSecret::from([8; SECRET_LEN]))
+                .err(),
+            Some(code::UNKNOWN),
+            "a wrong secret is told nothing about the stream"
+        );
+    }
+}
