@@ -315,20 +315,12 @@ pub struct StartedMatch {
 }
 
 /// How many matches past the one held a proposal from outside the roster may name. A peer that was away
-/// for a few matches, or joined late, sees the lobby's epoch a few rematches on of the one it holds, so a
-/// small step must pass; a stranger who names a far epoch would otherwise set it for every peer that
-/// hears it (a proposal of the last epoch, with a session id of 0, outranks every rematch that follows).
+/// for a few matches sees the lobby's epoch a few rematches on of the one it holds, so a small step must pass. Whoever
+/// sends it, a proposal that names a far epoch would otherwise be adopted and set the epoch for every peer that hears it (a
+/// proposal of the last epoch, with a session id of 0, outranks every rematch that follows), and a start that makes its sender a
+/// player must not make the sender able to name one: no proposal grants that right. A peer that is more than a step behind follows the next start
+/// within the step of what it holds, or joins a match that it proposes itself.
 const MAX_EPOCH_STEP: u64 = 8;
-
-/// Where a proposal came from, as the lobby knows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sender {
-    /// A player of the match this peer holds, or this peer. Presence is no claim: any key can say it is
-    /// present, so only the roster of the held match, which the peers of one match share, counts.
-    Member,
-    /// Any other key, including one that said it is present.
-    Stranger,
-}
 
 /// A match as it is proposed: the epoch, the tie-breaker and the roster.
 #[derive(Debug, Clone, Copy)]
@@ -343,23 +335,18 @@ impl<Key: Ord> Proposal<'_, Key> {
     ///
     /// A proposal is taken up when it is a real match (counted from epoch 1, with a roster of at
     /// least two keys, sorted and with no key twice, because the position is the handle), `me` is
-    /// in it, and it outranks the held one; a stranger's proposal also names no epoch more than
-    /// [`MAX_EPOCH_STEP`] past the held one. The rank is the epoch, and between proposals of one
-    /// epoch the lower session id, and between those of one session id the lower roster, so the
-    /// rank is a total order. Proposals of members, which is all that a match's own players send, settle
-    /// on the same one in whatever order they arrive. The step bound of a stranger is measured from what
-    /// the peer holds, so strangers' proposals that are far apart can settle differently in two orders:
-    /// the bound keeps a stranger from setting the epoch far ahead, and does not make it agree.
-    fn accepted_by(&self, me: &Key, held: Option<&Self>, sender: Sender) -> Option<usize> {
+    /// in it, it names no epoch more than [`MAX_EPOCH_STEP`] past the held one, and it outranks the held one. The rank is
+    /// the epoch, and between proposals of one epoch the lower session id, and between those of one session id the lower roster, so
+    /// the rank is a total order. Proposals that name epochs within a step of each other settle on the same one in whatever
+    /// order they arrive; two that are further apart settle by the order, because the bound is measured from what the peer holds.
+    fn accepted_by(&self, me: &Key, held: Option<&Self>) -> Option<usize> {
         let canonical = self.players.windows(2).all(|pair| pair[0] < pair[1]);
         if self.epoch == Epoch::ZERO || self.players.len() < 2 || !canonical {
             return None;
         }
         let handle = self.players.iter().position(|key| key == me)?;
         let held_epoch = held.map_or(Epoch::ZERO, |current| current.epoch);
-        if sender == Sender::Stranger
-            && self.epoch.get() > held_epoch.get().saturating_add(MAX_EPOCH_STEP)
-        {
+        if self.epoch.get() > held_epoch.get().saturating_add(MAX_EPOCH_STEP) {
             return None;
         }
         match held {
@@ -504,9 +491,8 @@ impl Lobby {
     /// which measures staleness against it).
     ///
     /// A proposal that leaves this peer out is somebody else's match: it is ignored, and this peer
-    /// stays in the lobby with the match it held (if any). A proposal from a key that is not a player of
-    /// the held match is also ignored when it names an epoch more than `MAX_EPOCH_STEP` (eight) past
-    /// the held one. Saying that a key is present does not make it a player.
+    /// stays in the lobby with the match it held (if any). A proposal that names an epoch more than `MAX_EPOCH_STEP` (eight) past
+    /// the held one is ignored, whoever sends it.
     ///
     /// Unparseable packets are ignored rather than reported: a peer running
     /// a different version is not something this peer can act on.
@@ -529,16 +515,7 @@ impl Lobby {
                 session_id,
                 players,
             } => {
-                let sender = if self
-                    .started
-                    .as_ref()
-                    .is_some_and(|held| held.players.contains(pubkey))
-                {
-                    Sender::Member
-                } else {
-                    Sender::Stranger
-                };
-                self.adopt(epoch, session_id, players, sender);
+                self.adopt(epoch, session_id, players);
             }
         }
     }
@@ -550,13 +527,7 @@ impl Lobby {
     /// its id may be higher; the id half breaks a tie between two peers
     /// proposing the same epoch at once, and the roster breaks a tie of ids, which a sender chooses. Every
     /// peer applies the rules to the same proposals, so they converge without a round trip.
-    fn adopt(
-        &mut self,
-        epoch: Epoch,
-        session_id: SessionId,
-        players: Vec<AuthorKey>,
-        sender: Sender,
-    ) {
+    fn adopt(&mut self, epoch: Epoch, session_id: SessionId, players: Vec<AuthorKey>) {
         let held = self.started.as_ref().map(|current| Proposal {
             epoch: current.epoch,
             session_id: current.session_id,
@@ -567,8 +538,7 @@ impl Lobby {
             session_id,
             players: &players,
         };
-        let Some(local_handle) = proposal.accepted_by(&self.my_pubkey, held.as_ref(), sender)
-        else {
+        let Some(local_handle) = proposal.accepted_by(&self.my_pubkey, held.as_ref()) else {
             return;
         };
         let local_handle = PlayerHandle::new(local_handle);
@@ -619,7 +589,7 @@ impl Lobby {
         let players: Vec<AuthorKey> = self.present.keys().copied().collect();
         let epoch = self.epoch.next();
         let session_id = session_id_for(&players, &self.my_pubkey, epoch);
-        self.adopt(epoch, session_id, players.clone(), Sender::Member);
+        self.adopt(epoch, session_id, players.clone());
         Ok(LobbyMessage::Start {
             epoch,
             session_id,
@@ -1180,29 +1150,20 @@ mod tests {
         );
     }
 
+    /// Membership cannot be granted by a proposal that the lobby adopts: a key that is not a player sends a start inside the step that names
+    /// it a player, and then a start at the last epoch, which would outrank every match that follows and wedge the lobby.
     #[test]
-    fn a_proposal_after_the_last_epoch_is_a_proposal_not_an_overflow() {
+    fn a_start_that_makes_its_sender_a_player_does_not_let_it_name_any_epoch() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut lobby = lobby_of(1);
-        lobby.on_message(
-            &key(2),
-            &raw(&LobbyMessage::Present { nick: nick("two") }),
-            Tick::new(0),
-        );
-        // A player of the held match may name any epoch: a rematch is a player's act.
-        lobby.on_message(&key(2), &start(1, 5, &[1, 2]), Tick::new(0));
-        lobby.on_message(&key(2), &start(u64::MAX, 5, &[1, 2]), Tick::new(0));
 
-        let proposal = lobby.propose();
+        lobby.on_message(&key(9), &start(1, 0, &[1, 9]), Tick::new(0));
+        lobby.on_message(&key(9), &start(u64::MAX, 0, &[1, 9]), Tick::new(0));
 
         assert_eq!(
-            proposal,
-            Ok(LobbyMessage::Start {
-                epoch: Epoch::new(u64::MAX),
-                session_id: session_id_for(&[key(1), key(2)], &key(1), Epoch::new(u64::MAX)),
-                players: vec![key(1), key(2)],
-            }),
-            "the next epoch after the last is the last, with this peer's own session id"
+            lobby.started().map(|current| current.epoch),
+            Some(Epoch::new(1)),
+            "the second start is far past the step, whoever sends it"
         );
     }
 
