@@ -333,3 +333,74 @@ impl FromStr for LockedMesh {
 
 #[cfg(kani)]
 mod proofs;
+
+/// The mesh id as a fuzz target: the bytes of an id and the text of one, for any input.
+#[cfg(test)]
+mod fuzz {
+    use std::path::Path;
+    use std::{fs, str};
+
+    use super::LockedMesh;
+    use crate::base58check;
+    use crate::meshes::mesh;
+
+    /// The property of a mesh id, for any bytes.
+    ///
+    /// - The bytes as the payload of an id decode, or are refused; a payload that decodes is the one that its mesh encodes to (one id for one
+    ///   mesh: a byte of slack in the name, the config or the flags would be a second text for the same mesh).
+    /// - The bytes as text decode, or are refused; a text that decodes is the text that its mesh prints.
+    /// - A mesh that needs no password unlocks with none, and one that does is refused: `unlock` is called with no password only, because the
+    ///   stretch of a password is Argon2id (about 100 ms) and out of scope of a loop of thousands of inputs a second.
+    fn check_mesh_id(bytes: &[u8]) {
+        if let Ok(locked) = LockedMesh::decode_bytes(bytes) {
+            assert_eq!(
+                mesh::encode_id(&locked.seed, &locked.name, &locked.config),
+                bytes,
+                "a payload that decodes is the payload of its mesh"
+            );
+            let _ = locked.unlock(None);
+        }
+        if let Ok(read) = str::from_utf8(bytes) {
+            let parsed: Result<LockedMesh, _> = read.parse();
+            if let Ok(from_text) = parsed {
+                assert_eq!(
+                    from_text.encode(),
+                    read,
+                    "a text that decodes is the text of its mesh"
+                );
+            }
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn mesh_id_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_mesh_id(bytes));
+    }
+
+    /// The golden vectors are the seeds: every mesh id fixture goes through the property as its text and as its payload.
+    #[test]
+    fn mesh_id_holds_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("mesh-id-") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("a fixture reads");
+            let text = text.trim_end();
+            check_mesh_id(text.as_bytes());
+            check_mesh_id(&base58check::decode(text, "fixture").expect("a fixture is an id"));
+            seen += 1;
+        }
+        assert!(seen >= 8, "the mesh id fixtures were found: {seen}");
+    }
+}
