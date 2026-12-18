@@ -36,6 +36,7 @@ use crate::pending_slices::{Held, NodePending};
 use crate::slice_value::SliceValue;
 use crate::value_caps::{ValueCaps, ValueSize};
 use crate::{structure, wire};
+use habilis_network_util::moment::Moment;
 
 /// The default time a key stays gone, after a signed goodbye or a replaced run. It must cover
 /// `QUIET_TTL` plus `ALIVE_TIMEOUT`: a peer that missed the goodbye keeps the old slice until it
@@ -1052,12 +1053,12 @@ impl SliceStore {
     /// ```
     pub fn expire(&mut self, now: Instant) {
         let ttl = self.limits.tombstone_ttl;
-        let expired: Vec<AuthorKey> = self
+        let tombstones = self
             .slices
             .iter()
-            .filter(|(_, slice)| {
-                slice.value.is_tombstone() && now.saturating_duration_since(slice.since) >= ttl
-            })
+            .filter(|(_, slice)| slice.value.is_tombstone());
+        let expired: Vec<AuthorKey> = tombstones
+            .filter(|(_, slice)| is_due(now, slice.since, ttl))
             .map(|(key, _)| *key)
             .collect();
         for key in expired {
@@ -1065,14 +1066,7 @@ impl SliceStore {
             self.buckets.remove(&key);
             self.keep_gone(key, now);
         }
-        let gone_ttl = self.limits.gone_ttl;
-        while self
-            .gone
-            .front()
-            .is_some_and(|(_, left)| now.saturating_duration_since(*left) >= gone_ttl)
-        {
-            self.gone.pop_front();
-        }
+        expire_gone(&mut self.gone, now, self.limits.gone_ttl);
         self.pending.expire(now);
         let (interval, burst) = (self.limits.write_interval, self.receive_burst());
         self.buckets
@@ -1571,6 +1565,24 @@ fn admit(judged: Judged, room: Room, live: bool) -> Admit {
                 }
             }
         }
+    }
+}
+
+/// Whether something that began at `since` has lasted `ttl` or longer at `now`: a tombstone that gives up its place, a key
+/// that leaves the gone set.
+fn is_due<Stamp: Moment>(now: Stamp, since: Stamp, ttl: Duration) -> bool {
+    now.since(since) >= ttl
+}
+
+/// Drops the keys of the gone set `gone` that have lasted `ttl` at `now`, from the front. The set is ordered by the time that
+/// a key was kept (`keep_in` appends at the end), so the front is the oldest and the first key that is not due ends the
+/// sweep: no key behind it is older.
+fn expire_gone<Name, Stamp: Moment>(gone: &mut VecDeque<(Name, Stamp)>, now: Stamp, ttl: Duration) {
+    while gone
+        .front()
+        .is_some_and(|(_, left)| is_due(now, *left, ttl))
+    {
+        gone.pop_front();
     }
 }
 

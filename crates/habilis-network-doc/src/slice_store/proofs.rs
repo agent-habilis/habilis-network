@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use habilis_network_util::moment::Moment;
+
 use crate::slice_store::{self, Admit, Asked, Judged, Restamp, Room};
 use habilis_network_util::consts::MAX_MESSAGE_SIZE;
 
@@ -406,4 +408,64 @@ fn a_frame_that_loses_spends_nothing_and_only_a_new_key_meets_the_cap() {
         "a tie won by the lower hash, or a resend"
     );
     kani::cover!(admit == Admit::Stale, "a stale frame");
+}
+
+/// A moment of the proofs' clock, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Tick(u8);
+
+impl Moment for Tick {
+    fn since(self, earlier: Self) -> Duration {
+        Duration::from_secs(u64::from(self.0.saturating_sub(earlier.0)))
+    }
+}
+
+/// The gone set is swept from the front, so a set ordered by the time that its keys were kept has no key at or past the TTL
+/// once it is swept, whatever the time and the TTL, and what stays is what was there, in its order, from the first key that
+/// is not due: and keeping a key at a time that is not before the newest keeps the set ordered, which is what the sweep needs.
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_swept_gone_set_has_no_key_at_or_past_the_ttl_and_a_kept_key_keeps_the_order() {
+    let first: u8 = kani::any();
+    let second: u8 = kani::any();
+    kani::assume(first <= second);
+    let now = Tick(kani::any());
+    let ttl_secs: u8 = kani::any();
+    let ttl = Duration::from_secs(u64::from(ttl_secs));
+    let mut gone: VecDeque<(u8, Tick)> = VecDeque::new();
+    gone.push_back((0, Tick(first)));
+    gone.push_back((1, Tick(second)));
+
+    slice_store::expire_gone(&mut gone, now, ttl);
+
+    for (_, kept) in &gone {
+        assert!(
+            now.since(*kept) < ttl,
+            "a key at or past the TTL is still in the gone set"
+        );
+    }
+    let due_first = slice_store::is_due(now, Tick(first), ttl);
+    let due_second = slice_store::is_due(now, Tick(second), ttl);
+    assert!(
+        !due_second || gone.is_empty(),
+        "the newest key is due, and so is every key before it"
+    );
+    assert!(
+        due_first || gone.len() == 2,
+        "nothing is dropped while the oldest key is not due"
+    );
+
+    let newest = second.max(now.0);
+    slice_store::keep_in(&mut gone, 9, Tick(newest), 4);
+    let mut previous: Option<Tick> = None;
+    for (_, stamp) in &gone {
+        assert!(
+            previous.is_none_or(|before| before <= *stamp),
+            "the gone set is no longer ordered by the time that its keys were kept"
+        );
+        previous = Some(*stamp);
+    }
+    kani::cover!(due_first && !due_second, "a part of the set is dropped");
+    kani::cover!(!due_first, "nothing is due");
+    kani::cover!(due_second, "every key is due");
 }
