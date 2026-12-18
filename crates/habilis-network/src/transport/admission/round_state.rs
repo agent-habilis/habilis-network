@@ -4,6 +4,16 @@ use n0_future::task::AbortHandle;
 
 use super::Round;
 
+/// The role of this node in a round: it offered, or it answers an offer of the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum Side {
+    /// This node made the offer.
+    Offering,
+    /// This node answers the offer of the peer.
+    Answering,
+}
+
 /// The round that holds the negotiation slot of a peer, and the role of this node in it: an offer
 /// that it made, or an answer to an offer of the peer. One value, so a slot cannot be an offer with no
 /// round, or hold a round with no role.
@@ -18,6 +28,14 @@ pub(crate) enum RoundState<Abort = AbortHandle> {
 }
 
 impl<Abort> RoundState<Abort> {
+    /// The state of a round that was admitted in `side`, before its task runs.
+    pub(crate) fn admitted(side: Side) -> Self {
+        match side {
+            Side::Offering => Self::Offering(Round::Admitted),
+            Side::Answering => Self::Answering(Round::Admitted),
+        }
+    }
+
     /// Whether a round holds the slot, in either role.
     pub(crate) fn is_held(&self) -> bool {
         !matches!(self, Self::Free)
@@ -38,12 +56,13 @@ impl<Abort> RoundState<Abort> {
         }
     }
 
-    /// The same round in the same role, with its task recorded; a free slot stays free.
-    pub(crate) fn with_task(self, abort: Abort) -> Self {
+    /// The same round in the same role, with its task recorded. A free slot has no round to record it in: the
+    /// handle is given back.
+    pub(crate) fn with_task(self, abort: Abort) -> Result<Self, Abort> {
         match self {
-            Self::Offering(_) => Self::Offering(Round::Running(abort)),
-            Self::Answering(_) => Self::Answering(Round::Running(abort)),
-            Self::Free => Self::Free,
+            Self::Offering(_) => Ok(Self::Offering(Round::Running(abort))),
+            Self::Answering(_) => Ok(Self::Answering(Round::Running(abort))),
+            Self::Free => Err(abort),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Kani proofs of the rule that names the one key of a nickname.
 
-use crate::daemon::state::key_of_error::{self, KeyOfError};
+use crate::daemon::state::key_of_error::{self, KeyOfError, KeysNamed};
 
 /// The keys of `count` slots of `keys`.
 fn keys_of(keys: &[u8; 3], count: usize) -> impl Iterator<Item = u8> + '_ {
@@ -42,10 +42,10 @@ fn a_send_goes_to_the_one_live_key_else_the_one_quiet_key() {
     let live_count: usize = kani::any_where(|count: &usize| *count <= live.len());
     let quiet_count: usize = kani::any_where(|count: &usize| *count <= quiet.len());
 
-    let addressee = key_of_error::sole_live_else_quiet(
-        keys_of(&live, live_count),
-        keys_of(&quiet, quiet_count),
-    );
+    let addressee = key_of_error::sole_live_else_quiet(KeysNamed {
+        live: keys_of(&live, live_count),
+        quiet: keys_of(&quiet, quiet_count),
+    });
 
     match (live_count, quiet_count) {
         (1, _) => assert_eq!(

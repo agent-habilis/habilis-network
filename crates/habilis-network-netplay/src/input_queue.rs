@@ -210,12 +210,12 @@ impl<T: Config, const LEN: usize> InputQueue<T, LEN> {
     ///
     /// Returns the frame it was actually filed under, or [`Frame::NULL`] if it
     /// was dropped (which happens when the delay shrinks and the input lands
-    /// behind what we already have).
+    /// behind what we already have, or when `frame` does not follow the last
+    /// frame offered: the queue is left as it was).
     pub(crate) fn add_input(&mut self, frame: Frame, input: T::Input) -> Frame {
-        debug_assert!(
-            self.last_user_added_frame == Frame::NULL || frame == self.last_user_added_frame + 1,
-            "inputs must be added in consecutive frame order"
-        );
+        if self.last_user_added_frame != Frame::NULL && frame != self.last_user_added_frame + 1 {
+            return Frame::NULL;
+        }
         // The order is that of the frames offered, so a frame that is dropped below counts too.
         self.last_user_added_frame = frame;
         let target = self.advance_queue_head(frame);
@@ -317,6 +317,26 @@ mod tests {
 
     fn queue() -> InputQueue<TestGame> {
         InputQueue::new()
+    }
+
+    #[test]
+    fn an_input_that_skips_a_frame_is_refused_and_leaves_the_queue_as_it_was() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut queue = queue();
+        queue.add_input(Frame::new(0), TestInput(7));
+
+        let skipped = queue.add_input(Frame::new(2), TestInput(9));
+        let repeated = queue.add_input(Frame::new(0), TestInput(9));
+        let next = queue.add_input(Frame::new(1), TestInput(8));
+
+        assert_eq!(skipped, Frame::NULL, "a frame past the next is refused");
+        assert_eq!(repeated, Frame::NULL, "a frame already filed is refused");
+        assert_eq!(next, Frame::new(1), "the frame that follows is filed");
+        assert_eq!(
+            queue.input(Frame::new(1)),
+            (TestInput(8), InputStatus::Confirmed),
+            "and holds its own input"
+        );
     }
 
     #[test]

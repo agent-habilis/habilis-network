@@ -11,6 +11,8 @@ use crate::daemon::state::RendezvousFlag;
 use crate::daemon::state::TestHold;
 use tokio::sync::oneshot;
 
+use std::time::Duration;
+
 use iroh::EndpointId;
 
 use super::config::CoHostPolicy;
@@ -122,11 +124,31 @@ pub(super) fn claims_at_startup(cohost: CoHostPolicy) -> bool {
 /// may; a `Deferred` member only once `meshed`, or after
 /// `cohost_grace` for an empty mesh (then probe-gated in
 /// `beacon::ensure`). Pure + cheap; never blocks `ready`.
-pub(super) fn may_cohost(cohost: CoHostPolicy, meshed: bool, started: Instant) -> bool {
+pub(super) fn may_cohost(cohost: CoHostPolicy, meshed: bool, wait: StartupWait) -> bool {
     match cohost {
         CoHostPolicy::Never => false,
         CoHostPolicy::Eager | CoHostPolicy::EagerProbed => true,
-        CoHostPolicy::Deferred => meshed || started.elapsed() >= tuning::cohost_grace(),
+        CoHostPolicy::Deferred => meshed || wait.since_start >= wait.grace,
+    }
+}
+
+/// How long the event loop has run, and how long a joiner waits for peers before it co-hosts on an empty mesh.
+/// A struct with a name for each, so that a swap of the two cannot compile.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StartupWait {
+    /// The time since the event loop started.
+    pub(super) since_start: Duration,
+    /// The grace of an empty mesh.
+    pub(super) grace: Duration,
+}
+
+impl StartupWait {
+    /// The wait of an event loop that started at `started`, read now.
+    pub(super) fn of(started: Instant) -> Self {
+        Self {
+            since_start: started.elapsed(),
+            grace: tuning::cohost_grace(),
+        }
     }
 }
 /// Does this member read the busy rungs of a private ladder by itself? A member that is not meshed
@@ -134,16 +156,27 @@ pub(super) fn may_cohost(cohost: CoHostPolicy, meshed: bool, started: Instant) -
 /// rungs that were read as ours: the read finds the rung of the beacon. It holds for every policy
 /// that may not co-host, a `discover` session (`Never`) included: the session dials the beacon and
 /// has no other way to learn its rung.
-pub(super) fn reads_ladder_while_unmeshed(
-    cohost: CoHostPolicy,
-    meshed: bool,
-    started: Instant,
-    ladder_len: usize,
-    holds_beacon: bool,
-    reclaim_open: bool,
-) -> bool {
-    let walk_acts = may_cohost(cohost, meshed, started) && reclaim_open;
-    !meshed && !holds_beacon && !walk_acts && ladder_len > 0
+pub(super) fn reads_ladder_while_unmeshed(facts: LadderFacts) -> bool {
+    let walk_acts = may_cohost(facts.cohost, facts.meshed, facts.wait) && facts.reclaim_open;
+    !facts.meshed && !facts.holds_beacon && !walk_acts && facts.ladder_len > 0
+}
+
+/// What a member reads of its rendezvous ladder when it decides to read the busy rungs itself. A struct with
+/// a name for each, so that a swap of the bools cannot compile.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LadderFacts {
+    /// The policy that governs the session.
+    pub(super) cohost: CoHostPolicy,
+    /// The member is meshed.
+    pub(super) meshed: bool,
+    /// How long the loop has run.
+    pub(super) wait: StartupWait,
+    /// The rungs of the ladder: none on a public mesh.
+    pub(super) ladder_len: usize,
+    /// The member holds the beacon.
+    pub(super) holds_beacon: bool,
+    /// The reclaim window is open.
+    pub(super) reclaim_open: bool,
 }
 /// The co-host decision inputs a heal/reclaim tick needs: which policy
 /// governs this session, the rendezvous params to (re)claim under, and
@@ -224,7 +257,11 @@ async fn maybe_cohost_inner(
             return;
         }
     }
-    if may_cohost(arm.policy, state.overlay.is_meshed(), arm.started) {
+    if may_cohost(
+        arm.policy,
+        state.overlay.is_meshed(),
+        StartupWait::of(arm.started),
+    ) {
         // A member that keeps finding the rival probes less often; the reclaim window is not held back.
         let would_probe = arm.params.bind_ports.is_empty() && probes_before_claim(arm.policy);
         if would_probe && probe.is_none() && !state.probe_backoff.due(Instant::now()) {
@@ -853,6 +890,9 @@ fn release_to_rival(
     state.arm_reclaim(Instant::now());
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::super::config::CoHostPolicy;
@@ -864,6 +904,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::beacon::claim;
+    use crate::daemon::cohost_arm::{LadderFacts, StartupWait};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::{cohost_arm, config, state};
     use crate::gossip::event::SilentSink;
@@ -923,58 +964,58 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let started = clock::Instant::now();
         assert!(
-            cohost_arm::reads_ladder_while_unmeshed(
-                CoHostPolicy::Never,
-                false,
-                started,
-                8,
-                false,
-                false
-            ),
+            cohost_arm::reads_ladder_while_unmeshed(LadderFacts {
+                cohost: CoHostPolicy::Never,
+                meshed: false,
+                wait: StartupWait::of(started),
+                ladder_len: 8,
+                holds_beacon: false,
+                reclaim_open: false
+            }),
             "a discover session that is not meshed reads the ladder"
         );
         assert!(
-            !cohost_arm::reads_ladder_while_unmeshed(
-                CoHostPolicy::Never,
-                true,
-                started,
-                8,
-                false,
-                false
-            ),
+            !cohost_arm::reads_ladder_while_unmeshed(LadderFacts {
+                cohost: CoHostPolicy::Never,
+                meshed: true,
+                wait: StartupWait::of(started),
+                ladder_len: 8,
+                holds_beacon: false,
+                reclaim_open: false
+            }),
             "a meshed session reads no ladder"
         );
         assert!(
-            !cohost_arm::reads_ladder_while_unmeshed(
-                CoHostPolicy::Never,
-                false,
-                started,
-                0,
-                false,
-                false
-            ),
+            !cohost_arm::reads_ladder_while_unmeshed(LadderFacts {
+                cohost: CoHostPolicy::Never,
+                meshed: false,
+                wait: StartupWait::of(started),
+                ladder_len: 0,
+                holds_beacon: false,
+                reclaim_open: false
+            }),
             "a public mesh has no ladder"
         );
         assert!(
-            cohost_arm::reads_ladder_while_unmeshed(
-                CoHostPolicy::Deferred,
-                false,
-                started,
-                8,
-                false,
-                false
-            ),
+            cohost_arm::reads_ladder_while_unmeshed(LadderFacts {
+                cohost: CoHostPolicy::Deferred,
+                meshed: false,
+                wait: StartupWait::of(started),
+                ladder_len: 8,
+                holds_beacon: false,
+                reclaim_open: false
+            }),
             "a deferred joiner that is not meshed reads the ladder"
         );
         assert!(
-            !cohost_arm::reads_ladder_while_unmeshed(
-                CoHostPolicy::Eager,
-                false,
-                started,
-                8,
-                false,
-                true
-            ),
+            !cohost_arm::reads_ladder_while_unmeshed(LadderFacts {
+                cohost: CoHostPolicy::Eager,
+                meshed: false,
+                wait: StartupWait::of(started),
+                ladder_len: 8,
+                holds_beacon: false,
+                reclaim_open: true
+            }),
             "an eager member walks the ladder while the reclaim window is open"
         );
     }
@@ -988,36 +1029,36 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let started = clock::Instant::now();
         assert!(
-            cohost_arm::reads_ladder_while_unmeshed(
-                CoHostPolicy::Eager,
-                false,
-                started,
-                8,
-                false,
-                false
-            ),
+            cohost_arm::reads_ladder_while_unmeshed(LadderFacts {
+                cohost: CoHostPolicy::Eager,
+                meshed: false,
+                wait: StartupWait::of(started),
+                ladder_len: 8,
+                holds_beacon: false,
+                reclaim_open: false
+            }),
             "the walk is over: the joiner reads the ladder"
         );
         assert!(
-            !cohost_arm::reads_ladder_while_unmeshed(
-                CoHostPolicy::Eager,
-                false,
-                started,
-                8,
-                false,
-                true
-            ),
+            !cohost_arm::reads_ladder_while_unmeshed(LadderFacts {
+                cohost: CoHostPolicy::Eager,
+                meshed: false,
+                wait: StartupWait::of(started),
+                ladder_len: 8,
+                holds_beacon: false,
+                reclaim_open: true
+            }),
             "the walk acts while the reclaim window is open"
         );
         assert!(
-            !cohost_arm::reads_ladder_while_unmeshed(
-                CoHostPolicy::Eager,
-                false,
-                started,
-                8,
-                true,
-                false
-            ),
+            !cohost_arm::reads_ladder_while_unmeshed(LadderFacts {
+                cohost: CoHostPolicy::Eager,
+                meshed: false,
+                wait: StartupWait::of(started),
+                ladder_len: 8,
+                holds_beacon: true,
+                reclaim_open: false
+            }),
             "a member that holds the beacon does not read its own rung"
         );
     }

@@ -1,7 +1,6 @@
-use std::collections::HashSet;
 use std::future::Future;
 
-use crate::{ChunkError, ChunkHash, ChunkMap, Coverage, FileId, Marking, Root};
+use crate::{ChunkError, ChunkHash, ChunkMap, Coverage, FileId, Live, Marking, PassLedger, Root};
 
 /// The read half: everything needed to *answer* for chunks.
 ///
@@ -136,11 +135,30 @@ pub trait ChunkSource {
 /// # }
 /// ```
 pub trait ChunkStore: ChunkSource {
-    /// Store one chunk, verifying it addresses what the caller claims.
+    /// The chunks that this store took while a reclamation pass was open. A store holds one for its whole life, and
+    /// its clones share it.
+    fn ledger(&self) -> &PassLedger;
+
+    /// Store one chunk, verifying it addresses what the caller claims, and tell the open passes of it so that their
+    /// sweep keeps it. Implementors write [`Self::put_chunk`] and never this.
     ///
     /// # Errors
     /// `blake3(bytes) != hash`, or the backend could not write.
-    fn put(&self, hash: ChunkHash, bytes: &[u8]) -> impl Future<Output = Result<(), ChunkError>>;
+    fn put(&self, hash: ChunkHash, bytes: &[u8]) -> impl Future<Output = Result<(), ChunkError>> {
+        self.ledger().note(hash);
+        self.put_chunk(hash, bytes)
+    }
+
+    /// Write one chunk to the backend, verifying it addresses what the caller claims. Callers use [`Self::put`], which
+    /// notes the chunk for the open passes first.
+    ///
+    /// # Errors
+    /// `blake3(bytes) != hash`, or the backend could not write.
+    fn put_chunk(
+        &self,
+        hash: ChunkHash,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<(), ChunkError>>;
 
     /// Record a leaf row, so its chunks can be named and swept.
     fn put_map(&self, map: &ChunkMap) -> impl Future<Output = Result<(), ChunkError>>;
@@ -170,10 +188,7 @@ pub trait ChunkStore: ChunkSource {
     ///
     /// # Errors
     /// Whatever the backend raises while it deletes.
-    fn sweep_except(
-        &self,
-        live: &HashSet<ChunkHash>,
-    ) -> impl Future<Output = Result<u64, ChunkError>>;
+    fn sweep_except(&self, live: &Live) -> impl Future<Output = Result<u64, ChunkError>>;
 
     /// Drop specific chunks, keeping everything else.
     ///

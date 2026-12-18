@@ -384,6 +384,37 @@ async fn a_sweep_keeps_marked_and_drops_the_rest() {
     );
 }
 
+/// A chunk stored after a pass began survives that pass's sweep, in the browser too.
+#[wasm_bindgen_test]
+async fn a_chunk_stored_during_a_pass_survives_its_sweep() {
+    let store = fresh("sweep-during").await;
+    let before = body(1024, 21);
+    let during = body(1024, 22);
+    let old = ChunkMap::build(&before);
+    let new = ChunkMap::build(&during);
+    store.put_map(&old).await.expect("put_map");
+    store
+        .put(old.leaf(0).expect("one"), &before)
+        .await
+        .expect("put");
+
+    let pass = store.start_marking();
+    store
+        .put(new.leaf(0).expect("one"), &during)
+        .await
+        .expect("put during the pass");
+
+    assert_eq!(
+        pass.sweep().await.expect("sweep"),
+        1,
+        "only the old chunk goes"
+    );
+    assert!(
+        store.has(new.leaf(0).expect("one")).await.expect("has"),
+        "the chunk stored after the pass began is not swept"
+    );
+}
+
 /// Marks are the only thing keeping data alive, in the browser too.
 #[wasm_bindgen_test]
 async fn a_sweep_with_no_marks_clears_everything() {

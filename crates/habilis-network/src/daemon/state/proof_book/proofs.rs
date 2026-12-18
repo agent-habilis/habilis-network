@@ -68,6 +68,18 @@ fn a_proof_that_comes_in_never_evicts_a_live_session() {
             book.get(&2).is_some(),
             "with a session that is not live the new proof is held"
         );
+        if !live_zero {
+            assert!(
+                book.get(&0).is_none(),
+                "the oldest session that is not live is the one that goes"
+            );
+        }
+        if live_zero && !live_one {
+            assert!(
+                book.get(&1).is_none(),
+                "the newer session goes when the older one is live"
+            );
+        }
     }
     kani::cover!(
         live_zero && !live_one,

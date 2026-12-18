@@ -72,6 +72,7 @@ use backend_web::{build_answer, build_offer};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use crate::daemon::state::RendezvousFlag;
+    use crate::transport::webrtc::session_policy::Role;
     use std::time::Duration;
     #[cfg(feature = "iroh-test-utils")]
     use tokio::time::Instant as tokio_Instant;
@@ -199,27 +200,27 @@ mod tests {
     fn the_higher_id_offers_when_the_proof_of_a_direct_path_is_stale() {
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            session_policy::waits_for_the_offer(true, false, None, false),
+            session_policy::waits_for_the_offer(Role::Higher, false, None, false),
             "nothing to say"
         );
         assert!(
-            session_policy::waits_for_the_offer(true, false, Some(PathKind::Ip), true),
+            session_policy::waits_for_the_offer(Role::Higher, false, Some(PathKind::Ip), true),
             "the proof holds"
         );
         assert!(
-            !session_policy::waits_for_the_offer(true, true, None, false),
+            !session_policy::waits_for_the_offer(Role::Higher, true, None, false),
             "a frame is held for the peer"
         );
         assert!(
-            !session_policy::waits_for_the_offer(true, false, Some(PathKind::Relay), true),
+            !session_policy::waits_for_the_offer(Role::Higher, false, Some(PathKind::Relay), true),
             "the pair reads as relay although it was proven"
         );
         assert!(
-            session_policy::waits_for_the_offer(true, false, Some(PathKind::Relay), false),
+            session_policy::waits_for_the_offer(Role::Higher, false, Some(PathKind::Relay), false),
             "never proven: the lower id offers"
         );
         assert!(
-            !session_policy::waits_for_the_offer(false, false, Some(PathKind::Ip), true),
+            !session_policy::waits_for_the_offer(Role::Lower, false, Some(PathKind::Ip), true),
             "the lower id never waits"
         );
     }

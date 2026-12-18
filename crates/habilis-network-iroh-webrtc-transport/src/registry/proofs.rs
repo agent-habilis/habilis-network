@@ -52,22 +52,35 @@ impl SlotMap<u8> for Cells {
 type Expected = Option<(u64, bool)>;
 
 /// Any three steps of reserve, fulfil, remove, remove at a generation (a stale one among them) and clear,
-/// over three peers: the table agrees with a plain oracle (a model that sits beside the code, not in it) at every step. A peer holds at most one slot, a
+/// over two peers, from a table that holds one reservation of a peer already and counts generations from any number: the table
+/// agrees with a plain oracle (a model that sits beside the code, not in it) at every step. A peer holds at most one slot, a
 /// reservation is never live, a slot is filled only by the generation that reserved it, only the
 /// generation that reserved a slot releases it (a stale generation leaves a newer slot alone), generations
 /// are never reused, and the filled count is the number of live peers.
 #[kani::proof]
 #[kani::unwind(8)]
 fn the_table_follows_the_slot_rules_for_any_steps() {
+    let base: u64 = kani::any_where(|base: &u64| *base < 1_000_000);
     let mut table: SlotTable<u8, Cells> = SlotTable {
         map: Cells {
             slots: array::from_fn(|_| None),
         },
-        next_generation: 0,
+        next_generation: base,
         value: PhantomData,
     };
     let mut model: [Expected; PEERS] = [None; PEERS];
-    let mut issued = 0u64;
+    let mut issued = base;
+    // One slot is held already, so that a step can remove it, reserve the peer again, and release it with
+    // the generation that it held: a stale generation against a newer slot of the same peer.
+    let first = table.reserve(0);
+    assert_eq!(
+        first,
+        Some(base),
+        "the first reservation takes the first generation"
+    );
+    model[0] = Some((base, false));
+    issued += 1;
+    let mut stale_against_newer = false;
 
     for _ in 0..3 {
         let peer: u8 = kani::any_where(|peer: &u8| usize::from(*peer) < PEERS);
@@ -111,6 +124,7 @@ fn the_table_follows_the_slot_rules_for_any_steps() {
             3 => {
                 let live = table.remove_if_generation(&peer, generation);
                 let matches = model[place].is_some_and(|(held, _)| held == generation);
+                stale_against_newer |= model[place].is_some_and(|(held, _)| generation < held);
                 assert_eq!(
                     live,
                     matches && model[place].is_some_and(|(_, full)| full),
@@ -156,7 +170,11 @@ fn the_table_follows_the_slot_rules_for_any_steps() {
             "the filled count is the live peers"
         );
     }
-    kani::cover!(issued >= 2, "two reservations");
+    kani::cover!(issued >= base + 2, "two reservations");
+    kani::cover!(
+        stale_against_newer,
+        "a stale generation released against a newer slot of the same peer"
+    );
     kani::cover!(
         model.iter().any(|held| held.is_some_and(|(_, full)| full)),
         "a live peer"

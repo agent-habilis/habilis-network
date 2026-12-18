@@ -5,7 +5,7 @@ use std::mem;
 
 use n0_future::task::AbortHandle;
 
-use super::{Round, RoundEpoch, RoundState};
+use super::{Round, RoundEpoch, RoundState, Side};
 
 /// Everything held under one peer. `Abort` is the handle that cancels the task of a round, and `Conn` is the weak
 /// handle of a connection; each is a parameter so that a proof can build a slot without the handles of the network.
@@ -38,12 +38,8 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     }
 
     /// A round takes the slot: it is admitted, and its epoch is the one that its guard names.
-    pub(crate) fn begin(&mut self, outgoing: bool) -> RoundEpoch {
-        self.state = if outgoing {
-            RoundState::Offering(Round::Admitted)
-        } else {
-            RoundState::Answering(Round::Admitted)
-        };
+    pub(crate) fn begin(&mut self, side: Side) -> RoundEpoch {
+        self.state = RoundState::admitted(side);
         self.epoch = self.epoch.next();
         self.epoch
     }
@@ -87,11 +83,15 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     /// The task of the round `epoch` is spawned: record it, only if that round still holds a slot that is
     /// claimed. Gives the handle back when it was not recorded, for the caller to cancel.
     pub(crate) fn track(&mut self, epoch: RoundEpoch, abort: Abort) -> Option<Abort> {
-        if self.state.is_held() && self.epoch.holds(epoch) {
-            self.state = mem::replace(&mut self.state, RoundState::Free).with_task(abort);
-            None
-        } else {
-            Some(abort)
+        if !self.epoch.holds(epoch) {
+            return Some(abort);
+        }
+        match mem::replace(&mut self.state, RoundState::Free).with_task(abort) {
+            Ok(recorded) => {
+                self.state = recorded;
+                None
+            }
+            Err(abort) => Some(abort),
         }
     }
 }

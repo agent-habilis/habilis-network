@@ -18,6 +18,14 @@ pub(super) enum Hold<Time = Instant> {
     Probed(Time),
 }
 
+/// The two times that the idle rule reads: now, and when a send last used the connection. A struct with a name for each,
+/// so that a swap of the two cannot compile (a swap would never close a connection in use).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Stamps<Time> {
+    pub(super) now: Time,
+    pub(super) last_used: Time,
+}
+
 impl<Time: Moment> Hold<Time> {
     /// The hold after the probe of the connection ended at `now`. A connection that a send took is a
     /// connection in use, and its hold stays; a probe hold that ended stays as it ended.
@@ -33,14 +41,13 @@ impl<Time: Moment> Hold<Time> {
     /// connection that a send holds or a probe still runs.
     pub(super) fn is_idle(
         self,
-        now: Time,
-        last_used: Time,
+        stamps: Stamps<Time>,
         probe_hold: Duration,
         idle_window: impl FnOnce() -> Duration,
     ) -> bool {
         match self {
-            Self::Probed(ended) => now.since(ended) >= probe_hold,
-            Self::Used | Self::Probing => now.since(last_used) >= idle_window(),
+            Self::Probed(ended) => stamps.now.since(ended) >= probe_hold,
+            Self::Used | Self::Probing => stamps.now.since(stamps.last_used) >= idle_window(),
         }
     }
 }
