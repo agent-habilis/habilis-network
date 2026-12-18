@@ -93,7 +93,8 @@ impl ChunkClient {
     }
 
     /// The map of `root` from the first source that gives one that checks. The answer is read up to the bytes
-    /// that a map of `stored_size` has, and no further.
+    /// that a map of `stored_size` has, and no further. A holder past its serve budget gives the absent answer, so a
+    /// round of absent answers is asked again after a wait, as a chunk is.
     async fn map_from_any(
         &self,
         holders: &mut [Source],
@@ -103,18 +104,10 @@ impl ChunkClient {
         let limit = chunk_count(stored_size)
             .saturating_mul(HASH_BYTES)
             .saturating_add(MAP_HEADER_BYTES);
-        let mut last = FetchError::NoSource;
-        for holder in holders.iter_mut().filter(|holder| !holder.failed) {
-            let answer: Result<ChunkMap, FetchError> = self
-                .exchange(holder, ChunkRequest::Map(root), limit, 0)
-                .await
-                .and_then(|answer| decode_map(&answer, root, stored_size));
-            match answer {
-                Ok(map) => return Ok(map),
-                Err(error) => last = refuse(holder, error),
-            }
-        }
-        Err(last)
+        self.ask_until_answered(holders, ChunkRequest::Map(root), limit, 0, |answer| {
+            decode_map(answer, root, stored_size)
+        })
+        .await
     }
 
     /// Chunk `index` from the first source that gives one that checks against `map`. The answer is read up to the
@@ -134,29 +127,46 @@ impl ChunkClient {
             root: map.root(),
             index: wire_index,
         };
-        let mut last = FetchError::NoSource;
-        for wait in 0..=CHUNK_BUSY_WAITS {
-            if wait > 0 {
+        self.ask_until_answered(holders, request, limit, index, |answer| {
+            decode_chunk(answer, map, index)
+        })
+        .await
+    }
+
+    /// The first answer to `request` that `decode` accepts, asked of the holders that did not fail. A holder that gave
+    /// the map and then the absent answer is past its serve budget, which comes back with the next window, so only the
+    /// holders that gave the absent answer are asked again, after `busy_wait`, for as many rounds as
+    /// [`another_round`] allows.
+    async fn ask_until_answered<Answer>(
+        &self,
+        holders: &mut [Source],
+        request: ChunkRequest,
+        limit: usize,
+        index: usize,
+        decode: impl Fn(&[u8]) -> Result<Answer, FetchError>,
+    ) -> Result<Answer, FetchError> {
+        let mut rounds_done = 0;
+        loop {
+            if rounds_done > 0 {
                 n0future_time::sleep(self.busy_wait).await;
             }
-            last = FetchError::NoSource;
+            let mut last = FetchError::NoSource;
             for holder in holders.iter_mut().filter(|holder| !holder.failed) {
-                let answer: Result<Vec<u8>, FetchError> = self
+                let answer: Result<Answer, FetchError> = self
                     .exchange(holder, request, limit, index)
                     .await
-                    .and_then(|answer| decode_chunk(&answer, map, index));
+                    .and_then(|answer| decode(&answer));
                 match answer {
-                    Ok(chunk) => return Ok(chunk),
+                    Ok(answer) => return Ok(answer),
                     Err(error) => last = refuse(holder, error),
                 }
             }
-            // A holder gave the map, so an absent chunk is its serve budget, which comes back with the next window.
-            // Only the holders that gave the absent answer are still eligible.
-            if holders.iter().all(|holder| holder.failed) {
-                break;
+            rounds_done += 1;
+            let holders_left = holders.iter().any(|holder| !holder.failed);
+            if !another_round(rounds_done, holders_left) {
+                return Err(last);
             }
         }
-        Err(last)
     }
 
     /// The connection to `holder`, made on the first call and kept for the next ones.
@@ -202,6 +212,12 @@ impl ChunkClient {
             .await
             .unwrap_or(Err(FetchError::Stalled))
     }
+}
+
+/// Whether the fetch asks the holders again after `rounds_done` rounds: some holder did not fail, and the waits that
+/// the budget of a holder can need are not spent.
+fn another_round(rounds_done: usize, holders_left: bool) -> bool {
+    holders_left && rounds_done <= CHUNK_BUSY_WAITS
 }
 
 /// Notes that `holder` gave `error`, and gives the error back. A holder that has not the chunk (the absent answer)
@@ -439,6 +455,49 @@ mod tests {
             client.close().await;
             busy_node.close().await;
             corrupt.close().await;
+        });
+    }
+
+    /// A script that serves `value` honestly, but gives the absent answer for the first `busy` MAP requests, as a
+    /// holder past its serve budget does.
+    fn busy_map(
+        value: &[u8],
+        busy: usize,
+    ) -> impl FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static {
+        let mut refused = 0;
+        let mut serve = honest(value, |answer| answer);
+        move |request| match ChunkRequest::decode(request)? {
+            ChunkRequest::Map(_) if refused < busy => {
+                refused += 1;
+                Some(ABSENT.to_vec())
+            }
+            ChunkRequest::Map(_) | ChunkRequest::Chunk { .. } => serve(request),
+        }
+    }
+
+    /// A map request that a holder past its serve budget answers with the absent answer is asked again after a
+    /// wait, as a chunk request is: the fetch does not end with the absent answer of the first one.
+    #[test]
+    fn a_holder_past_its_budget_for_the_map_is_asked_again_after_a_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let value = value();
+            let (chunks, pointer, client) = asker_side(&value).await;
+            let holder = serve_with(busy_map(&value, 2)).await;
+            let fetched: Result<Vec<u8>, FetchError> = ChunkClient::new(client.clone())
+                .busy_wait(Duration::from_millis(20))
+                .fetch(
+                    slice::from_ref(&holder.address),
+                    pointer,
+                    chunks.stored_size(pointer),
+                )
+                .await;
+            assert_eq!(
+                fetched,
+                Ok(value),
+                "the holder gave the absent answer to the map request twice and then served: the fetch must wait and ask again"
+            );
+            client.close().await;
+            holder.close().await;
         });
     }
 
