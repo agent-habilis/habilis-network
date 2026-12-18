@@ -51,6 +51,9 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
         stage: Stage::Report,
     },
     MutantCrate {
+        // Baseline, run at one job in three parts under a heavy machine load (the seconds are not valid): 245 mutants. Before the tests of this
+        // part, 10 missed (the doc error source, the pending expiry boundary, `pointers`, the slice cap boundary, `held_keys`, three in
+        // the token bucket, one log-only) and 4 timeouts (loops that hang: `keep_in`, `seal_body`); after, 0 missed but the log-only one, which is excluded.
         name: "habilis-network-doc",
         features: None,
         test_args: &["--lib"],
@@ -68,7 +71,7 @@ pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
     },
     MutantCrate {
         name: "habilis-network-util",
-        features: None,
+        features: Some("host"),
         test_args: &["--lib"],
         timeout: Duration::from_mins(2),
         seconds_per_mutant: 2,

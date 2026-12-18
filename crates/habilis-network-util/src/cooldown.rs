@@ -217,3 +217,39 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod boundary_tests {
+    use std::time::Duration;
+
+    use super::Cooldown;
+    use crate::clock::Instant;
+
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    /// A key is on cooldown for less than the window, and off it at exactly the window; a note drops the entries that are at exactly
+    /// the window, and the table says whether it holds any.
+    #[test]
+    fn the_window_ends_at_exactly_its_length() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut cooldown: Cooldown<u8> = Cooldown::new(WINDOW);
+        assert!(cooldown.is_empty(), "a new throttle is empty");
+        cooldown.note(1, start);
+        assert!(!cooldown.is_empty(), "a throttle with a key is not empty");
+        assert!(
+            cooldown.on_cooldown(&1, start + Duration::from_millis(9_999)),
+            "a key is on cooldown just inside the window"
+        );
+        assert!(
+            !cooldown.on_cooldown(&1, start + WINDOW),
+            "a key is off cooldown at exactly the window"
+        );
+        cooldown.note(2, start + WINDOW);
+        assert_eq!(
+            cooldown.len(),
+            1,
+            "the key at exactly the window was dropped"
+        );
+    }
+}

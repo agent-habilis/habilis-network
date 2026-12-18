@@ -139,4 +139,10 @@ exclude_re = [
     "replace \\| with \\^ in flags_byte",
     # reason: equivalent: the masks of the known flags are made of distinct single bits, so `|` and `^` build the same mask (lookup.rs KNOWN_TRANSPORT_BITS and KNOWN_FEATURES).
     "meshes/lookup.rs:\\d+:\\d+: replace \\| with \\^$",
+    # reason: log-only: it picks whether a debug line is written (SliceStore::hold_pending logs the eviction at the pending cap, and nothing else reads the outcome there).
+    "slice_store\\.rs:\\d+:\\d+: replace == with != in SliceStore::hold_pending",
+    # reason: test-only switch: off in production, and no hermetic unit test sets it (it is a process-global), so forcing it off changes nothing that a test reads here (tuning.rs topic_mdns_only_for_test).
+    "replace topic_mdns_only_for_test -> bool with false",
+    # reason: test-only switch: off in production, and no hermetic unit test sets it (it is a process-global), so forcing it off changes nothing that a test reads here (tuning.rs directory_private_for_test).
+    "replace directory_private_for_test -> bool with false",
 ]
