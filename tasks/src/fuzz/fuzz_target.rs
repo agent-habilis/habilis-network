@@ -113,4 +113,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "sealed-body",
+        package: "habilis-network-doc",
+        source: "crates/habilis-network-doc/src/wire.rs",
+        test: "wire::fuzz::sealed_body_holds_for_any_bytes",
+        max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];
