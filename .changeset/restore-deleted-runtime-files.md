@@ -15,10 +15,16 @@ The files of a live daemon under the runtime base, and what keeps each one.
 - `<state>.run.tmp`: safe to lose (it lives only while a start writes).
 - `<state>.json`: rewritten each 10 s.
 - `<nick>.tracing.log`: rewritten (census lines each 10 s).
-- `<nick>.ipc.sock`: restored (the cleaner skips a socket).
+- `<nick>.ipc.sock`: restored while this daemon holds its daemon lock (the
+  cleaner skips a socket).
 - `<nick>.chunks/` chunk, map and bind files: kept fresh (walk each hour).
 - `<nick>.chunks/` empty folders: safe to lose (a write makes them again).
 - blob spool files that the ledger names: kept fresh (walk each hour).
 - blob spool files of an earlier run: safe to lose.
 - `<mesh16>/` mesh folder: safe to lose (a start makes it again).
 - `locks/` folder: safe to lose (never empty while its lock file lives).
+
+The loss: the cleaner deletes a file whose times are all 3 days old. After
+a sleep of the machine of 3 days or more, the cleaner can run before the
+first walk of the chunk folder or the blob spool. It can then delete chunk
+files and spool files, and the daemon does not make these files again.
