@@ -294,7 +294,6 @@ pub(crate) async fn drive_session(
     let mut buffer = vec![0u8; 2000];
     let mut next_wake = Instant::now();
     let mut consecutive_recv_errors: usize = 0;
-    let mut phase = ConnectionPhase::Healthy;
     let mut disconnected_at: Option<Instant> = None;
 
     let end = loop {
@@ -363,17 +362,24 @@ pub(crate) async fn drive_session(
             }
         }
 
-        match pump_outputs(&mut rtc, &socket, channel_id, remote, &in_tx, &mut phase).await {
+        match pump_outputs(
+            &mut rtc,
+            &socket,
+            channel_id,
+            remote,
+            &in_tx,
+            &mut disconnected_at,
+        )
+        .await
+        {
             Ok(wake) => next_wake = wake,
             Err(end) => break end,
         }
         // ICE can come back from `disconnected` by itself: the session ends when it has stayed so for the grace,
         // the same rule as the browser hub.
-        let now = Instant::now();
-        disconnected_at = disconnected_since(phase, disconnected_at, now);
         if let Some(since) = disconnected_at {
-            let elapsed_ms = now.saturating_duration_since(since).as_secs_f64() * 1000.0;
-            if watch_step(phase, elapsed_ms) == WatchStep::Remove {
+            let elapsed_ms = since.elapsed().as_secs_f64() * 1000.0;
+            if watch_step(ConnectionPhase::Disconnected, elapsed_ms) == WatchStep::Remove {
                 break SessionEnd::Closed("ICE disconnected past the grace");
             }
         }
@@ -429,7 +435,7 @@ async fn pump_outputs(
     channel_id: ChannelId,
     remote: EndpointId,
     in_tx: &mpsc::Sender<InboundPacket>,
-    phase: &mut ConnectionPhase,
+    disconnected_at: &mut Option<Instant>,
 ) -> Result<Instant, SessionEnd> {
     loop {
         let output = rtc
@@ -454,13 +460,16 @@ async fn pump_outputs(
                 return Err(SessionEnd::Closed("data channel closed"));
             }
             Output::Event(Event::IceConnectionStateChange(state)) => {
-                *phase = match state {
+                // Each event moves the time that the disconnect began: a recovery and a second disconnect inside one pump are two
+                // disconnects, and the second one gets its own grace.
+                let phase = match state {
                     IceConnectionState::Disconnected => ConnectionPhase::Disconnected,
                     IceConnectionState::New
                     | IceConnectionState::Checking
                     | IceConnectionState::Connected
                     | IceConnectionState::Completed => ConnectionPhase::Healthy,
                 };
+                *disconnected_at = disconnected_since(phase, *disconnected_at, Instant::now());
             }
             Output::Event(
                 Event::Connected
