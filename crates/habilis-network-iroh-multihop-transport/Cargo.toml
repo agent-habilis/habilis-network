@@ -50,6 +50,8 @@ serde.workspace = true
 test-hooks = []
 
 [dev-dependencies]
+# The fuzz targets of the decoders, which replay their corpus under `cargo test`.
+bolero.workspace = true
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 tokio.workspace = true
 # The vectors of the wire read and write JSON.

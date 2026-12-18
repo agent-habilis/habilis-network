@@ -86,4 +86,13 @@ pub(crate) const FUZZ_TARGETS: &[FuzzTarget] = &[
         rss_mb: 1024,
         malloc_mb: 128,
     },
+    FuzzTarget {
+        name: "cell",
+        package: "habilis-network-iroh-multihop-transport",
+        source: "crates/habilis-network-iroh-multihop-transport/src/cell.rs",
+        test: "cell::fuzz::cell_holds_for_any_bytes",
+        max_len: 512,
+        rss_mb: 1024,
+        malloc_mb: 128,
+    },
 ];

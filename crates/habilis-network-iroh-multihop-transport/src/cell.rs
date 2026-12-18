@@ -98,3 +98,97 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod fuzz {
+    use std::fs;
+    use std::path::Path;
+
+    use super::{Cell, FrameTooLong, MAX_CELL_BYTES, frame_len, frame_prefix};
+
+    /// What a cell decoder must hold for any bytes: the length prefix is refused past the bound or round trips, and a body that decodes
+    /// is a cell whose encoding reads back as itself.
+    fn check_cell(bytes: &[u8]) {
+        let head: Option<&[u8; 4]> = bytes.first_chunk();
+        if let Some(prefix) = head {
+            match frame_len(*prefix) {
+                Ok(len) => {
+                    assert!(
+                        len <= MAX_CELL_BYTES,
+                        "a length past the bound was admitted: {len}"
+                    );
+                    assert_eq!(
+                        frame_prefix(len),
+                        Ok(*prefix),
+                        "the prefix of a length is the bytes it was read from"
+                    );
+                }
+                Err(FrameTooLong(announced)) => {
+                    assert!(
+                        usize::try_from(announced).map_or(true, |len| len > MAX_CELL_BYTES),
+                        "a length within the bound was refused: {announced}"
+                    );
+                }
+            }
+        }
+        let read: Result<(Cell, &[u8]), postcard::Error> = postcard::take_from_bytes(bytes);
+        if let Ok((cell, rest)) = read {
+            let used = &bytes[..bytes.len() - rest.len()];
+            let written = postcard::to_allocvec(&cell).expect("a cell that was read serializes");
+            // Postcard reads a varint with padding (a length of 38 as `a6 00`), so two byte strings can be one cell: the form is not
+            // canonical, and nothing signs the bytes of a cell. What holds: the encoder writes the shortest form, and what it writes
+            // reads back as the same cell and as the same bytes.
+            assert!(
+                written.len() <= used.len(),
+                "the encoder wrote more than the bytes that it read"
+            );
+            let (again, left): (Cell, &[u8]) =
+                postcard::take_from_bytes(&written).expect("a cell that was written reads back");
+            assert!(
+                left.is_empty(),
+                "a cell that was written is read to its end"
+            );
+            assert_eq!(again, cell, "a cell reads back as itself");
+            assert_eq!(
+                postcard::to_allocvec(&again).expect("a cell serializes"),
+                written,
+                "the encoding of a cell is a fixed point"
+            );
+        }
+    }
+
+    /// Any bytes, under the engine. Under `cargo test` this replays the checked-in corpus and crashes and runs no random input.
+    #[test]
+    fn cell_holds_for_any_bytes() {
+        bolero::check!()
+            .with_iterations(0)
+            .for_each(|bytes: &[u8]| check_cell(bytes));
+    }
+
+    /// The golden vectors are the seeds: every fixture of a cell and of a length prefix goes through the property.
+    #[test]
+    fn cell_holds_for_the_golden_vectors() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors");
+        let mut seen = 0;
+        for entry in fs::read_dir(dir).expect("the fixtures are there") {
+            let path = entry.expect("an entry").path();
+            let name: &str = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !name.starts_with("cell-") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("a fixture reads");
+            let hex = text.trim_end();
+            let mut bytes: Vec<u8> = Vec::new();
+            for at in (0..hex.len()).step_by(2) {
+                bytes.push(u8::from_str_radix(&hex[at..at + 2], 16).expect("a fixture is hex"));
+            }
+            check_cell(&bytes);
+            seen += 1;
+        }
+        assert!(seen >= 5, "the cell fixtures were found: {seen}");
+    }
+}

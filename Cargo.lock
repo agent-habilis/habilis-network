@@ -1733,6 +1733,7 @@ version = "0.8.4"
 dependencies = [
  "anyhow",
  "blake3",
+ "bolero",
  "bytes",
  "habilis-network-iroh-transport-util",
  "habilis-network-iroh-webrtc-transport",
