@@ -113,7 +113,8 @@ function checkSafeIntegers(): number {
 }
 
 function git(args: string[]): string {
-  const proc = spawnSync("git", args, { cwd: ROOT, encoding: "utf8" });
+  // The fuzz corpora make a diff of thousands of files, past the default 1 MiB of output.
+  const proc = spawnSync("git", args, { cwd: ROOT, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
   if (proc.status !== 0) throw new Error(`git ${args.join(" ")}: ${proc.stderr}`);
   return proc.stdout;
 }
