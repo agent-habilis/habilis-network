@@ -3,8 +3,8 @@
 use crate::daemon::state::proof_book::{
     self, ANSWERS_PER_MINUTE, ANSWERS_PER_MINUTE_MAX, ProofBook,
 };
-use crate::table::vec_table::VecTable;
 use crate::util::clock::Instant;
+use crate::util::table::vec_table::VecTable;
 
 /// This proves the clamp of the answer cap; the rule that a small book answers the floor of 30 askers a minute is
 /// the unit test `a_small_book_still_answers_thirty_askers_a_minute`. The answers per minute never fall below the documented floor, whatever the roster, never pass the ceiling of

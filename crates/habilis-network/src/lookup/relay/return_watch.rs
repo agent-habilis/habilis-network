@@ -4,6 +4,8 @@ use std::time::Duration;
 use iroh::RelayUrl;
 use n0_future::time::Instant;
 
+use crate::util::moment::Moment;
+
 /// The lower rungs that a member homed on a later rung can return to, each with the time since
 /// which it answered every probe round.
 #[derive(Debug)]
@@ -18,20 +20,6 @@ impl<Rung, Time> Default for ReturnWatch<Rung, Time> {
             answering: Vec::new(),
             last_round: None,
         }
-    }
-}
-
-/// A point of time that the watch compares: the time that a round ended at. The node runs one clock
-/// (`Instant`), and a proof runs another (a count of seconds), because Kani cannot hold an `Instant`: the
-/// trait is the seam between the two, and the watch is the same code on both.
-pub(super) trait Moment: Copy {
-    /// The time from `earlier` to `self`, nothing if `earlier` is later.
-    fn elapsed_since(self, earlier: Self) -> Duration;
-}
-
-impl Moment for Instant {
-    fn elapsed_since(self, earlier: Self) -> Duration {
-        self.duration_since(earlier)
     }
 }
 
@@ -50,7 +38,7 @@ impl<Rung: Clone + PartialEq, Time: Moment> ReturnWatch<Rung, Time> {
     ) -> Option<Rung> {
         let last_round = self.last_round.replace(now);
         let mut previous = mem::take(&mut self.answering);
-        if last_round.is_some_and(|last| now.elapsed_since(last) > max_gap) {
+        if last_round.is_some_and(|last| now.since(last) > max_gap) {
             previous.clear();
         }
         for rung in answered {
@@ -61,7 +49,7 @@ impl<Rung: Clone + PartialEq, Time: Moment> ReturnWatch<Rung, Time> {
         let (held_rung, _) = self
             .answering
             .iter()
-            .find(|(_, since)| now.elapsed_since(*since) >= hold)?;
+            .find(|(_, since)| now.since(*since) >= hold)?;
         Some(held_rung.clone())
     }
 }

@@ -2,14 +2,15 @@
 
 use std::time::Duration;
 
-use crate::lookup::relay::return_watch::{Moment, ReturnWatch};
+use crate::lookup::relay::return_watch::ReturnWatch;
+use crate::util::moment::Moment;
 
 /// A second on a clock that starts at zero, so a proof needs no `Instant`.
 #[derive(Clone, Copy)]
 struct Second(u32);
 
 impl Moment for Second {
-    fn elapsed_since(self, earlier: Self) -> Duration {
+    fn since(self, earlier: Self) -> Duration {
         Duration::from_secs(u64::from(self.0.saturating_sub(earlier.0)))
     }
 }

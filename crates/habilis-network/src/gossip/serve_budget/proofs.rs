@@ -1,8 +1,8 @@
 //! Kani proofs of the serve budget, on `u8` slots, a `u8` clock and a table on an array.
 
 use crate::gossip::serve_budget::{ServeBudget, ServeLimits};
-use crate::table::Table;
-use crate::table::vec_table::VecTable;
+use crate::util::table::Table;
+use crate::util::table::vec_table::VecTable;
 
 /// The length of a window in the proofs' clock.
 const WINDOW: u8 = 2;

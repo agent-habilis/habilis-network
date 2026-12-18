@@ -8,7 +8,7 @@ use habilis_network_util::clock::Instant;
 use habilis_network_util::tuning::{DIGEST_PULL_TTL, DIGEST_PULLS_OPEN};
 use iroh::EndpointId;
 
-use crate::table::Table;
+use crate::util::table::Table;
 
 /// The pulls of this node, keyed by the holder endpoint, the channel and the author of the slice
 /// that was asked for. A frame that answers a pull skips the duplicate gate and takes no token.

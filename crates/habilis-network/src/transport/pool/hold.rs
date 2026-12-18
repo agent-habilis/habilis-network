@@ -4,17 +4,7 @@ use std::time::Duration;
 
 use n0_future::time::Instant;
 
-/// A point of time that a hold compares: the time that a probe ended or a send last used the connection.
-pub(super) trait Moment: Copy {
-    /// The time from `earlier` to `self`, nothing if `earlier` is later.
-    fn since(self, earlier: Self) -> Duration;
-}
-
-impl Moment for Instant {
-    fn since(self, earlier: Self) -> Duration {
-        self.saturating_duration_since(earlier)
-    }
-}
+use crate::util::moment::Moment;
 
 /// Why a pooled connection is held, which decides when it closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

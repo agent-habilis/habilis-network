@@ -45,7 +45,7 @@ mod tests {
     #[test]
     fn a_fresh_failure_puts_the_endpoint_on_cooldown() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut failures = Cooldown::new(DIAL_FAILURE_COOLDOWN);
+        let mut failures: Cooldown<iroh::EndpointId> = Cooldown::new(DIAL_FAILURE_COOLDOWN);
         let bob = testing::endpoint_id(1);
         let now = Instant::now();
         failures.note(bob, now);
@@ -63,7 +63,7 @@ mod tests {
     #[test]
     fn an_expired_failure_allows_the_dial_and_is_pruned() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut failures = Cooldown::new(DIAL_FAILURE_COOLDOWN);
+        let mut failures: Cooldown<iroh::EndpointId> = Cooldown::new(DIAL_FAILURE_COOLDOWN);
         let bob = testing::endpoint_id(1);
         let failed_at = Instant::now();
         failures.note(bob, failed_at);

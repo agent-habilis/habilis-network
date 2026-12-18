@@ -10,7 +10,7 @@ use habilis_network_util::tuning::{
 };
 use iroh::EndpointId;
 
-use crate::table::Table;
+use crate::util::table::Table;
 
 /// The answers that this node gives to slice pulls and page requests in one window.
 ///

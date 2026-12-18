@@ -8,10 +8,12 @@
 //! `PeerInfo`-reflood throttle (see `habilis-network`'s `EventLoopState`).
 
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use crate::clock::Instant;
+use crate::moment::Moment;
+use crate::table::Table;
 
 /// A set of keys each "on cooldown" until `window` after its last [`note`].
 ///
@@ -26,24 +28,31 @@ use crate::clock::Instant;
 ///
 /// use habilis_network_util::cooldown::Cooldown;
 ///
-/// let mut cooldown = Cooldown::new(Duration::from_secs(5));
+/// let mut cooldown: Cooldown<&str> = Cooldown::new(Duration::from_secs(5));
 /// let now = Instant::now();
 /// cooldown.note("peer", now);
 /// assert!(cooldown.on_cooldown(&"peer", now));
 /// ```
 #[derive(Debug, Clone)]
-pub struct Cooldown<K> {
-    seen: HashMap<K, Instant>,
+pub struct Cooldown<Key, Time = Instant, Map = HashMap<Key, Time>> {
+    seen: Map,
     window: Duration,
+    kinds: PhantomData<(Key, Time)>,
 }
 
-impl<K: Eq + Hash + Clone> Cooldown<K> {
+impl<Key, Time, Map> Cooldown<Key, Time, Map>
+where
+    Key: Clone,
+    Time: Moment,
+    Map: Table<Key, Time> + Default,
+{
     /// A throttle with the given cooldown `window`.
     #[must_use]
     pub fn new(window: Duration) -> Self {
         Self {
-            seen: HashMap::new(),
+            seen: Map::default(),
             window,
+            kinds: PhantomData,
         }
     }
 
@@ -51,17 +60,17 @@ impl<K: Eq + Hash + Clone> Cooldown<K> {
     /// caller should skip the throttled action.
     ///
     /// [`note`]: Cooldown::note
-    pub fn on_cooldown(&self, key: &K, now: Instant) -> bool {
+    pub fn on_cooldown(&self, key: &Key, now: Time) -> bool {
         self.seen
             .get(key)
-            .is_some_and(|at| now.duration_since(*at) < self.window)
+            .is_some_and(|at| now.since(*at) < self.window)
     }
 
     /// Record `key` at `now`, dropping expired entries first so the map stays
     /// bounded by the keys seen within the active window.
-    pub fn note(&mut self, key: K, now: Instant) {
-        self.seen
-            .retain(|_, at| now.duration_since(*at) < self.window);
+    pub fn note(&mut self, key: Key, now: Time) {
+        let window = self.window;
+        self.seen.retain(|_, at| now.since(*at) < window);
         self.seen.insert(key, now);
     }
 
@@ -78,12 +87,12 @@ impl<K: Eq + Hash + Clone> Cooldown<K> {
     /// For the case where the throttled thing has since *succeeded*, and
     /// holding the peer off for the rest of the window would be wrong: a dial
     /// that finally connected, a peer that left gracefully and may rejoin.
-    pub fn forget(&mut self, key: &K) -> bool {
+    pub fn forget(&mut self, key: &Key) -> bool {
         self.seen.remove(key).is_some()
     }
 
     /// Live entry count — for the state's bounded-ness assertions.
-    #[cfg(any(test, feature = "test-fixtures"))]
+    #[cfg(any(test, kani, feature = "test-fixtures"))]
     #[must_use]
     pub fn len(&self) -> usize {
         self.seen.len()
@@ -205,3 +214,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

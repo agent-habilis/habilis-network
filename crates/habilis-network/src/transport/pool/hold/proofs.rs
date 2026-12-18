@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use crate::transport::pool::hold::{Hold, Moment};
+use crate::transport::pool::hold::Hold;
+use crate::util::moment::Moment;
 
 /// A second on a clock that starts at zero, so a proof needs no `Instant`.
 #[derive(Clone, Copy, PartialEq, Eq)]

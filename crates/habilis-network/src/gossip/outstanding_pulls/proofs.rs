@@ -1,8 +1,8 @@
 //! Kani proofs of the table of pulls, on `u8` holders and keys, a `u8` clock and tables on small vectors.
 
 use crate::gossip::outstanding_pulls::{OutstandingPulls, PullLimits};
-use crate::table::Table;
-use crate::table::vec_table::VecTable;
+use crate::util::table::Table;
+use crate::util::table::vec_table::VecTable;
 
 /// The time to live of a pull in the proofs' clock.
 const LIVE_FOR: u8 = 2;

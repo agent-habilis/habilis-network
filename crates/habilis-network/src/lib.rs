@@ -42,7 +42,6 @@ pub(crate) mod daemon;
 pub(crate) mod gossip;
 pub(crate) mod lifecycle;
 pub(crate) mod lookup;
-pub(crate) mod table;
 
 // Extracted leaf crates. Each owns one dependency the engine would otherwise
 // carry unconditionally, such as tracing-subscriber, and each depends only
@@ -101,7 +100,7 @@ pub mod util {
     // Listed rather than a glob, for the reason given on [`protocol`].
     pub use habilis_network_util::{
         bounded_fifo_set, bounded_queue, clock, consts, cooldown, jitter, log_config as logs,
-        mesh_prefix, process_usage, resident_memory, tuning, unix_secs, version,
+        mesh_prefix, moment, process_usage, resident_memory, table, tuning, unix_secs, version,
     };
     // The runtime-directory helpers are `host`-gated in the leaf crate: they
     // are filesystem and uid work a browser has no equivalent of. The glob

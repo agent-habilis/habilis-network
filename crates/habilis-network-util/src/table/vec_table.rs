@@ -7,7 +7,7 @@ const SLOTS: usize = 3;
 
 /// A table of at most [`SLOTS`] entries, searched in order. An array and no heap, so that a proof stays small.
 #[derive(Debug)]
-pub(crate) struct VecTable<Key, Value> {
+pub struct VecTable<Key, Value> {
     slots: [Option<(Key, Value)>; SLOTS],
 }
 

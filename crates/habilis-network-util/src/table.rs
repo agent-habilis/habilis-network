@@ -2,10 +2,25 @@
 //! array and production runs it on a `HashMap`.
 
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 
 /// The calls that a bounded table makes of its map.
-pub(crate) trait Table<Key, Value> {
+///
+/// # Examples
+///
+/// A `HashMap` is a table.
+///
+/// ```
+/// use std::collections::HashMap;
+///
+/// use habilis_network_util::table::Table;
+///
+/// let mut seen: HashMap<u8, u32> = HashMap::new();
+/// Table::insert(&mut seen, 1, 10);
+/// assert_eq!(Table::get(&seen, &1), Some(&10));
+/// assert!(Table::contains_key(&seen, &1));
+/// ```
+pub trait Table<Key, Value> {
     /// The value of `key`, if it has one.
     fn get(&self, key: &Key) -> Option<&Value>;
 
@@ -32,6 +47,11 @@ pub(crate) trait Table<Key, Value> {
     /// How many keys have a value.
     fn len(&self) -> usize;
 
+    /// Whether no key has a value.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Drop every entry.
     fn clear(&mut self);
 
@@ -39,7 +59,7 @@ pub(crate) trait Table<Key, Value> {
     fn retain(&mut self, keep: impl FnMut(&Key, &mut Value) -> bool);
 }
 
-impl<Key: Eq + Hash, Value> Table<Key, Value> for HashMap<Key, Value> {
+impl<Key: Eq + Hash, Value, Hasher: BuildHasher> Table<Key, Value> for HashMap<Key, Value, Hasher> {
     fn get(&self, key: &Key) -> Option<&Value> {
         HashMap::get(self, key)
     }
@@ -78,4 +98,4 @@ impl<Key: Eq + Hash, Value> Table<Key, Value> for HashMap<Key, Value> {
 }
 
 #[cfg(kani)]
-pub(crate) mod vec_table;
+pub mod vec_table;

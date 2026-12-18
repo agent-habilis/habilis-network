@@ -16,6 +16,7 @@ pub mod jitter;
 #[cfg(feature = "async-io")]
 pub mod line_read;
 pub mod log_config;
+pub mod moment;
 /// Process helpers for the daemon: the parent-process walk that the orphan watch uses.
 #[cfg(feature = "host")]
 pub mod process;
@@ -28,6 +29,7 @@ pub mod unix_secs;
 // the module un-gated is what lets `timers` stay free of `cfg` at its call sites.
 pub mod process_usage;
 pub mod resident_memory;
+pub mod table;
 pub mod tuning;
 pub mod version;
 
