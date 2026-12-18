@@ -656,9 +656,10 @@ pub(crate) async fn ingest_from(
         return;
     };
     // Starvation watchdog signal: a frame that this node admitted proves the mesh carries traffic. A replayed
-    // copy and a frame of a refused session prove nothing, so neither resets the watchdog or flushes the buffer.
-    // On the degraded→meshed edge (recovery succeeded) the outbound buffer flushes here.
-    if state.note_inbound(Instant::now()) {
+    // copy, a frame of a refused session (relayed with the mark of a refusal, which is stale) and a stale frame
+    // (a key that said goodbye, an old frame of a quiet peer) prove nothing, so none of them resets the watchdog or
+    // flushes the buffer. On the degraded→meshed edge (recovery succeeded) the outbound buffer flushes here.
+    if !observed.update.stale() && state.note_inbound(Instant::now()) {
         flush_pending(state, context, "inbound traffic resumed").await;
     }
     let surfaceable = observed.surfaceable;
@@ -6905,6 +6906,38 @@ mod first_contact_tests {
             assert!(
                 refused.overlay.is_degraded(),
                 "a frame that the roster gate refused turned the degraded overlay healthy"
+            );
+
+            // A data frame of the same claimant is relayed with the mark of a refusal, and it is no admitted frame either.
+            let data = Message::new_app(
+                &node.mesh,
+                &node.author,
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("claimed"),
+                ),
+            )
+            .sign(&claimant);
+            let mut claimed = fresh_state();
+            claimed.overlay = Overlay::Degraded;
+            ingest(wire(&data), &mut claimed, &mut app, &context).await;
+            assert!(
+                claimed.overlay.is_degraded(),
+                "a data frame that the roster gate relays as refused turned the degraded overlay healthy"
+            );
+
+            // A frame of a key that said goodbye is stale: it proves no presence, and it does not prove the mesh carries traffic.
+            let left = Identity::generate();
+            let stale = Message::new_alive(&node.mesh, &nick("dave")).sign(&left);
+            let mut gone = fresh_state();
+            gone.overlay = Overlay::Degraded;
+            gone.note_left(left.author_key());
+            ingest(wire(&stale), &mut gone, &mut app, &context).await;
+            assert!(
+                gone.overlay.is_degraded(),
+                "a stale frame of a key that said goodbye turned the degraded overlay healthy"
             );
 
             // Control: a fresh admitted frame heals it.
