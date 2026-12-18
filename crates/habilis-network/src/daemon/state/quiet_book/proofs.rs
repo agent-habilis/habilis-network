@@ -19,7 +19,12 @@ fn a_suspend_adds_its_span_to_the_silence_and_silence_never_shrinks() {
     kani::assume(later >= now);
     let missed_seconds: u8 = kani::any();
     let missed = Duration::from_secs(u64::from(missed_seconds));
-    let spell = QuietSpell::begun(since);
+    // A spell that a suspend aged already: the second suspend adds to it, and a replace would erase the first.
+    let first_seconds: u8 = kani::any();
+    let spell = QuietSpell {
+        since,
+        aged: Duration::from_secs(u64::from(first_seconds)),
+    };
 
     let aged = spell.aged_by(missed);
 
@@ -40,6 +45,7 @@ fn a_suspend_adds_its_span_to_the_silence_and_silence_never_shrinks() {
         missed_seconds > 0 && now > since,
         "a suspend on a peer that was silent already"
     );
+    kani::cover!(first_seconds > 0 && missed_seconds > 0, "a second suspend");
     kani::cover!(later > now, "time that passes");
 }
 

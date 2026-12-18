@@ -5,6 +5,14 @@ use std::{array, str};
 
 use crate::ffi;
 
+/// The byte that a `c_char` holds, whatever the signedness of `c_char` on the platform.
+fn byte_of(character: c_char) -> u8 {
+    u8::from_ne_bytes(character.to_ne_bytes())
+}
+
+/// The largest allocation, and so the longest buffer that is a slice.
+const LARGEST_ALLOCATION: usize = isize::MAX.unsigned_abs();
+
 /// `copy_out` writes the text and its NUL when they fit and nothing otherwise, never past `cap`, and
 /// returns the length that the text needs, for a NULL buffer and any capacity.
 #[kani::proof]
@@ -29,12 +37,13 @@ fn copy_out_fits_the_text_and_its_nul_or_writes_nothing() {
     let needed = unsafe { ffi::copy_out(text, pointer, cap) };
 
     assert_eq!(
-        needed as usize, length,
+        usize::try_from(needed).ok(),
+        Some(length),
         "the return is the length that the text needs"
     );
     if !null && length < cap {
         for slot in 0..length {
-            assert_eq!(buffer[slot] as u8, bytes[slot], "the text is written");
+            assert_eq!(byte_of(buffer[slot]), bytes[slot], "the text is written");
         }
         assert_eq!(buffer[length], 0, "the text is NUL-terminated");
         for slot in length + 1..5 {
@@ -77,7 +86,8 @@ fn a_nickname_field_holds_whole_characters_and_a_nul() {
     let nick_bytes = nick.as_bytes();
     for slot in 0..length {
         assert_eq!(
-            field[slot] as u8, nick_bytes[slot],
+            byte_of(field[slot]),
+            nick_bytes[slot],
             "the field holds a prefix of the nickname"
         );
     }
@@ -108,7 +118,11 @@ fn a_key_field_holds_the_digits_and_a_nul() {
 
     assert_eq!(field[64], 0, "the key is NUL-terminated");
     for slot in 0..hex.len() {
-        assert_eq!(field[slot] as u8, hex[slot], "a digit is where it was put");
+        assert_eq!(
+            byte_of(field[slot]),
+            hex[slot],
+            "a digit is where it was put"
+        );
     }
     kani::cover!(hex[0] != hex[1], "a key whose digits differ");
 }
@@ -130,13 +144,13 @@ fn a_buffer_is_a_slice_only_when_it_is_not_null_and_not_past_the_largest_allocat
 
     assert_eq!(
         refused.is_none(),
-        !(len > 0 && null) && len <= isize::MAX as usize,
+        !(len > 0 && null) && len <= LARGEST_ALLOCATION,
         "refused exactly when NULL with bytes, or longer than an allocation can be"
     );
     kani::cover!(refused.is_none() && len > 0, "a usable buffer");
     kani::cover!(null && len > 0, "a NULL buffer with bytes");
     kani::cover!(
-        !null && len > isize::MAX as usize,
+        !null && len > LARGEST_ALLOCATION,
         "a length past isize::MAX"
     );
 }

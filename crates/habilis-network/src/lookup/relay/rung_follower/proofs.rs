@@ -77,7 +77,7 @@ fn a_walk_is_due_exactly_at_the_threshold_and_resets_it() {
 /// No return round starts while a read failed or while one runs, a round that starts is not followed by a second,
 /// and the wait of the rounds stays between the return interval and its longest, whichever rounds answer.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(4)]
 fn a_return_round_waits_for_a_live_rung_and_its_wait_stays_in_its_bounds() {
     let mut follower: RungFollower<'_, u8, Second> =
         RungFollower::new(&LADDER, 2, TIMES, true, Second(0));
@@ -100,22 +100,48 @@ fn a_return_round_waits_for_a_live_rung_and_its_wait_stays_in_its_bounds() {
         "no second round while one runs"
     );
     let answered: [u8; 1] = [kani::any_where(|rung: &u8| *rung < 2)];
-    let answers: &[u8] = if kani::any() { &answered } else { &[] };
-    let returned = follower.round_ended(answers, late, late);
+    let mut at = late;
+    let mut every_round_empty = true;
+    let mut ever_returned = false;
+    for round in 0..3 {
+        if round > 0 {
+            // The next round starts when its wait and the longest gap of the hold allow: one wait, a read interval and a
+            // probe after the one before, which is also the longest gap that keeps the credit of a rung.
+            let gap = follower.return_wait + TIMES.interval + TIMES.probe;
+            at = Second(at.0 + u32::try_from(gap.as_secs()).unwrap_or(0));
+            assert!(
+                follower.round_due(at).is_some(),
+                "a round is due again once its wait ended"
+            );
+        }
+        let answers: &[u8] = if kani::any() { &answered } else { &[] };
+        every_round_empty &= answers.is_empty();
+        let returned = follower.round_ended(answers, at, at);
 
-    assert!(
-        follower.return_wait >= TIMES.return_every
-            && follower.return_wait <= TIMES.return_backoff_max,
-        "the wait of the rounds stays between the return interval and its longest"
-    );
-    if let Some(rung) = returned {
         assert!(
-            rung < 2 && answers.contains(&rung),
-            "a rung that is returned to is a lower rung that answered"
+            follower.return_wait >= TIMES.return_every
+                && follower.return_wait <= TIMES.return_backoff_max,
+            "the wait of the rounds stays between the return interval and its longest"
+        );
+        if let Some(rung) = returned {
+            ever_returned = true;
+            assert!(
+                rung < 2 && answers.contains(&rung),
+                "a rung that is returned to is a lower rung that answered"
+            );
+        }
+    }
+    if every_round_empty {
+        assert_eq!(
+            follower.return_wait, TIMES.return_backoff_max,
+            "three rounds that nobody answered reach the longest wait, and no further"
         );
     }
-    kani::cover!(answers.is_empty(), "a round that nobody answered");
-    kani::cover!(!answers.is_empty(), "a round that a lower rung answered");
+    kani::cover!(every_round_empty, "three rounds that nobody answered");
+    kani::cover!(
+        ever_returned,
+        "a lower rung that answered every round of the hold is returned to"
+    );
 }
 
 /// A walk that finds no rung, or the same rung, moves nowhere; one that finds another rung is told to move there, and

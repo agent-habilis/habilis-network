@@ -1,14 +1,15 @@
 //! The part of the decision on a proof that comes after its signature is checked.
 
-use super::screen::{Binding, Claimant};
+use super::screen::Claimant;
 
 /// What is known of a valid proof when it is placed.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PlacementFacts {
     /// Whether the sender is live.
     pub(super) claimant: Claimant,
-    /// Who holds the nickname of the proof.
-    pub(super) binding: Binding,
+    /// The member of the proof holds the nickname already. A proof of another member for a held nickname never
+    /// gets here: the screen refused it.
+    pub(super) member_holds_name: bool,
     /// The run of the proof.
     pub(super) proof_run: u64,
     /// The highest run, among the other sessions of the member of the proof, of one that is live: none if none is.
@@ -38,7 +39,7 @@ impl Placement {
     pub(super) fn of(facts: PlacementFacts, highest_run: impl FnOnce() -> u64) -> Self {
         if facts.claimant == Claimant::Quiet {
             // the member that holds the nickname is the member of this proof, or none
-            let restart = facts.binding != Binding::Free && facts.proof_run > highest_run();
+            let restart = facts.member_holds_name && facts.proof_run > highest_run();
             return Self::Pending { restart };
         }
         if facts

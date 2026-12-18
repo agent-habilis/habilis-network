@@ -50,35 +50,30 @@ pub(crate) async fn write_cell(send: &mut SendStream, cell: &Cell) -> Result<()>
     Ok(())
 }
 
-/// Why a length prefix is refused.
+/// A length prefix that announces more than [`MAX_CELL_BYTES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-pub(crate) enum FrameLenError {
-    /// The length passes [`MAX_CELL_BYTES`].
-    TooLong(u32),
-    /// The length does not fit a `usize` on this target.
-    NotAddressable,
-}
+pub(crate) struct FrameTooLong(pub(crate) u32);
 
-/// The length that a 4-byte big-endian prefix announces, refused when it passes [`MAX_CELL_BYTES`] or does not fit a `usize`:
-/// no cast, and no allocation before the check.
-pub(crate) fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameLenError> {
+/// The length that a 4-byte big-endian prefix announces, refused when it passes [`MAX_CELL_BYTES`]: no cast, and no allocation
+/// before the check. A length that does not fit a `usize` passes the bound too.
+pub(crate) fn frame_len(prefix: [u8; 4]) -> Result<usize, FrameTooLong> {
     let announced = u32::from_be_bytes(prefix);
-    let len = usize::try_from(announced).map_err(|_| FrameLenError::NotAddressable)?;
-    if len > MAX_CELL_BYTES {
-        return Err(FrameLenError::TooLong(announced));
-    }
-    Ok(len)
+    usize::try_from(announced)
+        .ok()
+        .filter(|len| *len <= MAX_CELL_BYTES)
+        .ok_or(FrameTooLong(announced))
 }
 
 /// The 4-byte big-endian prefix that announces a body of `len` bytes, refused when `len` passes [`MAX_CELL_BYTES`]: the inverse of
 /// [`frame_len`].
-pub(crate) fn frame_prefix(len: usize) -> Result<[u8; 4], FrameLenError> {
-    let announced = u32::try_from(len).map_err(|_| FrameLenError::NotAddressable)?;
-    if len > MAX_CELL_BYTES {
-        return Err(FrameLenError::TooLong(announced));
+/// A length that does not fit a `u32` is far past the bound too, and is refused as `u32::MAX`.
+pub(crate) fn frame_prefix(len: usize) -> Result<[u8; 4], FrameTooLong> {
+    match u32::try_from(len) {
+        Ok(announced) if len <= MAX_CELL_BYTES => Ok(announced.to_be_bytes()),
+        Ok(announced) => Err(FrameTooLong(announced)),
+        Err(_) => Err(FrameTooLong(u32::MAX)),
     }
-    Ok(announced.to_be_bytes())
 }
 
 /// Read one framed cell. A length above [`MAX_CELL_BYTES`] is refused before any allocation. The value of
@@ -90,10 +85,9 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
         .context("read cell length")?;
     let len = match frame_len(len_buf) {
         Ok(len) => len,
-        Err(FrameLenError::TooLong(announced)) => {
+        Err(FrameTooLong(announced)) => {
             bail!("cell length {announced} exceeds bound {MAX_CELL_BYTES}")
         }
-        Err(FrameLenError::NotAddressable) => bail!("cell length does not fit a usize"),
     };
     let mut buffer = vec![0u8; len];
     recv.read_exact(&mut buffer)

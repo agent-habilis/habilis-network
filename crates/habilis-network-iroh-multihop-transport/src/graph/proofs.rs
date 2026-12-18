@@ -197,3 +197,32 @@ fn one_round_gives_the_bellman_equation() {
         "a link to a reached node whose sum saturates"
     );
 }
+
+/// A link is an edge only when both ends name it: a lone claim, from either end, adds no edge, and the verdict
+/// does not depend on which end is asked about.
+#[kani::proof]
+fn a_lone_claim_adds_no_edge_and_two_claims_add_one() {
+    let a_names_b: bool = kani::any();
+    let b_names_a: bool = kani::any();
+
+    let edge = graph::usable_link(a_names_b, b_names_a);
+
+    assert_eq!(edge, a_names_b && b_names_a, "an edge needs both ends");
+    assert_eq!(
+        edge,
+        graph::usable_link(b_names_a, a_names_b),
+        "the verdict is the same from either end"
+    );
+    if a_names_b != b_names_a {
+        assert!(!edge, "a lone claim adds no edge");
+    }
+    kani::cover!(edge, "a link that both ends name is reachable");
+    kani::cover!(
+        a_names_b && !b_names_a,
+        "a lone claim of the first end is reachable"
+    );
+    kani::cover!(
+        !a_names_b && b_names_a,
+        "a lone claim of the second end is reachable"
+    );
+}

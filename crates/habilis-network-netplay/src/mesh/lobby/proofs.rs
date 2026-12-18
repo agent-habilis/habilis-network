@@ -2,7 +2,7 @@
 
 use std::array;
 
-use crate::mesh::lobby::{Epoch, MAX_EPOCH_STEP, Proposal, Sender, SessionId};
+use crate::mesh::lobby::{Epoch, MAX_EPOCH_STEP, Proposal, SessionId};
 
 /// The most keys a proposal holds in a proof, and the keys a proof draws them from.
 const MOST_PLAYERS: usize = 3;
@@ -52,10 +52,7 @@ fn same_match(left: Option<Owned>, right: Option<Owned>) -> bool {
 /// What `me` holds after a proposal arrives: the proposal when it is taken up, else what it held.
 fn arrive(me: u8, held: Option<Owned>, arriving: &Owned) -> Option<Owned> {
     let held_proposal: Option<Proposal<'_, u8>> = held.as_ref().map(Owned::proposal);
-    match arriving
-        .proposal()
-        .accepted_by(&me, held_proposal.as_ref(), Sender::Member)
-    {
+    match arriving.proposal().accepted_by(&me, held_proposal.as_ref()) {
         Some(_) => Some(*arriving),
         None => held,
     }
@@ -70,6 +67,8 @@ fn the_order_that_two_proposals_arrive_in_does_not_decide_the_match() {
     let me: u8 = kani::any_where(|key: &u8| *key < 3);
     let first = Owned::any();
     let second = Owned::any();
+    // Two honest proposals of one moment name epochs within a step of each other; two far apart settle by the order that they arrive in.
+    kani::assume(first.epoch <= MAX_EPOCH_STEP && second.epoch <= MAX_EPOCH_STEP);
 
     let one_way: Option<Owned> = arrive(me, arrive(me, None, &first), &second);
     let other_way: Option<Owned> = arrive(me, arrive(me, None, &second), &first);
@@ -100,6 +99,8 @@ fn two_peers_in_both_proposals_hold_the_same_match() {
     let you: u8 = kani::any_where(|key: &u8| *key < 3);
     let first = Owned::any();
     let second = Owned::any();
+    // Two honest proposals of one moment name epochs within a step of each other; two far apart settle by the order that they arrive in.
+    kani::assume(first.epoch <= MAX_EPOCH_STEP && second.epoch <= MAX_EPOCH_STEP);
     let first_players = first.proposal().players;
     let second_players = second.proposal().players;
     let in_both: bool = first_players.contains(&me)
@@ -124,7 +125,7 @@ fn a_proposal_that_is_taken_up_is_a_real_match_with_the_handle_of_the_peer() {
     let owned = Owned::any();
     let proposal = owned.proposal();
 
-    let handle = proposal.accepted_by(&me, None, Sender::Member);
+    let handle = proposal.accepted_by(&me, None);
 
     if let Some(position) = handle {
         assert!(owned.epoch >= 1, "a match counts from 1");
@@ -175,12 +176,11 @@ fn the_next_epoch_never_overflows_or_goes_back() {
     kani::cover!(number < u64::MAX, "an ordinary epoch");
 }
 
-/// A stranger's proposal is taken up only if it names an epoch within the step of the held one, and a
-/// member's proposal is never refused for how far ahead its epoch is: a member of the roster outranks
-/// by epoch alone, so only the real-match, membership and rank rules decide.
+/// A proposal is taken up only if it names an epoch within the step of the held one, whoever sent it: no proposal that
+/// the lobby adopts grants the right to name a far epoch to the next one.
 #[kani::proof]
 #[kani::unwind(8)]
-fn a_stranger_is_held_to_the_step_and_a_member_is_not() {
+fn a_proposal_past_the_step_is_never_taken_up() {
     let me: u8 = kani::any_where(|key: &u8| *key < 3);
     let held = Owned::any();
     let arriving = Owned::any();
@@ -190,32 +190,17 @@ fn a_stranger_is_held_to_the_step_and_a_member_is_not() {
     let held_ref = has_held.then_some(&held_proposal);
     let held_epoch = if has_held { held.epoch } else { 0 };
 
-    let by_stranger = arriving_proposal.accepted_by(&me, held_ref, Sender::Stranger);
-    let by_member = arriving_proposal.accepted_by(&me, held_ref, Sender::Member);
+    let taken = arriving_proposal.accepted_by(&me, held_ref);
 
-    if by_stranger.is_some() {
+    if taken.is_some() {
         assert!(
             arriving.epoch <= held_epoch.saturating_add(MAX_EPOCH_STEP),
-            "a stranger names an epoch within the step of the held one"
-        );
-        assert_eq!(
-            by_stranger, by_member,
-            "a stranger within the step is judged as a member"
+            "a proposal that is taken up names an epoch within the step of the held one"
         );
     }
-    if arriving.epoch > held_epoch.saturating_add(MAX_EPOCH_STEP) {
-        assert!(by_stranger.is_none(), "a stranger past the step is refused");
-    }
+    kani::cover!(taken.is_some(), "a proposal within the step is taken up");
     kani::cover!(
-        by_member.is_some() && by_stranger.is_none(),
-        "a member's far proposal is taken, a stranger's is not"
-    );
-    kani::cover!(
-        by_stranger.is_some(),
-        "a stranger within the step is taken up"
-    );
-    kani::cover!(
-        by_member.is_none() && arriving.epoch > held_epoch.saturating_add(MAX_EPOCH_STEP),
-        "far and refused for another reason"
+        taken.is_none() && arriving.epoch > held_epoch.saturating_add(MAX_EPOCH_STEP),
+        "a proposal past the step is refused"
     );
 }

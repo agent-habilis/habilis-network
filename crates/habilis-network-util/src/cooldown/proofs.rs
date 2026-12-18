@@ -51,6 +51,16 @@ fn a_noted_key_is_on_cooldown_exactly_for_the_window_and_old_keys_are_dropped() 
             1,
             "a key past its window is dropped when another is noted"
         );
+    } else {
+        assert!(
+            throttle.on_cooldown(&0, Tick(second_at)),
+            "a note cleared another key that was inside its window"
+        );
+        assert_eq!(
+            throttle.on_cooldown(&0, Tick(probe)),
+            probe - first_at < WINDOW,
+            "an older key is on cooldown for its own window, from its own note"
+        );
     }
     kani::cover!(after < WINDOW, "a key inside its window");
     kani::cover!(after >= WINDOW, "a key past its window");

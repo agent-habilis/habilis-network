@@ -13,6 +13,15 @@ pub(crate) struct Suspend<Time> {
     pub(crate) at: Time,
 }
 
+/// A gap that the sweep saw between the clocks, and the window in which a live peer may vouch for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Gap {
+    /// How much more the wall clock counted than the monotonic one.
+    pub(crate) missed: Duration,
+    /// The window of confirmation: a gap of this or less is clock noise.
+    pub(crate) window: Duration,
+}
+
 /// The stretch that waits for a live peer to vouch for it, and the stretches that one vouched for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuspendLedger<Time> {
@@ -36,7 +45,8 @@ impl<Time: Moment + PartialOrd> SuspendLedger<Time> {
     /// Note a gap of `missed` seen at `now`. A gap of `window` or less is clock noise. A second gap inside
     /// the window of the pending one adds to it and keeps the time of the first, so the window of
     /// confirmation is never extended.
-    pub(crate) fn note(&mut self, now: Time, missed: Duration, window: Duration) {
+    pub(crate) fn note(&mut self, now: Time, gap: Gap) {
+        let Gap { missed, window } = gap;
         if missed <= window {
             return;
         }
@@ -98,7 +108,7 @@ mod proofs;
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::SuspendLedger;
+    use super::{Gap, SuspendLedger};
 
     const WINDOW: Duration = Duration::from_secs(3);
 
@@ -109,7 +119,13 @@ mod tests {
         let mut ledger: SuspendLedger<Instant> = SuspendLedger::default();
         let at = start + Duration::from_secs(10);
 
-        ledger.note(at, Duration::from_hours(1), WINDOW);
+        ledger.note(
+            at,
+            Gap {
+                missed: Duration::from_hours(1),
+                window: WINDOW,
+            },
+        );
         assert_eq!(
             ledger.missed_since(start),
             Duration::ZERO,
@@ -145,7 +161,13 @@ mod tests {
         let start = Instant::now();
         let mut ledger: SuspendLedger<Instant> = SuspendLedger::default();
 
-        ledger.note(start, Duration::from_hours(1), WINDOW);
+        ledger.note(
+            start,
+            Gap {
+                missed: Duration::from_hours(1),
+                window: WINDOW,
+            },
+        );
         assert_eq!(
             ledger.confirm(start + Duration::from_secs(1), false, WINDOW),
             None,

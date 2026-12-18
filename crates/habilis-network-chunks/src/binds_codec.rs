@@ -30,40 +30,69 @@ pub(crate) fn parse_bind_line(line: &str) -> Option<(FileId, Root)> {
     ))
 }
 
+/// What one character of a key is written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Written {
+    /// The character itself.
+    Plain(char),
+    /// A backslash and then this character.
+    Escaped(char),
+}
+
+/// How a character is written in a key: the backslash, the tab and the newline are the characters of the line, so each is a
+/// backslash and a letter, and every other character is itself.
+fn write_char(character: char) -> Written {
+    match character {
+        '\\' => Written::Escaped('\\'),
+        '\t' => Written::Escaped('t'),
+        '\n' => Written::Escaped('n'),
+        other => Written::Plain(other),
+    }
+}
+
+/// The character that a backslash and `after` stand for, `None` when the key ends at the backslash. An unknown escape passes
+/// through as itself rather than being guessed at: the table is ours, so a sequence we did not write is corruption, and
+/// inventing a meaning for it would hide that.
+fn read_escape(after: Option<char>) -> char {
+    match after {
+        Some('t') => '\t',
+        Some('n') => '\n',
+        Some(other) => other,
+        None => '\\',
+    }
+}
+
 /// `key` with the backslash, tab and newline written as `\\`, `\t` and `\n`.
 pub(crate) fn escape_key(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
     for character in key.chars() {
-        match character {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            other => out.push(other),
+        match write_char(character) {
+            Written::Plain(plain) => out.push(plain),
+            Written::Escaped(letter) => {
+                out.push('\\');
+                out.push(letter);
+            }
         }
     }
     out
 }
 
-/// The key that [`escape_key`] wrote. An unknown escape passes through as itself rather than being
-/// guessed at: the table is ours, so a sequence we did not write is corruption, and inventing a meaning
-/// for it would hide that.
+/// The key that [`escape_key`] wrote.
 pub(crate) fn unescape_key(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(character) = chars.next() {
-        if character != '\\' {
+        if character == '\\' {
+            out.push(read_escape(chars.next()));
+        } else {
             out.push(character);
-            continue;
-        }
-        match chars.next() {
-            Some('t') => out.push('\t'),
-            Some('n') => out.push('\n'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
         }
     }
     out
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
