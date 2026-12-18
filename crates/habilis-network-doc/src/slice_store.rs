@@ -1936,6 +1936,35 @@ mod tests {
         (pointer, value)
     }
 
+    /// A bucket earns a token for each whole interval that has passed, no token for a part of one, and keeps the part that it has waited: the
+    /// refill instant moves forward by the intervals that were counted.
+    #[test]
+    fn a_bucket_earns_a_token_per_whole_interval_and_keeps_the_part_of_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let limits = SliceLimits::new(3072, Duration::from_secs(10), 256, 3);
+        let mut store = SliceStore::new(Channel::Meta, limits, 0);
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let takes = |held: &mut SliceStore, secs: u64| {
+            held.prepare_local(&key(1), Map::new(), at(secs)).is_ok()
+        };
+        assert!(takes(&mut store, 0), "the first of three tokens");
+        assert!(takes(&mut store, 0), "the second");
+        assert!(takes(&mut store, 0), "the third");
+        assert!(!takes(&mut store, 0), "no fourth token at the same instant");
+        assert!(!takes(&mut store, 5), "half an interval earns no token");
+        assert!(
+            takes(&mut store, 25),
+            "two whole intervals earned two tokens"
+        );
+        assert!(
+            takes(&mut store, 30),
+            "the part of an interval that was waited counts: 5 s more make one"
+        );
+        assert!(takes(&mut store, 30), "one token of the two earned is left");
+        assert!(!takes(&mut store, 30), "and no more");
+    }
+
     #[test]
     fn held_keys_lists_the_authors_that_hold_a_slice_and_drops_a_released_one() {
         let mut store = store();
