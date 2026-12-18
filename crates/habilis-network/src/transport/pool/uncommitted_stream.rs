@@ -2,7 +2,7 @@
 
 use iroh::endpoint::{SendStream, WriteError};
 
-use super::send_fault::SendFault;
+use super::send_fault::{SendCause, SendFault, SendPhase};
 use crate::transport::unicast_acceptor::UNCOMMITTED;
 
 /// The send stream of one frame, until the commit. A stream that is dropped finishes by itself, and
@@ -33,13 +33,14 @@ impl UncommittedStream {
     /// Finish the stream: the commit.
     pub(super) fn commit(mut self) -> Result<(), SendFault> {
         let Some(mut stream) = self.stream.take() else {
-            return Err(SendFault::LostBeforeCommit(
-                "the frame has no stream".to_owned(),
+            return Err(SendFault::at(
+                SendPhase::AwaitingHeld,
+                SendCause::Lost("the frame has no stream".to_owned()),
             ));
         };
-        stream
-            .finish()
-            .map_err(|error| SendFault::LostBeforeCommit(error.to_string()))
+        stream.finish().map_err(|error| {
+            SendFault::at(SendPhase::AwaitingHeld, SendCause::Lost(error.to_string()))
+        })
     }
 }
 

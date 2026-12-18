@@ -24,7 +24,59 @@ pub(crate) enum SendFault {
     TimedOutAfterCommit(Duration),
 }
 
+/// How far a unicast send had got when it failed. The phase is the phase of the SENDER, and the commit, the finish
+/// of the stream, is the line between the phases that are certain and the one that is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SendPhase {
+    /// A stream is being opened.
+    Opening,
+    /// The length and the frame are being written, uncommitted.
+    Writing,
+    /// The frame is written and the peer is being waited for to hold it.
+    AwaitingHeld,
+    /// The stream is finished: the peer can have taken the frame, and the sender waits for its end.
+    Committed,
+}
+
+impl SendPhase {
+    /// The step that a wait of this phase was on.
+    fn step(self) -> &'static str {
+        match self {
+            Self::Opening => "no stream was opened",
+            Self::Writing => "the peer read nothing",
+            Self::AwaitingHeld => "the peer did not hold the frame",
+            Self::Committed => "the peer did not end the frame",
+        }
+    }
+}
+
+/// Why a unicast send failed, apart from how far it had got.
+#[derive(Debug)]
+pub(super) enum SendCause {
+    /// The connection ended, or its stream failed, for this reason.
+    Lost(String),
+    /// A wait of the send ended after this long.
+    TimedOut(Duration),
+    /// The peer reset the stream to say that it does not take the frame.
+    SaidNo,
+}
+
 impl SendFault {
+    /// The fault of a send that failed for `cause` in `phase`: the only place that tells a fault before the commit
+    /// from one after it, so no fault is committed unless the send was.
+    pub(super) fn at(phase: SendPhase, cause: SendCause) -> Self {
+        match (phase, cause) {
+            (_, SendCause::SaidNo) => Self::NotTaken,
+            (SendPhase::Committed, SendCause::Lost(why)) => Self::LostAfterCommit(why),
+            (_, SendCause::Lost(why)) => Self::LostBeforeCommit(why),
+            (SendPhase::Committed, SendCause::TimedOut(after)) => Self::TimedOutAfterCommit(after),
+            (_, SendCause::TimedOut(after)) => Self::TimedOutBeforeCommit {
+                step: phase.step(),
+                after,
+            },
+        }
+    }
+
     /// Whether the sender had committed the frame when it failed.
     pub(crate) fn committed(&self) -> bool {
         matches!(

@@ -3,7 +3,7 @@
 use iroh::endpoint::{ReadExactError, RecvStream, SendStream, WriteError};
 
 use super::committed::Committed;
-use super::send_fault::SendFault;
+use super::send_fault::{SendCause, SendFault, SendPhase};
 use super::uncommitted_stream::UncommittedStream;
 use crate::transport::unicast_acceptor::HELD;
 
@@ -30,14 +30,17 @@ impl OutgoingFrame {
     /// before the first byte.
     pub(super) async fn write(&mut self, bytes: &[u8]) -> Result<(), SendFault> {
         let Ok(length) = u32::try_from(bytes.len()) else {
-            return Err(SendFault::LostBeforeCommit(
-                "the frame is longer than its length can name".to_owned(),
+            return Err(SendFault::at(
+                SendPhase::Writing,
+                SendCause::Lost("the frame is longer than its length can name".to_owned()),
             ));
         };
         self.stream
             .write(&length.to_be_bytes(), bytes)
             .await
-            .map_err(|error: WriteError| SendFault::LostBeforeCommit(error.to_string()))
+            .map_err(|error: WriteError| {
+                SendFault::at(SendPhase::Writing, SendCause::Lost(error.to_string()))
+            })
     }
 
     /// Wait for the byte with which the peer says that it holds the frame, and a place in its inbox
