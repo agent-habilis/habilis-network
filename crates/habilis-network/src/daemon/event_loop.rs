@@ -129,6 +129,19 @@ pub async fn run<Driver: NodeDriver>(
         .map_err(EventLoopError::internal)
 }
 
+/// The overheads of this session, each a probe of a real frame, and the page overhead of the longest nickname.
+fn frame_overheads(mesh: &MeshId, author: &Nickname) -> FrameOverheads {
+    // Thirty-two scalars of four UTF-8 bytes each: the longest that a nickname can be on the wire.
+    let longest = Nickname::try_new(&"😀".repeat(32))
+        .expect("thirty-two emoji are a valid nickname: thirty-two scalars, none forbidden");
+    FrameOverheads {
+        state: habilis_network_doc::frame_overhead(Channel::State, mesh, author),
+        meta: habilis_network_doc::frame_overhead(Channel::Meta, mesh, author),
+        page: habilis_network_doc::page_frame_overhead(mesh, author),
+        worst_page: habilis_network_doc::page_frame_overhead(mesh, &longest),
+    }
+}
+
 async fn run_checked<Driver: NodeDriver>(
     config: EventLoopConfig,
     app: Driver,
@@ -171,11 +184,7 @@ async fn run_checked<Driver: NodeDriver>(
         &transports,
         started,
         state_file,
-        FrameOverheads {
-            state: habilis_network_doc::frame_overhead(Channel::State, &mesh.mesh, &mesh.author),
-            meta: habilis_network_doc::frame_overhead(Channel::Meta, &mesh.mesh, &mesh.author),
-            page: habilis_network_doc::page_frame_overhead(&mesh.mesh, &mesh.author),
-        },
+        frame_overheads(&mesh.mesh, &mesh.author),
         chunks,
     );
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command

@@ -59,7 +59,6 @@ impl OutgoingFrame {
     /// Commit the frame: finish the stream. From here a fault is not certain.
     pub(super) fn commit(self) -> Result<Committed, SendFault> {
         let Self { stream, held } = self;
-        stream.commit()?;
-        Ok(Committed::new(held))
+        Committed::commit(stream, held)
     }
 }

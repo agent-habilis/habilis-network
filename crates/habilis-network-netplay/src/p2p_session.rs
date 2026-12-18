@@ -422,7 +422,12 @@ impl<T: Config, Link: Transport<T>> P2PSession<T, Link> {
     /// turns a silent divergence into a reported one.
     pub fn publish_checksum(&mut self) {
         let confirmed = self.sync.last_confirmed_frame();
-        let due = checksums_due(confirmed, self.last_checksum_frame, CHECKSUM_EVERY);
+        let due = checksums_due(
+            confirmed,
+            self.last_checksum_frame,
+            CHECKSUM_EVERY,
+            QUEUE_LEN,
+        );
         for frame in due {
             // A frame whose state left the ring cannot be published, and is not waited for.
             self.last_checksum_frame = frame;
@@ -449,12 +454,12 @@ const CHECKSUM_EVERY: i32 = 4;
 /// handled is `published`: every multiple of `every` past `published` and at or below `confirmed` that can still be in the ring. A caller that
 /// confirms several frames at once, eight on one end and seven on the other, still names the frames of the other end, which a single
 /// highest multiple would not: A at 8, 16, 24 and B at 7, 15, 23 share none.
-fn checksums_due(confirmed: Frame, published: Frame, every: i32) -> Vec<Frame> {
+fn checksums_due(confirmed: Frame, published: Frame, every: i32, ring: usize) -> Vec<Frame> {
     let mut due = Vec::new();
     if confirmed == Frame::NULL || every <= 0 {
         return due;
     }
-    let ring: i32 = i32::try_from(QUEUE_LEN).unwrap_or(i32::MAX);
+    let ring: i32 = i32::try_from(ring).unwrap_or(i32::MAX);
     let oldest_in_ring = confirmed.get().saturating_sub(ring);
     let after: i32 = published.get().max(oldest_in_ring);
     let mut frame = if after < 0 {
@@ -500,7 +505,7 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{P2PSession, checksums_due};
+    use super::{P2PSession, QUEUE_LEN, checksums_due};
     use crate::frame::Frame;
     use crate::player_handle::PlayerHandle;
     use crate::rollback_error::RollbackError;
@@ -559,13 +564,13 @@ mod tests {
         let mut right = Frame::NULL;
 
         for confirmed in [8, 16, 24] {
-            for due in checksums_due(Frame::new(confirmed), left, 4) {
+            for due in checksums_due(Frame::new(confirmed), left, 4, QUEUE_LEN) {
                 left = due;
                 published_left.push(due.get());
             }
         }
         for confirmed in [7, 15, 23] {
-            for due in checksums_due(Frame::new(confirmed), right, 4) {
+            for due in checksums_due(Frame::new(confirmed), right, 4, QUEUE_LEN) {
                 right = due;
                 published_right.push(due.get());
             }
@@ -588,7 +593,7 @@ mod tests {
             "the two share frames"
         );
         assert!(
-            checksums_due(Frame::NULL, Frame::NULL, 4).is_empty(),
+            checksums_due(Frame::NULL, Frame::NULL, 4, QUEUE_LEN).is_empty(),
             "nothing confirmed, nothing due"
         );
     }

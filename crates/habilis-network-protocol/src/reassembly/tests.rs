@@ -402,6 +402,7 @@ fn group_budget_breach_drops_the_group() {
         store.groups.is_empty(),
         "a dropped group leaves no groups behind"
     );
+    assert_ledger_matches_groups(&store);
 }
 
 #[test]
