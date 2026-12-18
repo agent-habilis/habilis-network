@@ -34,6 +34,8 @@ pub mod table;
 pub mod tuning;
 pub mod version;
 
+#[cfg(all(unix, feature = "host"))]
+mod base_verdict;
 // What `check_runtime_base` found at the base, on Unix.
 #[cfg(all(unix, feature = "host"))]
 mod runtime_base_check;
