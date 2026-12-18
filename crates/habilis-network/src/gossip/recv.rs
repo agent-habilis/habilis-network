@@ -596,12 +596,6 @@ pub(crate) async fn ingest_from(
         tracing::warn!(target: "habilis_network::gossip", author = %verified.author, "dropping message stamped with a foreign mesh id");
         return;
     }
-    // Starvation watchdog signal, *before* dedup: even a duplicate
-    // delivery proves the mesh carries traffic. On the degraded→meshed
-    // edge (recovery succeeded) the outbound buffer flushes here.
-    if state.note_inbound(Instant::now()) {
-        flush_pending(state, context, "inbound traffic resumed").await;
-    }
     // Duplicate suppression: a true repeat delivery must not
     // re-heartbeat, re-run membership, re-push, re-log, or re-print.
     // Keyed on the author-bound dedup key (`SHA-256(pubkey ‖ id)`), so a peer
@@ -647,6 +641,12 @@ pub(crate) async fn ingest_from(
     let Some(observed) = roster_gate(&verified, state, app, context).await else {
         return;
     };
+    // Starvation watchdog signal: a frame that this node admitted proves the mesh carries traffic. A replayed
+    // copy and a frame of a refused session prove nothing, so neither resets the watchdog or flushes the buffer.
+    // On the degraded→meshed edge (recovery succeeded) the outbound buffer flushes here.
+    if state.note_inbound(Instant::now()) {
+        flush_pending(state, context, "inbound traffic resumed").await;
+    }
     let surfaceable = observed.surfaceable;
     if observed.update.joined_new() {
         greet_new_peer(&verified, state, context).await;
@@ -6845,6 +6845,61 @@ mod first_contact_tests {
             assert!(
                 state.peerinfo_flood.is_some(),
                 "a quiet peer came back with a state frame and was not told our address"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A frame counts as traffic that the mesh carries only when this node admits it: a replayed copy of a frame
+    /// that was seen does not turn a degraded overlay healthy, and neither does a frame that the roster gate
+    /// refuses. Both used to reset the starvation watchdog and flush the outbound buffer.
+    #[test]
+    fn only_an_admitted_frame_heals_a_degraded_overlay() {
+        use crate::daemon::state::Overlay;
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut app = Inert;
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+
+            // A copy of a frame that this node saw already.
+            let peer = Identity::generate();
+            let alive = Message::new_alive(&node.mesh, &nick("bob")).sign(&peer);
+            let mut replayed = fresh_state();
+            replayed.overlay = Overlay::Degraded;
+            assert!(
+                !replayed.mark_seen(&alive),
+                "precondition: the frame is new"
+            );
+            ingest(wire(&alive), &mut replayed, &mut app, &context).await;
+            assert!(
+                replayed.overlay.is_degraded(),
+                "a replayed copy turned the degraded overlay healthy"
+            );
+
+            // A frame of a session that claims our nickname while another member holds it.
+            let claimant = Identity::generate();
+            let ping = Message::new_ping(&node.mesh, &node.author).sign(&claimant);
+            let mut refused = fresh_state();
+            refused.overlay = Overlay::Degraded;
+            ingest(wire(&ping), &mut refused, &mut app, &context).await;
+            assert!(
+                !refused.peers.contains(&claimant.author_key()),
+                "precondition: the roster gate refused the claimant"
+            );
+            assert!(
+                refused.overlay.is_degraded(),
+                "a frame that the roster gate refused turned the degraded overlay healthy"
+            );
+
+            // Control: a fresh admitted frame heals it.
+            let fresh = Message::new_alive(&node.mesh, &nick("carol")).sign(&Identity::generate());
+            let mut admitted = fresh_state();
+            admitted.overlay = Overlay::Degraded;
+            ingest(wire(&fresh), &mut admitted, &mut app, &context).await;
+            assert!(
+                admitted.overlay.is_meshed(),
+                "an admitted frame does not heal the degraded overlay"
             );
             node.endpoint.close().await;
         });

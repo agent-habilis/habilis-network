@@ -2545,9 +2545,9 @@ impl EventLoopState {
         self.overlay = self.overlay.faulted();
     }
 
-    /// Record a verified inbound gossip message: refresh the starvation
-    /// watchdog's signal and disarm its backoff. Called *before* dedup —
-    /// a duplicate delivery still proves the mesh carries traffic. Also
+    /// Record an admitted inbound gossip message: refresh the starvation
+    /// watchdog's signal and disarm its backoff. Called after dedup and the
+    /// roster gate: a replayed copy and a refused session prove nothing. Also
     /// the moment a *degraded* node turns healthy again: inbound traffic
     /// is proof of a live path, so `meshed` is restored (the caller
     /// flushes `pending_outbound` on the flip). A fresh joiner that has
