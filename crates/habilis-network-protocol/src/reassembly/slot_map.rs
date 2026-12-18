@@ -63,5 +63,13 @@ pub(super) fn fill_slot<Slots: SlotMap>(
     }
 }
 
+/// The indexes below `total` that no slot holds, lowest first, and at most `cap` of them: the shards that a repair asks the author for.
+pub(super) fn missing_indexes<Slots: SlotMap>(slots: &Slots, total: u32, cap: usize) -> Vec<u32> {
+    (0..total)
+        .filter(|index| !slots.has(*index))
+        .take(cap)
+        .collect()
+}
+
 #[cfg(kani)]
 mod proofs;

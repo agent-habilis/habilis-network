@@ -291,10 +291,8 @@ impl ReassemblyStore {
                 continue;
             }
             group.last_repair = Some(now);
-            let missing: Vec<u32> = (0..group.total)
-                .filter(|index| !group.slots.has(*index))
-                .take(REASSEMBLY_REPAIR_MAX_IDXS)
-                .collect();
+            let missing =
+                slot_map::missing_indexes(&group.slots, group.total, REASSEMBLY_REPAIR_MAX_IDXS);
             tickets.push(RepairTicket {
                 author: *author,
                 group: group_id.clone(),
