@@ -711,9 +711,9 @@ pub struct EventLoopState {
     /// at most, and a key older than `PENDING_SEAL_KEY_TTL` is dropped when a join looks for its key.
     /// With no join, a stale key stays until the cap pushes it out: the memory is bounded by the cap.
     pending_seal_keys: VecDeque<(AuthorKey, x25519_dalek::PublicKey, Instant)>,
-    /// The keys of `refused_endpoints` in the order that they were retained, oldest first. It may hold a key
-    /// that left the map; it is cut to the keys of the map when it grows past twice the cap.
-    refused_order: VecDeque<AuthorKey>,
+    /// The keys of `refused_endpoints`, oldest first, at most the cap. A key that leaves the map leaves
+    /// this set too, so the two hold the same keys and a key has one place, the newest.
+    refused_keys: BoundedFifoSet<AuthorKey>,
     /// The newest stamp that we heard from each peer in a frame that proved it was alive, on the
     /// clock of that peer. A quiet peer returns only on a frame stamped after it: two stamps of
     /// one clock compare at any skew between that clock and ours.
@@ -1159,7 +1159,7 @@ impl EventLoopState {
             refused_endpoints: HashMap::new(),
             seal_keys: HashMap::new(),
             pending_seal_keys: VecDeque::new(),
-            refused_order: VecDeque::new(),
+            refused_keys: BoundedFifoSet::new(REFUSED_ENDPOINTS_CAP),
             peer_stamp: HashMap::new(),
             clock_evidence: ClockEvidence::default(),
             left_keys: Goodbyes::default(),
@@ -2763,25 +2763,9 @@ impl EventLoopState {
     /// the only live key of its nickname.
     pub(crate) fn retain_refused_endpoint(&mut self, key: AuthorKey, endpoint: EndpointAddr) {
         let id = endpoint.id;
-        if !self.refused_endpoints.contains_key(&key) {
-            // The place that this key left in the queue when its endpoint was released is stale: at the cap
-            // it would be popped first and would release the endpoint that the key gets now. The queue is
-            // longer than the map only when some place is stale.
-            if self.refused_order.len() > self.refused_endpoints.len() {
-                self.refused_order.retain(|queued| *queued != key);
-            }
-            while self.refused_endpoints.len() >= REFUSED_ENDPOINTS_CAP {
-                let Some(oldest) = self.refused_order.pop_front() else {
-                    break;
-                };
-                self.release_refused_endpoint(&oldest);
-            }
-            self.refused_order.push_back(key);
-            if self.refused_order.len() > 2 * REFUSED_ENDPOINTS_CAP {
-                let held = &self.refused_endpoints;
-                self.refused_order
-                    .retain(|queued| held.contains_key(queued) || *queued == key);
-            }
+        // The oldest key goes out for a new one at the cap, and its endpoint is released.
+        if let Some(oldest) = self.refused_keys.insert_evicting(key) {
+            self.release_refused_endpoint(&oldest);
         }
         let displaced = self.refused_endpoints.insert(key, endpoint);
         if let Some(old) = displaced
@@ -2795,6 +2779,7 @@ impl EventLoopState {
     /// endpoint or another retained endpoint names it.
     pub(crate) fn release_refused_endpoint(&mut self, key: &AuthorKey) -> Option<EndpointId> {
         let address = self.refused_endpoints.remove(key)?;
+        self.refused_keys.remove(key);
         self.release_if_unowned(address.id);
         Some(address.id)
     }
@@ -2914,6 +2899,7 @@ impl EventLoopState {
                 continue;
             }
             if let Some(address) = self.refused_endpoints.remove(&key) {
+                self.refused_keys.remove(&key);
                 self.bind_peer_endpoint(key, nickname, address);
             }
         }
