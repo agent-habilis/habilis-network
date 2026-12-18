@@ -516,7 +516,12 @@ mod fuzz {
             return;
         };
         let signed = vector.is_signed_by_origin();
-        let _ = signing_bytes(&vector.origin, vector.seq.get(), &vector.underlay, &vector.links);
+        let _ = signing_bytes(
+            &vector.origin,
+            vector.seq.get(),
+            &vector.underlay,
+            &vector.links,
+        );
 
         let written = serde_json::to_vec(&vector).expect("a vector that was read serializes");
         let again: LinkVector =
