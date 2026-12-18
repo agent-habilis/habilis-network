@@ -62,8 +62,8 @@ use crate::{beacon, gossip, lifecycle};
 use super::app::NodeDriver;
 use super::claim_gate::ClaimGate;
 use super::cohost_arm::{
-    CohostArm, apply_bind_outcome, apply_holder_answer_with_bind, arm_holder_probe,
-    claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
+    CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
+    arm_holder_probe, claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
     offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
     start_holder_probe_if_due, verdict_after_known_holders,
 };
@@ -2370,14 +2370,15 @@ async fn read_ladder_while_unmeshed(
     let reclaim_open = state
         .reclaim_until
         .is_some_and(|deadline| Instant::now() < deadline);
-    if reads_ladder_while_unmeshed(
+    let facts = LadderFacts {
         cohost,
         meshed,
-        started,
-        params.bind_ports.len(),
+        wait: StartupWait::of(started),
+        ladder_len: params.bind_ports.len(),
         holds_beacon,
         reclaim_open,
-    ) {
+    };
+    if reads_ladder_while_unmeshed(facts) {
         beacon::read_ladder(params, endpoint, &state.address_book, &mut state.rungs).await;
     }
 }
