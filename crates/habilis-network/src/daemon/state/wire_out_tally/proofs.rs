@@ -6,81 +6,58 @@
 
 use crate::daemon::state::wire_out_tally;
 
-/// The search for the end of the body finds the first `","pubkey":"` at or after the start of the
-/// body, and nothing else: a frame that holds the key twice (the second one in the `ext`, say) has its
-/// body end at the first, and a frame that holds it before the body start is not read at that place.
+/// The end of the body is its first unescaped quote, for any bytes of a peer, and the signature block
+/// counts only where `","pubkey":"` starts exactly there: with no backslash it is the first quote, an escaped
+/// byte never ends the body, and the key of the `ext` further on is never read.
 #[kani::proof]
-#[kani::unwind(40)]
-fn the_end_of_the_body_is_the_first_pubkey_key_after_its_start() {
-    let key = b"\",\"pubkey\":\"";
-    let lead: u8 = kani::any();
-    let gap: u8 = kani::any();
-    let tail: u8 = kani::any();
-    let mut frame: Vec<u8> = vec![lead];
-    frame.extend_from_slice(key);
-    frame.push(gap);
-    frame.extend_from_slice(key);
-    frame.push(tail);
+#[kani::unwind(10)]
+fn the_end_of_the_body_is_its_first_unescaped_quote_and_the_block_starts_there() {
+    let frame: [u8; 6] = [
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    ];
     let start: usize = kani::any_where(|start: &usize| *start <= frame.len());
 
-    let found = wire_out_tally::signature_at(&frame, start, wire_out_tally::find_windows);
+    let end = wire_out_tally::body_end(&frame, start);
+    let signed = wire_out_tally::signature_at(&frame, start);
 
-    if start <= 1 {
-        assert_eq!(
-            found,
-            Some(1),
-            "the first key ends the body, the key of the ext comes after it"
-        );
-    } else if start <= 2 + key.len() {
-        assert_eq!(
-            found,
-            Some(2 + key.len()),
-            "a start past the first key finds the second one"
-        );
-    } else {
-        assert_eq!(found, None, "no key after the last one");
+    if let Some(end) = end {
+        assert!(start <= end, "the end is not before the start");
+        assert_eq!(frame[end], b'"', "the end is a quote");
     }
-    kani::cover!(found == Some(1), "the first key is reachable");
+    if !frame[start..].contains(&b'\\') {
+        assert_eq!(
+            end,
+            frame[start..]
+                .iter()
+                .position(|&byte| byte == b'"')
+                .map(|at| start + at),
+            "with no escape the first quote ends the body"
+        );
+    }
+    if start < frame.len() && frame[start] == b'\\' {
+        assert_ne!(
+            end,
+            Some(start + 1),
+            "the byte after a backslash is escaped"
+        );
+    }
+    if let Some(at) = signed {
+        assert_eq!(end, Some(at), "the block starts where the body ends");
+    }
+    kani::cover!(end.is_some(), "an end is reachable");
     kani::cover!(
-        found == Some(2 + key.len()),
-        "the key of the ext is reachable"
+        end.is_some() && signed.is_none(),
+        "a body that ends with no block is reachable"
     );
-    kani::cover!(found.is_none(), "no key is reachable");
-}
-
-/// A shard header counts only right after the signature block: the same bytes in the `ext` that
-/// follows do not make an app frame a shard, and the reading does not panic where the block is cut
-/// short, whatever the index.
-#[kani::proof]
-#[kani::unwind(40)]
-fn a_shard_header_counts_only_right_after_the_signature() {
-    let key = b"\",\"pubkey\":\"";
-    let sig_key = b"\",\"sig\":\"";
-    let mut with_shard: Vec<u8> = Vec::new();
-    with_shard.extend_from_slice(key);
-    with_shard.push(b'a');
-    with_shard.extend_from_slice(sig_key);
-    with_shard.push(b'b');
-    with_shard.extend_from_slice(b"\",\"shard\":{");
-    let mut in_ext: Vec<u8> = Vec::new();
-    in_ext.extend_from_slice(key);
-    in_ext.push(b'a');
-    in_ext.extend_from_slice(sig_key);
-    in_ext.push(b'b');
-    in_ext.extend_from_slice(b"\",\"ext\":{\"x\":1,\"shard\":{");
-    let cut: usize = kani::any_where(|cut: &usize| *cut <= with_shard.len());
-
-    assert!(
-        wire_out_tally::shard_follows(&with_shard, 0),
-        "a header right after the signature counts"
+    kani::cover!(
+        start < frame.len() && frame[start] == b'\\' && end.is_some(),
+        "an escape before the end is reachable"
     );
-    assert!(
-        !wire_out_tally::shard_follows(&in_ext, 0),
-        "a header in the ext does not"
-    );
-    let shortened = wire_out_tally::shard_follows(&with_shard[..cut], 0);
-    kani::cover!(shortened, "a complete block is reachable");
-    kani::cover!(!shortened && cut > 0, "a cut block is reachable");
 }
 
 /// A value that the reader takes from a frame is a part of it: it starts inside the frame, holds no

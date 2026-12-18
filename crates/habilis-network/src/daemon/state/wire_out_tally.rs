@@ -131,14 +131,26 @@ const PUBKEY_KEY: &[u8] = b"\",\"pubkey\":\"";
 const SIG_KEY: &[u8] = b",\"sig\":\"";
 const SHARD_KEY: &[u8] = b",\"shard\":{";
 
-/// Where the signature block starts: the first `","pubkey":"` at or after `body_start`.
-fn signature_at(
-    frame: &[u8],
-    body_start: usize,
-    find: impl Fn(&[u8], &[u8]) -> Option<usize>,
-) -> Option<usize> {
-    let rest = frame.get(body_start..)?;
-    find(rest, PUBKEY_KEY).map(|at| body_start + at)
+/// The index of the first unescaped quote at or after `from`: the end of a JSON string that starts there.
+/// A backslash escapes the byte after it, so a quote in the body never ends it.
+fn body_end(frame: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    while let Some(&byte) = frame.get(at) {
+        match byte {
+            b'"' => return Some(at),
+            b'\\' => at += 2,
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Where the signature block starts: the body that starts at `body_start` ends at its first unescaped quote,
+/// and the block counts only if `","pubkey":"` starts exactly there. A frame with no block (the `ext` of an
+/// unsigned frame can hold the same bytes) has no signature to read, so it is not searched for one.
+fn signature_at(frame: &[u8], body_start: usize) -> Option<usize> {
+    let end = body_end(frame, body_start)?;
+    frame[end..].starts_with(PUBKEY_KEY).then_some(end)
 }
 
 /// The index of the closing quote of the string that starts at `from`, if there is one.
@@ -209,10 +221,9 @@ impl<'frame> FrameShape<'frame> {
             None
         };
         let body_start = value_after(frame, b"\"body\":\"", type_at, &find).map(|(_, start)| start);
-        // The end of the body is the first `","pubkey":"` after its start: a quote in the body is
-        // escaped, so the body cannot hold it. The `ext` after the signature is the sender's text and
-        // can hold the same bytes, so a search that starts anywhere past the body start can land in it.
-        let signed_at = body_start.and_then(|from| signature_at(frame, from, &find));
+        // The body ends at its first unescaped quote, and the signature block starts there or the frame
+        // has none: the `ext` is the sender's text and can hold the same bytes anywhere after the body.
+        let signed_at = body_start.and_then(|from| signature_at(frame, from));
         let body = match (body_start, signed_at) {
             (Some(start), Some(end)) => end - start,
             _ => 0,
@@ -609,6 +620,51 @@ mod tests {
                 "{wire_type}"
             );
         }
+    }
+
+    #[test]
+    fn a_shard_header_counts_only_right_after_the_signature() {
+        let right = br#"","pubkey":"a","sig":"b","shard":{"#;
+        let in_ext = br#"","pubkey":"a","sig":"b","ext":{"x":1,"shard":{"#;
+
+        assert!(
+            super::shard_follows(right, 0),
+            "a header right after counts"
+        );
+        assert!(
+            !super::shard_follows(in_ext, 0),
+            "a header in the ext does not"
+        );
+        assert!(
+            !super::shard_follows(&right[..right.len() - 3], 0),
+            "a cut block is no shard"
+        );
+    }
+
+    #[test]
+    fn a_frame_with_no_signature_block_reads_no_body_and_no_shard() {
+        let frame = br#"{"type":"app","tag":"t","body":"hello","ext":{"a":"","pubkey":"k","sig":"s","shard":{"idx":0}}}"#;
+
+        let shape = FrameShape::of(frame);
+
+        assert_eq!(
+            shape.class,
+            FrameClass::App,
+            "the text of the ext makes no shard"
+        );
+        assert_eq!(shape.body, 0, "a frame with no block has no body to end");
+    }
+
+    #[test]
+    fn a_quote_in_the_body_is_escaped_and_does_not_end_it() {
+        let frame = br#"{"type":"app","tag":"t","body":"a\"b\\","pubkey":"k","sig":"s","ext":{}}"#;
+
+        let shape = FrameShape::of(frame);
+
+        assert_eq!(
+            shape.body, 6,
+            "the body is a, an escaped quote, b and an escaped backslash"
+        );
     }
 
     #[test]
