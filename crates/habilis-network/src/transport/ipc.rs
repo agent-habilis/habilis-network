@@ -26,7 +26,7 @@ mod tests {
     use crate::util;
     use crate::util::tuning;
     use std::time::Duration;
-    use std::{path, process, sync};
+    use std::{fs, path, process, sync};
     use tokio::time;
     /// A minimal mesh-addressed command standing in for the app's real
     /// `IpcCommand` (which lives app-side): exercises the engine's generic
@@ -232,7 +232,6 @@ mod tests {
     // the first daemon drops its listener: the socket of the twin must stay.
     #[test]
     fn a_dropped_listener_leaves_the_socket_that_a_twin_bound_at_its_path() {
-        use std::fs;
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
             let mesh = MeshId::from(format!("ipctwin{pid_b58}").as_str());
@@ -300,6 +299,8 @@ mod tests {
 
             handler.await.expect("the ipc handler task finishes");
             listener_handle.abort();
+            let path = listener::socket_path(&test_base(), &mesh, &nickname);
+            drop(fs::remove_file(&path));
         });
     }
 
@@ -386,6 +387,7 @@ mod tests {
 
             handler.abort();
             listener_handle.abort();
+            drop(fs::remove_file(&path));
         });
     }
 }
