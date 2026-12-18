@@ -146,20 +146,22 @@ async fn run_checked<Driver: NodeDriver>(
     // (in-process: library API or MCP) take typed requests on `session_rx` instead.
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
-    #[cfg(feature = "host")]
-    let (named_path, owned, _daemon_lock) =
-        claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
-    // The chunk store opens before the signal handlers: a handler stays for the rest of the
-    // process once it is registered, so a start that failed on its store after the handlers would
-    // leave an embedder that goes on deaf to SIGTERM. The state file still comes after the
+    // The claim builds the state file and writes it nowhere yet: a start that fails drops it, and
+    // the drop removes what an unclean run left at its path. The chunk store opens before the signal
+    // handlers: a handler stays for the rest of the process once it is registered, so a start that
+    // failed on its store after the handlers would leave an embedder that goes on deaf to SIGTERM.
+    // The app seeds the state file (the discovery fields that the local client reads) after the
     // handlers, so a signal while it exists takes the graceful shutdown that removes it.
+    #[cfg(feature = "host")]
+    let (state_file, owned, _daemon_lock) =
+        claim_host(&mut runtime, &mesh, owned, &mut rendezvous, exit_on_quit).await?;
+    #[cfg(not(feature = "host"))]
+    let state_file = runtime.state_file.take();
     let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
     let (quit_rx, owned) =
         take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
     #[cfg(feature = "host")]
-    let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
-    #[cfg(not(feature = "host"))]
-    let state_file = runtime.state_file.take();
+    app.init_state_file(state_file.as_ref());
     let started = Instant::now();
     let leave_label = leave_label(&mesh);
     let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
@@ -419,7 +421,8 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
 }
 
 /// What a host daemon claims before it creates a file: the lock of the one live daemon of this nickname on the mesh.
-/// The run holds it until it ends, after it removed its files. Gives the state file that the caller named, if any.
+/// The run holds it until it ends, after it removed its files. Gives the state file of the run, built and not
+/// written yet (see [`host_state_file`]).
 /// A start that another daemon refuses closes the endpoint that setup bound for it, and the probes of setup, so that
 /// nothing is dropped without a close.
 #[cfg(feature = "host")]
@@ -428,11 +431,18 @@ async fn claim_host(
     mesh: &MeshSpec,
     owned: OwnedEndpoints,
     rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<path::PathBuf>, OwnedEndpoints, Option<DaemonLock>)> {
+    exit_on_quit: bool,
+) -> Result<(Option<StateFile>, OwnedEndpoints, Option<DaemonLock>)> {
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
     let base = runtime.runtime_base.as_deref();
     match setup::hold_daemon_lock(base, &mesh.mesh, &mesh.author, named_path.as_deref()) {
-        Ok(lock) => Ok((named_path, owned, lock)),
+        // Only under the lock: the drop of a state file removes the file at its path, which is
+        // the file of the live daemon when another one holds the lock.
+        Ok(lock) => Ok((
+            host_state_file(mesh, runtime, exit_on_quit, named_path),
+            owned,
+            lock,
+        )),
         Err(error) => {
             tokio::join!(owned.close(), release_setup_probes(rendezvous));
             Err(error)
@@ -440,11 +450,10 @@ async fn claim_host(
     }
 }
 
-/// The state file of a host daemon, seeded by the app: the one that the caller named, or the default path of a CLI
+/// The state file of a host daemon, not seeded yet: the one that the caller named, or the default path of a CLI
 /// daemon. `None` when there is no file to write: an in-process session that keeps no file.
 #[cfg(feature = "host")]
-fn host_state_file<Driver: NodeDriver>(
-    app: &Driver,
+fn host_state_file(
     mesh: &MeshSpec,
     runtime: &mut RuntimeConfig,
     exit_on_quit: bool,
@@ -465,9 +474,6 @@ fn host_state_file<Driver: NodeDriver>(
             file.topic(mesh.topic_string.as_deref())
                 .owner_pid(owner_pid)
         });
-    // Seed the state file with the application's own discovery fields before readiness is
-    // advertised: the local client reads them from this mode-600 file.
-    app.init_state_file(state_file.as_ref());
     state_file
 }
 

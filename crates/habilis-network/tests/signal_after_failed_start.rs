@@ -1,8 +1,9 @@
 //! A start that fails on its chunk store leaves the termination signals as it found them. A handler
 //! that a start registered stays for the rest of the process (tokio does not restore the default
 //! action), so an embedder that goes on after the failure would no longer end on SIGTERM. The chunk
-//! store opens before the handlers, so its failure registers none. The node runs in a child process,
-//! because the default action of the signal ends the process.
+//! store opens before the handlers, so its failure registers none, and the failed start still
+//! removes what an unclean run left at its default path. The node runs in a child process, because
+//! the default action of the signal ends the process.
 
 #![cfg(all(unix, feature = "host"))]
 
@@ -97,12 +98,27 @@ fn run_child(dir: &Path) {
             private_dir(&mesh_dir);
             fs::write(mesh_dir.join(format!("{nickname}.chunks")), b"not a folder")
                 .expect("a file in the place of the chunk folder");
+            // What an unclean run of the same nickname left at the default path. A failed start
+            // drops its state file, and the drop removes them.
+            let leftovers: Vec<PathBuf> = ["state.json", "state.key", "state.run"]
+                .iter()
+                .map(|extension| mesh_dir.join(format!("{nickname}.{extension}")))
+                .collect();
+            for leftover in &leftovers {
+                fs::write(leftover, b"{}").expect("a leftover of an unclean run");
+            }
             let ended = Box::pin(run(config, Idle, None, None)).await;
             assert!(
                 ended.is_err(),
                 "the start must fail on its chunk store: {ended:?}"
             );
             println!("START_FAILED");
+            let left: Vec<&PathBuf> = leftovers.iter().filter(|path| path.exists()).collect();
+            if left.is_empty() {
+                println!("LEFTOVERS_REMOVED");
+            } else {
+                println!("LEFTOVERS_KEPT {left:?}");
+            }
         },
     );
     let sent: ExitStatus = Command::new("kill")
@@ -158,6 +174,10 @@ fn a_start_whose_chunk_store_does_not_open_leaves_sigterm_to_its_default() {
     assert!(
         stdout.contains("START_FAILED"),
         "the start did not fail on its chunk store: {stdout}"
+    );
+    assert!(
+        stdout.contains("LEFTOVERS_REMOVED"),
+        "a failed start removes what an unclean run left at its default path: {stdout}"
     );
     assert_eq!(
         status.signal(),
