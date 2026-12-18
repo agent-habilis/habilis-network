@@ -22,7 +22,7 @@ use crate::util::folder_walk::{self, FolderWalk};
 /// The files that a live run keeps fresh on each state refresh, and makes again when they are gone. A cleaner of the
 /// temp folder deletes a file whose times are all old: the macOS `tmp_cleaner` takes a regular file whose access,
 /// change and modification times are all 3 days old, and a read does not move the access time of a file that was
-/// read once after its last write. This is not [`OwnedFiles`](super::shutdown::OwnedFiles): those are the files that
+/// read once after its last write. This is not [`OwnedFiles`]: those are the files that
 /// a clean end removes.
 #[derive(Debug, Default)]
 pub(crate) struct KeepFresh {
