@@ -75,6 +75,8 @@ use super::config::{
 use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
+#[cfg(feature = "host")]
+use super::keep_fresh::KeepFresh;
 use super::node::SignalHandling;
 #[cfg(feature = "host")]
 use super::shutdown;
@@ -162,7 +164,7 @@ async fn run_checked<Driver: NodeDriver>(
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
-    let (named_path, owned, _daemon_lock) =
+    let (named_path, owned, kept_files) =
         claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
     let (quit_rx, owned) =
         take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
@@ -187,6 +189,10 @@ async fn run_checked<Driver: NodeDriver>(
         frame_overheads(&mesh.mesh, &mesh.author),
         chunks,
     );
+    #[cfg(feature = "host")]
+    {
+        state.keep_fresh = kept_files;
+    }
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
     let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
     state.fetches = chunk_fetch::Fetches::new(fetch_tx);
@@ -426,20 +432,21 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
 }
 
 /// What a host daemon claims before it creates a file: the lock of the one live daemon of this nickname on the mesh.
-/// The run holds it until it ends, after it removed its files. Gives the state file that the caller named, if any.
-/// A start that another daemon refuses closes the endpoint that setup bound for it, and the probes of setup, so that
-/// nothing is dropped without a close.
+/// The run holds it until it ends, after it removed its files. Gives the state file that the caller named, if any,
+/// and the files of the run that the state refresh keeps fresh, the lock among them. A start that another daemon
+/// refuses closes the endpoint that setup bound for it, and the probes of setup, so that nothing is dropped without a
+/// close.
 #[cfg(feature = "host")]
 async fn claim_host(
     runtime: &mut RuntimeConfig,
     mesh: &MeshSpec,
     owned: OwnedEndpoints,
     rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<path::PathBuf>, OwnedEndpoints, Option<DaemonLock>)> {
+) -> Result<(Option<path::PathBuf>, OwnedEndpoints, KeepFresh)> {
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
     let base = runtime.runtime_base.as_deref();
     match setup::hold_daemon_lock(base, &mesh.mesh, &mesh.author, named_path.as_deref()) {
-        Ok(lock) => Ok((named_path, owned, lock)),
+        Ok(lock) => Ok((named_path, owned, keep_fresh(lock, mesh, runtime))),
         Err(error) => {
             tokio::join!(owned.close(), release_setup_probes(rendezvous));
             Err(error)
@@ -541,6 +548,26 @@ fn owned_files(
         socket,
         chunks: Some(setup::default_chunks_path(base, mesh, author)),
     }
+}
+
+/// The files of this run that the state refresh keeps fresh: the daemon lock, the files of the member key, and the
+/// chunk folder.
+#[cfg(feature = "host")]
+fn keep_fresh(
+    daemon_lock: Option<DaemonLock>,
+    mesh: &MeshSpec,
+    runtime: &RuntimeConfig,
+) -> KeepFresh {
+    let chunks: Option<path::PathBuf> = runtime
+        .runtime_base
+        .as_deref()
+        .map(|base| setup::default_chunks_path(base, &mesh.mesh, &mesh.author));
+    KeepFresh::new(
+        daemon_lock,
+        mesh.keys.key_lock.clone(),
+        mesh.keys.keys_state.as_deref(),
+        chunks,
+    )
 }
 
 /// The state file a daemon seeds its state with: a host daemon has one, and a browser keeps its path.

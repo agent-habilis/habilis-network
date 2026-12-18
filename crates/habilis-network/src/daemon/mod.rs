@@ -26,6 +26,8 @@ pub(crate) mod config;
 #[cfg(feature = "host")]
 pub(crate) mod daemon_lock;
 pub(crate) mod handler_ctx;
+#[cfg(feature = "host")]
+pub(crate) mod keep_fresh;
 /// The lock of the member key of a state file, which unlocks when it drops.
 pub(crate) mod key_lock;
 pub(crate) mod node;
