@@ -34,3 +34,6 @@ impl PendingStep {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;
