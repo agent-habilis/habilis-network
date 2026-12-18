@@ -392,9 +392,15 @@ impl ChannelDocs {
         self.get(channel).wanted_from(page).collect()
     }
 
-    /// The most pages that a digest of `channel` can have: a page lists a key at least, and a store has at most its author cap.
+    /// The most pages that a digest of `channel` can have: a store has at most its author cap of keys, and a page lists
+    /// `page_rows` of them, so the digest has `ceil(cap / rows)` pages at most, and one page when it is empty.
     pub(crate) fn max_pages(&self, channel: protocol::Channel) -> usize {
-        self.get(channel).limits().max_authors
+        let store = self.get(channel);
+        store
+            .limits()
+            .max_authors
+            .div_ceil(store.page_rows())
+            .max(1)
     }
 
     /// The number of keys that one pull of `channel` carries.
@@ -3454,6 +3460,7 @@ impl EventLoopState {
 #[cfg(test)]
 mod slice_surface_tests {
     use super::ChannelDocs;
+    use crate::gossip::digest_round::{Pages, RootVerdict};
     use crate::protocol::{Channel, Identity, MeshId, Message, Nickname, SymmetricKey};
     use crate::util::clock::Instant;
     use habilis_network_doc::{SliceLimits, SliceStore};
@@ -3469,6 +3476,48 @@ mod slice_surface_tests {
             ),
         )
         .with_key(Some(SymmetricKey::from([3u8; 32])))
+    }
+
+    /// A digest has at most `ceil(author cap / rows of a page)` pages, which is far under the author cap: a root that claims one page
+    /// more is not one that a store of these limits can make.
+    #[test]
+    fn the_most_pages_of_a_digest_is_the_author_cap_over_the_rows_of_a_page() {
+        let docs = ChannelDocs {
+            state: keyed_store(Channel::State),
+            meta: keyed_store(Channel::Meta),
+        };
+        let cap = SliceLimits::default().max_authors;
+
+        for channel in [Channel::State, Channel::Meta] {
+            let rows = docs.pull_rows(channel);
+            let most = docs.max_pages(channel);
+
+            assert_eq!(
+                most,
+                cap.div_ceil(rows),
+                "{channel:?}: the cap over the rows, rounded up"
+            );
+            assert!(
+                most < cap,
+                "{channel:?}: a page lists more than one key, so the bound is under the author cap"
+            );
+            assert_eq!(
+                RootVerdict::of(false, Pages { total: most, most }),
+                RootVerdict::Differs,
+                "{channel:?}: the most pages is a digest that a store can have"
+            );
+            assert_eq!(
+                RootVerdict::of(
+                    false,
+                    Pages {
+                        total: most + 1,
+                        most
+                    }
+                ),
+                RootVerdict::Impossible,
+                "{channel:?}: one page more is not"
+            );
+        }
     }
 
     /// A sealed meta write is stored sealed, and its plain body is the value that was written.
