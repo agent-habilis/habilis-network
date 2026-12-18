@@ -228,6 +228,30 @@ mod tests {
         }
     }
 
+    // A cleaner deleted the lock file of a live daemon, and a twin bound its own socket at the same path. The end of
+    // the first daemon drops its listener: the socket of the twin must stay.
+    #[test]
+    fn a_dropped_listener_leaves_the_socket_that_a_twin_bound_at_its_path() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
+            let mesh = MeshId::from(format!("ipctwin{pid_b58}").as_str());
+            let nickname = Nickname::from("twin-nick");
+            let first = listener::bind(&test_base(), &mesh, &nickname).expect("the first socket");
+            let twin = listener::bind(&test_base(), &mesh, &nickname).expect("the twin socket");
+            let path = listener::socket_path(&test_base(), &mesh, &nickname);
+
+            drop(first);
+
+            let answers = client::daemon_answers(&test_base(), &mesh, &nickname).await;
+            drop(twin);
+            drop(std::fs::remove_file(&path));
+            assert!(
+                answers,
+                "the drop of the first listener removed the socket of the twin"
+            );
+        });
+    }
+
     #[test]
     fn ipc_listen_and_send_msg() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
