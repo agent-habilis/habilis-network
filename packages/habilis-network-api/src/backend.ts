@@ -42,7 +42,7 @@ export interface BackendSink {
   /** A failure with no caller waiting on it. Surfaces as `error`; the mesh stays open. */
   failed(message: string): void
   /**
-   * Any other surfaced event (`quiet`, `returned`, `fork`, `info`). Optional:
+   * Any other surfaced event (`quiet`, `returned`, `info`). Optional:
    * a backend with no richer event stream than presence simply never calls
    * it, and `openMesh` wires it only when present.
    */
