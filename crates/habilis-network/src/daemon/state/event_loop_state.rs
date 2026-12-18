@@ -2525,7 +2525,9 @@ impl EventLoopState {
     /// resume edge) found a meshed overlay suspect, so outbound user content buffers in
     /// `pending_outbound` instead of broadcasting into a dead overlay.
     /// `note_inbound` undoes it on the first proof of live traffic. A member that never meshed has no
-    /// overlay to suspect and stays as it is.
+    /// overlay to suspect and stays as it is; the resume edge clears `RendezvousFlag::Linked` next to it, so such a
+    /// member does not read the stale link to the rendezvous as an overlay that carries traffic
+    /// ([`Self::overlay_reachable`]).
     pub(crate) fn note_degraded(&mut self) {
         self.overlay = self.overlay.faulted();
     }
