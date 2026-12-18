@@ -90,3 +90,45 @@ fn a_sleep_is_never_longer_than_the_grace_and_never_zero() {
     );
     kani::cover!(step == verdict::WatchStep::Remove, "a removal");
 }
+
+/// A disconnect has a time only while the connection is disconnected, keeps the time it began with while it stays so,
+/// and a recovery clears it: a transient disconnect inside the grace ends no session, and a second one gets its own grace.
+#[kani::proof]
+fn a_disconnect_keeps_its_time_while_it_lasts_and_a_recovery_clears_it() {
+    let kind: u8 = kani::any_where(|kind: &u8| *kind < 3);
+    let phase = match kind {
+        0 => ConnectionPhase::Healthy,
+        1 => ConnectionPhase::Dead,
+        _ => ConnectionPhase::Disconnected,
+    };
+    let since: Option<u8> = if kani::any() { Some(kani::any()) } else { None };
+    let now: u8 = kani::any();
+
+    let kept = verdict::disconnected_since(phase, since, now);
+
+    match phase {
+        ConnectionPhase::Disconnected => assert_eq!(
+            kept,
+            Some(since.unwrap_or(now)),
+            "a disconnect keeps the time it began at, or begins now"
+        ),
+        ConnectionPhase::Healthy | ConnectionPhase::Dead => {
+            assert_eq!(
+                kept, None,
+                "a connection that is not disconnected has no such time"
+            );
+        }
+    }
+    kani::cover!(
+        phase == ConnectionPhase::Disconnected && since.is_some(),
+        "a disconnect that lasts"
+    );
+    kani::cover!(
+        phase == ConnectionPhase::Disconnected && since.is_none(),
+        "a new disconnect"
+    );
+    kani::cover!(
+        phase == ConnectionPhase::Healthy && since.is_some(),
+        "a recovery"
+    );
+}
