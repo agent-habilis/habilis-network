@@ -263,10 +263,13 @@ fn shard_of(
     Ok(Some(format!("{first}/{total}")))
 }
 
-/// Write the diff against the merge base with `origin/main` to `work`, for `--in-diff`.
+/// Write the diff of the Rust sources against the merge base with `origin/main` to `work`, for `--in-diff`.
+///
+/// Only `*.rs`: cargo-mutants reads no other file, and a fuzz corpus is raw bytes that git can show as text, which is
+/// not UTF-8 and failed the read of the whole diff.
 fn write_diff(sh: &Shell, work: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let base = merge_base(sh)?;
-    let diff = cmd!(sh, "git diff {base}").quiet().read()?;
+    let diff = cmd!(sh, "git diff {base} -- *.rs").quiet().read()?;
     let path = work.join("git.diff");
     fs::write(&path, format!("{diff}\n"))?;
     Ok(path)
