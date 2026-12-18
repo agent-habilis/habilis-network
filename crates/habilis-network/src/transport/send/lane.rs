@@ -59,3 +59,6 @@ impl Lane {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;
