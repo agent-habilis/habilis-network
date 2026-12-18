@@ -21,8 +21,9 @@ use std::time;
 ///
 /// A chunk shorter than [`CHUNK_BYTES`] ends the read: it is the end of the file when it was
 /// read. A file that grows after that point gives more bytes to a next read, and a chunk after a
-/// short one would break the row (`ChunkMapBuilder::push` refuses it). The caller compares the
-/// size of the row with the size the file was described with.
+/// short one would make `ChunkMapBuilder::push` panic. The row is then of the file as it was
+/// read: the caller compares its size with the size the file was described with, and a later
+/// serve refuses a file whose size changed.
 fn leaf_map(reader: &mut impl io::Read) -> Result<ChunkMap, ChunkError> {
     let mut builder = ChunkMapBuilder::new();
     let mut buffer = vec![0u8; CHUNK_BYTES_USIZE];
@@ -341,6 +342,9 @@ mod tests {
 
     impl io::Read for Growing {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
             let Some(mut part) = self.parts.pop_front() else {
                 return Ok(0);
             };
