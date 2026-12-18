@@ -1,0 +1,32 @@
+Thread 0: Checking harness clock::proofs::zz_temp_no_cover...
+Thread 3: Checking harness clock::proofs::zz_temp_unsatisfied...
+Thread 0: 
+VERIFICATION RESULT:
+ ** 0 of 1 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.009279667s
+
+Thread 3: 
+VERIFICATION RESULT:
+ ** 0 of 0 failed
+
+ ** 1 of 2 cover properties satisfied
+
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.013972208s
+
+Thread 2: Checking harness clock::proofs::the_millisecond_count_is_exact_and_saturates...
+Thread 2: 
+VERIFICATION RESULT:
+ ** 0 of 45 failed (2 unreachable)
+
+ ** 2 of 2 cover properties satisfied
+
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 5.036009s
+
+Manual Harness Summary:
+Complete - 3 successfully verified harnesses, 0 failures, 3 total.

@@ -5,6 +5,8 @@
 //! line whose name holds `.cover.` for a cover, then its `Status:` and `Description:` lines. CBMC's own
 //! line `SAT checker: instance is UNSATISFIABLE` is printed on every success and is not a check.
 
+use std::collections::BTreeMap;
+
 /// A cover that a run did not reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VacuousCover {
@@ -22,6 +24,9 @@ impl VacuousCover {
     /// summary `** X of Y cover properties satisfied` with `X == Y` and `Y` cover checks above it, so a
     /// change in the format of the output fails the guard instead of passing it.
     pub(crate) fn in_output(output: &str) -> Vec<Self> {
+        if output.lines().any(|line| thread_line(line).is_some()) {
+            return Self::in_terse_output(output);
+        }
         let mut found = Vec::new();
         let mut harness = String::new();
         let mut harnesses = 0_usize;
@@ -58,21 +63,86 @@ impl VacuousCover {
                     description: description.trim_matches('"').to_owned(),
                     status: status.to_owned(),
                 });
-            } else if let Some(counts) = line.strip_prefix("** ")
-                && let Some((satisfied, rest)) = counts.split_once(" of ")
-                && let Some((total, "cover properties satisfied")) = rest.split_once(' ')
-                && let (Ok(satisfied), Ok(total)) = (satisfied.parse(), total.parse())
-            {
-                blocks.summary = Some((satisfied, total));
-            } else if let Some(rest) = line.strip_prefix("Complete - ")
-                && let Some((_, tail)) = rest.rsplit_once(", ")
-                && let Some((count, "total.")) = tail.split_once(' ')
-                && let Ok(count) = count.parse()
-            {
+            } else if let Some(summary) = cover_summary(line) {
+                blocks.summary = Some(summary);
+            } else if let Some(count) = complete_total(line) {
                 run_total = Some(count);
             }
         }
         Self::close(&harness, &blocks, &mut found);
+        Self::check_total(run_total, harnesses, &mut found);
+        found
+    }
+
+    /// The covers of a run with `--jobs`, which Kani prints only in its terse format. Each worker
+    /// thread runs one harness at a time: it starts it with a `Thread N: Checking harness <name>...`
+    /// line and later prints the result as a block that opens with a bare `Thread N:` line. The block
+    /// names no cover, only the summary `** X of Y cover properties satisfied`, and has no summary
+    /// at all for a harness with no cover. A result block of a thread that started no harness fails
+    /// the guard as a change of format.
+    fn in_terse_output(output: &str) -> Vec<Self> {
+        let mut found = Vec::new();
+        let mut running: BTreeMap<&str, String> = BTreeMap::new();
+        let mut harnesses = 0_usize;
+        let mut run_total: Option<usize> = None;
+        let mut open: Option<(String, Option<(usize, usize)>)> = None;
+        for line in output.lines() {
+            if let Some((thread, rest)) = thread_line(line) {
+                if let Some(name) = rest.strip_prefix("Checking harness ") {
+                    running.insert(thread, name.trim_end_matches("...").to_owned());
+                    harnesses += 1;
+                } else if rest.is_empty() {
+                    Self::close_terse(open.take(), &mut found);
+                    let Some(harness) = running.remove(thread) else {
+                        found.push(Self {
+                            harness: String::new(),
+                            description: format!(
+                                "thread {thread} printed a result and started no harness"
+                            ),
+                            status: "MISCOUNTED".to_owned(),
+                        });
+                        continue;
+                    };
+                    open = Some((harness, None));
+                }
+            } else if let Some(summary) = cover_summary(line.trim())
+                && let Some((_, slot)) = open.as_mut()
+            {
+                *slot = Some(summary);
+            } else if let Some(count) = complete_total(line.trim()) {
+                run_total = Some(count);
+            }
+        }
+        Self::close_terse(open, &mut found);
+        Self::check_total(run_total, harnesses, &mut found);
+        found
+    }
+
+    /// The end of a terse result block: the harness must have a cover, and all of them satisfied.
+    fn close_terse(open: Option<(String, Option<(usize, usize)>)>, found: &mut Vec<Self>) {
+        let Some((harness, summary)) = open else {
+            return;
+        };
+        let rerun = format!("run `cargo kani --harness {harness}` to see which");
+        match summary {
+            None => found.push(Self {
+                harness,
+                description:
+                    "the harness has no kani::cover!, so contradictory assumptions would pass it"
+                        .to_owned(),
+                status: "NO COVER".to_owned(),
+            }),
+            Some((satisfied, total)) if satisfied != total => found.push(Self {
+                harness,
+                description: format!("{satisfied} of {total} covers satisfied; {rerun}"),
+                status: "UNSATISFIED".to_owned(),
+            }),
+            Some(_) => {}
+        }
+    }
+
+    /// The whole run must print its `Complete - ... total.` line, with as many harnesses as were read.
+    fn check_total(run_total: Option<usize>, harnesses: usize, found: &mut Vec<Self>) {
         let whole_run = |description: String, status: &str| Self {
             harness: String::new(),
             description,
@@ -89,7 +159,6 @@ impl VacuousCover {
             )),
             Some(_) => {}
         }
-        found
     }
 
     /// The end of a harness: it must have at least one cover, and its cover checks must agree with its
@@ -128,6 +197,34 @@ impl VacuousCover {
             Some(_) => {}
         }
     }
+}
+
+/// A line of a run with `--jobs`, `Thread N: <rest>`, as the thread number and the rest.
+fn thread_line(line: &str) -> Option<(&str, &str)> {
+    let (thread, rest) = line.strip_prefix("Thread ")?.split_once(':')?;
+    thread
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| (thread, rest.trim()))
+        .filter(|_| !thread.is_empty())
+}
+
+/// The summary `** X of Y cover properties satisfied`, as `(X, Y)`.
+fn cover_summary(line: &str) -> Option<(usize, usize)> {
+    let (satisfied, rest) = line.strip_prefix("** ")?.split_once(" of ")?;
+    let (total, "cover properties satisfied") = rest.split_once(' ')? else {
+        return None;
+    };
+    Some((satisfied.parse().ok()?, total.parse().ok()?))
+}
+
+/// The harness count of the line `Complete - ..., N total.`.
+fn complete_total(line: &str) -> Option<usize> {
+    let (_, tail) = line.strip_prefix("Complete - ")?.rsplit_once(", ")?;
+    let (count, "total.") = tail.split_once(' ')? else {
+        return None;
+    };
+    count.parse().ok()
 }
 
 /// What one harness showed of its covers.
@@ -249,6 +346,56 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
                 status: "NO COVER".to_owned(),
             }],
             "a captured run of Kani 0.68 reads clean except for the harness that has no cover"
+        );
+    }
+
+    /// A real run with `--jobs` of three harnesses: one with an unsatisfiable cover, one with no
+    /// cover, one clean. Kani exits 0 for all three.
+    #[test]
+    fn a_real_parallel_run_flags_the_unsatisfied_and_the_coverless_harness() {
+        assert_eq!(
+            VacuousCover::in_output(include_str!("real_terse_run.txt")),
+            [
+                VacuousCover {
+                    harness: "clock::proofs::zz_temp_no_cover".to_owned(),
+                    description:
+                        "the harness has no kani::cover!, so contradictory assumptions would pass it"
+                            .to_owned(),
+                    status: "NO COVER".to_owned(),
+                },
+                VacuousCover {
+                    harness: "clock::proofs::zz_temp_unsatisfied".to_owned(),
+                    description: "1 of 2 covers satisfied; run `cargo kani --harness clock::proofs::zz_temp_unsatisfied` to see which".to_owned(),
+                    status: "UNSATISFIED".to_owned(),
+                },
+            ],
+            "a captured parallel run of Kani 0.68 reads clean except for the two bad harnesses"
+        );
+    }
+
+    #[test]
+    fn a_parallel_result_from_a_thread_with_no_harness_fails_closed() {
+        let run = "Thread 1: \nVERIFICATION RESULT:\n ** 1 of 1 cover properties satisfied\nComplete - 0 successfully verified harnesses, 0 failures, 0 total.\n";
+        assert_eq!(
+            VacuousCover::in_output(run)
+                .iter()
+                .map(|cover| cover.status.as_str())
+                .collect::<Vec<_>>(),
+            ["MISCOUNTED"],
+            "a result that no started harness owns is a change of format"
+        );
+    }
+
+    #[test]
+    fn a_parallel_run_that_counts_more_harnesses_than_it_shows_fails() {
+        let run = "Thread 0: Checking harness demo::proofs::a_harness...\nThread 0: \nVERIFICATION RESULT:\n ** 1 of 1 cover properties satisfied\nComplete - 2 successfully verified harnesses, 0 failures, 2 total.\n";
+        assert_eq!(
+            VacuousCover::in_output(run)
+                .iter()
+                .map(|cover| cover.status.as_str())
+                .collect::<Vec<_>>(),
+            ["MISCOUNTED"],
+            "the run says two harnesses and one was read"
         );
     }
 
