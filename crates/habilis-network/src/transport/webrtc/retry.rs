@@ -130,8 +130,9 @@ pub(crate) fn detach_idle_sessions_at(
     let window = tuning::DIRECT_IDLE_BACKSTOP;
     let mut detached = Vec::new();
     for peer in state.webrtc_admission.idle_sessions(now, window) {
-        let kept =
-            state.linked_endpoints.contains(&peer) || state.member_address_of(peer).is_none();
+        // A peer whose key lapsed has no member address either, and it is gone: its session goes.
+        let unknown = state.member_address_of(peer).is_none() && !state.lapsed_endpoint(peer);
+        let kept = state.linked_endpoints.contains(&peer) || unknown;
         if kept || !handle.detach(&peer) {
             continue;
         }
