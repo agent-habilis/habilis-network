@@ -184,6 +184,36 @@ pub fn allow_warn(target: &str, text: &str) {
     });
 }
 
+/// The target of the relay actor of iroh, which logs the WARNs of a relay connection that is replaced or wound down.
+const RELAY_ACTOR_TARGET: &str = "iroh::socket::transports::relay::actor";
+
+/// The WARNs that every test may log, and need not: they come from the design of the beacon, and no test can avoid them.
+///
+/// - The relay says "Another endpoint connected with the same endpoint id" to the connection that a second endpoint with the
+///   same id displaced. The rendezvous of a mesh has one id, and the beacon is an eventual single co-host (see the header of
+///   `beacon/mod.rs`): a rival probe under load reads the rendezvous free twice because the busy holder does not answer, claims
+///   it, and binds a second endpoint with that id until the handover settles.
+/// - The relay actor of iroh logs "Priority inbox closed, shutdown." when an endpoint that this node shed, or that was
+///   displaced as above, winds down while it was reconnecting (the actor of the iroh fork, `actor.rs`).
+///
+/// A test that expects one of them with [`expect_warn`] still fails when it does not come: a required expectation wins over
+/// these.
+fn default_allowances() -> Vec<Expectation> {
+    [
+        "Another endpoint connected with the same endpoint id",
+        "Priority inbox closed, shutdown.",
+    ]
+    .into_iter()
+    .map(|text| Expectation {
+        target: RELAY_ACTOR_TARGET.to_owned(),
+        text: text.to_owned(),
+        level: Level::WARN,
+        seen: false,
+        optional: true,
+    })
+    .collect()
+}
+
 /// The target of the multihop forwarder, the module that logs its refusals.
 const FORWARDER_TARGET: &str = "habilis_network_iroh_multihop_transport::underlay";
 
@@ -396,7 +426,7 @@ fn build_guard() -> Guard {
     let slot = Arc::new(Slot {
         thread,
         events: Mutex::new(Vec::new()),
-        expected: Mutex::new(Vec::new()),
+        expected: Mutex::new(default_allowances()),
     });
     let mut live = LIVE.lock();
     slot.events.lock().append(&mut LATE.lock().events);
@@ -525,7 +555,13 @@ impl Slot {
         let mut expected = self.expected.lock();
         let mut problems = Vec::new();
         for logged in self.events.lock().iter() {
-            let hit = expected.iter_mut().find(|want| want.matches(logged));
+            // A required expectation takes the event before an optional one that matches it too, so that the default allowances
+            // never hide that a test's own WARN did not come.
+            let place = expected
+                .iter()
+                .position(|want| !want.optional && want.matches(logged))
+                .or_else(|| expected.iter().position(|want| want.matches(logged)));
+            let hit = place.and_then(|place| expected.get_mut(place));
             match hit {
                 Some(want) if logged.after.is_none() => want.seen = true,
                 _ if logged.after.is_some() => problems.push(late_line(logged)),
