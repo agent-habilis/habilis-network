@@ -5,6 +5,10 @@ use crate::{AuthorKey, ContentHash, js_int};
 
 /// The bytes of one page row at the longest version, `["<key hex>",9007199254740991,"<hash
 /// hex>"],`. The longest version is the largest integer that a JS number holds.
+///
+/// A row of 156 bytes holds only because no store holds a version above that bound: a writer stops at it (`next_version` of the doc store) and a
+/// reader refuses a frame or a row above it, so a row with a 20-digit version never exists. A store that held one would make rows longer than the
+/// estimate, and a page of `rows_for` rows would not fit one message.
 pub const PAGE_ROW: usize = 156;
 
 /// One page of a store's digest. A page covers the keys from `first_key` up to `end_key`, not
