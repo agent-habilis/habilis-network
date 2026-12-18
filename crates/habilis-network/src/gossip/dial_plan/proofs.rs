@@ -33,6 +33,11 @@ fn a_dial_needs_room_no_link_no_cooldown_no_block_and_no_deferral() {
 
     let plan = DialPlan::of(&facts);
 
+    assert_eq!(
+        plan == DialPlan::Defer,
+        facts.first_sighting && own > peer,
+        "the plan defers on a first sighting when the own id is the higher, and on no other sighting"
+    );
     if plan == DialPlan::Dial {
         assert!(
             facts.link == LinkRoom::Open && !facts.on_cooldown && !facts.blocked,
