@@ -36,7 +36,7 @@ use crate::chunk_pointer::{CHUNKS_KEY, ChunkPointer};
 use crate::pending_slices::{Held, NodePending};
 use crate::slice_value::SliceValue;
 use crate::value_caps::{ValueCaps, ValueSize};
-use crate::{structure, wire};
+use crate::{js_safe, structure, wire};
 use habilis_network_util::moment::Moment;
 
 /// The default time a key stays gone, after a signed goodbye or a replaced run. It must cover
@@ -327,6 +327,8 @@ pub enum SliceError {
     Reserved,
     /// The slice is at the last version, so it has no next one.
     VersionExhausted,
+    /// The value holds an integer beyond 2^53 - 1 in magnitude, which a JS number does not hold exactly. Write it as a float or as a string.
+    UnsafeInteger,
 }
 
 impl fmt::Display for SliceError {
@@ -356,6 +358,10 @@ impl fmt::Display for SliceError {
             ),
             Self::Reserved => write!(f, "the value holds the reserved \"$chunks\" key"),
             Self::VersionExhausted => write!(f, "the slice is at its last version"),
+            Self::UnsafeInteger => write!(
+                f,
+                "the value holds an integer beyond 2^53 - 1 in magnitude, which a JS number does not hold exactly: write it as a float or as a string"
+            ),
         }
     }
 }
@@ -647,8 +653,8 @@ impl SliceStore {
     ///
     /// # Errors
     ///
-    /// [`SliceError::Malformed`] when `value` is not an object, and [`SliceError::Reserved`] when it holds the
-    /// `$chunks` key. The slice keeps its pointer and its last complete value.
+    /// [`SliceError::Malformed`] when `value` is not an object, [`SliceError::UnsafeInteger`] when it holds an integer that a JS number does not hold
+    /// exactly, and [`SliceError::Reserved`] when it holds the `$chunks` key. The slice keeps its pointer and its last complete value.
     pub fn resolve_pointer(
         &mut self,
         key: &AuthorKey,
@@ -660,6 +666,9 @@ impl SliceStore {
         }
         if value.get(CHUNKS_KEY).is_some() {
             return Err(SliceError::Reserved);
+        }
+        if !js_safe::value_is_js_safe(&value) {
+            return Err(SliceError::UnsafeInteger);
         }
         let Some(slice) = self.slices.get_mut(key) else {
             return Ok(false);
@@ -734,6 +743,9 @@ impl SliceStore {
             .ok_or(SliceError::Malformed)?;
         let body: SliceBody = serde_json::from_str(&plain).map_err(|_| SliceError::Malformed)?;
         if !(body.value.is_object() || body.value.is_null()) {
+            return Err(SliceError::Malformed);
+        }
+        if !js_safe::value_is_js_safe(&body.value) {
             return Err(SliceError::Malformed);
         }
         if body.value.get(CHUNKS_KEY).is_none() {
@@ -932,6 +944,10 @@ impl SliceStore {
         if value.contains_key(CHUNKS_KEY) {
             return Err(SliceError::Reserved);
         }
+        let value = Value::Object(value);
+        if !js_safe::value_is_js_safe(&value) {
+            return Err(SliceError::UnsafeInteger);
+        }
         let (version, body, _) = self.seal_body(own, pointer.to_value())?;
         if !self.take_token(own, now, self.limits.burst) {
             return Err(SliceError::RateLimited);
@@ -941,7 +957,7 @@ impl SliceStore {
             key: *own,
             version,
             body,
-            resolved: Some(Value::Object(value)),
+            resolved: Some(value),
             paid: true,
         })
     }
@@ -1356,6 +1372,9 @@ impl SliceStore {
         })?;
         if value.get(CHUNKS_KEY).is_some() {
             return Err(SliceError::Reserved);
+        }
+        if !js_safe::value_is_js_safe(&value) {
+            return Err(SliceError::UnsafeInteger);
         }
         self.seal_body(own, value)
     }
@@ -2212,6 +2231,89 @@ mod tests {
             Ok(false),
             "an author with no slice has nothing to resolve"
         );
+    }
+
+    /// A value that holds an integer a JS number does not hold exactly is refused where it is read and where it is written, and a float passes.
+    #[test]
+    fn a_value_with_an_unsafe_integer_is_malformed_at_ingest_and_a_float_applies() {
+        let mut store = store();
+        for text in [
+            r#"{"n":9007199254740992}"#,
+            r#"{"a":[{"n":-9007199254740992}]}"#,
+        ] {
+            let value: Value = serde_json::from_str(text).expect("a JSON object");
+            assert_eq!(
+                apply(&mut store, &frame(key(1), 1, value)),
+                SliceIngest::Refused(SliceError::Malformed),
+                "{text} is malformed"
+            );
+        }
+        assert_eq!(store.authors(), 0, "and nothing is kept");
+        let safe: Value = serde_json::from_str(
+            r#"{"big":1e300,"edge":9007199254740992.0,"max":9007199254740991,"min":-9007199254740991}"#,
+        )
+        .expect("a JSON object");
+        assert_eq!(
+            apply(&mut store, &frame(key(1), 1, safe)),
+            SliceIngest::Applied,
+            "floats of any magnitude and the integers at the bound apply"
+        );
+    }
+
+    #[test]
+    fn a_write_with_an_unsafe_integer_is_refused_and_spends_no_token() {
+        let mut store = small_store(SliceLimits {
+            burst: 1,
+            ..SliceLimits::default()
+        });
+        for text in [
+            r#"{"n":9007199254740992}"#,
+            r#"{"n":18446744073709551615}"#,
+            r#"{"n":-9007199254740992}"#,
+        ] {
+            let value: Value = serde_json::from_str(text).expect("a JSON object");
+            assert_eq!(
+                store
+                    .prepare_local(&key(1), object(value), Instant::now())
+                    .map(|_| ()),
+                Err(SliceError::UnsafeInteger),
+                "{text} is refused to the app"
+            );
+        }
+        assert!(
+            store
+                .prepare_local(
+                    &key(1),
+                    object(json!({"n": 9_007_199_254_740_991_u64})),
+                    Instant::now()
+                )
+                .is_ok(),
+            "the refused writes left the one token, and the bound itself is written"
+        );
+    }
+
+    #[test]
+    fn a_pointer_write_and_a_fetched_value_with_an_unsafe_integer_are_refused() {
+        let mut store = small_store(SliceLimits {
+            burst: 1,
+            ..SliceLimits::default()
+        });
+        let (pointer, value) = pointer_value();
+        let wide = object(json!({"n": 9_007_199_254_740_992_u64}));
+        assert_eq!(
+            store
+                .prepare_pointer(&key(1), pointer, wide, Instant::now())
+                .map(|_| ()),
+            Err(SliceError::UnsafeInteger),
+            "the whole value of a pointer write is checked too"
+        );
+        apply(&mut store, &frame(key(2), 1, value));
+        assert_eq!(
+            store.resolve_pointer(&key(2), pointer, json!({"n": 9_007_199_254_740_992_u64})),
+            Err(SliceError::UnsafeInteger),
+            "a fetched value is checked before it is kept"
+        );
+        assert_eq!(store.unresolved().count(), 1, "the pointer still waits");
     }
 
     #[test]

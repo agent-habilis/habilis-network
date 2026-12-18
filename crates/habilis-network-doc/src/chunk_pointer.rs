@@ -46,8 +46,15 @@ struct PointerWire {
 
 impl ChunkPointer {
     /// Makes a pointer to the chunked value with `root`, `size` bytes long and `units` structure units.
+    ///
+    /// The size and the units are at most [`MAX_SAFE_INTEGER`](js_int::MAX_SAFE_INTEGER), the largest integer that a JS number holds, so the value of a
+    /// pointer always parses back: a larger number is clamped here, at the writer.
     pub fn new(root: Root, size: u64, units: u64) -> Self {
-        Self { root, size, units }
+        Self {
+            root,
+            size: js_int::saturating(size),
+            units: js_int::saturating(units),
+        }
     }
 
     /// Makes a pointer to the chunked value of `bytes` with `root`. The size and the units come from the same bytes,
@@ -122,6 +129,27 @@ mod tests {
         assert!(
             ChunkPointer::parse(&at_bound).is_some(),
             "a pointer at the bound parses"
+        );
+    }
+
+    /// A writer never writes above the bound: the constructor clamps, so the value of any pointer parses back.
+    #[test]
+    fn a_pointer_made_above_the_bound_is_clamped_and_its_value_parses_back() {
+        let pointer = ChunkPointer::new(Root::from_bytes([9; 32]), u64::MAX, 9_007_199_254_740_992);
+        assert_eq!(
+            pointer.size(),
+            9_007_199_254_740_991,
+            "the size is the bound"
+        );
+        assert_eq!(
+            pointer.units(),
+            9_007_199_254_740_991,
+            "the units are the bound"
+        );
+        assert_eq!(
+            ChunkPointer::parse(&pointer.to_value()),
+            Some(pointer),
+            "the value of a clamped pointer parses"
         );
     }
 
