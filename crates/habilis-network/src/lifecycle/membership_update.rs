@@ -223,45 +223,97 @@ fn compute_proving(
     timestamp: UnixSecs,
     state: &EventLoopState,
 ) -> MembershipUpdate {
-    let quiet = state.quiet.contains(&key);
-    let proves_return = proves && stamped_after_last_heard(key, timestamp, state);
-    if quiet && !proves_return {
-        return MembershipUpdate::Stale;
-    }
-    let known = state.peers.contains(&key);
-    let unseen = match kind {
-        // A `Left` is explicit departure; durable state events never mark a
-        // peer present either — the backfill replays historical state
-        // whose author may have long since left, and resurrecting them would
-        // forge membership.
-        MessageKind::Presence {
-            subtype: PresenceSubtype::Left,
-        }
-        | MessageKind::State
-        | MessageKind::Meta
-        | MessageKind::SliceRoot { .. }
-        | MessageKind::SlicePull { .. }
-        | MessageKind::SlicePageRequest { .. }
-        | MessageKind::SlicePage { .. } => false,
-        MessageKind::App { .. }
-        | MessageKind::Presence {
-            subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
-        }
-        | MessageKind::PeerInfo
-        | MessageKind::Ping
-        | MessageKind::Pong { .. }
-        | MessageKind::ProofRequest { .. }
-        | MessageKind::LinkState
-        | _ => !known,
-    };
-    // A first contact is an arrival only when the frame proves presence: an old durable frame
-    // that a relay re-sends (a peer that left long ago, or after the quiet TTL) is no arrival.
-    if quiet {
-        MembershipUpdate::Returned
-    } else if unseen && proves {
-        MembershipUpdate::JoinedNew
+    let standing = if state.quiet.contains(&key) {
+        RosterStanding::Quiet
+    } else if state.peers.contains(&key) {
+        RosterStanding::Known
     } else {
-        MembershipUpdate::Present
+        RosterStanding::Unknown
+    };
+    MembershipUpdate::of(UpdateFacts {
+        standing,
+        proves,
+        after_last_heard: stamped_after_last_heard(key, timestamp, state),
+        class: FrameClass::of(kind),
+    })
+}
+
+/// Where a sender stands in the roster before a frame of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RosterStanding {
+    /// The sender went quiet and can return.
+    Quiet,
+    /// The sender is in the roster.
+    Known,
+    /// The roster knows nothing of the sender.
+    Unknown,
+}
+
+/// The part of a frame kind that decides whether a frame can put its sender in the roster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameClass {
+    /// A `left`, a durable state event or a slice frame: none of them marks a peer present. A `left` is an explicit departure,
+    /// and the backfill replays durable state whose author may have long since left: resurrecting that author would forge
+    /// membership.
+    Durable,
+    /// A frame that a peer sends while it runs.
+    Live,
+}
+
+impl FrameClass {
+    /// The class of a frame kind.
+    pub(crate) fn of(kind: &MessageKind) -> Self {
+        match kind {
+            MessageKind::Presence {
+                subtype: PresenceSubtype::Left,
+            }
+            | MessageKind::State
+            | MessageKind::Meta
+            | MessageKind::SliceRoot { .. }
+            | MessageKind::SlicePull { .. }
+            | MessageKind::SlicePageRequest { .. }
+            | MessageKind::SlicePage { .. } => Self::Durable,
+            MessageKind::App { .. }
+            | MessageKind::Presence {
+                subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
+            }
+            | MessageKind::PeerInfo
+            | MessageKind::Ping
+            | MessageKind::Pong { .. }
+            | MessageKind::ProofRequest { .. }
+            | MessageKind::LinkState
+            | _ => Self::Live,
+        }
+    }
+}
+
+/// The facts that decide what a frame does to the roster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UpdateFacts {
+    /// Where the sender stands in the roster.
+    pub(crate) standing: RosterStanding,
+    /// The frame proves that its sender is alive now.
+    pub(crate) proves: bool,
+    /// The frame is stamped after the newest frame that we heard from the sender.
+    pub(crate) after_last_heard: bool,
+    /// What kind of frame it is.
+    pub(crate) class: FrameClass,
+}
+
+impl MembershipUpdate {
+    /// What a frame does to the roster. A quiet sender returns only on a frame that proves presence and is stamped after the
+    /// last frame that we heard from it: any other frame of a quiet sender is stale. A sender that the roster does not know
+    /// joins only on a live frame that proves presence: a first contact on an old durable frame, or on a frame that proves
+    /// nothing, is no arrival. Everything else leaves the roster as it is.
+    pub(crate) fn of(facts: UpdateFacts) -> Self {
+        match facts.standing {
+            RosterStanding::Quiet if facts.proves && facts.after_last_heard => Self::Returned,
+            RosterStanding::Quiet => Self::Stale,
+            RosterStanding::Unknown if facts.class == FrameClass::Live && facts.proves => {
+                Self::JoinedNew
+            }
+            RosterStanding::Known | RosterStanding::Unknown => Self::Present,
+        }
     }
 }
 
