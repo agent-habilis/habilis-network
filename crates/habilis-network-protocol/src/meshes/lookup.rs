@@ -11,7 +11,7 @@ use std::str::FromStr;
 use iroh_base::RelayUrl;
 use serde::Deserialize;
 
-use super::transport::{Transport, TransportPolicy};
+use super::transport::{Transport, TransportPolicy, refuse_bits};
 use super::{ChoiceError, ConfigError, MeshName};
 use crate::crypto::PASSWORD_VERIFIER_LEN;
 
@@ -496,7 +496,7 @@ impl MeshConfig {
         self.lookups.validate()?;
         let transport = &self.transport;
         let byte = transport.to_byte();
-        if let Some(refusal) = super::transport::refuse_bits(byte) {
+        if let Some(refusal) = refuse_bits(byte) {
             return Err(refusal.into_error(byte));
         }
         let no_relay = self.lookups.relay_lookup == RelayChoice::Disabled;

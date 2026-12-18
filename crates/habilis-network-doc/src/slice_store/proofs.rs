@@ -207,7 +207,9 @@ fn a_page_has_a_row_and_fits_one_message() {
 /// One take from a bucket, at the nanosecond: the tokens stay within the burst, a burst of zero grants
 /// nothing, a wait of less than an interval earns nothing, the refill instant moves forward by whole
 /// intervals and never past the instant of the take (so no write is refused that came at the rate of the
-/// interval), and a token that is granted leaves one less.
+/// interval), and a token that is granted leaves one less. A write interval of zero and an `interval * add`
+/// that overflows a `Duration` are outside the proof: the interval is from 1 ns to 256 ns and the wait
+/// up to 4096 ns, and the bound `by <= elapsed` shows that the product fits whenever the interval is not zero.
 #[kani::proof]
 fn a_take_keeps_the_bucket_within_its_burst_and_the_clock_behind_the_take() {
     let burst: u32 = kani::any_where(|burst: &u32| *burst <= 4);
@@ -265,62 +267,6 @@ impl Asked<u8> for SmallSet {
         }
         true
     }
-}
-
-/// A pull of three keys is answered with the first `limit` distinct keys that it names, in the order
-/// that it names them: no key twice, no more than `limit`, as many as there are distinct keys up to the
-/// limit, and a key that is named again does not take a place of the page.
-#[kani::proof]
-#[kani::unwind(6)]
-fn a_pull_is_answered_with_the_first_distinct_keys_up_to_the_limit() {
-    let keys: [u8; 3] = [
-        kani::any_where(|key: &u8| *key < 3),
-        kani::any_where(|key: &u8| *key < 3),
-        kani::any_where(|key: &u8| *key < 3),
-    ];
-    let limit: usize = kani::any_where(|limit: &usize| *limit <= 3);
-    let set = SmallSet { held: [None; 4] };
-    let mut answered = [0u8; 3];
-    let mut count = 0;
-
-    for key in slice_store::first_distinct(&keys, set, limit) {
-        answered[count] = key;
-        count += 1;
-    }
-
-    let distinct =
-        1 + usize::from(keys[1] != keys[0]) + usize::from(keys[2] != keys[0] && keys[2] != keys[1]);
-    assert_eq!(
-        count,
-        distinct.min(limit),
-        "as many as there are distinct keys, up to the limit"
-    );
-    if count >= 1 {
-        assert_eq!(answered[0], keys[0], "the first key leads the answer");
-    }
-    if count >= 2 {
-        assert!(answered[1] != answered[0], "no key twice");
-        let second = if keys[1] != keys[0] { keys[1] } else { keys[2] };
-        assert_eq!(
-            answered[1], second,
-            "the second is the next key that is new"
-        );
-    }
-    if count == 3 {
-        assert!(
-            answered[2] != answered[0] && answered[2] != answered[1],
-            "no key twice"
-        );
-    }
-    kani::cover!(keys[0] == keys[1], "a key named twice is reachable");
-    kani::cover!(
-        count == limit && limit > 0 && distinct > limit,
-        "a pull cut at the limit is reachable"
-    );
-    kani::cover!(
-        count == 3,
-        "a full answer of three distinct keys is reachable"
-    );
 }
 
 /// The answer to a pull holds what the store has of the first `limit` distinct keys asked: at most one

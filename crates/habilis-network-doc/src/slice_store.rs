@@ -1444,28 +1444,18 @@ impl<Name: Eq + Hash> Asked<Name> for HashSet<Name> {
     }
 }
 
-/// The first `limit` distinct names of `names`, in the order they come, so a pull that names a key twice or names
-/// more than a page holds is answered with at most one page.
-fn first_distinct<Name: Copy, Set: Asked<Name>>(
-    names: &[Name],
-    mut asked: Set,
-    limit: usize,
-) -> impl Iterator<Item = Name> {
-    let listed = names.iter().copied();
-    let fresh = listed.filter(move |name| asked.first_time(*name));
-    fresh.take(limit)
-}
-
 /// The answer to a pull: for each of the first `limit` distinct names of `names`, what `held` has of it, and
 /// nothing for a name that it does not have. A name is asked once, so an answer holds no frame twice, and it holds
 /// at most one page.
 fn served<Name: Copy, Set: Asked<Name>, Held>(
     names: &[Name],
-    asked: Set,
+    mut asked: Set,
     limit: usize,
     held: impl Fn(Name) -> Option<Held>,
 ) -> impl Iterator<Item = Held> {
-    first_distinct(names, asked, limit).filter_map(held)
+    let listed = names.iter().copied();
+    let fresh = listed.filter(move |name| asked.first_time(*name));
+    fresh.take(limit).filter_map(held)
 }
 
 /// What the winner rule says of a frame against the slice that a store holds for its key.

@@ -21,6 +21,11 @@ fn pointer(which: u8) -> ChunkPointer {
     ChunkPointer::new(Root::from_bytes([which; 32]), 100, 3)
 }
 
+/// A pointer to the root `which` for a value of `100 + extra` bytes: the same root can name another size.
+fn sized_pointer(which: u8, extra: u64) -> ChunkPointer {
+    ChunkPointer::new(Root::from_bytes([which; 32]), 100 + extra, 3)
+}
+
 /// A slice value of the kind `kind`, with the pointer `which` and the byte `content` where it has them.
 fn slice_value(kind: u8, which: u8, content: u8, last: bool) -> SliceValue<u8> {
     match kind {
@@ -198,16 +203,17 @@ fn a_fetched_value_replaces_only_the_pointer_it_names() {
     let kind: u8 = kani::any_where(|kind: &u8| *kind < 3);
     let held_pointer: u8 = kani::any_where(|which: &u8| *which < 2);
     let named: u8 = kani::any_where(|which: &u8| *which < 2);
+    let extra: u64 = kani::any_where(|extra: &u64| *extra < 2);
     let content: u8 = kani::any();
     let value: u8 = kani::any();
     let mut slice = slice_value(kind, held_pointer, content, true);
 
-    let replaced = slice.fetched(pointer(named), value);
+    let replaced = slice.fetched(sized_pointer(named, extra), value);
 
     assert_eq!(
         replaced,
-        kind == 1 && held_pointer == named,
-        "only the unfetched pointer it names"
+        kind == 1 && held_pointer == named && extra == 0,
+        "only the unfetched pointer it names, root and size"
     );
     if replaced {
         assert_eq!(
@@ -221,16 +227,26 @@ fn a_fetched_value_replaces_only_the_pointer_it_names() {
             "the pointer stays with it"
         );
     } else {
+        let before = slice_value(kind, held_pointer, content, true);
         assert_eq!(
             slice.to_value(),
-            slice_value(kind, held_pointer, content, true).to_value(),
-            "nothing else changes"
+            before.to_value(),
+            "the value does not change"
+        );
+        assert_eq!(
+            slice.pointer().copied(),
+            before.pointer().copied(),
+            "the pointer does not change"
         );
     }
     kani::cover!(replaced, "a fetched value taking its place is reachable");
     kani::cover!(
         kind == 1 && held_pointer != named,
         "another pointer is reachable"
+    );
+    kani::cover!(
+        kind == 1 && held_pointer == named && extra == 1,
+        "the same root with another size is reachable"
     );
 }
 
