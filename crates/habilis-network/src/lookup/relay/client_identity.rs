@@ -191,7 +191,7 @@ mod tests {
         let identity_of = |url: &RelayUrl| rung_config(url).client_identity;
         {
             let _unset = test_override::set(None);
-            for rung in RENDEZVOUS_RELAY_LADDER_URLS.iter() {
+            for rung in &*RENDEZVOUS_RELAY_LADDER_URLS {
                 assert_eq!(
                     identity_of(rung),
                     None,
@@ -200,7 +200,8 @@ mod tests {
             }
         }
         let _set = test_override::set(Some(identity()));
-        for (index, rung) in RENDEZVOUS_RELAY_LADDER_URLS.iter().enumerate() {
+        let rungs = RENDEZVOUS_RELAY_LADDER_URLS.iter();
+        for (index, rung) in rungs.enumerate() {
             let expected = (index < 3).then(identity);
             assert_eq!(identity_of(rung), expected, "rung {index}: {rung}");
         }
@@ -224,9 +225,8 @@ mod tests {
 
     impl AccessControl for Recorder {
         fn on_connect(&self, request: &ClientRequest) -> impl Future<Output = Access> + Send {
-            let agent = request
-                .headers()
-                .get("user-agent")
+            let header = request.headers().get("user-agent");
+            let agent: Option<String> = header
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
             self.agents.lock().expect("the recorder lock").push(agent);
@@ -315,10 +315,13 @@ mod tests {
             let endpoint = online(builder).await;
             let agents = recorder.agents();
             assert!(!agents.is_empty(), "the relay saw a connect");
-            assert!(
-                agents.iter().all(|agent| agent
+            let carries_identity = |agent: &Option<String>| {
+                agent
                     .as_deref()
-                    .is_none_or(|agent| !agent.starts_with("agent-gossip/"))),
+                    .is_some_and(|agent| agent.starts_with("agent-gossip/"))
+            };
+            assert!(
+                !agents.iter().any(carries_identity),
                 "no connect carries the identity: {agents:?}"
             );
             endpoint.close().await;

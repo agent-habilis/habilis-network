@@ -175,10 +175,10 @@ pub fn relay_ladder(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
 /// not name takes the rule of its scheme. An `https://` rung asks for QUIC address discovery on
 /// the default port. An `http://` rung has no TLS, and QUIC needs TLS, so it asks for none.
 fn rung_config(url: &RelayUrl) -> RelayConfig {
-    let config = if let Some(config) = RENDEZVOUS_RELAY_LADDER_CONFIGS
+    let known: Option<&RelayConfig> = RENDEZVOUS_RELAY_LADDER_CONFIGS
         .iter()
-        .find(|config| config.url == *url)
-    {
+        .find(|config| config.url == *url);
+    let config = if let Some(config) = known {
         config.clone()
     } else {
         let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
