@@ -15,7 +15,9 @@ use std::{fmt, num};
 ///
 /// A frame plus a count is a frame, and a frame minus a frame is a count. A
 /// frame plus a frame is not defined, so the two cannot be confused with the
-/// delays and the windows that are plain integers beside them.
+/// delays and the windows that are plain integers beside them. The arithmetic
+/// saturates at the ends of the `i32` range, so a frame number read off the
+/// wire cannot overflow it.
 ///
 /// On the wire a frame is its number. A negative number is not a frame, so
 /// `Serialize` and `Deserialize` both refuse it: a `-1` for "no frame" is a
@@ -96,13 +98,13 @@ impl Add<i32> for Frame {
     type Output = Self;
 
     fn add(self, count: i32) -> Self {
-        Self(self.0 + count)
+        Self(self.0.saturating_add(count))
     }
 }
 
 impl AddAssign<i32> for Frame {
     fn add_assign(&mut self, count: i32) {
-        self.0 += count;
+        self.0 = self.0.saturating_add(count);
     }
 }
 
@@ -110,7 +112,7 @@ impl Sub<i32> for Frame {
     type Output = Self;
 
     fn sub(self, count: i32) -> Self {
-        Self(self.0 - count)
+        Self(self.0.saturating_sub(count))
     }
 }
 
@@ -118,7 +120,7 @@ impl Sub for Frame {
     type Output = i32;
 
     fn sub(self, other: Self) -> i32 {
-        self.0 - other.0
+        self.0.saturating_sub(other.0)
     }
 }
 
@@ -160,6 +162,9 @@ pub enum InputStatus {
     /// The player has disconnected; this is the neutral default input.
     Disconnected,
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

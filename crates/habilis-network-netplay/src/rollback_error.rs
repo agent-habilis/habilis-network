@@ -47,6 +47,15 @@ pub enum RollbackError {
     /// Supply one with `add_local_input` first.
     MissingLocalInput,
 
+    /// The input delay and the prediction window together do not fit the ring of inputs that each player
+    /// keeps, so inputs would be dropped or rolled back to frames that are gone.
+    WindowTooLong {
+        /// The input delay asked for, in frames.
+        input_delay: usize,
+        /// The prediction window asked for, in frames.
+        max_prediction: usize,
+    },
+
     /// Two peers' state checksums disagree for the same frame: they are no
     /// longer simulating the same game.
     ///
@@ -75,6 +84,13 @@ impl fmt::Display for RollbackError {
             Self::MissingLocalInput => write!(
                 formatter,
                 "no local input for this frame; call add_local_input before advance_frame"
+            ),
+            Self::WindowTooLong {
+                input_delay,
+                max_prediction,
+            } => write!(
+                formatter,
+                "an input delay of {input_delay} frames and a prediction window of {max_prediction} do not fit the input ring"
             ),
             Self::Desync {
                 frame,

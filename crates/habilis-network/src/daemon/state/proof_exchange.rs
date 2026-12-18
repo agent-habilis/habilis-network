@@ -1,9 +1,11 @@
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::mem;
 use std::time::Duration;
 
+use super::ask_budget::{AskBudget, Caps};
+use super::placement::{Placement, PlacementFacts};
 use super::proof_book::ProofBook;
+use super::screen::{Binding, Claimant, HeldProof, Screen, ScreenFacts};
 use crate::protocol::identity::{IdentityProof, verify_proof};
 use crate::protocol::{AuthorKey, MeshId, Nickname};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
@@ -33,65 +35,16 @@ const PENDING_PROOFS_CLASS_MAX: usize = 32;
 /// The most pending proofs that one member has in the class of the holders: a member signs as many valid proofs as it
 /// likes for its own nickname, and one member must not push out the restart proof of another.
 const PENDING_PER_MEMBER: usize = 4;
-/// The proof requests that one endpoint gets, for each `ASK_BUDGET_WINDOW`. A peer that makes fresh session keys
-/// (they are free) sets off one ask for each key to its own endpoint: each ask is a signature and a task that
-/// holds a frame. The budget is checked before the request is signed.
-const ASKS_PER_ENDPOINT: usize = 8;
-/// The proof requests that this node sends, for each `ASK_BUDGET_WINDOW`, in all: the asks after the first of an
-/// endpoint need room in it. The first ask of each endpoint is guaranteed (it counts in it, and it needs none),
-/// up to `FIRST_ASKS_IN_ALL` of them, so a window holds at most that many first asks plus the asks after them.
-const ASKS_IN_ALL: usize = 64;
-/// The guaranteed first asks that this node sends, for each `ASK_BUDGET_WINDOW`, in all. Without it, the map of
-/// counts (it drops its oldest endpoint) lets an endpoint whose count was dropped be first again, and the asks
-/// follow the rate of an attacker that has many endpoints with a path. A window holds at most this number of
-/// first asks, and `ASKS_IN_ALL` asks after them.
-const FIRST_ASKS_IN_ALL: usize = 256;
-/// The first asks for sessions that claim a bound nickname (a restart of the member that holds the name, or an
-/// intruder), for each window, outside the shared `FIRST_ASKS_IN_ALL`: an attacker that keeps many endpoints with a
-/// path asking cannot starve the restart of a member that holds a name. The asks of the reserve count in the work in
-/// all. At most `ASKS_PER_BOUND_NICKNAME` for each nickname, and at most `ASKS_PER_ENDPOINT` for each endpoint: an
-/// attacker that claims 16 bound nicknames with 4 fresh sessions each uses the whole reserve, and the restart of
-/// another bound nickname waits one window.
-const FIRST_ASKS_BOUND: usize = 64;
-const ASKS_PER_BOUND_NICKNAME: usize = 4;
-/// The endpoints that the reserve counts. A window gives `FIRST_ASKS_BOUND` asks, so it adds that many endpoints
-/// at most, and a new window keeps the ones that are still inside their own window: twice that number bounds the
-/// map. Over it, the entries with the oldest first ask go.
-const RESERVE_ENDPOINTS_MAX: usize = 2 * FIRST_ASKS_BOUND;
-/// The window of the budget of the proof requests.
-const ASK_BUDGET_WINDOW: Duration = Duration::from_secs(10);
-/// The endpoints that have a count in the budget: 256 at most. A count outside its window is dropped first, the
-/// oldest one; a count inside its window is never dropped, and an endpoint that the full map does not track waits
-/// in the deferred map until a window has moved.
-const ASK_BUDGET_ENDPOINTS_MAX: usize = 256;
 /// How long a skipped ask waits for a warm path before the alive cycle takes over.
 const DEFERRED_ASK_TTL: Duration = Duration::from_secs(30);
 /// The least time between two tries of one deferred ask, so a flood of frames from one endpoint makes at most one
 /// signature for each session and gap.
 const DEFERRED_ASK_GAP: Duration = Duration::from_secs(1);
 
-/// The counts of the endpoints that are still inside their own window at `now`, at most
-/// `RESERVE_ENDPOINTS_MAX` of them, the oldest first ask dropped first.
-fn live_counts(
-    counts: HashMap<EndpointId, (Instant, usize)>,
-    now: Instant,
-) -> HashMap<EndpointId, (Instant, usize)> {
-    let mut live: Vec<(EndpointId, (Instant, usize))> = counts
-        .into_iter()
-        .filter(|(_, (first_ask, _))| now.saturating_duration_since(*first_ask) < ASK_BUDGET_WINDOW)
-        .collect();
-    if live.len() > RESERVE_ENDPOINTS_MAX {
-        // The newest first asks stay: they hold their cap for the longest, and the oldest ones end soonest anyway.
-        live.sort_unstable_by_key(|(_, (first_ask, _))| Reverse(*first_ask));
-        live.truncate(RESERVE_ENDPOINTS_MAX);
-    }
-    live.into_iter().collect()
-}
-
 /// The wait after the ask number `tries` (0 for the first): 30 s, 60 s, 120 s, then 10 minutes.
 fn retry_wait(tries: u8) -> Duration {
     if tries < RETRIES {
-        FIRST_RETRY_WAIT * 2u32.pow(u32::from(tries))
+        FIRST_RETRY_WAIT * (1_u32 << tries)
     } else {
         SLOW_RETRY_WAIT
     }
@@ -150,33 +103,11 @@ pub(crate) struct ProofExchange {
     pending_held: ProofBook<AuthorKey, (Nickname, IdentityProof)>,
     // the same for all the other pending proofs
     pending_other: ProofBook<AuthorKey, (Nickname, IdentityProof)>,
-    // the proof requests sent to each endpoint in the window: when it started, and how many;
-    // `ASK_BUDGET_ENDPOINTS_MAX` endpoints at most, the oldest dropped when full
-    ask_budget: ProofBook<EndpointId, (Instant, usize)>,
-    ask_budget_bound: Option<BoundReserve>,
-    // the proof requests sent in all in the window: when it started, how many, and how many of them were the
-    // guaranteed first ask of an endpoint
-    ask_budget_all: Option<(Instant, usize, usize)>,
+    // the budget of the proof requests: the asks of each endpoint, in all, and the reserve of the bound nicknames
+    asks: AskBudget<EndpointId, Nickname, Instant>,
     ties_refused: u64,
     bound_refused: u64,
     gate_refused: u64,
-}
-
-/// The reserve of the asks of the claims of bound nicknames, in one window. Each map holds at most
-/// `FIRST_ASKS_BOUND` entries, as many as the asks that one window allows.
-#[derive(Debug)]
-struct BoundReserve {
-    /// When the window started.
-    start: Instant,
-    /// The asks that the reserve gave in it.
-    total: usize,
-    /// How many of them went for each nickname.
-    by_nickname: HashMap<Nickname, usize>,
-    /// The first ask of each endpoint that the reserve served, and how many it got. The window of an endpoint is
-    /// its own, so a reserve that starts a new window keeps the entries that are inside theirs. A window gives
-    /// `FIRST_ASKS_BOUND` asks, so it adds that many entries at most, and a new window holds the ones it kept
-    /// besides: `RESERVE_ENDPOINTS_MAX` in all.
-    by_endpoint: HashMap<EndpointId, (Instant, usize)>,
 }
 
 impl ProofExchange {
@@ -198,9 +129,7 @@ impl ProofExchange {
             deferred: ProofBook::with_cap(DEFERRED_ASKS_MAX),
             pending_held: ProofBook::with_cap(PENDING_PROOFS_CLASS_MAX),
             pending_other: ProofBook::with_cap(PENDING_PROOFS_CLASS_MAX),
-            ask_budget: ProofBook::with_cap(ASK_BUDGET_ENDPOINTS_MAX),
-            ask_budget_all: None,
-            ask_budget_bound: None,
+            asks: AskBudget::new(Caps::NODE),
             ties_refused: 0,
             bound_refused: 0,
             gate_refused: 0,
@@ -369,138 +298,13 @@ impl ProofExchange {
         claim: Option<&Nickname>,
         now: Instant,
     ) -> bool {
-        let in_window = |start: Instant| now.saturating_duration_since(start) < ASK_BUDGET_WINDOW;
-        let (all_start, all_count, all_first) = match self.ask_budget_all {
-            Some((start, count, first)) if in_window(start) => (start, count, first),
-            _ => (now, 0, 0),
-        };
-        // An endpoint that the full map did not track has its asks in the reserve only. They count here as well,
-        // or the endpoint starts again at 0 as soon as the map drops a count and has room for it, and it signs
-        // twice its cap inside one window of the reserve.
-        let (start, count) = match self.ask_budget.get(&endpoint) {
-            Some((start, count)) if in_window(*start) => (*start, *count),
-            _ => self.reserve_count_of(endpoint, now).unwrap_or((now, 0)),
-        };
-        // A count that is inside its window is never dropped to make room: an endpoint that used its asks would
-        // get a second budget. A full map of live counts defers an endpoint that it does not track.
-        let tracked = self.ask_budget.get(&endpoint).is_some();
-        let has_room = self.ask_budget.len() < ASK_BUDGET_ENDPOINTS_MAX
-            || self
-                .ask_budget
-                .iter()
-                .any(|(_, (counted_at, _))| !in_window(*counted_at));
-        // The reserve is for the SESSION that claims a bound nickname: any ask of it, while its endpoint is under its
-        // own cap (an embedder keeps one endpoint across starts, so a restart can come on an endpoint with a count).
-        // A full map of live counts leaves the ask untracked: it counts in the reserve and in the work in all.
-        if count < ASKS_PER_ENDPOINT
-            && let Some(nickname) = claim
-            && self.take_bound_reserve(endpoint, nickname, now)
-        {
-            self.ask_budget_all = Some((all_start, all_count + 1, all_first));
-            if tracked || has_room {
-                self.ask_budget.insert_evicting(
-                    endpoint,
-                    (start, count + 1),
-                    |_, (counted_at, _)| in_window(*counted_at),
-                );
-            }
-            return true;
-        }
-        if !tracked && !has_room {
-            return false;
-        }
-        // The first ask of an endpoint in the window is guaranteed: it needs no room in the budget in all (it counts
-        // in it). The budget in all would otherwise be the vector of a starvation: one peer with a few endpoints
-        // that have a path to us uses all of it, and every honest endpoint is deferred. Only the asks after the
-        // first need both budgets.
-        // The first asks have a budget in all of their own.
-        let first = count == 0;
-        let over_all = if first {
-            all_first >= FIRST_ASKS_IN_ALL
-        } else {
-            all_count >= ASKS_IN_ALL
-        };
-        if over_all || count >= ASKS_PER_ENDPOINT {
-            self.ask_budget_all = Some((all_start, all_count, all_first));
-            return false;
-        }
-        self.ask_budget_all = Some((all_start, all_count + 1, all_first + usize::from(first)));
-        // a full map drops its oldest count that is outside its window (there is one: `has_room`)
-        self.ask_budget
-            .insert_evicting(endpoint, (start, count + 1), |_, (counted_at, _)| {
-                in_window(*counted_at)
-            });
-        true
-    }
-
-    /// The asks that the reserve gave to `endpoint` inside the window of that endpoint, with its first ask.
-    /// `None` when the reserve gave it none, or when its own window has passed.
-    fn reserve_count_of(&self, endpoint: EndpointId, now: Instant) -> Option<(Instant, usize)> {
-        let reserve: &BoundReserve = self.ask_budget_bound.as_ref()?;
-        let (first_ask, count): (Instant, usize) = reserve.by_endpoint.get(&endpoint).copied()?;
-        let inside: bool = now.saturating_duration_since(first_ask) < ASK_BUDGET_WINDOW;
-        inside.then_some((first_ask, count))
-    }
-
-    /// Take one ask out of the reserve of the claims of bound nicknames, if there is room for `nickname` and for
-    /// `endpoint`. The reserve has its own window; its map of nicknames and its map of endpoints hold at most
-    /// `FIRST_ASKS_BOUND` entries each, as many as the asks that it allows in a window.
-    ///
-    /// The count of the endpoint is kept here as well as in `ask_budget`, because a full map of live counts leaves
-    /// the ask untracked there: an endpoint that claims several bound nicknames would otherwise get
-    /// `ASKS_PER_BOUND_NICKNAME` asks for each of them, over the cap that every endpoint has.
-    fn take_bound_reserve(
-        &mut self,
-        endpoint: EndpointId,
-        nickname: &Nickname,
-        now: Instant,
-    ) -> bool {
-        let mut reserve = match self.ask_budget_bound.take() {
-            Some(reserve) if now.saturating_duration_since(reserve.start) < ASK_BUDGET_WINDOW => {
-                reserve
-            }
-            // A new window of the reserve keeps the count of every endpoint that is inside its own window: the
-            // window of an endpoint starts at its first ask, and it must not end with the window of the reserve.
-            Some(passed) => BoundReserve {
-                start: now,
-                total: 0,
-                by_nickname: HashMap::new(),
-                by_endpoint: live_counts(passed.by_endpoint, now),
-            },
-            None => BoundReserve {
-                start: now,
-                total: 0,
-                by_nickname: HashMap::new(),
-                by_endpoint: HashMap::new(),
-            },
-        };
-        let used = reserve.by_nickname.get(nickname).copied().unwrap_or(0);
-        let (first_ask, from_endpoint) = match reserve.by_endpoint.get(&endpoint).copied() {
-            Some((first_ask, count))
-                if now.saturating_duration_since(first_ask) < ASK_BUDGET_WINDOW =>
-            {
-                (first_ask, count)
-            }
-            _ => (now, 0),
-        };
-        let allowed = reserve.total < FIRST_ASKS_BOUND
-            && used < ASKS_PER_BOUND_NICKNAME
-            && from_endpoint < ASKS_PER_ENDPOINT;
-        if allowed {
-            reserve.total += 1;
-            reserve.by_nickname.insert(nickname.clone(), used + 1);
-            reserve
-                .by_endpoint
-                .insert(endpoint, (first_ask, from_endpoint + 1));
-        }
-        self.ask_budget_bound = Some(reserve);
-        allowed
+        self.asks.ask(&endpoint, claim, now)
     }
 
     /// How many endpoints have a count in the budget of the proof requests.
     #[cfg(test)]
     pub(crate) fn ask_budget_endpoints(&self) -> usize {
-        self.ask_budget.len()
+        self.asks.endpoints()
     }
 
     /// Keep the proof of a sender that is not live as a PENDING proof: valid (its signature was checked), and
@@ -729,33 +533,44 @@ impl ProofExchange {
         claimant_live: bool,
         is_held: impl Fn(&AuthorKey) -> bool,
     ) -> bool {
-        // A copy of the pending proof of a sender that is still not live costs a lookup, as a copy of a held one.
-        if !claimant_live
-            && self
-                .pending_entry(session)
-                .is_some_and(|(_, kept)| kept.run >= proof.run)
-        {
-            return false;
-        }
-        // The run is compared first: a copy of the held proof, which comes with each resent or
-        // re-announced `joined` frame, costs no signature check.
-        if let Some((_, held)) = self.book.get(session)
-            && held.run >= proof.run
-        {
-            let copy = held.run == proof.run
-                && held.identity == proof.identity
-                && held.signature == proof.signature;
-            if !copy {
-                self.ties_refused += 1;
+        let claimant = if claimant_live {
+            Claimant::Live
+        } else {
+            Claimant::Quiet
+        };
+        let screen_facts = ScreenFacts {
+            claimant,
+            proof_run: proof.run,
+        };
+        let mut member: Option<PublicKey> = None;
+        let pending_run = || self.pending_entry(session).map(|(_, kept)| kept.run);
+        let held_proof = || {
+            let held = self.book.get(session);
+            held.map(|(_, held)| HeldProof {
+                run: held.run,
+                is_copy: held.identity == proof.identity && held.signature == proof.signature,
+            })
+        };
+        let binding = || {
+            member = self.bound_to(nickname, &is_held);
+            match member {
+                None => Binding::Free,
+                Some(holder) if holder == proof.identity => Binding::OwnMember,
+                Some(_) => Binding::OtherMember,
             }
-            return false;
-        }
-        // The binding is checked before the signature of the proof: a copy of a refused proof (a replay,
-        // or the one answer of a member, which every asker gets) costs a lookup, not a signature check.
-        let bound = self.bound_to(nickname, &is_held);
-        if bound.is_some_and(|member| member != proof.identity) {
-            self.bound_refused += 1;
-            return false;
+        };
+        let screened = Screen::of(screen_facts, pending_run, held_proof, binding);
+        match screened {
+            Screen::Copy => return false,
+            Screen::Tie => {
+                self.ties_refused += 1;
+                return false;
+            }
+            Screen::BoundElsewhere => {
+                self.bound_refused += 1;
+                return false;
+            }
+            Screen::CheckSignature => {}
         }
         if !verify_proof(&proof, session, nickname.as_ref(), mesh.as_ref()) {
             return false;
@@ -764,29 +579,40 @@ impl ProofExchange {
         // (an old copy of a frame, a quiet session) it is kept INACTIVE: it binds no nickname, replaces no
         // session and evicts none, so a replay of an old signed frame changes nothing in the roster. It admits its
         // own session, and it is activated when that session proves presence.
-        if !claimant_live {
-            // `bound` is the member that holds the nickname, and it is the member of this proof or none
-            let restart = bound.is_some() && proof.run > self.highest_run_of(proof.identity);
-            self.hold_pending(*session, nickname, proof, restart);
-            return false;
-        }
-        // A member holds one session, the newest: a restart makes a new session with a higher run,
-        // and the sessions of its older runs go. A proof of a run that is not higher than the run
-        // of a session in the roster is a late copy of an older frame, and it does not replace the
-        // newer session. A session that is not in the roster is dead: it never blocks, whatever its
-        // run, so a member that restores an old run file is still held.
         let others = |held: &AuthorKey, (_, other): &(Nickname, IdentityProof)| {
             held != session && other.identity == proof.identity
         };
-        let runs: Vec<(AuthorKey, u64, bool)> = self
-            .book
+        // The sessions of the member that the proof could replace: only a live sender replaces any.
+        let runs: Vec<(AuthorKey, u64, bool)> = if claimant == Claimant::Live {
+            self.book
+                .iter()
+                .filter(|(held, entry)| others(held, entry))
+                .map(|(held, (_, other))| (*held, other.run, is_held(held)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let live_runs = runs
             .iter()
-            .filter(|(held, entry)| others(held, entry))
-            .map(|(held, (_, other))| (*held, other.run, is_held(held)))
-            .collect();
-        if runs.iter().any(|(_, run, live)| *live && *run >= proof.run) {
-            self.ties_refused += 1;
-            return false;
+            .filter(|(_, _, live)| *live)
+            .map(|(_, run, _)| *run);
+        let placement_facts = PlacementFacts {
+            claimant,
+            member_holds_name: member.is_some(),
+            proof_run: proof.run,
+            live_rival_run: live_runs.max(),
+        };
+        let placement = Placement::of(placement_facts, || self.highest_run_of(proof.identity));
+        match placement {
+            Placement::Pending { restart } => {
+                self.hold_pending(*session, nickname, proof, restart);
+                return false;
+            }
+            Placement::RefuseTie => {
+                self.ties_refused += 1;
+                return false;
+            }
+            Placement::Hold => {}
         }
         for (older, _, live) in runs {
             self.book.remove(&older);
@@ -874,13 +700,18 @@ impl ProofExchange {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
-    use super::{
+    use super::super::ask_budget::{
         ASK_BUDGET_ENDPOINTS_MAX, ASK_BUDGET_WINDOW, ASKS_IN_ALL, ASKS_PER_BOUND_NICKNAME,
-        ASKS_PER_ENDPOINT, DEFERRED_ASK_GAP, DEFERRED_ASK_TTL, DEFERRED_ASKS_MAX, EndpointId,
-        FIRST_ASKS_IN_ALL, PENDING_PER_MEMBER, PENDING_PROOFS_CLASS_MAX, ProofExchange,
-        verify_proof,
+        ASKS_PER_ENDPOINT, FIRST_ASKS_IN_ALL,
+    };
+    use super::{
+        DEFERRED_ASK_GAP, DEFERRED_ASK_TTL, DEFERRED_ASKS_MAX, EndpointId, PENDING_PER_MEMBER,
+        PENDING_PROOFS_CLASS_MAX, ProofExchange, verify_proof,
     };
     use crate::protocol::identity::Identity;
     use crate::protocol::{AuthorKey, MeshId, Nickname};

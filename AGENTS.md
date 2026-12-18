@@ -255,7 +255,7 @@ Issue #29 records each decision.
 
 ### What each gate refuses
 
-- `cargo fmt --check` runs in CI. It refuses unformatted code. `rustfmt.toml` sets `imports_granularity = "Module"`, which only a nightly `rustfmt` enforces. `rust-toolchain.toml` pins one toolchain for the whole project, for build, lint and format: `nightly-2026-06-05`. To move the date, rerun the clippy rows of `ci.yml` on both dates first and make it a named commit.
+- `cargo fmt --check` runs in CI. It refuses unformatted code. `rustfmt.toml` sets `imports_granularity = "Module"`, which only a nightly `rustfmt` enforces. `rust-toolchain.toml` pins one toolchain for the whole project, for build, lint, format and Kani: `nightly-2026-08-21`, the nightly that Kani pins. To move the date, move it to the nightly of the new Kani release, rerun the clippy rows of `ci.yml` on both dates first, and make it a named commit.
 - `cargo clippy` runs in CI with `-D warnings`. Its lints come from `[workspace.lints]` in `Cargo.toml` and from `clippy.toml`. The `pedantic` group is on. These lints are on by name: `unwrap_used`, `wildcard_enum_match_arm`, `await_holding_lock`, `allow_attributes`, `string_add`, `undocumented_unsafe_blocks`, `excessive_nesting`, `shadow_unrelated`, `min_ident_chars` and `semicolon_inside_block`. The four example workspaces (`chat-webrtc`, `chat-web`, and `light-cycles` native and web) deny `allow_attributes` in their own lint tables, so a new `#[allow]` there fails their clippy row too. The rustc lint `missing_docs` and the clippy lints `exhaustive_enums` and `exhaustive_structs` are on by name too, so an undocumented public item, or a public enum or struct that is not `#[non_exhaustive]`, fails the gate. The rustc lints `unsafe_code` and `non_ascii_idents` are denied. The `pedantic` lint `must_use_candidate` refuses a public fn that returns a value without `#[must_use]`; its three `#[expect]` sites in `habilis-network-iroh-multihop-transport/src/lib.rs` each give a reason. `Result` is `#[must_use]` in std, so an error is never ignored by accident, and `double_must_use` refuses a second attribute on it.
 - `missing_copy_implementations` is on by name in `[workspace.lints.rust]`, so a struct whose fields are all `Copy` is `Copy`. Covering gates for the type traits: `missing_debug_implementations` (Debug), `missing_copy_implementations` (Copy), and the derive lints of R2 and R4 below.
 - Leaf file names (O9): `scripts/module-layout/module-layout.ts` refuses a leaf file, one that declares no child module, whose public types are not named after the file (`frame_cache.rs` holds `FrameCache`). A leaf named after its type is fine, and so is a file with no public type.
@@ -359,6 +359,52 @@ Twenty `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C
 ### Rules still under audit
 
 - Everything else follows the guide until issue #29 records a decision.
+
+## Kani
+
+Kani proves a property for every input of a small domain, where a test checks one input. A proof lives in `<module>/proofs.rs`, declared in its module as a private `#[cfg(kani)] mod proofs;`. The first one is the saturating sum of `LinkMetric` in `habilis-network-iroh-multihop-transport/src/link_metric/proofs.rs`. Kani 0.68 pins the project nightly (`rust-toolchain.toml`), so the proofs build with the toolchain of everything else.
+
+Install once: `cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`.
+
+### Run
+
+- `cargo task kani` runs `cargo kani` for the crates of `PROOF_CRATES` in `tasks/src/kani.rs`. A crate joins that list in the commit that brings its first proof. The crates with no feature share one call, with a `-p` each, so that their harnesses share a build. A crate whose proofs sit behind a feature (`PROOF_FEATURES`) gets a call of its own with `--features`, because that flag reaches every package of a call.
+- Each call runs with `--jobs --output-format=terse`: the harnesses are verified on every core, and the output is one `Thread N:` block for each harness. In that format a cover has no name, only the summary `** X of Y cover properties satisfied`. A finding names the harness and prints the command that shows the covers: `cargo kani -p <crate> [--features <feature>] --harness <name>`. A flag of your own for the jobs or the format (`-j1`, `-j 1`, `--jobs=1`, `--output-format=regular`) replaces the defaults, so one thread or the full output of one harness is `cargo task kani -p <crate> -- --jobs=1 --harness <name>`.
+- `cargo task kani -p <crate>` narrows it, and `--changed` keeps the listed crates that the diff reaches and prints a skip line when none.
+- `cargo task kani -- --harness <name>` passes the rest to `cargo kani`, and runs every call. `<name>` is the path of the harness inside the crate (`bounded_fifo_set::proofs::a_harness`): Kani matches no shorter name. A call that matches no harness is skipped (Kani prints `error: Failed to match the following harness(es)` and exits 1), a call that matched is guarded as usual, and the run fails when no call matched.
+- The guard reads the output of each call, because Kani 0.68 exits 0 for a harness that proves nothing. The run fails on: a harness with no `kani::cover!`; a cover that is not satisfied (`UNSATISFIED`, `UNSATISFIABLE`, `UNREACHABLE`); a `Thread N:` line that the guard does not read (`UNKNOWN LINE`); a harness that never printed its result (`NOT FINISHED`) or a thread that started a second harness before the first one ended (`RESTARTED`); a `Complete - N total.` line that is missing or does not match the harnesses read (`NO COMPLETE LINE`, `MISCOUNTED`); and a whole run that verified fewer harnesses than the `#[kani::proof]` attributes of the selected crates (`NOT ALL RUN`: a `mod proofs;` that went missing or a feature that is not passed). A run with `--harness` skips the count of `NOT ALL RUN`.
+- `cargo task ci` does not run Kani, so the gate works without CBMC. The `kani` job of `ci.yml` runs `cargo task kani --changed` on a pull request and `cargo task kani` on a push to `main`.
+
+### Rules of a proof file
+
+The style scripts read proof files even though clippy never compiles them.
+
+- Every item is private.
+- No turbofish: write `let value: u32 = kani::any();`.
+- Every `assert!` has a message that gives a reason and does not repeat the condition.
+- No glob import and no bare fn import. Import the type or the module.
+- No banned abbreviation (`idx`, `msg`, `buf`, `pos`, `prev`, `cfg`, `addr`, `ctx`, `rng`, `sig`, ...).
+- A harness with a loop carries `#[kani::unwind(N)]`.
+- A generic parameter has a CamelCase name of three letters or more (`Node`, `Peer`, `Time`), because `min_ident_chars` and `generic_name` refuse a single letter that is not one of the listed ones.
+- A doc sentence in `proofs.rs` starts with a capital letter (`doc-sentence`, D5).
+- Never put a `#[cfg(kani)]` item in `lib.rs` or a `mod.rs`: `module-layout` (O11) refuses a definition there. Only the declaration `#[cfg(kani)] mod proofs;` goes in the module that owns the proof.
+- A helper that both a proof and a test use sits under `#[cfg(any(test, kani))]`.
+- A commit that declares `mod proofs;` adds the file in the same commit, so every commit builds.
+- Kani 0.68 has a confirmed bug (model-checking/kani#5232, fixed by #5234, not in a release yet): `<`, `<=`, `>`, `>=` on a `bool`, and the same operators and `.min()` and `.max()` on a tuple that holds a `bool`, give an unconstrained result. In an `assert!` that is a false failure, and in a `kani::assume` or a `kani::cover!` it is silently unsound. Never use them in code that a harness runs or in `proofs.rs`. Use `u8::from(flag)` in a key, or `.cmp()`. `==`, `!=`, `&&`, `!` and a derived `Ord` on a named struct or enum are safe. Upgrade Kani and the toolchain together when a release carries #5234, and drop this rule.
+- Build a small symbolic array element by element (`[kani::any(), kani::any(), kani::any()]`): `kani::any()` on `[T; N]` runs a loop of `N` steps and needs a larger unwind.
+- A `kani::cover!` is enforced: `cargo task kani` fails with the harness and the description of every cover that is unsatisfiable or unreachable, because Kani 0.68 exits 0 for them and a vacuous harness would pass. A harness whose assumptions leave no execution is a finding, not a pass.
+- A proof of a bug fix must fail when the guard is removed. Remove the guard once, see the harness fail, and put it back.
+
+### Sizing
+
+- Keep the symbolic domain small. Bound a key with `kani::assume`.
+- Prefer a one-step inductive invariant (assume it holds, take one step, assert it holds) to a long trace. Add a `kani::cover!` that shows the assumed state is reachable, so the proof is not vacuous.
+- Give every unwind bound explicitly.
+- No `HashMap`, `HashSet`, `EndpointId`, `Instant`, SHA-256 or blake3 inside a proof. Extract a pure core that takes plain values, and prove that.
+
+### A counterexample
+
+A counterexample becomes a hand-written `#[test]`. Get the concrete values with `cargo kani --concrete-playback=print`, and write the test from them. Never commit the generated test.
 
 ## Scripts
 

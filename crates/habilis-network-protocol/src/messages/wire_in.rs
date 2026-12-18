@@ -1,6 +1,7 @@
 //! The wire form of a message as it is read: every field a string or a plain value.
 
 use habilis_network_util::unix_secs::UnixSecs;
+use iroh_base::Signature;
 use serde::Deserialize;
 
 use super::{Message, MessageBody, MessageId, MessageKind, Shard, Signer, default_ext};
@@ -60,16 +61,11 @@ impl TryFrom<WireIn> for Message {
         if !wire.signature.is_empty() && !is_lower_hex(&wire.signature, 64) {
             return Err("malformed signature");
         }
-        let signer = match (key, wire.signature.is_empty()) {
-            (None, true) => None,
-            (Some(_), true) => return Err("pubkey without a signature"),
-            (None, false) => return Err("signature without a pubkey"),
-            (Some(key), false) => {
-                let signature =
-                    identity::decode_sig(&wire.signature).map_err(|_| "malformed signature")?;
-                Some(Signer::new(key, signature))
-            }
-        };
+        let signature: Option<Signature> = (!wire.signature.is_empty())
+            .then(|| identity::decode_sig(&wire.signature).map_err(|_| "malformed signature"))
+            .transpose()?;
+        let signer =
+            pair_signer(key, signature)?.map(|(key, signature)| Signer::new(key, signature));
         Ok(Message {
             version: wire.version,
             id: wire.id,
@@ -85,6 +81,20 @@ impl TryFrom<WireIn> for Message {
     }
 }
 
+/// The key and the signature of a message: both or neither. A key with no signature, and a signature
+/// with no key, are errors.
+fn pair_signer<Key, Sig>(
+    key: Option<Key>,
+    signature: Option<Sig>,
+) -> Result<Option<(Key, Sig)>, &'static str> {
+    match (key, signature) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err("pubkey without a signature"),
+        (None, Some(_)) => Err("signature without a pubkey"),
+        (Some(key), Some(signature)) => Ok(Some((key, signature))),
+    }
+}
+
 /// Is `value` exactly `bytes * 2` lowercase-hex characters — the canonical
 /// wire form of a fixed-width binary field (pubkey / signature)?
 fn is_lower_hex(value: &str, bytes: usize) -> bool {
@@ -93,3 +103,6 @@ fn is_lower_hex(value: &str, bytes: usize) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     value.len() == bytes * 2 && lower
 }
+
+#[cfg(kani)]
+mod proofs;

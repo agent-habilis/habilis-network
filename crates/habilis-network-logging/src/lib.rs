@@ -18,6 +18,8 @@
 #[cfg(feature = "host")]
 mod log_sink;
 pub mod messages;
+#[cfg(feature = "host")]
+mod rotation;
 
 #[cfg(feature = "host")]
 pub use log_sink::LogSink;

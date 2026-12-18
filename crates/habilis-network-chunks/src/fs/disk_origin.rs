@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::io::{Read as _, SeekFrom};
 use std::iter::Enumerate;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::{fs, future, slice};
 
 use super::disk_store::store;
 use crate::ChunkError;
+use crate::bind::Bind;
 
 use crate::{
     CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkHash, ChunkMap, ChunkMapBuilder, ChunkSource, Coverage,
@@ -47,15 +48,16 @@ struct Borrowed {
 /// ```
 #[derive(Debug, Default)]
 pub struct DiskOrigin {
-    files: Mutex<HashMap<Root, Borrowed>>,
+    // a read takes the row of a file out of the table to use it without the lock, and the row holds the whole chunk map
+    files: Mutex<HashMap<Root, Arc<Borrowed>>>,
     /// The reverse index that lets a bare `hash` find bytes it does not own.
     ///
     /// Load-bearing, and the reason this is not an ordinary content-addressed
     /// store: a peer asks for a chunk by address alone, with no file and no
     /// offset, so the source must be able to get from an address back to a
     /// place on disk.
-    locations: Mutex<HashMap<ChunkHash, (Root, usize)>>,
-    binds: Mutex<HashMap<String, (u64, i64, Root)>>,
+    locations: Mutex<HashMap<ChunkHash, Vec<(Root, usize)>>>,
+    binds: Mutex<HashMap<String, Bind>>,
 }
 
 impl DiskOrigin {
@@ -120,10 +122,9 @@ impl DiskOrigin {
             let indexed_leaves: Enumerate<slice::Iter<'_, ChunkHash>> =
                 map.leaves().iter().enumerate();
             for (index, leaf) in indexed_leaves {
-                // First writer wins. Two files sharing a chunk both resolve to
-                // whichever was adopted first, and either answers correctly —
-                // the bytes are the same bytes, which is the whole point.
-                locations.entry(*leaf).or_insert((root, index));
+                // Two files that share a chunk both own it, in the order they were
+                // adopted: the chunk is served from the first that is still current.
+                add_owner(locations.entry(*leaf).or_default(), root, index);
             }
         }
         self.files
@@ -131,16 +132,17 @@ impl DiskOrigin {
             .map_err(|_| ChunkError::Poisoned("file"))?
             .insert(
                 root,
-                Borrowed {
+                // the table and each read in flight hold the row
+                Arc::new(Borrowed {
                     path,
                     file: file.clone(),
                     map,
-                },
+                }),
             );
         self.binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?
-            .insert(file.key.clone(), (file.size, file.mtime, root));
+            .insert(file.key.clone(), Bind::of(file, root));
         Ok(root)
     }
 
@@ -159,7 +161,10 @@ impl DiskOrigin {
         self.locations
             .lock()
             .map_err(|_| ChunkError::Poisoned("location"))?
-            .retain(|_, (owner, _)| *owner != root);
+            .retain(|_, owners| {
+                drop_owner(owners, &root);
+                !owners.is_empty()
+            });
         Ok(())
     }
 
@@ -183,38 +188,41 @@ impl DiskOrigin {
             && (borrowed.file.mtime == 0 || mtime == borrowed.file.mtime)
     }
 
-    fn borrowed(&self, root: Root) -> Result<Option<Borrowed>, ChunkError> {
+    // the row is shared with the table, so a read does not copy the chunk map
+    fn borrowed(&self, root: Root) -> Result<Option<Arc<Borrowed>>, ChunkError> {
         Ok(self
             .files
             .lock()
             .map_err(|_| ChunkError::Poisoned("file"))?
             .get(&root)
-            .cloned())
+            .map(Arc::clone))
     }
 }
 
 impl DiskOrigin {
     fn get_now(&self, hash: ChunkHash) -> Result<Option<Vec<u8>>, ChunkError> {
         use std::io::Seek as _;
-        let located = {
+        let owners: Vec<(Root, usize)> = {
             let locations = self
                 .locations
                 .lock()
                 .map_err(|_| ChunkError::Poisoned("location"))?;
-            locations.get(&hash).copied()
+            locations.get(&hash).cloned().unwrap_or_default()
         };
-        let Some((root, index)) = located else {
+        // The first owner whose file still matches the version that was hashed. An owner that is
+        // forgotten or has changed is passed over, not the end of the search: a chunk that two files
+        // share is still held by the other.
+        let found = first_current(&owners, |root, index| {
+            let Some(borrowed) = self.borrowed(*root)? else {
+                return Ok(None);
+            };
+            // Unbound: the bytes this address named are gone. The caller will find the chunk
+            // elsewhere or re-fetch the row.
+            Ok(Self::still_current(&borrowed).then_some((borrowed, index)))
+        })?;
+        let Some((borrowed, index)) = found else {
             return Ok(None);
         };
-        let Some(borrowed) = self.borrowed(root)? else {
-            return Ok(None);
-        };
-        if !Self::still_current(&borrowed) {
-            // Unbound: the bytes this address named are gone. Refusing is the
-            // only honest answer; the caller will find the chunk elsewhere or
-            // re-fetch the row.
-            return Ok(None);
-        }
         let range = borrowed.map.range_of(index);
         let len = usize::try_from(range.end - range.start)
             .map_err(|_| ChunkError::Malformed("a chunk fits in memory".to_owned()))?;
@@ -242,7 +250,7 @@ impl DiskOrigin {
     }
 
     fn map_now(&self, root: Root) -> Result<Option<ChunkMap>, ChunkError> {
-        Ok(self.borrowed(root)?.map(|borrowed| borrowed.map))
+        Ok(self.borrowed(root)?.map(|borrowed| borrowed.map.clone()))
     }
 
     fn coverage_now(&self, root: Root) -> Result<Coverage, ChunkError> {
@@ -264,13 +272,7 @@ impl DiskOrigin {
             .binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?;
-        let Some((size, mtime, root)) = binds.get(&file.key) else {
-            return Ok(None);
-        };
-        if *size != file.size || *mtime != file.mtime {
-            return Ok(None);
-        }
-        Ok(Some(*root))
+        Ok(binds.get(&file.key).and_then(|bind| bind.root_for(file)))
     }
 }
 
@@ -295,6 +297,40 @@ impl ChunkSource for DiskOrigin {
         future::ready(self.bind_now(file))
     }
 }
+
+/// Record that file `owner` holds a chunk at `index`, after the owners that hold it already. An owner
+/// is recorded once, at the first index that it holds the chunk at.
+fn add_owner<Owner: Copy + PartialEq>(
+    owners: &mut Vec<(Owner, usize)>,
+    owner: Owner,
+    index: usize,
+) {
+    if owners.iter().all(|(held, _)| *held != owner) {
+        owners.push((owner, index));
+    }
+}
+
+/// Take `gone` out of the owners of a chunk, leaving every other owner as it was.
+fn drop_owner<Owner: PartialEq>(owners: &mut Vec<(Owner, usize)>, gone: &Owner) {
+    owners.retain(|(held, _)| held != gone);
+}
+
+/// What `resolve` finds at the first owner of a chunk where it finds anything, trying the owners in the
+/// order they were recorded and passing over an owner that has nothing; an error stops the search.
+fn first_current<Owner, Found, Failure>(
+    owners: &[(Owner, usize)],
+    mut resolve: impl FnMut(&Owner, usize) -> Result<Option<Found>, Failure>,
+) -> Result<Option<Found>, Failure> {
+    for (owner, index) in owners {
+        if let Some(found) = resolve(owner, *index)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(kani)]
+mod proofs;
 
 /// The largest window a single read should ask an origin for.
 ///

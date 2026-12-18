@@ -1,15 +1,23 @@
 mod collection_sizes;
 mod event_loop_state;
+mod exposure;
 
+mod ask_budget;
 mod gossip_msgs;
+mod heard_book;
 mod idle_counters;
+mod join_ask;
 mod key_of_error;
 mod latch;
+mod link_loss_plan;
 mod mesh_chunks;
 mod mesh_secrets;
 mod ping_round;
+mod placement;
 mod proof_book;
 mod proof_exchange;
+mod quiet_book;
+mod screen;
 mod socket_bytes;
 mod state_init;
 mod wire_out_tally;
@@ -19,6 +27,8 @@ mod direct_counts;
 mod direct_state;
 #[cfg(feature = "multihop")]
 mod early_vector;
+mod overlay;
+mod own_run_gate;
 #[cfg(feature = "multihop")]
 mod parked_link_states;
 mod peer_info_flood;
@@ -33,6 +43,8 @@ mod syncing;
 mod test_drop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 mod test_hold;
+mod visit;
+mod watchdog;
 
 use std::time::Duration;
 
@@ -43,19 +55,24 @@ use crate::util::clock;
 use crate::util::tuning;
 
 pub use event_loop_state::EventLoopState;
-pub(crate) use event_loop_state::{ChannelDocs, LiveRun, PendingSuspend};
+pub(crate) use event_loop_state::{ChannelDocs, LiveRun};
 #[cfg(test)]
 pub(crate) use event_loop_state::{PENDING_SEAL_KEY_TTL, PENDING_SEAL_KEYS_CAP};
 
 pub(crate) use collection_sizes::CollectionSizes;
+pub(crate) use exposure::Exposure;
 pub(crate) use gossip_msgs::{GossipMsgs, by_variant, gossip_msgs_delta};
+pub(crate) use heard_book::HeardBook;
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use idle_counters::note_ppid_wake;
 pub(crate) use idle_counters::{IdleCounters, note_sampler_wake};
+pub(crate) use join_ask::JoinAsk;
 pub(crate) use latch::Latch;
+pub(crate) use link_loss_plan::LinkLossPlan;
 pub(crate) use mesh_chunks::MeshChunks;
 pub(crate) use mesh_secrets::MeshSecrets;
 pub(crate) use ping_round::PingRound;
+pub(crate) use quiet_book::QuietBook;
 pub(crate) use socket_bytes::{SocketBytes, socket_delta};
 pub(crate) use state_init::{FrameOverheads, RunKeys, StateInit};
 #[cfg(test)]
@@ -70,6 +87,7 @@ pub(crate) use direct_state::DirectState;
 #[cfg(feature = "multihop")]
 pub(crate) use early_vector::EarlyVector;
 pub use key_of_error::KeyOfError;
+pub(crate) use overlay::Overlay;
 #[cfg(feature = "multihop")]
 pub(crate) use parked_link_states::ParkedLinkStates;
 pub(crate) use peer_info_flood::PeerInfoFlood;
@@ -106,7 +124,7 @@ mod tests {
         DirectCounts, DirectState, Duration, EndpointId, EventLoopState, KeyOfError, PingRound,
         Reach, RivalFlag,
     };
-    use crate::daemon::state::{PeerInfoFlood, RendezvousFlag, Standing};
+    use crate::daemon::state::{Overlay, PeerInfoFlood, RendezvousFlag, Standing};
     use crate::protocol::{
         AppFrameParams, AuthorKey, MeshId, Message, MessageBody, MessageId, Nickname, UnixSecs,
     };
@@ -811,6 +829,7 @@ mod tests {
         );
     }
     use crate::util::clock::Instant;
+    use crate::util::jitter::Spread;
     use crate::util::tuning::{KNOWN_ENDPOINTS_CAP, QUIET_CAP, RELINK_COOLDOWN};
     use n0_future::time::Instant as TokioInstant;
 
@@ -1375,7 +1394,7 @@ mod tests {
         for (key, name) in [(first, "bob"), (second, "bob"), (lonely, "lonely")] {
             state.names.insert(key, nick(name));
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
         }
         state.bind_peer_endpoint(first, nick("bob"), iroh::EndpointAddr::new(first_endpoint));
         state.retain_refused_endpoint(second, iroh::EndpointAddr::new(second_endpoint));
@@ -2006,7 +2025,7 @@ mod tests {
 
         let mut proven = node(Some(DirectState::Direct), PathKind::Relay);
         assert_eq!(
-            proven.relay_race_on_link_loss(bob, now),
+            proven.on_link_loss(bob, now, Spread::new(0.0)),
             Some(address.clone()),
             "the relay race returns the address to dial again"
         );
@@ -2015,7 +2034,7 @@ mod tests {
             "the offer is not held back"
         );
         assert_eq!(
-            proven.relay_race_on_link_loss(endpoint_id(2), now),
+            proven.on_link_loss(endpoint_id(2), now, Spread::new(0.0)),
             None,
             "an unknown peer"
         );
@@ -2029,11 +2048,18 @@ mod tests {
             (None, PathKind::Relay, "no verdict"),
         ] {
             assert_eq!(
-                node(direct, kind).relay_race_on_link_loss(bob, now),
+                node(direct, kind).on_link_loss(bob, now, Spread::new(0.0)),
                 None,
                 "{why}"
             );
         }
+    }
+
+    /// Whether `on_link_loss` planned a re-graft of `bob` that was not planned before.
+    fn planned(state: &mut EventLoopState, bob: EndpointId, now: Instant, spread: Spread) -> bool {
+        let before = state.regraft_planned(bob);
+        state.on_link_loss(bob, now, spread);
+        !before && state.regraft_planned(bob)
     }
 
     /// A proven pair that loses its link is re-grafted in about a second, whatever the other links
@@ -2056,7 +2082,7 @@ mod tests {
 
         let mut centered = lost(&[], DirectState::Direct);
         assert!(
-            centered.plan_regraft_on_link_loss(bob, now, 0.0),
+            planned(&mut centered, bob, now, Spread::new(0.0)),
             "a centered jitter regrafts the peer at once"
         );
         assert!(centered.take_regrafts_due(after(900)).is_empty(), "not yet");
@@ -2068,7 +2094,7 @@ mod tests {
 
         let mut early = lost(&[], DirectState::Direct);
         assert!(
-            early.plan_regraft_on_link_loss(bob, now, -1.0),
+            planned(&mut early, bob, now, Spread::new(-1.0)),
             "an early jitter does not regraft the peer yet"
         );
         assert_eq!(
@@ -2078,7 +2104,7 @@ mod tests {
         );
         let mut late = lost(&[], DirectState::Direct);
         assert!(
-            late.plan_regraft_on_link_loss(bob, now, 1.0),
+            planned(&mut late, bob, now, Spread::new(1.0)),
             "a late jitter still regrafts the peer"
         );
         assert!(late.take_regrafts_due(after(1250)).is_empty(), "jitter up");
@@ -2089,7 +2115,7 @@ mod tests {
         );
 
         let mut back = lost(&[], DirectState::Direct);
-        back.plan_regraft_on_link_loss(bob, now, 0.0);
+        planned(&mut back, bob, now, Spread::new(0.0));
         back.link(bob);
         assert!(
             back.take_regrafts_due(after(1100)).is_empty(),
@@ -2098,23 +2124,23 @@ mod tests {
 
         let mut other_link = lost(&[carol], DirectState::Direct);
         assert!(
-            other_link.plan_regraft_on_link_loss(bob, now, 0.0),
+            planned(&mut other_link, bob, now, Spread::new(0.0)),
             "a proven pair is grafted again whatever the other links are"
         );
         let mut unproven = lost(&[], DirectState::RelayOnly);
         assert!(
-            !unproven.plan_regraft_on_link_loss(bob, now, 0.0),
+            !planned(&mut unproven, bob, now, Spread::new(0.0)),
             "never proven"
         );
         let mut flapping = lost(&[], DirectState::Direct);
         flapping.note_relink(bob, now);
         assert!(
-            !flapping.plan_regraft_on_link_loss(bob, now, 0.0),
+            !planned(&mut flapping, bob, now, Spread::new(0.0)),
             "on the relink cooldown"
         );
     }
 
-    /// A pair that reads as the relay is raced again by `relay_race_on_link_loss`, and its graft
+    /// A pair that reads as the relay is raced again by `on_link_loss`, and its graft
     /// follows the attach. A quick re-graft would dial the relay for nothing and arm the backoff.
     #[test]
     fn a_pair_that_reads_as_the_relay_is_not_regrafted_quickly() {
@@ -2129,11 +2155,11 @@ mod tests {
         };
 
         assert!(
-            !lost(PathKind::Relay).plan_regraft_on_link_loss(bob, now, 0.0),
+            !planned(&mut lost(PathKind::Relay), bob, now, Spread::new(0.0)),
             "the relay reading belongs to the race"
         );
         assert!(
-            lost(PathKind::Ip).plan_regraft_on_link_loss(bob, now, 0.0),
+            planned(&mut lost(PathKind::Ip), bob, now, Spread::new(0.0)),
             "an IP path is grafted again"
         );
     }
@@ -2611,7 +2637,7 @@ mod tests {
         for key in [owner, other] {
             state.names.insert(key, nick("bob"));
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
         }
         state.bind_peer_endpoint(owner, nick("bob"), iroh::EndpointAddr::new(linked));
 
@@ -2635,7 +2661,7 @@ mod tests {
         for key in [first, second] {
             state.names.insert(key, nick("twin"));
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
         }
 
         let json = serde_json::to_value(state.roster_snapshot()).expect("a roster serializes");
@@ -2660,14 +2686,14 @@ mod tests {
     fn only_the_key_that_owns_the_hint_reads_its_lane() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let bob = endpoint_id(1);
         let (owner, quiet) = (test_key("bob"), test_key("bob#quiet"));
         for key in [owner, quiet] {
             state.names.insert(key, nick("bob"));
         }
         state.peers.insert(owner);
-        state.surfaced.insert(owner);
+        state.exposure.surface(owner);
         state.quiet.insert(quiet);
         state.bind_peer_endpoint(owner, nick("bob"), iroh::EndpointAddr::new(bob));
         state.direct.insert(bob, DirectState::Direct);
@@ -2698,7 +2724,7 @@ mod tests {
         for key in [test_key("twin#first"), test_key("twin#second")] {
             state.names.insert(key, nick("twin"));
             state.peers.insert(key);
-            state.surfaced.insert(key);
+            state.exposure.surface(key);
         }
         state.quiet_for_test("gone");
         // One live key and one quiet key under one nickname are one member.
@@ -2743,7 +2769,7 @@ mod tests {
             state.names.insert(key, nick("bob"));
             state.peers.insert(key);
         }
-        state.surfaced.insert(shown);
+        state.exposure.surface(shown);
 
         let snapshot = state.roster_snapshot();
         let addressed: Vec<&str> = snapshot.addressees().map(Nickname::as_str).collect();
@@ -2897,15 +2923,54 @@ mod tests {
             Some(&DirectState::Direct),
             "the relay may not carry payload, so a relayed reading proves nothing"
         );
+    }
 
-        // With the relay allowed as transport the reading is real news: the
-        // peer is reachable, over the relay, and the lanes may use it.
+    /// The census reads every linked peer every 10 s, so it must never undo a probe verdict: with the relay allowed, a `Relay`
+    /// reading cannot tell which path iroh selected, and it was turning a probe-proven `Direct`, or a `Pending` with a probe in
+    /// flight, into `RelayOnly`. A reading fills a peer with no state, and promotes a relay-only link that punched a direct path.
+    #[test]
+    fn a_census_reading_never_overwrites_a_probe_verdict_with_the_relay_allowed() {
+        use crate::gossip::PathSummary;
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
         state.relay_transport = PayloadPath::RelayAllowed;
-        state.observe_path(endpoint_id(1), PathSummary::Relay);
+        state.direct.insert(endpoint_id(1), DirectState::Direct);
+        state.direct.insert(endpoint_id(2), DirectState::Pending);
+        state.direct.insert(endpoint_id(3), DirectState::RelayOnly);
+
+        for summary in [PathSummary::Relay, PathSummary::Mixed, PathSummary::Unknown] {
+            state.observe_path(endpoint_id(1), summary);
+            state.observe_path(endpoint_id(2), summary);
+        }
+        state.observe_path(endpoint_id(2), PathSummary::Direct);
+        state.observe_path(endpoint_id(3), PathSummary::Relay);
+        state.observe_path(endpoint_id(4), PathSummary::Relay);
+
         assert_eq!(
             state.direct.get(&endpoint_id(1)),
+            Some(&DirectState::Direct),
+            "a probe-proven direct peer survives a census tick that reads the relay"
+        );
+        assert_eq!(
+            state.direct.get(&endpoint_id(2)),
+            Some(&DirectState::Pending),
+            "a peer with a probe in flight is not overwritten by any reading"
+        );
+        assert_eq!(
+            state.direct.get(&endpoint_id(3)),
             Some(&DirectState::RelayOnly),
-            "a relay reading does not demote a proven peer"
+            "a relay reading confirms a relay-only link"
+        );
+        assert_eq!(
+            state.direct.get(&endpoint_id(4)),
+            Some(&DirectState::RelayOnly),
+            "a peer with no state takes the reading"
+        );
+        state.observe_path(endpoint_id(3), PathSummary::Direct);
+        assert_eq!(
+            state.direct.get(&endpoint_id(3)),
+            Some(&DirectState::Direct),
+            "a relay-only link that punched a direct path is promoted"
         );
     }
 
@@ -2948,7 +3013,7 @@ mod tests {
         use crate::transport::Lane;
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         // Known endpoint while meshed → unicast (the send path would dial it).
         state.peer_for_test("dialable");
         state.surfaced_for_test("dialable");
@@ -2986,7 +3051,7 @@ mod tests {
         // Unmeshed: the known endpoint is reached via the multihop transport (iroh
         // picks a direct path when meshed, else the multihop one), so the column
         // reads `multihop` rather than a direct `unicast`.
-        state.standing.remove(&Standing::Meshed);
+        state.overlay = Overlay::NeverMeshed;
         assert_eq!(
             lane(&state, "dialable"),
             Lane::Multihop,
@@ -3480,6 +3545,43 @@ mod tests {
         );
     }
 
+    // A burst of newcomers in one window: the first few are owed our address at once, the rest wait for the end of the window,
+    // when the flood that the loop defers serves them together. A member that mints keys makes no more floods than that.
+    #[test]
+    fn a_burst_of_newcomers_gets_a_few_floods_and_the_rest_are_deferred_to_the_window_end() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut state = fresh_state();
+
+        let mut floods = 0;
+        for index in 0..40u64 {
+            let now = start + Duration::from_millis(index);
+            if state.joined_refloods_peerinfo(true, now) {
+                state.peerinfo_flood = Some(PeerInfoFlood::at(now));
+                floods += 1;
+            } else {
+                state.defer_peerinfo();
+            }
+        }
+        assert_eq!(
+            floods, 4,
+            "a window holds the burst of its newcomers and no more"
+        );
+        assert!(
+            !state.take_deferred_peerinfo(start + Duration::from_secs(1)),
+            "the deferred flood is not due inside the window"
+        );
+        let later = start + RELINK_COOLDOWN + Duration::from_secs(1);
+        assert!(
+            state.take_deferred_peerinfo(later),
+            "one flood serves the deferred newcomers when the window ends"
+        );
+        assert!(
+            state.joined_refloods_peerinfo(true, later),
+            "a new window gives a newcomer its flood again"
+        );
+    }
+
     #[test]
     fn joined_refloods_peerinfo_once_per_window() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -3566,7 +3668,7 @@ mod tests {
         let (bob, roster) = (endpoint_id(1), 3);
         let after = tuning::silent_partition_after();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
 
         state.link(bob);
         let far = Instant::now() + after + Duration::from_secs(1);
@@ -3585,9 +3687,9 @@ mod tests {
             !state.silent_partition_due(0, far),
             "there is nobody to be apart from"
         );
-        state.standing.remove(&Standing::Meshed);
+        state.overlay = Overlay::NeverMeshed;
         assert!(!state.silent_partition_due(roster, far), "never meshed");
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
 
         // An unlink of a peer that was not linked leaves the clock where it was.
         state.unlink(endpoint_id(2));
@@ -3614,6 +3716,7 @@ mod tests {
         let roster = 3;
         let after = tuning::silent_partition_after();
         let mut state = fresh_state();
+        state.overlay = Overlay::Meshed;
         state.note_degraded();
         let healed_at = Instant::now();
 
@@ -3636,7 +3739,7 @@ mod tests {
         let (bob, roster) = (endpoint_id(1), 3);
         let after = tuning::silent_partition_after();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state.link(bob);
         state.unlink(bob);
         let began = Instant::now();
@@ -3914,17 +4017,23 @@ mod tests {
 
         let mut state = fresh_state();
         state.rendezvous_id = Some(rendezvous);
-        state.probe_backoff.note_verdict(true, now, 0.0);
+        state
+            .probe_backoff
+            .note_verdict(true, now, Spread::new(0.0));
         assert!(!state.probe_backoff.due(now), "the wait is on");
 
         state.arm_reclaim(now);
         assert!(state.probe_backoff.due(now), "the reclaim window");
 
-        state.probe_backoff.note_verdict(true, now, 0.0);
+        state
+            .probe_backoff
+            .note_verdict(true, now, Spread::new(0.0));
         state.forget_rendezvous_verdict();
         assert!(state.probe_backoff.due(now), "the arbitration is forgotten");
 
-        state.probe_backoff.note_verdict(true, now, 0.0);
+        state
+            .probe_backoff
+            .note_verdict(true, now, Spread::new(0.0));
         state.note_peer_endpoint(nick("stranger"), iroh::EndpointAddr::new(stranger));
         state.note_peer_endpoint(
             nick("stranger"),
@@ -4149,18 +4258,18 @@ mod tests {
             "pre-mesh inbound never flips meshed"
         );
         assert!(
-            !state.standing.contains(&Standing::Meshed),
+            !state.overlay.is_meshed(),
             "meshed stays off while nothing is degraded"
         );
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         assert!(!state.note_inbound(now), "healthy meshed: no edge");
         assert!(
-            state.standing.contains(&Standing::Meshed),
+            state.overlay.is_meshed(),
             "a degraded node is meshed again by an inbound message"
         );
         state.note_degraded();
         assert!(
-            !state.standing.contains(&Standing::Meshed),
+            !state.overlay.is_meshed(),
             "the degraded state drops meshed again"
         );
         assert!(
@@ -4168,12 +4277,33 @@ mod tests {
             "degraded node heals on first inbound (caller flushes)"
         );
         assert!(
-            state.standing.contains(&Standing::Meshed),
+            state.overlay.is_meshed(),
             "an inbound message restores meshed"
         );
         assert!(
-            !state.standing.contains(&Standing::Degraded),
+            !state.overlay.is_degraded(),
             "an inbound message clears degraded"
+        );
+    }
+
+    /// A hard resume edge on a joiner that never meshed must not make it degraded: its first relayed inbound
+    /// frame would then read as the heal of a mesh it was never in, set `meshed`, and flush the buffered
+    /// outbound content into an overlay that cannot carry it yet.
+    #[test]
+    fn a_resume_edge_does_not_degrade_a_node_that_never_meshed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let now = Instant::now();
+
+        state.note_degraded();
+
+        assert!(
+            !state.note_inbound(now),
+            "the first inbound frame of a node that never meshed is not the heal of a degraded mesh"
+        );
+        assert!(
+            !state.overlay.is_meshed(),
+            "a node that never meshed stays unmeshed until its first real-peer link"
         );
     }
 
@@ -4305,7 +4435,7 @@ mod tests {
     fn the_peerinfo_refresh_is_due_after_the_period_of_the_roster_and_not_before() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         let flooded = Instant::now();
         let after = |wait: Duration| flooded + wait;
         assert!(
@@ -4359,7 +4489,7 @@ mod tests {
             "no refresh was due at the period of 101 members"
         );
 
-        state.standing.remove(&Standing::Meshed);
+        state.overlay = Overlay::NeverMeshed;
         assert!(
             !state.peerinfo_refresh_due(after(grown)),
             "a node that is not meshed refreshed"
@@ -4427,7 +4557,7 @@ mod tests {
         receiver.note_joined_proof(&joined, &mesh, &nick("reader"), claimant_enters);
         receiver.peers.insert(key);
         receiver.names.insert(key, nick(shown));
-        receiver.surfaced.insert(key);
+        receiver.exposure.surface(key);
         (receiver, key)
     }
 
@@ -4586,11 +4716,11 @@ mod tests {
 
         state.unlink(peer);
         assert!(
-            !state.plan_regraft_on_link_loss(peer, now, 0.0),
+            !planned(&mut state, peer, now, Spread::new(0.0)),
             "NeighborDown after confirmed departure must not plan a regraft"
         );
         assert!(
-            state.relay_race_on_link_loss(peer, now).is_none(),
+            state.on_link_loss(peer, now, Spread::new(0.0)).is_none(),
             "NeighborDown after confirmed departure must not start a relay race"
         );
     }

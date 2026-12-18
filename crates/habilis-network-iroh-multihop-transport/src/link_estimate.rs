@@ -109,19 +109,12 @@ impl LinkEstimate {
         let sent = reading.sent.saturating_sub(self.sample_sent);
         if sent >= LOSS_SAMPLE_FLOOR {
             let lost = reading.lost.saturating_sub(self.sample_lost);
-            let sample = (lost.saturating_mul(1_000) / sent).min(LOSS_MAX_PERMILLE);
-            // Rounded toward the sample, so the average reaches it, whichever way it moves.
-            let weighted = self.loss_permille * 3 + sample;
-            self.loss_permille = if sample >= self.loss_permille {
-                weighted.div_ceil(4)
-            } else {
-                weighted / 4
-            };
+            self.loss_permille = sampled_loss(self.loss_permille, sent, lost);
             self.restart_sample(reading, now);
         } else if now.saturating_duration_since(self.sample_start) >= LOSS_DECAY_AFTER {
             // The counters stay: a link with a trickle of traffic adds up to a sample over several
             // decays, and is not wiped back to no datagram every time.
-            self.loss_permille = self.loss_permille * 3 / 4;
+            self.loss_permille = decayed_loss(self.loss_permille);
             self.sample_start = now;
         }
     }
@@ -141,14 +134,51 @@ impl LinkEstimate {
     /// quantum, raised by the loss, and capped so that a native link stays under
     /// [`NATIVE_LINK_MAX`].
     pub(crate) fn measured_part(&self) -> u32 {
-        let rtt_ms = u64::try_from(self.rtt.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX);
-        let quantum = u64::from(RTT_QUANTUM_MS);
-        let rounded = rtt_ms.max(1).div_ceil(quantum).saturating_mul(quantum);
-        let delivered = 1_000 - self.loss_permille.min(LOSS_MAX_PERMILLE);
-        let raised = rounded.saturating_mul(1_000_000) / (delivered * delivered);
-        let cap = u64::from(NATIVE_LINK_MAX - NATIVE_LINK_FLOOR);
-        u32::try_from(raised.min(cap)).unwrap_or(u32::MAX)
+        measured_part_of(self.rtt, self.loss_permille)
     }
+}
+
+/// The measured part for a round trip and a loss in thousandths.
+fn measured_part_of(rtt: Duration, loss_permille: u64) -> u32 {
+    raised_part(rounded_rtt_ms(rtt), loss_permille)
+}
+
+/// The round trip in milliseconds, at least one, rounded up to the quantum.
+fn rounded_rtt_ms(rtt: Duration) -> u64 {
+    let rtt_ms = u64::try_from(rtt.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX);
+    let quantum = u64::from(RTT_QUANTUM_MS);
+    rtt_ms.max(1).div_ceil(quantum).saturating_mul(quantum)
+}
+
+/// The rounded round trip raised by the loss, capped. The loss is capped at [`LOSS_MAX_PERMILLE`], so the
+/// divisor is at least 250 squared.
+fn raised_part(rounded_ms: u64, loss_permille: u64) -> u32 {
+    let delivered = 1_000 - loss_permille.min(LOSS_MAX_PERMILLE);
+    let raised = rounded_ms.saturating_mul(1_000_000) / (delivered * delivered);
+    let cap = u64::from(NATIVE_LINK_MAX - NATIVE_LINK_FLOOR);
+    u32::try_from(raised.min(cap)).unwrap_or(u32::MAX)
+}
+
+/// The loss after a sample of `sent` datagrams of which `lost` were lost. `sent` is not zero.
+fn sampled_loss(previous: u64, sent: u64, lost: u64) -> u64 {
+    let sample = (lost.saturating_mul(1_000) / sent).min(LOSS_MAX_PERMILLE);
+    averaged_loss(previous, sample)
+}
+
+/// The average that takes `sample` with a weight of a quarter, rounded toward the sample so that the
+/// average reaches it, whichever way it moves.
+fn averaged_loss(previous: u64, sample: u64) -> u64 {
+    let weighted = previous * 3 + sample;
+    if sample >= previous {
+        weighted.div_ceil(4)
+    } else {
+        weighted / 4
+    }
+}
+
+/// The loss of a quiet link after one decay.
+fn decayed_loss(loss_permille: u64) -> u64 {
+    loss_permille * 3 / 4
 }
 
 /// The cost of a link: the floor of the node that advertises it, plus the measured part, or
@@ -190,7 +220,7 @@ mod tests {
 
     use super::{
         BROWSER_LINK_FLOOR, LinkEstimate, NATIVE_LINK_FLOOR, NATIVE_LINK_MAX, PathReading,
-        UNKNOWN_PART, held_cost, link_cost,
+        UNKNOWN_PART, held_cost, link_cost, raised_part, rounded_rtt_ms,
     };
     use crate::cell::MAX_CELL_HOPS;
 
@@ -439,4 +469,40 @@ mod tests {
             "a measure of 44 against 40 stays in it"
         );
     }
+
+    /// Every round trip up to the cap and every loss up to the whole: a slower round trip or more loss never
+    /// lowers the raised part. A harness cannot hold the two divisions, so the sweep is the proof.
+    #[test]
+    fn the_raised_part_never_drops_when_the_round_trip_or_the_loss_grows() {
+        for loss in 0..=1_000_u64 {
+            let mut previous = 0;
+            for rounded in 0..=u64::from(NATIVE_LINK_MAX) {
+                let part = raised_part(rounded, loss);
+                assert!(part >= previous, "rounded {rounded} at loss {loss}");
+                previous = part;
+            }
+        }
+        for rounded in 0..=u64::from(NATIVE_LINK_MAX) {
+            let mut previous = 0;
+            for loss in 0..=1_000_u64 {
+                let part = raised_part(rounded, loss);
+                assert!(part >= previous, "loss {loss} at rounded {rounded}");
+                previous = part;
+            }
+        }
+    }
+
+    /// A slower round trip never rounds to less, across the millisecond steps and the nanoseconds of one.
+    #[test]
+    fn the_rounded_round_trip_never_drops_when_the_round_trip_grows() {
+        let mut previous = 0;
+        for micros in 0..=1_000_000_u64 {
+            let rounded = rounded_rtt_ms(Duration::from_micros(micros));
+            assert!(rounded >= previous, "{micros} us");
+            previous = rounded;
+        }
+    }
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -33,6 +33,8 @@ mod slice_value;
 
 mod structure;
 
+mod value_caps;
+
 pub use structure::structure_units;
 
 pub use slice_store::{

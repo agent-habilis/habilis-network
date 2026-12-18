@@ -8,7 +8,8 @@ use crate::protocol::{AuthorKey, Message, Nickname, PresenceSubtype};
 use crate::transport::{self, MeshSender};
 use iroh::EndpointId;
 
-use super::membership_update;
+use super::observed::Observed;
+use super::surfacing::{Entry, SurfaceInput, Surfacing, show_return, standing_of};
 
 use crate::gossip;
 use crate::util::clock::Instant;
@@ -21,8 +22,7 @@ use crate::util::clock::Instant;
 pub(crate) struct PresenceEvent<'message> {
     pub(crate) message: &'message Verified,
     pub(crate) subtype: PresenceSubtype,
-    pub(crate) update: &'message membership_update::MembershipUpdate,
-    pub(crate) surfaceable: bool,
+    pub(crate) observed: &'message Observed,
 }
 
 /// The `joined` that shows again a session that was shown already, signed by this node as for a departure.
@@ -213,7 +213,7 @@ pub(crate) async fn end_session(
     if !matches!(goodbye, Goodbye::Refused(_)) {
         state.note_left(key);
     }
-    let was_surfaced = state.surfaced.contains(&key);
+    let was_surfaced = state.exposure.is_surfaced(&key);
     // The roster knows the key by the nickname it recorded, and a goodbye can name any
     // nickname. `forget_key` drops the record, so read it first.
     let recorded = state.names.get(&key);
@@ -264,7 +264,7 @@ pub(crate) fn show_again(
     state: &EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
-    if state.surfaced.contains(&key) {
+    if state.exposure.is_surfaced(&key) {
         context.sink.emit(rearrival(key, nickname, context));
     }
 }
@@ -278,16 +278,16 @@ pub(crate) async fn handle_presence(
     let PresenceEvent {
         message,
         subtype,
-        update,
-        surfaceable,
+        observed,
     } = event;
+    let update = &observed.update;
     if subtype == PresenceSubtype::Alive {
         ask_for_proof(message, state, context).await;
         return;
     }
     if subtype == PresenceSubtype::Left {
         end_session(message.key(), Goodbye::Signed(message), state, app, context).await;
-    } else if subtype == PresenceSubtype::Joined && !update.stale {
+    } else if subtype == PresenceSubtype::Joined && !update.stale() {
         // Every `joined` re-floods our `PeerInfo`, newcomer and rejoin
         // alike. A newcomer linked to the *rendezvous*, so no `NeighborUp`
         // fires on this loop to re-send it and our arrival flood predates
@@ -296,9 +296,12 @@ pub(crate) async fn handle_presence(
         // with no endpoint binding reads "unreachable" forever). Throttled
         // by `joined_refloods_peerinfo`.
         let now = Instant::now();
-        if state.joined_refloods_peerinfo(update.joined_new, now) {
+        if state.joined_refloods_peerinfo(update.enters_roster(), now) {
             gossip::broadcast_peer_info(state, context).await;
             state.last_sent_at = now;
+        } else if update.enters_roster() {
+            // A burst of newcomers: the flood that serves the rest is paid at the end of the window.
+            state.defer_peerinfo();
         }
         // Suppress "has joined" when we already printed "came back" from the quiet check, or
         // when this `joined` predates our own join (relayed backlog). Gated on `surfaced`: a
@@ -306,22 +309,36 @@ pub(crate) async fn handle_presence(
         // backlog, and not shown yet, is shown by its fresh `joined`: the roster entry is not an
         // arrival. A `joined` too old to prove presence does not put a peer in the roster, so it
         // shows none.
-        let in_roster = state.peers.contains(&message.key());
         // A `joined` that carries no proof admitted the session unproven: ask for the proof now, and not
         // at its next alive frame, which is 30 s or more away. The retry clock is the one of the alive
         // asks, so a session is asked as often as before, and earlier.
         if message.joined_proof().is_none() {
             ask_for_proof(message, state, context).await;
         }
-        if surfaceable && !update.returned && in_roster && state.surfaced.insert(message.key()) {
-            state.clock_evidence.returned_unshown.remove(&message.key());
-            state.write_peer_count();
-            context.sink.emit(NodeEvent::Presence {
-                message: Box::new(message.authored()),
-                peer: message.key(),
-                synthetic: false,
-            });
-            tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer joined (announced)");
+        let key = message.key();
+        let step = Surfacing::of(SurfaceInput {
+            entry: Entry::of(*update),
+            shown: observed.shown,
+            proves: observed.proves,
+            standing: standing_of(&key, state),
+        });
+        // A `joined` that came back from quiet is shown by `observe`, as returned. One that shows a peer
+        // that returned unshown reads as returned too: the operator read "timed out" for it.
+        match step {
+            Surfacing::Arrive => {
+                state.exposure.surface(key);
+                state.write_peer_count();
+                context.sink.emit(NodeEvent::Presence {
+                    message: Box::new(message.authored()),
+                    peer: key,
+                    synthetic: false,
+                });
+                tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer joined (announced)");
+            }
+            Surfacing::Return if !update.returned() => {
+                show_return(key, &message.author, state, context);
+            }
+            Surfacing::Nothing | Surfacing::HoldBack | Surfacing::Return => {}
         }
     }
 }

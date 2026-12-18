@@ -47,6 +47,7 @@ use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
 use crate::util::clock::{Instant, millis_saturating};
+use crate::util::jitter::Spread;
 // The timer-driver clock, distinct from `clock::Instant` off wasm32 (there it is
 // `tokio::time::Instant`). Aliased rather than path-qualified, matching
 // `daemon::state` / `daemon::app`.
@@ -59,9 +60,10 @@ use n0_future::time::Instant as TokioInstant;
 use crate::{beacon, gossip, lifecycle};
 
 use super::app::NodeDriver;
+use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::cohost_arm::{
-    CohostArm, apply_bind_outcome, apply_holder_answer_with_bind, arm_holder_probe,
-    claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
+    CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
+    arm_holder_probe, claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
     offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
     start_holder_probe_if_due, verdict_after_known_holders,
 };
@@ -127,6 +129,19 @@ pub async fn run<Driver: NodeDriver>(
         .map_err(EventLoopError::internal)
 }
 
+/// The overheads of this session, each a probe of a real frame, and the page overhead of the longest nickname.
+fn frame_overheads(mesh: &MeshId, author: &Nickname) -> FrameOverheads {
+    // Thirty-two scalars of four UTF-8 bytes each: the longest that a nickname can be on the wire.
+    let longest = Nickname::try_new(&"😀".repeat(32))
+        .expect("thirty-two emoji are a valid nickname: thirty-two scalars, none forbidden");
+    FrameOverheads {
+        state: habilis_network_doc::frame_overhead(Channel::State, mesh, author),
+        meta: habilis_network_doc::frame_overhead(Channel::Meta, mesh, author),
+        page: habilis_network_doc::page_frame_overhead(mesh, author),
+        worst_page: habilis_network_doc::page_frame_overhead(mesh, &longest),
+    }
+}
+
 async fn run_checked<Driver: NodeDriver>(
     config: EventLoopConfig,
     app: Driver,
@@ -169,11 +184,7 @@ async fn run_checked<Driver: NodeDriver>(
         &transports,
         started,
         state_file,
-        FrameOverheads {
-            state: habilis_network_doc::frame_overhead(Channel::State, &mesh.mesh, &mesh.author),
-            meta: habilis_network_doc::frame_overhead(Channel::Meta, &mesh.mesh, &mesh.author),
-            page: habilis_network_doc::page_frame_overhead(&mesh.mesh, &mesh.author),
-        },
+        frame_overheads(&mesh.mesh, &mesh.author),
         chunks,
     );
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
@@ -843,7 +854,7 @@ async fn advertise_links(
             return;
         }
     }
-    if !state.standing.contains(&Standing::Meshed) || state.multihop.is_none() {
+    if !state.overlay.is_meshed() || state.multihop.is_none() {
         return;
     }
     let handle = state.multihop.as_ref().expect("checked above");
@@ -1460,9 +1471,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         sweep_arm(&mut self.anchors, &mut self.state, self.parts.sink);
         let context = self.parts.handler_ctx(&self.sender);
         // The sweep is one more retry for a buffered broadcast that failed to send.
-        if self.state.standing.contains(&Standing::Meshed)
-            && !self.state.pending_outbound.is_empty()
-        {
+        if self.state.overlay.is_meshed() && !self.state.pending_outbound.is_empty() {
             gossip::flush_pending(&mut self.state, &context, "silence sweep").await;
         }
         // A `PeerInfo` that a member missed is repaired by no frame, only by the flood of its sender: send it again by period.
@@ -1632,7 +1641,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn probe_verdict(&mut self, found_rival: bool) {
         self.state.idle.ext.probe_verdict += 1;
         let found_rival = verdict_after_known_holders(found_rival, &self.state);
-        let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         self.state
             .probe_backoff
             .note_verdict(found_rival, Instant::now(), spread);
@@ -1642,12 +1651,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // second copy of the id. Two frees in a row (the next reclaim tick
         // re-probes) cut those odds; a genuinely dead beacon costs one
         // extra probe round. This reason is read, not measured.
-        if !found_rival
-            && !self
-                .state
-                .rendezvous_flags
-                .contains(&RendezvousFlag::ProbeReadFree)
+        let before = if self
+            .state
+            .rendezvous_flags
+            .contains(&RendezvousFlag::ProbeReadFree)
         {
+            Reading::Free
+        } else {
+            Reading::NoneKept
+        };
+        let probe = if found_rival {
+            Probe::FoundRival
+        } else {
+            Probe::ReadFree
+        };
+        let gate = ClaimGate::after(probe, before);
+        if gate.reading_after() == Reading::Free {
             self.state
                 .rendezvous_flags
                 .insert(RendezvousFlag::ProbeReadFree);
@@ -1655,7 +1674,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::ProbeReadFree);
-            if found_rival {
+            if gate == ClaimGate::StayPeer {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
                 note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
                 return;
@@ -2366,18 +2385,19 @@ async fn read_ladder_while_unmeshed(
     holds_beacon: bool,
     endpoint: &Endpoint,
 ) {
-    let meshed = state.standing.contains(&Standing::Meshed);
+    let meshed = state.overlay.is_meshed();
     let reclaim_open = state
         .reclaim_until
         .is_some_and(|deadline| Instant::now() < deadline);
-    if reads_ladder_while_unmeshed(
+    let facts = LadderFacts {
         cohost,
         meshed,
-        started,
-        params.bind_ports.len(),
+        wait: StartupWait::of(started),
+        ladder_len: params.bind_ports.len(),
         holds_beacon,
         reclaim_open,
-    ) {
+    };
+    if reads_ladder_while_unmeshed(facts) {
         beacon::read_ladder(params, endpoint, &state.address_book, &mut state.rungs).await;
     }
 }
@@ -2568,7 +2588,7 @@ mod tests {
         let silent = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("swift-cedar"), silent);
+        state.heard.insert(test_key("swift-cedar"), silent);
         state
     }
 
@@ -2717,7 +2737,8 @@ mod tests {
         lifecycle::heartbeat::confirm_suspend(&mut state, UnixSecs::now());
         lifecycle::heartbeat::tick_sweep(&mut state, &SilentSink);
 
-        let kept: Vec<&AuthorKey> = state.quiet_since.keys().collect();
+        let kept_keys: Vec<AuthorKey> = state.quiet_since.keys();
+        let kept: Vec<&AuthorKey> = kept_keys.iter().collect();
         assert!(
             state.quiet.is_empty() && kept.is_empty(),
             "a quiet peer survived 70 min of real silence: {kept:?}"
@@ -2774,7 +2795,8 @@ mod tests {
         super::sweep_arm(&mut anchors, &mut state, &SilentSink);
         let pending = state
             .clock_evidence
-            .suspend
+            .suspends
+            .pending
             .as_mut()
             .expect("the sweep noted the stretch");
         pending.at = pending
@@ -2911,7 +2933,7 @@ mod tests {
 
 #[cfg(all(test, feature = "host"))]
 mod route_wake_tests {
-    use crate::daemon::state::Standing;
+    use crate::daemon::state::Overlay;
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint::presets;
     use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
@@ -2945,7 +2967,7 @@ mod route_wake_tests {
         let mut state = node.state();
         let me = MultihopHandle::new(secret, underlay, config).expect("a handle");
         state.multihop = Some(me.clone());
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state
             .linked_endpoints
             .insert(SecretKey::generate().public());
@@ -3011,7 +3033,7 @@ mod route_wake_tests {
                 let node = LaneNode::start().await;
                 let context = node.context();
                 let mut state = node.state();
-                state.standing.insert(Standing::Meshed);
+                state.overlay = Overlay::Meshed;
                 let (first, second) = (
                     SecretKey::generate().public(),
                     SecretKey::generate().public(),
@@ -3124,12 +3146,13 @@ mod route_wake_tests {
                     multihop_handle().await,
                     multihop_handle().await,
                 );
+                // every link is named by both of its ends
                 assert!(
-                    me.feed_topology(via.link_vector(vec![(dst.app_id(), 1)])),
+                    me.feed_topology(via.link_vector(vec![(dst.app_id(), 1), (me.app_id(), 1)])),
                     "the route through the third peer is fed to the topology"
                 );
                 assert!(
-                    me.feed_topology(dst.link_vector(vec![])),
+                    me.feed_topology(dst.link_vector(vec![(me.app_id(), 1), (via.app_id(), 1)])),
                     "the route through the third peer is fed to the topology"
                 );
                 assert!(

@@ -118,11 +118,11 @@ impl fmt::Display for Cause {
 
 /// What a dial to the rendezvous id found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WhoAnswer {
+pub(crate) enum WhoAnswer<Peer = EndpointId> {
     /// The beacon that answered is served by the member that asked.
     Ours,
     /// The beacon that answered is served by another member.
-    Rival(EndpointId),
+    Rival(Peer),
     /// A connection came up and no valid frame followed: someone is there, and it did not say who
     /// (a slow beacon, a frame that is not an id). The cause says why.
     Reached(Cause),
@@ -131,7 +131,7 @@ pub(crate) enum WhoAnswer {
     Unknown(Cause),
 }
 
-impl WhoAnswer {
+impl<Peer: Copy> WhoAnswer<Peer> {
     /// The word of the answer in the log line of the holder probe. A parser reads this word, not the
     /// `Debug` text; the words are pinned by a test.
     pub(crate) fn kind(self) -> &'static str {

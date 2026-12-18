@@ -6,6 +6,7 @@
 //! bytes. Spool files are named by hex SHA-256 — traversal-safe and idempotent.
 
 mod blob_entry;
+mod blob_ledger;
 mod blob_store;
 mod content_meta;
 mod new_secret;
@@ -95,7 +96,7 @@ mod tests {
         for index in 0..full {
             let mut bytes = [0u8; HASH_LEN];
             bytes[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            store.map.insert(
+            store.ledger.entries.insert(
                 BlobDigest::from(bytes),
                 super::BlobEntry {
                     path: store.spool_dir.join(index.to_string()),
@@ -109,7 +110,7 @@ mod tests {
                 },
             );
         }
-        store.next_seq = full as u64;
+        store.ledger.next_seq = full as u64;
 
         store.snapshot(
             &src,
@@ -148,7 +149,7 @@ mod tests {
         for index in 0..full {
             let mut bytes = [0u8; HASH_LEN];
             bytes[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            store.map.insert(
+            store.ledger.entries.insert(
                 BlobDigest::from(bytes),
                 super::BlobEntry {
                     path: store.spool_dir.join(index.to_string()),
@@ -164,7 +165,7 @@ mod tests {
                 },
             );
         }
-        store.next_seq = full as u64;
+        store.ledger.next_seq = full as u64;
 
         store.snapshot(
             &src,
@@ -358,7 +359,7 @@ mod tests {
             store.claim(&hash, &group).is_some(),
             "the same group claimed twice is one owner"
         );
-        assert_eq!(store.total_bytes, 5, "a dedup hit adds no bytes");
+        assert_eq!(store.ledger.total_bytes, 5, "a dedup hit adds no bytes");
         let path = store
             .get(&hash)
             .expect("the snapshot above registered this hash")
@@ -453,7 +454,7 @@ mod tests {
         }
 
         assert_eq!(
-            store.map.len(),
+            store.ledger.entries.len(),
             super::MAX_BLOB_STORE_ENTRIES,
             "the store holds the entry cap and no more"
         );
@@ -570,7 +571,7 @@ mod tests {
             "2 times the entry cap later, the oldest blob is gone"
         );
         assert_eq!(
-            store.map.len(),
+            store.ledger.entries.len(),
             super::MAX_BLOB_STORE_ENTRIES,
             "the store holds the entry cap"
         );

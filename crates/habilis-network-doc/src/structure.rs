@@ -41,6 +41,9 @@ pub fn structure_units(bytes: &[u8]) -> usize {
     units
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     #[test]

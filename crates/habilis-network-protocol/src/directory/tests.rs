@@ -253,3 +253,37 @@ fn junk_directory_traffic_is_ignored() {
         "junk directory traffic adds no listing"
     );
 }
+
+/// The ad of the mesh number `number`, as a directory message body.
+fn ad_body(number: u16) -> String {
+    use crate::crypto::Seed;
+    use crate::meshes::{Mesh, MeshConfig};
+
+    let mut seed = [0u8; 32];
+    seed[..2].copy_from_slice(&number.to_be_bytes());
+    let mesh = Mesh::try_new(Seed::new(seed), directory("chat"), MeshConfig::loopback())
+        .expect("a loopback mesh");
+    format!(r#"{{"id":"{mesh}","peers":1}}"#)
+}
+
+/// Which listing goes when the set is full is the one that arrived first among equal last-seen
+/// instants, so it does not depend on the order of a hash map: every ad here has the same instant,
+/// and the 257th ad takes the place of the first.
+#[test]
+fn the_listing_that_goes_when_the_set_is_full_is_the_first_to_arrive() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let now = Instant::now();
+    let bodies: Vec<String> = (0..257).map(ad_body).collect();
+    for _ in 0..4 {
+        let mut listings = Listings::new();
+        for body in &bodies {
+            let _ = listings.note(body, now);
+        }
+        let snapshot: Vec<_> = listings.snapshot().collect();
+        let first = Ad::parse(&bodies[0]).expect("the first ad parses").id;
+        let last = Ad::parse(&bodies[256]).expect("the last ad parses").id;
+        assert_eq!(snapshot.len(), 256, "the set holds its cap");
+        assert!(listings.get(&first).is_none(), "the first to arrive went");
+        assert!(listings.get(&last).is_some(), "the 257th ad is kept");
+    }
+}

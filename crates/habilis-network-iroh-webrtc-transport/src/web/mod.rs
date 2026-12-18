@@ -32,5 +32,5 @@ pub use pending_answer::PendingAnswer;
 pub use pending_offer::PendingOffer;
 pub use transport::{
     BrowserHubTransport, BrowserRtcTransport, BrowserSessionGuard, DataChannelCounters,
-    SelectedPairStats, SessionCounters, SessionCounts,
+    SelectedPairStats, SessionCounters,
 };

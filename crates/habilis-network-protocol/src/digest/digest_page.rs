@@ -30,8 +30,11 @@ impl DigestPage {
     /// # Errors
     ///
     /// The refusals of the parser: no row, an index past the total, entries that are not sorted, and
-    /// an entry outside the page range. The parser refuses a first page that does not start at the
-    /// zero key and a last page that has an end key too, a page that this function never builds.
+    /// an entry outside the page range. A total that is not the number of pages the entries fill at
+    /// `rows` to a page is refused too, so the last page never has an end key and no page is empty
+    /// past the first. The parser refuses a first page that does not start at the zero key, a last
+    /// page that has an end key, a page before the last with no end key, and an empty range: pages
+    /// that this function never builds.
     ///
     /// # Examples
     ///
@@ -50,11 +53,25 @@ impl DigestPage {
         index: usize,
         total: usize,
     ) -> Result<Self, DigestError> {
+        Self::build_hashed(sorted, rows, index, total, page_hash)
+    }
+
+    /// [`build`](Self::build) with the page hash as a parameter, so a proof can leave SHA-256 out.
+    fn build_hashed(
+        sorted: &[DigestEntry],
+        rows: usize,
+        index: usize,
+        total: usize,
+        hasher: fn(&[DigestEntry]) -> ContentHash,
+    ) -> Result<Self, DigestError> {
         if rows == 0 {
             return Err(DigestError::NoRows);
         }
         if index >= total {
             return Err(DigestError::IndexPastTotal);
+        }
+        if total != page_count(sorted.len(), rows) {
+            return Err(DigestError::BadTotal);
         }
         if sorted.windows(2).any(|pair| {
             let (below, above) = (pair[0].key(), pair[1].key());
@@ -65,15 +82,14 @@ impl DigestPage {
         let start = index.saturating_mul(rows);
         let window = sorted.iter().skip(start).take(rows);
         let entries: Vec<DigestEntry> = window.cloned().collect();
-        let first_key = if index == 0 {
-            AuthorKey::from([0; 32])
-        } else {
-            entries
-                .first()
-                .map_or(AuthorKey::from([0; 32]), DigestEntry::key)
-        };
-        let end_key = sorted.get(start.saturating_add(rows)).map(DigestEntry::key);
-        let hash = page_hash(&entries);
+        let (first_key, end_key) = page_range(
+            sorted,
+            DigestEntry::key,
+            rows,
+            index,
+            AuthorKey::from([0; 32]),
+        );
+        let hash = hasher(&entries);
         let page = Self {
             index,
             total,
@@ -91,11 +107,11 @@ impl DigestPage {
     /// Whether `key` is in the range of the page.
     #[must_use]
     pub fn covers(&self, key: &AuthorKey) -> bool {
-        let after_first = key.as_bytes() >= self.first_key.as_bytes();
-        let before_end = self
-            .end_key
-            .is_none_or(|end| key.as_bytes() < end.as_bytes());
-        after_first && before_end
+        in_range(
+            key.as_bytes(),
+            self.first_key.as_bytes(),
+            self.end_key.as_ref().map(AuthorKey::as_bytes),
+        )
     }
 
     /// The index of the page, from zero.
@@ -194,12 +210,15 @@ impl TryFrom<PageWire> for DigestPage {
         if wire.index >= wire.total {
             return Err(DigestError::IndexPastTotal);
         }
-        // The range has a contract by place: the first page starts at the zero key, and the last
-        // page runs to the end of the key space. A store builds no other page.
+        // The range has a contract by place: the first page starts at the zero key, only the last
+        // page runs to the end of the key space, and an end key is past the first key. A store
+        // builds no other page.
         let zero = AuthorKey::from([0; 32]);
         let first_starts_wrong = wire.index == 0 && first_key.as_bytes() != zero.as_bytes();
         let last_ends_wrong = wire.index + 1 == wire.total && end_key.is_some();
-        if first_starts_wrong || last_ends_wrong {
+        let middle_is_open = wire.index + 1 != wire.total && end_key.is_none();
+        let range_is_empty = end_key.is_some_and(|end| end.as_bytes() <= first_key.as_bytes());
+        if first_starts_wrong || last_ends_wrong || middle_is_open || range_is_empty {
             return Err(DigestError::BadRange);
         }
         if entries.windows(2).any(|pair| {
@@ -223,6 +242,38 @@ impl TryFrom<PageWire> for DigestPage {
     }
 }
 
+/// The range of page `index` over the sorted `items`, whose keys `key_of` reads, `rows` to a
+/// page: from its first key (the `zero` key for the first page) up to the first key of the next
+/// page, not included, or to the end of the key space for the last page. The ranges of the pages
+/// of one digest are adjacent, so they partition the key space.
+fn page_range<Item, Key>(
+    items: &[Item],
+    key_of: impl Fn(&Item) -> Key,
+    rows: usize,
+    index: usize,
+    zero: Key,
+) -> (Key, Option<Key>) {
+    let start = index.saturating_mul(rows);
+    let first_key = if index == 0 {
+        zero
+    } else {
+        items.get(start).map_or(zero, &key_of)
+    };
+    (first_key, items.get(start.saturating_add(rows)).map(key_of))
+}
+
+/// Whether `key` is in the range from `first` up to `end`, not included; no `end` runs to the end of
+/// the key space.
+fn in_range<Key: Ord>(key: &Key, first: &Key, end: Option<&Key>) -> bool {
+    key >= first && end.is_none_or(|end| key < end)
+}
+
+/// The number of pages that `len` entries fill at `rows` to a page: one page at least, so an empty
+/// store still has a first page.
+fn page_count(len: usize, rows: usize) -> usize {
+    len.div_ceil(rows).max(1)
+}
+
 /// The hash of digest entries in the order given: each entry is its key, its version and its hash.
 #[must_use]
 pub fn page_hash(entries: &[DigestEntry]) -> ContentHash {
@@ -234,6 +285,9 @@ pub fn page_hash(entries: &[DigestEntry]) -> ContentHash {
     }
     ContentHash::of(&bytes)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -278,11 +332,41 @@ mod tests {
         );
     }
 
+    /// A page that `build` returns is a page its own wire parser accepts.
     #[test]
-    fn build_of_a_huge_index_lists_no_entries_and_does_not_overflow() {
-        let page = DigestPage::build(&[entry(1)], 2, usize::MAX - 1, usize::MAX)
-            .expect("an index below the total is a page");
-        assert!(page.entries().is_empty(), "no entry sits past the end");
+    fn a_built_page_survives_the_wire_round_trip() {
+        let rows = [entry(1), entry(2)];
+        let built = DigestPage::build(&rows, 1, 0, 1);
+        let wire_form = built.map(|page| {
+            let text = serde_json::to_string(&page).expect("a page serializes");
+            let parsed: Result<DigestPage, _> = serde_json::from_str(&text);
+            parsed
+        });
+        assert!(
+            !matches!(wire_form, Ok(Err(_))),
+            "build returned a page that the parser refuses: {wire_form:?}"
+        );
+    }
+
+    /// A total past the number of pages that the entries fill is refused, so no empty trailing page
+    /// falls back to the zero key and overlaps the first page.
+    #[test]
+    fn build_refuses_a_total_that_the_entries_do_not_fill() {
+        let rows = [entry(1), entry(2)];
+        let built = DigestPage::build(&rows, 1, 3, 5);
+        assert!(
+            matches!(built, Err(DigestError::BadTotal)),
+            "an empty trailing page must be refused, got {built:?}"
+        );
+    }
+
+    #[test]
+    fn build_of_a_huge_index_is_refused_and_does_not_overflow() {
+        let built = DigestPage::build(&[entry(1)], 2, usize::MAX - 1, usize::MAX);
+        assert!(
+            matches!(built, Err(DigestError::BadTotal)),
+            "a huge total is not the page count, got {built:?}"
+        );
     }
 
     #[test]
@@ -324,6 +408,27 @@ mod tests {
 
     fn hex(byte: u8) -> Value {
         json!(String::from_utf8(key(byte).hex().to_vec()).expect("hex is text"))
+    }
+
+    /// A page that is not the last has an end key, and a range that ends at or before its start is
+    /// empty: a store builds neither, so the wire refuses them.
+    #[test]
+    fn a_middle_page_without_an_end_key_and_an_empty_range_are_refused() {
+        let (mut first, _) = two_pages();
+        first["end_key"] = Value::Null;
+        let open_ended: Result<DigestPage, _> = serde_json::from_value(first.clone());
+        assert!(
+            open_ended.is_err(),
+            "a page before the last must have an end key"
+        );
+
+        let (mut second, _) = two_pages();
+        second["end_key"] = hex(0);
+        let empty_range: Result<DigestPage, _> = serde_json::from_value(second);
+        assert!(
+            empty_range.is_err(),
+            "an end key at or before the first key is an empty range"
+        );
     }
 
     /// The contract of a range: the first page starts at the zero key, and the last page has no end

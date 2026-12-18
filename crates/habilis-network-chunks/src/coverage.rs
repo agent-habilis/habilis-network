@@ -145,24 +145,37 @@ impl Coverage {
         &self.bits
     }
 
-    /// Rebuild from [`Self::as_bits`] and a known chunk count.
+    /// Rebuild from [`Self::as_bits`] and a known chunk count. The bits past `len` are cleared.
     ///
     /// # Errors
-    /// # Errors
-    /// [`ChunkError::Malformed`] when the bitmap is too short for the count it claims to cover.
+    /// [`ChunkError::Malformed`] when the bitmap is not exactly the bytes that the count covers.
     pub fn decode_bits(bits: &[u8], len: usize) -> Result<Self, ChunkError> {
-        let needed = len.div_ceil(8);
-        let Some(kept) = bits.get(..needed) else {
+        let Some(bits) = canonical_bits(bits, len) else {
             return Err(ChunkError::Malformed(format!(
-                "a coverage of {len} chunks needs {needed} bytes, got {}",
+                "a coverage of {len} chunks is exactly {} bytes, got {}",
+                len.div_ceil(8),
                 bits.len()
             )));
         };
-        Ok(Self {
-            bits: kept.to_vec(),
-            len,
-        })
+        Ok(Self { bits, len })
     }
+}
+
+/// `bits` with the bits past `len` cleared, or `None` unless `bits` is exactly `len.div_ceil(8)` bytes:
+/// a byte short leaves chunks unknown, and a byte more covers chunks that the map does not have. The
+/// padding bits hold no chunk, and clearing them keeps one coverage one value for `Eq`.
+fn canonical_bits(bits: &[u8], len: usize) -> Option<Vec<u8>> {
+    let needed = len.div_ceil(8);
+    if bits.len() != needed {
+        return None;
+    }
+    let mut kept = bits.to_vec();
+    if let Some(last) = kept.last_mut()
+        && !len.is_multiple_of(8)
+    {
+        *last &= u8::MAX >> (8 - len % 8);
+    }
+    Some(kept)
 }
 
 /// What a caller knows about a file, independent of where its bytes live.
@@ -214,5 +227,37 @@ impl FileId {
     #[must_use]
     pub fn same_version(&self, other: &Self) -> bool {
         self.key == other.key && self.size == other.size && self.mtime == other.mtime
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::Coverage;
+
+    #[test]
+    fn a_decoded_bitmap_with_padding_bits_equals_the_canonical_coverage() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        let decoded = Coverage::decode_bits(&[0xff], 3).expect("one byte covers three chunks");
+
+        assert_eq!(
+            decoded,
+            Coverage::complete(3),
+            "the bits past the length are not part of the coverage"
+        );
+        assert_eq!(decoded.as_bits(), [0b0000_0111], "the padding is cleared");
+    }
+
+    #[test]
+    fn a_bitmap_with_bytes_past_its_length_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(
+            Coverage::decode_bits(&[0xff, 0xff], 3).is_err(),
+            "a second byte covers chunks that the map does not have"
+        );
     }
 }
