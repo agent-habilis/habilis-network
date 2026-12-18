@@ -195,4 +195,14 @@ mod tests {
             "the null frame does not serialize"
         );
     }
+
+    /// A negative number is not a frame, so a reader refuses it; it does not
+    /// read it as [`Frame::NULL`].
+    #[test]
+    fn a_negative_number_does_not_deserialize_as_a_frame() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let parsed: Result<Frame, serde_json::Error> = serde_json::from_str("-1");
+        let error = parsed.expect_err("a negative frame is refused");
+        assert!(error.to_string().contains("negative"), "{error}");
+    }
 }

@@ -1,0 +1,4 @@
+done	0	done
+refused	1	refused
+relay-refused	3	relay path refused
+too-slow	4	serve budget

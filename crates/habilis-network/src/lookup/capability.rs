@@ -8,6 +8,7 @@ use iroh::Watcher;
 
 use crate::protocol::meshes::LookupOpts;
 use crate::util::clock;
+use crate::util::js_number::JsUint;
 
 pub use network_capability::NetworkCapability;
 
@@ -41,13 +42,15 @@ async fn probe_checked(timeout: Duration) -> Result<NetworkCapability> {
             let public_v4 = report.global_v4.map(|address| address.to_string());
             let public_v6 = report.global_v6.map(|address| address.to_string());
             let preferred = report.preferred_relay;
-            let preferred_relay_latency_ms: Option<u64> = preferred.as_ref().and_then(|url| {
+            let preferred_relay_latency_ms: Option<JsUint> = preferred.as_ref().and_then(|url| {
                 let latencies = report
                     .relay_latency
                     .iter()
                     .filter(|(_, relay, _)| *relay == url)
                     .map(|(_, _, latency)| latency);
-                latencies.min().map(clock::millis_saturating)
+                latencies
+                    .min()
+                    .map(|latency| JsUint::saturating(clock::millis_saturating(latency)))
             });
             let preferred_relay = preferred.map(|url| url.to_string());
             NetworkCapability {

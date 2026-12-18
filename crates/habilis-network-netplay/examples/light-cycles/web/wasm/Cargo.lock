@@ -1445,6 +1445,7 @@ dependencies = [
 name = "habilis-network-util"
 version = "0.8.6"
 dependencies = [
+ "serde",
  "tokio",
  "tracing",
  "vergen-gitcl",

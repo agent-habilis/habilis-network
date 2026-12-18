@@ -2,6 +2,8 @@ use super::Reach;
 
 use serde::Serialize;
 
+use crate::util::js_number::JsUint;
+
 use crate::protocol::{AuthorKey, Nickname};
 
 use crate::transport;
@@ -39,7 +41,7 @@ pub struct RosterEntry {
     /// identity), and `key` is the key of one run.
     pub member: Option<AuthorKey>,
     /// Seconds since the member was last heard from.
-    pub last_seen_secs_ago: Option<u64>,
+    pub last_seen_secs_ago: Option<JsUint>,
     /// Whether the member has been silent past the alive timeout.
     pub quiet: bool,
     /// How the member is reached.

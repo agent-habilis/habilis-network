@@ -25,6 +25,8 @@
 
 mod disk_origin;
 mod disk_store;
+#[cfg(test)]
+mod wire_vectors;
 
 pub use disk_origin::{DiskOrigin, max_read_window};
 pub use disk_store::DiskStore;

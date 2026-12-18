@@ -27,7 +27,7 @@ use super::acknowledgement::Acknowledgement;
 use super::admission::SignalAdmission;
 use super::payload_path::{self, PROBE_DEADLINE, PathGate};
 use super::webrtc::close_code::{IDLE, UNICAST_RELAY_REFUSED};
-use super::{LOG_TARGET, PayloadPath};
+use super::{LOG_TARGET, PayloadPath, frame_length};
 
 use n0_future::time as n0future_time;
 /// Per-frame read cap: one wire message plus gossip's envelope headroom (the
@@ -148,7 +148,7 @@ async fn receive<Place>(
 ) -> Option<(Vec<u8>, Place)> {
     let mut prefix = [0u8; 4];
     recv.read_exact(&mut prefix).await.ok()?;
-    let length = usize::try_from(u32::from_be_bytes(prefix)).unwrap_or(usize::MAX);
+    let length = frame_length::decode(prefix);
     if length > MAX_UNICAST_FRAME {
         tracing::debug!(target: LOG_TARGET, length, "unicast frame too long; refused");
         acknowledgement.refuse();

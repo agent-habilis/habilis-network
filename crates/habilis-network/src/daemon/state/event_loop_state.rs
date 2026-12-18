@@ -46,6 +46,7 @@ use crate::util::bounded_queue::BoundedQueue;
 use crate::util::clock::Instant;
 use crate::util::cooldown::Cooldown;
 use crate::util::jitter::{self, JitterFraction, Spread};
+use crate::util::js_number::JsUint;
 use habilis_network_chunks::{Root, chunk_count};
 use habilis_network_doc::{ChunkPointer, SliceError, SliceIngest, SliceLimits, SliceStore};
 use habilis_network_protocol::ContentHash;
@@ -1343,7 +1344,8 @@ impl EventLoopState {
                     member: member_of(key, nick),
                     // Active peers: when they were really heard. A stall forgiveness moves
                     // `last_seen`, not `heard`.
-                    last_seen_secs_ago: heard_at(key).map(secs_since),
+                    last_seen_secs_ago: heard_at(key)
+                        .map(|heard| JsUint::saturating(secs_since(heard))),
                     quiet: false,
                     reach: self.reach_of(key),
                     transport: lane(key),
@@ -1360,7 +1362,7 @@ impl EventLoopState {
                     // peer has no live link, so it is always `Gossip`.
                     last_seen_secs_ago: self
                         .quiet_silence(key, now)
-                        .map(|silence| silence.as_secs()),
+                        .map(|silence| JsUint::saturating(silence.as_secs())),
                     quiet: true,
                     reach: Reach::Gossip,
                     transport: lane(key),
@@ -1368,12 +1370,12 @@ impl EventLoopState {
             }))
             .collect();
         // Most-recently-seen first; unknown recency (no heartbeat yet) sorts last.
-        peers.sort_by_key(|entry| entry.last_seen_secs_ago.unwrap_or(u64::MAX));
+        peers.sort_by_key(|entry| entry.last_seen_secs_ago.map_or(u64::MAX, JsUint::get));
         let own: Option<&Identity> = self.member_identity.as_deref();
         let own_member: Option<AuthorKey> = own.map(Identity::author_key);
         RosterSnapshot {
             peers,
-            count: self.member_count(),
+            count: JsUint::saturating_usize(self.member_count()),
             own_member,
             live: self.live_nicknames().cloned().collect(),
         }
@@ -3151,7 +3153,7 @@ impl EventLoopState {
             &self.identity.author_key(),
             nickname.as_ref(),
             mesh.as_ref(),
-            run,
+            JsUint::saturating(run),
         ))
     }
 
@@ -3438,7 +3440,7 @@ impl EventLoopState {
             .proofs
             .proof_for(&key, own)
             .filter(|proof| proof.identity == ours)
-            .map(|proof| proof.run);
+            .map(|proof| proof.run.get());
         if let OwnRunGate::Superseded(run) =
             own_run_gate(self.run, self.newest_own_run_seen, proved)
         {
@@ -3456,7 +3458,7 @@ impl EventLoopState {
             .proofs
             .proof_for_admission(key, own)
             .filter(|proof| Some(proof.identity) == ours)
-            .map(|proof| proof.run);
+            .map(|proof| proof.run.get());
         own_run_gate(self.run, self.newest_own_run_seen, proved_run) != OwnRunGate::Refuse
     }
 

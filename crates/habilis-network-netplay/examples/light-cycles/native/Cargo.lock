@@ -1510,6 +1510,7 @@ dependencies = [
  "noq-udp",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -1611,6 +1612,7 @@ version = "0.8.6"
 dependencies = [
  "libc",
  "rustix 1.1.6",
+ "serde",
  "tokio",
  "tracing",
  "vergen-gitcl",

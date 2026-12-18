@@ -4,7 +4,7 @@ use crate::{CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkError, ChunkHash, Root};
 use std::ops;
 /// Domain separator for a root, so a root can never collide with the hash of a
 /// chunk that happens to hold the same bytes.
-const ROOT_CONTEXT: &[u8] = b"habilis-network-chunks/root/v1";
+pub(crate) const ROOT_CONTEXT: &[u8] = b"habilis-network-chunks/root/v1";
 
 /// How many chunks a file of `size` bytes occupies.
 ///

@@ -1,0 +1,1 @@
+{"lookup":["mdns","dht","relay"],"transport":["udp","webrtc","relay"],"relayUrls":["https://relay.example.org"]}
