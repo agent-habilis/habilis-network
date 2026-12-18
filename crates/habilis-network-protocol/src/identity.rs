@@ -475,6 +475,9 @@ fn hex_nibble(byte: u8) -> Result<u8> {
 mod proofs;
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     /// A proof goes to the wire text and back, and bad text is refused.
     #[test]
@@ -573,23 +576,6 @@ mod tests {
             !super::verify_proof(&proof, &session, "a", "b\0c"),
             "the proof of one claim verified for another claim with the same bytes"
         );
-    }
-
-    /// The bytes that a proof signs are pinned: a change of this literal is a change of the wire format
-    /// (the proof of a `joined` frame), and it must be a decision named in the changelog.
-    #[test]
-    fn the_bytes_of_a_proof_are_pinned() {
-        let session = AuthorKey::from([7u8; 32]);
-        let bytes = super::proof_bytes(&session, "alice", "mesh", 3);
-        let hex = super::to_hex(&bytes);
-        let expected = concat!(
-            "686162696c69732d6d6573682f6964656e746974792d70726f6f662f7632", // the label, v2
-            "0707070707070707070707070707070707070707070707070707070707070707", // the session key
-            "00000005616c696365", // the length of the nickname, then `alice`
-            "000000046d657368",   // the length of the mesh, then `mesh`
-            "0000000000000003",   // the run
-        );
-        assert_eq!(hex, expected, "the signed bytes of a proof changed");
     }
 
     /// The identity key is the one a restarted member keeps: its seed round-trips, so the
