@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::iter::Enumerate;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::{fs, future, process, slice};
 
 use crate::bind::Bind;
@@ -142,6 +142,10 @@ pub struct DiskStore {
     flushed: Mutex<u64>,
     /// The chunks taken while a reclamation pass was open.
     ledger: PassLedger,
+    /// A put writes a chunk under its read side, and the sweep checks and deletes a chunk under its write side. A put that
+    /// noted its chunk and has not written it yet either wrote before the check (the check sees the note) or writes after
+    /// the delete, so a rewrite of a chunk on disk that no root marks is never deleted after the put returned.
+    chunk_gate: RwLock<()>,
 }
 
 impl DiskStore {
@@ -170,6 +174,7 @@ impl DiskStore {
             binds: Mutex::new(BindTable { binds, version: 0 }),
             flushed: Mutex::new(0),
             ledger: PassLedger::default(),
+            chunk_gate: RwLock::new(()),
         })
     }
 
@@ -281,6 +286,10 @@ impl DiskStore {
                 "these bytes address {actual}, not {hash}"
             )));
         }
+        let _gate = self
+            .chunk_gate
+            .read()
+            .map_err(|_| ChunkError::Poisoned("chunk"))?;
         write_atomic(&self.chunk_path(hash), bytes)
     }
 
@@ -324,17 +333,31 @@ impl DiskStore {
         Ok(())
     }
 
-    fn sweep_except_now(&self, live: &Live) -> u64 {
+    fn sweep_except_now(&self, live: &Live) -> Result<u64, ChunkError> {
         let mut dropped = 0u64;
         for hash in self.stored_chunks() {
-            if live.contains(&hash) {
-                continue;
-            }
-            if fs::remove_file(self.chunk_path(hash)).is_ok() {
+            if self.delete_unless_kept(hash, || live.contains(&hash))? {
                 dropped += 1;
             }
         }
-        dropped
+        Ok(dropped)
+    }
+
+    /// Delete the chunk `hash` unless `kept` says that the sweep keeps it. The check and the delete are one step against a put
+    /// (see `chunk_gate`). Returns whether the chunk was deleted.
+    fn delete_unless_kept(
+        &self,
+        hash: ChunkHash,
+        kept: impl FnOnce() -> bool,
+    ) -> Result<bool, ChunkError> {
+        let _gate = self
+            .chunk_gate
+            .write()
+            .map_err(|_| ChunkError::Poisoned("chunk"))?;
+        if kept() {
+            return Ok(false);
+        }
+        Ok(fs::remove_file(self.chunk_path(hash)).is_ok())
     }
 
     fn clear_now(&self, hashes: &[ChunkHash]) {
@@ -394,7 +417,7 @@ impl ChunkStore for DiskStore {
     }
 
     fn sweep_except(&self, live: &Live) -> impl Future<Output = Result<u64, ChunkError>> {
-        future::ready(Ok(self.sweep_except_now(live)))
+        future::ready(self.sweep_except_now(live))
     }
 
     fn clear(&self, hashes: &[ChunkHash]) -> impl Future<Output = Result<(), ChunkError>> {
@@ -405,12 +428,15 @@ impl ChunkStore for DiskStore {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
     use std::{env, fs, process, thread};
 
     use super::{DiskStore, load_binds};
-    use crate::{FileId, Root, chunk_hash};
+    use crate::{ChunkSource, ChunkStore, FileId, Root, chunk_hash};
 
     /// A directory of its own for one test.
     fn scratch(tag: &str) -> PathBuf {
@@ -432,6 +458,54 @@ mod tests {
             bytes.push(byte.wrapping_mul(seed | 1));
         }
         bytes
+    }
+
+    /// Run one body whose futures are all ready: the disk store does its work when the call is made.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = Box::pin(future);
+        let mut context = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("a disk store future parked"),
+        }
+    }
+
+    /// A put that rewrites a chunk that is on disk and in no marked root, while the sweep stands between its check and its
+    /// delete, must not lose the chunk: the put noted it and returned, so the sweep may not delete it. Without the gate the put
+    /// renames the chunk in at that moment and the delete removes the new file. The check here runs the put on another thread
+    /// and gives it time: with the gate it waits for the delete and writes after it.
+    #[test]
+    fn a_chunk_rewritten_between_the_check_and_the_delete_of_the_sweep_is_still_there() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = scratch("rewrite-race");
+        let store = DiskStore::open(&dir).expect("a store opens");
+        let bytes = chunk(9);
+        let hash = chunk_hash(&bytes);
+        block_on(store.put_chunk(hash, &bytes)).expect("the chunk is on disk before the pass");
+        let pass = store.start_marking();
+
+        let returned = thread::scope(|scope| {
+            let mut writer = None;
+            let deleted: bool = store
+                .delete_unless_kept(hash, || {
+                    writer = Some(scope.spawn(|| block_on(store.put(hash, &bytes)).is_ok()));
+                    // The check says the chunk is garbage: no pass noted it yet. The put gets time to note and write.
+                    thread::sleep(Duration::from_millis(300));
+                    false
+                })
+                .expect("the step");
+            assert!(deleted, "the check let the delete go on");
+            let writer = writer.expect("the writer ran");
+            writer.join().expect("the writer finished")
+        });
+
+        assert!(returned, "the put returned an error");
+        assert!(
+            block_on(store.has(hash)).expect("has"),
+            "a chunk whose put returned after the check was deleted by the sweep"
+        );
+        drop(pass);
+        fs::remove_dir_all(&dir).expect("the scratch directory goes");
     }
 
     /// A write that a crash interrupted leaves its temp file. Nothing else names it, so the store removes it when it opens, and
