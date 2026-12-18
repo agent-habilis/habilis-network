@@ -82,7 +82,6 @@ where
         match self.per_endpoint.get_mut(&slot) {
             Some(spent) if *spent >= limits.per_slot => return false,
             Some(spent) => *spent += 1,
-            None if limits.per_slot == 0 => return false,
             None => {
                 self.per_endpoint.insert(slot, 1);
             }
