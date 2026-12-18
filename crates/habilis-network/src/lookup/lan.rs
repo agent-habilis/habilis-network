@@ -124,7 +124,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // companion crates and need the bound endpoint's id.
         let (mode, followed) = super::relay::peer_relay_mode(&lookups.relay_lookup);
         homing = followed;
-        Endpoint::builder(presets::Minimal).relay_mode(mode)
+        super::relay::with_identity(Endpoint::builder(presets::Minimal)).relay_mode(mode)
     };
 
     #[cfg(all(feature = "host", feature = "iroh-test-utils"))]

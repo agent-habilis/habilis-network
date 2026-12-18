@@ -35,6 +35,7 @@ use iroh::endpoint::{RelayStatus, presets};
 use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
+pub(crate) use client_identity::with_identity;
 pub use client_identity::{ClientIdentity, set_client_identity};
 pub use default_rung::DefaultRung;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
@@ -175,16 +176,14 @@ pub fn relay_ladder(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
 /// not name takes the rule of its scheme. An `https://` rung asks for QUIC address discovery on
 /// the default port. An `http://` rung has no TLS, and QUIC needs TLS, so it asks for none.
 fn rung_config(url: &RelayUrl) -> RelayConfig {
-    let known: Option<&RelayConfig> = RENDEZVOUS_RELAY_LADDER_CONFIGS
+    if let Some(config) = RENDEZVOUS_RELAY_LADDER_CONFIGS
         .iter()
-        .find(|config| config.url == *url);
-    let config = if let Some(config) = known {
-        config.clone()
-    } else {
-        let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
-        config_with_qad(url.clone(), qad_port)
-    };
-    client_identity::identified(config)
+        .find(|config| config.url == *url)
+    {
+        return config.clone();
+    }
+    let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
+    config_with_qad(url.clone(), qad_port)
 }
 
 /// The relay config of `url`, with QUIC address discovery on `qad_port`, or none. The QUIC config

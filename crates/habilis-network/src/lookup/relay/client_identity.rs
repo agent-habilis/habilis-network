@@ -2,7 +2,8 @@
 
 use std::sync::OnceLock;
 
-use iroh::{RelayConfig, RelayUrl};
+use iroh::RelayUrl;
+use iroh::endpoint::Builder;
 pub use iroh_relay::ClientIdentity;
 
 /// The domain of the relays that carry our identity. A host matches when it is this domain or a
@@ -37,12 +38,17 @@ pub fn set_client_identity(identity: ClientIdentity) {
     }
 }
 
-/// `config` with the identity of the process, when the identity is set and the relay is ours.
-pub(super) fn identified(config: RelayConfig) -> RelayConfig {
-    match identity() {
-        Some(identity) if is_our_relay(&config.url) => config.with_client_identity(identity),
-        Some(_) | None => config,
-    }
+/// The identity of the process for a dial to `url`: the one the app set, when `url` is one of our
+/// relays, else none.
+fn identity_for(url: &RelayUrl) -> Option<ClientIdentity> {
+    identity().filter(|_| is_our_relay(url))
+}
+
+/// `builder` that sends the identity of the process to each relay of ours it connects to, mapped
+/// or not. A dial to a relay that the address of a peer names but the relay map does not hold goes
+/// through the same rule as a relay of the map.
+pub(crate) fn with_identity(builder: Builder) -> Builder {
+    builder.relay_client_identity_fn(identity_for)
 }
 
 /// Whether the host of `url` is `agent-habilis.com` or one of its subdomains. A trailing dot and
@@ -133,18 +139,17 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use n0_future::task;
     use tokio::time;
 
     use iroh::endpoint::{Builder, presets};
-    use iroh::{Endpoint, RelayUrl};
+    use iroh::{Endpoint, EndpointAddr, RelayUrl};
     use iroh_relay::server::{
         Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig,
     };
 
     use super::{ClientIdentity, test_override};
-    use crate::lookup::relay::{
-        RENDEZVOUS_RELAY_LADDER_URLS, move_relay_in_place, one_rung_mode, rung_config,
-    };
+    use crate::lookup::relay::{RENDEZVOUS_RELAY_LADDER_URLS, move_relay_in_place, one_rung_mode};
 
     fn identity() -> ClientIdentity {
         ClientIdentity::new("agent-gossip", "0.21.0").expect("a valid identity")
@@ -187,13 +192,12 @@ mod tests {
 
     /// **The identity goes to our relays and to no other, and only once it is set.**
     #[test]
-    fn a_relay_config_carries_the_identity_only_for_our_relays() {
-        let identity_of = |url: &RelayUrl| rung_config(url).client_identity;
+    fn the_identity_is_for_our_relays_only_and_only_once_it_is_set() {
         {
             let _unset = test_override::set(None);
-            for rung in &*RENDEZVOUS_RELAY_LADDER_URLS {
+            for rung in RENDEZVOUS_RELAY_LADDER_URLS.iter() {
                 assert_eq!(
-                    identity_of(rung),
+                    super::identity_for(rung),
                     None,
                     "{rung} gets none while it is unset"
                 );
@@ -203,15 +207,15 @@ mod tests {
         let rungs = RENDEZVOUS_RELAY_LADDER_URLS.iter();
         for (index, rung) in rungs.enumerate() {
             let expected = (index < 3).then(identity);
-            assert_eq!(identity_of(rung), expected, "rung {index}: {rung}");
+            assert_eq!(super::identity_for(rung), expected, "rung {index}: {rung}");
         }
         assert_eq!(
-            identity_of(&url("https://example.com/")),
+            super::identity_for(&url("https://example.com/")),
             None,
             "a custom relay of another domain gets none"
         );
         assert_eq!(
-            identity_of(&url("https://custom.agent-habilis.com/")),
+            super::identity_for(&url("https://custom.agent-habilis.com/")),
             Some(identity()),
             "a custom relay under our domain gets it"
         );
@@ -273,11 +277,11 @@ mod tests {
         ::habilis_network_test_tracing::run(guard, async {
             let (first, _first_server, first_recorder) = recording_relay().await;
             let (second, _second_server, second_recorder) = recording_relay().await;
-            let one_builder: Builder =
-                Endpoint::builder(presets::Minimal).relay_mode(one_rung_mode(Some(&first)));
+            let one_builder: Builder = super::with_identity(Endpoint::builder(presets::Minimal))
+                .relay_mode(one_rung_mode(Some(&first)));
             let one = online(one_builder).await;
-            let other_builder: Builder =
-                Endpoint::builder(presets::Minimal).relay_mode(one_rung_mode(Some(&first)));
+            let other_builder: Builder = super::with_identity(Endpoint::builder(presets::Minimal))
+                .relay_mode(one_rung_mode(Some(&first)));
             let other = online(other_builder).await;
             move_relay_in_place(&one, &first, &second).await;
             time::timeout(Duration::from_secs(15), async {
@@ -310,8 +314,8 @@ mod tests {
         let _unset = test_override::set(None);
         ::habilis_network_test_tracing::run(guard, async {
             let (relay, _server, recorder) = recording_relay().await;
-            let builder: Builder =
-                Endpoint::builder(presets::Minimal).relay_mode(one_rung_mode(Some(&relay)));
+            let builder: Builder = super::with_identity(Endpoint::builder(presets::Minimal))
+                .relay_mode(one_rung_mode(Some(&relay)));
             let endpoint = online(builder).await;
             let agents = recorder.agents();
             assert!(!agents.is_empty(), "the relay saw a connect");
@@ -325,6 +329,74 @@ mod tests {
                 "no connect carries the identity: {agents:?}"
             );
             endpoint.close().await;
+        });
+    }
+
+    /// What the relay of a peer sees when a dialer that does not hold that relay in its map dials a
+    /// peer homed there. The dialer is homed on a second relay.
+    async fn agents_seen_on_the_relay_of_an_unmapped_dial() -> Vec<Option<String>> {
+        const ALPN: &[u8] = b"habilis-network/test-identity-dial";
+        let (relay_a, _server_a, recorder_a) = recording_relay().await;
+        let (relay_b, _server_b, _recorder_b) = recording_relay().await;
+        let producer_builder: Builder = Endpoint::builder(presets::Minimal)
+            .relay_mode(one_rung_mode(Some(&relay_a)))
+            .alpns(vec![ALPN.to_vec()]);
+        let producer = online(producer_builder).await;
+        let consumer_builder: Builder = super::with_identity(Endpoint::builder(presets::Minimal))
+            .relay_mode(one_rung_mode(Some(&relay_b)));
+        let consumer = online(consumer_builder).await;
+        let accepting = producer.clone();
+        let accept = task::spawn(async move {
+            if let Some(incoming) = accepting.accept().await
+                && let Ok(connection) = incoming.await
+            {
+                connection.closed().await;
+            }
+        });
+        let before = recorder_a.agents().len();
+        let address = EndpointAddr::new(producer.id()).with_relay_url(relay_a);
+        let dialed = time::timeout(Duration::from_secs(15), consumer.connect(address, ALPN)).await;
+        assert!(
+            matches!(dialed, Ok(Ok(_))),
+            "the dial across 2 relays failed: {dialed:?}"
+        );
+        consumer.close().await;
+        producer.close().await;
+        accept.abort();
+        recorder_a.agents().split_off(before)
+    }
+
+    /// **A dial to a relay of ours that is not in the map of the dialer carries the identity.**
+    #[test]
+    fn a_dial_to_an_unmapped_relay_of_ours_carries_the_identity() {
+        let guard = ::habilis_network_test_tracing::init();
+        let _set = test_override::set(Some(identity()));
+        ::habilis_network_test_tracing::run(guard, async {
+            let agents = agents_seen_on_the_relay_of_an_unmapped_dial().await;
+            let expected = Some("agent-gossip/0.21.0".to_owned());
+            assert!(
+                agents.contains(&expected),
+                "the relay of the peer saw the identity of the dialer: {agents:?}"
+            );
+        });
+    }
+
+    /// **With no identity set, a dial to an unmapped relay carries none.**
+    #[test]
+    fn a_dial_to_an_unmapped_relay_carries_no_identity_when_none_is_set() {
+        let guard = ::habilis_network_test_tracing::init();
+        let _unset = test_override::set(None);
+        ::habilis_network_test_tracing::run(guard, async {
+            let agents = agents_seen_on_the_relay_of_an_unmapped_dial().await;
+            let carries_identity = |agent: &Option<String>| {
+                agent
+                    .as_deref()
+                    .is_some_and(|agent| agent.starts_with("agent-gossip/"))
+            };
+            assert!(
+                !agents.iter().any(carries_identity),
+                "no connect carries the identity: {agents:?}"
+            );
         });
     }
 }
