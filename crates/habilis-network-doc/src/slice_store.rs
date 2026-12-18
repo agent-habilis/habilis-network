@@ -408,6 +408,8 @@ pub struct LocalDraft {
     body: MessageBody,
     /// The whole value of a draft that names a chunked value, which the commit keeps with the slice.
     resolved: Option<Value>,
+    /// Whether the draft took a token, which a commit that fails gives back: a leave takes none.
+    paid: bool,
 }
 
 impl LocalDraft {
@@ -908,6 +910,7 @@ impl SliceStore {
             version,
             body,
             resolved: Some(Value::Object(value)),
+            paid: true,
         })
     }
 
@@ -974,9 +977,9 @@ impl SliceStore {
         frame: &Verified,
         now: Instant,
     ) -> Result<(), SliceError> {
-        let key = draft.key;
+        let (key, paid) = (draft.key, draft.paid);
         let result = self.commit_draft(draft, frame, now);
-        if result.is_err() {
+        if paid && result.is_err() {
             // The draft paid a token for a write that did not happen.
             self.refund_token(&key);
         }
@@ -996,6 +999,7 @@ impl SliceStore {
             version,
             body,
             resolved,
+            paid: _,
         } = draft;
         if channel != self.channel || frame.key() != key || frame.body.as_str() != body.as_str() {
             return Err(SliceError::DraftMismatch);
@@ -1288,6 +1292,7 @@ impl SliceStore {
             version,
             body,
             resolved: None,
+            paid: spend,
         })
     }
 
@@ -4196,6 +4201,47 @@ mod tests {
         assert!(
             store.prepare_local(&key(1), Map::new(), now).is_ok(),
             "a refused commit must refund the only token"
+        );
+    }
+
+    /// The token that a commit gives back is the one that its draft took: a leave draft takes none, so a leave that fails to commit
+    /// adds nothing, and the author cannot gain a write by failing leaves.
+    #[test]
+    fn a_failed_leave_commit_gives_back_no_token() {
+        let limits = SliceLimits::new(3072, Duration::from_secs(3600), 256, 3);
+        let mut store = SliceStore::new(Channel::Meta, limits, 0);
+        let now = Instant::now();
+        let first = store
+            .prepare_local(&key(1), Map::new(), now)
+            .expect("the first write takes a token");
+        let first_frame = frame_of(&first, key(1));
+        store
+            .commit_local(first, &first_frame, now)
+            .expect("it commits");
+        let leave = store
+            .prepare_leave(&key(1), now)
+            .expect("a leave takes no token");
+        let second = store
+            .prepare_local(&key(1), object(json!({"a": 1})), now)
+            .expect("the second write takes a token");
+        let signed = frame_of(&second, key(1));
+        store
+            .commit_local(second, &signed, now)
+            .expect("it commits");
+        let leave_frame = frame_of(&leave, key(1));
+        assert_eq!(
+            store.commit_local(leave, &leave_frame, now),
+            Err(SliceError::StaleDraft),
+            "the slice moved on, so the leave is stale"
+        );
+
+        let mut writes = 0;
+        while store.prepare_local(&key(1), Map::new(), now).is_ok() {
+            writes += 1;
+        }
+        assert_eq!(
+            writes, 1,
+            "two writes took two of three tokens, so one is left, whatever the leave did"
         );
     }
 
