@@ -13,6 +13,9 @@ pub mod bijection;
 pub mod clock;
 pub mod consts;
 pub mod cooldown;
+/// The walks that keep the files of a live run fresh from a cleaner of old temp files.
+#[cfg(all(unix, feature = "host"))]
+pub mod folder_walk;
 pub mod jitter;
 #[cfg(feature = "async-io")]
 pub mod line_read;

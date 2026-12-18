@@ -6,10 +6,9 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::SystemTime;
 use std::{fmt, process};
 
-use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, futimens, utimensat};
 use rustix::io::Errno;
 use zeroize::Zeroizing;
 
@@ -17,11 +16,7 @@ use super::daemon_lock::DaemonLock;
 use super::kept_socket::KeptSocket;
 use super::key_lock::KeyLock;
 use super::setup::{self, LockTry};
-use crate::util::clock::Instant;
-
-/// How often a refresh walks the folders whose files a peer fetches. A walk touches each file of the folders, up to
-/// some 16 thousand, and the cleaner takes a file only after 3 days, so once an hour is enough.
-pub(crate) const FOLDER_WALK_EVERY: Duration = Duration::from_hours(1);
+use crate::util::folder_walk::{self, FolderWalk};
 
 /// The files that a live run keeps fresh on each state refresh, and makes again when they are gone. A cleaner of the
 /// temp folder deletes a file whose times are all old: the macOS `tmp_cleaner` takes a regular file whose access,
@@ -42,8 +37,8 @@ pub(crate) struct KeepFresh {
     /// The chunk folder, whose chunks of a held value a peer fetches. A folder in it that is empty can go, because a
     /// write makes its folder again. The blob server keeps its own spool fresh.
     chunk_folder: Option<PathBuf>,
-    /// When a refresh walked the chunk folder last. `None` before the first walk.
-    last_walk: Option<Instant>,
+    /// When a walk of the chunk folder is due.
+    walk: FolderWalk,
     /// The control socket, when the run bound one.
     socket: Option<KeptSocket>,
     /// Whether the bind of the control socket again fails.
@@ -129,7 +124,7 @@ impl KeepFresh {
             daemon_lock_streak: Streak::Clear,
             member,
             chunk_folder,
-            last_walk: None,
+            walk: FolderWalk::default(),
             socket: None,
             socket_streak: Streak::Clear,
         }
@@ -141,8 +136,9 @@ impl KeepFresh {
     }
 
     /// Makes each lock file and each file of the member key again when it is gone, then sets the access time of each
-    /// file to now, and of each file in the chunk folder when the last walk is [`FOLDER_WALK_EVERY`] old.
-    pub(crate) fn refresh(&mut self, now: Instant) {
+    /// file to now. Gives the chunk folder when its walk is due at the wall time `now`: a walk reads up to some 16
+    /// thousand files, so the caller runs it off the runtime.
+    pub(crate) fn refresh(&mut self, now: SystemTime) -> Option<PathBuf> {
         self.restore_daemon_lock();
         if let Some(member) = self.member.as_mut() {
             member.restore();
@@ -151,20 +147,13 @@ impl KeepFresh {
             self.restore_socket();
         }
         if let Some(lock) = self.daemon_lock.as_ref() {
-            note_failure(None, futimens(lock.file(), &ACCESS_NOW));
+            note_failure(None, folder_walk::touch_file(lock.file()));
         }
         if let Some(member) = self.member.as_ref() {
             member.touch();
         }
-        let walk_due = self
-            .last_walk
-            .is_none_or(|last| now.saturating_duration_since(last) >= FOLDER_WALK_EVERY);
-        if walk_due {
-            if let Some(folder) = &self.chunk_folder {
-                touch_files_under(folder);
-            }
-            self.last_walk = Some(now);
-        }
+        let folder: &Path = self.chunk_folder.as_deref()?;
+        self.walk.due(now).then(|| folder.to_path_buf())
     }
 
     /// Whether another daemon holds the lock file at the path of the lock of this daemon. That daemon bound the
@@ -251,10 +240,10 @@ impl MemberFiles {
 
     fn touch(&self) {
         if let Some(kept) = self.key_lock.as_ref() {
-            note_failure(None, futimens(kept.lock.file(), &ACCESS_NOW));
+            note_failure(None, folder_walk::touch_file(kept.lock.file()));
         }
         for path in [&self.key.path, &self.run.path, &self.run_lock] {
-            touch_access(path);
+            note_failure(Some(path), folder_walk::touch_path(path));
         }
     }
 
@@ -406,46 +395,6 @@ fn moved_away(file: &File, path: &Path) -> bool {
     }
 }
 
-/// The access time now, and the modification time as it is: the wait for the run lock reads the modification
-/// time of the run counter as the sign that another start made progress, so a refresh must not move it. A change
-/// of the access time moves the change time too, so the cleaner sees one new time of the three.
-const ACCESS_NOW: Timestamps = Timestamps {
-    last_access: Timespec {
-        tv_sec: 0,
-        tv_nsec: UTIME_NOW,
-    },
-    last_modification: Timespec {
-        tv_sec: 0,
-        tv_nsec: UTIME_OMIT,
-    },
-};
-
-/// Sets the access time of the file at `path`, or of a link there, never of what the link points to.
-fn touch_access(path: &Path) {
-    note_failure(
-        Some(path),
-        utimensat(CWD, path, &ACCESS_NOW, AtFlags::SYMLINK_NOFOLLOW),
-    );
-}
-
-/// Sets the access time of each regular file under `folder`, and goes into no link.
-pub(crate) fn touch_files_under(folder: &Path) {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return;
-    };
-    let readable = entries.flatten();
-    for entry in readable {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            touch_files_under(&entry.path());
-        } else if kind.is_file() {
-            touch_access(&entry.path());
-        }
-    }
-}
-
 /// A file that is gone is no fault: the next start, or the restore of the run, makes it again. Another failure
 /// goes to the log, and the next refresh tries again.
 fn note_failure(path: Option<&Path>, result: Result<(), Errno>) {
@@ -473,7 +422,7 @@ mod tests {
     use crate::daemon::key_lock::KeyLock;
     use crate::daemon::{registry, setup};
     use crate::protocol::{MeshId, Nickname};
-    use crate::util::clock::Instant;
+    use crate::util::folder_walk;
 
     /// Older than the 3 days after which the cleaner deletes a file.
     const OLD: Duration = Duration::from_hours(96);
@@ -626,7 +575,11 @@ mod tests {
         }
         let modified: Vec<SystemTime> = kept.iter().map(|path| modified_of(path)).collect();
 
-        fresh.refresh(Instant::now());
+        // The caller walks the folder that the refresh gives, as the state tick does.
+        let walked: PathBuf = fresh
+            .refresh(SystemTime::now())
+            .expect("the first refresh gives the chunk folder to walk");
+        folder_walk::touch_files_under(&walked);
 
         let with_times = kept.iter().zip(modified);
         for (path, before) in with_times {
@@ -655,7 +608,7 @@ mod tests {
         let chunks = dir.path().join("nick.chunks");
         let mut fresh = KeepFresh::new(None, None, Some(&state), Some(chunks));
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         let entries = fs::read_dir(dir.path()).expect("the folder");
         let left: Vec<PathBuf> = entries
@@ -680,7 +633,7 @@ mod tests {
         backdate(&target);
         let mut fresh = KeepFresh::new(None, None, Some(&state), Some(chunks));
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         let accessed = times_of(&target).accessed().expect("an access time");
         assert!(
@@ -701,13 +654,17 @@ mod tests {
         fs::create_dir_all(chunk.parent().expect("a shard")).expect("a shard folder");
         fs::write(&key, b"x").expect("a member key");
         fs::write(&chunk, b"x").expect("a chunk");
-        let mut fresh = KeepFresh::new(None, None, Some(&state), Some(chunks));
-        let start = Instant::now();
-        fresh.refresh(start);
+        let mut fresh = KeepFresh::new(None, None, Some(&state), Some(chunks.clone()));
+        let start = SystemTime::now();
+        assert_eq!(
+            fresh.refresh(start),
+            Some(chunks),
+            "the first refresh did not give the chunk folder to walk"
+        );
         backdate(&key);
         backdate(&chunk);
 
-        fresh.refresh(start + Duration::from_mins(59));
+        let early = fresh.refresh(start + Duration::from_mins(59));
 
         let key_age = age(times_of(&key).accessed().expect("an access time"));
         let chunk_age = age(times_of(&chunk).accessed().expect("an access time"));
@@ -717,10 +674,16 @@ mod tests {
         );
         assert!(
             chunk_age > Duration::from_hours(72),
-            "a walk 59 min after the last one touched the chunk folder: up to 16k files each 10 s"
+            "a refresh touched the chunk folder: up to 16k files on the runtime"
+        );
+        assert_eq!(
+            early, None,
+            "a walk 59 min after the last one: up to 16k files each 10 s"
         );
 
-        fresh.refresh(start + Duration::from_hours(1));
+        let due = fresh.refresh(start + Duration::from_hours(1));
+        let walked: &Path = due.as_deref().expect("the walk an hour after the last one");
+        folder_walk::touch_files_under(walked);
 
         let walked_age = age(times_of(&chunk).accessed().expect("an access time"));
         assert!(
@@ -738,7 +701,7 @@ mod tests {
         let mut fresh = KeepFresh::new(Some(lock), None, None, None);
         fs::remove_file(&path).expect("the cleaner deletes the lock file");
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         assert_eq!(
             pid_in_record(&path),
@@ -762,7 +725,7 @@ mod tests {
         fs::write(&path, b"a line of a start that was refused\n")
             .expect("a file that nobody holds");
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         assert_eq!(
             pid_in_record(&path),
@@ -797,7 +760,7 @@ mod tests {
         let twin_record = record_of(twin_process.id(), &state);
         fs::write(&path, &twin_record).expect("the twin writes its record");
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         assert_eq!(
             fresh.standing,
@@ -813,7 +776,7 @@ mod tests {
         drop(twin);
         drop(twin_process.kill());
         drop(twin_process.wait());
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         assert_eq!(
             pid_in_record(&path),
@@ -836,7 +799,7 @@ mod tests {
         let holder = locked_file(&path);
         fs::write(&path, b"no record of a daemon\n").expect("a line that is no record");
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         drop(holder);
         assert_eq!(
@@ -861,9 +824,9 @@ mod tests {
         fs::write(&key, b"a file that others can read").expect("a file at the path");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("a mode for others");
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
         fs::remove_file(&key).expect("the cleaner deletes the file");
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         assert_eq!(
             fs::read(&key).ok(),
@@ -897,7 +860,7 @@ mod tests {
         fs::create_dir(&key_lock).expect("a folder where the lock file was");
         fs::remove_file(&key).expect("the cleaner deletes the key");
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         assert!(
             !key.exists(),
@@ -930,7 +893,7 @@ mod tests {
             fresh.keep_socket(Some(socket));
             fs::remove_file(&path).expect("the cleaner deletes the socket file");
 
-            fresh.refresh(Instant::now());
+            fresh.refresh(SystemTime::now());
 
             let answers = ipc::daemon_answers(dir.path(), &mesh, &author).await;
             drop(fresh);
@@ -970,7 +933,7 @@ mod tests {
             fs::remove_file(path).expect("the cleaner deletes the file");
         }
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         assert_eq!(
             fs::read(&key).ok(),
@@ -1015,9 +978,9 @@ mod tests {
         fs::remove_file(&key).expect("the key file goes");
         private_file(&key, b"the key that the owner wrote");
 
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
         fs::remove_file(&key).expect("the cleaner deletes the key file");
-        fresh.refresh(Instant::now());
+        fresh.refresh(SystemTime::now());
 
         assert_eq!(
             fs::read(&key).ok(),

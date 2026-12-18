@@ -5,6 +5,8 @@
 
 use crate::daemon::state::{CollectionSizes, Latch};
 use std::time::Duration;
+#[cfg(feature = "host")]
+use std::time::SystemTime;
 
 use iroh::Endpoint;
 use iroh_gossip::net::Gossip;
@@ -15,7 +17,11 @@ use super::state::{
 };
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::util::clock::{Instant, millis_saturating};
+#[cfg(feature = "host")]
+use crate::util::folder_walk;
 use crate::util::{resident_memory, tuning, unix_secs};
+#[cfg(feature = "host")]
+use tokio::task;
 
 use crate::gossip::PathSummary;
 use crate::net;
@@ -58,7 +64,12 @@ pub(crate) async fn tick_state_refresh(
 ) {
     state.write_peer_count();
     #[cfg(feature = "host")]
-    state.keep_fresh.refresh(Instant::now());
+    if let Some(folder) = state.keep_fresh.refresh(SystemTime::now()) {
+        // A walk reads the folder and touches each file: blocking calls, kept off the runtime.
+        drop(task::spawn_blocking(move || {
+            folder_walk::touch_files_under(&folder);
+        }));
+    }
     let roster_len = state.peers.len();
     let link_len = state.linked_endpoints.len();
 

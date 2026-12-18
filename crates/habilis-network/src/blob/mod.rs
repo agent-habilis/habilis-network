@@ -154,10 +154,10 @@ mod tests {
         );
     }
 
-    /// A cleaner of old temp files deletes a spooled blob whose times are all 3 days old. A ticket names the blob for
-    /// as long as the server runs, so the server keeps the files of its spool fresh from its start.
+    /// A file in the spool at the start of a server is the leftover of an earlier run: no ticket of this server names
+    /// it, so the walk of the spool leaves it to the cleaner of old temp files.
     #[test]
-    fn a_started_blob_server_moves_the_access_time_of_the_files_in_its_spool() {
+    fn a_started_blob_server_leaves_a_leftover_of_an_earlier_run_in_its_spool_old() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
             use std::time::SystemTime;
@@ -186,25 +186,20 @@ mod tests {
             )
             .await
             .expect("start producer");
-            let deadline = time::Instant::now() + Duration::from_secs(5);
-            let accessed_age = || -> Duration {
-                let accessed: SystemTime = fs::metadata(&shard)
-                    .and_then(|meta| meta.accessed())
-                    .expect("an access time");
-                SystemTime::now()
-                    .duration_since(accessed)
-                    .unwrap_or(Duration::ZERO)
-            };
-            while accessed_age() > Duration::from_mins(1) && time::Instant::now() < deadline {
-                time::sleep(Duration::from_millis(20)).await;
-            }
-            let age = accessed_age();
+            // The walk at the start runs at once; a wait of 500 ms gives it time to touch what it touches.
+            time::sleep(Duration::from_millis(500)).await;
+            let accessed: SystemTime = fs::metadata(&shard)
+                .and_then(|meta| meta.accessed())
+                .expect("an access time");
+            let age: Duration = SystemTime::now()
+                .duration_since(accessed)
+                .unwrap_or(Duration::ZERO);
             server.shutdown().await;
             drop(fs::remove_dir_all(&spool));
 
             assert!(
-                age < Duration::from_mins(1),
-                "the spooled blob is {age:?} old after the start of its server: the cleaner deletes it"
+                age > Duration::from_hours(72),
+                "the start of the server touched a leftover of an earlier run, which no ticket of it names"
             );
         });
     }
