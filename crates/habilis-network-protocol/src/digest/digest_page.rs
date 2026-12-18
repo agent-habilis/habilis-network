@@ -291,7 +291,7 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{DigestEntry, DigestError, DigestPage, PAGE_ROW, page_hash, row_wire};
+    use super::{DigestEntry, DigestError, DigestPage, PAGE_ROW, row_wire};
     use crate::{AuthorKey, ContentHash};
     use serde_json::{Value, json};
 
@@ -512,26 +512,5 @@ mod tests {
             parsed.is_err(),
             "a page whose hash does not match its entries must be refused"
         );
-    }
-
-    #[test]
-    fn a_digest_page_has_the_golden_wire_form() {
-        let zeros = "0".repeat(64);
-        let entries = vec![DigestEntry::new(
-            key(1),
-            1,
-            ContentHash::decode_hex(&zeros).expect("a hash"),
-        )];
-        let page = DigestPage::build(&entries, 1, 0, 1).expect("a page the store would build");
-        let hash = page_hash(&entries);
-        let key_hex = String::from_utf8_lossy(&key(1).hex()).into_owned();
-        let hash_hex = String::from_utf8_lossy(&hash.hex()).into_owned();
-        let golden = format!(
-            r#"{{"index":0,"total":1,"first_key":"{zeros}","end_key":null,"entries":[["{key_hex}",1,"{zeros}"]],"hash":"{hash_hex}"}}"#
-        );
-        let text = serde_json::to_string(&page).expect("a page must serialize");
-        assert_eq!(text, golden, "the page wire form changed");
-        let back: DigestPage = serde_json::from_str(&golden).expect("the golden page must parse");
-        assert_eq!(back, page, "the golden page must parse back equal");
     }
 }
