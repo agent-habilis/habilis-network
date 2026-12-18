@@ -13,3 +13,6 @@ pub(crate) fn doubled(step: Duration, longest: Duration) -> Duration {
 pub(crate) fn is_forgotten(since_end: Duration, longest: Duration) -> bool {
     since_end >= longest
 }
+
+#[cfg(kani)]
+mod proofs;
