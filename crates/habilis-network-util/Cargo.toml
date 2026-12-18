@@ -43,7 +43,6 @@ path = "src/lib.rs"
 # here is either std, the two syscalls in `mesh_prefix`/`resident_memory`, or
 # tokio's `AsyncBufRead` for `bounded_read`.
 [dependencies]
-serde.workspace = true
 libc = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 serde.workspace = true
