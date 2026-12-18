@@ -18,6 +18,7 @@ pub(crate) use route::directed_endpoint;
 use route::{Route, route};
 mod lane;
 pub use lane::Lane;
+pub(crate) use lane::LaneFacts;
 mod pending_send;
 pub use pending_send::PendingSend;
 mod send_verdict;

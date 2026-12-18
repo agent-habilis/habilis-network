@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use iroh::EndpointId;
 use tokio::sync::oneshot;
 
+use super::LaneFacts;
 use super::route::Route;
 use crate::daemon::state::EventLoopState;
 use crate::protocol::AuthorKey;
@@ -323,23 +324,12 @@ fn want_lane_if_needed(state: &mut EventLoopState, eid: EndpointId) {
 /// the pair relay-only on a mesh whose relay is lookup only: a pair that no probe has read is not
 /// labeled by its state, and it reads `unicast` or `multihop`.
 pub(crate) fn lane_for(key: &AuthorKey, state: &EventLoopState) -> Lane {
-    let Some(eid) = super::route::directed_endpoint(key, state) else {
-        return Lane::Unreachable;
-    };
-    if super::route::relay_only(eid, state) {
-        return Lane::RelayOnly;
-    }
-    if directly_meshed(key, state) {
-        Lane::Unicast
-    } else {
-        Lane::Multihop
-    }
-}
-
-/// Whether `key` is a known peer in our live gossip mesh — the signal that a
-/// *direct* unicast path is expected rather than a multihop one.
-fn directly_meshed(key: &AuthorKey, state: &EventLoopState) -> bool {
-    state.overlay.is_meshed() && super::route::directed_endpoint(key, state).is_some()
+    let endpoint = super::route::directed_endpoint(key, state);
+    Lane::of(LaneFacts {
+        endpoint_known: endpoint.is_some(),
+        relay_only: endpoint.is_some_and(|eid| super::route::relay_only(eid, state)),
+        meshed: state.overlay.is_meshed(),
+    })
 }
 
 /// Warm pooled connection first (steady state, no dial — an optimistic
