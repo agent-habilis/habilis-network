@@ -486,7 +486,9 @@ pub enum Farewell {
 ///
 /// # Errors
 /// Unrepresentable merge, a slice too large for one frame, or a write past the rate
-/// limit. A write that is committed is `Ok`: a frame that gossip refuses waits in the outbound buffer.
+/// limit. A write that is committed is `Ok`: a frame that gossip refuses waits in the outbound buffer, and
+/// when that buffer is full the call answers `Ok` too, because the slice is kept and the digest round carries
+/// it to the peers that missed it.
 ///
 /// # Examples
 ///
