@@ -340,8 +340,8 @@ fn advance_run(
     let waited = now.duration_since(run.at);
     match RunStep::of(
         Stamps {
-            last: run.last.as_secs(),
-            next: timestamp.as_secs(),
+            last: run.last,
+            next: timestamp,
         },
         waited,
     ) {

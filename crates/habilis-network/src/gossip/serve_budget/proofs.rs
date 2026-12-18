@@ -56,7 +56,6 @@ fn one_admission_keeps_the_answers_in_all_equal_to_the_sum_and_within_the_limits
     let now: u8 = kani::any();
     kani::assume(now < 8);
     let before = counted(&budget);
-    kani::assume(before == budget.global);
     kani::assume(budget.global <= limits.in_all);
 
     let admitted = budget.admit_with(slot, now, limits, |start| {
@@ -76,6 +75,13 @@ fn one_admission_keeps_the_answers_in_all_equal_to_the_sum_and_within_the_limits
         assert!(
             budget.per_endpoint.get(&each).copied().unwrap_or(0) <= limits.per_slot,
             "no slot has more answers than its limit"
+        );
+    }
+    if !admitted {
+        let spent = budget.per_endpoint.get(&slot).copied().unwrap_or(0);
+        assert!(
+            budget.global >= limits.in_all || spent >= limits.per_slot,
+            "an answer was refused with room for it in the slot and in all"
         );
     }
     kani::cover!(admitted && before > 0, "an answer admitted beside others");
