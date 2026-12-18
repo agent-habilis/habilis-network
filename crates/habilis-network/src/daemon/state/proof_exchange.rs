@@ -3,7 +3,9 @@ use std::mem;
 use std::time::Duration;
 
 use super::ask_budget::{AskBudget, Caps};
+use super::placement::{Placement, PlacementFacts};
 use super::proof_book::ProofBook;
+use super::screen::{Binding, Claimant, HeldProof, Screen, ScreenFacts};
 use crate::protocol::identity::{IdentityProof, verify_proof};
 use crate::protocol::{AuthorKey, MeshId, Nickname};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
@@ -531,33 +533,41 @@ impl ProofExchange {
         claimant_live: bool,
         is_held: impl Fn(&AuthorKey) -> bool,
     ) -> bool {
-        // A copy of the pending proof of a sender that is still not live costs a lookup, as a copy of a held one.
-        if !claimant_live
-            && self
-                .pending_entry(session)
-                .is_some_and(|(_, kept)| kept.run >= proof.run)
-        {
-            return false;
-        }
-        // The run is compared first: a copy of the held proof, which comes with each resent or
-        // re-announced `joined` frame, costs no signature check.
-        if let Some((_, held)) = self.book.get(session)
-            && held.run >= proof.run
-        {
-            let copy = held.run == proof.run
-                && held.identity == proof.identity
-                && held.signature == proof.signature;
-            if !copy {
-                self.ties_refused += 1;
+        let claimant = if claimant_live {
+            Claimant::Live
+        } else {
+            Claimant::Quiet
+        };
+        let held_proof = self.book.get(session).map(|(_, held)| HeldProof {
+            run: held.run,
+            is_copy: held.identity == proof.identity && held.signature == proof.signature,
+        });
+        let screen_facts = ScreenFacts {
+            claimant,
+            pending_run: self.pending_entry(session).map(|(_, kept)| kept.run),
+            held: held_proof,
+            proof_run: proof.run,
+        };
+        let mut member: Option<PublicKey> = None;
+        let screened = Screen::of(screen_facts, || {
+            member = self.bound_to(nickname, &is_held);
+            match member {
+                None => Binding::Free,
+                Some(holder) if holder == proof.identity => Binding::OwnMember,
+                Some(_) => Binding::OtherMember,
             }
-            return false;
-        }
-        // The binding is checked before the signature of the proof: a copy of a refused proof (a replay,
-        // or the one answer of a member, which every asker gets) costs a lookup, not a signature check.
-        let bound = self.bound_to(nickname, &is_held);
-        if bound.is_some_and(|member| member != proof.identity) {
-            self.bound_refused += 1;
-            return false;
+        });
+        match screened {
+            Screen::Copy => return false,
+            Screen::Tie => {
+                self.ties_refused += 1;
+                return false;
+            }
+            Screen::BoundElsewhere => {
+                self.bound_refused += 1;
+                return false;
+            }
+            Screen::CheckSignature => {}
         }
         if !verify_proof(&proof, session, nickname.as_ref(), mesh.as_ref()) {
             return false;
@@ -566,29 +576,45 @@ impl ProofExchange {
         // (an old copy of a frame, a quiet session) it is kept INACTIVE: it binds no nickname, replaces no
         // session and evicts none, so a replay of an old signed frame changes nothing in the roster. It admits its
         // own session, and it is activated when that session proves presence.
-        if !claimant_live {
-            // `bound` is the member that holds the nickname, and it is the member of this proof or none
-            let restart = bound.is_some() && proof.run > self.highest_run_of(proof.identity);
-            self.hold_pending(*session, nickname, proof, restart);
-            return false;
-        }
-        // A member holds one session, the newest: a restart makes a new session with a higher run,
-        // and the sessions of its older runs go. A proof of a run that is not higher than the run
-        // of a session in the roster is a late copy of an older frame, and it does not replace the
-        // newer session. A session that is not in the roster is dead: it never blocks, whatever its
-        // run, so a member that restores an old run file is still held.
         let others = |held: &AuthorKey, (_, other): &(Nickname, IdentityProof)| {
             held != session && other.identity == proof.identity
         };
-        let runs: Vec<(AuthorKey, u64, bool)> = self
-            .book
+        // The sessions of the member that the proof could replace: only a live sender replaces any.
+        let runs: Vec<(AuthorKey, u64, bool)> = if claimant == Claimant::Live {
+            self.book
+                .iter()
+                .filter(|(held, entry)| others(held, entry))
+                .map(|(held, (_, other))| (*held, other.run, is_held(held)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let live_runs = runs
             .iter()
-            .filter(|(held, entry)| others(held, entry))
-            .map(|(held, (_, other))| (*held, other.run, is_held(held)))
-            .collect();
-        if runs.iter().any(|(_, run, live)| *live && *run >= proof.run) {
-            self.ties_refused += 1;
-            return false;
+            .filter(|(_, _, live)| *live)
+            .map(|(_, run, _)| *run);
+        let binding = if member.is_some() {
+            Binding::OwnMember
+        } else {
+            Binding::Free
+        };
+        let placement_facts = PlacementFacts {
+            claimant,
+            binding,
+            proof_run: proof.run,
+            live_rival_run: live_runs.max(),
+        };
+        let placement = Placement::of(placement_facts, || self.highest_run_of(proof.identity));
+        match placement {
+            Placement::Pending { restart } => {
+                self.hold_pending(*session, nickname, proof, restart);
+                return false;
+            }
+            Placement::RefuseTie => {
+                self.ties_refused += 1;
+                return false;
+            }
+            Placement::Hold => {}
         }
         for (older, _, live) in runs {
             self.book.remove(&older);
