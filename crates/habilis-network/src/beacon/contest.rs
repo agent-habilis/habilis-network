@@ -6,15 +6,15 @@ use super::{Miss, Rendezvous, RendezvousParams, RungWatch, claim};
 /// Two holders of one beacon: this node and a rival that it has read. One struct for the pair,
 /// because both are an `EndpointId` and a swap compiles and flips the answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Contest {
-    pub(crate) own: EndpointId,
-    pub(crate) rival: EndpointId,
+pub(crate) struct Contest<Peer = EndpointId> {
+    pub(crate) own: Peer,
+    pub(crate) rival: Peer,
 }
 
-impl Contest {
+impl<Peer: Ord> Contest<Peer> {
     /// Whether this holder lets go of its beacon for the rival: the lower member id keeps the
     /// rendezvous. Both holders compute it from the same two ids, so exactly one yields.
-    pub(crate) fn own_yields(self) -> bool {
+    pub(crate) fn own_yields(&self) -> bool {
         self.rival < self.own
     }
 }
@@ -60,3 +60,6 @@ pub(crate) fn releasable(current: &mut Option<Rendezvous>) -> bool {
     }
     true
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -32,11 +32,11 @@ use crate::protocol::meshes::LookupOpts;
 use crate::transport::PayloadPath;
 use crate::util::consts::MAX_BLOB_BYTES;
 
-use super::store::BlobStore;
+use super::store::{BlobEntry, BlobStore};
 use super::ticket::BlobTicket;
 use super::{
-    BAD_SECRET, BlobDigest, ContentId, DONE, HASH_LEN, RELAY_REFUSED_CODE, SECRET_LEN, TOO_SLOW,
-    UNKNOWN_BLOB, wait_online,
+    BlobDigest, ContentId, DONE, DONE_REASON, HASH_LEN, REFUSED, REFUSED_REASON,
+    RELAY_REFUSED_CODE, SECRET_LEN, TOO_SLOW, TOO_SLOW_REASON, wait_online, wire,
 };
 use std::fs::File;
 use tokio::fs::File as tokio_File;
@@ -324,10 +324,13 @@ async fn serve_connection(
     result
 }
 
+/// What a request for a hash that is not spooled is compared with, so that it does the work of one that is.
+const NO_SECRET: [u8; SECRET_LEN] = [0; SECRET_LEN];
+
 /// The fetch protocol, producer side. Reads the fixed 64-byte request
 /// (`sha256 ‖ secret`), authenticates against the addressed blob's secret, then
-/// streams `size ‖ <bytes>` from the spool file. A bad secret or unknown hash
-/// closes the connection with a coded reason.
+/// streams `size ‖ <bytes>` from the spool file. An unknown hash and a bad secret
+/// close the connection with the same coded reason.
 async fn serve_stream(
     connection: &Connection,
     mut send: SendStream,
@@ -336,41 +339,33 @@ async fn serve_stream(
     deadline: Instant,
     limits: ServeLimits,
 ) -> Result<()> {
-    let mut request = Zeroizing::new([0u8; HASH_LEN + SECRET_LEN]);
+    let mut request = Zeroizing::new([0u8; wire::REQUEST_LEN]);
     // Still inside the pre-auth deadline: a peer that opens a stream and then
     // sends 63 bytes is the same parked task as one that sends none.
     match time::timeout_at(deadline, recv.read_exact(&mut *request)).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) | Err(_) => return Ok(()),
     }
-    let mut hash_bytes = [0u8; HASH_LEN];
-    hash_bytes.copy_from_slice(&request[..HASH_LEN]);
-    let hash = BlobDigest::from(hash_bytes);
-    let mut token_bytes = Zeroizing::new([0u8; SECRET_LEN]);
-    token_bytes.copy_from_slice(&request[HASH_LEN..]);
-    let token = TicketSecret::from(token_bytes);
+    let (hash, token) = wire::decode_request(&request);
 
     // Resolve under the lock, then release it before streaming from disk.
     let served = {
         let guard = store.lock().await;
-        match guard.get(&hash) {
-            None => None,
-            Some(entry) if ct_eq(token.as_bytes(), entry.secret.as_bytes()) => {
-                Some((entry.path.clone(), entry.size))
-            }
-            Some(_) => {
-                connection.close(BAD_SECRET.into(), b"bad secret");
-                return Ok(());
-            }
-        }
+        let spooled: Option<&BlobEntry> = guard.get(&hash);
+        // The token is compared whether or not the hash is spooled, against a fixed secret on a miss, so the
+        // work of a request does not tell a hash that is not spooled from a secret that is wrong.
+        let expected = spooled.map_or(&NO_SECRET, |entry| entry.secret.as_bytes());
+        let secret_matches = ct_eq(token.as_bytes(), expected);
+        let opened = spooled.filter(|_| secret_matches);
+        opened.map(|entry| (entry.path.clone(), entry.size))
     };
     let Some((path, size)) = served else {
-        connection.close(UNKNOWN_BLOB.into(), b"unknown blob");
+        connection.close(REFUSED.into(), REFUSED_REASON);
         return Ok(());
     };
 
     let transfer = async {
-        send.write_all(&size.to_le_bytes()).await?;
+        send.write_all(&wire::encode_size(size)).await?;
         stream_file(&path, &mut send).await?;
         let _ = send.finish();
         // Let the consumer receive the tail before CONNECTION_CLOSE races it.
@@ -380,10 +375,10 @@ async fn serve_stream(
     let finished = time::timeout(serve_budget(size, limits), transfer).await;
     let (code, reason): (u32, &[u8]) = if let Ok(outcome) = finished {
         outcome?;
-        (DONE, b"done")
+        (DONE, DONE_REASON)
     } else {
         tracing::debug!(target: "habilis_network::blob", size, "blob serve ran past its time budget");
-        (TOO_SLOW, b"serve budget")
+        (TOO_SLOW, TOO_SLOW_REASON)
     };
     connection.close(code.into(), reason);
     Ok(())
@@ -467,3 +462,6 @@ async fn hash_file(path: PathBuf) -> Result<(BlobDigest, u64)> {
     .await
     .context("blob hash task panicked")?
 }
+
+#[cfg(kani)]
+mod proofs;

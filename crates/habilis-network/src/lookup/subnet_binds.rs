@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use iroh::endpoint::{BindOpts, Builder};
 
 use super::nic::Nic;
+use super::prefix::Prefix;
 
 /// The `IPv4` sockets an endpoint binds when two interfaces of the host share a subnet, or `None`
 /// when no two do.
@@ -22,7 +23,7 @@ use super::nic::Nic;
 /// carries it, the lowest index wins. Exactly one chosen address is the default route of the
 /// endpoint, and that is the first one that is on the default route of the host.
 pub(super) fn one_address_per_subnet(nics: &[Nic]) -> Option<Vec<Nic>> {
-    let mut subnets: BTreeMap<(u32, u8), Vec<&Nic>> = BTreeMap::new();
+    let mut subnets: BTreeMap<(u32, Prefix), Vec<&Nic>> = BTreeMap::new();
     for nic in nics {
         subnets.entry(subnet_of(nic)).or_default().push(nic);
     }
@@ -51,11 +52,13 @@ pub(super) fn one_address_per_subnet(nics: &[Nic]) -> Option<Vec<Nic>> {
     Some(chosen)
 }
 
-fn subnet_of(nic: &Nic) -> (u32, u8) {
-    let mask = u32::MAX
-        .checked_shl(32 - u32::from(nic.prefix_len))
-        .unwrap_or(0);
-    (u32::from(nic.address) & mask, nic.prefix_len)
+fn subnet_of(nic: &Nic) -> (u32, Prefix) {
+    subnet_key(u32::from(nic.address), nic.prefix)
+}
+
+/// The subnet of `address` at `prefix`: the network part of the address and the prefix.
+fn subnet_key(address: u32, prefix: Prefix) -> (u32, Prefix) {
+    (address & prefix.mask(), prefix)
 }
 
 /// The prefix that routes to the peers of an interface. A point-to-point interface has a `/32`
@@ -88,11 +91,16 @@ fn local_nics() -> Vec<Nic> {
             if net.addr().is_link_local() {
                 continue;
             }
+            let route_bits = route_prefix_len(net.addr(), net.prefix_len());
+            let Some(prefix) = Prefix::try_new(route_bits) else {
+                tracing::debug!(target: "habilis_network::lookup", name = %interface.name, route_bits, "an interface prefix past 32 bits is skipped");
+                continue;
+            };
             nics.push(Nic {
                 name: interface.name.clone(),
                 index: interface.index,
                 address: net.addr(),
-                prefix_len: route_prefix_len(net.addr(), net.prefix_len()),
+                prefix,
                 on_default_route: default_route == Some(interface.index),
             });
         }
@@ -129,7 +137,7 @@ fn bind_nics(builder: Builder, nics: &[Nic]) -> Result<Builder> {
     let in_bind_order: Vec<&Nic> = others.into_iter().chain(default).collect();
     for nic in in_bind_order {
         let options = BindOpts::default()
-            .set_prefix_len(nic.prefix_len)
+            .set_prefix_len(nic.prefix.bits())
             .set_is_default_route(nic.on_default_route);
         builder = builder
             .bind_addr_with_opts((nic.address, 0), options)
@@ -140,6 +148,9 @@ fn bind_nics(builder: Builder, nics: &[Nic]) -> Result<Builder> {
         .context("failed to bind the IPv6 socket")
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -147,7 +158,7 @@ mod tests {
     use iroh::endpoint::presets;
     use iroh::{Endpoint, RelayMode};
 
-    use super::{Nic, bind_nics, one_address_per_subnet, route_prefix_len};
+    use super::{Nic, Prefix, bind_nics, one_address_per_subnet, route_prefix_len};
 
     fn nic(
         name: &str,
@@ -160,9 +171,17 @@ mod tests {
             name: name.into(),
             index,
             address: Ipv4Addr::from(address),
-            prefix_len,
+            prefix: Prefix::try_new(prefix_len).expect("a test prefix is at most 32 bits"),
             on_default_route,
         }
+    }
+
+    /// A prefix past 32 bits is refused where it is read: no `IPv4` address has one.
+    #[test]
+    fn a_prefix_past_32_bits_is_refused() {
+        assert!(Prefix::try_new(32).is_some(), "32 is the host route");
+        assert!(Prefix::try_new(33).is_none(), "33 is no IPv4 prefix");
+        assert!(Prefix::try_new(255).is_none(), "255 is no IPv4 prefix");
     }
 
     /// The interface table of nyc-macmini1 with Ethernet and Wi-Fi on.

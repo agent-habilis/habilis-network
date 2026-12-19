@@ -24,7 +24,7 @@ use super::close_on_drop::CloseOnDrop;
 use super::dialed::Dialed;
 use super::error::BlobError;
 use super::ticket::BlobTicket;
-use super::{BLOB_ALPN, DONE, HASH_LEN, SECRET_LEN};
+use super::{BLOB_ALPN, DONE, DONE_REASON, HASH_LEN, SECRET_LEN, wire};
 
 use crate::transport;
 use tokio::time;
@@ -75,7 +75,7 @@ const CHUNK: usize = 64 * 1024;
 ///
 /// # Errors
 /// A password mismatch with the ticket, dial/handshake failure, the producer
-/// refusing (bad secret / unknown blob), a size disagreement, a truncated
+/// refusing (a bad secret or an unknown blob, which it does not tell apart), a size disagreement, a truncated
 /// stream, or a final digest that does not match the ticket.
 ///
 /// # Examples
@@ -376,7 +376,7 @@ where
         tracing::debug!(target: "habilis_network::blob", %cause, close = ?connection.close_reason(), "blob transfer failed");
     } else {
         // The producer waits for the end of the data, so a clean close tells it at once.
-        connection.close(DONE.into(), b"done");
+        connection.close(DONE.into(), DONE_REASON);
     }
     result
 }
@@ -406,8 +406,8 @@ where
     let (mut send, mut recv) = connection.open_bi().await?;
 
     // Request: sha256 ‖ secret, then done sending.
-    send.write_all(ticket.sha256.as_bytes()).await?;
-    send.write_all(token.as_bytes()).await?;
+    send.write_all(&*wire::encode_request(&ticket.sha256, token))
+        .await?;
     let _ = send.finish();
 
     // Response: size(u64) ‖ <size bytes>. A refusal closes the connection with a
@@ -416,7 +416,7 @@ where
     if recv.read_exact(&mut size_buf).await.is_err() {
         return Err(refusal(connection));
     }
-    let size = u64::from_le_bytes(size_buf);
+    let size = wire::decode_size(size_buf);
     if size != ticket.size {
         bail!(
             "producer offered {size} bytes but the ticket promises {}",
@@ -617,7 +617,7 @@ enum Outcome {
 }
 
 /// Turn a producer-side connection close into a readable error — the coded
-/// close (`bad secret` / `unknown blob`) is surfaced to the user.
+/// close (`refused`) is surfaced to the user.
 fn refusal(connection: &Connection) -> anyhow::Error {
     match connection.close_reason() {
         Some(reason) => anyhow!("the blob producer refused the fetch: {reason}"),

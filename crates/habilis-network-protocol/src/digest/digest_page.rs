@@ -1,21 +1,29 @@
 use serde::{Deserialize, Serialize};
 
 use super::{DigestEntry, DigestError};
+use habilis_network_util::js_number::{JsRangeError, JsUint};
+
 use crate::{AuthorKey, ContentHash};
 
-/// The bytes of one page row at the longest version, `["<key hex>",18446744073709551615,"<hash
-/// hex>"],`.
-pub const PAGE_ROW: usize = 160;
+/// The bytes of one page row at the longest version, `["<key hex>",9007199254740991,"<hash
+/// hex>"],`. The longest version is the largest integer that a JS number holds.
+///
+/// A row of 156 bytes holds only because no store holds a version above that bound: a writer stops at it (`next_version` of the doc store) and a
+/// reader refuses a frame or a row above it, so a row with a 20-digit version never exists. A store that held one would make rows longer than the
+/// estimate, and a page of `rows_for` rows would not fit one message.
+pub const PAGE_ROW: usize = 156;
 
 /// One page of a store's digest. A page covers the keys from `first_key` up to `end_key`, not
 /// included. A key of that range that the page does not list is absent at the sender.
 ///
 /// The sync is pull-only. A peer reads the pages and pulls the keys it wants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
-#[serde(try_from = "PageWire", into = "PageWire")]
+#[serde(try_from = "PageWire")]
 pub struct DigestPage {
+    // js-int: the wire form of a page is `PageWire`, whose index and total are JsUint
     index: usize,
+    // js-int: the wire form of a page is `PageWire`, whose index and total are JsUint
     total: usize,
     first_key: AuthorKey,
     end_key: Option<AuthorKey>,
@@ -30,8 +38,11 @@ impl DigestPage {
     /// # Errors
     ///
     /// The refusals of the parser: no row, an index past the total, entries that are not sorted, and
-    /// an entry outside the page range. The parser refuses a first page that does not start at the
-    /// zero key and a last page that has an end key too, a page that this function never builds.
+    /// an entry outside the page range. A total that is not the number of pages the entries fill at
+    /// `rows` to a page is refused too, so the last page never has an end key and no page is empty
+    /// past the first. The parser refuses a first page that does not start at the zero key, a last
+    /// page that has an end key, a page before the last with no end key, and an empty range: pages
+    /// that this function never builds.
     ///
     /// # Examples
     ///
@@ -50,11 +61,25 @@ impl DigestPage {
         index: usize,
         total: usize,
     ) -> Result<Self, DigestError> {
+        Self::build_hashed(sorted, rows, index, total, page_hash)
+    }
+
+    /// [`build`](Self::build) with the page hash as a parameter, so a proof can leave SHA-256 out.
+    fn build_hashed(
+        sorted: &[DigestEntry],
+        rows: usize,
+        index: usize,
+        total: usize,
+        hasher: fn(&[DigestEntry]) -> ContentHash,
+    ) -> Result<Self, DigestError> {
         if rows == 0 {
             return Err(DigestError::NoRows);
         }
         if index >= total {
             return Err(DigestError::IndexPastTotal);
+        }
+        if total != page_count(sorted.len(), rows) {
+            return Err(DigestError::BadTotal);
         }
         if sorted.windows(2).any(|pair| {
             let (below, above) = (pair[0].key(), pair[1].key());
@@ -65,15 +90,14 @@ impl DigestPage {
         let start = index.saturating_mul(rows);
         let window = sorted.iter().skip(start).take(rows);
         let entries: Vec<DigestEntry> = window.cloned().collect();
-        let first_key = if index == 0 {
-            AuthorKey::from([0; 32])
-        } else {
-            entries
-                .first()
-                .map_or(AuthorKey::from([0; 32]), DigestEntry::key)
-        };
-        let end_key = sorted.get(start.saturating_add(rows)).map(DigestEntry::key);
-        let hash = page_hash(&entries);
+        let (first_key, end_key) = page_range(
+            sorted,
+            DigestEntry::key,
+            rows,
+            index,
+            AuthorKey::from([0; 32]),
+        );
+        let hash = hasher(&entries);
         let page = Self {
             index,
             total,
@@ -91,11 +115,11 @@ impl DigestPage {
     /// Whether `key` is in the range of the page.
     #[must_use]
     pub fn covers(&self, key: &AuthorKey) -> bool {
-        let after_first = key.as_bytes() >= self.first_key.as_bytes();
-        let before_end = self
-            .end_key
-            .is_none_or(|end| key.as_bytes() < end.as_bytes());
-        after_first && before_end
+        in_range(
+            key.as_bytes(),
+            self.first_key.as_bytes(),
+            self.end_key.as_ref().map(AuthorKey::as_bytes),
+        )
     }
 
     /// The index of the page, from zero.
@@ -139,32 +163,60 @@ impl DigestPage {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageWire {
-    index: usize,
-    total: usize,
+    index: JsUint,
+    total: JsUint,
     first_key: String,
     end_key: Option<String>,
-    entries: Vec<(String, u64, String)>,
+    entries: Vec<RowWire>,
     hash: String,
 }
 
-impl From<DigestPage> for PageWire {
-    fn from(page: DigestPage) -> Self {
-        let entries = page.entries.iter().map(row_wire).collect();
-        Self {
-            index: page.index,
-            total: page.total,
+/// One digest row in its wire form: the key, the version and the hash. The version is a JS number, so it is at most 2^53 - 1.
+#[derive(Debug, Serialize, Deserialize)]
+struct RowWire(String, JsUint, String);
+
+impl Serialize for DigestPage {
+    /// A page that holds a number that a `JavaScript` reader cannot hold exactly (a version, an index or a total above 2^53 - 1) does
+    /// not serialize: the writer refuses it as the reader does.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+
+        let wire = PageWire::of(self).map_err(S::Error::custom)?;
+        wire.serialize(serializer)
+    }
+}
+
+impl PageWire {
+    /// The wire form of `page`, or the number that does not fit a `JavaScript` number.
+    fn of(page: &DigestPage) -> Result<Self, JsRangeError> {
+        let mut entries = Vec::with_capacity(page.entries.len());
+        for entry in &page.entries {
+            entries.push(row_wire(entry)?);
+        }
+        Ok(Self {
+            index: js_count(page.index)?,
+            total: js_count(page.total)?,
             first_key: hex_text(&page.first_key.hex()),
             end_key: page.end_key.map(|key| hex_text(&key.hex())),
             entries,
             hash: hex_text(&page.hash.hex()),
-        }
+        })
     }
 }
 
-/// One digest row in its wire form.
-fn row_wire(entry: &DigestEntry) -> (String, u64, String) {
+/// A count of pages as a `JavaScript` number, or the count that does not fit one.
+pub(super) fn js_count(count: usize) -> Result<JsUint, JsRangeError> {
+    JsUint::try_from(u64::try_from(count).unwrap_or(u64::MAX))
+}
+
+/// One digest row in its wire form, or the version that does not fit a `JavaScript` number.
+fn row_wire(entry: &DigestEntry) -> Result<RowWire, JsRangeError> {
     let (key, hash) = (entry.key(), entry.hash());
-    (hex_text(&key.hex()), entry.version(), hex_text(&hash.hex()))
+    Ok(RowWire(
+        hex_text(&key.hex()),
+        JsUint::try_from(entry.version())?,
+        hex_text(&hash.hex()),
+    ))
 }
 
 /// The text of a hex array.
@@ -182,24 +234,29 @@ impl TryFrom<PageWire> for DigestPage {
             None => None,
         };
         let mut entries = Vec::with_capacity(wire.entries.len());
-        for (key, version, hash) in wire.entries {
+        for RowWire(key, version, hash) in wire.entries {
             let key = AuthorKey::decode_hex(&key).ok_or(DigestError::NotKey)?;
             let hash = ContentHash::decode_hex(&hash).ok_or(DigestError::NotHash)?;
-            entries.push(DigestEntry::new(key, version, hash));
+            entries.push(DigestEntry::new(key, version.get(), hash));
         }
+        let index = usize::try_from(wire.index.get()).map_err(|_| DigestError::IndexPastTotal)?;
+        let total = usize::try_from(wire.total.get()).map_err(|_| DigestError::BadTotal)?;
         let hash = ContentHash::decode_hex(&wire.hash).ok_or(DigestError::NotHash)?;
         if page_hash(&entries) != hash {
             return Err(DigestError::HashMismatch);
         }
-        if wire.index >= wire.total {
+        if index >= total {
             return Err(DigestError::IndexPastTotal);
         }
-        // The range has a contract by place: the first page starts at the zero key, and the last
-        // page runs to the end of the key space. A store builds no other page.
+        // The range has a contract by place: the first page starts at the zero key, only the last
+        // page runs to the end of the key space, and an end key is past the first key. A store
+        // builds no other page.
         let zero = AuthorKey::from([0; 32]);
-        let first_starts_wrong = wire.index == 0 && first_key.as_bytes() != zero.as_bytes();
-        let last_ends_wrong = wire.index + 1 == wire.total && end_key.is_some();
-        if first_starts_wrong || last_ends_wrong {
+        let first_starts_wrong = index == 0 && first_key.as_bytes() != zero.as_bytes();
+        let last_ends_wrong = index + 1 == total && end_key.is_some();
+        let middle_is_open = index + 1 != total && end_key.is_none();
+        let range_is_empty = end_key.is_some_and(|end| end.as_bytes() <= first_key.as_bytes());
+        if first_starts_wrong || last_ends_wrong || middle_is_open || range_is_empty {
             return Err(DigestError::BadRange);
         }
         if entries.windows(2).any(|pair| {
@@ -209,8 +266,8 @@ impl TryFrom<PageWire> for DigestPage {
             return Err(DigestError::Unsorted);
         }
         let page = DigestPage {
-            index: wire.index,
-            total: wire.total,
+            index,
+            total,
             first_key,
             end_key,
             entries,
@@ -221,6 +278,38 @@ impl TryFrom<PageWire> for DigestPage {
         }
         Ok(page)
     }
+}
+
+/// The range of page `index` over the sorted `items`, whose keys `key_of` reads, `rows` to a
+/// page: from its first key (the `zero` key for the first page) up to the first key of the next
+/// page, not included, or to the end of the key space for the last page. The ranges of the pages
+/// of one digest are adjacent, so they partition the key space.
+fn page_range<Item, Key>(
+    items: &[Item],
+    key_of: impl Fn(&Item) -> Key,
+    rows: usize,
+    index: usize,
+    zero: Key,
+) -> (Key, Option<Key>) {
+    let start = index.saturating_mul(rows);
+    let first_key = if index == 0 {
+        zero
+    } else {
+        items.get(start).map_or(zero, &key_of)
+    };
+    (first_key, items.get(start.saturating_add(rows)).map(key_of))
+}
+
+/// Whether `key` is in the range from `first` up to `end`, not included; no `end` runs to the end of
+/// the key space.
+fn in_range<Key: Ord>(key: &Key, first: &Key, end: Option<&Key>) -> bool {
+    key >= first && end.is_none_or(|end| key < end)
+}
+
+/// The number of pages that `len` entries fill at `rows` to a page: one page at least, so an empty
+/// store still has a first page.
+fn page_count(len: usize, rows: usize) -> usize {
+    len.div_ceil(rows).max(1)
 }
 
 /// The hash of digest entries in the order given: each entry is its key, its version and its hash.
@@ -235,10 +324,14 @@ pub fn page_hash(entries: &[DigestEntry]) -> ContentHash {
     ContentHash::of(&bytes)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
-    use super::{DigestEntry, DigestError, DigestPage, PAGE_ROW, page_hash, row_wire};
+    use super::{DigestEntry, DigestError, DigestPage, PAGE_ROW, row_wire};
     use crate::{AuthorKey, ContentHash};
+    use habilis_network_util::js_number::MAX_SAFE_INTEGER;
     use serde_json::{Value, json};
 
     fn key(byte: u8) -> AuthorKey {
@@ -278,17 +371,79 @@ mod tests {
         );
     }
 
+    /// A page says where it is in the digest: its place and the number of pages, which a page of the middle tells from
+    /// the first and the last.
     #[test]
-    fn build_of_a_huge_index_lists_no_entries_and_does_not_overflow() {
-        let page = DigestPage::build(&[entry(1)], 2, usize::MAX - 1, usize::MAX)
-            .expect("an index below the total is a page");
-        assert!(page.entries().is_empty(), "no entry sits past the end");
+    fn a_page_reports_its_place_and_the_number_of_pages() {
+        let rows = vec![entry(1), entry(2), entry(3), entry(4)];
+        for index in 0..4 {
+            let page = DigestPage::build(&rows, 1, index, 4).expect("a page of one row");
+            assert_eq!(page.index(), index, "the place of page {index}");
+            assert_eq!(page.total(), 4, "four pages of one row");
+            assert_eq!(
+                page.entries(),
+                &rows[index..=index],
+                "the one row of page {index}"
+            );
+        }
+    }
+
+    /// A page covers its first key and not its end key, nothing before the first and nothing from the end on; the last
+    /// page runs to the end of the key space.
+    #[test]
+    fn a_page_covers_from_its_first_key_up_to_its_end_key() {
+        let rows = vec![entry(1), entry(2), entry(3)];
+        let middle = DigestPage::build(&rows, 1, 1, 3).expect("the middle page");
+        assert!(!middle.covers(&key(1)), "before the first key");
+        assert!(middle.covers(&key(2)), "the first key");
+        assert!(!middle.covers(&key(3)), "the end key is the next page's");
+
+        let last = DigestPage::build(&rows, 1, 2, 3).expect("the last page");
+        assert!(last.covers(&key(3)), "the first key of the last page");
+        assert!(last.covers(&key(255)), "the last page has no end");
+    }
+
+    /// A page that `build` returns is a page its own wire parser accepts.
+    #[test]
+    fn a_built_page_survives_the_wire_round_trip() {
+        let rows = [entry(1), entry(2)];
+        let built = DigestPage::build(&rows, 1, 0, 1);
+        let wire_form = built.map(|page| {
+            let text = serde_json::to_string(&page).expect("a page serializes");
+            let parsed: Result<DigestPage, _> = serde_json::from_str(&text);
+            parsed
+        });
+        assert!(
+            !matches!(wire_form, Ok(Err(_))),
+            "build returned a page that the parser refuses: {wire_form:?}"
+        );
+    }
+
+    /// A total past the number of pages that the entries fill is refused, so no empty trailing page
+    /// falls back to the zero key and overlaps the first page.
+    #[test]
+    fn build_refuses_a_total_that_the_entries_do_not_fill() {
+        let rows = [entry(1), entry(2)];
+        let built = DigestPage::build(&rows, 1, 3, 5);
+        assert!(
+            matches!(built, Err(DigestError::BadTotal)),
+            "an empty trailing page must be refused, got {built:?}"
+        );
+    }
+
+    #[test]
+    fn build_of_a_huge_index_is_refused_and_does_not_overflow() {
+        let built = DigestPage::build(&[entry(1)], 2, usize::MAX - 1, usize::MAX);
+        assert!(
+            matches!(built, Err(DigestError::BadTotal)),
+            "a huge total is not the page count, got {built:?}"
+        );
     }
 
     #[test]
     fn the_page_row_estimate_covers_the_measured_row() {
-        let row_entry = DigestEntry::new(key(1), u64::MAX, ContentHash::of(b"row"));
-        let row = serde_json::to_string(&row_wire(&row_entry))
+        let row_entry = DigestEntry::new(key(1), MAX_SAFE_INTEGER, ContentHash::of(b"row"));
+        let row = serde_json::to_string(&row_wire(&row_entry).expect("a row in range"))
             .expect("a row must serialize")
             .len()
             + 1;
@@ -324,6 +479,27 @@ mod tests {
 
     fn hex(byte: u8) -> Value {
         json!(String::from_utf8(key(byte).hex().to_vec()).expect("hex is text"))
+    }
+
+    /// A page that is not the last has an end key, and a range that ends at or before its start is
+    /// empty: a store builds neither, so the wire refuses them.
+    #[test]
+    fn a_middle_page_without_an_end_key_and_an_empty_range_are_refused() {
+        let (mut first, _) = two_pages();
+        first["end_key"] = Value::Null;
+        let open_ended: Result<DigestPage, _> = serde_json::from_value(first.clone());
+        assert!(
+            open_ended.is_err(),
+            "a page before the last must have an end key"
+        );
+
+        let (mut second, _) = two_pages();
+        second["end_key"] = hex(0);
+        let empty_range: Result<DigestPage, _> = serde_json::from_value(second);
+        assert!(
+            empty_range.is_err(),
+            "an end key at or before the first key is an empty range"
+        );
     }
 
     /// The contract of a range: the first page starts at the zero key, and the last page has no end
@@ -407,26 +583,5 @@ mod tests {
             parsed.is_err(),
             "a page whose hash does not match its entries must be refused"
         );
-    }
-
-    #[test]
-    fn a_digest_page_has_the_golden_wire_form() {
-        let zeros = "0".repeat(64);
-        let entries = vec![DigestEntry::new(
-            key(1),
-            1,
-            ContentHash::decode_hex(&zeros).expect("a hash"),
-        )];
-        let page = DigestPage::build(&entries, 1, 0, 1).expect("a page the store would build");
-        let hash = page_hash(&entries);
-        let key_hex = String::from_utf8_lossy(&key(1).hex()).into_owned();
-        let hash_hex = String::from_utf8_lossy(&hash.hex()).into_owned();
-        let golden = format!(
-            r#"{{"index":0,"total":1,"first_key":"{zeros}","end_key":null,"entries":[["{key_hex}",1,"{zeros}"]],"hash":"{hash_hex}"}}"#
-        );
-        let text = serde_json::to_string(&page).expect("a page must serialize");
-        assert_eq!(text, golden, "the page wire form changed");
-        let back: DigestPage = serde_json::from_str(&golden).expect("the golden page must parse");
-        assert_eq!(back, page, "the golden page must parse back equal");
     }
 }

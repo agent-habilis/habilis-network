@@ -100,4 +100,7 @@ allowed-duplicate-crates = [
     "spin",
     # embedded-io: the lock keeps two lines and the lint counts both; no graph we build reaches them.
     "embedded-io",
+    # async-trait 0.1.90+ (the first that stops `double_must_use` firing on its expansion under the
+    # 2026-08-21 nightly) builds on syn 3; every other proc macro is still on syn 2. Build time only.
+    "syn",
 ]

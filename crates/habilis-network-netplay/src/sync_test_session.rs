@@ -32,6 +32,8 @@ use std::collections::BTreeMap;
 use std::iter::Enumerate;
 use std::vec;
 
+use habilis_network::protocol::js_number::JsUint;
+
 use crate::config::Config;
 use crate::frame::Frame;
 use crate::player_handle::PlayerHandle;
@@ -73,7 +75,7 @@ pub struct SyncTestSession<T: Config> {
     /// Inputs supplied for the frame currently being built.
     pending: Vec<Option<T::Input>>,
     /// The checksum each frame produced the first time it was simulated.
-    history: BTreeMap<Frame, u128>,
+    history: BTreeMap<Frame, JsUint>,
 }
 
 impl<T: Config> fmt::Debug for SyncTestSession<T> {

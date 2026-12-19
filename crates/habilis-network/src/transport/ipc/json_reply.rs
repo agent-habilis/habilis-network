@@ -28,7 +28,8 @@ pub fn json_ok_msg(id: &MessageId, message: &messages::Verified) -> String {
     serde_json::json!({
         "ok": true,
         "id": id,
-        "message": serde_json::to_value(message).expect("Message serialize is infallible"),
+        "message": serde_json::to_value(message)
+            .expect("a verified message has a timestamp that a JSON integer holds exactly: the reader and the writer of a message both refuse one above the bound"),
     })
     .to_string()
 }
@@ -38,6 +39,13 @@ pub fn json_ok_msg(id: &MessageId, message: &messages::Verified) -> String {
 #[cfg(test)]
 pub(crate) fn json_ok(id: &str) -> String {
     serde_json::json!({"ok": true, "id": id}).to_string()
+}
+
+/// One line of the IPC socket, in either direction: the text and its closing newline. A command and a reply are each one line, and the
+/// newline is where the reader of the line stops.
+#[must_use]
+pub(crate) fn framed(text: &str) -> String {
+    format!("{text}\n")
 }
 
 /// Bare `{ok:true}` ack for fire-and-forget IPC commands (`ping`) that
@@ -73,3 +81,6 @@ pub fn json_ack() -> String {
 pub fn json_error(error: &str) -> String {
     serde_json::json!({"ok": false, "error": error}).to_string()
 }
+
+#[cfg(test)]
+mod wire_vectors;

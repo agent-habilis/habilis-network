@@ -69,3 +69,43 @@ pub fn ct_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
         .fold(0u8, |acc, (lhs, rhs)| acc | (lhs ^ rhs))
         == 0
 }
+
+#[cfg(kani)]
+mod proofs;
+#[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
+mod tests {
+    /// Equal tokens compare equal, and a token that differs in any one bit, at any one byte, does not.
+    #[test]
+    fn a_token_equals_itself_and_no_token_that_differs_in_one_bit() {
+        let token = [0xa5u8; 32];
+        assert!(super::ct_eq(&token, &token), "a token equals itself");
+        for at in 0..32 {
+            for bit in 0..8 {
+                let mut other = token;
+                other[at] ^= 1 << bit;
+                assert!(!super::ct_eq(&token, &other), "byte {at} bit {bit} differs");
+                assert!(
+                    !super::ct_eq(&other, &token),
+                    "byte {at} bit {bit} differs, swapped"
+                );
+            }
+        }
+    }
+
+    /// Two differences in one place cancel in a sum but not in the comparison: the same bit set in the two bytes of
+    /// different tokens must still read as different.
+    #[test]
+    fn two_differing_bytes_do_not_hide_each_other() {
+        let left = [0u8; 32];
+        let mut right = [0u8; 32];
+        right[3] = 0b0101;
+        right[9] = 0b0101;
+        assert!(
+            !super::ct_eq(&left, &right),
+            "two differing bytes are two differences"
+        );
+    }
+}

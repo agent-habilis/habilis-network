@@ -59,15 +59,24 @@ pub const CHUNK_BYTES: u64 = 64 * 1024;
 /// by construction; `chunk_bytes_agree` pins the two together.
 pub const CHUNK_BYTES_USIZE: usize = 64 * 1024;
 
+mod bind;
+mod binds_codec;
 mod chunk_hash;
 mod chunk_map;
 mod chunk_store;
 mod coverage;
+mod marking;
+mod pass_ledger;
+mod row_codec;
+#[cfg(test)]
+mod wire_vectors;
 
 pub use chunk_hash::{ChunkHash, Root, chunk_hash};
 pub use chunk_map::{ChunkMap, ChunkMapBuilder, chunk_count};
 pub use chunk_store::{ChunkSource, ChunkStore};
 pub use coverage::{Coverage, FileId};
+pub use marking::{Live, Marking};
+pub use pass_ledger::PassLedger;
 
 mod chunk_error;
 
@@ -690,6 +699,26 @@ mod tests {
         assert!(
             ChunkError::Poisoned("index").source().is_none(),
             "a poisoned error has no source"
+        );
+    }
+
+    #[test]
+    fn a_builder_fed_an_empty_read_equals_the_batch_map_of_the_same_bytes() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut builder = ChunkMapBuilder::new();
+        builder.push(&[]);
+
+        let streamed = builder.finish();
+
+        assert_eq!(
+            streamed,
+            ChunkMap::build(b""),
+            "an empty read adds no chunk, so the row still has one leaf per counted chunk"
+        );
+        assert_eq!(
+            streamed.len(),
+            chunk_count(streamed.size()),
+            "one leaf for each chunk"
         );
     }
 }

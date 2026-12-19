@@ -49,3 +49,6 @@ pub(crate) fn step(input: StepInput) -> Step {
     });
     Step { action, nudge }
 }
+
+#[cfg(kani)]
+mod proofs;

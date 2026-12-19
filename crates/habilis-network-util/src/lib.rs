@@ -9,12 +9,16 @@ pub mod bounded_queue;
 // Gated with its only caller, the engine's IPC listener: line framing over a
 // unix socket / named pipe, which a browser has no equivalent of. `async-io` is
 // also the crate's only tokio user.
+pub mod bijection;
 pub mod clock;
 pub mod consts;
 pub mod cooldown;
+pub mod jitter;
+pub mod js_number;
 #[cfg(feature = "async-io")]
 pub mod line_read;
 pub mod log_config;
+pub mod moment;
 /// Process helpers for the daemon: the parent-process walk that the orphan watch uses.
 #[cfg(feature = "host")]
 pub mod process;
@@ -27,9 +31,12 @@ pub mod unix_secs;
 // the module un-gated is what lets `timers` stay free of `cfg` at its call sites.
 pub mod process_usage;
 pub mod resident_memory;
+pub mod table;
 pub mod tuning;
 pub mod version;
 
+#[cfg(all(unix, feature = "host"))]
+mod base_verdict;
 // What `check_runtime_base` found at the base, on Unix.
 #[cfg(all(unix, feature = "host"))]
 mod runtime_base_check;
@@ -45,6 +52,9 @@ pub use runtime_dir::{
     ensure_mesh_runtime_dir, ensure_parent_private, ensure_runtime_base, is_under_runtime_base,
     mesh_runtime_dir, runtime_base, runtime_base_env_var,
 };
+
+#[cfg(test)]
+mod wire_vectors;
 
 #[cfg(test)]
 mod tests {

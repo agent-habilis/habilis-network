@@ -1,5 +1,7 @@
 //! What can go wrong.
 
+use habilis_network::protocol::js_number::JsUint;
+
 use crate::frame::Frame;
 use crate::player_handle::PlayerHandle;
 
@@ -47,6 +49,15 @@ pub enum RollbackError {
     /// Supply one with `add_local_input` first.
     MissingLocalInput,
 
+    /// The input delay and the prediction window together do not fit the ring of inputs that each player
+    /// keeps, so inputs would be dropped or rolled back to frames that are gone.
+    WindowTooLong {
+        /// The input delay asked for, in frames.
+        input_delay: usize,
+        /// The prediction window asked for, in frames.
+        max_prediction: usize,
+    },
+
     /// Two peers' state checksums disagree for the same frame: they are no
     /// longer simulating the same game.
     ///
@@ -58,9 +69,9 @@ pub enum RollbackError {
         /// The frame that disagreed.
         frame: Frame,
         /// What we computed.
-        local: u128,
+        local: JsUint,
         /// What the peer computed.
-        remote: u128,
+        remote: JsUint,
     },
 }
 
@@ -76,14 +87,23 @@ impl fmt::Display for RollbackError {
                 formatter,
                 "no local input for this frame; call add_local_input before advance_frame"
             ),
+            Self::WindowTooLong {
+                input_delay,
+                max_prediction,
+            } => write!(
+                formatter,
+                "an input delay of {input_delay} frames and a prediction window of {max_prediction} do not fit the input ring"
+            ),
             Self::Desync {
                 frame,
                 local,
                 remote,
             } => write!(
                 formatter,
-                "desync at frame {frame}: local checksum {local:#x} != remote {remote:#x}; \
-                 the simulation is not deterministic (see the Config determinism contract)"
+                "desync at frame {frame}: local checksum {:#x} != remote {:#x}; \
+                 the simulation is not deterministic (see the Config determinism contract)",
+                local.get(),
+                remote.get()
             ),
         }
     }

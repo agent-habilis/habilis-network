@@ -22,6 +22,8 @@ path = "src/lib.rs"
 [dependencies]
 iroh.workspace = true
 habilis-network-iroh-transport-util = { path = "../habilis-network-iroh-transport-util" }
+# The `Table` seam, so that a proof runs a bounded table on an array. The portable half only.
+habilis-network-util = { path = "../habilis-network-util", default-features = false }
 # `CustomAddr` is not re-exported through `iroh`; name it from iroh-base
 # directly. A consumer that patches `iroh` to a fork must patch `iroh-base` to
 # the same repo and rev, or the graph carries two `iroh_base` versions and the
@@ -32,6 +34,8 @@ noq-udp.workspace = true
 n0-watcher.workspace = true
 n0-future = "0.3"
 tokio.workspace = true
+# The vectors of the wire read and write JSON.
+serde_json.workspace = true
 bytes.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
@@ -48,6 +52,8 @@ test-hooks = []
 [dev-dependencies]
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 tokio.workspace = true
+# The vectors of the wire read and write JSON.
+serde_json.workspace = true
 # A local relay server, for the tests that put a connection on the relay.
 iroh-relay = { workspace = true, features = ["server"] }
 # The tables that take a rung away from one node, for the selector's unit tests.

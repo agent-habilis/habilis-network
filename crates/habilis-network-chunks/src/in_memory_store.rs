@@ -12,14 +12,18 @@
 //! one at all, and a caller that needs `Send` gets it from the backend. Every
 //! lock below is taken and released without an await in between.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::iter::Enumerate;
 use std::sync::Mutex;
 use std::{future, slice};
 
 use crate::ChunkError;
+use crate::bind::Bind;
 
-use crate::{ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Root, chunk_hash};
+use crate::{
+    ChunkHash, ChunkMap, ChunkSource, ChunkStore, Coverage, FileId, Live, PassLedger, Root,
+    chunk_hash,
+};
 
 /// Poisoning is a panic in another thread, not a condition worth modelling
 /// separately at every call site.
@@ -40,13 +44,9 @@ pub struct InMemoryStore {
     chunks: Mutex<HashMap<ChunkHash, Vec<u8>>>,
     maps: Mutex<HashMap<Root, ChunkMap>>,
     /// `key -> (size, mtime, root)`, the version gate.
-    binds: Mutex<HashMap<String, (u64, i64, Root)>>,
-    /// Live set for the current reclamation pass. `None` when no pass is open,
-    /// which is what makes a sweep with no preceding `start_marking` clear
-    /// everything rather than silently keeping it — marks are the only thing
-    /// that keeps data alive, and a caller that forgot to mark should find that
-    /// out immediately rather than months later.
-    marks: Mutex<Option<HashSet<ChunkHash>>>,
+    binds: Mutex<HashMap<String, Bind>>,
+    /// The chunks taken while a reclamation pass was open.
+    ledger: PassLedger,
 }
 
 impl InMemoryStore {
@@ -125,16 +125,8 @@ impl InMemoryStore {
             .binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?;
-        let Some((size, mtime, root)) = binds.get(&file.key) else {
-            return Ok(None);
-        };
-        // The version gate. A file at this key with a different size or mtime is
-        // different content, and answering for it under this root is exactly the
-        // silent corruption the gate exists to prevent.
-        if *size != file.size || *mtime != file.mtime {
-            return Ok(None);
-        }
-        Ok(Some(*root))
+        // The version gate is `Bind::root_for`.
+        Ok(binds.get(&file.key).and_then(|bind| bind.root_for(file)))
     }
 
     fn put_now(&self, hash: ChunkHash, bytes: &[u8]) -> Result<(), ChunkError> {
@@ -164,7 +156,7 @@ impl InMemoryStore {
         self.binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?
-            .insert(file.key.clone(), (file.size, file.mtime, root));
+            .insert(file.key.clone(), Bind::of(file, root));
         Ok(())
     }
 
@@ -174,43 +166,7 @@ impl InMemoryStore {
         Ok(())
     }
 
-    fn start_marking_now(&self) -> Result<(), ChunkError> {
-        *self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))? = Some(HashSet::new());
-        Ok(())
-    }
-
-    fn mark_now(&self, root: Root) -> Result<(), ChunkError> {
-        let leaves = {
-            let maps = self.maps.lock().map_err(|_| ChunkError::Poisoned("map"))?;
-            maps.get(&root).map(|map| map.leaves().to_vec())
-        };
-        // Marking a root we hold no row for is a caller error worth naming: it
-        // means the live set was derived from something other than the persisted
-        // maps, which is precisely how a sweep eats live data.
-        let leaves = leaves.ok_or_else(|| {
-            ChunkError::Malformed(
-                "cannot mark a root with no stored chunk map — derive the live set \
-                 from persisted maps, never from an in-memory held-set"
-                    .to_owned(),
-            )
-        })?;
-        let mut marks = self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))?;
-        marks.get_or_insert_with(HashSet::new).extend(leaves);
-        Ok(())
-    }
-
-    fn sweep_now(&self) -> Result<u64, ChunkError> {
-        let mut marks = self
-            .marks
-            .lock()
-            .map_err(|_| ChunkError::Poisoned("mark"))?;
-        let live = marks.take().unwrap_or_default();
+    fn sweep_except_now(&self, live: &Live) -> Result<u64, ChunkError> {
         let mut chunks = self
             .chunks
             .lock()
@@ -255,7 +211,15 @@ impl ChunkSource for InMemoryStore {
 }
 
 impl ChunkStore for InMemoryStore {
-    fn put(&self, hash: ChunkHash, bytes: &[u8]) -> impl Future<Output = Result<(), ChunkError>> {
+    fn ledger(&self) -> &PassLedger {
+        &self.ledger
+    }
+
+    fn put_chunk(
+        &self,
+        hash: ChunkHash,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<(), ChunkError>> {
         future::ready(self.put_now(hash, bytes))
     }
 
@@ -271,19 +235,41 @@ impl ChunkStore for InMemoryStore {
         future::ready(self.set_bind_now(file, root))
     }
 
-    fn start_marking(&self) -> impl Future<Output = Result<(), ChunkError>> {
-        future::ready(self.start_marking_now())
-    }
-
-    fn mark(&self, root: Root) -> impl Future<Output = Result<(), ChunkError>> {
-        future::ready(self.mark_now(root))
-    }
-
-    fn sweep(&self) -> impl Future<Output = Result<u64, ChunkError>> {
-        future::ready(self.sweep_now())
+    fn sweep_except(&self, live: &Live) -> impl Future<Output = Result<u64, ChunkError>> {
+        future::ready(self.sweep_except_now(live))
     }
 
     fn clear(&self, hashes: &[ChunkHash]) -> impl Future<Output = Result<(), ChunkError>> {
         future::ready(self.clear_now(hashes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use super::InMemoryStore;
+    use crate::{ChunkStore, chunk_hash};
+
+    #[test]
+    fn two_chunks_with_the_same_content_count_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let store = InMemoryStore::default();
+        assert_eq!(store.stored_chunks(), 0, "an empty store holds no chunk");
+
+        for bytes in [b"one".as_slice(), b"two".as_slice(), b"one".as_slice()] {
+            let mut put = Box::pin(store.put(chunk_hash(bytes), bytes));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(put.as_mut().poll(&mut context), Poll::Ready(Ok(()))),
+                "the in-memory put is ready"
+            );
+        }
+
+        assert_eq!(
+            store.stored_chunks(),
+            2,
+            "distinct contents count, a repeat does not"
+        );
     }
 }

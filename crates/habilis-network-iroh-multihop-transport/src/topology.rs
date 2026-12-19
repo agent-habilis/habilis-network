@@ -9,38 +9,53 @@
 
 use std::collections::{HashMap, HashSet};
 
+use habilis_network_util::js_number::JsUint;
 use iroh::{EndpointAddr, SecretKey};
 use iroh_base::Signature;
 use n0_future::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
+use crate::admission::{Admission, Limits, Skew};
 use crate::app_id::{AppId, UnderlayId};
-use crate::graph::{Graph, Link};
+use crate::graph::{self, Graph, Link};
 use crate::hop_budget::HopBudget;
 use crate::link_metric::LinkMetric;
 use crate::next_hop;
 use crate::next_hop::NextHop;
+use crate::origin_state::{Expiry, OriginState, Sequenced};
 /// How long a vector stays without a newer one, unless the handle says otherwise.
 pub(crate) const DEFAULT_VECTOR_MAX_AGE: Duration = Duration::from_secs(45);
 
-/// Milliseconds since the Unix epoch: what a vector's `seq` counts.
+/// How far ahead of our wall clock the `seq` of a vector may be: the clock of its origin runs fast. A node with a
+/// fast clock still routes, so the bound is wide (a clock that is minutes off is common, one that is hours off is
+/// broken). It also bounds the memory of a removed origin, which is kept until the wall clock passes its `seq` by
+/// the max age: at most this bound and the max age after the removal, per origin.
+///
+/// The price: an origin whose fast clock is then corrected, a node that restarts after a clock step, has its last
+/// vector remembered as the highest `seq` of its removal, and every new vector of it is refused until the
+/// corrected clock passes that `seq`, for up to this bound. Only the origin does this to itself.
+pub(crate) const MAX_CLOCK_AHEAD: Duration = Duration::from_mins(10);
+
+/// Milliseconds since the Unix epoch: what a vector's `seq` counts. A clock past the bound that a JSON integer holds exactly (a date
+/// 285 000 years out) reads as the bound, so no `seq` that this node makes is one that a reader refuses.
 pub(crate) fn wall_clock_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let millis = since.map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    });
+    JsUint::saturating(millis).get()
 }
 
 /// What a link-vector signature covers, so a signature made for anything else
 /// with the same key can never be replayed as one.
-const LINK_VECTOR_DOMAIN: &[u8] = b"habilis-network-iroh-multihop-transport link-vector v1\0";
+pub(crate) const LINK_VECTOR_DOMAIN: &[u8] =
+    b"habilis-network-iroh-multihop-transport link-vector v1\0";
 
 /// One peer's advertised view of its **own** outbound links plus how to dial its
 /// multihop underlay — the gossiped payload. `seq` orders successive vectors
 /// from the same `origin`; it is the origin's wall-clock time in milliseconds,
 /// so a restart does not start again at 1 and lose to the vectors it sent
-/// before, and a vector older than the max age is refused.
+/// before, and a vector more than the max age behind the wall clock, or more than the clock-ahead bound ahead of it, is refused.
 ///
 /// Signed by the origin's own key. The `origin` field is the verifying key, so
 /// the proof needs nothing else: a node cannot advertise an underlay address, or
@@ -52,16 +67,18 @@ const LINK_VECTOR_DOMAIN: &[u8] = b"habilis-network-iroh-multihop-transport link
 ///
 /// ```
 /// use habilis_network_iroh_multihop_transport::{AppId, LinkVector};
+/// use habilis_network_util::js_number::JsUint;
 /// use iroh_base::{EndpointAddr, SecretKey};
 ///
 /// let secret = SecretKey::from_bytes(&[1u8; 32]);
-/// let vector = LinkVector::signed(&secret, 1, EndpointAddr::new(secret.public()), Vec::new());
+/// let vector = LinkVector::signed(&secret, JsUint::from(1_u32), EndpointAddr::new(secret.public()), Vec::new());
 /// assert_eq!(vector.origin(), AppId::new(secret.public()));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkVector {
     pub(crate) origin: AppId,
-    pub(crate) seq: u64,
+    /// The wall clock in milliseconds at the time of making: at most the bound of a JSON integer in `JavaScript`, which a reader refuses past.
+    pub(crate) seq: JsUint,
     /// How to reach this origin's multihop **underlay** endpoint. A hop with no
     /// advertised underlay address cannot be dialed, so any route through it is
     /// dropped.
@@ -72,7 +89,7 @@ pub struct LinkVector {
     pub(crate) signature: Signature,
 }
 
-fn signing_bytes(
+pub(crate) fn signing_bytes(
     origin: &AppId,
     seq: u64,
     underlay: &EndpointAddr,
@@ -93,7 +110,7 @@ impl LinkVector {
     #[must_use]
     pub fn signed(
         secret: &SecretKey,
-        seq: u64,
+        seq: JsUint,
         underlay: EndpointAddr,
         links: Vec<(AppId, u32)>,
     ) -> Self {
@@ -102,7 +119,7 @@ impl LinkVector {
             .into_iter()
             .map(|(id, cost)| (id, LinkMetric::new(cost)))
             .collect();
-        let signature = secret.sign(&signing_bytes(&origin, seq, &underlay, &links));
+        let signature = secret.sign(&signing_bytes(&origin, seq.get(), &underlay, &links));
         Self {
             origin,
             seq,
@@ -119,8 +136,15 @@ impl LinkVector {
     }
 
     /// Whether the origin signed exactly these fields.
+    /// Whether this vector lists a usable link to `other`.
+    fn names_usably(&self, other: AppId) -> bool {
+        self.links
+            .iter()
+            .any(|(to, metric)| *to == other && metric.is_usable())
+    }
+
     fn is_signed_by_origin(&self) -> bool {
-        let bytes = signing_bytes(&self.origin, self.seq, &self.underlay, &self.links);
+        let bytes = signing_bytes(&self.origin, self.seq.get(), &self.underlay, &self.links);
         self.origin.get().verify(&bytes, &self.signature).is_ok()
     }
 }
@@ -136,21 +160,21 @@ impl LinkVector {
 /// use std::time::Duration;
 ///
 /// use habilis_network_iroh_multihop_transport::{LinkVector, Topology};
+/// use habilis_network_util::js_number::JsUint;
 /// use iroh_base::{EndpointAddr, SecretKey};
 ///
 /// let secret = SecretKey::from_bytes(&[1u8; 32]);
-/// let vector = LinkVector::signed(&secret, 1, EndpointAddr::new(secret.public()), Vec::new());
+/// let vector = LinkVector::signed(&secret, JsUint::from(1_u32), EndpointAddr::new(secret.public()), Vec::new());
 /// let mut topology = Topology::with_max_age(Duration::from_secs(60));
 /// assert!(topology.ingest_at(vector, tokio::time::Instant::now(), 1));
 /// ```
 #[derive(Debug)]
 pub struct Topology {
-    vectors: HashMap<AppId, Held>,
-    /// Origins removed or expired, with the highest `seq` held for each. A vector
-    /// at or below it is refused for one max age, so the last vector of a peer
-    /// that left cannot come back as if new (a late joiner gets it again at its
-    /// next advertisement).
-    tombstones: HashMap<AppId, Tombstone>,
+    /// Every origin that is held or gone. A removed or expired origin is remembered with the highest `seq` held
+    /// for it: a vector at or below it is refused until the wall clock has left it more than the max age behind
+    /// (and one max age has passed since the removal on the monotonic clock), so the last vector of a peer that left
+    /// cannot come back as if new (a late joiner gets it again at its next advertisement).
+    origins: HashMap<AppId, OriginState<LinkVector, Instant>>,
     max_age: Duration,
     /// When a vector last refused for its age was reported in the log.
     last_skew_report: Option<Instant>,
@@ -165,33 +189,24 @@ impl Default for Topology {
     }
 }
 
-/// A removed origin's highest `seq`, and when it was removed.
-#[derive(Debug)]
-struct Tombstone {
-    seq: u64,
-    at: Instant,
-}
-
-/// A held vector and when a newer one last arrived for its origin.
-#[derive(Debug)]
-struct Held {
-    vector: LinkVector,
-    received: Instant,
+impl Sequenced for LinkVector {
+    fn seq(&self) -> u64 {
+        self.seq.get()
+    }
 }
 
 impl Topology {
     /// An empty table whose vectors live for `max_age` without a newer one.
     ///
-    /// The age is also how old a vector may be when it arrives, and how long a
+    /// The age is also how old a vector may be when it arrives, and the least time that a
     /// removed origin is remembered. It trades two things: a short age drops a
     /// peer that only missed a tick or two under load, and a long one keeps the
     /// routes of a crashed peer. A peer's clock more than `max_age` behind ours
-    /// has its vectors refused.
+    /// has its vectors refused, and one more than `MAX_CLOCK_AHEAD` (ten minutes) ahead of it too.
     #[must_use]
     pub fn with_max_age(max_age: Duration) -> Self {
         Self {
-            vectors: HashMap::new(),
-            tombstones: HashMap::new(),
+            origins: HashMap::new(),
             max_age,
             last_skew_report: None,
             generation: 0,
@@ -220,8 +235,8 @@ impl Topology {
         true
     }
 
-    /// Ingest a received vector, keeping it only if its origin signed it, it is
-    /// not older than the max age, it is above what we removed for that origin,
+    /// Ingest a received vector, keeping it only if its origin signed it, its `seq` is within the max age behind our
+    /// wall clock and the clock-ahead bound before it, it is above what we removed for that origin,
     /// and it is newer (`seq`) than what we hold. Returns whether the store
     /// changed.
     pub fn ingest(&mut self, vector: LinkVector) -> bool {
@@ -235,49 +250,46 @@ impl Topology {
         if !vector.is_signed_by_origin() {
             return false;
         }
-        let behind_ms = wall_ms.saturating_sub(vector.seq);
-        if u128::from(behind_ms) > self.max_age.as_millis() {
-            if self.should_report_skew(now) {
-                tracing::warn!(
-                    origin = %vector.origin.fmt_short(),
-                    skew_secs = behind_ms / 1000,
-                    max_age_secs = self.max_age.as_secs(),
-                    "link-state refused: the sender's clock is behind ours by more than \
-                     the max age (or ours is ahead), so it is no hop and no destination \
-                     until the clocks agree"
-                );
-            }
+        let skew_ms = wall_ms.abs_diff(vector.seq.get());
+        let limits = Limits {
+            max_age: self.max_age,
+            max_ahead: MAX_CLOCK_AHEAD,
+        };
+        let standing = OriginState::standing(self.origins.get(&vector.origin), |held| {
+            held.underlay == vector.underlay && held.links == vector.links
+        });
+        let admission = Admission::of(
+            vector.seq.get(),
+            Skew::between(vector.seq.get(), wall_ms),
+            limits,
+            standing,
+        );
+        if admission == Admission::Skewed && self.should_report_skew(now) {
+            tracing::warn!(
+                origin = %vector.origin.fmt_short(),
+                skew_secs = skew_ms / 1000,
+                max_age_secs = self.max_age.as_secs(),
+                "link-state refused: the sender's clock is behind ours by more than the max \
+                 age or ahead of ours by more than the clock-ahead bound, so it is no hop and no destination until the \
+                 clocks agree"
+            );
+        }
+        if !admission.is_taken() {
             return false;
         }
-        if self
-            .tombstones
-            .get(&vector.origin)
-            .is_some_and(|gone| vector.seq <= gone.seq)
-        {
-            return false;
+        // A vector that only renews the one held (the same address and links, a newer seq) keeps its age
+        // fresh and changes no route: the generation stays, and the next hops cached for it stay.
+        if admission == Admission::Change {
+            self.generation += 1;
         }
-        match self.vectors.get(&vector.origin) {
-            Some(existing) if existing.vector.seq >= vector.seq => false,
-            existing => {
-                // A vector that only renews the one held (the same address and links, a newer seq) keeps its age
-                // fresh and changes no route: the generation stays, and the next hops cached for it stay.
-                let renewal = existing.is_some_and(|held| {
-                    held.vector.underlay == vector.underlay && held.vector.links == vector.links
-                });
-                self.tombstones.remove(&vector.origin);
-                if !renewal {
-                    self.generation += 1;
-                }
-                self.vectors.insert(
-                    vector.origin,
-                    Held {
-                        vector,
-                        received: now,
-                    },
-                );
-                true
-            }
-        }
+        self.origins.insert(
+            vector.origin,
+            OriginState::Held {
+                vector,
+                received: now,
+            },
+        );
+        true
     }
 
     /// Drop an origin's advertised links (e.g. when the peer leaves the mesh) and
@@ -287,61 +299,76 @@ impl Topology {
     }
 
     fn remove_at(&mut self, origin: AppId, now: Instant) -> bool {
-        let Some(held) = self.vectors.remove(&origin) else {
+        let Some(gone) = self
+            .origins
+            .get(&origin)
+            .and_then(|state| state.removed(now))
+        else {
             return false;
         };
         self.generation += 1;
-        self.tombstones.insert(
-            origin,
-            Tombstone {
-                seq: held.vector.seq,
-                at: now,
-            },
-        );
+        self.origins.insert(origin, gone);
         true
     }
 
     /// Drop every vector whose newest version arrived more than the max age
     /// before `now`: the peer crashed, or left without a word, and its edges must
-    /// not stay in the graph. Also forgets tombstones older than the max age.
+    /// not stay in the graph. Also forgets the memory of a removal when the wall clock has left its `seq` more than
+    /// the max age behind and the removal is more than the max age old.
     /// Returns how many vectors were dropped.
-    pub fn expire_older_than(&mut self, now: Instant) -> usize {
+    pub fn expire_older_than(&mut self, now: Instant, wall_ms: u64) -> usize {
         let max_age = self.max_age;
-        let stale = self
-            .vectors
-            .iter()
-            .filter(|(_, held)| now.saturating_duration_since(held.received) > max_age);
-        let expired: Vec<AppId> = stale.map(|(origin, _)| *origin).collect();
-        for origin in &expired {
-            self.remove_at(*origin, now);
+        let mut expired = 0;
+        let mut forgotten: Vec<AppId> = Vec::new();
+        let mut removed: Vec<AppId> = Vec::new();
+        for (origin, state) in &self.origins {
+            let age = now.saturating_duration_since(*state.since());
+            match state.expiry(age, wall_ms, max_age) {
+                Expiry::Keep => {}
+                Expiry::Remove => removed.push(*origin),
+                Expiry::Forget => forgotten.push(*origin),
+            }
         }
-        self.tombstones
-            .retain(|_, gone| now.saturating_duration_since(gone.at) <= max_age);
-        expired.len()
+        for origin in &removed {
+            self.remove_at(*origin, now);
+            expired += 1;
+        }
+        for origin in &forgotten {
+            self.origins.remove(origin);
+        }
+        expired
     }
 
-    /// Whether a vector of `origin` was held and removed inside the last max age: the peer
+    /// Whether a vector of `origin` was held and removed, and the memory of it is kept: the peer
     /// left, or its vector expired.
     #[must_use]
     pub fn is_gone(&self, origin: AppId) -> bool {
-        self.tombstones.contains_key(&origin)
+        matches!(self.origins.get(&origin), Some(OriginState::Gone { .. }))
+    }
+
+    /// The vector held for `origin`, if it is held.
+    fn vector_of(&self, origin: &AppId) -> Option<&LinkVector> {
+        self.origins.get(origin).and_then(OriginState::vector)
+    }
+
+    /// Every vector held.
+    fn held(&self) -> impl Iterator<Item = &LinkVector> {
+        self.origins.values().filter_map(OriginState::vector)
     }
 
     /// The underlay address an origin advertised, for dialing a hop through it.
     pub(crate) fn underlay_of(&self, origin: AppId) -> Option<EndpointAddr> {
-        self.vectors
-            .get(&origin)
-            .map(|held| held.vector.underlay.clone())
+        self.vector_of(&origin)
+            .map(|vector| vector.underlay.clone())
     }
 
     /// The application id of the origin whose advertised underlay endpoint is
     /// `underlay_id`, if we hold a vector from it.
     #[must_use]
     pub fn app_id_of(&self, underlay_id: UnderlayId) -> Option<AppId> {
-        self.vectors
-            .iter()
-            .find(|(_, held)| UnderlayId::new(held.vector.underlay.id) == underlay_id)
-            .map(|(origin, _)| *origin)
+        let mut held = self.held();
+        let vector = held.find(|vector| UnderlayId::new(vector.underlay.id) == underlay_id)?;
+        Some(vector.origin)
     }
 
     /// The next hop of a cell at `node` for `dst`, from the vectors that we hold, with the hops that are stuck
@@ -356,14 +383,14 @@ impl Topology {
         waiting: &HashSet<AppId>,
         budget: HopBudget,
     ) -> NextHop {
-        let Some(beyond) = budget.links().checked_sub(1) else {
+        let Some(beyond) = budget.after_first_link() else {
             return NextHop::Unreachable;
         };
         let graph = self.graph();
         // A neighbor with no vector has no underlay address: this node cannot dial it, so it is no candidate
         // until its vector is here.
         let links = graph.links_of(node).iter();
-        let known = links.filter(|(neighbor, _)| self.vectors.contains_key(neighbor));
+        let known = links.filter(|(neighbor, _)| self.vector_of(neighbor).is_some());
         let dialable: Vec<(AppId, LinkMetric)> = known.copied().collect();
         next_hop::next_hop(
             &dialable,
@@ -379,9 +406,7 @@ impl Topology {
     #[must_use]
     pub fn view(&self, self_id: AppId) -> TopologyView {
         let edges: Vec<TopologyEdge> = self
-            .vectors
-            .values()
-            .map(|held| &held.vector)
+            .held()
             .flat_map(|vector| {
                 vector.links.iter().map(move |(to, metric)| TopologyEdge {
                     from: vector.origin.to_string(),
@@ -397,16 +422,25 @@ impl Topology {
     }
 
     /// The directed, metric-weighted graph assembled from every held vector.
+    ///
+    /// A link `a -> b` is an edge only when both ends name it: the vector of `a` lists `b`, and the vector of `b`
+    /// lists `a` ([`graph::usable_link`]). A member that lists a link to a peer that does not list it back would draw
+    /// that peer's cells and drop them until its vector expires, so a lone claim adds no edge. A link comes up when
+    /// the second of the two vectors arrives, not the first.
     fn graph(&self) -> Graph {
         let mut graph = Graph::default();
-        for held in self.vectors.values() {
-            let vector = &held.vector;
+        for vector in self.held() {
             for (neighbor, metric) in &vector.links {
-                graph.insert_link(Link {
-                    from: vector.origin,
-                    to: *neighbor,
-                    cost: *metric,
-                });
+                let named_back = self
+                    .vector_of(neighbor)
+                    .is_some_and(|other| other.names_usably(vector.origin));
+                if graph::usable_link(metric.is_usable(), named_back) {
+                    graph.insert_link(Link {
+                        from: vector.origin,
+                        to: *neighbor,
+                        cost: *metric,
+                    });
+                }
             }
         }
         graph
@@ -470,6 +504,8 @@ mod tests {
 
     use std::collections::{HashMap, HashSet};
 
+    use habilis_network_util::js_number::JsUint;
+
     use super::{LinkVector, Topology};
     use crate::app_id::{AppId, UnderlayId};
     use crate::cell::MAX_CELL_HOPS;
@@ -478,6 +514,25 @@ mod tests {
     use iroh::{EndpointAddr, SecretKey};
 
     use crate::link_metric;
+
+    /// A clock that reads earlier than the last report (a browser clock, or a test that passes a time out of
+    /// order) does not panic: the report is held back, as inside the max age.
+    #[test]
+    fn a_skew_report_with_an_earlier_clock_does_not_panic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let later = Instant::now() + Duration::from_secs(10);
+        let earlier = Instant::now();
+        let mut topology = Topology::with_max_age(Duration::from_secs(45));
+
+        assert!(
+            topology.should_report_skew(later),
+            "the first report goes out"
+        );
+        assert!(
+            !topology.should_report_skew(earlier),
+            "a time before the last report is inside the max age"
+        );
+    }
     fn eid(seed: u8) -> AppId {
         AppId::new(SecretKey::from_bytes(&[seed; 32]).public())
     }
@@ -491,6 +546,7 @@ mod tests {
     }
 
     fn vector(origin: AppId, seq: u64, links: &[(AppId, u32)]) -> LinkVector {
+        let seq = JsUint::new(seq).expect("a test seq within the bound");
         LinkVector::signed(
             &secret_of(origin),
             seq,
@@ -501,8 +557,42 @@ mod tests {
 
     /// Ingest a vector as if it arrived when its own clock said it was made.
     fn ingest(store: &mut Topology, vector: LinkVector) -> bool {
-        let wall = vector.seq;
+        let wall = vector.seq.get();
         store.ingest_at(vector, Instant::now(), wall)
+    }
+
+    /// The links of a mesh whose members all name each other: every link `a -> b` that `b` does not name back gets
+    /// `b -> a` at the same cost, and a member that only others name gets a vector. A link is an edge only when
+    /// both ends name it, so a test that wants a link builds both ends.
+    fn symmetric(links: Vec<(AppId, Vec<(AppId, u32)>)>) -> Vec<(AppId, Vec<(AppId, u32)>)> {
+        let mut by_origin: Vec<(AppId, Vec<(AppId, u32)>)> = links;
+        let mut claims: Vec<(AppId, AppId, u32)> = Vec::new();
+        for (from, out) in &by_origin {
+            for (to, cost) in out {
+                claims.push((*from, *to, *cost));
+            }
+        }
+        for (from, to, cost) in claims {
+            let held = by_origin.iter().position(|(origin, _)| *origin == to);
+            let Some(entry) = held else {
+                by_origin.push((to, vec![(from, cost)]));
+                continue;
+            };
+            if !by_origin[entry].1.iter().any(|(named, _)| *named == from) {
+                by_origin[entry].1.push((from, cost));
+            }
+        }
+        by_origin
+    }
+
+    /// Ingest the vectors of a mesh whose members name each other (see `symmetric`).
+    fn ingest_symmetric(store: &mut Topology, links: Vec<(AppId, Vec<(AppId, u32)>)>) {
+        for (origin, out) in symmetric(links) {
+            assert!(
+                ingest(store, vector(origin, 1, &out)),
+                "a vector of the mesh is taken"
+            );
+        }
     }
 
     fn secs(count: u64) -> Duration {
@@ -569,7 +659,7 @@ mod tests {
         assert!(!store.remove(na), "nothing left to remove");
         let after_second_remove = store.generation();
         assert_eq!(
-            store.expire_older_than(start + secs(46)),
+            store.expire_older_than(start + secs(46), 53_000),
             1,
             "the vector of nb expires"
         );
@@ -627,6 +717,25 @@ mod tests {
         );
     }
 
+    /// A refusal is reported again when a whole max age has passed since the last report, not a nanosecond before.
+    #[test]
+    fn a_refusal_is_reported_again_exactly_at_the_max_age() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut store = Topology::default();
+        let max_age = store.max_age;
+        let start = Instant::now();
+        assert!(store.should_report_skew(start), "the first is reported");
+
+        assert!(
+            !store.should_report_skew(start + max_age - Duration::from_nanos(1)),
+            "a nanosecond before the max age is silent"
+        );
+        assert!(
+            store.should_report_skew(start + max_age),
+            "the max age itself is reported"
+        );
+    }
+
     #[test]
     fn a_vector_refused_for_its_age_is_reported_once_per_max_age() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -669,7 +778,11 @@ mod tests {
             store.ingest_at(vector(na, 41_000, &[(nb, 1)]), start + secs(40), 41_000),
             "a newer vector is accepted after the stale ones"
         );
-        assert_eq!(store.expire_older_than(later), 1, "one old vector expires");
+        assert_eq!(
+            store.expire_older_than(later, 47_000),
+            1,
+            "one old vector expires"
+        );
         assert!(
             store
                 .view(na)
@@ -700,7 +813,7 @@ mod tests {
             "same seq is not fresh"
         );
         assert_eq!(
-            store.expire_older_than(start + secs(46)),
+            store.expire_older_than(start + secs(46), 53_000),
             1,
             "a copy of an old vector expires nothing new"
         );
@@ -719,7 +832,7 @@ mod tests {
             "an expired vector is accepted again when it returns"
         );
         assert_eq!(
-            store.expire_older_than(start + secs(46)),
+            store.expire_older_than(start + secs(46), 53_000),
             1,
             "the returned vector expires nothing at the first window"
         );
@@ -729,9 +842,141 @@ mod tests {
         );
         // Tombstones are kept for one max age, then forgotten.
         assert_eq!(
-            store.expire_older_than(start + secs(92)),
+            store.expire_older_than(start + secs(92), 99_000),
             0,
             "the returned vector expires at the second window"
+        );
+    }
+
+    #[test]
+    fn a_vector_more_than_the_clock_ahead_bound_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        ::habilis_network_test_tracing::expect_warn(
+            "habilis_network_iroh_multihop_transport::topology",
+            "ahead of ours by more than the clock-ahead bound",
+        );
+        let (na, nb) = (eid(1), eid(2));
+        let mut store = Topology::default();
+        let wall = 1_000_000;
+        assert!(
+            store.ingest_at(vector(na, wall + 600_000, &[(nb, 1)]), Instant::now(), wall),
+            "a vector exactly the bound ahead is inside it"
+        );
+        assert!(
+            !store.ingest_at(vector(nb, wall + 660_000, &[(na, 1)]), Instant::now(), wall),
+            "a vector 11 min ahead of our clock is refused"
+        );
+    }
+
+    #[test]
+    fn a_peer_five_minutes_fast_keeps_routing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb) = (eid(1), eid(2));
+        let start = Instant::now();
+        let mut store = Topology::default();
+        let wall = 1_000_000;
+        let fast = |offset: u64| vector(nb, wall + 300_000 + offset, &[(na, 1)]);
+        assert!(
+            store.ingest_at(fast(0), start, wall),
+            "a vector from a clock 5 min fast is taken"
+        );
+        assert!(
+            store.ingest_at(fast(15_000), start + secs(15), wall + 15_000),
+            "its next vector is taken too"
+        );
+        assert_eq!(
+            store.expire_older_than(start + secs(30), wall + 30_000),
+            0,
+            "a peer that keeps sending is not expired"
+        );
+        assert_eq!(store.view(na).edges.len(), 1, "its link is routed");
+    }
+
+    /// A member that lists a link to a peer that does not list it back draws that peer's cells (its claim is the
+    /// only word for the link) and drops them until its vector expires: the link is taken when both ends name it.
+    #[test]
+    fn a_link_that_only_one_end_names_is_no_edge() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (us, liar, honest, dst) = (eid(1), eid(2), eid(3), eid(4));
+        let mut store = Topology::default();
+        let wall = 1_000_000;
+        // We reach both. The liar says it reaches `dst` at cost 1, and `dst` does not list it. The honest hop
+        // and `dst` list each other, at a dearer cost.
+        for origin in [
+            vector(us, wall, &[(liar, 1), (honest, 1)]),
+            vector(liar, wall, &[(us, 1), (dst, 1)]),
+            vector(honest, wall, &[(us, 1), (dst, 5)]),
+            vector(dst, wall, &[(honest, 5)]),
+        ] {
+            assert!(
+                store.ingest_at(origin, Instant::now(), wall),
+                "a vector is taken"
+            );
+        }
+
+        let hop = store.next_hop(us, dst, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN);
+
+        assert_eq!(
+            hop,
+            NextHop::Forward(honest),
+            "the link of the liar to a peer that does not name it back is no edge"
+        );
+    }
+
+    /// The clock of a peer that runs ahead of ours stamps its last vector with a `seq` that the wall clock has not
+    /// reached. The memory of its removal must last until the wall clock passes that `seq` by the max age, or any
+    /// holder of the vector can replay it, and the peer that left is back in the graph.
+    #[test]
+    fn a_vector_of_a_peer_with_a_fast_clock_does_not_come_back_after_it_left() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb) = (eid(1), eid(2));
+        let start = Instant::now();
+        let mut store = Topology::default();
+        let wall_at_start = 100_000;
+        let ahead = vector(nb, wall_at_start + 40_000, &[(na, 1)]);
+        assert!(
+            store.ingest_at(ahead.clone(), start, wall_at_start),
+            "a vector 40 s ahead of our clock is inside the max age"
+        );
+        assert!(store.remove_at(nb, start + secs(1)), "the peer leaves");
+        assert_eq!(
+            store.expire_older_than(start + secs(47), 147_000),
+            0,
+            "the memory of the removal is forgotten one max age after it"
+        );
+
+        assert!(
+            !store.ingest_at(ahead, start + secs(47), wall_at_start + 47_000),
+            "the last vector of the peer that left came back, 7 s after the wall clock reached its seq"
+        );
+    }
+
+    /// Our wall clock steps forward by an hour and back: the step must not make the removal forgotten at once. The memory
+    /// of a removal is kept until one max age has also passed on the monotonic clock, so the last vector of the peer
+    /// that left, replayed once the clock is back, is still refused.
+    #[test]
+    fn a_step_of_our_wall_clock_does_not_forget_a_removal_early() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (na, nb) = (eid(1), eid(2));
+        let start = Instant::now();
+        let mut store = Topology::default();
+        let wall = 100_000;
+        let last = vector(nb, wall, &[(na, 1)]);
+        assert!(
+            store.ingest_at(last.clone(), start, wall),
+            "the vector is taken"
+        );
+        assert!(store.remove_at(nb, start), "the peer leaves");
+
+        assert_eq!(
+            store.expire_older_than(start + secs(1), wall + 3_600_000),
+            0,
+            "an hour on the wall clock and a second on the monotonic one forget nothing"
+        );
+
+        assert!(
+            !store.ingest_at(last, start + secs(2), wall + 2_000),
+            "the replay is refused once the wall clock is back"
         );
     }
 
@@ -768,7 +1013,7 @@ mod tests {
             "a node whose vector expired is accepted with its next vector"
         );
         assert_eq!(
-            store.expire_older_than(start + secs(46)),
+            store.expire_older_than(start + secs(46), 47_000),
             1,
             "the expired vector is counted once"
         );
@@ -859,10 +1104,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nb, nc, nd) = (eid(1), eid(2), eid(3), eid(4));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nb, 1)]));
-        ingest(&mut store, vector(nb, 1, &[(nc, 1)]));
-        ingest(&mut store, vector(nc, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nd, 1, &[]));
+        ingest_symmetric(
+            &mut store,
+            vec![
+                (na, vec![(nb, 1)]),
+                (nb, vec![(nc, 1)]),
+                (nc, vec![(nd, 1)]),
+                (nd, vec![]),
+            ],
+        );
         let none = HashSet::new();
         assert_eq!(
             store.next_hop(na, nd, &none, &HashSet::new(), HopBudget::ORIGIN),
@@ -890,7 +1140,7 @@ mod tests {
         for (origin, underlay) in [(alice, alice_underlay), (bob, bob_underlay)] {
             let signed = LinkVector::signed(
                 &secret_of(origin),
-                1,
+                JsUint::from(1),
                 EndpointAddr::new(underlay.get()),
                 Vec::new(),
             );
@@ -919,25 +1169,31 @@ mod tests {
         );
     }
 
-    /// The origin of a cell needs no vector of the destination: the next hop is a neighbor, and only a neighbor
-    /// has to be dialable. A neighbor that has no vector is no next hop.
+    /// A link is an edge only when both ends name it, so the destination has a vector of its own (it names the link
+    /// back), and a neighbor that has no vector cannot be dialed and is no next hop.
     #[test]
-    fn the_destination_needs_no_vector_and_a_neighbor_without_one_is_no_next_hop() {
+    fn a_member_with_no_vector_is_no_destination_and_no_next_hop() {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nb, nc) = (eid(1), eid(2), eid(3));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nb, 1)]));
-        ingest(&mut store, vector(nb, 1, &[(nc, 1)]));
-        // nc never advertised its own vector, so its underlay addr is unknown.
+        ingest_symmetric(&mut store, vec![(na, vec![(nb, 1)]), (nb, vec![(nc, 1)])]);
         assert_eq!(
             store.next_hop(na, nc, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nb),
-            "the destination needs no vector: nb is a neighbor with one"
+            "a destination that names its link back is reached through nb"
         );
         let mut alone = Topology::default();
         ingest(&mut alone, vector(na, 1, &[(nb, 1)]));
+        ingest(&mut alone, vector(nb, 1, &[(nc, 1)]));
         assert_eq!(
-            alone.next_hop(na, nb, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
+            alone.next_hop(na, nc, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
+            NextHop::Unreachable,
+            "a destination that has no vector names nothing back: its link is no edge"
+        );
+        let mut neighbor = Topology::default();
+        ingest(&mut neighbor, vector(na, 1, &[(nb, 1)]));
+        assert_eq!(
+            neighbor.next_hop(na, nb, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Unreachable,
             "a neighbor with no vector cannot be dialed, so it is no next hop"
         );
@@ -948,10 +1204,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nb, nc, nd) = (eid(1), eid(2), eid(3), eid(4));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nb, 1), (nd, 1)]));
-        ingest(&mut store, vector(nb, 1, &[(nc, 1)]));
-        ingest(&mut store, vector(nc, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nd, 1, &[]));
+        ingest_symmetric(
+            &mut store,
+            vec![
+                (na, vec![(nb, 1), (nd, 1)]),
+                (nb, vec![(nc, 1)]),
+                (nc, vec![(nd, 1)]),
+                (nd, vec![]),
+            ],
+        );
         assert_eq!(
             store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
             NextHop::Forward(nd),
@@ -966,10 +1227,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nx, nh, nd) = (eid(1), eid(2), eid(3), eid(4));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nx, 1), (nh, 1)]));
-        ingest(&mut store, vector(nh, 1, &[(nx, 1)]));
-        ingest(&mut store, vector(nx, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nd, 1, &[]));
+        ingest_symmetric(
+            &mut store,
+            vec![
+                (na, vec![(nx, 1), (nh, 1)]),
+                (nh, vec![(nx, 1)]),
+                (nx, vec![(nd, 1)]),
+                (nd, vec![]),
+            ],
+        );
 
         assert_eq!(
             store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN),
@@ -1003,10 +1269,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (na, nb, nc, nd) = (eid(1), eid(2), eid(3), eid(4));
         let mut store = Topology::default();
-        ingest(&mut store, vector(na, 1, &[(nb, 1), (nc, 1)]));
-        ingest(&mut store, vector(nb, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nc, 1, &[(nd, 1)]));
-        ingest(&mut store, vector(nd, 1, &[]));
+        ingest_symmetric(
+            &mut store,
+            vec![
+                (na, vec![(nb, 1), (nc, 1)]),
+                (nb, vec![(nd, 1)]),
+                (nc, vec![(nd, 1)]),
+                (nd, vec![]),
+            ],
+        );
         let first = store.next_hop(na, nd, &HashSet::new(), &HashSet::new(), HopBudget::ORIGIN);
         let NextHop::Forward(arm) = first else {
             panic!("a way exists: {first:?}");
@@ -1060,13 +1331,13 @@ mod tests {
     fn native_and_browser_routes(tab_cost: u32) -> (Topology, [AppId; 5]) {
         let [src, n1, n2, dst, tab] = [1, 2, 3, 4, 5].map(eid);
         let mut store = Topology::default();
-        for (origin, links) in [
+        for (origin, links) in symmetric(vec![
             (src, vec![(n1, NATIVE_COST), (tab, NATIVE_COST)]),
             (n1, vec![(n2, NATIVE_COST)]),
             (n2, vec![(dst, NATIVE_COST)]),
             (tab, vec![(dst, tab_cost)]),
             (dst, vec![]),
-        ] {
+        ]) {
             assert!(
                 ingest(&mut store, vector(origin, 1, &links)),
                 "a native and a browser vector are accepted together"
@@ -1116,12 +1387,12 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let [alice, bob, carol, tab] = [1, 2, 3, 4].map(eid);
         let mut store = Topology::default();
-        for (origin, links) in [
+        for (origin, links) in symmetric(vec![
             (alice, vec![(carol, NATIVE_COST), (tab, NATIVE_COST)]),
             (carol, vec![(bob, NATIVE_COST)]),
             (tab, vec![(bob, BROWSER_COST)]),
             (bob, vec![]),
-        ] {
+        ]) {
             assert!(
                 ingest(&mut store, vector(origin, 1, &links)),
                 "without the native route the route goes through the browser"
@@ -1178,12 +1449,12 @@ mod tests {
         // whatever those edges cost.
         for (name, cost) in [("native", NATIVE_COST), ("browser", BROWSER_COST)] {
             let mut store = Topology::default();
-            for (origin, links) in [
+            for (origin, links) in symmetric(vec![
                 (src, vec![(hop, cost), (other, cost)]),
                 (hop, vec![(dst, NATIVE_COST)]),
                 (other, vec![(hop, NATIVE_COST), (dst, 3 * NATIVE_COST)]),
                 (dst, vec![]),
-            ] {
+            ]) {
                 assert!(
                     ingest(&mut store, vector(origin, 1, &links)),
                     "the cost of a source changes no choice"
@@ -1275,9 +1546,10 @@ mod tests {
         links.entry(src).or_default().push((dear, 500));
         links.entry(dear).or_default().push((dst, 500));
         links.entry(dst).or_default();
-        for (origin, out) in &links {
+        let mesh = symmetric(links.into_iter().collect());
+        for (origin, out) in mesh {
             assert!(
-                ingest(&mut store, vector(*origin, 1, out.as_slice())),
+                ingest(&mut store, vector(origin, 1, &out)),
                 "every vector of the mesh is accepted"
             );
         }

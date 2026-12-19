@@ -95,30 +95,37 @@ impl<T: Config> Sync<T> {
         self.last_confirmed_frame
     }
 
-    /// How far ahead of the last fully-confirmed frame we have simulated.
-    /// Once this reaches `max_prediction` the session must stall rather than
-    /// guess further — there would be no saved state left to roll back to.
-    pub(crate) fn frames_ahead(&self) -> usize {
-        if self.last_confirmed_frame == Frame::NULL {
-            return usize::try_from(self.current_frame).unwrap_or(0);
-        }
-        usize::try_from(self.current_frame - self.last_confirmed_frame).unwrap_or(0)
+    /// How many frames we have simulated that are not confirmed: the frames after the last confirmed
+    /// one, up to the one before the current frame. Each of them ran on a guess for at least one
+    /// player, and a rollback may have to redo it.
+    #[cfg(test)]
+    fn frames_ahead(&self) -> usize {
+        frames_ahead(self.current_frame, self.last_confirmed_frame)
     }
 
-    /// Record this peer's own input for the current frame.
+    /// Whether the current frame may be simulated: it adds at most `max_prediction` unconfirmed
+    /// frames. A current frame whose inputs are all confirmed adds none, so with a `max_prediction`
+    /// of zero (lockstep) a frame runs exactly when every player's input for it is in.
+    pub(crate) fn may_simulate_current(&self) -> bool {
+        may_simulate(
+            self.current_frame,
+            self.last_confirmed_frame,
+            self.max_prediction,
+        )
+    }
+
+    /// Record this peer's own input for the current frame, and return the frame it is filed under.
+    ///
+    /// Filing is not gated: the prediction window limits the simulation ([`Self::may_simulate_current`]),
+    /// and a peer that waits for the others' input before filing its own would be waited for in turn.
     ///
     /// # Errors
-    /// [`RollbackError::PredictionLimit`] if we are already `max_prediction`
-    /// frames ahead of confirmation — the caller must stop advancing and let
-    /// remote inputs catch up.
-    pub(crate) fn add_local_input(
+    /// [`RollbackError::InvalidPlayer`] if `player` is out of range.
+    pub(crate) fn file_local_input(
         &mut self,
         player: PlayerHandle,
         input: T::Input,
     ) -> Result<Frame, RollbackError> {
-        if self.frames_ahead() >= self.max_prediction {
-            return Err(RollbackError::PredictionLimit);
-        }
         let queue = self
             .input_queues
             .get_mut(player.index())
@@ -126,7 +133,23 @@ impl<T: Config> Sync<T> {
         Ok(queue.add_input(self.current_frame, input))
     }
 
+    /// [`Self::file_local_input`] when the window allows the frame, as the sync tests drive it.
+    #[cfg(test)]
+    fn add_local_input(
+        &mut self,
+        player: PlayerHandle,
+        input: T::Input,
+    ) -> Result<Frame, RollbackError> {
+        if !self.may_simulate_current() {
+            return Err(RollbackError::PredictionLimit);
+        }
+        self.file_local_input(player, input)
+    }
+
     /// Record a remote peer's real input for a specific frame.
+    ///
+    /// Gives the frame that the input was filed under, or [`Frame::NULL`] when the queue refused it (a frame that does not follow the last one, or one
+    /// behind what the queue holds).
     ///
     /// # Errors
     /// [`RollbackError::InvalidPlayer`] if `player` is out of range.
@@ -135,13 +158,12 @@ impl<T: Config> Sync<T> {
         player: PlayerHandle,
         frame: Frame,
         input: T::Input,
-    ) -> Result<(), RollbackError> {
+    ) -> Result<Frame, RollbackError> {
         let queue = self
             .input_queues
             .get_mut(player.index())
             .ok_or(RollbackError::InvalidPlayer(player))?;
-        queue.add_input(frame, input);
-        Ok(())
+        Ok(queue.add_input(frame, input))
     }
 
     /// One input per player for the current frame — real where known,
@@ -176,8 +198,13 @@ impl<T: Config> Sync<T> {
 
     /// Mark every frame through `frame` as having every player's real input,
     /// so the prediction window is measured from there.
+    ///
+    /// Inputs can arrive for frames far ahead of the ones simulated, so the confirmation stops at the
+    /// current frame, the next one to simulate: it is confirmed when every input for it is in, and no
+    /// later frame can be confirmed before it has been looked at.
     pub(crate) fn confirm_through(&mut self, frame: Frame) {
-        self.last_confirmed_frame = self.last_confirmed_frame.max(frame);
+        self.last_confirmed_frame =
+            confirmed_after(self.last_confirmed_frame, frame, self.current_frame);
     }
 
     /// The earliest frame any player's real input contradicted our guess, or
@@ -209,10 +236,10 @@ impl<T: Config> Sync<T> {
     fn adjust_simulation(&mut self, seek_to: Frame, requests: &mut Vec<Request<T>>) {
         let resume_at = self.current_frame;
         let Some(cell) = self.saved_states.by_frame(seek_to) else {
-            // Nothing to roll back to. Only reachable if `max_prediction` was
-            // exceeded without stalling, which `add_local_input` prevents.
+            // Nothing to roll back to. The gate (`may_simulate`) keeps every frame that can be mispredicted in the ring
+            // (`target_is_saved`), and a peer that is gone yields no input, so this is not reachable.
             debug_assert!(
-                false,
+                !target_is_saved(resume_at, seek_to, self.max_prediction + 2),
                 "rollback target {seek_to} is outside the saved window"
             );
             return;
@@ -247,6 +274,37 @@ impl<T: Config> Sync<T> {
         self.input_queues.iter().map(InputQueue::last_added_frame)
     }
 }
+
+/// How many frames are simulated and not confirmed when the next frame to simulate is `current` and
+/// the last confirmed one is `confirmed`: the frames after `confirmed`, up to the one before `current`.
+fn frames_ahead(current: Frame, confirmed: Frame) -> usize {
+    // `Frame::NULL` is -1, so with nothing confirmed every simulated frame counts.
+    let simulated = i64::from(current.get()) - i64::from(confirmed.get()) - 1;
+    usize::try_from(simulated).unwrap_or(0)
+}
+
+/// Whether frame `current` may be simulated with `max_prediction` unconfirmed frames allowed.
+fn may_simulate(current: Frame, confirmed: Frame, max_prediction: usize) -> bool {
+    let adds_one = usize::from(current > confirmed);
+    frames_ahead(current, confirmed) + adds_one <= max_prediction
+}
+
+/// Whether the state of `seek_to` is still in a ring of `cells` saved states, when the next frame to simulate is `current`: a
+/// state is saved before its frame is simulated, so the ring holds the last `cells` frames up to the one before
+/// `current`, and a miss at a frame after `current` has no state to load either.
+fn target_is_saved(current: Frame, seek_to: Frame, cells: usize) -> bool {
+    let back = i64::from(current.get()) - i64::from(seek_to.get());
+    seek_to != Frame::NULL && back >= 0 && back < i64::try_from(cells).unwrap_or(i64::MAX)
+}
+
+/// The last confirmed frame after a confirmation through `reported`, when the next frame to simulate
+/// is `current`: never earlier than before, and never later than `current`.
+fn confirmed_after(confirmed: Frame, reported: Frame, current: Frame) -> Frame {
+    confirmed.max(reported.min(current))
+}
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -442,8 +500,8 @@ mod tests {
         );
         assert_eq!(
             sync.frames_ahead(),
-            2,
-            "two frames are ahead after the confirm"
+            1,
+            "only frame 2 is simulated and unconfirmed after the confirm"
         );
         sync.add_local_input(PlayerHandle::new(0), TestInput(1))
             .expect("confirmation made room again");
@@ -483,6 +541,68 @@ mod tests {
             added,
             vec![Frame::new(0), Frame::NULL],
             "inputs are reported as confirmed or predicted honestly"
+        );
+    }
+
+    #[test]
+    fn one_predicted_frame_is_allowed_once_the_frame_before_it_is_confirmed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut sync: Sync<TestGame> = Sync::new(2, 1, 0, PlayerHandle::new(0));
+        let mut runner = TestRunner::new();
+        sync.add_local_input(PlayerHandle::new(0), TestInput(1))
+            .expect("nothing is simulated yet");
+        step(&mut sync, &mut runner);
+        sync.add_remote_input(PlayerHandle::new(1), Frame::new(0), TestInput(2))
+            .expect("valid player");
+        sync.confirm_through(Frame::new(0));
+
+        let second = sync.add_local_input(PlayerHandle::new(0), TestInput(1));
+
+        assert!(
+            second.is_ok(),
+            "frame 0 is confirmed, so frame 1 is the one predicted frame that is allowed"
+        );
+        assert_eq!(sync.frames_ahead(), 0, "no simulated frame is unconfirmed");
+    }
+
+    #[test]
+    fn with_no_prediction_a_frame_whose_inputs_are_all_real_is_simulated() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut sync: Sync<TestGame> = Sync::new(2, 0, 0, PlayerHandle::new(0));
+        assert_eq!(
+            sync.add_local_input(PlayerHandle::new(0), TestInput(1)),
+            Err(RollbackError::PredictionLimit),
+            "frame 0 is not confirmed, and nothing may be predicted"
+        );
+        sync.add_remote_input(PlayerHandle::new(1), Frame::new(0), TestInput(2))
+            .expect("valid player");
+        sync.confirm_through(Frame::new(0));
+
+        let filed = sync.add_local_input(PlayerHandle::new(0), TestInput(1));
+
+        assert!(
+            filed.is_ok(),
+            "frame 0 is confirmed, so it needs no prediction"
+        );
+    }
+
+    #[test]
+    fn a_confirmation_past_the_simulated_frames_is_held_at_the_last_simulated_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut sync: Sync<TestGame> = Sync::new(2, 8, 0, PlayerHandle::new(0));
+        let mut runner = TestRunner::new();
+        for _ in 0..3 {
+            sync.add_local_input(PlayerHandle::new(0), TestInput(1))
+                .expect("under the limit");
+            step(&mut sync, &mut runner);
+        }
+
+        sync.confirm_through(Frame::new(100));
+
+        assert_eq!(
+            sync.last_confirmed_frame(),
+            Frame::new(3),
+            "a confirmation stops at the current frame, the next one to simulate"
         );
     }
 }

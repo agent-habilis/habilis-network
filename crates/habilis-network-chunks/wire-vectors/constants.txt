@@ -1,0 +1,2 @@
+CHUNK_BYTES	65536
+ROOT_CONTEXT	habilis-network-chunks/root/v1

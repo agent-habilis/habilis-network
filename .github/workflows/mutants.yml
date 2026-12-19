@@ -1,0 +1,59 @@
+name: Mutants
+
+# Every mutant of every crate in `MUTANT_CRATES`, in 8 shards, by hand: a test suite that got weaker, or code whose tests rot,
+# is invisible to the per-diff job of ci.yml. It never blocks anything and has no schedule (open-questions-for-user.md #9:
+# adding the weekly `schedule:` is one line). Run it from the Actions tab, or `cargo task mutants --shard k/8` locally.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: Mutants, shard ${{ matrix.shard }} of 8
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mutants
+
+      - name: Cache cargo-mutants
+        id: mutants-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-mutants
+          key: cargo-mutants-27.1.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-mutants
+        if: steps.mutants-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutants of the shard
+        run: cargo task mutants --shard ${{ matrix.shard }}/8
+
+      - name: Keep the mutants.out directories
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out-${{ matrix.shard }}
+          path: target/mutants/
+          if-no-files-found: ignore

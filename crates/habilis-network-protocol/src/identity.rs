@@ -23,6 +23,8 @@ use iroh_base::{PublicKey, SecretKey, Signature};
 use rand::RngCore;
 use sha2::Sha256;
 
+use habilis_network_util::js_number::JsUint;
+
 use crate::{AuthorKey, DedupKey, SymmetricKey};
 
 /// A per-peer signing identity — just the secret key. The nickname
@@ -155,15 +157,15 @@ pub struct IdentityProof {
     /// The identity key that signed the proof.
     pub identity: PublicKey,
     /// The run counter of the session. A newer run of an identity supersedes the older ones.
-    pub run: u64,
+    pub run: JsUint,
     /// The identity's signature over the session, nickname, mesh and run.
     pub signature: Signature,
 }
 
 impl IdentityProof {
-    /// The longest wire text of a proof: 64 hex digits of key, 20 digits of run, 128 of signature,
-    /// and 2 separators. A body longer than this is not a proof.
-    pub const MAX_TEXT_LEN: usize = 64 + 20 + 128 + 2;
+    /// The longest wire text of a proof: 64 hex digits of key, 16 digits of run (a run is at most
+    /// 2^53 - 1), 128 of signature, and 2 separators. A body longer than this is not a proof.
+    pub const MAX_TEXT_LEN: usize = 64 + 16 + 128 + 2;
 
     /// The wire text of the proof, as `<identity hex>:<run>:<signature hex>`.
     #[must_use]
@@ -176,7 +178,8 @@ impl IdentityProof {
         )
     }
 
-    /// Parse the wire text of a proof. A wrong shape, length or digit gives `None`.
+    /// Parse the wire text of a proof. A wrong shape, length or digit gives `None`, and so does a text that is
+    /// not the canonical one of the proof it names (a run with a sign or a leading zero, capitals in the hex).
     #[must_use]
     pub fn decode(text: &str) -> Option<Self> {
         if text.len() > Self::MAX_TEXT_LEN {
@@ -188,11 +191,20 @@ impl IdentityProof {
             return None;
         }
         let identity: [u8; 32] = parse_hex(identity).ok()?.try_into().ok()?;
-        Some(Self {
-            identity: PublicKey::from_bytes(&identity).ok()?,
-            run: run.parse().ok()?,
-            signature: decode_sig(signature).ok()?,
-        })
+        let identity = PublicKey::from_bytes(&identity).ok()?;
+        let run: u64 = run.parse().ok()?;
+        // The run is a number that a `JavaScript` reader of the proof text holds exactly (the digits go into a script as a number): above
+        // 2^53 - 1 it is no run that a node made, and a `JsUint` cannot hold one.
+        let run = JsUint::new(run)?;
+        let signature = decode_sig(signature).ok()?;
+        let proof = Self {
+            identity,
+            run,
+            signature,
+        };
+        // One proof has one text: a run that reads `+5` or `007`, or a key in capitals, is another text of the
+        // same proof, and the text that comes back is the one that was sent.
+        (proof.encode() == text).then_some(proof)
     }
 }
 
@@ -202,13 +214,20 @@ impl IdentityProof {
 ///
 /// # Panics
 /// If a string is longer than `u32::MAX` bytes: a nickname and a mesh id are far below it.
-fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: u64) -> Vec<u8> {
-    let mut bytes = b"habilis-mesh/identity-proof/v2".to_vec();
+fn proof_bytes(session: &AuthorKey, nickname: &str, mesh: &str, run: JsUint) -> Vec<u8> {
+    claim_bytes(session, nickname.as_bytes(), mesh.as_bytes(), run.get())
+}
+
+/// [`proof_bytes`] on the bytes of the two strings.
+fn claim_bytes(session: &AuthorKey, nickname: &[u8], mesh: &[u8], run: u64) -> Vec<u8> {
+    const LABEL: &[u8] = b"habilis-mesh/identity-proof/v2";
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(LABEL);
     bytes.extend_from_slice(session.as_bytes());
     for text in [nickname, mesh] {
         let length = u32::try_from(text.len()).expect("a nickname and a mesh id are short");
         bytes.extend_from_slice(&length.to_be_bytes());
-        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(text);
     }
     bytes.extend_from_slice(&run.to_be_bytes());
     bytes
@@ -225,7 +244,7 @@ impl Identity {
         session: &AuthorKey,
         nickname: &str,
         mesh: &str,
-        run: u64,
+        run: JsUint,
     ) -> IdentityProof {
         IdentityProof {
             identity: self.public(),
@@ -369,6 +388,11 @@ pub fn write_hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Resul
 /// The 32 bytes of a 64-character lowercase hex string, the one spelling the wire carries for a
 /// key or a hash. `None` for any other length, an uppercase digit, or a non-hex character.
 pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
+    decode_lower_hex_bytes(hex.as_bytes())
+}
+
+/// [`decode_lower_hex_32`] on the bytes of the text.
+fn decode_lower_hex_bytes(hex: &[u8]) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
     }
@@ -378,7 +402,8 @@ pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut bytes = [0u8; 32];
-    for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+    let (pairs, _): (&[[u8; 2]], &[u8]) = hex.as_chunks();
+    for (byte, pair) in bytes.iter_mut().zip(pairs) {
         *byte = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Some(bytes)
@@ -388,7 +413,8 @@ pub(crate) fn decode_lower_hex_32(hex: &str) -> Option<[u8; 32]> {
 pub(crate) fn encode_lower_hex_32(bytes: &[u8; 32]) -> [u8; 64] {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = [0u8; 64];
-    for (pair, byte) in text.chunks_exact_mut(2).zip(bytes) {
+    let (pairs, _): (&mut [[u8; 2]], &mut [u8]) = text.as_chunks_mut();
+    for (pair, byte) in pairs.iter_mut().zip(bytes) {
         pair[0] = DIGITS[usize::from(byte >> 4)];
         pair[1] = DIGITS[usize::from(byte & 0x0f)];
     }
@@ -432,8 +458,9 @@ fn parse_hex(hex: &str) -> Result<Vec<u8>> {
     if !bytes.len().is_multiple_of(2) {
         anyhow::bail!("hex string has odd length");
     }
-    bytes
-        .chunks_exact(2)
+    let (pairs, _): (&[[u8; 2]], &[u8]) = bytes.as_chunks();
+    pairs
+        .iter()
         .map(|pair| Ok((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
         .collect()
 }
@@ -448,6 +475,12 @@ fn hex_nibble(byte: u8) -> Result<u8> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod wire_vectors;
+
 #[cfg(test)]
 mod tests {
     /// A proof goes to the wire text and back, and bad text is refused.
@@ -455,7 +488,7 @@ mod tests {
     fn a_proof_round_trips_through_its_wire_text() {
         let identity = Identity::generate();
         let session = AuthorKey::from([7u8; 32]);
-        let proof = identity.prove(&session, "alice", "mesh", 12);
+        let proof = identity.prove(&session, "alice", "mesh", JsUint::from(12));
         let text = proof.encode();
         assert!(
             text.len() <= super::IdentityProof::MAX_TEXT_LEN,
@@ -466,7 +499,7 @@ mod tests {
             super::verify_proof(&back, &session, "alice", "mesh"),
             "the parsed proof verifies"
         );
-        assert_eq!(back.run, 12, "the run survives");
+        assert_eq!(back.run, JsUint::from(12), "the run survives");
         for bad in [
             "",
             "x",
@@ -481,12 +514,114 @@ mod tests {
         }
     }
 
+    /// The hex of a key or a signature in a roster reads in either case, digit by digit, and a byte that is no digit is
+    /// refused, whatever its place.
+    #[test]
+    fn hex_reads_both_cases_and_refuses_what_is_no_digit() {
+        assert_eq!(
+            super::parse_hex("00afAF9fFa").expect("digits of both cases"),
+            vec![0x00, 0xaf, 0xaf, 0x9f, 0xfa],
+            "each digit keeps its value"
+        );
+        for bad in ["g0", "0g", "0G", "@0", "`0", "/0", ":0", "abc"] {
+            assert!(super::parse_hex(bad).is_err(), "refused: {bad:?}");
+        }
+    }
+
+    /// The longest text of a proof is the one of the largest run, and the cap is its length: the cap is no shorter than
+    /// a real text, which a proof of the largest run decodes from, and a text one digit longer is refused.
+    #[test]
+    fn the_cap_of_the_text_is_the_length_of_the_longest_proof() {
+        let identity = Identity::generate();
+        let session = AuthorKey::from([7u8; 32]);
+        let proof = identity.prove(&session, "alice", "mesh", JsUint::MAX);
+        let text = proof.encode();
+
+        assert_eq!(super::IdentityProof::MAX_TEXT_LEN, 210, "64 + 16 + 128 + 2");
+        assert_eq!(
+            text.len(),
+            super::IdentityProof::MAX_TEXT_LEN,
+            "the longest text"
+        );
+        let back = super::IdentityProof::decode(&text).expect("the text of the largest run parses");
+        assert_eq!(back.run, JsUint::MAX, "the run survives");
+        assert!(
+            super::IdentityProof::decode(&format!("{text}0")).is_none(),
+            "one digit more is refused"
+        );
+    }
+
+    /// The run of a proof is a `JsUint`: the writer cannot make one above 2^53 - 1, and the reader refuses a text that holds one.
+    #[test]
+    fn a_run_is_at_most_the_bound_in_a_proof_and_a_text_above_it_is_no_proof() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let identity = Identity::from_seed(&[5; 32]);
+        let session = AuthorKey::from([6; 32]);
+        for run in [1, MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER] {
+            let run = JsUint::new(run).expect("a run within the bound");
+            let proof = identity.prove(&session, "alice", "mesh", run);
+
+            let read =
+                super::IdentityProof::decode(&proof.encode()).expect("a written proof reads");
+            assert_eq!(read.run, run, "the run survives");
+        }
+        let saturated = JsUint::saturating(u64::MAX);
+        assert_eq!(
+            saturated.get(),
+            MAX_SAFE_INTEGER,
+            "a counter at the end of u64 is the bound"
+        );
+
+        let at_bound = identity.prove(&session, "alice", "mesh", saturated);
+        let text = at_bound.encode();
+        let above = text.replacen(
+            &MAX_SAFE_INTEGER.to_string(),
+            &(MAX_SAFE_INTEGER + 1).to_string(),
+            1,
+        );
+        assert_ne!(above, text, "the text names the run");
+        assert!(
+            super::IdentityProof::decode(&above).is_none(),
+            "a run above the bound is no proof"
+        );
+    }
+
+    /// One proof has one text: a run with a plus sign or a leading zero, and a key or a signature in capitals,
+    /// parsed to the same proof as the canonical text, so two texts named one proof.
+    #[test]
+    fn a_proof_has_one_text() {
+        let identity = Identity::generate();
+        let session = AuthorKey::from([7u8; 32]);
+        let proof = identity.prove(&session, "alice", "mesh", JsUint::from(5));
+        let text = proof.encode();
+        let parts: Vec<&str> = text.split(':').collect();
+        let (key, run, signature) = (parts[0], parts[1], parts[2]);
+        assert_eq!(run, "5", "the run of the proof is five");
+        let variants = [
+            format!("{key}:+5:{signature}"),
+            format!("{key}:05:{signature}"),
+            format!("{key}:005:{signature}"),
+            format!("{}:{run}:{signature}", key.to_uppercase()),
+            format!("{key}:{run}:{}", signature.to_uppercase()),
+        ];
+        for variant in variants {
+            assert!(
+                super::IdentityProof::decode(&variant).is_none(),
+                "another text of the same proof is refused: {variant}"
+            );
+        }
+        assert!(
+            super::IdentityProof::decode(&text).is_some(),
+            "the canonical text is read"
+        );
+    }
+
     /// A proof names the session, the nickname, the mesh and the run: any other value fails.
     #[test]
     fn a_proof_binds_the_session_nickname_mesh_and_run() {
         let identity = Identity::generate();
         let session = AuthorKey::from([7u8; 32]);
-        let proof = identity.prove(&session, "alice", "mesh", 3);
+        let proof = identity.prove(&session, "alice", "mesh", JsUint::from(3));
         assert!(
             super::verify_proof(&proof, &session, "alice", "mesh"),
             "the proof verifies"
@@ -495,7 +630,10 @@ mod tests {
             !super::verify_proof(&proof, &session, "bob", "mesh"),
             "another nickname fails"
         );
-        let other_run = super::IdentityProof { run: 4, ..proof };
+        let other_run = super::IdentityProof {
+            run: JsUint::from(4),
+            ..proof
+        };
         assert!(
             !super::verify_proof(&other_run, &session, "alice", "mesh"),
             "another run fails"
@@ -508,7 +646,7 @@ mod tests {
     fn a_proof_does_not_verify_for_another_split_of_the_same_bytes() {
         let identity = Identity::generate();
         let session = AuthorKey::from([7u8; 32]);
-        let proof = identity.prove(&session, "a\0b", "c", 1);
+        let proof = identity.prove(&session, "a\0b", "c", JsUint::from(1));
         assert!(
             super::verify_proof(&proof, &session, "a\0b", "c"),
             "the proof verifies for its own claim"
@@ -517,23 +655,6 @@ mod tests {
             !super::verify_proof(&proof, &session, "a", "b\0c"),
             "the proof of one claim verified for another claim with the same bytes"
         );
-    }
-
-    /// The bytes that a proof signs are pinned: a change of this literal is a change of the wire format
-    /// (the proof of a `joined` frame), and it must be a decision named in the changelog.
-    #[test]
-    fn the_bytes_of_a_proof_are_pinned() {
-        let session = AuthorKey::from([7u8; 32]);
-        let bytes = super::proof_bytes(&session, "alice", "mesh", 3);
-        let hex = super::to_hex(&bytes);
-        let expected = concat!(
-            "686162696c69732d6d6573682f6964656e746974792d70726f6f662f7632", // the label, v2
-            "0707070707070707070707070707070707070707070707070707070707070707", // the session key
-            "00000005616c696365", // the length of the nickname, then `alice`
-            "000000046d657368",   // the length of the mesh, then `mesh`
-            "0000000000000003",   // the run
-        );
-        assert_eq!(hex, expected, "the signed bytes of a proof changed");
     }
 
     /// The identity key is the one a restarted member keeps: its seed round-trips, so the
@@ -551,6 +672,7 @@ mod tests {
     }
     use super::{Identity, decode_sig, dedup_key16, encode_hex, encode_pubkey, verify};
     use crate::AuthorKey;
+    use habilis_network_util::js_number::{JsUint, MAX_SAFE_INTEGER};
 
     use crate::crypto;
     use std::fmt;
@@ -732,7 +854,12 @@ mod tests {
             "another seed shows another key on the same mesh"
         );
         let derived = node.for_mesh("mesh-a");
-        let proof = derived.prove(&node.for_mesh("session").author_key(), "n", "mesh-a", 1);
+        let proof = derived.prove(
+            &node.for_mesh("session").author_key(),
+            "n",
+            "mesh-a",
+            JsUint::from(1),
+        );
         assert_eq!(
             proof.identity.as_bytes(),
             first.as_bytes(),

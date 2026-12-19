@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use habilis_network_iroh_multihop_transport::{
     AppId, CostRefresh, HandleConfig, LinkVector, MultihopHandle, underlay_secret,
 };
+use habilis_network_util::js_number::JsUint;
 use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
@@ -181,7 +182,7 @@ fn vector_at(
         .duration_since(UNIX_EPOCH)
         .expect("after the epoch");
     let seq = u64::try_from(since_epoch.as_millis()).expect("fits");
-    LinkVector::signed(secret, seq, underlay, app_links(links))
+    LinkVector::signed(secret, JsUint::saturating(seq), underlay, app_links(links))
 }
 
 /// `links` with each end as an application id.
@@ -251,7 +252,8 @@ async fn run(mode: Mode, seeds: [u8; 4]) -> (FirstHop, Duration) {
     // Every node holds the vector of every other one, as gossip does; alice holds the vector of the
     // slow relay with the address of the proxy.
     let relay_links = vec![(alice.id, FIXED), (bob.id, FIXED)];
-    let bob_links = vec![(fast_id, FIXED)];
+    // Every link is named by both of its ends: bob names both relays, as they name it.
+    let bob_links = vec![(slow_id, FIXED), (fast_id, FIXED)];
     let vectors = [
         slow.link_vector(app_links(&relay_links)),
         fast.link_vector(app_links(&relay_links)),

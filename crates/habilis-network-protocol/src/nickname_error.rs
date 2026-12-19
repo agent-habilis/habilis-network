@@ -1,4 +1,6 @@
 use serde::de;
+
+use crate::identifier::{self, Refusal};
 use std::borrow::Borrow;
 use std::fmt;
 use std::str::FromStr;
@@ -119,8 +121,8 @@ impl fmt::Display for NicknameError {
                 write!(
                     formatter,
                     "nickname must be {}..={} characters, got {len}",
-                    super::identifier::MIN_CHARS,
-                    super::identifier::MAX_CHARS
+                    identifier::MIN_CHARS,
+                    identifier::MAX_CHARS
                 )
             }
             NicknameError::Charset(value) => {
@@ -143,15 +145,11 @@ impl Nickname {
     /// characters, or contains a forbidden scalar (see
     /// `is_forbidden`).
     pub fn try_new(value: &str) -> Result<Self, NicknameError> {
-        let value: String = value.to_owned();
-        let count = value.chars().count();
-        if !(super::identifier::MIN_CHARS..=super::identifier::MAX_CHARS).contains(&count) {
-            return Err(NicknameError::Length(count));
+        match identifier::refusal(value.chars(), identifier::is_forbidden) {
+            None => Ok(Self(value.to_owned())),
+            Some(Refusal::Length(count)) => Err(NicknameError::Length(count)),
+            Some(Refusal::Charset) => Err(NicknameError::Charset(value.to_owned())),
         }
-        if value.chars().any(super::identifier::is_forbidden) {
-            return Err(NicknameError::Charset(value));
-        }
-        Ok(Self(value))
     }
 
     /// Generate a random `word-word` nickname from the curated wordlist.
@@ -170,6 +168,24 @@ impl Nickname {
 #[cfg(test)]
 mod tests {
     use super::Nickname;
+    use std::borrow::Borrow;
+    use std::collections::HashMap;
+
+    /// A nickname reads as its text through `AsRef`, and a map keyed by nicknames finds one by its `&str`.
+    #[test]
+    fn a_nickname_borrows_as_its_text() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let nickname = Nickname::try_new("alice").expect("a valid nickname");
+        let as_ref: &str = nickname.as_ref();
+        let borrowed: &str = nickname.borrow();
+        assert_eq!(as_ref, "alice", "AsRef gives the text");
+        assert_eq!(borrowed, "alice", "Borrow gives the text");
+
+        let mut roster = HashMap::new();
+        roster.insert(nickname, 7);
+        assert_eq!(roster.get("alice"), Some(&7), "found by its text");
+        assert_eq!(roster.get("bob"), None, "and not by another");
+    }
 
     #[test]
     fn accepts_valid_nicknames() {

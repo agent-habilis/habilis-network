@@ -35,7 +35,7 @@ impl Holder<'_> {
 
     /// The answer to the request in `request`, asked by the connection of `from`. Every case that gives nothing gives
     /// the same absent bytes: a probe cannot tell a root that no slice names from a chunk that is not held, or a
-    /// request over the budget from either.
+    /// request over the budget from either. There is one place that writes the absent bytes: here.
     pub(crate) async fn answer(
         self,
         budget: &mut ChunkServeBudget,
@@ -43,33 +43,37 @@ impl Holder<'_> {
         request: &[u8],
         now: Instant,
     ) -> Vec<u8> {
-        let Some(request) = ChunkRequest::decode(request) else {
-            return ABSENT.to_vec();
-        };
+        let given = self.give(budget, from, request, now).await;
+        given.unwrap_or_else(|| ABSENT.to_vec())
+    }
+
+    /// The map or the chunk that `request` asks for, or nothing, for whatever reason.
+    async fn give(
+        self,
+        budget: &mut ChunkServeBudget,
+        from: EndpointId,
+        request: &[u8],
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let request = ChunkRequest::decode(request)?;
         // A stranger comes first, so it cannot use the budget of the members.
         if self.proven.trusted_signer(from).is_none() || !budget.admit(from, now) {
-            return ABSENT.to_vec();
+            return None;
         }
         let root = match request {
             ChunkRequest::Map(root) | ChunkRequest::Chunk { root, .. } => root,
         };
         if !self.docs.names_root(root) {
-            return ABSENT.to_vec();
+            return None;
         }
-        let Ok(Some(map)) = self.chunks.map(root).await else {
-            return ABSENT.to_vec();
-        };
+        let map = self.chunks.map(root).await.ok()??;
         match request {
-            ChunkRequest::Map(_) => encode_map(&map),
+            ChunkRequest::Map(_) => Some(encode_map(&map)),
             ChunkRequest::Chunk { index, .. } => {
-                let leaf = usize::try_from(index).ok().and_then(|at| map.leaf(at));
-                let Some(hash) = leaf else {
-                    return ABSENT.to_vec();
-                };
-                match self.chunks.chunk(hash).await {
-                    Ok(Some(bytes)) => encode_chunk(&bytes),
-                    Ok(None) | Err(_) => ABSENT.to_vec(),
-                }
+                let at = usize::try_from(index).ok()?;
+                let hash = map.leaf(at)?;
+                let bytes = self.chunks.chunk(hash).await.ok()??;
+                Some(encode_chunk(&bytes))
             }
         }
     }

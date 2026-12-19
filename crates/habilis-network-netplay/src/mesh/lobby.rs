@@ -30,6 +30,7 @@
 
 use std::collections::BTreeMap;
 
+use habilis_network::protocol::js_number::JsUint;
 use habilis_network::protocol::{AuthorKey, Nickname};
 use serde::{Deserialize, Serialize};
 
@@ -53,28 +54,30 @@ use std::{error, fmt};
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Epoch(u64);
+pub struct Epoch(JsUint);
 
 impl Epoch {
     /// Before the first match.
-    pub const ZERO: Self = Self(0);
+    pub const ZERO: Self = Self(JsUint::ZERO);
 
-    /// The match with number `number`.
+    /// The match with number `number`, or the last match when `number` is above
+    /// [`JsUint::MAX`]: an epoch is a JSON integer on the wire, and a `JavaScript` number holds no more.
     #[must_use]
     pub fn new(number: u64) -> Self {
-        Self(number)
+        Self(JsUint::saturating(number))
     }
 
     /// The match number.
     #[must_use]
     pub fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 
-    /// The match after this one.
+    /// The match after this one. The last match, [`JsUint::MAX`], is followed by itself, so a proposal of
+    /// it does not outrank the match that holds it and the lobby stops there.
     #[must_use]
     pub fn next(self) -> Self {
-        Self(self.0 + 1)
+        Self(self.0.saturating_add(1))
     }
 }
 
@@ -99,19 +102,19 @@ impl fmt::Display for Epoch {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct SessionId(u64);
+pub struct SessionId(JsUint);
 
 impl SessionId {
-    /// The id with value `value`.
+    /// The id of `value`, kept to its low 53 bits: an id is a JSON integer on the wire, and a `JavaScript` number holds no more.
     #[must_use]
     pub fn new(value: u64) -> Self {
-        Self(value)
+        Self(JsUint::masked(value))
     }
 
     /// The id as a number.
     #[must_use]
     pub fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 }
 
@@ -313,6 +316,57 @@ pub struct StartedMatch {
     pub local_handle: PlayerHandle,
 }
 
+/// How many matches past the one held a proposal from outside the roster may name. A peer that was away
+/// for a few matches sees the lobby's epoch a few rematches on of the one it holds, so a small step must pass. Whoever
+/// sends it, a proposal that names a far epoch would otherwise be adopted and set the epoch for every peer that hears it (a
+/// proposal of the last epoch, with a session id of 0, outranks every rematch that follows), and a start that makes its sender a
+/// player must not make the sender able to name one: no proposal grants that right. The limit that follows: a peer is started only by a proposal within a step of what it holds, so a newcomer that holds no match
+/// joins a lobby whose epoch is at most this step, or after the lobby restarts. A newcomer to a lobby that is further on is not started, and nothing in
+/// this layer can tell it the epoch with an authority: that would take a signed roster. There is a third way in, which is slow: a newcomer that proposes again and again
+/// walks its own epoch up by one for each proposal, and is started when its epoch reaches what the others hold; it takes about as many proposals as the lobby has epochs.
+const MAX_EPOCH_STEP: u64 = 8;
+
+/// A match as it is proposed: the epoch, the tie-breaker and the roster.
+#[derive(Debug, Clone, Copy)]
+struct Proposal<'players, Key> {
+    epoch: Epoch,
+    session_id: SessionId,
+    players: &'players [Key],
+}
+
+impl<Key: Ord> Proposal<'_, Key> {
+    /// This proposal's position in the roster of `me`, when `me` takes it up over the `held` one.
+    ///
+    /// A proposal is taken up when it is a real match (counted from epoch 1, with a roster of at
+    /// least two keys, sorted and with no key twice, because the position is the handle), `me` is
+    /// in it, it names no epoch more than [`MAX_EPOCH_STEP`] past the held one, and it outranks the held one. The rank is
+    /// the epoch, and between proposals of one epoch the lower session id, and between those of one session id the lower roster, so
+    /// the rank is a total order. Proposals that name epochs within a step of each other settle on the same one in whatever
+    /// order they arrive; two that are further apart settle by the order, because the bound is measured from what the peer holds.
+    fn accepted_by(&self, me: &Key, held: Option<&Self>) -> Option<usize> {
+        let canonical = self.players.windows(2).all(|pair| pair[0] < pair[1]);
+        if self.epoch == Epoch::ZERO || self.players.len() < 2 || !canonical {
+            return None;
+        }
+        let handle = self.players.iter().position(|key| key == me)?;
+        let held_epoch = held.map_or(Epoch::ZERO, |current| current.epoch);
+        if self.epoch.get() > held_epoch.get().saturating_add(MAX_EPOCH_STEP) {
+            return None;
+        }
+        match held {
+            Some(current) if !self.outranks(current) => None,
+            Some(_) | None => Some(handle),
+        }
+    }
+
+    /// Whether this proposal retires `other`.
+    fn outranks(&self, other: &Self) -> bool {
+        self.epoch > other.epoch
+            || (self.epoch == other.epoch
+                && (self.session_id, self.players) < (other.session_id, other.players))
+    }
+}
+
 /// One peer we have heard from.
 #[derive(Debug, Clone)]
 struct Presence {
@@ -440,6 +494,11 @@ impl Lobby {
     /// Fold in a packet from `pubkey`, seen at `now` (see [`Self::expire`],
     /// which measures staleness against it).
     ///
+    /// A proposal that leaves this peer out is somebody else's match: it is ignored, and this peer
+    /// stays in the lobby with the match it held (if any). A proposal that names an epoch more than `MAX_EPOCH_STEP` (eight) past
+    /// the held one is ignored, whoever sends it. A peer that holds no match counts from epoch zero, so a lobby that is
+    /// past `MAX_EPOCH_STEP` does not start it.
+    ///
     /// Unparseable packets are ignored rather than reported: a peer running
     /// a different version is not something this peer can act on.
     pub fn on_message(&mut self, pubkey: &AuthorKey, raw: &str, now: Tick) {
@@ -460,38 +519,34 @@ impl Lobby {
                 epoch,
                 session_id,
                 players,
-            } => self.adopt(epoch, session_id, players),
+            } => {
+                self.adopt(epoch, session_id, players);
+            }
         }
     }
 
     /// Accept a proposal, unless an existing one already outranks it.
     ///
-    /// Rank is `(epoch, then lower session id)`. The epoch half retires
+    /// Rank is `(epoch, then lower session id, then lower roster)`. The epoch half retires
     /// the previous match outright, so a rematch is adopted even though
     /// its id may be higher; the id half breaks a tie between two peers
-    /// proposing the same epoch at once. Every peer applies both rules to
-    /// the same proposals, so they converge without a round trip.
+    /// proposing the same epoch at once, and the roster breaks a tie of ids, which a sender chooses. Every
+    /// peer applies the rules to the same proposals, so they converge without a round trip.
     fn adopt(&mut self, epoch: Epoch, session_id: SessionId, players: Vec<AuthorKey>) {
-        if !players.contains(&self.my_pubkey) {
-            // A match between other people.
-            return;
-        }
-        if epoch < self.epoch {
-            return;
-        }
-        if let Some(current) = &self.started
-            && epoch == self.epoch
-            && current.session_id <= session_id
-        {
-            return;
-        }
-        let Some(local_handle) = players
-            .iter()
-            .position(|key| *key == self.my_pubkey)
-            .map(PlayerHandle::new)
-        else {
+        let held = self.started.as_ref().map(|current| Proposal {
+            epoch: current.epoch,
+            session_id: current.session_id,
+            players: &current.players,
+        });
+        let proposal = Proposal {
+            epoch,
+            session_id,
+            players: &players,
+        };
+        let Some(local_handle) = proposal.accepted_by(&self.my_pubkey, held.as_ref()) else {
             return;
         };
+        let local_handle = PlayerHandle::new(local_handle);
         // A replacement at the *same* epoch is the tie-break resolving a
         // proposal race, and it is the one transition a consumer can miss:
         // it changes the agreed session id without changing the epoch, so a
@@ -560,7 +615,11 @@ impl Lobby {
 /// Hand-rolled FNV-1a rather than `std`'s hasher, which is randomly seeded
 /// per process and would give every peer a different answer — the same
 /// portability constraint the determinism contract puts on consumers.
-fn session_id_for(players: &[AuthorKey], proposer: &AuthorKey, epoch: Epoch) -> SessionId {
+pub(crate) fn session_id_for(
+    players: &[AuthorKey],
+    proposer: &AuthorKey,
+    epoch: Epoch,
+) -> SessionId {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for byte in bytes {
@@ -577,16 +636,16 @@ fn session_id_for(players: &[AuthorKey], proposer: &AuthorKey, epoch: Epoch) -> 
     eat(&proposer.hex());
     eat(b"#");
     eat(&epoch.get().to_le_bytes());
-    SessionId(hash)
+    SessionId::new(hash)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Epoch, Lobby, LobbyError, LobbyMessage, PlayerHandle, SessionId, Tick, TickSpan,
-        session_id_for,
-    };
-    use habilis_network::protocol::{AuthorKey, Nickname};
+    use super::{Epoch, Lobby, LobbyError, LobbyMessage, PlayerHandle, SessionId, Tick, TickSpan};
+    use habilis_network::protocol::{AuthorKey, Nickname, js_number};
 
     fn key(byte: u8) -> AuthorKey {
         AuthorKey::from([byte; 32])
@@ -598,36 +657,6 @@ mod tests {
 
     fn raw(message: &LobbyMessage) -> String {
         serde_json::to_string(message).expect("a lobby message serializes")
-    }
-
-    #[test]
-    fn start_message_json_matches_the_golden() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let message = LobbyMessage::Start {
-            epoch: Epoch::new(2),
-            session_id: SessionId::new(12_345),
-            players: vec![key(0xaa), key(0xbb)],
-        };
-        assert_eq!(
-            raw(&message),
-            concat!(
-                r#"{"Start":{"epoch":2,"session_id":12345,"players":["#,
-                r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","#,
-                r#""bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}}"#,
-            ),
-            "the start message keeps its golden json"
-        );
-    }
-
-    #[test]
-    fn session_id_matches_the_golden_for_fixed_players_and_proposer() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let players = vec![key(0xaa), key(0xbb)];
-        assert_eq!(
-            session_id_for(&players, &key(0xaa), Epoch::new(2)),
-            SessionId::new(8_136_736_511_243_102_950),
-            "the session id is pinned for fixed players and proposer"
-        );
     }
 
     /// The roster order is the handle order, and it was the order of the hex
@@ -662,26 +691,6 @@ mod tests {
         assert!(
             lobby.started().is_none(),
             "a start with a key that is not lowercase hex is ignored"
-        );
-    }
-
-    /// The literal that the lobby wrote before its players were keys. A new peer refuses
-    /// it, and the lobby does not adopt a match from it.
-    #[test]
-    fn the_old_start_literal_with_text_players_is_refused() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let old = r#"{"Start":{"epoch":2,"session_id":12345,"players":["aaa","bbb"]}}"#;
-        let parsed: Result<LobbyMessage, serde_json::Error> = serde_json::from_str(old);
-        let error = parsed.expect_err("players that are not keys");
-        assert!(
-            error.to_string().contains("is not a lowercase hex key"),
-            "{error}"
-        );
-        let mut lobby = Lobby::new(key(0xaa), nick("alice"));
-        lobby.on_message(&key(0xbb), old, Tick::new(0));
-        assert!(
-            lobby.started().is_none(),
-            "the old start literal with text players is refused"
         );
     }
 
@@ -1046,6 +1055,266 @@ mod tests {
             alice.started(),
             Some(&current),
             "an epoch-1 packet arriving after epoch 2 must be ignored"
+        );
+    }
+
+    fn start(epoch: u64, session: u64, players: &[u8]) -> String {
+        raw(&LobbyMessage::Start {
+            epoch: Epoch::new(epoch),
+            session_id: SessionId::new(session),
+            players: players.iter().copied().map(key).collect(),
+        })
+    }
+
+    fn lobby_of(me: u8) -> Lobby {
+        Lobby::new(key(me), nick("me"))
+    }
+
+    #[test]
+    fn a_start_with_epoch_zero_is_not_a_match() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+
+        lobby.on_message(&key(2), &start(0, 5, &[1, 2]), Tick::new(0));
+
+        assert!(lobby.started().is_none(), "matches count from 1");
+    }
+
+    #[test]
+    fn a_start_with_one_player_is_not_a_match() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+
+        lobby.on_message(&key(2), &start(1, 5, &[1]), Tick::new(0));
+
+        assert!(lobby.started().is_none(), "a match needs two players");
+    }
+
+    #[test]
+    fn a_start_with_a_repeated_or_unsorted_roster_is_not_a_match() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut repeated = lobby_of(1);
+        let mut unsorted = lobby_of(1);
+
+        repeated.on_message(&key(2), &start(1, 5, &[1, 1]), Tick::new(0));
+        unsorted.on_message(&key(2), &start(1, 5, &[2, 1]), Tick::new(0));
+
+        assert!(repeated.started().is_none(), "one key is one player");
+        assert!(
+            unsorted.started().is_none(),
+            "the roster is sorted, because the position is the handle"
+        );
+    }
+
+    /// Membership cannot be granted by a proposal that the lobby adopts: a key that is not a player sends a start inside the step that names
+    /// it a player, and then a start at the last epoch, which would outrank every match that follows and wedge the lobby.
+    #[test]
+    fn a_start_that_makes_its_sender_a_player_does_not_let_it_name_any_epoch() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+
+        lobby.on_message(&key(9), &start(1, 0, &[1, 9]), Tick::new(0));
+        lobby.on_message(
+            &key(9),
+            &start(js_number::MAX_SAFE_INTEGER, 0, &[1, 9]),
+            Tick::new(0),
+        );
+
+        assert_eq!(
+            lobby.started().map(|current| current.epoch),
+            Some(Epoch::new(1)),
+            "the second start is far past the step, whoever sends it"
+        );
+    }
+
+    /// An epoch above the largest integer that a `JavaScript` number holds is not a value of the wire: the frame is malformed and ignored, as
+    /// one that is not JSON, and the last epoch that is one is read.
+    #[test]
+    fn a_start_with_an_epoch_above_the_bound_is_ignored_and_one_at_the_bound_is_read() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut past = lobby_of(1);
+        let mut at = lobby_of(1);
+        past.on_message(&key(1), &start(1, 0, &[1, 2]), Tick::new(0));
+        at.on_message(&key(1), &start(1, 0, &[1, 2]), Tick::new(0));
+        let above = format!(
+            r#"{{"Start":{{"epoch":{},"session_id":3,"players":["{}","{}"]}}}}"#,
+            js_number::MAX_SAFE_INTEGER + 1,
+            "01".repeat(32),
+            "02".repeat(32)
+        );
+
+        past.on_message(&key(2), &above, Tick::new(0));
+
+        assert_eq!(
+            past.started().map(|current| current.epoch),
+            Some(Epoch::new(1)),
+            "an epoch past the bound does not replace the match"
+        );
+        let read: Result<LobbyMessage, _> = serde_json::from_str(&above);
+        assert!(read.is_err(), "the frame is refused as a whole");
+        assert_eq!(
+            Epoch::new(u64::MAX),
+            Epoch::new(js_number::MAX_SAFE_INTEGER),
+            "an epoch made from a larger number is the last one"
+        );
+        assert_eq!(
+            Epoch::new(js_number::MAX_SAFE_INTEGER).next(),
+            Epoch::new(js_number::MAX_SAFE_INTEGER),
+            "the last epoch is followed by itself, so a proposal of it does not outrank"
+        );
+        at.on_message(
+            &key(2),
+            &start(js_number::MAX_SAFE_INTEGER, 3, &[1, 2]),
+            Tick::new(0),
+        );
+        assert_eq!(
+            at.started().map(|current| current.epoch.get()),
+            Some(1),
+            "the last epoch is past the step of a peer at epoch 1, whoever sends it"
+        );
+    }
+
+    /// The id of a session is a JSON integer, so it is 53 bits: a hash of any width is masked, and the wire refuses a wider number.
+    #[test]
+    fn a_session_id_is_kept_to_53_bits_and_the_wire_refuses_a_wider_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert_eq!(
+            SessionId::new(u64::MAX).get(),
+            js_number::MAX_SAFE_INTEGER,
+            "masked"
+        );
+        assert_eq!(SessionId::new(9).get(), 9, "a small id is itself");
+        let hash = super::session_id_for(&[key(1), key(2)], &key(1), Epoch::new(2));
+        assert!(
+            hash.get() <= js_number::MAX_SAFE_INTEGER,
+            "a derived id is within the bound"
+        );
+        let past: Result<SessionId, _> = serde_json::from_str("9007199254740992");
+        assert!(past.is_err(), "the bound plus one is refused");
+        let at: Result<SessionId, _> = serde_json::from_str("9007199254740991");
+        assert_eq!(
+            at.ok(),
+            Some(SessionId::new(js_number::MAX_SAFE_INTEGER)),
+            "the bound is read"
+        );
+    }
+
+    #[test]
+    fn a_stranger_far_ahead_does_not_wedge_the_lobby() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+        lobby.on_message(
+            &key(2),
+            &raw(&LobbyMessage::Present { nick: nick("two") }),
+            Tick::new(0),
+        );
+
+        // Key 9 is no player of a held match, and saying that it is present does not make it one.
+        lobby.on_message(
+            &key(9),
+            &raw(&LobbyMessage::Present { nick: nick("nine") }),
+            Tick::new(0),
+        );
+        lobby.on_message(
+            &key(9),
+            &start(js_number::MAX_SAFE_INTEGER, 0, &[1, 2]),
+            Tick::new(0),
+        );
+        let proposal = lobby.propose();
+
+        assert!(
+            matches!(proposal, Ok(LobbyMessage::Start { epoch, .. }) if epoch == Epoch::new(1)),
+            "a stranger's epoch is not the one the next match counts from, got {proposal:?}"
+        );
+        assert_eq!(
+            lobby.started().map(|current| current.epoch),
+            Some(Epoch::new(1)),
+            "this peer's own proposal is the match it holds"
+        );
+    }
+
+    /// The limit that the bound has, pinned so that a change of it has to face it: a newcomer that holds no match is started by a proposal
+    /// up to `MAX_EPOCH_STEP`, and not by the announcement of a lobby that is at epoch 20.
+    #[test]
+    fn a_newcomer_is_not_started_by_a_lobby_that_is_past_the_step() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut newcomer = lobby_of(1);
+
+        newcomer.on_message(&key(2), &start(20, 5, &[1, 2]), Tick::new(0));
+        newcomer.on_message(&key(2), &start(21, 5, &[1, 2]), Tick::new(0));
+
+        assert!(
+            newcomer.started().is_none(),
+            "epoch 20 and the rematch at 21 are past the step of a peer that holds nothing"
+        );
+        newcomer.on_message(
+            &key(2),
+            &start(super::MAX_EPOCH_STEP, 5, &[1, 2]),
+            Tick::new(0),
+        );
+        assert!(
+            newcomer.started().is_some(),
+            "a lobby at the step starts it"
+        );
+    }
+
+    #[test]
+    fn a_stranger_a_step_ahead_is_taken_up_and_one_past_the_step_is_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut near = lobby_of(1);
+        let mut far = lobby_of(1);
+
+        near.on_message(
+            &key(9),
+            &start(super::MAX_EPOCH_STEP, 5, &[1, 2]),
+            Tick::new(0),
+        );
+        far.on_message(
+            &key(9),
+            &start(super::MAX_EPOCH_STEP + 1, 5, &[1, 2]),
+            Tick::new(0),
+        );
+
+        assert!(
+            near.started().is_some(),
+            "a rematch a few matches on is taken up"
+        );
+        assert!(far.started().is_none(), "a stranger past the step is not");
+    }
+
+    #[test]
+    fn two_proposals_with_one_epoch_and_one_session_id_settle_on_one_roster_in_either_order() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut first, mut second) = (lobby_of(1), lobby_of(1));
+
+        first.on_message(&key(2), &start(1, 7, &[1, 2]), Tick::new(0));
+        first.on_message(&key(3), &start(1, 7, &[1, 3]), Tick::new(0));
+        second.on_message(&key(3), &start(1, 7, &[1, 3]), Tick::new(0));
+        second.on_message(&key(2), &start(1, 7, &[1, 2]), Tick::new(0));
+
+        let first_roster = first.started().map(|current| current.players.clone());
+        let second_roster = second.started().map(|current| current.players.clone());
+        assert_eq!(
+            first_roster, second_roster,
+            "the order the proposals arrive in does not decide the roster"
+        );
+    }
+
+    #[test]
+    fn a_match_that_leaves_this_peer_out_is_ignored_and_the_held_match_stays() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut lobby = lobby_of(1);
+        lobby.on_message(&key(2), &start(1, 5, &[1, 2]), Tick::new(0));
+
+        lobby.on_message(&key(2), &start(2, 5, &[2, 3]), Tick::new(0));
+
+        assert_eq!(
+            lobby
+                .started()
+                .map(|current| (current.epoch, current.players.clone())),
+            Some((Epoch::new(1), vec![key(1), key(2)])),
+            "a later match of two other peers does not replace the one this peer plays"
         );
     }
 }

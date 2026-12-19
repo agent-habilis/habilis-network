@@ -93,6 +93,10 @@ fn fresh_state_that_waits_with_book_and_member(
                     &MeshId::from("test"),
                     &Nickname::from("test"),
                 ),
+                worst_page: habilis_network_doc::page_frame_overhead(
+                    &MeshId::from("test"),
+                    &Nickname::from("😀".repeat(32).as_str()),
+                ),
             },
             // the keys are shared with the loop and its handlers, which hold clones
             keys: RunKeys {

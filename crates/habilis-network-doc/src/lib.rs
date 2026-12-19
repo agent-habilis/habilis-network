@@ -25,6 +25,7 @@ mod doc_error;
 pub use chunk_pointer::ChunkPointer;
 pub use doc_error::DocError;
 
+mod js_safe;
 mod pending_slices;
 
 mod slice_store;
@@ -32,6 +33,8 @@ mod slice_store;
 mod slice_value;
 
 mod structure;
+
+mod value_caps;
 
 pub use structure::structure_units;
 

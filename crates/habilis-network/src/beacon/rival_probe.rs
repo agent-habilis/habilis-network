@@ -120,6 +120,9 @@ impl HolderProber {
 
     /// Adopt the newly bound endpoint handed back by a healthy (`WhoAnswer::Ours`) holder probe if
     /// its relay rung still matches `expected`; otherwise close it bounded in the background.
+    ///
+    /// The caller has read the verdict `Ours` of that probe, and the probe task sends the endpoint before it sends the
+    /// verdict, so the endpoint is in the channel when this reads it: a receiver that is empty here never gets one.
     pub(crate) fn accept_pending(
         &mut self,
         expected: Option<&RelayUrl>,
@@ -404,7 +407,8 @@ pub(crate) enum Dial {
 
 /// What the record of the id says to a holder: the addresses to dial, or the answer that ends the
 /// ask. No record is `Unknown`, and not `Ours`: a holder that no joiner can find must not read as
-/// well. A record of its own addresses is `Ours`: nobody else serves the id.
+/// well. A record of its own addresses is `Ours`: nobody else serves the id. The reader of the DHT gives no record
+/// for one with no address (`lookup::read_record`), so a record that reaches this function names one.
 pub(crate) fn record_verdict(
     record: Option<Vec<TransportAddr>>,
     own: &BTreeSet<TransportAddr>,

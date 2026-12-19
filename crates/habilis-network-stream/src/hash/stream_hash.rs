@@ -14,6 +14,50 @@ use habilis_network::protocol::base58check::{self, take_array};
 use habilis_network::protocol::{LookupOpts, Transport, TransportPolicy, ct_eq};
 use zeroize::Zeroizing;
 
+/// The transports that the flags byte of a stream hash names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StreamFlags {
+    /// A direct UDP path.
+    pub(super) udp: bool,
+    /// A `WebRTC` data channel.
+    pub(super) webrtc: bool,
+    /// The relay may carry the bytes.
+    pub(super) relay_transport: bool,
+}
+
+/// The flags byte of a stream hash. The two direct paths are written as absent bits, so the default
+/// `udp,webrtc` sets neither.
+pub(super) fn flags_byte(flags: StreamFlags) -> u8 {
+    let mut byte = 0;
+    if flags.relay_transport {
+        byte |= RELAY_TRANSPORT_BIT;
+    }
+    if !flags.udp {
+        byte |= NO_UDP_BIT;
+    }
+    if !flags.webrtc {
+        byte |= NO_WEBRTC_BIT;
+    }
+    byte
+}
+
+/// The transports of a flags byte. A bit that this build does not know is refused, and so is a byte
+/// that leaves out both direct paths: such a hash would open on no path at all.
+pub(super) fn parse_flags(flags: u8) -> Result<StreamFlags, HashError> {
+    if flags & !KNOWN_FLAGS != 0 {
+        return Err(HashError::UnknownFlags(flags));
+    }
+    let parsed = StreamFlags {
+        udp: flags & NO_UDP_BIT == 0,
+        webrtc: flags & NO_WEBRTC_BIT == 0,
+        relay_transport: flags & RELAY_TRANSPORT_BIT != 0,
+    };
+    if !parsed.udp && !parsed.webrtc {
+        return Err(HashError::NoDirectPath);
+    }
+    Ok(parsed)
+}
+
 /// A decoded stream hash.
 ///
 /// The id and the secret have the same kind of bytes and different types, so a
@@ -72,17 +116,11 @@ impl StreamHash {
     #[must_use]
     pub fn encode(&self) -> String {
         let mut framed = vec![VERSION, KIND];
-        let mut flags = 0;
-        if self.transport.allows(Transport::Relay) {
-            flags |= RELAY_TRANSPORT_BIT;
-        }
-        if !self.transport.allows(Transport::Udp) {
-            flags |= NO_UDP_BIT;
-        }
-        if !self.transport.allows(Transport::WebRtc) {
-            flags |= NO_WEBRTC_BIT;
-        }
-        framed.push(flags);
+        framed.push(flags_byte(StreamFlags {
+            udp: self.transport.allows(Transport::Udp),
+            webrtc: self.transport.allows(Transport::WebRtc),
+            relay_transport: self.transport.allows(Transport::Relay),
+        }));
         framed.extend_from_slice(self.id.as_bytes());
         framed.extend_from_slice(self.secret.as_bytes());
         self.lookups.encode_into(&mut framed);
@@ -131,9 +169,11 @@ impl StreamHash {
         let flags = *payload
             .first()
             .ok_or(HashError::Truncated("stream hash missing flags"))?;
-        if flags & !KNOWN_FLAGS != 0 {
-            return Err(HashError::UnknownFlags(flags));
-        }
+        let StreamFlags {
+            udp,
+            webrtc,
+            relay_transport,
+        } = parse_flags(flags)?;
         let mut position = 1;
         let id_bytes: [u8; ID_LEN] = take_array(payload, &mut position)
             .ok_or(HashError::Truncated("stream hash missing id"))?;
@@ -150,13 +190,9 @@ impl StreamHash {
             .map_err(HashError::field("invalid stream hash address"))?;
         let (_id, address) = endpoint_addr_from_json(&value)
             .map_err(HashError::field("invalid stream hash address"))?;
-        let policy = TransportPolicy::default()
-            .udp(flags & NO_UDP_BIT == 0)
-            .webrtc(flags & NO_WEBRTC_BIT == 0);
+        let policy = TransportPolicy::default().udp(udp).webrtc(webrtc);
         // A stream is one direct lane: its node has no multi-hop.
-        let transport = policy
-            .multihop(false)
-            .relay_transport(flags & RELAY_TRANSPORT_BIT != 0);
+        let transport = policy.multihop(false).relay_transport(relay_transport);
         Ok(Self {
             address,
             lookups,
@@ -180,3 +216,6 @@ impl FromStr for StreamHash {
         Self::decode(hash)
     }
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use habilis_network_util::js_number::JsUint;
+
 use crate::{MeshId, MessageBody};
 
 /// A directory advertisement: the advertised mesh's id plus its
@@ -26,17 +28,17 @@ use crate::{MeshId, MessageBody};
 ///
 /// let text = mesh.to_string();
 /// let ad = Ad::parse(&format!(r#"{{"id":"{text}","peers":3}}"#)).expect("an ad reads");
-/// assert_eq!(ad.peers, 3);
+/// assert_eq!(ad.peers.get(), 3);
 /// let read = Ad::parse(ad.to_body().as_str()).expect("the body reads back");
-/// assert_eq!(read.peers, 3);
+/// assert_eq!(read.peers.get(), 3);
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Ad {
     /// The mesh that this ad advertises.
     pub id: MeshId,
-    /// How many members the mesh has, this advertiser included.
-    pub peers: usize,
+    /// How many members the mesh has, this advertiser included: at most 2^53 - 1, the largest integer that a `JavaScript` reader holds.
+    pub peers: JsUint,
 }
 
 impl Ad {
@@ -45,8 +47,8 @@ impl Ad {
     /// control characters.
     ///
     /// # Panics
-    /// If `Ad` fails to serialize, or its JSON somehow carries a control
-    /// character. Neither is reachable for an `{id, peers}` object.
+    /// If `Ad` fails to serialize (`peers` above 2^53 - 1: a roster holds at most 1024 members), or its JSON somehow carries a control
+    /// character. Neither is reachable for an `{id, peers}` object that a mesh makes.
     #[must_use]
     pub fn to_body(&self) -> MessageBody {
         let json = serde_json::to_string(self).expect("Ad always serializes to JSON");
