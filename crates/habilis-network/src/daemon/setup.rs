@@ -6037,10 +6037,11 @@ mod tests {
             let options = membership::JoinOptions::default().mesh(Some(mesh));
             let (kind, author) =
                 membership::resolve_kind(&options, Some(twin.clone())).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("second.json");
             let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
                 .max_connections(8)
                 .runtime_base(runtime_base.clone())
-                .state_file(runtime_base.join("second.json"));
+                .state_file(state_file);
             let start = task::spawn(super::setup_mesh(kind, params));
             time::sleep(Duration::from_millis(500)).await;
             util::ensure_mesh_runtime_dir(&runtime_base, mesh_id.as_str())
@@ -6082,10 +6083,11 @@ mod tests {
             let options = membership::JoinOptions::default();
             let twin = Nickname::try_new("twin").expect("a valid nickname");
             let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
             let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
                 .max_connections(8)
                 .runtime_base(runtime_base.clone())
-                .state_file(runtime_base.join("first.json"));
+                .state_file(state_file);
             let config = super::setup_mesh(kind, params)
                 .await
                 .expect("a loopback mesh sets up");
@@ -6186,10 +6188,11 @@ mod tests {
             let options = membership::JoinOptions::default();
             let twin = Nickname::try_new("twin").expect("a valid nickname");
             let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
             let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
                 .max_connections(8)
                 .runtime_base(runtime_base.clone())
-                .state_file(runtime_base.join("first.json"));
+                .state_file(state_file);
             let config = super::setup_mesh(kind, params)
                 .await
                 .expect("a loopback mesh sets up");
@@ -6268,14 +6271,13 @@ mod tests {
             let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
             // Nothing makes the folder of a state file, so the setup fails after it took the daemon lock.
             let state_file: PathBuf = runtime_base.join("missing").join("first.json");
-            let params: super::SetupParams =
-                super::SetupParams::new(author.clone(), embed::SilentSink)
-                    .max_connections(8)
-                    .runtime_base(runtime_base.clone())
-                    .state_file(state_file);
-            let set_up = super::setup_mesh(kind, params).await;
             let mesh_id = MeshId::try_new(&mesh).expect("the id of the mesh");
             let lock = registry::daemon_lock_path(&runtime_base, &mesh_id, &author);
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let set_up = super::setup_mesh(kind, params).await;
             let record = registry::read_record(&lock);
 
             assert!(
