@@ -475,6 +475,7 @@ mod tests {
 
     use std::future::{self, Future};
     use std::io::ErrorKind;
+    use std::task::Poll;
     use std::{cell, io, net};
     use tokio::{task, time};
     const TXID: [u8; TRANSACTION_ID_LEN] = [9u8; TRANSACTION_ID_LEN];
@@ -830,7 +831,15 @@ mod tests {
             &self,
             buffer: &mut [u8],
         ) -> impl Future<Output = io::Result<(usize, SocketAddr)>> {
-            future::ready(self.receive(buffer))
+            // A socket that nothing was sent through has nothing to read yet, so the read waits, as
+            // a real one does. Ready at once, it raced the resolver's probe in the `select!` of the
+            // gather, and it could win before the probe went out.
+            future::poll_fn(move |_| {
+                if self.errors_left.get() == 0 && self.sent.borrow().is_empty() {
+                    return Poll::Pending;
+                }
+                Poll::Ready(self.receive(buffer))
+            })
         }
     }
 
