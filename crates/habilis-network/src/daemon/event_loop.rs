@@ -130,7 +130,7 @@ pub async fn run<Driver: NodeDriver>(
 ) -> Result<(), EventLoopError> {
     run_checked(config, app, session_rx, http_rx)
         .await
-        .map_err(EventLoopError::of_run)
+        .map_err(EventLoopError::internal)
 }
 
 /// The overheads of this session, each a probe of a real frame, and the page overhead of the longest nickname.
