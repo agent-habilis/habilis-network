@@ -227,6 +227,7 @@ impl KeepFresh {
                 }
             }
         } else {
+            self.daemon_lock_streak = Streak::Clear;
             Standing::Holds
         };
         if standing == Standing::BesideTwin && self.standing != Standing::BesideTwin {
@@ -358,7 +359,7 @@ impl HeldCopy {
 
     /// Writes the file again from the open copy when it is gone. A file that another write put at the path is the
     /// newer one: the copy follows it, and it is not written over. A file there that the copy cannot open keeps the
-    /// copy that the run has.
+    /// copy that the run has. A file at the path that the copy holds ends a streak of failures.
     fn restore(&mut self) {
         match fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -396,8 +397,11 @@ impl HeldCopy {
                     .file
                     .as_ref()
                     .is_none_or(|file| moved_away(file, &self.path));
-                if moved && let Some(file) = open_kept(&self.path) {
+                if !moved {
+                    self.streak = Streak::Clear;
+                } else if let Some(file) = open_kept(&self.path) {
                     self.file = Some(file);
+                    self.streak = Streak::Clear;
                 }
             }
         }
@@ -495,7 +499,7 @@ mod tests {
     use interprocess::local_socket::tokio::Listener;
     use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 
-    use super::{KeepFresh, Standing};
+    use super::{KeepFresh, Standing, Streak};
     use crate::daemon::daemon_lock::DaemonLock;
     use crate::daemon::kept_socket::KeptSocket;
     use crate::daemon::key_lock::KeyLock;
@@ -1497,6 +1501,79 @@ mod tests {
         assert_eq!(
             restored, None,
             "the restore made a run counter below the last run that the key file names"
+        );
+    }
+
+    /// Sets the mode of `folder`.
+    fn set_mode(folder: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).expect("a mode");
+    }
+
+    // A restore of the member key failed, and its error is in the log. Another write then puts a key file at the path,
+    // and the copy follows it. That ends the failure: a later failure starts a new streak, and the log gets its error.
+    #[test]
+    fn a_member_key_file_that_another_write_made_ends_the_streak_of_failures() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.allow_error(
+            "habilis_network::lifecycle",
+            "a file of the member key could not be made again",
+        );
+        let dir = TempDir::new("key-streak");
+        let folder = dir.path().join("state");
+        fs::create_dir_all(&folder).expect("a state folder");
+        let state = folder.join("nick.state.json");
+        let key = state.with_extension("key");
+        private_file(&key, b"the first key");
+        let mut fresh = KeepFresh::new(None, None, Some(&state), None);
+        fs::remove_file(&key).expect("the cleaner deletes the key file");
+        set_mode(&folder, 0o500);
+        fresh.refresh(SystemTime::now());
+        set_mode(&folder, 0o700);
+        let failing = fresh.member.as_ref().map(|member| member.key.streak);
+        private_file(&key, b"the key that the owner wrote");
+
+        fresh.refresh(SystemTime::now());
+
+        let streak = fresh.member.as_ref().map(|member| member.key.streak);
+        assert_eq!(failing, Some(Streak::Failing), "the restore did not fail");
+        assert_eq!(
+            streak,
+            Some(Streak::Clear),
+            "the copy followed a new key file, and the streak of failures did not end"
+        );
+    }
+
+    // A restore of the daemon lock failed. The lock file of this daemon then comes back to its path (a rename back),
+    // and the daemon holds it again: the streak of failures ends.
+    #[test]
+    fn the_lock_file_of_the_daemon_back_at_its_path_ends_the_streak_of_failures() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.allow_error("habilis_network::lifecycle", "could not be made again");
+        guard.allow_error(
+            "habilis_network::lifecycle",
+            "the locks folder could not be held",
+        );
+        let dir = TempDir::new("lock-streak");
+        let state = dir.path().join("nick.state.json");
+        let (lock, path) = daemon_lock_of(dir.path(), &state);
+        let locks = path.parent().expect("the locks folder").to_path_buf();
+        let aside = locks.join("aside");
+        let mut fresh = KeepFresh::new(Some(lock), None, None, None);
+        fs::rename(&path, &aside).expect("the lock file moves aside");
+        set_mode(&locks, 0o500);
+        fresh.refresh(SystemTime::now());
+        set_mode(&locks, 0o700);
+        let failing = fresh.daemon_lock_streak;
+        fs::rename(&aside, &path).expect("the lock file comes back");
+
+        fresh.refresh(SystemTime::now());
+
+        assert_eq!(failing, Streak::Failing, "the restore did not fail");
+        assert_eq!(
+            fresh.daemon_lock_streak,
+            Streak::Clear,
+            "the lock file of the daemon is back at its path, and the streak of failures did not end"
         );
     }
 
