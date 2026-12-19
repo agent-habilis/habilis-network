@@ -196,7 +196,9 @@ async fn run_checked<Driver: NodeDriver>(
         chunks,
     );
     #[cfg(feature = "host")]
-    state.keep_fresh = entry.claim.kept;
+    {
+        state.keep_fresh = entry.claim.kept;
+    }
     let (ipc_rx, owned_files) = open_run_control_socket(
         entry.ipc_disabled,
         &runtime,
@@ -209,8 +211,7 @@ async fn run_checked<Driver: NodeDriver>(
     // The shared files of the run are made and its socket is bound: a start can take the locks folder again.
     #[cfg(feature = "host")]
     drop(entry.claim.hold);
-    state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
-    let fetch_rx = wire_fetches(&mut state);
+    let fetch_rx = wire_fetches(&mut state, mesh.mint_mesh.take());
     let (direct_rx, path_rx, send_started_rx) = wire_transports(
         &mut state,
         &endpoints.endpoint,
@@ -380,8 +381,13 @@ async fn enter_run(
     }))
 }
 
-/// The fetches of the run send their requests on a channel that the loop reads.
-fn wire_fetches(state: &mut EventLoopState) -> mpsc::UnboundedReceiver<chunk_fetch::FetchDone> {
+/// Gives the state the mint of the creator, which backs the `invite` command, and the fetches of the run: they report
+/// on a channel that the loop reads.
+fn wire_fetches(
+    state: &mut EventLoopState,
+    mint_mesh: Option<protocol::Mesh>,
+) -> mpsc::UnboundedReceiver<chunk_fetch::FetchDone> {
+    state.mint_mesh = mint_mesh;
     let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
     state.fetches = chunk_fetch::Fetches::new(fetch_tx);
     fetch_rx
