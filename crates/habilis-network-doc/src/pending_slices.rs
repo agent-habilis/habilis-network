@@ -354,6 +354,29 @@ mod tests {
         );
         assert!(held.is_empty(), "take leaves the set empty");
     }
+
+    /// A key waits for less than the TTL and is gone at exactly the TTL: the wait is a span that ends, not one that is reached.
+    #[test]
+    fn a_held_key_is_gone_at_exactly_the_ttl() {
+        let mut held = pending();
+        let t0 = Instant::now();
+        assert!(
+            kept(held.hold(key(1), &frame(key(1), 1), 1, t0)),
+            "the frame is held"
+        );
+        held.expire(t0 + Duration::from_millis(89_999));
+        assert_eq!(
+            held.held_version(&key(1)),
+            Some(1),
+            "a millisecond short of the TTL it stays"
+        );
+        held.expire(t0 + Duration::from_secs(90));
+        assert_eq!(
+            held.held_version(&key(1)),
+            None,
+            "at exactly the TTL it is gone"
+        );
+    }
 }
 
 #[cfg(kani)]

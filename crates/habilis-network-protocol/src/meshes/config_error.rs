@@ -68,3 +68,23 @@ impl Error for ConfigError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigError;
+    use std::error::Error;
+
+    /// An error with a failing step names its cause through `source`, and one that only refuses names none.
+    #[test]
+    fn a_config_error_names_its_cause_when_it_has_one() {
+        let caused = ConfigError::Source {
+            step: "invalid mesh name UTF-8",
+            source: "bad byte".into(),
+        };
+        let cause = caused.source().expect("a cause");
+        assert_eq!(cause.to_string(), "bad byte", "the cause of the step");
+
+        let refused = ConfigError::Invalid("no lookup".to_owned());
+        assert!(refused.source().is_none(), "no cause to name");
+    }
+}

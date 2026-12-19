@@ -220,7 +220,8 @@ mod tests {
 
     use super::{
         BROWSER_LINK_FLOOR, LinkEstimate, NATIVE_LINK_FLOOR, NATIVE_LINK_MAX, PathReading,
-        UNKNOWN_PART, held_cost, link_cost, raised_part, rounded_rtt_ms,
+        UNKNOWN_PART, averaged_loss, decayed_loss, held_cost, link_cost, raised_part,
+        rounded_rtt_ms,
     };
     use crate::cell::MAX_CELL_HOPS;
 
@@ -232,6 +233,74 @@ mod tests {
             sent,
             lost,
         }
+    }
+
+    /// The average takes a quarter of the sample and rounds toward it, up when it rises and down when it falls.
+    #[test]
+    fn the_average_moves_a_quarter_toward_the_sample_and_rounds_toward_it() {
+        assert_eq!(averaged_loss(101, 200), 126, "rising: 503 / 4 rounds up");
+        assert_eq!(averaged_loss(200, 101), 175, "falling: 701 / 4 rounds down");
+        assert_eq!(averaged_loss(100, 100), 100, "a steady loss stays");
+        assert_eq!(
+            averaged_loss(0, 4),
+            1,
+            "a first small sample reaches the average"
+        );
+    }
+
+    /// A quiet link keeps three quarters of its loss.
+    #[test]
+    fn a_decay_keeps_three_quarters_of_the_loss() {
+        assert_eq!(decayed_loss(400), 300, "three quarters of 400");
+        assert_eq!(decayed_loss(7), 5, "rounds down");
+        assert_eq!(decayed_loss(0), 0, "no loss stays none");
+    }
+
+    /// A reading starts the estimate again when its counters went back, on either counter, or when it is of another connection or
+    /// path, and not when they only stand still.
+    #[test]
+    fn a_reading_that_went_back_or_is_of_another_path_starts_again() {
+        let now = Instant::now();
+        let fresh = || {
+            let mut estimate = LinkEstimate::new(reading(10, 20, 5), now);
+            estimate.loss_permille = 500;
+            estimate
+        };
+
+        let mut same = fresh();
+        same.update(reading(10, 20, 5), now);
+        assert_eq!(
+            same.loss_permille, 500,
+            "counters that stand still keep the loss"
+        );
+
+        let mut fewer_sent = fresh();
+        fewer_sent.update(reading(10, 19, 5), now);
+        assert_eq!(
+            (fewer_sent.loss_permille, fewer_sent.sample_sent),
+            (0, 19),
+            "fewer datagrams sent"
+        );
+
+        let mut fewer_lost = fresh();
+        fewer_lost.update(reading(10, 25, 4), now);
+        assert_eq!(
+            (fewer_lost.loss_permille, fewer_lost.sample_lost),
+            (0, 4),
+            "fewer packets lost"
+        );
+
+        let mut other_connection = fresh();
+        let other = PathReading {
+            connection: 2,
+            ..reading(10, 25, 6)
+        };
+        other_connection.update(other, now);
+        assert_eq!(
+            (other_connection.loss_permille, other_connection.sample_sent),
+            (0, 25),
+            "another connection with higher counters"
+        );
     }
 
     #[test]

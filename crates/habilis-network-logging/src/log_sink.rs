@@ -297,6 +297,42 @@ mod tests {
         PathBuf::from(backup)
     }
 
+    /// A sink that is not pending is not attached again: its state stays and no file is made.
+    #[test]
+    fn a_sink_that_writes_to_stderr_is_not_attached() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = env::temp_dir().join(format!("habilis-network-logsink-open-{}", process::id()));
+        let path = dir.join("never.log");
+        // the clones of a sink share its state, as in production
+        let sink = LogSink(Arc::new(Mutex::new(State::Stderr)));
+
+        sink.open(path.clone());
+
+        assert!(
+            matches!(*sink.0.lock().expect("lock"), State::Stderr),
+            "an attach after the first one changes nothing"
+        );
+        assert!(
+            !path.exists(),
+            "an attach after the first one makes no file"
+        );
+    }
+
+    /// A few bytes written before the file is known wait in the buffer: the buffer cap is far above them.
+    #[test]
+    fn a_few_bytes_before_the_file_wait_in_the_buffer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        // the clones of a sink share its state, as in production
+        let mut sink = LogSink(Arc::new(Mutex::new(State::Pending(Vec::new()))));
+
+        sink.write_all(b"before the file").expect("write");
+
+        assert!(
+            matches!(&*sink.0.lock().expect("lock"), State::Pending(buffer) if buffer == b"before the file"),
+            "the bytes must wait in the pending buffer"
+        );
+    }
+
     #[test]
     fn failed_reopen_keeps_the_handle_on_the_active_path() {
         let _guard = ::habilis_network_test_tracing::init();

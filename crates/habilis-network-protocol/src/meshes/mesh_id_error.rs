@@ -173,6 +173,8 @@ impl From<&str> for MeshId {
 #[cfg(test)]
 mod mesh_id_tests {
     use super::{LockedMesh, MeshId, MeshIdError};
+    use std::borrow::Borrow;
+    use std::collections::HashMap;
 
     use crate::crypto;
     fn valid_id() -> String {
@@ -184,6 +186,23 @@ mod mesh_id_tests {
         )
         .expect("the fixture seed, name and config form a valid mesh")
         .to_string()
+    }
+
+    /// An id reads as its text through `AsRef`, and a map keyed by ids finds one by its `&str`.
+    #[test]
+    fn a_mesh_id_borrows_as_its_text() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let text = valid_id();
+        let id = MeshId::try_new(&text).expect("a valid id");
+        let as_ref: &str = id.as_ref();
+        let borrowed: &str = id.borrow();
+        assert_eq!(as_ref, text, "AsRef gives the text");
+        assert_eq!(borrowed, text, "Borrow gives the text");
+
+        let mut roster = HashMap::new();
+        roster.insert(id, 3);
+        assert_eq!(roster.get(text.as_str()), Some(&3), "found by its text");
+        assert_eq!(roster.get("other"), None, "and not by another");
     }
 
     #[test]

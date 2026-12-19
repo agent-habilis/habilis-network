@@ -2797,11 +2797,6 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
     use crate::protocol::meshes::RelayChoice;
 
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // The new claim displaces the old session of the same node on the relay.
-        ::habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Another endpoint connected with the same endpoint id",
-        );
         let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
         let mut params = public_params();
         params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
@@ -3787,11 +3782,6 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
         ::habilis_network_test_tracing::init(),
         4,
         async {
-            // Beacon B intentionally displaces Beacon A's session on the relay.
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Another endpoint connected with the same endpoint id",
-            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
