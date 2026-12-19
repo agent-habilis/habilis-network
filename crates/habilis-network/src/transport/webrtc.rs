@@ -1539,6 +1539,22 @@ mod tests {
     /// A fresh offer of a peer that holds a session is proof that its half is gone, unless our own
     /// offer to it is in flight: then the two offers cross, both halves are alive, and the glare
     /// rule decides. Detaching first would kill the live session of the other side.
+    ///
+    /// The state of this test, a held session and an open offer round of ours to the same peer,
+    /// has one source in production: `offer::spawn_offer_round`. The round holds its admission
+    /// guard until its task ends. The task ends after the session is attached, and after the
+    /// `nudge_session` dial that it awaits for the offers `UdpRace`, `AfterLoss` and
+    /// `RendezvousLinked`. A fresh offer of the peer in that time finds a session and an open
+    /// round. The admission of a new offer refuses a peer that holds a session (`HaveSession`), so
+    /// no other path makes the pair. The test builds the pair with a hub that holds no session,
+    /// because the real admission refuses to open the round on it.
+    ///
+    /// Evidence for this sequence is the code, not a log line: the browser runs of agent-share
+    /// show "detached a half-dead session" with no round of ours open (the second test below).
+    ///
+    /// Not covered: an offer that reaches `accept` just after the guard of our round dropped
+    /// finds a live session and no round, and detaches it. The session comes back with the next
+    /// round of the peer, so this costs one round and does not stay.
     #[test]
     fn a_crossing_offer_does_not_detach_the_session_of_its_peer() {
         let guard = habilis_network_test_tracing::init();
