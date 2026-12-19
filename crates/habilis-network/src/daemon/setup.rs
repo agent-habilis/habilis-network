@@ -26,6 +26,8 @@ use super::daemon_lock::DaemonLock;
 #[cfg(all(unix, feature = "host"))]
 use super::key_file::{KeyFile, RUN_AT};
 use super::key_lock::KeyLock;
+#[cfg(all(unix, feature = "host"))]
+use super::locks_folder::LocksFolder;
 use super::setup_error::SetupError;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
@@ -1272,9 +1274,34 @@ fn try_lock_file(lock_path: &Path, holder: fn(&File) -> Option<u32>) -> Result<L
 /// The folder or the lock file cannot be used, or the record cannot be written.
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn take_daemon_lock(claim: &super::daemon_lock::DaemonClaim) -> Result<LockTry> {
+    let folder = hold_locks_folder(claim)?;
+    take_daemon_lock_in(claim, &folder)
+}
+
+/// Make the locks folder of `claim` when it is missing, and take its lock: see [`LocksFolder`].
+/// # Errors
+/// The folder cannot be made, opened or locked.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn hold_locks_folder(claim: &super::daemon_lock::DaemonClaim) -> Result<LocksFolder> {
     use crate::util;
-    use std::io::Write as _;
+    use anyhow::Context as _;
     util::ensure_parent_private(Some(&claim.base), &claim.lock_path)?;
+    let folder: &Path = claim
+        .lock_path
+        .parent()
+        .context("the daemon lock file has no folder")?;
+    Ok(LocksFolder::hold(folder)?)
+}
+
+/// [`take_daemon_lock`] for a caller that holds the lock of the locks folder.
+/// # Errors
+/// The lock file cannot be used, or the record cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn take_daemon_lock_in(
+    claim: &super::daemon_lock::DaemonClaim,
+    _held: &LocksFolder,
+) -> Result<LockTry> {
+    use std::io::Write as _;
     let taken = try_lock_file(&claim.lock_path, daemon_holder)?;
     if let LockTry::Taken(file) = &taken {
         // One truncate and one write under the lock.
@@ -5066,9 +5093,10 @@ mod tests {
                     .expect("the first daemon takes its lock");
             let _key_lock = super::hold_member_key(Some(&state))
                 .expect("the first daemon takes its member key");
+            let runtime_base: PathBuf = base.path().to_path_buf();
             let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
                 .max_connections(8)
-                .runtime_base(base.path().to_path_buf())
+                .runtime_base(runtime_base)
                 .state_file(state);
             let kind = super::SetupKind::Join {
                 mesh,
@@ -5113,9 +5141,10 @@ mod tests {
                 super::hold_daemon_lock(Some(base.path()), &id, &author, Some(&first))
                     .expect("the first daemon takes its lock");
             let state = base.path().join("second.json");
+            let runtime_base: PathBuf = base.path().to_path_buf();
             let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
                 .max_connections(8)
-                .runtime_base(base.path().to_path_buf())
+                .runtime_base(runtime_base)
                 .state_file(state.clone());
             let kind = super::SetupKind::Join {
                 mesh,

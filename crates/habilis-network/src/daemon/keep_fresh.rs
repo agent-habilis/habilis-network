@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 use super::daemon_lock::DaemonLock;
 use super::kept_socket::KeptSocket;
 use super::key_lock::KeyLock;
+use super::locks_folder::LocksFolder;
 use super::setup::{self, LockTry};
 use super::shutdown::OwnedFiles;
 use crate::util::folder_walk::{self, FolderWalk};
@@ -145,12 +146,13 @@ impl KeepFresh {
     /// file to now. Gives the chunk folder when its walk is due at the wall time `now`: a walk reads up to some 16
     /// thousand files, so the caller runs it off the runtime.
     pub(crate) fn refresh(&mut self, now: SystemTime) -> Option<PathBuf> {
-        self.restore_daemon_lock();
-        if let Some(member) = self.member.as_mut() {
-            member.restore();
-        }
+        let held: Option<LocksFolder> = self.restore_daemon_lock();
         if self.standing == Standing::Holds {
             self.restore_socket();
+        }
+        drop(held);
+        if let Some(member) = self.member.as_mut() {
+            member.restore();
         }
         if let Some(lock) = self.daemon_lock.as_ref() {
             note_failure(None, folder_walk::touch_file(lock.file()));
@@ -167,21 +169,36 @@ impl KeepFresh {
     /// be a twin, or a start of this nickname that has not written its record yet: it binds the control socket at the
     /// same path and uses the same chunk folder, so the end of this daemon leaves them.
     pub(in crate::daemon) fn release(&mut self, owned: &OwnedFiles) {
-        self.restore_daemon_lock();
+        let held: Option<LocksFolder> = self.restore_daemon_lock();
         if self.standing == Standing::Holds {
             owned.remove();
         }
+        drop(held);
     }
 
     /// Takes the daemon lock again on a new file when the file of the lock is gone or replaced, as a start takes it.
     /// A lock file that another process holds is left: the next refresh tries again. It is a twin only when its
-    /// record names a live daemon that is not this one.
-    fn restore_daemon_lock(&mut self) {
-        let Some(lock) = self.daemon_lock.as_mut() else {
-            return;
+    /// record names a live daemon that is not this one. Gives the lock of the locks folder, which the caller holds
+    /// until the step that acts on the standing ends: no start takes a new lock file in between. A locks folder that
+    /// cannot be held leaves the files of this run to nobody, as a lock file that cannot be made does.
+    fn restore_daemon_lock(&mut self) -> Option<LocksFolder> {
+        let lock = self.daemon_lock.as_mut()?;
+        let held: LocksFolder = match setup::hold_locks_folder(lock.claim()) {
+            Ok(held) => held,
+            Err(error) => {
+                self.daemon_lock_streak.fail(
+                    &lock.claim().lock_path,
+                    &error,
+                    "the locks folder could not be held",
+                );
+                if self.standing != Standing::BesideTwin {
+                    self.standing = Standing::Lost;
+                }
+                return None;
+            }
         };
         let standing: Standing = if moved_away(lock.file(), &lock.claim().lock_path) {
-            match setup::take_daemon_lock(lock.claim()) {
+            match setup::take_daemon_lock_in(lock.claim(), &held) {
                 Ok(LockTry::Taken(file)) => {
                     lock.replace_file(file);
                     self.daemon_lock_streak = Streak::Clear;
@@ -216,6 +233,7 @@ impl KeepFresh {
             tracing::warn!(target: "habilis_network::lifecycle", path = %lock.claim().lock_path.display(), "the daemon lock file was gone, and another daemon of this nickname holds a new one: this daemon leaves the control socket and the chunk folder at its end");
         }
         self.standing = standing;
+        Some(held)
     }
 }
 
@@ -469,7 +487,8 @@ mod tests {
     use std::os::unix::fs as unix_fs;
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
+    use std::thread::{self, JoinHandle};
     use std::time::{Duration, SystemTime};
     use std::{env, future, io, process};
 
@@ -780,8 +799,6 @@ mod tests {
     // refresh takes the lock again on a new file: the daemon still runs, so the wait goes on.
     #[test]
     fn a_wait_for_the_end_of_the_daemon_does_not_end_when_the_refresh_makes_the_lock_file_again() {
-        use std::sync::mpsc;
-        use std::thread;
         let _guard = ::habilis_network_test_tracing::init();
         let dir = TempDir::new("lock-wait");
         let state = dir.path().join("nick.state.json");
@@ -809,6 +826,95 @@ mod tests {
             "the wait ended while the daemon still ran: the restore unlocked the old lock file"
         );
         assert!(ended_at_drop, "the wait did not end when the daemon ended");
+    }
+
+    /// Holds the lock of the locks folder of `lock_path` in another thread, as a start or a run in another process
+    /// holds it, until the sender drops.
+    fn hold_locks_folder_in_a_thread(lock_path: &Path) -> (mpsc::Sender<()>, JoinHandle<()>) {
+        let folder = File::open(lock_path.parent().expect("the locks folder"))
+            .expect("the locks folder opens");
+        folder.lock().expect("the locks folder is locked");
+        let (release_tx, release_rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel();
+        let holder = thread::spawn(move || {
+            // A closed channel is the release too.
+            let _released: Result<(), mpsc::RecvError> = release_rx.recv();
+            drop(folder.unlock());
+        });
+        (release_tx, holder)
+    }
+
+    // A run checks that it holds its lock file, then it removes its files. A start that takes a new lock file between
+    // the 2 steps (after a cleaner deleted the old one) would lose its socket and its chunk folder. The start holds
+    // the locks folder while it takes the lock file, so the end of the run waits for it.
+    #[test]
+    fn the_end_of_a_daemon_removes_no_file_while_a_start_holds_the_locks_folder() {
+        use crate::daemon::shutdown::OwnedFiles;
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("release-waits");
+        let state = dir.path().join("nick.state.json");
+        let (lock, path) = daemon_lock_of(dir.path(), &state);
+        let socket = dir.path().join("nick.ipc.sock");
+        let chunks = dir.path().join("nick.chunks");
+        fs::write(&socket, b"x").expect("a socket file");
+        fs::create_dir_all(&chunks).expect("a chunk folder");
+        let owned = OwnedFiles {
+            socket: Some(socket.clone()),
+            chunks: Some(chunks.clone()),
+        };
+        let mut fresh = KeepFresh::new(Some(lock), None, None, None);
+        let (release_tx, holder) = hold_locks_folder_in_a_thread(&path);
+        let (ended_tx, ended_rx) = mpsc::channel();
+        let ender = thread::spawn(move || {
+            fresh.release(&owned);
+            ended_tx.send(()).expect("the test waits for the end");
+        });
+
+        let early_end = ended_rx.recv_timeout(Duration::from_millis(300)).is_ok();
+        let kept_while_held = socket.exists() && chunks.exists();
+        drop(release_tx);
+        let late_end = ended_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        holder.join().expect("the holder ends");
+        ender.join().expect("the end ends");
+        assert!(
+            !early_end && kept_while_held,
+            "the end of the daemon removed its files while a start held the locks folder"
+        );
+        assert!(
+            late_end && !socket.exists() && !chunks.exists(),
+            "the end of the daemon did not remove its files once the start let the locks folder go"
+        );
+    }
+
+    // The other side: a start waits while a run holds the locks folder for its check and its removal.
+    #[test]
+    fn a_start_waits_while_another_holds_the_locks_folder() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("start-waits");
+        let state = dir.path().join("nick.state.json");
+        let (lock, path) = daemon_lock_of(dir.path(), &state);
+        drop(lock);
+        let (release_tx, holder) = hold_locks_folder_in_a_thread(&path);
+        let base = dir.path().to_path_buf();
+        let (taken_tx, taken_rx) = mpsc::channel();
+        let starter = thread::spawn(move || {
+            let taken = daemon_lock_of(&base, &state);
+            taken_tx.send(()).expect("the test waits for the start");
+            drop(taken);
+        });
+
+        let early_take = taken_rx.recv_timeout(Duration::from_millis(300)).is_ok();
+        drop(release_tx);
+        let late_take = taken_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        holder.join().expect("the holder ends");
+        starter.join().expect("the start ends");
+        assert!(
+            !early_take,
+            "a start took the daemon lock while another held the locks folder"
+        );
+        assert!(
+            late_take,
+            "the start did not take the lock once the folder was free"
+        );
     }
 
     #[test]

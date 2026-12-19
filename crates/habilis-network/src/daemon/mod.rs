@@ -35,6 +35,9 @@ pub(crate) mod kept_socket;
 pub(crate) mod key_file;
 /// The lock of the member key of a state file, which unlocks when it drops.
 pub(crate) mod key_lock;
+/// The lock of the locks folder, which keeps a start out of the check and the step of a run.
+#[cfg(feature = "host")]
+pub(crate) mod locks_folder;
 pub(crate) mod node;
 pub(crate) mod params;
 // A byte-budgeted buffer of its own for partial multipart bodies.
