@@ -1294,6 +1294,27 @@ fn daemon_holder(lock: &File) -> Option<u32> {
     holder.map(|line| line.pid)
 }
 
+/// Why a run whose lock file is no longer at its path does not start: the daemon that holds the file at the path,
+/// or the loss of the file when the path names none.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn lost_lock(mesh: &MeshId, author: &Nickname, lock_path: &Path) -> SetupError {
+    use super::registry;
+    match registry::open_existing(lock_path) {
+        Ok(file) => SetupError::DaemonRuns {
+            mesh: mesh.clone(),
+            nickname: author.clone(),
+            holder: daemon_holder(&file).map_or_else(
+                || DaemonHolder::Lock(lock_path.to_path_buf()),
+                DaemonHolder::Process,
+            ),
+        },
+        Err(error) => SetupError::internal(anyhow::Error::new(error).context(format!(
+            "the lock file {} of this daemon is gone since the setup, so the run does not start",
+            lock_path.display()
+        ))),
+    }
+}
+
 /// One try at a lock file.
 #[cfg(all(unix, feature = "host"))]
 #[derive(Debug)]
@@ -5600,6 +5621,7 @@ mod tests {
     fn a_run_whose_lock_file_a_twin_took_after_the_setup_does_not_start() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use crate::daemon::registry;
+            use std::error::Error;
             use std::os::unix::fs::PermissionsExt as _;
             let base = TempDir::new("twin-took-lock");
             fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
@@ -5642,6 +5664,7 @@ mod tests {
             time::sleep(Duration::from_millis(500)).await;
             let made_folder = folder.exists();
             let left = node.leave().await;
+            let twin_pid = twin_process.id();
             drop(twin_process.kill());
             drop(twin_process.wait());
 
@@ -5649,9 +5672,18 @@ mod tests {
                 !made_folder,
                 "the run made the chunk folder of the twin that holds the new lock file"
             );
+            let error =
+                left.expect_err("the run started beside the twin that holds the new lock file");
+            let mut refusal: String = error.to_string();
+            let mut cause: Option<&(dyn Error + 'static)> = error.source();
+            while let Some(inner) = cause {
+                refusal.push_str(": ");
+                refusal.push_str(&inner.to_string());
+                cause = inner.source();
+            }
             assert!(
-                left.is_err(),
-                "the run started beside the twin that holds the new lock file"
+                refusal.contains(&format!("(pid {twin_pid})")),
+                "the error of the run does not name the twin that holds the new lock file: {refusal}"
             );
         });
     }

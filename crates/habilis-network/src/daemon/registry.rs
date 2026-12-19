@@ -198,7 +198,7 @@ pub(crate) fn wait_on_opened(file: File, lock_path: &Path) -> io::Result<FreeGua
 }
 
 /// The lock file as it is, read only: a missing file is no member, and none is made.
-fn open_existing(lock_path: &Path) -> io::Result<File> {
+pub(crate) fn open_existing(lock_path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).open(lock_path)
 }
 

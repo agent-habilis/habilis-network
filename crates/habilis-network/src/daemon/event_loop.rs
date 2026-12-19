@@ -459,12 +459,9 @@ async fn claim_host(
         .as_ref()
         .filter(|held| keep_fresh::moved_away(held.file(), &held.claim().lock_path))
     {
-        let lock_path: path::PathBuf = lost.claim().lock_path.clone();
+        let refusal = setup::lost_lock(&mesh.mesh, &mesh.author, &lost.claim().lock_path);
         tokio::join!(owned.close(), release_setup_probes(rendezvous));
-        return Err(anyhow::anyhow!(
-            "the lock file of this daemon at {} is gone or is another file since the setup; the run does not start",
-            lock_path.display()
-        ));
+        return Err(refusal.into());
     }
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
     Ok((named_path, keep_fresh(lock, mesh, runtime), owned))
