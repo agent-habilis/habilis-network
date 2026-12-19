@@ -696,20 +696,15 @@ pub async fn setup_mesh(
 }
 
 /// Refuses a start of a nickname on a mesh while a daemon of that pair answers on its control socket in the runtime
-/// base. It runs before the start writes a file: the member key lock, the daemon lock and the socket come after. The
-/// daemon lock keeps two starts apart while its file lives, and a cleaner of old temp files can delete that file under
-/// a live daemon; the socket stays. A new mesh has a random id, so no daemon serves it yet.
-///
-/// Limits: a daemon of an in-process driver binds no socket, so this probe does not see it, and only its lock file
-/// keeps a twin out. The state refresh binds a deleted socket again, and that refresh runs on a timer whose clock
-/// stops while the machine sleeps: in the first seconds after a wake, a deleted socket can still be absent.
+/// base. It runs before the start writes a file: the member key lock, the daemon lock and the socket come after. A new
+/// mesh has a random id, so no daemon serves it yet. A run can bind the socket after this probe, while the start waits
+/// for the locks folder, so the start probes again under the hold of that folder ([`hold_daemon_lock`]).
 #[cfg(feature = "host")]
 async fn refuse_twin(
     kind: &SetupKind,
     runtime_base: Option<&Path>,
     author: &Nickname,
 ) -> Result<(), SetupError> {
-    use crate::transport::ipc;
     let (Some(base), SetupKind::Join { mesh, .. } | SetupKind::Topic { mesh, .. }) =
         (runtime_base, kind)
     else {
@@ -717,14 +712,7 @@ async fn refuse_twin(
     };
     let id =
         MeshId::try_new(&mesh.to_string()).expect("Mesh::to_string always produces a valid MeshId");
-    if ipc::daemon_answers(base, &id, author).await {
-        return Err(SetupError::DaemonRuns {
-            mesh: id,
-            nickname: author.clone(),
-            holder: DaemonHolder::Socket,
-        });
-    }
-    Ok(())
+    refuse_answering_socket(base, &id, author).await
 }
 
 /// The mesh config the setup runs with. Create mints it from the caller's choices; join decodes
@@ -1181,7 +1169,8 @@ fn try_lock(lock: &File, lock_path: &Path) -> Result<bool> {
 /// the pair. No runtime base means no files to protect.
 /// # Errors
 /// The folder or the lock file cannot be used, the start of this process cannot be read, another daemon holds the
-/// lock, or another start or run holds the locks folder for the whole wait ([`SetupError::LocksFolderHeld`]).
+/// lock or answers on its control socket, or another start or run holds the locks folder for the whole wait
+/// ([`SetupError::LocksFolderHeld`]).
 #[cfg(all(unix, feature = "host"))]
 pub(crate) async fn hold_daemon_lock(
     base: Option<&Path>,
@@ -1193,7 +1182,33 @@ pub(crate) async fn hold_daemon_lock(
         return Ok(None);
     };
     let held = locks_folder_of_start(&claim).await?;
+    refuse_answering_socket(&claim.base, mesh, author).await?;
     lock_of_start(claim, &held, mesh, author)
+}
+
+/// Refuses a start of a nickname on a mesh while a daemon of that pair answers on its control socket in the runtime
+/// base. The daemon lock keeps two starts apart while its file lives, and a cleaner of old temp files can delete that
+/// file under a live daemon; the socket stays. [`hold_daemon_lock`] calls it under the hold of the locks folder: a run
+/// binds its socket while it holds that folder, so a socket that a run bound while the start waited answers there.
+///
+/// Limits: a daemon of an in-process driver binds no socket, so this probe does not see it, and only its lock file
+/// keeps a twin out. The state refresh binds a deleted socket again, and that refresh runs on a timer whose clock
+/// stops while the machine sleeps: in the first seconds after a wake, a deleted socket can still be absent.
+#[cfg(feature = "host")]
+async fn refuse_answering_socket(
+    base: &Path,
+    mesh: &MeshId,
+    author: &Nickname,
+) -> Result<(), SetupError> {
+    use crate::transport::ipc;
+    if ipc::daemon_answers(base, mesh, author).await {
+        return Err(SetupError::DaemonRuns {
+            mesh: mesh.clone(),
+            nickname: author.clone(),
+            holder: DaemonHolder::Socket,
+        });
+    }
+    Ok(())
 }
 
 /// The locks folder for a start, within [`LOCKS_FOLDER_CAP`].
@@ -5985,6 +6000,67 @@ mod tests {
             assert!(
                 refusal.contains("set up the mesh again"),
                 "the error of the run does not tell the caller to set up again: {refusal}"
+            );
+        });
+    }
+
+    // A start that knows its mesh waits for the locks folder that another start or run holds. A run of its nickname
+    // binds the control socket in that time, and a cleaner deleted the lock file of that run. The start must not take
+    // a new lock file beside the run: it sees the socket under the hold of the folder, and it is refused.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_waited_for_the_locks_folder_sees_a_socket_bound_in_the_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use crate::transport::ipc;
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::net::UnixListener;
+            let base = TempDir::new("sfw");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let mesh = known_loopback_mesh(9);
+            let mesh_id = MeshId::try_new(&mesh).expect("the id of the mesh");
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let lock = registry::daemon_lock_path(&runtime_base, &mesh_id, &twin);
+            let folder_path = lock.parent().expect("the lock file has a folder");
+            fs::create_dir(folder_path).expect("the locks folder");
+            fs::set_permissions(folder_path, fs::Permissions::from_mode(0o700))
+                .expect("a private locks folder");
+            let locks_folder = fs::File::open(folder_path).expect("the locks folder opens");
+            locks_folder
+                .try_lock()
+                .expect("another start holds the locks folder");
+
+            let options = membership::JoinOptions::default().mesh(Some(mesh));
+            let (kind, author) =
+                membership::resolve_kind(&options, Some(twin.clone())).expect("a kind");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(runtime_base.join("second.json"));
+            let start = tokio::task::spawn(super::setup_mesh(kind, params));
+            time::sleep(Duration::from_millis(500)).await;
+            util::ensure_mesh_runtime_dir(&runtime_base, mesh_id.as_str())
+                .expect("the folder of the mesh");
+            let socket = UnixListener::bind(ipc::socket_path(&runtime_base, &mesh_id, &twin))
+                .expect("the run binds its control socket");
+            locks_folder
+                .unlock()
+                .expect("the other start lets go of the locks folder");
+            let set_up = start.await.expect("the start ends");
+            drop(socket);
+
+            assert!(
+                matches!(
+                    set_up,
+                    Err(super::SetupError::DaemonRuns {
+                        holder: super::DaemonHolder::Socket,
+                        ..
+                    })
+                ),
+                "a start took the lock beside a run that answers on its control socket"
             );
         });
     }
