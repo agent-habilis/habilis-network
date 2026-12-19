@@ -288,9 +288,9 @@ impl MemberFiles {
     }
 
     /// Whether the counter file is gone and the copy of this run names a run below the last run that the key file
-    /// names. Another start of the state path took that run while this run did not hold the lock of the member key,
-    /// and its counter file is gone too. The counter stays missing then: the next start reads the last run in the key
-    /// file, as it does for a lost counter, and gives a run above it.
+    /// names, or the key file names no run (it is gone, short, or not trusted). Another start of the state path took
+    /// that run while this run did not hold the lock of the member key, and its counter file is gone too. The counter
+    /// stays missing then: the next start counts as it does for a lost counter, and gives a run above the last one.
     fn run_copy_is_behind(&self) -> bool {
         use std::os::unix::fs::FileExt as _;
         let gone = fs::symlink_metadata(&self.run.path)
@@ -303,7 +303,7 @@ impl MemberFiles {
             return false;
         }
         setup::last_recorded_run_in(&self.key.path)
-            .is_some_and(|last| u64::from_le_bytes(counter) < last)
+            .is_none_or(|last| u64::from_le_bytes(counter) < last)
     }
 
     fn touch(&self) {
@@ -1543,6 +1543,69 @@ mod tests {
         assert_eq!(
             restored, None,
             "the restore made a run counter below the last run that the key file names"
+        );
+    }
+
+    /// Makes the counter file of `state` with run 7, opens the copies of the run, then lets `change_key` change the
+    /// key file and deletes the counter file, as a cleaner does. Gives the counter file after one refresh.
+    fn counter_after_a_refresh(
+        name: &str,
+        key_bytes: Option<&[u8]>,
+        change_key: fn(&Path),
+    ) -> Option<Vec<u8>> {
+        let dir = TempDir::new(name);
+        let state = dir.path().join("nick.state.json");
+        let key = state.with_extension("key");
+        let run = state.with_extension("run");
+        if let Some(bytes) = key_bytes {
+            private_file(&key, bytes);
+        }
+        private_file(&run, &7u64.to_le_bytes());
+        let mut fresh = KeepFresh::new(None, None, Some(&state), None);
+        change_key(&key);
+        fs::remove_file(&run).expect("the cleaner deletes the counter file");
+
+        fresh.refresh(SystemTime::now());
+
+        fs::read(&run).ok()
+    }
+
+    // The key file names no run: it is shorter than the place of the last run. The counter stays missing, so the next
+    // start counts from the clock, as it does for a lost counter, and does not take the old run again.
+    #[test]
+    fn a_refresh_does_not_make_a_run_counter_again_when_the_key_file_names_no_run() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let restored = counter_after_a_refresh("run-short-key", Some(&[1; 40]), |_| {});
+        assert_eq!(
+            restored, None,
+            "the restore made a run counter while the key file names no last run"
+        );
+    }
+
+    // The key file is not one that a start trusts (group and others can read it), so it names no run.
+    #[test]
+    fn a_refresh_does_not_make_a_run_counter_again_beside_a_key_file_that_is_not_trusted() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut key_bytes: Vec<u8> = vec![1; 40];
+        key_bytes.extend_from_slice(&7u64.to_le_bytes());
+        let restored = counter_after_a_refresh("run-open-key", Some(&key_bytes), |key| {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(key, fs::Permissions::from_mode(0o644)).expect("a mode");
+        });
+        assert_eq!(
+            restored, None,
+            "the restore made a run counter beside a key file that a start does not trust"
+        );
+    }
+
+    // No member key file: the run has no copy of a key, so nothing names the last run.
+    #[test]
+    fn a_refresh_does_not_make_a_run_counter_again_with_no_member_key() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let restored = counter_after_a_refresh("run-no-key", None, |_| {});
+        assert_eq!(
+            restored, None,
+            "the restore made a run counter with no member key to name the last run"
         );
     }
 
