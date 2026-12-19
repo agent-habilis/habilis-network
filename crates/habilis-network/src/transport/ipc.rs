@@ -109,6 +109,22 @@ mod tests {
         util::runtime_base("habilis-network-ipc-test")
     }
 
+    /// The mesh folder of a test under the shared base, removed with its socket when the test ends, also when an
+    /// assert fails. The mesh id of each test holds its name and the pid, so no other test uses the folder.
+    struct MeshFolder(path::PathBuf);
+
+    impl MeshFolder {
+        fn of(mesh: &MeshId) -> Self {
+            Self(util::mesh_runtime_dir(&test_base(), mesh.as_str()))
+        }
+    }
+
+    impl Drop for MeshFolder {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
     #[test]
     fn socket_path_format() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -236,15 +252,13 @@ mod tests {
             let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
             let mesh = MeshId::from(format!("ipctwin{pid_b58}").as_str());
             let nickname = Nickname::from("twin-nick");
+            let _folder = MeshFolder::of(&mesh);
             let first = listener::bind(&test_base(), &mesh, &nickname).expect("the first socket");
             let twin = listener::bind(&test_base(), &mesh, &nickname).expect("the twin socket");
-            let path = listener::socket_path(&test_base(), &mesh, &nickname);
-
             drop(first);
 
             let answers = client::daemon_answers(&test_base(), &mesh, &nickname).await;
             drop(twin);
-            drop(fs::remove_file(&path));
             assert!(
                 answers,
                 "the drop of the first listener removed the socket of the twin"
@@ -258,6 +272,7 @@ mod tests {
             // Base58-encode the pid so the mesh id passes strict charset validation.
             let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
             let mesh = MeshId::from(format!("ipctest{pid_b58}").as_str());
+            let _folder = MeshFolder::of(&mesh);
             let nickname = Nickname::from("test-nick");
 
             let (tx, rx): (
@@ -299,8 +314,6 @@ mod tests {
 
             handler.await.expect("the ipc handler task finishes");
             listener_handle.abort();
-            let path = listener::socket_path(&test_base(), &mesh, &nickname);
-            drop(fs::remove_file(&path));
         });
     }
 
@@ -343,6 +356,7 @@ mod tests {
 
             let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
             let mesh = MeshId::from(format!("ipcquiet{pid_b58}").as_str());
+            let _folder = MeshFolder::of(&mesh);
             let nickname = Nickname::from("idle-nick");
             let (tx, rx): (
                 mpsc::Sender<IpcMessage<TestCommand>>,
@@ -387,7 +401,6 @@ mod tests {
 
             handler.abort();
             listener_handle.abort();
-            drop(fs::remove_file(&path));
         });
     }
 }
