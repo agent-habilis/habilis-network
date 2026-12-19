@@ -1172,21 +1172,82 @@ fn try_lock(lock: &File, lock_path: &Path) -> Result<bool> {
 /// of each other; a lock on the state file does not keep them apart, as each has its own. The lock file stays in the
 /// locks folder when the run ends, and nothing removes it: a lock file that is removed leaves a race between a start
 /// that holds the old file and a start that makes a new one. A cleaner of old temp files can still delete it under a live daemon: the state refresh then takes the lock again on a new file ([`KeepFresh`](super::keep_fresh::KeepFresh)). An OS lock on the descriptor goes with the process, and
-/// the [`DaemonLock`] unlocks when it drops, so a child of the daemon does not keep it. The try is one and does not
-/// wait: a start that meets a held lock fails at once and names the holder. A restart after a leave meets no holder,
+/// the [`DaemonLock`] unlocks when it drops, so a child of the daemon does not keep it. The try of the lock is one and
+/// does not wait: a start that meets a held lock fails at once and names the holder. The wait for the locks folder
+/// before it, up to [`LOCKS_FOLDER_CAP`], sleeps on the runtime: a caller that drops the start takes no lock and
+/// writes no record. A restart after a leave meets no holder,
 /// because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)). `state_file` is the state
 /// file of the run, or `None` for a run with no state file of its own: the record then names the default state path of
 /// the pair. No runtime base means no files to protect.
 /// # Errors
-/// The folder or the lock file cannot be used, the start of this process cannot be read, or another daemon holds
-/// the lock.
+/// The folder or the lock file cannot be used, the start of this process cannot be read, another daemon holds the
+/// lock, or another start or run holds the locks folder for the whole wait ([`SetupError::LocksFolderHeld`]).
 #[cfg(all(unix, feature = "host"))]
-pub(crate) fn hold_daemon_lock(
+pub(crate) async fn hold_daemon_lock(
     base: Option<&Path>,
     mesh: &MeshId,
     author: &Nickname,
     state_file: Option<&Path>,
 ) -> Result<Option<DaemonLock>> {
+    let Some(claim) = daemon_claim(base, mesh, author, state_file)? else {
+        return Ok(None);
+    };
+    let Some(held) = hold_locks_folder(&claim, LOCKS_FOLDER_CAP).await? else {
+        return Err(anyhow::Error::from(SetupError::LocksFolderHeld {
+            folder: locks_folder_of(&claim)?.to_path_buf(),
+            waited: LOCKS_FOLDER_CAP,
+        }));
+    };
+    lock_of_start(claim, &held, mesh, author)
+}
+
+/// [`hold_daemon_lock`] that tries the locks folder once, for a test that holds no runtime.
+/// # Errors
+/// As [`hold_daemon_lock`], and an error when another holds the locks folder.
+#[cfg(all(test, unix, feature = "host"))]
+pub(crate) fn hold_daemon_lock_now(
+    base: Option<&Path>,
+    mesh: &MeshId,
+    author: &Nickname,
+    state_file: Option<&Path>,
+) -> Result<Option<DaemonLock>> {
+    use anyhow::Context as _;
+    let Some(claim) = daemon_claim(base, mesh, author, state_file)? else {
+        return Ok(None);
+    };
+    let held = try_hold_locks_folder(&claim)?.context("another holds the locks folder")?;
+    lock_of_start(claim, &held, mesh, author)
+}
+
+/// The daemon lock of `claim` for a start that holds the locks folder, or the refusal of a daemon that holds it.
+#[cfg(all(unix, feature = "host"))]
+fn lock_of_start(
+    claim: super::daemon_lock::DaemonClaim,
+    held: &LocksFolder,
+    mesh: &MeshId,
+    author: &Nickname,
+) -> Result<Option<DaemonLock>> {
+    match take_daemon_lock_in(&claim, held)? {
+        LockTry::Taken(file) => Ok(Some(DaemonLock::new(file, claim))),
+        LockTry::Held { holder } => Err(anyhow::Error::from(SetupError::DaemonRuns {
+            mesh: mesh.clone(),
+            nickname: author.clone(),
+            holder: holder.map_or(DaemonHolder::Lock(claim.lock_path), DaemonHolder::Process),
+        })),
+    }
+}
+
+/// The claim of the daemon lock of a nickname on a mesh in a runtime base: the lock path and the record of this
+/// process. No runtime base means no files to protect.
+/// # Errors
+/// The start of this process cannot be read, or the state path cannot be made absolute.
+#[cfg(all(unix, feature = "host"))]
+fn daemon_claim(
+    base: Option<&Path>,
+    mesh: &MeshId,
+    author: &Nickname,
+    state_file: Option<&Path>,
+) -> Result<Option<super::daemon_lock::DaemonClaim>> {
     use super::daemon_lock::DaemonClaim;
     use super::registry::{self, DaemonRecord};
     use crate::util::process;
@@ -1213,19 +1274,11 @@ pub(crate) fn hold_daemon_lock(
         author.clone(),
         path::absolute(state_path)?,
     );
-    let claim = DaemonClaim {
+    Ok(Some(DaemonClaim {
         base: base.to_path_buf(),
         lock_path: registry::daemon_lock_path(base, mesh, author),
         record,
-    };
-    match take_daemon_lock(&claim)? {
-        LockTry::Taken(file) => Ok(Some(DaemonLock::new(file, claim))),
-        LockTry::Held { holder } => Err(anyhow::Error::from(SetupError::DaemonRuns {
-            mesh: mesh.clone(),
-            nickname: author.clone(),
-            holder: holder.map_or(DaemonHolder::Lock(claim.lock_path), DaemonHolder::Process),
-        })),
-    }
+    }))
 }
 
 /// The pid of the live daemon that the record in the held lock file `lock` names, read from the handle that was
@@ -1268,58 +1321,26 @@ fn try_lock_file(lock_path: &Path, holder: fn(&File) -> Option<u32>) -> Result<L
     }
 }
 
-/// Take the daemon lock of `claim` and write its record into the lock file, as a start does and as a run does when a
-/// cleaner deleted the file. The locks folder is made when it is missing. The file is never replaced: a new file would
-/// not carry the lock, and the registry lists every file of the locks folder, so no temp file is made there.
-/// # Errors
-/// The folder or the lock file cannot be used, or the record cannot be written.
-#[cfg(all(unix, feature = "host"))]
-pub(crate) fn take_daemon_lock(claim: &super::daemon_lock::DaemonClaim) -> Result<LockTry> {
-    take_daemon_lock_within(claim, LOCKS_FOLDER_CAP)
-}
-
-/// [`take_daemon_lock`] with the wait for the locks folder bounded by `cap`.
-/// # Errors
-/// As [`take_daemon_lock`], and [`SetupError::LocksFolderHeld`] when the folder stays held for `cap`.
-#[cfg(all(unix, feature = "host"))]
-pub(crate) fn take_daemon_lock_within(
-    claim: &super::daemon_lock::DaemonClaim,
-    cap: Duration,
-) -> Result<LockTry> {
-    let Some(folder) = hold_locks_folder_within(claim, cap)? else {
-        return Err(anyhow::Error::from(SetupError::LocksFolderHeld {
-            folder: locks_folder_of(claim)?.to_path_buf(),
-            waited: cap,
-        }));
-    };
-    take_daemon_lock_in(claim, &folder)
-}
-
-/// [`hold_daemon_lock`] on a blocking worker: the wait for the locks folder sleeps its thread, for
-/// [`LOCKS_FOLDER_CAP`] at the most, and it must not stop the timers of a runtime that runs on one thread.
-#[cfg(all(unix, feature = "host"))]
-async fn hold_daemon_lock_off_the_runtime(
-    base: Option<PathBuf>,
-    mesh: MeshId,
-    author: Nickname,
-    state_file: Option<PathBuf>,
-) -> Result<Option<DaemonLock>> {
-    task::spawn_blocking(move || {
-        hold_daemon_lock(base.as_deref(), &mesh, &author, state_file.as_deref())
-    })
-    .await?
-}
-
 /// Make the locks folder of `claim` when it is missing, and take its lock: see [`LocksFolder`]. The wait for another
-/// holder is bounded by `cap`; `None`: the folder stayed held for the whole cap.
+/// holder is bounded by `cap`, and sleeps on the runtime. `None`: the folder stayed held for the whole cap.
 /// # Errors
 /// The folder cannot be made, opened or locked.
 #[cfg(all(unix, feature = "host"))]
-pub(crate) fn hold_locks_folder_within(
+pub(crate) async fn hold_locks_folder(
     claim: &super::daemon_lock::DaemonClaim,
     cap: Duration,
 ) -> Result<Option<LocksFolder>> {
-    Ok(LocksFolder::hold_within(locks_folder_of(claim)?, cap)?)
+    Ok(LocksFolder::hold_within(locks_folder_of(claim)?, cap).await?)
+}
+
+/// [`hold_locks_folder`] with one try and no wait. `None`: another start or run holds the folder.
+/// # Errors
+/// The folder cannot be made, opened or locked.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn try_hold_locks_folder(
+    claim: &super::daemon_lock::DaemonClaim,
+) -> Result<Option<LocksFolder>> {
+    Ok(LocksFolder::try_hold(locks_folder_of(claim)?)?)
 }
 
 /// The locks folder of `claim`, made when it is missing.
@@ -1336,7 +1357,9 @@ fn locks_folder_of(claim: &super::daemon_lock::DaemonClaim) -> Result<&Path> {
         .context("the daemon lock file has no folder")
 }
 
-/// [`take_daemon_lock`] for a caller that holds the lock of the locks folder.
+/// Take the daemon lock of `claim` and write its record into the lock file, as a start does and as a run does when a
+/// cleaner deleted the file, for a caller that holds the lock of the locks folder. The file is never replaced: a new
+/// file would not carry the lock, and the registry lists every file of the locks folder, so no temp file is made there.
 /// # Errors
 /// The lock file cannot be used, or the record cannot be written.
 #[cfg(all(unix, feature = "host"))]
@@ -1858,13 +1881,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     #[cfg(feature = "host")]
     let known_lock: Option<DaemonLock> = match known_mesh_id(&kind) {
         Some(id) => {
-            hold_daemon_lock_off_the_runtime(
-                runtime_base.clone(),
-                id,
-                author.clone(),
-                state_file.clone(),
-            )
-            .await?
+            hold_daemon_lock(runtime_base.as_deref(), &id, &author, state_file.as_deref()).await?
         }
         None => None,
     };
@@ -1965,11 +1982,11 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     #[cfg(feature = "host")]
     let daemon_lock: Option<DaemonLock> = match known_lock {
         Some(lock) => Some(lock),
-        None => match hold_daemon_lock_off_the_runtime(
-            runtime_base.clone(),
-            mesh_id.clone(),
-            author.clone(),
-            state_file.clone(),
+        None => match hold_daemon_lock(
+            runtime_base.as_deref(),
+            &mesh_id,
+            &author,
+            state_file.as_deref(),
         )
         .await
         {
@@ -2537,7 +2554,7 @@ mod tests {
             "the first start takes the lock"
         );
 
-        let error = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+        let error = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
             .expect_err("a held lock refuses the second start");
 
         let message = error.to_string();
@@ -2600,7 +2617,7 @@ mod tests {
             "the first start takes the lock"
         );
 
-        let error = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+        let error = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
             .expect_err("a held lock refuses the second start");
 
         let message = error.to_string();
@@ -2623,10 +2640,10 @@ mod tests {
         let mesh = Mesh::try_new(Seed::new([5u8; 32]), name, config).expect("a mesh");
         let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
         let author = Nickname::try_new("swift-cedar").expect("a nickname");
-        let held = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+        let held = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
             .expect("the first start takes the lock");
 
-        let error = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+        let error = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
             .expect_err("a held lock refuses the second start");
 
         drop(held);
@@ -2656,7 +2673,7 @@ mod tests {
         let mesh = Mesh::try_new(Seed::new([5u8; 32]), name, config).expect("a mesh");
         let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
         let author = Nickname::try_new("swift-cedar").expect("a nickname");
-        let held = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+        let held = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
             .expect("the first start")
             .expect("a runtime base has a daemon lock");
         // a copy of the descriptor, as the child of a fork holds it before its exec
@@ -2667,7 +2684,7 @@ mod tests {
 
         drop(held);
 
-        let again = super::hold_daemon_lock(Some(dir.path()), &id, &author, None);
+        let again = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None);
         assert!(
             again.is_ok(),
             "the restart takes the daemon lock while a copy of the descriptor lives: {again:?}"
@@ -5186,14 +5203,10 @@ mod tests {
                 }
             });
 
-            let lock: Option<DaemonLock> = super::hold_daemon_lock_off_the_runtime(
-                Some(base.path().to_path_buf()),
-                id,
-                author,
-                None,
-            )
-            .await
-            .expect("the start takes the lock once the folder is free");
+            let lock: Option<DaemonLock> =
+                super::hold_daemon_lock(Some(base.path()), &id, &author, None)
+                    .await
+                    .expect("the start takes the lock once the folder is free");
 
             ticker.abort();
             let ticked_while_held: bool = holder.join().expect("the holder ends");
@@ -5202,6 +5215,42 @@ mod tests {
                 ticked_while_held,
                 "the timers of the runtime stopped while the start waited for the locks folder ({} ticks)",
                 ticks.load(Ordering::Relaxed)
+            );
+        });
+    }
+
+    // A caller can drop a start while it waits for the locks folder. The dropped start writes no record into the lock
+    // file: a record that names this live process with no lock behind it would make a later start take the lock of
+    // a daemon that does not run.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_dropped_while_it_waits_for_the_locks_folder_writes_no_record() {
+        use crate::daemon::registry;
+        use std::fs::File;
+        use std::io;
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (base, _mesh, id, author) = held_lock_start("folder-wait-drop");
+            let lock_path = registry::daemon_lock_path(base.path(), &id, &author);
+            let locks = lock_path.parent().expect("the locks folder").to_path_buf();
+            fs::create_dir_all(&locks).expect("the locks folder");
+            let folder = File::open(&locks).expect("the locks folder opens");
+            folder.lock().expect("the locks folder is locked");
+
+            let start = super::hold_daemon_lock(Some(base.path()), &id, &author, None);
+            let dropped = time::timeout(Duration::from_millis(100), start)
+                .await
+                .is_err();
+            drop(folder.unlock());
+            time::sleep(Duration::from_millis(300)).await;
+
+            let record = registry::read_record(&lock_path);
+            assert!(dropped, "the start did not wait for the locks folder");
+            assert!(
+                matches!(&record, Ok(None))
+                    || record
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                "the dropped start wrote a record into the lock file: {record:?}"
             );
         });
     }
@@ -5234,6 +5283,7 @@ mod tests {
             let state = base.path().join("first.json");
             let _daemon_lock =
                 super::hold_daemon_lock(Some(base.path()), &id, &author, Some(&state))
+                    .await
                     .expect("the first daemon takes its lock");
             let _key_lock = super::hold_member_key(Some(&state))
                 .expect("the first daemon takes its member key");
@@ -5283,6 +5333,7 @@ mod tests {
             let first = base.path().join("first.json");
             let _daemon_lock =
                 super::hold_daemon_lock(Some(base.path()), &id, &author, Some(&first))
+                    .await
                     .expect("the first daemon takes its lock");
             let state = base.path().join("second.json");
             let runtime_base: PathBuf = base.path().to_path_buf();

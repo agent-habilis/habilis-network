@@ -546,14 +546,17 @@ fn owned_files(
 
 /// Removes the files that the run made, unless another daemon of this nickname holds the lock file that a cleaner
 /// deleted under this daemon: that daemon bound the control socket at the same path and uses the same chunk folder.
-/// The end waits for the locks folder and removes the chunk folder, so it runs on a blocking worker; the daemon lock
-/// goes with the files of the run, on that worker, once they are removed.
+/// The refresh keeps its locks in the loop state, which drops them after the state file: the lock of the member key
+/// lives while the drop of the state file removes the member key. The removal of the chunk folder runs on a blocking
+/// worker, as it can take thousands of files.
 #[cfg(feature = "host")]
 async fn release(state: &mut EventLoopState, owned: OwnedFiles) {
-    let mut keep_fresh: KeepFresh = mem::take(&mut state.keep_fresh);
-    let released = task::spawn_blocking(move || keep_fresh.release(&owned)).await;
-    if let Err(error) = released {
-        tracing::warn!(target: "habilis_network::lifecycle", %error, "the end of the run did not remove its files");
+    let Some(aside) = state.keep_fresh.release(&owned).await else {
+        return;
+    };
+    let removed = task::spawn_blocking(move || shutdown::remove_set_aside(&aside)).await;
+    if let Err(error) = removed {
+        tracing::warn!(target: "habilis_network::lifecycle", %error, "the end of the run did not remove its chunk folder");
     }
 }
 
@@ -2526,6 +2529,64 @@ async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
+
+    // A cleaner of old temp files deleted the lock file of the member key, and the refresh took the lock again on a new
+    // file. The state file of the run holds the first lock, and its drop deletes the state file and the member key.
+    // The end of the run must keep the new lock until the state file is gone: a restart that takes the lock in
+    // between writes its own state file at the same path, and the old drop would delete it.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_end_of_a_run_keeps_the_lock_of_the_member_key_while_the_state_file_of_the_run_lives() {
+        use crate::daemon::keep_fresh::KeepFresh;
+        use crate::daemon::key_lock::KeyLock;
+        use crate::daemon::shutdown::OwnedFiles;
+        use crate::daemon::state_file::StateFile;
+        use crate::protocol::MeshName;
+        use std::fs::{self, File};
+        use std::sync::Arc;
+        use std::time::SystemTime;
+        use std::{env, process};
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = env::temp_dir().join(format!("end-key-lock-{}", process::id()));
+            drop(fs::remove_dir_all(&dir));
+            fs::create_dir_all(&dir).expect("a test folder");
+            let state_path = dir.join("nick.state.json");
+            let key_lock_path = state_path.with_extension("key.lock");
+            let first = File::create(&key_lock_path).expect("the lock file of the member key");
+            first.try_lock().expect("the lock is free");
+            // shared by the state file and the refresh, as a run shares it
+            let original = Arc::new(KeyLock::new(first));
+            let mut state: EventLoopState = fresh_state();
+            state.state_file = Some(
+                StateFile::new(
+                    state_path.clone(),
+                    &MeshId::from("abcd"),
+                    &Nickname::from("nick"),
+                    &MeshName::try_new("chat").expect("a name"),
+                    &AuthorKey::from([0xab; 32]),
+                )
+                .key_lock(Some(Arc::clone(&original))),
+            );
+            state.keep_fresh =
+                KeepFresh::new(None, Some(Arc::clone(&original)), Some(&state_path), None);
+            drop(original);
+            fs::remove_file(&key_lock_path).expect("the cleaner deletes the lock file");
+            state.keep_fresh.refresh(SystemTime::now());
+
+            super::release(&mut state, OwnedFiles::default()).await;
+
+            let other = File::open(&key_lock_path).expect("the new lock file");
+            let lock_free = other.try_lock().is_ok();
+            let state_file_lives = state.state_file.is_some();
+            drop(other);
+            drop(state);
+            drop(fs::remove_dir_all(&dir));
+            assert!(
+                !(lock_free && state_file_lives),
+                "the end of the run let go of the lock of the member key while the state file of the run still lived"
+            );
+        });
+    }
     use std::path::Path;
     use std::time::Duration;
 
