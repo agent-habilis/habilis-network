@@ -888,6 +888,35 @@ mod tests {
         });
     }
 
+    /// A resolver that answers after the error burst is over: the socket then has nothing to read
+    /// until the probe goes out, and the gather must wait for the resolver rather than read first.
+    #[test]
+    fn a_resolver_slower_than_the_error_burst_still_gets_its_answer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let socket = StormySocket {
+                errors_left: cell::Cell::new(10),
+                sent: cell::RefCell::new(Vec::new()),
+            };
+            let config = IceConfig {
+                stun_servers: vec!["203.0.113.9:3478".to_owned()],
+                stun_timeout: Duration::from_secs(2),
+                ..IceConfig::host_only()
+            };
+            let reflexive =
+                super::gather_with_resolver(&socket, &config, |name: String| async move {
+                    time::sleep(Duration::from_millis(300)).await;
+                    let parsed: Option<SocketAddr> = name.parse().ok();
+                    Ok(parsed)
+                })
+                .await;
+            assert_eq!(
+                reflexive,
+                Some("203.0.113.7:41234".parse().expect("addr")),
+                "the answer to a probe sent after the error burst was lost"
+            );
+        });
+    }
+
     /// A mock server that listens on one socket but answers from another —
     /// the multi-homed / anycast / rewritten-return-path case. The reply
     /// carries the correct transaction id; only the source address differs
