@@ -887,11 +887,12 @@ mod tests {
         let (lock, path) = daemon_lock_of(dir.path(), &state);
         let mut fresh = KeepFresh::new(Some(lock), None, None, None);
         let (ended_tx, ended_rx) = mpsc::channel();
-        // The steps of `registry::wait_daemon_lock`, split at the open: the waiter opens the file before the cleaner
-        // deletes it, then waits on its lock.
+        // `registry::wait_daemon_lock`, split at the open: the waiter opens the file before the cleaner deletes it,
+        // then waits.
         let opened = File::open(&path).expect("the waiter opens the lock file");
+        let waited_path = path.clone();
         let waiter = thread::spawn(move || {
-            let waited: io::Result<()> = opened.lock();
+            let waited = registry::wait_on_opened(opened, &waited_path);
             ended_tx.send(()).expect("the test waits for the end");
             drop(waited);
         });

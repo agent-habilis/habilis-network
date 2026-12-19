@@ -170,9 +170,31 @@ fn record_read_by(
 /// # Errors
 /// The file cannot be opened or locked. A file that does not exist is [`io::ErrorKind::NotFound`].
 pub fn wait_daemon_lock(lock_path: &Path) -> io::Result<FreeGuard> {
-    let file = open_existing(lock_path)?;
-    file.lock()?;
-    Ok(FreeGuard::new(file))
+    wait_on_opened(open_existing(lock_path)?, lock_path)
+}
+
+/// [`wait_daemon_lock`] on `file`, which the caller opened at `lock_path`. A run makes its lock file again when a
+/// cleaner of old temp files deletes it, and lets go of the old file: the lock of a file that the path no longer names
+/// is no end of the daemon, so the wait goes on with the file at the path.
+///
+/// # Errors
+/// As [`wait_daemon_lock`].
+pub(crate) fn wait_on_opened(file: File, lock_path: &Path) -> io::Result<FreeGuard> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut file = file;
+    loop {
+        file.lock()?;
+        let held = file.metadata()?;
+        match fs::metadata(lock_path) {
+            Ok(named) if (named.dev(), named.ino()) != (held.dev(), held.ino()) => {
+                drop(file.unlock());
+                file = open_existing(lock_path)?;
+            }
+            // A path with no file: the daemon ended, and a cleaner deleted the file after its end.
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Ok(_) | Err(_) => return Ok(FreeGuard::new(file)),
+        }
+    }
 }
 
 /// The lock file as it is, read only: a missing file is no member, and none is made.
