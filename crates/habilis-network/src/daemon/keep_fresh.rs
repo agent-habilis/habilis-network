@@ -103,6 +103,16 @@ struct HeldCopy {
     path: PathBuf,
     file: Option<File>,
     streak: Streak,
+    folder: FolderSync,
+}
+
+/// Whether the folder of a file that the restore linked at its path is synced, so that the link lasts a power loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderSync {
+    /// The folder holds the file of the copy for good, or the run did not link it.
+    Done,
+    /// The restore linked the file of the copy, and a sync of its folder has not worked yet.
+    Pending,
 }
 
 impl KeepFresh {
@@ -354,6 +364,7 @@ impl HeldCopy {
             path,
             file,
             streak: Streak::Clear,
+            folder: FolderSync::Done,
         }
     }
 
@@ -370,7 +381,8 @@ impl HeldCopy {
                     Ok(Some(file)) => {
                         tracing::info!(target: "habilis_network::lifecycle", path = %self.path.display(), "a file of the member key was gone, and the daemon made it again");
                         self.file = Some(file);
-                        self.streak = Streak::Clear;
+                        self.folder = FolderSync::Pending;
+                        self.sync_folder();
                     }
                     Ok(None) => {
                         self.streak = Streak::Clear;
@@ -398,13 +410,34 @@ impl HeldCopy {
                     .as_ref()
                     .is_none_or(|file| moved_away(file, &self.path));
                 if !moved {
-                    self.streak = Streak::Clear;
+                    self.sync_folder();
                 } else if let Some(file) = open_kept(&self.path) {
+                    // The file at the path is another write's, and that write syncs its own folder.
                     self.file = Some(file);
+                    self.folder = FolderSync::Done;
                     self.streak = Streak::Clear;
                 }
             }
         }
+    }
+
+    /// Syncs the folder of the file when the restore linked it and no sync has worked yet. The streak of failures
+    /// ends once the folder holds the file for good.
+    fn sync_folder(&mut self) {
+        if self.folder == FolderSync::Pending {
+            match sync_folder_of(&self.path) {
+                Ok(()) => self.folder = FolderSync::Done,
+                Err(error) => {
+                    self.streak.fail(
+                        &self.path,
+                        &error,
+                        "the folder of a file of the member key could not be synced",
+                    );
+                    return;
+                }
+            }
+        }
+        self.streak = Streak::Clear;
     }
 }
 
@@ -419,17 +452,14 @@ fn open_kept(path: &Path) -> Option<File> {
 /// Makes the file at `path` with the bytes of `copy`, private to this user, and gives it open. The bytes go into a
 /// temp file in the same folder first, which is synced, then linked to `path`: a reader of `path` sees the whole file
 /// or none, and a crash leaves no cut short key. The link refuses a file that another write put at `path` in the
-/// meantime: that file stays, and the result is `None`, because a newer file at the path is no failure. The folder
-/// is synced after, so the new name lasts a power loss.
+/// meantime: that file stays, and the result is `None`, because a newer file at the path is no failure. The caller
+/// syncs the folder after ([`sync_folder_of`]), so that the new name lasts a power loss.
 fn write_again(path: &Path, copy: &File) -> io::Result<Option<File>> {
     let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let mut reader = copy;
     reader.seek(SeekFrom::Start(0))?;
     reader.read_to_end(&mut bytes)?;
-    let folder: &Path = match path.parent() {
-        Some(parent) if parent != Path::new("") => parent,
-        Some(_) | None => Path::new("."),
-    };
+    let folder: &Path = folder_of(path);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temp: PathBuf = folder.join(format!(".{name}.restore-{}", process::id()));
     // A run of this pid that ended between the create and the removal left the file, and the create needs the
@@ -454,8 +484,20 @@ fn write_again(path: &Path, copy: &File) -> io::Result<Option<File>> {
         Ok(()) => {}
     }
     removed?;
-    File::open(folder)?.sync_all()?;
     Ok(Some(file))
+}
+
+/// The folder of `path`: `.` for a bare name.
+fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        Some(_) | None => Path::new("."),
+    }
+}
+
+/// Syncs the folder of `path`, so that a name that a link made there lasts a power loss.
+fn sync_folder_of(path: &Path) -> io::Result<()> {
+    File::open(folder_of(path))?.sync_all()
 }
 
 /// The device and the inode of a file: two paths with one id name one file.
@@ -1541,6 +1583,48 @@ mod tests {
             streak,
             Some(Streak::Clear),
             "the copy followed a new key file, and the streak of failures did not end"
+        );
+    }
+
+    // The restore linked the member key at its path, but the sync of the folder failed: the folder can be written and
+    // not read. A power loss can still undo the link, so the restore is not done: the next refreshes sync the folder
+    // again, and the failure lasts until a sync works.
+    #[test]
+    fn a_restore_whose_folder_sync_failed_syncs_the_folder_on_the_next_refresh() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.allow_error("habilis_network::lifecycle", "could not be synced");
+        guard.allow_error(
+            "habilis_network::lifecycle",
+            "a file of the member key could not be made again",
+        );
+        let dir = TempDir::new("key-sync");
+        let folder = dir.path().join("state");
+        fs::create_dir_all(&folder).expect("a state folder");
+        let state = folder.join("nick.state.json");
+        let key = state.with_extension("key");
+        private_file(&key, b"the member key");
+        let mut fresh = KeepFresh::new(None, None, Some(&state), None);
+        fs::remove_file(&key).expect("the cleaner deletes the key file");
+        set_mode(&folder, 0o300);
+        fresh.refresh(SystemTime::now());
+        let linked = fs::symlink_metadata(&key).is_ok();
+
+        fresh.refresh(SystemTime::now());
+        let unsynced = fresh.member.as_ref().map(|member| member.key.streak);
+        set_mode(&folder, 0o700);
+        fresh.refresh(SystemTime::now());
+        let synced = fresh.member.as_ref().map(|member| member.key.streak);
+
+        assert!(linked, "the restore did not link the key at its path");
+        assert_eq!(
+            unsynced,
+            Some(Streak::Failing),
+            "the folder of the restored key could not be synced, and the next refresh saw no failure"
+        );
+        assert_eq!(
+            synced,
+            Some(Streak::Clear),
+            "the folder could be synced again, and the failure did not end"
         );
     }
 
