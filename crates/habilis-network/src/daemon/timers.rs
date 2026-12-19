@@ -478,14 +478,22 @@ mod tests {
             use iroh::endpoint::presets;
             use iroh_gossip::net::Gossip;
             use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
-            use std::path::Path;
+            use std::path::{Path, PathBuf};
             use std::time::{Duration, SystemTime};
             use std::{env, fs, process};
             use tokio::time;
+            /// The folder of the test, removed when the test ends, also when an `expect` fails.
+            struct TestFolder(PathBuf);
+            impl Drop for TestFolder {
+                fn drop(&mut self) {
+                    drop(fs::remove_dir_all(&self.0));
+                }
+            }
             let (_captured, _scoped) = testing::LogCapture::start(tracing::Level::ERROR);
             let dir = env::temp_dir().join(format!("tick-keep-fresh-{}", process::id()));
             drop(fs::remove_dir_all(&dir));
             fs::create_dir_all(&dir).expect("a temp dir");
+            let _folder = TestFolder(dir.clone());
             let state_path = dir.join("nick.state.json");
             let key = state_path.with_extension("key");
             fs::write(&key, b"x").expect("a member key file");
@@ -540,7 +548,6 @@ mod tests {
             }
             let chunk_age = age_of(&chunk);
             let meta = fs::metadata(&key).expect("the key file");
-            drop(fs::remove_dir_all(&dir));
             assert!(
                 chunk_age < Duration::from_mins(1),
                 "the first tick left the chunk {chunk_age:?} old: the walk of the chunk folder did not run"
