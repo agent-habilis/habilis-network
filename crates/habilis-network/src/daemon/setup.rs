@@ -6016,6 +6016,7 @@ mod tests {
             use crate::util;
             use std::os::unix::fs::PermissionsExt as _;
             use std::os::unix::net::UnixListener;
+            use tokio::task;
             let base = TempDir::new("sfw");
             fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
                 .expect("a private runtime base");
@@ -6040,7 +6041,7 @@ mod tests {
                 .max_connections(8)
                 .runtime_base(runtime_base.clone())
                 .state_file(runtime_base.join("second.json"));
-            let start = tokio::task::spawn(super::setup_mesh(kind, params));
+            let start = task::spawn(super::setup_mesh(kind, params));
             time::sleep(Duration::from_millis(500)).await;
             util::ensure_mesh_runtime_dir(&runtime_base, mesh_id.as_str())
                 .expect("the folder of the mesh");

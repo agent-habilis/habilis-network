@@ -670,9 +670,8 @@ mod tests {
         let file = super::open_existing(&lock).expect("the wait opens the old lock file");
         fs::remove_file(&lock).expect("the cleaner deletes the file at the path");
         let (done_tx, done_rx) = mpsc::channel();
-        let wait_path = lock.clone();
         let waiter = thread::spawn(move || {
-            let _ = done_tx.send(super::wait_on_opened(file, &wait_path).is_ok());
+            let _ = done_tx.send(super::wait_on_opened(file, &lock).is_ok());
         });
         let while_live = done_rx.recv_timeout(Duration::from_millis(300));
         drop(daemon.kill());
