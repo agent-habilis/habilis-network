@@ -1,6 +1,12 @@
-use std::fs::File;
-use std::io;
+use std::fs::{File, TryLockError};
 use std::path::Path;
+use std::time::{Duration, Instant};
+use std::{io, thread};
+
+/// The longest that a start or the end of a run waits for the locks folder.
+pub(crate) const LOCKS_FOLDER_CAP: Duration = Duration::from_secs(30);
+/// The wait between two tries for the locks folder.
+const HOLD_STEP: Duration = Duration::from_millis(20);
 
 /// The lock of the locks folder of a runtime base: a start holds it while it takes a daemon lock, and a run holds it
 /// from the check that it holds its lock file to the end of the step that acts on that check (the removal of its
@@ -17,12 +23,30 @@ pub(crate) struct LocksFolder {
 }
 
 impl LocksFolder {
-    /// Takes the lock of `folder`, and waits while another start or run holds it. Each holder holds it for a few file
-    /// steps only.
-    pub(crate) fn hold(folder: &Path) -> io::Result<Self> {
+    /// Tries the lock of `folder` once. `None`: another start or run holds it.
+    pub(crate) fn try_hold(folder: &Path) -> io::Result<Option<Self>> {
         let opened = File::open(folder)?;
-        opened.lock()?;
-        Ok(Self { folder: opened })
+        match opened.try_lock() {
+            Ok(()) => Ok(Some(Self { folder: opened })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    /// Takes the lock of `folder`, and tries again in steps while another start or run holds it, up to `cap` in all.
+    /// Each holder holds it for a few file steps only. The wait sleeps this thread, so a caller on a runtime runs it on
+    /// a blocking worker. `None`: the folder stayed held for the whole cap.
+    pub(crate) fn hold_within(folder: &Path, cap: Duration) -> io::Result<Option<Self>> {
+        let started = Instant::now();
+        loop {
+            if let Some(held) = Self::try_hold(folder)? {
+                return Ok(Some(held));
+            }
+            if started.elapsed() >= cap {
+                return Ok(None);
+            }
+            thread::sleep(HOLD_STEP);
+        }
     }
 }
 

@@ -2,6 +2,8 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use super::DaemonHolder;
 use crate::invite::InviteError;
@@ -69,6 +71,14 @@ pub enum SetupError {
         /// What shows that the daemon runs: its socket, its pid, or a held lock file.
         holder: DaemonHolder,
     },
+    /// Another start or run held the locks folder of the runtime base for the whole wait of the start. Each holder
+    /// holds it for a few file steps only, so a holder that keeps it is a stuck process.
+    LocksFolderHeld {
+        /// The locks folder.
+        folder: PathBuf,
+        /// How long the start waited.
+        waited: Duration,
+    },
     /// A cause no caller acts on. The text and the chain are the cause's own.
     Internal(Box<dyn Error + Send + Sync>),
 }
@@ -126,6 +136,12 @@ impl fmt::Display for SetupError {
                     path.display()
                 ),
             },
+            Self::LocksFolderHeld { folder, waited } => write!(
+                formatter,
+                "another start or run held the locks folder {} for {} s: end the process that holds it, then start again",
+                folder.display(),
+                waited.as_secs()
+            ),
             Self::Internal(error) => fmt::Display::fmt(error.as_ref(), formatter),
         }
     }
@@ -146,7 +162,8 @@ impl Error for SetupError {
             | Self::MeshAndTopic
             | Self::EmptyTopic
             | Self::MaxConnectionsBelowMinimum { .. }
-            | Self::DaemonRuns { .. } => return None,
+            | Self::DaemonRuns { .. }
+            | Self::LocksFolderHeld { .. } => return None,
         };
         inner.source()
     }

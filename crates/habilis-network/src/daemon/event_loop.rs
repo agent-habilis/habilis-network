@@ -38,6 +38,8 @@ use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use iroh_gossip::api::{ApiError, Event, GossipReceiver, GossipTopic};
 use tokio::sync::{broadcast, mpsc, oneshot};
+#[cfg(feature = "host")]
+use tokio::task;
 
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
@@ -544,15 +546,15 @@ fn owned_files(
 
 /// Removes the files that the run made, unless another daemon of this nickname holds the lock file that a cleaner
 /// deleted under this daemon: that daemon bound the control socket at the same path and uses the same chunk folder.
+/// The end waits for the locks folder and removes the chunk folder, so it runs on a blocking worker; the daemon lock
+/// goes with the files of the run, on that worker, once they are removed.
 #[cfg(feature = "host")]
-fn release(state: &mut EventLoopState, owned: &OwnedFiles) {
-    state.keep_fresh.release(owned);
-}
-
-/// A daemon with no lock file has no twin to leave its files to.
-#[cfg(not(feature = "host"))]
-fn release(_state: &mut EventLoopState, owned: &OwnedFiles) {
-    owned.remove();
+async fn release(state: &mut EventLoopState, owned: OwnedFiles) {
+    let mut keep_fresh: KeepFresh = mem::take(&mut state.keep_fresh);
+    let released = task::spawn_blocking(move || keep_fresh.release(&owned)).await;
+    if let Err(error) = released {
+        tracing::warn!(target: "habilis_network::lifecycle", %error, "the end of the run did not remove its files");
+    }
 }
 
 /// The files of this run that the state refresh keeps fresh: the daemon lock, the files of the member key, and the
@@ -1196,7 +1198,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
         if outcome.is_ok() {
-            release(&mut self.state, &self.owned_files);
+            #[cfg(feature = "host")]
+            release(&mut self.state, self.owned_files).await;
+            // A daemon with no lock file has no twin to leave its files to.
+            #[cfg(not(feature = "host"))]
+            self.owned_files.remove();
         }
         match outcome {
             Ok(exit_after_release) => {

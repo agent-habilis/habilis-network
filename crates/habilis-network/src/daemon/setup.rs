@@ -27,7 +27,7 @@ use super::daemon_lock::DaemonLock;
 use super::key_file::{KeyFile, RUN_AT};
 use super::key_lock::KeyLock;
 #[cfg(all(unix, feature = "host"))]
-use super::locks_folder::LocksFolder;
+use super::locks_folder::{LOCKS_FOLDER_CAP, LocksFolder};
 use super::setup_error::SetupError;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
@@ -1274,23 +1274,65 @@ fn try_lock_file(lock_path: &Path, holder: fn(&File) -> Option<u32>) -> Result<L
 /// The folder or the lock file cannot be used, or the record cannot be written.
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn take_daemon_lock(claim: &super::daemon_lock::DaemonClaim) -> Result<LockTry> {
-    let folder = hold_locks_folder(claim)?;
+    take_daemon_lock_within(claim, LOCKS_FOLDER_CAP)
+}
+
+/// [`take_daemon_lock`] with the wait for the locks folder bounded by `cap`.
+/// # Errors
+/// As [`take_daemon_lock`], and [`SetupError::LocksFolderHeld`] when the folder stays held for `cap`.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn take_daemon_lock_within(
+    claim: &super::daemon_lock::DaemonClaim,
+    cap: Duration,
+) -> Result<LockTry> {
+    let Some(folder) = hold_locks_folder_within(claim, cap)? else {
+        return Err(anyhow::Error::from(SetupError::LocksFolderHeld {
+            folder: locks_folder_of(claim)?.to_path_buf(),
+            waited: cap,
+        }));
+    };
     take_daemon_lock_in(claim, &folder)
 }
 
-/// Make the locks folder of `claim` when it is missing, and take its lock: see [`LocksFolder`].
+/// [`hold_daemon_lock`] on a blocking worker: the wait for the locks folder sleeps its thread, for
+/// [`LOCKS_FOLDER_CAP`] at the most, and it must not stop the timers of a runtime that runs on one thread.
+#[cfg(all(unix, feature = "host"))]
+async fn hold_daemon_lock_off_the_runtime(
+    base: Option<PathBuf>,
+    mesh: MeshId,
+    author: Nickname,
+    state_file: Option<PathBuf>,
+) -> Result<Option<DaemonLock>> {
+    task::spawn_blocking(move || {
+        hold_daemon_lock(base.as_deref(), &mesh, &author, state_file.as_deref())
+    })
+    .await?
+}
+
+/// Make the locks folder of `claim` when it is missing, and take its lock: see [`LocksFolder`]. The wait for another
+/// holder is bounded by `cap`; `None`: the folder stayed held for the whole cap.
 /// # Errors
 /// The folder cannot be made, opened or locked.
 #[cfg(all(unix, feature = "host"))]
-pub(crate) fn hold_locks_folder(claim: &super::daemon_lock::DaemonClaim) -> Result<LocksFolder> {
+pub(crate) fn hold_locks_folder_within(
+    claim: &super::daemon_lock::DaemonClaim,
+    cap: Duration,
+) -> Result<Option<LocksFolder>> {
+    Ok(LocksFolder::hold_within(locks_folder_of(claim)?, cap)?)
+}
+
+/// The locks folder of `claim`, made when it is missing.
+/// # Errors
+/// The folder cannot be made, or the lock path has no folder.
+#[cfg(all(unix, feature = "host"))]
+fn locks_folder_of(claim: &super::daemon_lock::DaemonClaim) -> Result<&Path> {
     use crate::util;
     use anyhow::Context as _;
     util::ensure_parent_private(Some(&claim.base), &claim.lock_path)?;
-    let folder: &Path = claim
+    claim
         .lock_path
         .parent()
-        .context("the daemon lock file has no folder")?;
-    Ok(LocksFolder::hold(folder)?)
+        .context("the daemon lock file has no folder")
 }
 
 /// [`take_daemon_lock`] for a caller that holds the lock of the locks folder.
@@ -1814,7 +1856,15 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     // so no daemon holds its lock, and it takes the lock once it has the id.
     #[cfg(feature = "host")]
     let known_lock: Option<DaemonLock> = match known_mesh_id(&kind) {
-        Some(id) => hold_daemon_lock(runtime_base.as_deref(), &id, &author, state_file.as_deref())?,
+        Some(id) => {
+            hold_daemon_lock_off_the_runtime(
+                runtime_base.clone(),
+                id,
+                author.clone(),
+                state_file.clone(),
+            )
+            .await?
+        }
         None => None,
     };
     // The member key is taken next, before an endpoint is bound or a topic joined: a start that another
@@ -1906,12 +1956,15 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     #[cfg(feature = "host")]
     let daemon_lock: Option<DaemonLock> = match known_lock {
         Some(lock) => Some(lock),
-        None => hold_daemon_lock(
-            runtime_base.as_deref(),
-            &mesh_id,
-            &author,
-            state_file.as_deref(),
-        )?,
+        None => {
+            hold_daemon_lock_off_the_runtime(
+                runtime_base.clone(),
+                mesh_id.clone(),
+                author.clone(),
+                state_file.clone(),
+            )
+            .await?
+        }
     };
     tracing::info!(target: "habilis_network::lifecycle", phase = "run_keys", "startup phase started");
     let keys = run_keys_for(
@@ -5060,6 +5113,63 @@ mod tests {
             assert!(
                 still_answers,
                 "the socket of the live daemon stopped answering"
+            );
+        });
+    }
+
+    // A start that waits for the locks folder waits off the runtime: the timers of a runtime on one thread go on.
+    // The holder lets the folder go only after 5 ticks of a timer of the runtime, so a wait that stops the runtime
+    // gets no tick, and the holder lets go after its own limit.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_waits_for_the_locks_folder_lets_the_runtime_run() {
+        use crate::daemon::daemon_lock::DaemonLock;
+        use crate::daemon::registry;
+        use std::fs::File;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{self, mpsc};
+        use std::thread;
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (base, _mesh, id, author) = held_lock_start("folder-wait-runtime");
+            let lock_path = registry::daemon_lock_path(base.path(), &id, &author);
+            let locks = lock_path.parent().expect("the locks folder").to_path_buf();
+            fs::create_dir_all(&locks).expect("the locks folder");
+            let folder = File::open(&locks).expect("the locks folder opens");
+            folder.lock().expect("the locks folder is locked");
+            let (ticked_tx, ticked_rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel();
+            let holder = thread::spawn(move || {
+                let ticked = ticked_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+                drop(folder.unlock());
+                ticked
+            });
+            // shared by the timer task, which counts, and the test, which reads the count
+            let ticks = sync::Arc::new(AtomicUsize::new(0));
+            let counted = sync::Arc::clone(&ticks);
+            let ticker = tokio::spawn(async move {
+                loop {
+                    time::sleep(Duration::from_millis(10)).await;
+                    if counted.fetch_add(1, Ordering::Relaxed) == 4 {
+                        let _sent: Result<(), mpsc::SendError<()>> = ticked_tx.send(());
+                    }
+                }
+            });
+
+            let lock: Option<DaemonLock> = super::hold_daemon_lock_off_the_runtime(
+                Some(base.path().to_path_buf()),
+                id,
+                author,
+                None,
+            )
+            .await
+            .expect("the start takes the lock once the folder is free");
+
+            ticker.abort();
+            let ticked_while_held: bool = holder.join().expect("the holder ends");
+            drop(lock);
+            assert!(
+                ticked_while_held,
+                "the timers of the runtime stopped while the start waited for the locks folder ({} ticks)",
+                ticks.load(Ordering::Relaxed)
             );
         });
     }
