@@ -78,9 +78,11 @@ use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
 #[cfg(feature = "host")]
-use super::keep_fresh::{self, KeepFresh};
+use super::keep_fresh::KeepFresh;
 #[cfg(feature = "host")]
 use super::kept_socket::{KeptSocket, ServeSpawner};
+#[cfg(feature = "host")]
+use super::locks_folder::LocksFolder;
 use super::node::SignalHandling;
 #[cfg(feature = "host")]
 use super::shutdown;
@@ -168,18 +170,17 @@ async fn run_checked<Driver: NodeDriver>(
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
-    let (named_path, kept, owned) = claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
+    let (named, kept, hold) = claim_host(&mut runtime, &mesh, &owned, &mut rendezvous).await?;
     let (quit_rx, owned) =
         take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
     #[cfg(feature = "host")]
-    let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
+    let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named);
     #[cfg(not(feature = "host"))]
     let state_file = runtime.state_file.take();
     let started = Instant::now();
     let leave_label = leave_label(&mesh);
     let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
-    let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
-        driver_channels(runtime.driver);
+    let (external_quit_rx, external_msg_tx, ipc_disabled) = driver_channels(runtime.driver);
     let mut state: EventLoopState = initial_state(
         mesh.keys.for_mesh(&mesh.mesh),
         MeshSecrets {
@@ -196,6 +197,17 @@ async fn run_checked<Driver: NodeDriver>(
     {
         state.keep_fresh = kept;
     }
+    let (ipc_rx, owned_files) = control_socket(
+        ipc_disabled,
+        runtime.runtime_base.as_deref(),
+        &mesh.mesh,
+        &mesh.author,
+        &runtime.sink,
+        &mut state,
+    );
+    // The shared files of the run are made and its socket is bound: a start can take the locks folder again.
+    #[cfg(feature = "host")]
+    drop(hold);
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
     let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
     state.fetches = chunk_fetch::Fetches::new(fetch_tx);
@@ -216,15 +228,6 @@ async fn run_checked<Driver: NodeDriver>(
     )
     .await;
     let (sender, receiver) = join_gossip(&mut state, endpoints.topic);
-
-    let (ipc_rx, owned_files) = control_socket(
-        ipc_listener_disabled,
-        runtime.runtime_base.as_deref(),
-        &mesh.mesh,
-        &mesh.author,
-        &runtime.sink,
-        &mut state,
-    );
 
     // Arrival announce is deferred to the first `NeighborUp` — see
     // `gossip::handle_gossip_event`.
@@ -248,7 +251,7 @@ async fn run_checked<Driver: NodeDriver>(
     // on `ready` could race the listener. The two readiness signals — the
     // stdout event and the state-file flag a readiness gate polls — now
     // have one source and cannot disagree.
-    if ipc_listener_disabled || ipc_rx.is_some() {
+    if ipc_disabled || ipc_rx.is_some() {
         announce_ready(
             &mut state,
             runtime.sink.as_ref(),
@@ -441,30 +444,37 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
 /// What a host daemon holds while it runs: the lock of the one live daemon of this nickname on the mesh, which setup
 /// took before it created a file. The run holds it until it ends, after it removed its files. Gives the state file
 /// that the caller named, if any, the files of the run that the state refresh keeps fresh, the lock among them, and
-/// the endpoints of the run.
+/// the hold of the locks folder for the start of the run.
 ///
 /// A caller can keep a setup and start its run later. If a cleaner deleted the lock file in that time, another start
 /// can hold a new lock file at the path, and this run would bind the socket and use the chunk folder of that daemon.
 /// The refresh restores a deleted lock file only once the run is on, so the run ends here, before it makes a shared
-/// file, when the path no longer names its lock file.
+/// file, when the path no longer names its lock file. The check takes the locks folder, and the run holds it (the
+/// last value) until it made its shared files and bound its socket: a twin start takes a new lock file only while it
+/// holds that folder.
 #[cfg(feature = "host")]
 async fn claim_host(
     runtime: &mut RuntimeConfig,
     mesh: &MeshSpec,
-    owned: OwnedEndpoints,
+    owned: &OwnedEndpoints,
     rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<path::PathBuf>, KeepFresh, OwnedEndpoints)> {
+) -> Result<(Option<path::PathBuf>, KeepFresh, Option<LocksFolder>)> {
     let lock: Option<DaemonLock> = runtime.daemon_lock.take();
-    if let Some(lost) = lock
-        .as_ref()
-        .filter(|held| keep_fresh::moved_away(held.file(), &held.claim().lock_path))
-    {
-        let refusal = setup::lost_lock(&mesh.mesh, &mesh.author, &lost.claim().lock_path);
-        tokio::join!(owned.close(), release_setup_probes(rendezvous));
-        return Err(refusal.into());
-    }
+    let start: Result<Option<LocksFolder>> = match lock.as_ref() {
+        Some(held) => setup::hold_run_start(held, &mesh.mesh, &mesh.author)
+            .await
+            .map(Some),
+        None => Ok(None),
+    };
+    let start_hold = match start {
+        Ok(start_hold) => start_hold,
+        Err(refusal) => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            return Err(refusal);
+        }
+    };
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
-    Ok((named_path, keep_fresh(lock, mesh, runtime), owned))
+    Ok((named_path, keep_fresh(lock, mesh, runtime), start_hold))
 }
 
 /// The state file of a host daemon, seeded by the app: the one that the caller named, or the default path of a CLI

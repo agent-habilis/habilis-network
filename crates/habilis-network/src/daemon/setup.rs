@@ -1192,13 +1192,46 @@ pub(crate) async fn hold_daemon_lock(
     let Some(claim) = daemon_claim(base, mesh, author, state_file)? else {
         return Ok(None);
     };
-    let Some(held) = hold_locks_folder(&claim, LOCKS_FOLDER_CAP).await? else {
+    let held = locks_folder_of_start(&claim).await?;
+    lock_of_start(claim, &held, mesh, author)
+}
+
+/// The locks folder for a start, within [`LOCKS_FOLDER_CAP`].
+/// # Errors
+/// The folder cannot be used, or another start or run holds it for the whole wait
+/// ([`SetupError::LocksFolderHeld`]).
+#[cfg(all(unix, feature = "host"))]
+async fn locks_folder_of_start(claim: &super::daemon_lock::DaemonClaim) -> Result<LocksFolder> {
+    let Some(held) = hold_locks_folder(claim, LOCKS_FOLDER_CAP).await? else {
         return Err(anyhow::Error::from(SetupError::LocksFolderHeld {
-            folder: locks_folder_of(&claim)?.to_path_buf(),
+            folder: locks_folder_of(claim)?.to_path_buf(),
             waited: LOCKS_FOLDER_CAP,
         }));
     };
-    lock_of_start(claim, &held, mesh, author)
+    Ok(held)
+}
+
+/// The locks folder for the run of a setup that holds `lock`, once the path still names its lock file. The run holds
+/// it while it makes its shared files and binds its socket, so a twin start cannot take a new lock file at the path
+/// between the check and those steps. Later, the refresh of the run keeps the lock file at its path.
+/// # Errors
+/// As [`hold_daemon_lock`] for the folder, and [`lost_lock`] when the path no longer names the lock file.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) async fn hold_run_start(
+    lock: &DaemonLock,
+    mesh: &MeshId,
+    author: &Nickname,
+) -> Result<LocksFolder> {
+    let claim = lock.claim();
+    let held = locks_folder_of_start(claim).await?;
+    if super::keep_fresh::moved_away(lock.file(), &claim.lock_path) {
+        return Err(anyhow::Error::from(lost_lock(
+            mesh,
+            author,
+            &claim.lock_path,
+        )));
+    }
+    Ok(held)
 }
 
 /// [`hold_daemon_lock`] that tries the locks folder once, for a test that holds no runtime.
@@ -1297,7 +1330,7 @@ fn daemon_holder(lock: &File) -> Option<u32> {
 /// Why a run whose lock file is no longer at its path does not start: the daemon that holds the file at the path,
 /// or the loss of the file when the path names none.
 #[cfg(all(unix, feature = "host"))]
-pub(crate) fn lost_lock(mesh: &MeshId, author: &Nickname, lock_path: &Path) -> SetupError {
+fn lost_lock(mesh: &MeshId, author: &Nickname, lock_path: &Path) -> SetupError {
     use super::registry;
     match registry::open_existing(lock_path) {
         Ok(file) => SetupError::DaemonRuns {
@@ -5671,6 +5704,92 @@ mod tests {
             assert!(
                 !made_folder,
                 "the run made the chunk folder of the twin that holds the new lock file"
+            );
+            let error =
+                left.expect_err("the run started beside the twin that holds the new lock file");
+            let mut refusal: String = error.to_string();
+            let mut cause: Option<&(dyn Error + 'static)> = error.source();
+            while let Some(inner) = cause {
+                refusal.push_str(": ");
+                refusal.push_str(&inner.to_string());
+                cause = inner.source();
+            }
+            assert!(
+                refusal.contains(&format!("(pid {twin_pid})")),
+                "the error of the run does not name the twin that holds the new lock file: {refusal}"
+            );
+        });
+    }
+
+    // A twin start holds the locks folder when the run of a kept setup starts, and it takes a new lock file at the
+    // path while it holds the folder. The run must not make a shared file before the twin lets go of the folder: it
+    // then finds the lock file of the twin at its path, makes no chunk folder, and ends with an error.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_run_waits_for_a_start_that_holds_the_locks_folder_before_it_makes_a_shared_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::error::Error;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-holds-folder");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let locks_folder = fs::File::open(lock.parent().expect("the lock file has a folder"))
+                .expect("the locks folder opens");
+            locks_folder
+                .try_lock()
+                .expect("the twin start holds the locks folder");
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_millis(500)).await;
+            fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
+            let twin_lock = fs::File::create(&lock).expect("the twin makes a new lock file");
+            twin_lock
+                .try_lock()
+                .expect("the twin holds the new lock file");
+            fs::write(&lock, twin_record_line(twin_process.id(), &runtime_base))
+                .expect("the twin writes its record");
+            let made_folder_while_held = folder.exists();
+            locks_folder
+                .unlock()
+                .expect("the twin start lets go of the locks folder");
+            time::sleep(Duration::from_millis(500)).await;
+            let made_folder = folder.exists();
+            let left = node.leave().await;
+            let twin_pid = twin_process.id();
+            drop(twin_process.kill());
+            drop(twin_process.wait());
+
+            assert!(
+                !made_folder_while_held && !made_folder,
+                "the run made the chunk folder while a twin start held the locks folder \
+                 (made while held: {made_folder_while_held})"
             );
             let error =
                 left.expect_err("the run started beside the twin that holds the new lock file");

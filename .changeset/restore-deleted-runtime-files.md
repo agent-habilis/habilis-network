@@ -19,7 +19,10 @@ The files of a live daemon under the runtime base, and what keeps each one.
   If the path names no file, the sink makes the log again at its path. A
   file, a FIFO or a link that another process put at the path gets no
   line, and the sink checks again later. The lines between the delete
-  and that check are lost: at most 1 s of lines.
+  and that check are lost: at most 1 s of lines. The start opens the log
+  without a wait and takes only a regular file: a FIFO or a device at the
+  path sends the log to stderr. A rotation whose rename to `<log>.1`
+  fails keeps the open log and tries again later.
 - `<nick>.ipc.sock`: restored while this daemon holds its daemon lock (the
   cleaner skips a socket).
 - `<nick>.chunks/` chunk, map and bind files: kept fresh (walk each hour).

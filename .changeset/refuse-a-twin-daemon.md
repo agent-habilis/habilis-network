@@ -33,3 +33,12 @@ the old file, and the wait goes on with the file at the path.
 A run checks that the path of its lock file still names the file that setup
 locked, before it makes a shared file. If a cleaner deleted the lock file
 between the setup and the run, the run ends with an error and makes no file.
+The run does that check while it holds the locks folder, and it holds the
+folder until it made its chunk folder and bound its control socket. A start
+takes a new lock file only while it holds that folder, so no start can take
+the lock file between the check and those steps. The run now binds its
+control socket before the rendezvous starts, not after.
+
+A wait for the locks folder never takes it after its cap: a take after a
+late wake of the runtime lets go at once. The last try of a wait comes at
+the cap, not one step before it.
