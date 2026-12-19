@@ -29,3 +29,7 @@ that wait, so it grows from 22.5 s to 24.5 s.
 `runtime::wait_daemon_lock` follows the lock path: a run that makes its
 lock file again after a cleaner of old temp files deleted it lets go of
 the old file, and the wait goes on with the file at the path.
+
+A run checks that the path of its lock file still names the file that setup
+locked, before it makes a shared file. If a cleaner deleted the lock file
+between the setup and the run, the run ends with an error and makes no file.

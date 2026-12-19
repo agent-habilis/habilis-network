@@ -558,7 +558,7 @@ fn file_id(meta: &fs::Metadata) -> (u64, u64) {
 
 /// Whether `path` no longer names `file`: no file is there, or another file is. A path that cannot be read for
 /// another reason is taken as unchanged, and the next refresh looks again.
-fn moved_away(file: &File, path: &Path) -> bool {
+pub(super) fn moved_away(file: &File, path: &Path) -> bool {
     let Ok(held) = file.metadata() else {
         return false;
     };

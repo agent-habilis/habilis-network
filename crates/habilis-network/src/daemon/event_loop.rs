@@ -78,7 +78,7 @@ use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
 #[cfg(feature = "host")]
-use super::keep_fresh::KeepFresh;
+use super::keep_fresh::{self, KeepFresh};
 #[cfg(feature = "host")]
 use super::kept_socket::{KeptSocket, ServeSpawner};
 use super::node::SignalHandling;
@@ -168,7 +168,7 @@ async fn run_checked<Driver: NodeDriver>(
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
-    let (named_path, kept_files) = claim_host(&mut runtime, &mesh);
+    let (named_path, kept, owned) = claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
     let (quit_rx, owned) =
         take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
     #[cfg(feature = "host")]
@@ -194,7 +194,7 @@ async fn run_checked<Driver: NodeDriver>(
     );
     #[cfg(feature = "host")]
     {
-        state.keep_fresh = kept_files;
+        state.keep_fresh = kept;
     }
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
     let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
@@ -440,12 +440,34 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
 
 /// What a host daemon holds while it runs: the lock of the one live daemon of this nickname on the mesh, which setup
 /// took before it created a file. The run holds it until it ends, after it removed its files. Gives the state file
-/// that the caller named, if any, and the files of the run that the state refresh keeps fresh, the lock among them.
+/// that the caller named, if any, the files of the run that the state refresh keeps fresh, the lock among them, and
+/// the endpoints of the run.
+///
+/// A caller can keep a setup and start its run later. If a cleaner deleted the lock file in that time, another start
+/// can hold a new lock file at the path, and this run would bind the socket and use the chunk folder of that daemon.
+/// The refresh restores a deleted lock file only once the run is on, so the run ends here, before it makes a shared
+/// file, when the path no longer names its lock file.
 #[cfg(feature = "host")]
-fn claim_host(runtime: &mut RuntimeConfig, mesh: &MeshSpec) -> (Option<path::PathBuf>, KeepFresh) {
-    let named_path: Option<path::PathBuf> = runtime.state_file.take();
+async fn claim_host(
+    runtime: &mut RuntimeConfig,
+    mesh: &MeshSpec,
+    owned: OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
+) -> Result<(Option<path::PathBuf>, KeepFresh, OwnedEndpoints)> {
     let lock: Option<DaemonLock> = runtime.daemon_lock.take();
-    (named_path, keep_fresh(lock, mesh, runtime))
+    if let Some(lost) = lock
+        .as_ref()
+        .filter(|held| keep_fresh::moved_away(held.file(), &held.claim().lock_path))
+    {
+        let lock_path: path::PathBuf = lost.claim().lock_path.clone();
+        tokio::join!(owned.close(), release_setup_probes(rendezvous));
+        return Err(anyhow::anyhow!(
+            "the lock file of this daemon at {} is gone or is another file since the setup; the run does not start",
+            lock_path.display()
+        ));
+    }
+    let named_path: Option<path::PathBuf> = runtime.state_file.take();
+    Ok((named_path, keep_fresh(lock, mesh, runtime), owned))
 }
 
 /// The state file of a host daemon, seeded by the app: the one that the caller named, or the default path of a CLI

@@ -5592,6 +5592,70 @@ mod tests {
         });
     }
 
+    // A caller kept a setup and did not start its run. A cleaner deleted the lock file, and a twin start holds a new
+    // lock file at its path. The run of the kept setup must not start beside the twin: it makes no shared file, such
+    // as the chunk folder, and it ends with an error.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_run_whose_lock_file_a_twin_took_after_the_setup_does_not_start() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-took-lock");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
+            let twin_lock = fs::File::create(&lock).expect("the twin makes a new lock file");
+            twin_lock
+                .try_lock()
+                .expect("the twin holds the new lock file");
+            fs::write(&lock, twin_record_line(twin_process.id(), &runtime_base))
+                .expect("the twin writes its record");
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_millis(500)).await;
+            let made_folder = folder.exists();
+            let left = node.leave().await;
+            drop(twin_process.kill());
+            drop(twin_process.wait());
+
+            assert!(
+                !made_folder,
+                "the run made the chunk folder of the twin that holds the new lock file"
+            );
+            assert!(
+                left.is_err(),
+                "the run started beside the twin that holds the new lock file"
+            );
+        });
+    }
+
     // The runtime folder keys the chunk folder, the control socket and the tracing log by mesh and
     // nickname, so one runtime base holds one live daemon for each pair. A second start with
     // another state file passes the lock of its state file, and it must not clear the chunk folder
