@@ -6065,6 +6065,64 @@ mod tests {
         });
     }
 
+    // A run waits for the locks folder before it makes a shared file, and another start holds that folder. The caller
+    // leaves the node in that wait. The run must see the quit, close the endpoints of its setup, and end: the leave
+    // returns at once, and does not abort a run that is still in the wait.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_leave_ends_a_run_that_waits_for_the_locks_folder() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("quit-in-folder-wait");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(runtime_base.join("first.json"));
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let locks_folder = fs::File::open(lock.parent().expect("the lock file has a folder"))
+                .expect("the locks folder opens");
+            locks_folder
+                .try_lock()
+                .expect("another start holds the locks folder");
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_millis(300)).await;
+            let asked = time::Instant::now();
+            let left = node.leave().await;
+            let took = asked.elapsed();
+            let made_folder = folder.exists();
+            drop(locks_folder);
+
+            assert!(
+                left.is_ok() && took < Duration::from_secs(5),
+                "the leave of a run in the wait for the locks folder took {took:?} and gave {left:?}"
+            );
+            assert!(
+                !made_folder,
+                "the run made the chunk folder while another start held the locks folder"
+            );
+        });
+    }
+
     /// The id of a loopback mesh that no run serves, for a start that knows its mesh.
     #[cfg(all(unix, feature = "host"))]
     fn known_loopback_mesh(seed: u8) -> String {

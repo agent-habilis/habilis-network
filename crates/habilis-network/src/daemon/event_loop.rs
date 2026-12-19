@@ -169,18 +169,17 @@ async fn run_checked<Driver: NodeDriver>(
     // (in-process: library API or MCP) take typed requests on `session_rx` instead.
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
+    let Some(entry) = enter_run(&mut runtime, &mesh, owned, &mut rendezvous, exit_on_quit).await?
+    else {
+        return Ok(());
+    };
     #[cfg(feature = "host")]
-    let (named, kept, hold) = claim_host(&mut runtime, &mesh, &owned, &mut rendezvous).await?;
-    let (quit_rx, owned) =
-        take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
-    #[cfg(feature = "host")]
-    let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named);
+    let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, entry.claim.named);
     #[cfg(not(feature = "host"))]
     let state_file = runtime.state_file.take();
     let started = Instant::now();
     let leave_label = leave_label(&mesh);
-    let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
-    let (external_quit_rx, external_msg_tx, ipc_disabled) = driver_channels(runtime.driver);
+    let chunks = open_run_chunks(&runtime, &mesh, &entry.owned, &mut rendezvous).await?;
     let mut state: EventLoopState = initial_state(
         mesh.keys.for_mesh(&mesh.mesh),
         MeshSecrets {
@@ -195,10 +194,10 @@ async fn run_checked<Driver: NodeDriver>(
     );
     #[cfg(feature = "host")]
     {
-        state.keep_fresh = kept;
+        state.keep_fresh = entry.claim.kept;
     }
     let (ipc_rx, owned_files) = control_socket(
-        ipc_disabled,
+        entry.ipc_disabled,
         runtime.runtime_base.as_deref(),
         &mesh.mesh,
         &mesh.author,
@@ -207,7 +206,7 @@ async fn run_checked<Driver: NodeDriver>(
     );
     // The shared files of the run are made and its socket is bound: a start can take the locks folder again.
     #[cfg(feature = "host")]
-    drop(hold);
+    drop(entry.claim.hold);
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
     let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
     state.fetches = chunk_fetch::Fetches::new(fetch_tx);
@@ -251,7 +250,7 @@ async fn run_checked<Driver: NodeDriver>(
     // on `ready` could race the listener. The two readiness signals — the
     // stdout event and the state-file flag a readiness gate polls — now
     // have one source and cannot disagree.
-    if ipc_disabled || ipc_rx.is_some() {
+    if entry.ipc_disabled || ipc_rx.is_some() {
         announce_ready(
             &mut state,
             runtime.sink.as_ref(),
@@ -295,10 +294,10 @@ async fn run_checked<Driver: NodeDriver>(
         rung_reports,
         cohost: rendezvous.cohost,
         started,
-        external_quit_rx,
+        external_quit_rx: entry.external_quit_rx,
         external_req_rx: session_rx,
-        external_msg_tx,
-        quit_rx,
+        external_msg_tx: entry.external_msg_tx,
+        quit_rx: entry.quit_rx,
         exit_on_quit,
         http_rx,
         unicast_rx: Some(endpoints.unicast_rx),
@@ -309,16 +308,75 @@ async fn run_checked<Driver: NodeDriver>(
         path_rx,
         send_started_rx,
         relay_refused_rx,
-        owned,
+        owned: entry.owned,
         owned_files,
     }))
     .await
 }
 
+/// What a run takes before it makes a file: the endpoints that it owns, its quit channel, the channels of its driver,
+/// and on a host the claim of its files ([`claim_host`]).
+struct RunEntry {
+    owned: OwnedEndpoints,
+    quit_rx: mpsc::Receiver<()>,
+    external_quit_rx: Option<mpsc::Receiver<()>>,
+    external_msg_tx: Option<broadcast::Sender<Authored>>,
+    ipc_disabled: bool,
+    #[cfg(feature = "host")]
+    claim: HostClaim,
+}
+
+/// The [`RunEntry`] of a host run. `None`: a quit came while the run waited for its claim, and the run closed the
+/// endpoints and the probes of its setup.
+#[cfg(feature = "host")]
+async fn enter_run(
+    runtime: &mut RuntimeConfig,
+    mesh: &MeshSpec,
+    owned: OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
+    exit_on_quit: bool,
+) -> Result<Option<RunEntry>> {
+    let (mut quit_rx, owned) = take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
+    let (mut external_quit_rx, external_msg_tx, ipc_disabled) =
+        driver_channels(&mut runtime.driver);
+    let quits = (&mut quit_rx, &mut external_quit_rx);
+    let Some(claim) = claim_host(runtime, mesh, &owned, rendezvous, quits).await? else {
+        return Ok(None);
+    };
+    Ok(Some(RunEntry {
+        owned,
+        quit_rx,
+        external_quit_rx,
+        external_msg_tx,
+        ipc_disabled,
+        claim,
+    }))
+}
+
+/// The [`RunEntry`] of a run with no files to claim, which has no wait to quit.
+#[cfg(not(feature = "host"))]
+async fn enter_run(
+    runtime: &mut RuntimeConfig,
+    _mesh: &MeshSpec,
+    owned: OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
+    exit_on_quit: bool,
+) -> Result<Option<RunEntry>> {
+    let (quit_rx, owned) = take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
+    let (external_quit_rx, external_msg_tx, ipc_disabled) = driver_channels(&mut runtime.driver);
+    Ok(Some(RunEntry {
+        owned,
+        quit_rx,
+        external_quit_rx,
+        external_msg_tx,
+        ipc_disabled,
+    }))
+}
+
 /// What the driver hands the loop: its quit and message channels, and whether the loop binds the
-/// unix socket.
+/// unix socket. The driver keeps a quit channel that never fires, and its other fields.
 fn driver_channels(
-    driver: DriverMode,
+    driver: &mut DriverMode,
 ) -> (
     Option<mpsc::Receiver<()>>,
     Option<broadcast::Sender<Authored>>,
@@ -328,7 +386,11 @@ fn driver_channels(
         DriverMode::Cli => (None, None, false),
         DriverMode::InProcess {
             msg_tx, quit_rx, ..
-        } => (Some(quit_rx), msg_tx, true),
+        } => (
+            Some(mem::replace(quit_rx, never_quit())),
+            msg_tx.take(),
+            true,
+        ),
     }
 }
 
@@ -442,39 +504,64 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
 }
 
 /// What a host daemon holds while it runs: the lock of the one live daemon of this nickname on the mesh, which setup
-/// took before it created a file. The run holds it until it ends, after it removed its files. Gives the state file
-/// that the caller named, if any, the files of the run that the state refresh keeps fresh, the lock among them, and
-/// the hold of the locks folder for the start of the run.
+/// took before it created a file. The run holds it until it ends, after it removed its files. Gives the
+/// [`HostClaim`] of the run.
 ///
 /// A caller can keep a setup and start its run later. If a cleaner deleted the lock file in that time, another start
 /// can hold a new lock file at the path, and this run would bind the socket and use the chunk folder of that daemon.
 /// The refresh restores a deleted lock file only once the run is on, so the run ends here, before it makes a shared
-/// file, when the path no longer names its lock file. The check takes the locks folder, and the run holds it (the
-/// last value) until it made its shared files and bound its socket: a twin start takes a new lock file only while it
-/// holds that folder.
+/// file, when the path no longer names its lock file. The check takes the locks folder, and the run holds it
+/// ([`HostClaim::hold`]) until it made its shared files and bound its socket: a twin start takes a new lock file only
+/// while it holds that folder.
+///
+/// The wait for the folder ends on a quit of either channel in `quits`, the signals and the driver: the run then
+/// closes the endpoints and the probes of its setup and ends with no error (`None`), as a refused claim does with its
+/// error. A leave that comes in the wait does not wait for the cap of the folder.
 #[cfg(feature = "host")]
 async fn claim_host(
     runtime: &mut RuntimeConfig,
     mesh: &MeshSpec,
     owned: &OwnedEndpoints,
     rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<path::PathBuf>, KeepFresh, Option<LocksFolder>)> {
+    quits: (&mut mpsc::Receiver<()>, &mut Option<mpsc::Receiver<()>>),
+) -> Result<Option<HostClaim>> {
+    let (quit_rx, external_quit_rx) = quits;
     let lock: Option<DaemonLock> = runtime.daemon_lock.take();
-    let start: Result<Option<LocksFolder>> = match lock.as_ref() {
-        Some(held) => setup::hold_run_start(held, &mesh.mesh, &mesh.author)
-            .await
-            .map(Some),
-        None => Ok(None),
+    let start: Option<Result<Option<LocksFolder>>> = match lock.as_ref() {
+        Some(held) => tokio::select! {
+            start = setup::hold_run_start(held, &mesh.mesh, &mesh.author) => Some(start.map(Some)),
+            _ = quit_rx.recv() => None,
+            _ = recv_opt(external_quit_rx) => None,
+        },
+        None => Some(Ok(None)),
     };
     let start_hold = match start {
-        Ok(start_hold) => start_hold,
-        Err(refusal) => {
+        Some(Ok(start_hold)) => start_hold,
+        Some(Err(refusal)) => {
             tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
             return Err(refusal);
         }
+        None => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            return Ok(None);
+        }
     };
-    let named_path: Option<path::PathBuf> = runtime.state_file.take();
-    Ok((named_path, keep_fresh(lock, mesh, runtime), start_hold))
+    Ok(Some(HostClaim {
+        named: runtime.state_file.take(),
+        kept: keep_fresh(lock, mesh, runtime),
+        hold: start_hold,
+    }))
+}
+
+/// What a host run holds once its claim stands.
+#[cfg(feature = "host")]
+struct HostClaim {
+    /// The state file that the caller named.
+    named: Option<path::PathBuf>,
+    /// The files that the state refresh keeps fresh, the lock file among them.
+    kept: KeepFresh,
+    /// The hold of the locks folder for the start of the run, until it made its shared files and bound its socket.
+    hold: Option<LocksFolder>,
 }
 
 /// The state file of a host daemon, seeded by the app: the one that the caller named, or the default path of a CLI
