@@ -232,6 +232,7 @@ mod proofs;
 #[cfg(test)]
 mod one_text {
     use std::fs;
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
     use std::path::Path;
 
     use super::StreamHash;
@@ -263,6 +264,31 @@ mod one_text {
         assert!(
             StreamHash::decode(text.trim_end()).is_ok(),
             "the canonical address still decodes"
+        );
+    }
+
+    /// A hash that this code writes reads back, also when its address holds two sockets that differ only in the `IPv6` flow label, which the
+    /// text of a socket does not carry.
+    #[test]
+    fn a_hash_whose_sockets_differ_only_in_the_flow_label_reads_back() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let mut hash = StreamHash::decode(text.trim_end()).expect("the fixture decodes");
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        hash.address = hash
+            .address
+            .clone()
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 0, 1)))
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 1, 0)));
+
+        let written = hash.encode();
+
+        let read = StreamHash::decode(&written).expect("a written hash reads back");
+        assert_eq!(
+            read.encode(),
+            written,
+            "read then write gives the same text"
         );
     }
 }

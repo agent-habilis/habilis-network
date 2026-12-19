@@ -181,6 +181,7 @@ impl BlobTicket {
 /// One ticket has one text.
 #[cfg(test)]
 mod one_text {
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
     use std::path::Path;
     use std::{fs, str};
 
@@ -218,6 +219,31 @@ mod one_text {
         assert!(
             BlobTicket::decode(text.trim_end()).is_ok(),
             "the canonical address still decodes"
+        );
+    }
+
+    /// A ticket that this code writes reads back, also when its address holds two sockets that differ only in the `IPv6` flow label, which the
+    /// text of a socket does not carry.
+    #[test]
+    fn a_ticket_whose_sockets_differ_only_in_the_flow_label_reads_back() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let mut ticket = BlobTicket::decode(text.trim_end()).expect("the fixture decodes");
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        ticket.address = ticket
+            .address
+            .clone()
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 0, 1)))
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 1, 0)));
+
+        let written = ticket.encode();
+
+        let read = BlobTicket::decode(&written).expect("a written ticket reads back");
+        assert_eq!(
+            read.encode(),
+            written,
+            "read then write gives the same text"
         );
     }
 }
