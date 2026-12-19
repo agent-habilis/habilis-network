@@ -21,6 +21,7 @@ fn the_serve_budget_is_the_stall_window_plus_the_time_at_the_slowest_rate() {
         max_inflight: 0,
         ack_stall: Duration::from_secs(u64::from(stall_secs)),
         min_bytes_per_second: rate,
+        walk_ask: Duration::ZERO,
     };
 
     let budget = produce::serve_budget(size, limits);

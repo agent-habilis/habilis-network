@@ -5,6 +5,8 @@
 
 use crate::daemon::state::{CollectionSizes, Latch};
 use std::time::Duration;
+#[cfg(feature = "host")]
+use std::time::SystemTime;
 
 use iroh::Endpoint;
 use iroh_gossip::net::Gossip;
@@ -15,7 +17,11 @@ use super::state::{
 };
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::util::clock::{Instant, millis_saturating};
+#[cfg(feature = "host")]
+use crate::util::folder_walk;
 use crate::util::{resident_memory, tuning, unix_secs};
+#[cfg(feature = "host")]
+use tokio::task;
 
 use crate::gossip::PathSummary;
 use crate::net;
@@ -57,6 +63,13 @@ pub(crate) async fn tick_state_refresh(
     gossip: &Gossip,
 ) {
     state.write_peer_count();
+    #[cfg(feature = "host")]
+    if let Some(folder) = state.keep_fresh.refresh(SystemTime::now()) {
+        // A walk reads the folder and touches each file: blocking calls, kept off the runtime.
+        drop(task::spawn_blocking(move || {
+            folder_walk::touch_files_under(&folder);
+        }));
+    }
     let roster_len = state.peers.len();
     let link_len = state.linked_endpoints.len();
 
@@ -450,6 +463,107 @@ mod tests {
             assert!(
                 logs.contains("mesh census"),
                 "the census reading comes with the warning: {logs}"
+            );
+        });
+    }
+
+    /// The state refresh keeps the files of the run fresh: a cleaner of old temp files deletes a file whose times
+    /// are all 3 days old, and a live run reads its member key only at its start. The first tick also walks the chunk
+    /// folder, on a blocking task, so the test waits for the chunk.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_state_refresh_tick_moves_the_access_time_of_a_kept_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::keep_fresh::KeepFresh;
+            use iroh::endpoint::presets;
+            use iroh_gossip::net::Gossip;
+            use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+            use std::path::{Path, PathBuf};
+            use std::time::{Duration, SystemTime};
+            use std::{env, fs, process};
+            use tokio::time;
+            /// The folder of the test, removed when the test ends, also when an `expect` fails.
+            struct TestFolder(PathBuf);
+            impl Drop for TestFolder {
+                fn drop(&mut self) {
+                    drop(fs::remove_dir_all(&self.0));
+                }
+            }
+            let (_captured, _scoped) = testing::LogCapture::start(tracing::Level::ERROR);
+            let dir = env::temp_dir().join(format!("tick-keep-fresh-{}", process::id()));
+            drop(fs::remove_dir_all(&dir));
+            fs::create_dir_all(&dir).expect("a temp dir");
+            let _folder = TestFolder(dir.clone());
+            let state_path = dir.join("nick.state.json");
+            let key = state_path.with_extension("key");
+            fs::write(&key, b"x").expect("a member key file");
+            let chunks = dir.join("nick.chunks");
+            let chunk = chunks.join("chunks").join("ab").join("abcd");
+            fs::create_dir_all(chunk.parent().expect("a shard")).expect("a shard folder");
+            fs::write(&chunk, b"x").expect("a chunk");
+            let four_days_ago: i64 = i64::try_from(
+                (SystemTime::now() - Duration::from_hours(96))
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .expect("after the epoch")
+                    .as_secs(),
+            )
+            .expect("a time that fits");
+            let old = Timestamps {
+                last_access: Timespec {
+                    tv_sec: four_days_ago,
+                    tv_nsec: 0,
+                },
+                last_modification: Timespec {
+                    tv_sec: four_days_ago,
+                    tv_nsec: 0,
+                },
+            };
+            utimensat(CWD, &key, &old, AtFlags::empty()).expect("a backdate");
+            utimensat(CWD, &chunk, &old, AtFlags::empty()).expect("a backdate");
+            let modified: SystemTime = fs::metadata(&key)
+                .and_then(|meta| meta.modified())
+                .expect("a modification time");
+            let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                .bind()
+                .await
+                .expect("bind a local endpoint");
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let mut state = testing::fresh_state();
+            state.keep_fresh = KeepFresh::new(None, None, Some(&state_path), Some(chunks));
+
+            super::tick_state_refresh(&mut state, &endpoint, &gossip).await;
+
+            endpoint.close().await;
+            let age_of = |path: &Path| -> Duration {
+                let accessed: SystemTime = fs::metadata(path)
+                    .and_then(|meta| meta.accessed())
+                    .expect("an access time");
+                SystemTime::now()
+                    .duration_since(accessed)
+                    .unwrap_or(Duration::ZERO)
+            };
+            let deadline = time::Instant::now() + Duration::from_secs(5);
+            while age_of(&chunk) > Duration::from_mins(1) && time::Instant::now() < deadline {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            let chunk_age = age_of(&chunk);
+            let meta = fs::metadata(&key).expect("the key file");
+            assert!(
+                chunk_age < Duration::from_mins(1),
+                "the first tick left the chunk {chunk_age:?} old: the walk of the chunk folder did not run"
+            );
+            let accessed: SystemTime = meta.accessed().expect("an access time");
+            let age: Duration = SystemTime::now()
+                .duration_since(accessed)
+                .unwrap_or(Duration::ZERO);
+            assert!(
+                age < Duration::from_mins(1),
+                "one tick left the access time of the member key {age:?} old: the cleaner deletes it"
+            );
+            assert_eq!(
+                meta.modified().expect("a modification time"),
+                modified,
+                "the tick keeps the modification time"
             );
         });
     }

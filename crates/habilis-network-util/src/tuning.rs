@@ -1161,24 +1161,32 @@ pub const ROUTER_SHUTDOWN_LOADED: Duration = Duration::from_secs(90);
 /// (its closes run concurrently, so the step costs one budget; when the router of the node does
 /// not end it costs [`ROUTER_SHUTDOWN`] and then one budget, the close of its endpoint), the close
 /// of a beacon that the node shed before the quit, and the closes of the probers (spawned
-/// together, so they cost one budget). A shorter limit let
+/// together, so they cost one budget). The end then waits up to [`LOCKS_FOLDER_END_WAIT`] for the
+/// locks folder. A shorter limit let
 /// `leave` return `Ok` while a close was still in flight, and the runtime that dropped next
 /// aborted the close: iroh logs `Endpoint dropped without calling Endpoint::close`. The CLI
 /// confirm wait is derived from this value. This is the production value: the knob is the bound of
 /// the router (`Tuning::router_shutdown`, set by tests only), and [`node_leave`] is this value for
 /// the bound that the process tuning sets. `Node::leave` reads [`node_leave`].
 pub const NODE_LEAVE: Duration = LEFT_PROPAGATION
-    .saturating_add(ROUTER_SHUTDOWN)
-    .saturating_add(RENDEZVOUS_CLOSE.saturating_mul(3))
+    .saturating_add(FINISH_BOUND)
     .saturating_add(Duration::from_secs(2));
 
+/// The steps of `Loop::finish` that [`NODE_LEAVE`] waits for after the `Left` propagation: the bound of the router,
+/// the 3 close budgets and the wait for the locks folder.
+const FINISH_BOUND: Duration = ROUTER_SHUTDOWN
+    .saturating_add(RENDEZVOUS_CLOSE.saturating_mul(3))
+    .saturating_add(LOCKS_FOLDER_END_WAIT);
+
 const _: () = assert!(
-    NODE_LEAVE.as_millis()
-        >= LEFT_PROPAGATION.as_millis()
-            + ROUTER_SHUTDOWN.as_millis()
-            + 3 * RENDEZVOUS_CLOSE.as_millis(),
-    "NODE_LEAVE must cover the Left propagation, the bound of the router and the 3 close budgets of Loop::finish"
+    NODE_LEAVE.as_millis() >= LEFT_PROPAGATION.as_millis() + FINISH_BOUND.as_millis(),
+    "NODE_LEAVE must cover the Left propagation and the steps of Loop::finish"
 );
+
+/// The longest that the end of a daemon waits for the locks folder of its runtime base before it removes its files. A
+/// start or the end of another daemon holds the folder for a few file steps only. Past the wait the files stay, as
+/// they do beside a twin. [`NODE_LEAVE`] counts this wait.
+pub const LOCKS_FOLDER_END_WAIT: Duration = Duration::from_secs(2);
 
 /// `HyParView` **active view** capacity (G): the number of direct gossip
 /// neighbors (open QUIC links) each member keeps per topic. A mesh of G + 1
