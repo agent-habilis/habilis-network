@@ -78,6 +78,13 @@ impl SetupError {
     pub(crate) fn internal(error: anyhow::Error) -> Self {
         Self::Internal(error.into())
     }
+
+    /// The error of a setup: a [`SetupError`] inside it keeps its type, so a caller can match it, and any other
+    /// cause is [`SetupError::Internal`].
+    pub(crate) fn of_setup(error: anyhow::Error) -> Self {
+        let typed: Result<Self, anyhow::Error> = error.downcast();
+        typed.unwrap_or_else(Self::internal)
+    }
 }
 
 impl fmt::Display for SetupError {

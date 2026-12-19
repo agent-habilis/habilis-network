@@ -21,8 +21,8 @@ use crate::daemon::SetupError;
 #[non_exhaustive]
 #[must_use]
 pub enum EventLoopError {
-    /// The run refused to start, for a reason that a caller acts on: for example
-    /// [`SetupError::DaemonRuns`], when another daemon of the nickname holds the lock of the mesh.
+    /// The run refused to start, for a reason that a caller acts on. A start that meets a daemon of its nickname
+    /// gets [`SetupError::DaemonRuns`] from `setup_mesh`, before the run.
     Setup(SetupError),
     /// A cause no caller acts on. It keeps its text and its chain.
     Internal(Box<dyn error::Error + Send + Sync>),

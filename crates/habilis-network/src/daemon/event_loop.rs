@@ -166,8 +166,7 @@ async fn run_checked<Driver: NodeDriver>(
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     #[cfg(feature = "host")]
-    let (named_path, owned, kept_files) =
-        claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
+    let (named_path, kept_files) = claim_host(&mut runtime, &mesh);
     let (quit_rx, owned) =
         take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
     #[cfg(feature = "host")]
@@ -437,27 +436,14 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
     explicit_state_file || has_owner
 }
 
-/// What a host daemon claims before it creates a file: the lock of the one live daemon of this nickname on the mesh.
-/// The run holds it until it ends, after it removed its files. Gives the state file that the caller named, if any,
-/// and the files of the run that the state refresh keeps fresh, the lock among them. A start that another daemon
-/// refuses closes the endpoint that setup bound for it, and the probes of setup, so that nothing is dropped without a
-/// close.
+/// What a host daemon holds while it runs: the lock of the one live daemon of this nickname on the mesh, which setup
+/// took before it created a file. The run holds it until it ends, after it removed its files. Gives the state file
+/// that the caller named, if any, and the files of the run that the state refresh keeps fresh, the lock among them.
 #[cfg(feature = "host")]
-async fn claim_host(
-    runtime: &mut RuntimeConfig,
-    mesh: &MeshSpec,
-    owned: OwnedEndpoints,
-    rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<path::PathBuf>, OwnedEndpoints, KeepFresh)> {
+fn claim_host(runtime: &mut RuntimeConfig, mesh: &MeshSpec) -> (Option<path::PathBuf>, KeepFresh) {
     let named_path: Option<path::PathBuf> = runtime.state_file.take();
-    let base = runtime.runtime_base.as_deref();
-    match setup::hold_daemon_lock(base, &mesh.mesh, &mesh.author, named_path.as_deref()) {
-        Ok(lock) => Ok((named_path, owned, keep_fresh(lock, mesh, runtime))),
-        Err(error) => {
-            tokio::join!(owned.close(), release_setup_probes(rendezvous));
-            Err(error)
-        }
-    }
+    let lock: Option<DaemonLock> = runtime.daemon_lock.take();
+    (named_path, keep_fresh(lock, mesh, runtime))
 }
 
 /// The state file of a host daemon, seeded by the app: the one that the caller named, or the default path of a CLI

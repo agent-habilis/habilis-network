@@ -2,11 +2,18 @@
 default: patch
 ---
 
-# A start refuses with `SetupError::DaemonRuns` while a daemon of its nickname answers on its control socket or holds its daemon lock, and `runtime::ipc::daemon_answers` asks the same question
+# A start refuses with `SetupError::DaemonRuns` while a daemon of its nickname answers on its control socket or holds its daemon lock, and `runtime::ipc::daemon_answers` asks only whether a daemon answers on the control socket
+
+`setup_mesh` gives `Err(SetupError::DaemonRuns { mesh, nickname, holder })`.
+It checks the control socket first, then it takes the daemon lock before
+the member key, the endpoint and any file of the member. The run holds
+that lock until it ends.
 
 `SetupError::DaemonRuns` has a `holder` field of the type `DaemonHolder`:
 `Socket` when the socket answered, `Process(pid)` when the lock file names a
 live daemon, and `Lock(path)` when a process holds the lock and the lock file
-names no live daemon. A run that meets a held lock ends with
-`EventLoopError::Setup(SetupError::DaemonRuns { .. })`, and a `Node` caller
-gets it inside `SendError::EventLoop`.
+names no live daemon.
+
+`runtime::ipc::daemon_answers` gives `false` for a daemon that holds its lock
+and has no socket (an in-process driver, or a socket that a cleaner deleted).
+The lock refuses that start.

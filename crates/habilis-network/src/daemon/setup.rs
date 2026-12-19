@@ -689,7 +689,7 @@ pub async fn setup_mesh(
     // boxing the one await is more robust than shaving fields.
     Box::pin(setup_mesh_inner(kind, params))
         .await
-        .map_err(SetupError::internal)
+        .map_err(SetupError::of_setup)
 }
 
 /// Refuses a start of a nickname on a mesh while a daemon of that pair answers on its control socket in the runtime
@@ -1696,6 +1696,18 @@ async fn run_keys_off_the_runtime(
 /// The state path of the keys of a start, as far as it is known before the endpoint is bound: the explicit
 /// state file, or the default path of a mesh that the id names (a join or a topic). A new mesh has no id yet,
 /// and a random one, so its default state path is nobody else's.
+/// The id of the mesh that a start joins, known before setup: `None` for a new mesh, whose id setup mints.
+#[cfg(feature = "host")]
+fn known_mesh_id(kind: &SetupKind) -> Option<MeshId> {
+    match kind {
+        SetupKind::Join { mesh, .. } | SetupKind::Topic { mesh, .. } => Some(
+            MeshId::try_new(&mesh.to_string())
+                .expect("Mesh::to_string always produces a valid MeshId"),
+        ),
+        SetupKind::Create { .. } => None,
+    }
+}
+
 fn early_keys_state_path(
     kind: &SetupKind,
     state_file: Option<&Path>,
@@ -1768,7 +1780,15 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         protocols,
         transports,
     } = params;
-    // The member key is taken first, before an endpoint is bound or a topic joined: a start that another
+    // The daemon lock of a mesh that the start knows is taken first, before the member key, an endpoint or a file of
+    // the member: a start that a daemon of its nickname holds the lock of fails with `DaemonRuns`, and with nothing
+    // left behind. A new mesh has a random id, so no daemon holds its lock, and it takes the lock once it has the id.
+    #[cfg(feature = "host")]
+    let known_lock: Option<DaemonLock> = match known_mesh_id(&kind) {
+        Some(id) => hold_daemon_lock(runtime_base.as_deref(), &id, &author, state_file.as_deref())?,
+        None => None,
+    };
+    // The member key is taken next, before an endpoint is bound or a topic joined: a start that another
     // daemon holds the key of fails with nothing left behind.
     tracing::info!(target: "habilis_network::lifecycle", phase = "member_key_lock", "startup phase started");
     let early_state = early_keys_state_path(
@@ -1854,6 +1874,16 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     // Read out of `build` before anything below moves what it borrows
     // (`author`, `sink`, `rung_tx`).
 
+    #[cfg(feature = "host")]
+    let daemon_lock: Option<DaemonLock> = match known_lock {
+        Some(lock) => Some(lock),
+        None => hold_daemon_lock(
+            runtime_base.as_deref(),
+            &mesh_id,
+            &author,
+            state_file.as_deref(),
+        )?,
+    };
     tracing::info!(target: "habilis_network::lifecycle", phase = "run_keys", "startup phase started");
     let keys = run_keys_for(
         state_file.as_deref(),
@@ -1920,6 +1950,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             driver: DriverMode::Cli,
             #[cfg(feature = "host")]
             owner: None,
+            #[cfg(feature = "host")]
+            daemon_lock,
         },
     })
 }
@@ -2284,6 +2316,8 @@ mod tests {
     use crate::daemon::state::RunKeys;
     #[cfg(all(unix, feature = "host"))]
     use crate::protocol::AuthorKey;
+    #[cfg(all(unix, feature = "host"))]
+    use crate::protocol::{Mesh, MeshId};
     use crate::util::js_number::{JsUint, MAX_SAFE_INTEGER};
     #[cfg(all(unix, feature = "host"))]
     use std::path::{Path, PathBuf};
@@ -2490,61 +2524,6 @@ mod tests {
             ),
             "a held lock is not refused as a running daemon that names its pid: {error:?}"
         );
-    }
-
-    // An app starts a node through `Node::spawn` (or `runtime::run`), and the claim of the daemon lock runs inside the
-    // run. A start that meets a held lock must reach the app as the typed refusal, so that the app can tell it from a
-    // fault: an `EventLoopError::Internal` that boxes the refusal cannot be matched.
-    #[cfg(all(unix, feature = "host"))]
-    #[test]
-    fn a_node_that_meets_a_held_daemon_lock_ends_with_the_typed_refusal() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use crate::daemon::event_loop::EventLoopError;
-            use crate::daemon::registry;
-            use crate::transport::SendError;
-            use std::os::unix::fs::PermissionsExt as _;
-            let base = TempDir::new("node-held-lock");
-            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
-                .expect("a private runtime base");
-            let runtime_base = base.path().to_path_buf();
-            let options = membership::JoinOptions::default();
-            let nickname = Nickname::try_new("held").expect("a valid nickname");
-            let state_file: PathBuf = runtime_base.join("second.json");
-            let (kind, author) =
-                membership::resolve_kind(&options, Some(nickname)).expect("a kind");
-            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
-                .max_connections(8)
-                .runtime_base(runtime_base.clone())
-                .state_file(state_file);
-            let config = super::setup_mesh(kind, params)
-                .await
-                .expect("a loopback mesh sets up");
-            let lock =
-                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
-            fs::create_dir_all(lock.parent().expect("the locks folder")).expect("a locks folder");
-            let holder = fs::File::create(&lock).expect("another process makes the lock file");
-            holder.try_lock().expect("another process holds the lock");
-            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = node::Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
-
-            let ended = node.leave().await;
-
-            drop(holder);
-            assert!(
-                matches!(
-                    ended,
-                    Err(SendError::EventLoop(EventLoopError::Setup(
-                        super::SetupError::DaemonRuns { .. }
-                    )))
-                ),
-                "a node that met a held daemon lock did not end with the typed refusal: {ended:?}"
-            );
-        });
     }
 
     /// The lock of the one live daemon of a nickname is free when its holder drops, even while a copy of the lock
@@ -5056,6 +5035,116 @@ mod tests {
         });
     }
 
+    /// A runtime base, a mesh to join, its id and a nickname, for a start that meets a daemon that holds its lock.
+    #[cfg(all(unix, feature = "host"))]
+    fn held_lock_start(tag: &str) -> (TempDir, Mesh, MeshId, Nickname) {
+        use crate::protocol::{MeshConfig, MeshName, Seed};
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = TempDir::new(tag);
+        fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+            .expect("a private runtime base");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([8u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("twin").expect("a nickname");
+        (base, mesh, id, author)
+    }
+
+    // A daemon of an in-process driver binds no socket, so only its locks keep a twin out. A start of its nickname
+    // with the same state file meets the lock of the member key and the daemon lock: the refusal is the typed one
+    // of the daemon lock.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_with_the_state_file_of_a_daemon_that_holds_its_locks_is_refused_as_a_daemon_that_runs()
+     {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (base, mesh, id, author) = held_lock_start("twin-lock-same");
+            let state = base.path().join("first.json");
+            let _daemon_lock =
+                super::hold_daemon_lock(Some(base.path()), &id, &author, Some(&state))
+                    .expect("the first daemon takes its lock");
+            let _key_lock = super::hold_member_key(Some(&state))
+                .expect("the first daemon takes its member key");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(base.path().to_path_buf())
+                .state_file(state);
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let refusal: String = match &started {
+                Ok(Err(error)) => format!("{error:?}"),
+                Ok(Ok(_)) => "a start".to_owned(),
+                Err(_) => "a timeout".to_owned(),
+            };
+            let refused = matches!(
+                &started,
+                Ok(Err(super::SetupError::DaemonRuns {
+                    mesh: refused_mesh,
+                    nickname,
+                    holder: super::DaemonHolder::Process(pid),
+                })) if *refused_mesh == id && nickname.as_str() == "twin" && *pid == process::id()
+            );
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert!(
+                refused,
+                "a start that meets the held locks of a daemon of its nickname was not refused as that daemon, which runs in this process: {refusal}"
+            );
+        });
+    }
+
+    // A start of the nickname with another state file meets only the daemon lock. It is refused before it writes a
+    // member key or a run counter.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_with_another_state_file_beside_a_daemon_that_holds_its_lock_writes_no_member_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (base, mesh, id, author) = held_lock_start("twin-lock-other");
+            let first = base.path().join("first.json");
+            let _daemon_lock =
+                super::hold_daemon_lock(Some(base.path()), &id, &author, Some(&first))
+                    .expect("the first daemon takes its lock");
+            let state = base.path().join("second.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(base.path().to_path_buf())
+                .state_file(state.clone());
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let refused = matches!(started, Ok(Err(super::SetupError::DaemonRuns { .. })));
+            let key_lock_made = super::key_lock_path(&state).exists();
+            let key_made = super::key_path(&state).exists();
+            let run_made = super::run_path(&state).exists();
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert!(
+                refused,
+                "a start beside a daemon that holds its lock was not refused in setup"
+            );
+            assert!(
+                !key_lock_made,
+                "a refused start made the lock file of its member key"
+            );
+            assert!(!key_made, "a refused start made a member key");
+            assert!(!run_made, "a refused start made a run counter");
+        });
+    }
+
     // A daemon that crashed leaves its socket file, and nothing listens on it. A restart must go on: only a socket
     // that answers is a live daemon.
     #[cfg(all(unix, feature = "host"))]
@@ -5249,13 +5338,14 @@ mod tests {
     #[test]
     fn a_second_start_of_the_same_nickname_on_the_mesh_leaves_the_chunk_folder_of_the_first() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::MeshId;
             use crate::util;
             use std::os::unix::fs::PermissionsExt as _;
             let base = TempDir::new("second-start-chunks");
             fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
                 .expect("a private runtime base");
             let runtime_base = base.path().to_path_buf();
-            let start = |mesh: Option<String>, state: &str| {
+            let set_up = |mesh: Option<String>, state: &str| {
                 let runtime_base = runtime_base.clone();
                 let state = runtime_base.join(state);
                 async move {
@@ -5268,9 +5358,14 @@ mod tests {
                             .max_connections(8)
                             .runtime_base(runtime_base.clone())
                             .state_file(state);
-                    let config = super::setup_mesh(kind, params)
-                        .await
-                        .expect("a loopback mesh sets up");
+                    super::setup_mesh(kind, params).await
+                }
+            };
+            let start = |mesh: Option<String>, state: &str| {
+                let runtime_base = runtime_base.clone();
+                let setup = set_up(mesh, state);
+                async move {
+                    let config = setup.await.expect("a loopback mesh sets up");
                     let folder = super::default_chunks_path(
                         &runtime_base,
                         &config.mesh.mesh,
@@ -5296,14 +5391,17 @@ mod tests {
             let marker = folder.join("marker");
             fs::write(&marker, b"the first run uses this folder").expect("a file in the folder");
 
-            let (second, second_folder, _) = start(Some(mesh.clone()), "second.json").await;
+            let second = set_up(Some(mesh.clone()), "second.json").await;
+            let mesh_id = MeshId::try_new(&mesh).expect("the id of the first mesh");
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let second_folder = super::default_chunks_path(&runtime_base, &mesh_id, &twin);
             assert_eq!(folder, second_folder, "both starts name one chunk folder");
             let cleared_by = time::Instant::now() + Duration::from_secs(2);
             while marker.exists() && time::Instant::now() < cleared_by {
                 time::sleep(Duration::from_millis(20)).await;
             }
             let kept = marker.exists();
-            let refused = second.leave().await;
+            let refused = second;
             first.leave().await.expect("the first node leaves");
             let lock = base
                 .path()
@@ -5320,7 +5418,7 @@ mod tests {
                 "the second start cleared the chunk folder of the first run"
             );
             assert!(
-                refused.is_err(),
+                matches!(refused, Err(super::SetupError::DaemonRuns { .. })),
                 "a second daemon of the same nickname on the mesh is refused"
             );
         });
