@@ -34,9 +34,12 @@ fn leaf_map(reader: &mut impl io::Read) -> Result<ChunkMap, ChunkError> {
         // treated as a chunk boundary would produce addresses nobody else
         // computes. Fill the buffer before hashing.
         while filled < buffer.len() {
-            let read = reader
-                .read(&mut buffer[filled..])
-                .map_err(store(|| "read a file for hashing"))?;
+            // An interrupted read is retried, as `read_exact` does: it is not an error of the file.
+            let read = match reader.read(&mut buffer[filled..]) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(store(|| "read a file for hashing")(error)),
+            };
             if read == 0 {
                 break;
             }
@@ -391,6 +394,43 @@ mod tests {
             }
             Ok(len)
         }
+    }
+
+    /// A reader that is interrupted once before each part it gives.
+    struct Interrupted {
+        inner: Growing,
+        interrupt: bool,
+    }
+
+    impl io::Read for Interrupted {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.inner.read(buffer)
+        }
+    }
+
+    /// An interrupted read is retried, not an error of the file: the row is the same as with no
+    /// interruption.
+    #[test]
+    fn an_interrupted_read_is_retried() {
+        let bytes = vec![4u8; 100];
+        let mut reader = Interrupted {
+            inner: Growing {
+                parts: VecDeque::from([bytes, Vec::new()]),
+            },
+            interrupt: false,
+        };
+
+        let map = super::leaf_map(&mut reader).expect("the row of the file");
+
+        assert_eq!(
+            map.size(),
+            100,
+            "the row holds the bytes read after each interruption"
+        );
     }
 
     /// A file that grows after a short chunk was read to its end gives a row of what it held at
