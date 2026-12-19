@@ -46,7 +46,7 @@ use crate::daemon::state_file::StateFile;
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::protocol::meshes::MeshName;
 use crate::protocol::messages::Authored;
-use crate::protocol::{MeshId, Nickname, UnixSecs};
+use crate::protocol::{Mesh, MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
 use crate::util::clock::{Instant, millis_saturating};
 use crate::util::jitter::Spread;
@@ -385,7 +385,7 @@ async fn enter_run(
 /// on a channel that the loop reads.
 fn wire_fetches(
     state: &mut EventLoopState,
-    mint_mesh: Option<protocol::Mesh>,
+    mint_mesh: Option<Mesh>,
 ) -> mpsc::UnboundedReceiver<chunk_fetch::FetchDone> {
     state.mint_mesh = mint_mesh;
     let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
