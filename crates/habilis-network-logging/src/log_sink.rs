@@ -528,9 +528,9 @@ mod tests {
             let _ = done_tx.send(written.is_ok());
         });
         let done = done_rx.recv_timeout(Duration::from_secs(2));
-        // A write that still waits on the FIFO goes on once a reader opens it, so the thread ends. A write that is
-        // done holds the FIFO no more, and an open to read would then wait for a writer.
-        let reader: Option<io::Result<fs::File>> = done.is_err().then(|| fs::File::open(&path));
+        // A write that still waits on the FIFO goes on once a reader opens it, so the thread ends. The open is to
+        // read and write, so it does not wait for a writer when no write waits.
+        let reader: Option<io::Result<fs::File>> = done.is_err().then(|| open_fifo_end(&path));
         drop(writer.map(thread::JoinHandle::join));
         drop(reader);
         let _ = fs::remove_dir_all(&dir);
@@ -591,7 +591,7 @@ mod tests {
         });
         let done = done_rx.recv_timeout(Duration::from_secs(2));
         // An open that still waits on the FIFO goes on once a reader opens it, so the thread ends.
-        let reader: Option<io::Result<fs::File>> = done.is_err().then(|| fs::File::open(&path));
+        let reader: Option<io::Result<fs::File>> = done.is_err().then(|| open_fifo_end(&path));
         drop(attach.map(thread::JoinHandle::join));
         drop(reader);
         let _ = fs::remove_dir_all(&dir);
@@ -673,6 +673,11 @@ mod tests {
             b"another file\n",
             "the rotation cut a file that another put at the path of the log"
         );
+    }
+
+    /// An open of the FIFO at `path` to read and write, which does not wait for the other end.
+    fn open_fifo_end(path: &path::Path) -> io::Result<fs::File> {
+        fs::OpenOptions::new().read(true).write(true).open(path)
     }
 
     fn make_fifo(path: &path::Path) {

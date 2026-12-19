@@ -1645,7 +1645,7 @@ mod tests {
     fn a_failed_removal_of_the_temp_name_after_the_link_still_gives_the_key() {
         let guard = ::habilis_network_test_tracing::init();
         guard.expect_warn("habilis_network::lifecycle", "could not be removed");
-        let (dir, _key, copy) = kept_key("kt");
+        let (dir, _key, copy) = kept_key("kp");
         let temp = dir.path().join(".nick.key.restore-test");
 
         let written = super::published(
