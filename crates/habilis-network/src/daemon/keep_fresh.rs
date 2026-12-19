@@ -252,8 +252,29 @@ impl MemberFiles {
     fn restore(&mut self) {
         if self.holds_key_lock() {
             self.key.restore();
-            self.run.restore();
+            if !self.run_copy_is_behind() {
+                self.run.restore();
+            }
         }
+    }
+
+    /// Whether the counter file is gone and the copy of this run names a run below the last run that the key file
+    /// names. Another start of the state path took that run while this run did not hold the lock of the member key,
+    /// and its counter file is gone too. The counter stays missing then: the next start reads the last run in the key
+    /// file, as it does for a lost counter, and gives a run above it.
+    fn run_copy_is_behind(&self) -> bool {
+        use std::os::unix::fs::FileExt as _;
+        let gone = fs::symlink_metadata(&self.run.path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        let Some(copy) = self.run.file.as_ref().filter(|_| gone) else {
+            return false;
+        };
+        let mut counter = [0u8; 8];
+        if copy.read_exact_at(&mut counter, 0).is_err() {
+            return false;
+        }
+        setup::last_recorded_run_in(&self.key.path)
+            .is_some_and(|last| u64::from_le_bytes(counter) < last)
     }
 
     fn touch(&self) {
@@ -1254,7 +1275,9 @@ mod tests {
         let key = state.with_extension("key");
         let run = state.with_extension("run");
         let key_lock = state.with_extension("key.lock");
-        let seed: Vec<u8> = (0u8..56).collect();
+        // The seed and the owner start, then the last run, as a start writes them.
+        let mut seed: Vec<u8> = (0u8..40).collect();
+        seed.extend_from_slice(&7u64.to_le_bytes());
         private_file(&key, &seed);
         private_file(&run, &7u64.to_le_bytes());
         let mut fresh = KeepFresh::new(
@@ -1299,6 +1322,40 @@ mod tests {
         assert!(
             key_lock.exists() && lock_is_held(&key_lock),
             "the lock of the member key was not taken again"
+        );
+    }
+
+    // Another start of the state path took run 9 while this run lost the lock of the member key: it wrote 9 into the
+    // key file, in place, and its counter file is gone. A restore of the old counter (run 7) would let the next start
+    // give run 9 again.
+    #[test]
+    fn a_refresh_does_not_make_a_run_counter_again_below_the_last_run_of_the_key_file() {
+        use std::os::unix::fs::FileExt as _;
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("run-behind");
+        let state = dir.path().join("nick.state.json");
+        let key = state.with_extension("key");
+        let run = state.with_extension("run");
+        let mut key_bytes: Vec<u8> = vec![1; 40];
+        key_bytes.extend_from_slice(&7u64.to_le_bytes());
+        private_file(&key, &key_bytes);
+        private_file(&run, &7u64.to_le_bytes());
+        let mut fresh = KeepFresh::new(None, None, Some(&state), None);
+        let key_file = fs::OpenOptions::new()
+            .write(true)
+            .open(&key)
+            .expect("the key file opens");
+        key_file
+            .write_all_at(&9u64.to_le_bytes(), 40)
+            .expect("the other start records its run in the key file");
+        fs::remove_file(&run).expect("the cleaner deletes the counter file");
+
+        fresh.refresh(SystemTime::now());
+
+        let restored: Option<Vec<u8>> = fs::read(&run).ok();
+        assert_eq!(
+            restored, None,
+            "the restore made a run counter below the last run that the key file names"
         );
     }
 

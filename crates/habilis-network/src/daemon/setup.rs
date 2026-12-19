@@ -933,7 +933,7 @@ fn last_recorded_run(state: &Path) -> Option<u64> {
 
 /// The last run that the key file at `key_path` names, if it names one.
 #[cfg(all(unix, feature = "host"))]
-fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
+pub(crate) fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
     use std::os::unix::fs::FileExt as _;
     let mut reading = OpenOptions::new();
     reading.read(true);
