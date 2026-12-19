@@ -175,7 +175,6 @@ async fn run_checked<Driver: NodeDriver>(
     else {
         return Ok(());
     };
-    let _run_guard = entry.run_guard;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, entry.claim.named);
     #[cfg(not(feature = "host"))]
@@ -201,11 +200,9 @@ async fn run_checked<Driver: NodeDriver>(
     }
     let (ipc_rx, owned_files) = open_run_control_socket(
         entry.ipc_disabled,
-        runtime.runtime_base.as_deref(),
-        &mesh.mesh,
-        &mesh.author,
+        &runtime,
+        (&mesh.mesh, &mesh.author),
         &entry.owned,
-        &runtime.sink,
         &mut state,
         &mut rendezvous,
     )
@@ -214,8 +211,7 @@ async fn run_checked<Driver: NodeDriver>(
     #[cfg(feature = "host")]
     drop(entry.claim.hold);
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
-    let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
-    state.fetches = chunk_fetch::Fetches::new(fetch_tx);
+    let fetch_rx = wire_fetches(&mut state);
     let (direct_rx, path_rx, send_started_rx) = wire_transports(
         &mut state,
         &endpoints.endpoint,
@@ -385,6 +381,13 @@ async fn enter_run(
     }))
 }
 
+/// The fetches of the run send their requests on a channel that the loop reads.
+fn wire_fetches(state: &mut EventLoopState) -> mpsc::UnboundedReceiver<chunk_fetch::FetchDone> {
+    let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
+    state.fetches = chunk_fetch::Fetches::new(fetch_tx);
+    fetch_rx
+}
+
 /// What the driver hands the loop: its quit and message channels, and whether the loop binds the
 /// unix socket. The driver keeps a quit channel that never fires, and its other fields.
 fn driver_channels(
@@ -414,6 +417,13 @@ fn signal_handling(driver: &DriverMode) -> SignalHandling {
     }
 }
 
+/// The receiver of the IPC commands, and the files that the run owns.
+type ControlSocket<Ipc> = (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles);
+
+/// The receiver of the IPC commands, and the socket that the run keeps.
+#[cfg(feature = "host")]
+type BoundSocket<Cmd> = (Option<mpsc::Receiver<IpcMessage<Cmd>>>, Option<KeptSocket>);
+
 /// The control socket of the daemon, bound here, before the caller marks the session ready, and the
 /// files that the run owns under the runtime base. No socket (`None`) when the driver has none:
 /// in-process drivers take requests on their own channel.
@@ -430,7 +440,7 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     // The IPC task keeps a handle to the sink after this call returns.
     sink: &Arc<dyn NodeSink>,
     state: &mut EventLoopState,
-) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
+) -> Result<ControlSocket<Ipc>> {
     let (ipc_rx, kept) = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink)?;
     let owned = owned_files(runtime_base, mesh_id, author, ipc_rx.is_some());
     state.keep_fresh.keep_socket(kept);
@@ -443,16 +453,14 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
 #[cfg(feature = "host")]
 async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     disabled: bool,
-    runtime_base: Option<&path::Path>,
-    mesh_id: &MeshId,
-    author: &Nickname,
+    runtime: &RuntimeConfig,
+    (mesh_id, author): (&MeshId, &Nickname),
     owned: &OwnedEndpoints,
-    // The IPC task keeps a handle to the sink after this call returns.
-    sink: &Arc<dyn NodeSink>,
     state: &mut EventLoopState,
     rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
-    match control_socket(disabled, runtime_base, mesh_id, author, sink, state) {
+) -> Result<ControlSocket<Ipc>> {
+    let base = runtime.runtime_base.as_deref();
+    match control_socket(disabled, base, mesh_id, author, &runtime.sink, state) {
         Ok(socket) => Ok(socket),
         Err(error) => {
             tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
@@ -470,15 +478,12 @@ async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
 )]
 async fn open_run_control_socket<Ipc>(
     _disabled: bool,
-    _runtime_base: Option<&path::Path>,
-    _mesh_id: &MeshId,
-    _author: &Nickname,
+    _runtime: &RuntimeConfig,
+    _identity: (&MeshId, &Nickname),
     _owned: &OwnedEndpoints,
-    // Same shape as the host variant, which shares this sink with the IPC task.
-    _sink: &Arc<dyn NodeSink>,
     _state: &mut EventLoopState,
     _rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
+) -> Result<ControlSocket<Ipc>> {
     Ok((None, OwnedFiles::default()))
 }
 
@@ -2424,7 +2429,7 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
     author: &Nickname,
     // the IPC server takes its own clone of the shared sink
     sink: &Arc<dyn NodeSink>,
-) -> Result<(Option<mpsc::Receiver<IpcMessage<Cmd>>>, Option<KeptSocket>)> {
+) -> Result<BoundSocket<Cmd>> {
     // In-process mode (in-process: library API or MCP): no socket. Returning `None` leaves
     // the loop's IPC `select!` arm inert (it pends forever), so the
     // unix-socket listener is never bound — those drivers use the typed

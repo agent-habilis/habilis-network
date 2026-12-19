@@ -2154,6 +2154,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             owner: None,
             #[cfg(feature = "host")]
             exit_when_owner_lost: false,
+            #[cfg(feature = "host")]
             daemon_lock,
         },
     })
