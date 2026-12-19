@@ -131,12 +131,23 @@ pub fn read_record(lock_path: &Path) -> io::Result<Option<DaemonRecord>> {
 /// The file cannot be read.
 pub(crate) fn record_in(file: &File) -> io::Result<Option<DaemonRecord>> {
     use std::os::unix::fs::FileExt as _;
+    record_read_by(|part, offset| file.read_at(part, offset))
+}
+
+/// The record in the bytes that `read_at` gives, read from offset 0 up to [`RECORD_LIMIT`]. A read that a signal
+/// interrupts is tried again.
+fn record_read_by(
+    mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+) -> io::Result<Option<DaemonRecord>> {
     // A record is some 200 bytes: one read of this buffer gets it, and a longer one takes more reads.
     let mut part = [0u8; 512];
     let mut bytes: Vec<u8> = Vec::new();
     let mut offset: u64 = 0;
     while offset < RECORD_LIMIT {
-        let count = file.read_at(&mut part, offset)?;
+        let count = match read_at(&mut part, offset) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
         if count == 0 {
             break;
         }
@@ -235,6 +246,33 @@ mod tests {
         assert!(
             matches!(&read, Err(error) if error.kind() == io::ErrorKind::InvalidData),
             "bytes that are not UTF-8 were read as a file with no record: {read:?}"
+        );
+    }
+
+    /// A read that a signal interrupts is tried again, as `read_to_end` does.
+    #[test]
+    fn a_read_that_a_signal_interrupts_is_tried_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let line: Vec<u8> = b"not a record\n".to_vec();
+        let mut interrupted = false;
+
+        let read = super::record_read_by(|part, offset| {
+            if !interrupted {
+                interrupted = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let start = usize::try_from(offset)
+                .expect("a small offset")
+                .min(line.len());
+            let rest: &[u8] = &line[start..];
+            let count = rest.len().min(part.len());
+            part[..count].copy_from_slice(&rest[..count]);
+            Ok(count)
+        });
+
+        assert!(
+            matches!(read, Ok(None)),
+            "an interrupted read failed the read of the record: {read:?}"
         );
     }
 
