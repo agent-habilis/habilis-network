@@ -619,7 +619,7 @@ mod tests {
         let path = dir.join("irregular.log");
         make_fifo(&path);
         // An open to read and write does not wait for the other end of a FIFO.
-        let reader = fs::OpenOptions::new()
+        let reader: fs::File = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
