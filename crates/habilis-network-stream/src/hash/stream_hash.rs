@@ -190,6 +190,14 @@ impl StreamHash {
             .map_err(HashError::field("invalid stream hash address"))?;
         let (_id, address) = endpoint_addr_from_json(&value)
             .map_err(HashError::field("invalid stream hash address"))?;
+        // One hash has one text: an address that is spaced out, or that holds a key the reader ignores, is not what `encode` writes.
+        let canonical = serde_json::to_vec(&endpoint_addr_to_json(&address))
+            .map_err(HashError::field("invalid stream hash address"))?;
+        if canonical != addr_json {
+            return Err(HashError::field("check the address")(
+                "the stream hash address is not in its canonical form",
+            ));
+        }
         let policy = TransportPolicy::default().udp(udp).webrtc(webrtc);
         // A stream is one direct lane: its node has no multi-hop.
         let transport = policy.multihop(false).relay_transport(relay_transport);
@@ -219,3 +227,42 @@ impl FromStr for StreamHash {
 
 #[cfg(kani)]
 mod proofs;
+
+/// One hash has one text.
+#[cfg(test)]
+mod one_text {
+    use std::fs;
+    use std::path::Path;
+
+    use super::StreamHash;
+    use habilis_network::protocol::base58check;
+
+    /// The address is read as free JSON. The golden hash with its address pretty-printed must be refused.
+    #[test]
+    fn an_address_that_is_not_the_canonical_json_is_not_a_second_text_of_the_hash() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let framed = base58check::decode(text.trim_end(), "fixture").expect("a fixture is a hash");
+        let json_at = framed
+            .iter()
+            .position(|&byte| byte == b'{')
+            .expect("the address JSON starts with a brace");
+        let value: serde_json::Value =
+            serde_json::from_slice(&framed[json_at..]).expect("the address parses");
+        let spaced = serde_json::to_string_pretty(&value).expect("a value serializes");
+        let mut variant = framed[..json_at].to_vec();
+        variant.extend_from_slice(spaced.as_bytes());
+
+        let other = base58check::encode(&variant);
+
+        assert!(
+            StreamHash::decode(&other).is_err(),
+            "a spaced address is a second text of the hash"
+        );
+        assert!(
+            StreamHash::decode(text.trim_end()).is_ok(),
+            "the canonical address still decodes"
+        );
+    }
+}
