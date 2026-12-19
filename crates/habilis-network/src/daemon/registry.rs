@@ -15,8 +15,9 @@ mod daemon_state;
 mod free_guard;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{io, thread};
 
 pub use daemon_record::DaemonRecord;
 pub use daemon_state::DaemonState;
@@ -114,18 +115,49 @@ fn lock_file_of(entry: io::Result<fs::DirEntry>) -> Option<io::Result<PathBuf>> 
 }
 
 /// The record in the lock file `lock_path`, read with no lock. `None` for an empty or a cut line: the
-/// daemon has taken the lock and has not written its record yet. The record of a daemon that is gone stays
-/// in the file, so check [`DaemonRecord::state`].
+/// daemon has taken the lock and has not written its record yet, or the daemon ended and cut it. The record of a
+/// daemon that died stays in the file, so check [`DaemonRecord::state`].
 ///
 /// The caller checks the base first: a path from [`registry`] is checked, and any other path is not.
 ///
 /// # Errors
 /// The file cannot be read. A file that does not exist is [`io::ErrorKind::NotFound`]: no such member.
 pub fn read_record(lock_path: &Path) -> io::Result<Option<DaemonRecord>> {
-    let mut text = String::new();
-    File::open(lock_path)?
-        .take(RECORD_LIMIT)
-        .read_to_string(&mut text)?;
+    record_in(&File::open(lock_path)?)
+}
+
+/// The record in the open lock `file`, read from its start; the position of the file does not move.
+///
+/// # Errors
+/// The file cannot be read.
+pub(crate) fn record_in(file: &File) -> io::Result<Option<DaemonRecord>> {
+    use std::os::unix::fs::FileExt as _;
+    record_read_by(|part, offset| file.read_at(part, offset))
+}
+
+/// The record in the bytes that `read_at` gives, read from offset 0 up to [`RECORD_LIMIT`]. A read that a signal
+/// interrupts is tried again.
+fn record_read_by(
+    mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+) -> io::Result<Option<DaemonRecord>> {
+    // A record is some 200 bytes: one read of this buffer gets it, and a longer one takes more reads.
+    let mut part = [0u8; 512];
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut offset: u64 = 0;
+    while offset < RECORD_LIMIT {
+        let count = match read_at(&mut part, offset) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&part[..count]);
+        offset = offset.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+    }
+    bytes.truncate(usize::try_from(RECORD_LIMIT).unwrap_or(usize::MAX));
+    let text = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(DaemonRecord::parse(&text))
 }
 
@@ -139,13 +171,50 @@ pub fn read_record(lock_path: &Path) -> io::Result<Option<DaemonRecord>> {
 /// # Errors
 /// The file cannot be opened or locked. A file that does not exist is [`io::ErrorKind::NotFound`].
 pub fn wait_daemon_lock(lock_path: &Path) -> io::Result<FreeGuard> {
-    let file = open_existing(lock_path)?;
-    file.lock()?;
-    Ok(FreeGuard::new(file))
+    wait_on_opened(open_existing(lock_path)?, lock_path)
+}
+
+/// [`wait_daemon_lock`] on `file`, which the caller opened at `lock_path`. A run makes its lock file again when a
+/// cleaner of old temp files deletes it, and lets go of the old file: the lock of a file that the path no longer names
+/// is no end of the daemon, so the wait goes on with the file at the path.
+///
+/// A path that names no file ends the wait only when the record in the held file names no live process. The end of
+/// a run cuts its record, and the record of a daemon that died names a process that is gone. A record that names a
+/// live process is a run that let go of this file for a new one, and a cleaner deleted the new one too: the run makes
+/// its file again at the path, or ends. An in-process run that ends while its file is not at the path leaves the
+/// record of the old file, and the wait then goes on until the process ends, so the caller's time limit ends it.
+///
+/// # Errors
+/// As [`wait_daemon_lock`], and a record that cannot be read.
+pub(crate) fn wait_on_opened(file: File, lock_path: &Path) -> io::Result<FreeGuard> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut file = file;
+    loop {
+        file.lock()?;
+        let held = file.metadata()?;
+        match fs::metadata(lock_path) {
+            Ok(named) if (named.dev(), named.ino()) != (held.dev(), held.ino()) => {
+                drop(file.unlock());
+                file = open_existing(lock_path)?;
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Err(_) if names_live_process(&file)? => thread::sleep(MISSING_PATH_POLL),
+            Ok(_) | Err(_) => return Ok(FreeGuard::new(file)),
+        }
+    }
+}
+
+/// How long a wait sleeps before it looks at a path that named no file again.
+const MISSING_PATH_POLL: Duration = Duration::from_millis(20);
+
+/// Whether the record in the lock file `file` names a live process.
+fn names_live_process(file: &File) -> io::Result<bool> {
+    let record: Option<DaemonRecord> = record_in(file)?;
+    Ok(record.is_some_and(|line| matches!(line.state(), DaemonState::Live)))
 }
 
 /// The lock file as it is, read only: a missing file is no member, and none is made.
-fn open_existing(lock_path: &Path) -> io::Result<File> {
+pub(crate) fn open_existing(lock_path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).open(lock_path)
 }
 
@@ -200,6 +269,70 @@ mod tests {
             nickname,
             PathBuf::from("/tmp/state.json"),
         )
+    }
+
+    /// A lock file whose bytes are not UTF-8 is an error of the read, not a file with no record.
+    #[test]
+    fn a_lock_file_that_is_not_utf8_is_an_error_of_the_read() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-utf8");
+        let path = dir.path().join("nick.lock");
+        fs::write(&path, [0xff, 0xfe, b'{']).expect("bytes that are not UTF-8");
+
+        let read = super::record_in(&fs::File::open(&path).expect("the lock file"));
+
+        assert!(
+            matches!(&read, Err(error) if error.kind() == io::ErrorKind::InvalidData),
+            "bytes that are not UTF-8 were read as a file with no record: {read:?}"
+        );
+    }
+
+    /// A read that a signal interrupts is tried again, as `read_to_end` does.
+    #[test]
+    fn a_read_that_a_signal_interrupts_is_tried_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let line: Vec<u8> = b"not a record\n".to_vec();
+        let mut interrupted = false;
+
+        let read = super::record_read_by(|part, offset| {
+            if !interrupted {
+                interrupted = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let start = usize::try_from(offset)
+                .expect("a small offset")
+                .min(line.len());
+            let rest: &[u8] = &line[start..];
+            let count = rest.len().min(part.len());
+            part[..count].copy_from_slice(&rest[..count]);
+            Ok(count)
+        });
+
+        assert!(
+            matches!(read, Ok(None)),
+            "an interrupted read failed the read of the record: {read:?}"
+        );
+    }
+
+    /// A record longer than one read of the buffer is read whole.
+    #[test]
+    fn a_record_longer_than_one_read_is_read_whole() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("registry-long");
+        let path = dir.path().join("nick.lock");
+        let long_state = PathBuf::from(format!("/tmp/{}/state.json", "d".repeat(900)));
+        let mut record = a_record();
+        record.state_file = long_state.clone();
+        fs::write(&path, record.to_line().expect("a line")).expect("the record");
+
+        let read = super::record_in(&fs::File::open(&path).expect("the lock file"));
+
+        let state_file: Option<PathBuf> = read.expect("a read").map(|found| found.state_file);
+        assert_eq!(
+            state_file,
+            Some(long_state),
+            "a long record was cut at the size of one read"
+        );
     }
 
     /// The registry lists the regular files of the locks folder, and no link and no folder.
@@ -502,5 +635,58 @@ mod tests {
             "the wait returned while the lock was held: {while_held:?}"
         );
         assert_eq!(after, Ok(true), "the wait returns when the holder is gone");
+    }
+
+    /// The record of a daemon that the live process `pid` stands for.
+    fn record_of(pid: u32) -> DaemonRecord {
+        use crate::util::process as system;
+        use crate::util::process_start::ProcessStart;
+        let ProcessStart::Live(start) = system::start_of(pid) else {
+            panic!("the start of pid {pid} could not be read");
+        };
+        let sample = a_record();
+        DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            sample.mesh,
+            sample.nickname,
+            sample.state_file,
+        )
+    }
+
+    // A run let go of its old lock file when it took a new one, and a cleaner then deleted the new file at the path.
+    // A wait that holds the old file reads the record of the run in it: while that process lives, the run can hold
+    // the new file, so the wait does not confirm the end of the daemon.
+    #[test]
+    fn a_wait_with_no_file_at_the_path_goes_on_while_the_process_of_the_record_lives() {
+        let base = TempDir::new("wait-let-go");
+        let lock = base.path().join("let-go.lock");
+        let mut daemon = process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("a process that stands for the run");
+        let line = record_of(daemon.id()).to_line().expect("a record line");
+        fs::write(&lock, line).expect("the old lock file holds the record of the run");
+        let file = super::open_existing(&lock).expect("the wait opens the old lock file");
+        fs::remove_file(&lock).expect("the cleaner deletes the file at the path");
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let _ = done_tx.send(super::wait_on_opened(file, &lock).is_ok());
+        });
+        let while_live = done_rx.recv_timeout(Duration::from_millis(300));
+        drop(daemon.kill());
+        drop(daemon.wait());
+        let after = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(waiter.join());
+
+        assert!(
+            while_live.is_err(),
+            "the wait confirmed the end of the daemon while the process of its record runs: {while_live:?}"
+        );
+        assert_eq!(
+            after,
+            Ok(true),
+            "the wait did not end once the process of the record was gone"
+        );
     }
 }
