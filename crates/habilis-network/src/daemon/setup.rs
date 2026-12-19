@@ -1808,8 +1808,10 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         transports,
     } = params;
     // The daemon lock of a mesh that the start knows is taken first, before the member key, an endpoint or a file of
-    // the member: a start that a daemon of its nickname holds the lock of fails with `DaemonRuns`, and with nothing
-    // left behind. A new mesh has a random id, so no daemon holds its lock, and it takes the lock once it has the id.
+    // the member: a start that a daemon of its nickname holds the lock of fails with `DaemonRuns`, before it makes a
+    // file of the member. A start that fails later leaves its lock file, whose record names this process: once the
+    // process ends, the record names no live daemon, and the next start takes the lock. A new mesh has a random id,
+    // so no daemon holds its lock, and it takes the lock once it has the id.
     #[cfg(feature = "host")]
     let known_lock: Option<DaemonLock> = match known_mesh_id(&kind) {
         Some(id) => hold_daemon_lock(runtime_base.as_deref(), &id, &author, state_file.as_deref())?,
