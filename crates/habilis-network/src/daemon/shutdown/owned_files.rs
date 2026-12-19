@@ -1,8 +1,11 @@
 //! The files that a run makes under the runtime base and that nobody else owns.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "host")]
+use std::process;
+#[cfg(feature = "host")]
 use std::time::SystemTime;
-use std::{fs, io, process};
+use std::{fs, io};
 
 /// The control socket that a run bound and the chunk folder of its store. A clean end of the run
 /// removes both, so a run does not leave its files behind: the socket is of no use once the process is
@@ -21,14 +24,18 @@ impl OwnedFiles {
     /// [`Self::set_aside`] under the lock of the locks folder and the removal after it.
     #[cfg(any(test, not(feature = "host")))]
     pub(in crate::daemon) fn remove(&self) {
-        if let Some(aside) = self.set_aside() {
-            remove_set_aside(&aside);
+        if let Some(socket) = self.socket.as_ref() {
+            note_failure(socket, fs::remove_file(socket));
+        }
+        if let Some(chunks) = self.chunks.as_ref() {
+            note_failure(chunks, fs::remove_dir_all(chunks));
         }
     }
 
     /// Removes the socket, and moves the chunk folder to a new name in the same folder: one rename, so a caller that
     /// holds the locks folder holds it for a few file steps, and removes the folder after it let go. Gives the new
     /// name. A crash before the removal leaves the folder under that name, and no run uses it again.
+    #[cfg(feature = "host")]
     pub(in crate::daemon) fn set_aside(&self) -> Option<PathBuf> {
         if let Some(socket) = self.socket.as_ref() {
             note_failure(socket, fs::remove_file(socket));
@@ -46,11 +53,13 @@ impl OwnedFiles {
 }
 
 /// Removes a chunk folder that [`OwnedFiles::set_aside`] moved.
+#[cfg(feature = "host")]
 pub(in crate::daemon) fn remove_set_aside(aside: &Path) {
     note_failure(aside, fs::remove_dir_all(aside));
 }
 
 /// A name beside `chunks` that no other folder has: the name of the folder, this process, and the time.
+#[cfg(feature = "host")]
 fn aside_name(chunks: &Path) -> Option<PathBuf> {
     let name = chunks.file_name()?.to_string_lossy();
     let nanos: u128 = SystemTime::now()
