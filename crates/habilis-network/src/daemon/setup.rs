@@ -1929,9 +1929,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     } = params;
     // The daemon lock of a mesh that the start knows is taken first, before the member key, an endpoint or a file of
     // the member: a start that a daemon of its nickname holds the lock of fails with `DaemonRuns`, before it makes a
-    // file of the member. A start that fails later leaves its lock file, whose record names this process: once the
-    // process ends, the record names no live daemon, and the next start takes the lock. A new mesh has a random id,
-    // so no daemon holds its lock, and it takes the lock once it has the id.
+    // file of the member. A start that fails later drops the lock, which cuts its record, so the lock file names no
+    // daemon. A new mesh has a random id, so no daemon holds its lock, and it takes the lock once it has the id.
     #[cfg(feature = "host")]
     let known_lock: Option<DaemonLock> = match known_mesh_id(&kind) {
         Some(id) => {
@@ -5897,6 +5896,55 @@ mod tests {
             assert!(
                 matches!(refused, Err(super::SetupError::DaemonRuns { .. })),
                 "a second daemon of the same nickname on the mesh is refused"
+            );
+        });
+    }
+
+    /// The id of a loopback mesh that no run serves, for a start that knows its mesh.
+    #[cfg(all(unix, feature = "host"))]
+    fn known_loopback_mesh(seed: u8) -> String {
+        use crate::protocol::{MeshConfig, MeshName, Seed};
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let name = MeshName::try_new("twin-mesh").expect("a valid mesh name");
+        let mesh = Mesh::try_new(Seed::new([seed; 32]), name, config).expect("a loopback mesh");
+        mesh.to_string()
+    }
+
+    // A start that knows its mesh takes the daemon lock first and writes its record. A later step of the setup
+    // fails, so no daemon runs: the lock file must not keep a record that names this live process.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_that_fails_after_it_took_the_daemon_lock_leaves_no_record() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("failed-setup-record");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let mesh = known_loopback_mesh(7);
+            let options = membership::JoinOptions::default().mesh(Some(mesh.clone()));
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            // Nothing makes the folder of a state file, so the setup fails after it took the daemon lock.
+            let state_file: PathBuf = runtime_base.join("missing").join("first.json");
+            let params: super::SetupParams =
+                super::SetupParams::new(author.clone(), embed::SilentSink)
+                    .max_connections(8)
+                    .runtime_base(runtime_base.clone())
+                    .state_file(state_file);
+            let set_up = super::setup_mesh(kind, params).await;
+            let mesh_id = MeshId::try_new(&mesh).expect("the id of the mesh");
+            let lock = registry::daemon_lock_path(&runtime_base, &mesh_id, &author);
+            let record = registry::read_record(&lock);
+
+            assert!(
+                set_up.is_err(),
+                "a setup with no folder for its state file did not fail"
+            );
+            assert!(
+                matches!(record, Ok(None)),
+                "the lock file of a failed setup keeps a record of this process: {record:?}"
             );
         });
     }

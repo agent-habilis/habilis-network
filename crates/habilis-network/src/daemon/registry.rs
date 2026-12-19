@@ -114,8 +114,8 @@ fn lock_file_of(entry: io::Result<fs::DirEntry>) -> Option<io::Result<PathBuf>> 
 }
 
 /// The record in the lock file `lock_path`, read with no lock. `None` for an empty or a cut line: the
-/// daemon has taken the lock and has not written its record yet. The record of a daemon that is gone stays
-/// in the file, so check [`DaemonRecord::state`].
+/// daemon has taken the lock and has not written its record yet, or the daemon ended and cut it. The record of a
+/// daemon that died stays in the file, so check [`DaemonRecord::state`].
 ///
 /// The caller checks the base first: a path from [`registry`] is checked, and any other path is not.
 ///

@@ -10,6 +10,10 @@ use super::registry::DaemonRecord;
 /// description, and a copy of the descriptor that a child process holds between fork and exec would keep the lock
 /// after this file is closed. A restart of the nickname in that moment was refused as "another daemon already
 /// runs".
+///
+/// The drop also cuts the record before the unlock: the lock goes when a setup fails and when a run ends, and a
+/// record that stays would name a process that lives on with no daemon, as an in-process driver does. A daemon that
+/// dies runs no drop, and its record names a process that is gone.
 #[derive(Debug)]
 #[must_use = "the lock goes when it drops"]
 pub(crate) struct DaemonLock {
@@ -58,6 +62,8 @@ impl DaemonLock {
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
+        // A cut that fails leaves the record of this process, which is what a daemon that dies leaves.
+        drop(self.file.set_len(0));
         // The unlock releases the lock for every copy of the descriptor, because they share one open file
         // description. That is safe here: the start opened the file itself, so the description is its own and the
         // unlock can never free the lock of another daemon.
