@@ -56,3 +56,6 @@ impl StreamOpts {
         self
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod wire_vectors;

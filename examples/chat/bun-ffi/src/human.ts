@@ -36,9 +36,6 @@ export async function runHuman(mesh: Mesh): Promise<void> {
         case 'returned':
           console.log(`* ${event.nick} returned`)
           break
-        case 'fork':
-          console.log(`! ${event.nick} forked their history (seq ${event.seq})`)
-          break
         case 'info':
           console.log(`* ${event.message}`)
           break

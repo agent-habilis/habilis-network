@@ -41,6 +41,9 @@ pub const ID_LEN: usize = 16;
 pub const SECRET_LEN: usize = 32;
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     use habilis_network::iroh::{EndpointAddr, SecretKey, TransportAddr};
 
@@ -91,30 +94,6 @@ mod tests {
         }
     }
 
-    /// The bytes of a hash minted by the code at the base commit. A change
-    /// here is a wire change: tokens of this shape exist outside the code.
-    const GOLDEN: &str = "JNa7ZgZwvMzW441NiDGTgK654QRhVajAbdBBcye6WJ3gqu3uyqWdEZZAUNs5cyu9H6FsPMQhkgfib2UHxLsS7a3Xq8jURe1VErA8rdM3UdgvXdmQH74aYiQHPj6hFUCK8dkMb5eFCLZy8D3f3cYXiScH5c7Uk23z4gfeoEbH3ZPX2DSk8niKsyZG1C2mtWdpeMuYQc5f4ytXUKRb5vPHyKrKT4BKPSjA3rK";
-
-    #[test]
-    fn encode_matches_the_golden_string() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            sample(policy(true, true, true)).encode(),
-            GOLDEN,
-            "the encoding matches the golden string"
-        );
-    }
-
-    #[test]
-    fn decode_of_the_golden_string_gives_the_same_fields() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            StreamHash::decode(GOLDEN).expect("decodes"),
-            sample(policy(true, true, true)),
-            "the golden string decodes to the same fields"
-        );
-    }
-
     // `unsafe_code` is denied, so a test cannot read the freed bytes: it pins the
     // type of the field instead. A `Zeroizing` buffer wipes on drop.
     #[test]
@@ -132,18 +111,6 @@ mod tests {
             secret.as_bytes(),
             &[4; SECRET_LEN],
             "from_zeroizing keeps the secret bytes"
-        );
-    }
-
-    #[test]
-    fn header_bytes_are_the_id_then_the_secret() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let mut expected = vec![1; ID_LEN];
-        expected.extend_from_slice(&[2; SECRET_LEN]);
-        assert_eq!(
-            sample(TransportPolicy::default()).header_bytes().as_slice(),
-            expected.as_slice(),
-            "the header bytes are the id then the secret"
         );
     }
 

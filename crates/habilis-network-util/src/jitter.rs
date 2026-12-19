@@ -159,3 +159,21 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod fraction_tests {
+    use super::JitterFraction;
+
+    /// The fraction that was given is the fraction that is read.
+    #[test]
+    fn a_fraction_reads_back_as_it_was_given() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for fraction in [0.0, 0.25, 1.0] {
+            let value = JitterFraction::new(fraction).get();
+            assert!(
+                (value - fraction).abs() < f64::EPSILON,
+                "{fraction} read back as {value}"
+            );
+        }
+    }
+}

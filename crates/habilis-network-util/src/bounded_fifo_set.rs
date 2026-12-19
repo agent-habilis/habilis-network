@@ -362,3 +362,48 @@ mod tests {
         assert!(set.is_empty(), "removing the only entry empties the set");
     }
 }
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::BoundedFifoSet;
+
+    /// A set that holds items reports them: its length, its emptiness, its items and its oldest.
+    #[test]
+    fn a_set_reports_what_it_holds() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut set = BoundedFifoSet::new(3);
+        assert!(set.is_empty(), "a new set is empty");
+        assert_eq!(set.insert_evicting(1), None, "room for the first");
+        assert_eq!(set.insert_evicting(2), None, "room for the second");
+        assert!(!set.is_empty(), "a set with items is not empty");
+        assert_eq!(set.len(), 2, "two items");
+        let mut items: Vec<i32> = set.iter().copied().collect();
+        items.sort_unstable();
+        assert_eq!(items, [1, 2], "iter gives the items");
+        assert_eq!(set.oldest(), Some(&1), "the oldest is the first in");
+    }
+
+    /// Removing an item keeps the queue of eviction in step: the item that was removed is not evicted later in place of an older one.
+    #[test]
+    fn removing_an_item_keeps_the_others_in_their_order() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut set = BoundedFifoSet::new(3);
+        for item in [1, 2, 3] {
+            let _ = set.insert_evicting(item);
+        }
+        assert!(set.remove(&2), "the item was there");
+        assert_eq!(set.oldest(), Some(&1), "the oldest is still 1");
+        assert_eq!(set.len(), 2, "one item left the set");
+        assert_eq!(
+            set.insert_evicting(4),
+            None,
+            "the freed place takes the new item"
+        );
+        assert_eq!(
+            set.insert_evicting(5),
+            Some(1),
+            "the full set evicts the oldest that is left"
+        );
+        assert!(!set.remove(&2), "a removed item is not there again");
+    }
+}

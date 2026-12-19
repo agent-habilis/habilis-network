@@ -119,3 +119,16 @@ impl<Vector: Sequenced, Time> OriginState<Vector, Time> {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::Sequenced;
+
+    /// A bare number is its own order.
+    #[test]
+    fn a_number_is_its_own_sequence() {
+        assert_eq!(7_u64.seq(), 7, "the order of a number");
+        assert_eq!(0_u64.seq(), 0, "zero");
+        assert_eq!(u64::MAX.seq(), u64::MAX, "the highest");
+    }
+}

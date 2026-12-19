@@ -219,25 +219,6 @@ mod password_tests {
         assert_ne!(meta, broadcast, "the meta and broadcast keys are separate");
     }
 
-    /// The stretched token for a fixed secret, password and label. A change
-    /// here breaks each passworded ticket that exists outside the code.
-    #[test]
-    fn derive_token_matches_the_golden_bytes() {
-        use crate::crypto::{TicketAuth, TicketSecret};
-        let _guard = ::habilis_network_test_tracing::init();
-        let secret = TicketSecret::from([3u8; 32]);
-        let auth = TicketAuth::derive(&secret, Some(&pw("hunter2")), b"blob-ticket");
-        assert!(
-            auth.password_protected,
-            "a password-protected ticket is marked protected"
-        );
-        assert_eq!(
-            hex(auth.token.as_bytes()),
-            "824798ec30b0b968447a543d55adf59dd4a8a8a2218a9833409ce313edd258cf",
-            "the derived token matches the golden bytes"
-        );
-    }
-
     /// The stretched password key is secret material, so the stretch hands it on in
     /// a wiped buffer and each secret type takes that buffer whole: no plain
     /// `[u8; 32]` copy of it exists on the way. A wipe cannot be observed at run
@@ -265,14 +246,6 @@ mod password_tests {
             &*stretched,
             "the moved secret keeps the stretched bytes"
         );
-    }
-
-    fn hex(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
-        bytes.iter().fold(String::new(), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
     }
 
     #[test]

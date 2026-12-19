@@ -346,4 +346,31 @@ mod tests {
             );
         }
     }
+
+    /// A multihop address of 32 bytes names its remote; another transport with the same 32 bytes, and a multihop address of another
+    /// length, name none.
+    #[test]
+    fn only_a_multihop_address_of_32_bytes_names_a_remote() {
+        let remote = node(3);
+        assert_eq!(
+            super::multihop_remote_of(&route_to(&[node(2), remote])),
+            Some(remote),
+            "the multihop form names its destination"
+        );
+        let other_transport = Addr::Custom(CustomAddr::from_parts(
+            WEBRTC_TRANSPORT_ID,
+            remote.as_bytes(),
+        ));
+        assert_eq!(
+            super::multihop_remote_of(&other_transport),
+            None,
+            "the bytes of a WebRTC address are not a multihop route"
+        );
+        let short = Addr::Custom(CustomAddr::from_parts(MULTIHOP_TRANSPORT_ID, &[7; 31]));
+        assert_eq!(
+            super::multihop_remote_of(&short),
+            None,
+            "a multihop address of 31 bytes holds no id"
+        );
+    }
 }

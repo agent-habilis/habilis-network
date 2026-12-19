@@ -99,3 +99,24 @@ impl<Key: Eq + Hash, Value, Hasher: BuildHasher> Table<Key, Value> for HashMap<K
 
 #[cfg(kani)]
 pub mod vec_table;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::Table;
+
+    /// A `HashMap` is a table: it says whether it is empty, and gives its entries.
+    #[test]
+    fn a_hash_map_table_reports_its_emptiness_and_its_entries() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut seen: HashMap<u8, u32> = HashMap::new();
+        assert!(Table::is_empty(&seen), "a new table is empty");
+        assert_eq!(Table::insert(&mut seen, 1, 10), None, "a new key");
+        assert!(!Table::is_empty(&seen), "a table with a key is not empty");
+        let entries: Vec<(u8, u32)> = Table::iter(&seen)
+            .map(|(key, value)| (*key, *value))
+            .collect();
+        assert_eq!(entries, [(1, 10)], "iter gives the entries");
+    }
+}

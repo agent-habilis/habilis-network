@@ -69,7 +69,7 @@ pub mod protocol {
         PresenceSubtype, Proof, RelayChoice, RelayLadder, RelayLadderError, RelaySelection, Seed,
         Shard, ShardGroup, Signer, SymmetricKey, TicketAuth, TicketSecret, TopicId, Transport,
         TransportPolicy, UnixSecs, UnlockError, Verified, base58check, crypto, ct_eq, directory,
-        encode_pubkey, identity, invite, iroh_base, meshes, messages, nickname_error,
+        encode_pubkey, identity, invite, iroh_base, js_number, meshes, messages, nickname_error,
         peer_addr_error, reassembly, resolve_lookups, resolver, seal_error, seal_to_body,
         sole_addressee, validate_advertise,
     };
@@ -85,6 +85,8 @@ pub(crate) use habilis_network_protocol::{invite, resolver};
 
 pub(crate) use habilis_network_protocol::reassembly;
 
+#[cfg(test)]
+mod row;
 pub(crate) mod transport;
 
 /// Shared unit-test fixtures. `#[cfg(test)]` so it costs a normal build
@@ -99,8 +101,9 @@ pub(crate) mod testing;
 pub mod util {
     // Listed rather than a glob, for the reason given on [`protocol`].
     pub use habilis_network_util::{
-        bounded_fifo_set, bounded_queue, clock, consts, cooldown, jitter, log_config as logs,
-        mesh_prefix, moment, process_usage, resident_memory, table, tuning, unix_secs, version,
+        bounded_fifo_set, bounded_queue, clock, consts, cooldown, jitter, js_number,
+        log_config as logs, mesh_prefix, moment, process_usage, resident_memory, table, tuning,
+        unix_secs, version,
     };
     // The runtime-directory helpers are `host`-gated in the leaf crate: they
     // are filesystem and uid work a browser has no equivalent of. The glob

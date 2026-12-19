@@ -1,0 +1,1 @@
+{"topic":"https://example.org/room","nick":"bob","name":"chat","lookup":["mdns","dht","relay"],"transport":["udp","webrtc","multihop","relay"],"relayUrls":["https://relay.example.org"],"maxConnections":24}

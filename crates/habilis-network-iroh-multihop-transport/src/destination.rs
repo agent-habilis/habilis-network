@@ -39,8 +39,6 @@ impl Destination {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-
     use iroh::endpoint::transports::Addr;
     use iroh::{EndpointId, SecretKey};
 
@@ -63,21 +61,6 @@ mod tests {
             decoded,
             Some(destination),
             "the destination survives the address"
-        );
-    }
-
-    /// The address holds the 32 bytes of the application id: a golden form, so a change of it is a named decision.
-    #[test]
-    fn a_destination_encodes_to_fixed_bytes() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let mut data = String::new();
-        for byte in Destination::new(app(1)).encode().data() {
-            write!(data, "{byte:02x}").expect("writing to a String cannot fail");
-        }
-
-        assert_eq!(
-            data, "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "the address is the application id"
         );
     }
 

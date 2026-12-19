@@ -75,3 +75,23 @@ impl Error for InviteError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::InviteError;
+    use std::error::Error;
+
+    /// An error with a failing step names its cause through `source`, and one that only refuses names none.
+    #[test]
+    fn an_invite_error_names_its_cause_when_it_has_one() {
+        let caused = InviteError::Source {
+            step: "invalid mesh hash utf-8",
+            source: "bad byte".into(),
+        };
+        let cause = caused.source().expect("a cause");
+        assert_eq!(cause.to_string(), "bad byte", "the cause of the step");
+
+        let refused = InviteError::Refused("expired");
+        assert!(refused.source().is_none(), "no cause to name");
+    }
+}

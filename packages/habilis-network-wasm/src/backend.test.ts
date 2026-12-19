@@ -166,6 +166,39 @@ describe('openWasm', () => {
     await opened.backend.close()
   })
 
+  test('an engine field above 2^53 - 1 is a failure, the app document in the frame is not, and the loops go on', async () => {
+    const wasm = fake()
+    const failures: string[] = []
+    const msgs: BackendMsg[] = []
+    const extras: MeshEvent[] = []
+    const states: string[] = []
+    const opened = await openWasm(wasm.module, '{}')({
+      msg: (msg) => msgs.push(msg),
+      roster: () => {},
+      state: (json) => states.push(json),
+      presence: () => {},
+      failed: (message) => failures.push(message),
+      closed: () => {},
+      event: (event) => extras.push(event),
+    })
+
+    wasm.events.put(`{"kind":"quiet","nick":"bob","key":"${KEY}","last_seen_secs_ago":9007199254740992}`)
+    wasm.msgs.put(`{"nick":"bob","key":"${KEY}","directed":false,"text":"x","n":18446744073709551615}`)
+    wasm.events.put(
+      `{"kind":"state_changed","channel":"state","author":"bob","is_self":false,"document":{"${KEY}":{"nanos":1766000000000000000,"big":1e300}}}`,
+    )
+    wasm.events.put(JSON.stringify({ kind: 'quiet', nick: 'bob', key: KEY, last_seen_secs_ago: 9007199254740991 }))
+    wasm.msgs.put(JSON.stringify({ nick: 'bob', key: KEY, directed: false, text: 'ok' }))
+    await settle()
+
+    expect(failures.length).toBe(2)
+    expect(failures[0]).toContain('last_seen_secs_ago')
+    expect(states).toEqual([`{"${KEY}":{"nanos":1766000000000000000,"big":1e+300}}`])
+    expect(msgs).toEqual([{ from: 'bob', key: KEY, text: 'ok', directed: false }])
+    expect(extras).toEqual([{ kind: 'quiet', nick: 'bob', key: KEY }])
+    await opened.backend.close()
+  })
+
   test('a drained event queue closes the mesh; close() itself does not', async () => {
     const wasm = fake()
     const closes: string[] = []

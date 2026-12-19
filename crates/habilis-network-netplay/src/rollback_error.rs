@@ -1,5 +1,7 @@
 //! What can go wrong.
 
+use habilis_network::protocol::js_number::JsUint;
+
 use crate::frame::Frame;
 use crate::player_handle::PlayerHandle;
 
@@ -67,9 +69,9 @@ pub enum RollbackError {
         /// The frame that disagreed.
         frame: Frame,
         /// What we computed.
-        local: u128,
+        local: JsUint,
         /// What the peer computed.
-        remote: u128,
+        remote: JsUint,
     },
 }
 
@@ -98,8 +100,10 @@ impl fmt::Display for RollbackError {
                 remote,
             } => write!(
                 formatter,
-                "desync at frame {frame}: local checksum {local:#x} != remote {remote:#x}; \
-                 the simulation is not deterministic (see the Config determinism contract)"
+                "desync at frame {frame}: local checksum {:#x} != remote {:#x}; \
+                 the simulation is not deterministic (see the Config determinism contract)",
+                local.get(),
+                remote.get()
             ),
         }
     }

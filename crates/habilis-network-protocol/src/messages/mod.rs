@@ -88,3 +88,5 @@ pub(super) fn empty_body() -> MessageBody {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(test)]
+mod wire_vectors;

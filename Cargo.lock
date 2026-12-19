@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -651,17 +651,6 @@ checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "console"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fe5f465a4f6fee88fad41b85d990f84c835335e85b5d9e6e63e0d06d28cba7c"
-dependencies = [
- "encode_unicode",
- "libc",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1231,12 +1220,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
-name = "encode_unicode"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
-
-[[package]]
 name = "enum-assoc"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1556,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1600,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-bench-wasm"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "console_error_panic_hook",
  "habilis-network-iroh-webrtc-transport",
@@ -1612,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-chunks"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "habilis-network-test-tracing",
@@ -1626,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-doc"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "bs58",
  "habilis-network-chunks",
@@ -1640,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-ffi"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1653,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-multihop-transport"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1670,13 +1653,14 @@ dependencies = [
  "noq-udp",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "habilis-network-test-tracing",
  "iroh",
@@ -1685,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1717,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "habilis-network-protocol",
  "habilis-network-test-tracing",
@@ -1728,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-netplay"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -1743,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1755,7 +1739,6 @@ dependencies = [
  "getrandom 0.4.3",
  "habilis-network-test-tracing",
  "habilis-network-util",
- "insta",
  "iroh-base",
  "proptest",
  "rand 0.9.4",
@@ -1770,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-stream"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "habilis-network",
@@ -1785,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-stream-cli"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1800,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1811,11 +1794,13 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "habilis-network-test-tracing",
  "libc",
  "rustix",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "vergen-gitcl",
@@ -1824,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-wasm"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "console_error_panic_hook",
  "habilis-network",
@@ -2245,18 +2230,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "generic-array",
-]
-
-[[package]]
-name = "insta"
-version = "1.48.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86f0f8fee8c926415c58d6ae43a08523a26faccb2323f5e6b644fe7dd4ef6b82"
-dependencies = [
- "console",
- "once_cell",
- "similar",
- "tempfile",
 ]
 
 [[package]]
@@ -4344,12 +4317,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simple-dns"

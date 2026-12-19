@@ -227,33 +227,41 @@ fn forward(mut input: impl io::Read, tx: &mpsc::Sender<io::Result<Vec<u8>>>) {
     }
 }
 
-fn report_ready(args: &Args, hash: &StreamHash) {
-    let hash = hash.encode();
-    let url = args.page_url(&hash);
+/// The lines that say a stream is ready for a reader, as the person or the tool that runs this reads them: one line of JSON under `--robot`
+/// (the kind, the hash, and the page URL or null), and else the hash, how to open it and a waiting line.
+fn ready_lines(args: &Args, hash: &str) -> Vec<String> {
+    let url = args.page_url(hash);
     if args.robot {
-        say(format_args!(
-            "{}",
-            serde_json::json!({ "kind": "ready", "hash": hash, "url": url })
-        ));
-        return;
+        return vec![serde_json::json!({ "kind": "ready", "hash": hash, "url": url }).to_string()];
     }
-    say(format_args!("hash {hash}"));
-    match url {
-        Some(url) => say(format_args!("open {url}")),
-        None => say(format_args!("read it with: habilis-network-stream {hash}")),
+    let how = match url {
+        Some(url) => format!("open {url}"),
+        None => format!("read it with: habilis-network-stream {hash}"),
+    };
+    vec![
+        format!("hash {hash}"),
+        how,
+        "* waiting for a reader".to_owned(),
+    ]
+}
+
+/// The line that says something happened to the stream: one line of JSON under `--robot`, and else the text after a star.
+fn note_line(args: &Args, text: &str) -> String {
+    if args.robot {
+        serde_json::json!({ "kind": "note", "text": text }).to_string()
+    } else {
+        format!("* {text}")
     }
-    say(format_args!("* waiting for a reader"));
+}
+
+fn report_ready(args: &Args, hash: &StreamHash) {
+    for line in ready_lines(args, &hash.encode()) {
+        say(format_args!("{line}"));
+    }
 }
 
 fn note(args: &Args, text: &str) {
-    if args.robot {
-        say(format_args!(
-            "{}",
-            serde_json::json!({ "kind": "note", "text": text })
-        ));
-    } else {
-        say(format_args!("* {text}"));
-    }
+    say(format_args!("{}", note_line(args, text)));
 }
 
 /// One line to stderr. Best effort: once the terminal is gone the write
@@ -262,6 +270,9 @@ fn note(args: &Args, text: &str) {
 fn say(line: fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr(), "{line}");
 }
+
+#[cfg(test)]
+mod wire_vectors;
 
 #[cfg(test)]
 mod tests {
