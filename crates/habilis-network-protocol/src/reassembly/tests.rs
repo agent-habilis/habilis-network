@@ -4,12 +4,14 @@ use habilis_network_util::clock::Instant;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use super::{ReassemblyStore, ShardIngest};
+use super::{
+    ReassemblyStore, ShardIngest, escaped_char_len, probe_shard, shard_body_budget, split_body,
+};
 use crate::messages::Verified;
 use crate::{AppFrameParams, AuthorKey, MeshId, Message, MessageBody, Nickname, Shard, ShardGroup};
 use habilis_network_util::consts::{
-    MAX_SHARD_TOTAL, REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE,
-    REASSEMBLY_TOTAL_BUDGET_BYTES,
+    MAX_MESSAGE_SIZE, MAX_SHARD_TOTAL, REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES,
+    REASSEMBLY_STALE, REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
 
 use crate::messages;
@@ -1131,4 +1133,163 @@ fn a_total_outside_the_bounds_is_dropped_at_ingest() {
             "a total of {total} was buffered: {outcome:?}"
         );
     }
+}
+
+#[test]
+fn escaped_len_counts_json_escapes() {
+    assert_eq!(
+        escaped_char_len('a'),
+        1,
+        "a plain ascii char counts one byte"
+    );
+    assert_eq!(
+        escaped_char_len('"'),
+        2,
+        "a quote counts as two escape bytes"
+    );
+    assert_eq!(
+        escaped_char_len('\\'),
+        2,
+        "a backslash counts as two escape bytes"
+    );
+    assert_eq!(
+        escaped_char_len('\n'),
+        2,
+        "a newline counts as two escape bytes"
+    );
+    assert_eq!(
+        escaped_char_len('世'),
+        3,
+        "kept as 3-byte UTF-8, not \\u-escaped"
+    );
+}
+
+#[test]
+fn chunks_concatenate_back_and_respect_budget() {
+    let body = "0123456789".repeat(6); // 60 ASCII bytes
+    let chunks = split_body(&body, 16).expect("60 bytes at budget 16 fits in MAX shards");
+    assert!(chunks.len() > 1, "the body must actually split");
+    assert!(
+        chunks.len() <= MAX_SHARD_TOTAL as usize,
+        "the shard count stays within the protocol maximum"
+    );
+    assert_eq!(chunks.concat(), body, "chunks reassemble to the original");
+    for chunk in &chunks {
+        let escaped: usize = chunk.chars().map(escaped_char_len).sum();
+        assert!(escaped <= 16, "each chunk's escaped length fits the budget");
+    }
+}
+
+#[test]
+fn splits_multibyte_on_char_boundaries() {
+    let body = "héllo🌍".repeat(8); // 2-byte é and 4-byte emoji
+    let chunks = split_body(&body, 8).expect("fits in MAX shards");
+    assert_eq!(chunks.concat(), body, "no char is split mid-codepoint");
+    assert!(
+        chunks.iter().all(|chunk| !chunk.is_empty()),
+        "no shard is empty"
+    );
+}
+
+#[test]
+fn refuses_a_body_needing_too_many_parts() {
+    // One byte per shard would need one shard per byte; a body one byte past
+    // `MAX_SHARD_TOTAL` therefore needs more than the cap and is refused.
+    let body = "x".repeat(MAX_SHARD_TOTAL as usize + 1);
+    assert!(
+        split_body(&body, 1).is_none(),
+        "a body that needs more shards than the cap is refused"
+    );
+}
+
+#[test]
+fn a_zero_budget_is_refused() {
+    assert!(
+        split_body("a", 0).is_none(),
+        "no shard holds a byte when the budget is zero"
+    );
+}
+
+#[test]
+fn a_full_shard_at_the_budget_stays_under_the_wire_cap() {
+    let empty = shard_msg("", "a", probe_shard(&group_a()));
+    let budget = shard_body_budget(MAX_MESSAGE_SIZE, empty.wire_len());
+    assert!(
+        budget > 0 && budget < MAX_MESSAGE_SIZE,
+        "the budget is a part of the cap: {budget}"
+    );
+    let full = shard_msg(&"x".repeat(budget), "a", probe_shard(&group_a()));
+    assert!(
+        full.wire_len() <= MAX_MESSAGE_SIZE,
+        "a full shard is {} bytes",
+        full.wire_len()
+    );
+}
+
+/// The shard frames of `body` as the sender builds them: split at `budget`, one frame per chunk.
+fn shards_of(body: &str, budget: usize) -> Vec<Verified> {
+    let chunks = split_body(body, budget).expect("the body fits the shard cap");
+    let total = u32::try_from(chunks.len()).expect("the chunk count is bounded by MAX_SHARD_TOTAL");
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let index = u32::try_from(index).expect("the index is under the total");
+            shard_msg(chunk, "a", Shard::new(group_a(), total).index(index))
+        })
+        .collect()
+}
+
+/// Ingest `frames` last to first, as a lossy network can reorder them, and return the logical body.
+fn reassembled(frames: &[Verified]) -> String {
+    let mut store = ReassemblyStore::default();
+    let now = Instant::now();
+    let mut done = None;
+    for frame in frames.iter().rev() {
+        if let ShardIngest::Complete(logical) = ingest(&mut store, frame, now) {
+            done = Some(logical.body.as_str().to_owned());
+        }
+    }
+    done.expect("the last shard completes the group")
+}
+
+#[test]
+fn a_split_body_reassembles_through_the_real_store_at_every_budget() {
+    // 1-, 2-, 3- and 4-byte chars and the escaped ones, so a shard edge falls on every kind.
+    let body = "a é 世 🌍 \" \\ \n".repeat(30);
+    for budget in 4..=64 {
+        for chunk in split_body(&body, budget).expect("the body fits the shard cap") {
+            let escaped: usize = chunk.chars().map(escaped_char_len).sum();
+            assert!(
+                escaped <= budget,
+                "a chunk of {escaped} escaped bytes is over budget {budget}"
+            );
+        }
+        let frames = shards_of(&body, budget);
+        assert!(frames.len() > 1, "budget {budget} splits the body");
+        assert_eq!(
+            reassembled(&frames),
+            body,
+            "the store joins the shards at budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn a_body_over_one_frame_splits_into_frames_that_each_fit_and_reassembles() {
+    let body = "é0123456789 \"quoted\" 世界 🌍\n".repeat(400); // about 12 KB
+    let empty = shard_msg("", "a", probe_shard(&group_a()));
+    let frames = shards_of(&body, shard_body_budget(MAX_MESSAGE_SIZE, empty.wire_len()));
+    for frame in &frames {
+        assert!(
+            frame.wire_len() <= MAX_MESSAGE_SIZE,
+            "a shard of {} bytes is over the wire cap",
+            frame.wire_len()
+        );
+    }
+    assert_eq!(
+        reassembled(&frames),
+        body,
+        "the real store gives back the body"
+    );
 }

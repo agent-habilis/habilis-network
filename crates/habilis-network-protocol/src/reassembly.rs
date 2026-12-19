@@ -13,7 +13,9 @@ mod shard_cache;
 pub use shard_cache::ShardCache;
 mod shard_ingest;
 mod slot_map;
+mod split;
 pub use shard_ingest::ShardIngest;
+pub use split::{escaped_char_len, probe_shard, shard_body_budget, split_body};
 
 #[cfg(test)]
 mod tests;
