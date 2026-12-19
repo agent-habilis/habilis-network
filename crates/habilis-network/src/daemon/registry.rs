@@ -15,8 +15,9 @@ mod daemon_state;
 mod free_guard;
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{io, thread};
 
 pub use daemon_record::DaemonRecord;
 pub use daemon_state::DaemonState;
@@ -177,8 +178,14 @@ pub fn wait_daemon_lock(lock_path: &Path) -> io::Result<FreeGuard> {
 /// cleaner of old temp files deletes it, and lets go of the old file: the lock of a file that the path no longer names
 /// is no end of the daemon, so the wait goes on with the file at the path.
 ///
+/// A path that names no file ends the wait only when the record in the held file names no live process. The end of
+/// a run cuts its record, and the record of a daemon that died names a process that is gone. A record that names a
+/// live process is a run that let go of this file for a new one, and a cleaner deleted the new one too: the run makes
+/// its file again at the path, or ends. An in-process run that ends while its file is not at the path leaves the
+/// record of the old file, and the wait then goes on until the process ends, so the caller's time limit ends it.
+///
 /// # Errors
-/// As [`wait_daemon_lock`].
+/// As [`wait_daemon_lock`], and a record that cannot be read.
 pub(crate) fn wait_on_opened(file: File, lock_path: &Path) -> io::Result<FreeGuard> {
     use std::os::unix::fs::MetadataExt as _;
     let mut file = file;
@@ -190,11 +197,20 @@ pub(crate) fn wait_on_opened(file: File, lock_path: &Path) -> io::Result<FreeGua
                 drop(file.unlock());
                 file = open_existing(lock_path)?;
             }
-            // A path with no file: the daemon ended, and a cleaner deleted the file after its end.
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Err(_) if names_live_process(&file)? => thread::sleep(MISSING_PATH_POLL),
             Ok(_) | Err(_) => return Ok(FreeGuard::new(file)),
         }
     }
+}
+
+/// How long a wait sleeps before it looks at a path that named no file again.
+const MISSING_PATH_POLL: Duration = Duration::from_millis(20);
+
+/// Whether the record in the lock file `file` names a live process.
+fn names_live_process(file: &File) -> io::Result<bool> {
+    let record: Option<DaemonRecord> = record_in(file)?;
+    Ok(record.is_some_and(|line| matches!(line.state(), DaemonState::Live)))
 }
 
 /// The lock file as it is, read only: a missing file is no member, and none is made.
@@ -619,5 +635,59 @@ mod tests {
             "the wait returned while the lock was held: {while_held:?}"
         );
         assert_eq!(after, Ok(true), "the wait returns when the holder is gone");
+    }
+
+    /// The record of a daemon that the live process `pid` stands for.
+    fn record_of(pid: u32) -> DaemonRecord {
+        use crate::util::process as system;
+        use crate::util::process_start::ProcessStart;
+        let ProcessStart::Live(start) = system::start_of(pid) else {
+            panic!("the start of pid {pid} could not be read");
+        };
+        let sample = a_record();
+        DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            sample.mesh,
+            sample.nickname,
+            sample.state_file,
+        )
+    }
+
+    // A run let go of its old lock file when it took a new one, and a cleaner then deleted the new file at the path.
+    // A wait that holds the old file reads the record of the run in it: while that process lives, the run can hold
+    // the new file, so the wait does not confirm the end of the daemon.
+    #[test]
+    fn a_wait_with_no_file_at_the_path_goes_on_while_the_process_of_the_record_lives() {
+        let base = TempDir::new("wait-let-go");
+        let lock = base.path().join("let-go.lock");
+        let mut daemon = process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("a process that stands for the run");
+        let line = record_of(daemon.id()).to_line().expect("a record line");
+        fs::write(&lock, line).expect("the old lock file holds the record of the run");
+        let file = super::open_existing(&lock).expect("the wait opens the old lock file");
+        fs::remove_file(&lock).expect("the cleaner deletes the file at the path");
+        let (done_tx, done_rx) = mpsc::channel();
+        let wait_path = lock.clone();
+        let waiter = thread::spawn(move || {
+            let _ = done_tx.send(super::wait_on_opened(file, &wait_path).is_ok());
+        });
+        let while_live = done_rx.recv_timeout(Duration::from_millis(300));
+        drop(daemon.kill());
+        drop(daemon.wait());
+        let after = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(waiter.join());
+
+        assert!(
+            while_live.is_err(),
+            "the wait confirmed the end of the daemon while the process of its record runs: {while_live:?}"
+        );
+        assert_eq!(
+            after,
+            Ok(true),
+            "the wait did not end once the process of the record was gone"
+        );
     }
 }
