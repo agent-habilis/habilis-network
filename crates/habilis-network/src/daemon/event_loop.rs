@@ -351,16 +351,43 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     Ok((ipc_rx, owned))
 }
 
+/// [`control_socket`] for the run, which ends at once when the socket cannot bind, before the node joins the gossip:
+/// a node with no control socket never serves. The endpoints and the probes of setup close first, as a refused start
+/// does, so that nothing is dropped without a close.
+#[cfg(feature = "host")]
+async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
+    disabled: bool,
+    runtime_base: Option<&path::Path>,
+    mesh: &MeshSpec,
+    owned: &OwnedEndpoints,
+    // The IPC task keeps a handle to the sink after this call returns.
+    sink: &Arc<dyn NodeSink>,
+    rendezvous: &mut RendezvousConfig,
+) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
+    match control_socket(disabled, runtime_base, &mesh.mesh, &mesh.author, sink) {
+        Ok(socket) => Ok(socket),
+        Err(error) => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            Err(error)
+        }
+    }
+}
+
 /// A browser binds no control socket. The loop keeps its IPC `select!` arm — `IpcMessage` is
 /// portable — and the arm simply never fires.
 #[cfg(not(feature = "host"))]
-fn control_socket<Ipc>(
+#[expect(
+    clippy::unused_async,
+    reason = "the same signature as the version for a target with a socket, so the caller is one call"
+)]
+async fn open_run_control_socket<Ipc>(
     _disabled: bool,
     _runtime_base: Option<&path::Path>,
-    _mesh_id: &MeshId,
-    _author: &Nickname,
+    _mesh: &MeshSpec,
+    _owned: &OwnedEndpoints,
     // Same shape as the host variant, which shares this sink with the IPC task.
     _sink: &Arc<dyn NodeSink>,
+    _rendezvous: &mut RendezvousConfig,
 ) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
     Ok((None, OwnedFiles::default()))
 }
@@ -515,27 +542,6 @@ async fn open_run_chunks(
 ) -> Result<MeshChunks> {
     match open_chunks(runtime.runtime_base.as_deref(), &mesh.mesh, &mesh.author) {
         Ok(chunks) => Ok(chunks),
-        Err(error) => {
-            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
-            Err(error)
-        }
-    }
-}
-
-/// [`control_socket`] for the run, which ends at once when the socket cannot bind: it closes the endpoints and the
-/// probes of setup first, as a refused start does, so that nothing is dropped without a close. It runs before the
-/// node joins the gossip, so that a node with no control socket never serves.
-async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
-    disabled: bool,
-    runtime_base: Option<&path::Path>,
-    mesh: &MeshSpec,
-    owned: &OwnedEndpoints,
-    // The IPC task keeps a handle to the sink after this call returns.
-    sink: &Arc<dyn NodeSink>,
-    rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
-    match control_socket(disabled, runtime_base, &mesh.mesh, &mesh.author, sink) {
-        Ok(socket) => Ok(socket),
         Err(error) => {
             tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
             Err(error)
