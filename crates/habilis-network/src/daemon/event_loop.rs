@@ -175,6 +175,7 @@ async fn run_checked<Driver: NodeDriver>(
     else {
         return Ok(());
     };
+    let _run_guard = entry.run_guard;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, entry.claim.named);
     #[cfg(not(feature = "host"))]
@@ -195,9 +196,7 @@ async fn run_checked<Driver: NodeDriver>(
         chunks,
     );
     #[cfg(feature = "host")]
-    {
-        state.keep_fresh = entry.claim.kept;
-    }
+    state.keep_fresh = entry.claim.kept;
     let (ipc_rx, owned_files) = open_run_control_socket(
         entry.ipc_disabled,
         &runtime,
