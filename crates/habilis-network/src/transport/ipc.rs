@@ -1,7 +1,7 @@
 mod addressed;
 pub use addressed::Addressed;
 mod client;
-pub use client::{active_socket_paths, send, send_to_path};
+pub use client::{active_socket_paths, daemon_answers, send, send_to_path};
 mod ipc_error;
 pub use ipc_error::IpcError;
 mod json_reply;
@@ -26,7 +26,7 @@ mod tests {
     use crate::util;
     use crate::util::tuning;
     use std::time::Duration;
-    use std::{path, process, sync};
+    use std::{fs, path, process, sync};
     use tokio::time;
     /// A minimal mesh-addressed command standing in for the app's real
     /// `IpcCommand` (which lives app-side): exercises the engine's generic
@@ -107,6 +107,22 @@ mod tests {
     /// collide with (or be found by) a daemon running under a product's base.
     fn test_base() -> path::PathBuf {
         util::runtime_base("habilis-network-ipc-test")
+    }
+
+    /// The mesh folder of a test under the shared base, removed with its socket when the test ends, also when an
+    /// assert fails. The mesh id of each test holds its name and the pid, so no other test uses the folder.
+    struct MeshFolder(path::PathBuf);
+
+    impl MeshFolder {
+        fn of(mesh: &MeshId) -> Self {
+            Self(util::mesh_runtime_dir(&test_base(), mesh.as_str()))
+        }
+    }
+
+    impl Drop for MeshFolder {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
     }
 
     #[test]
@@ -228,12 +244,35 @@ mod tests {
         }
     }
 
+    // A cleaner deleted the lock file of a live daemon, and a twin bound its own socket at the same path. The end of
+    // the first daemon drops its listener: the socket of the twin must stay.
+    #[test]
+    fn a_dropped_listener_leaves_the_socket_that_a_twin_bound_at_its_path() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
+            let mesh = MeshId::from(format!("ipctwin{pid_b58}").as_str());
+            let nickname = Nickname::from("twin-nick");
+            let _folder = MeshFolder::of(&mesh);
+            let first = listener::bind(&test_base(), &mesh, &nickname).expect("the first socket");
+            let twin = listener::bind(&test_base(), &mesh, &nickname).expect("the twin socket");
+            drop(first);
+
+            let answers = client::daemon_answers(&test_base(), &mesh, &nickname).await;
+            drop(twin);
+            assert!(
+                answers,
+                "the drop of the first listener removed the socket of the twin"
+            );
+        });
+    }
+
     #[test]
     fn ipc_listen_and_send_msg() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // Base58-encode the pid so the mesh id passes strict charset validation.
             let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
             let mesh = MeshId::from(format!("ipctest{pid_b58}").as_str());
+            let _folder = MeshFolder::of(&mesh);
             let nickname = Nickname::from("test-nick");
 
             let (tx, rx): (
@@ -317,6 +356,7 @@ mod tests {
 
             let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
             let mesh = MeshId::from(format!("ipcquiet{pid_b58}").as_str());
+            let _folder = MeshFolder::of(&mesh);
             let nickname = Nickname::from("idle-nick");
             let (tx, rx): (
                 mpsc::Sender<IpcMessage<TestCommand>>,
