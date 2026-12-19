@@ -21,3 +21,11 @@ The lock refuses that start.
 A start waits up to 30 s for the locks folder of the runtime base, which
 another start or the end of a run holds for a few file steps. Past that
 wait, `setup_mesh` gives `Err(SetupError::LocksFolderHeld { folder, waited })`.
+
+The end of a daemon waits up to `tuning::LOCKS_FOLDER_END_WAIT` (2 s) for
+the locks folder, and leaves its files past it. `tuning::NODE_LEAVE` counts
+that wait, so it grows from 22.5 s to 24.5 s.
+
+`runtime::wait_daemon_lock` follows the lock path: a run that makes its
+lock file again after a cleaner of old temp files deleted it lets go of
+the old file, and the wait goes on with the file at the path.
