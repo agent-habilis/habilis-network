@@ -15,6 +15,9 @@ use super::registry::DaemonRecord;
 pub(crate) struct DaemonLock {
     // The lock belongs to the open file, so the file is held until the drop unlocks it.
     file: File,
+    /// The lock files that a cleaner deleted, which the restore replaced. Their locks stay until the daemon ends: a
+    /// leave that opened one of them before the delete waits on its lock for the end of the daemon.
+    replaced: Vec<File>,
     claim: DaemonClaim,
 }
 
@@ -33,7 +36,11 @@ pub(crate) struct DaemonClaim {
 impl DaemonLock {
     /// Wrap the lock file, which holds the lock already, with the claim that took it.
     pub(crate) fn new(file: File, claim: DaemonClaim) -> Self {
-        Self { file, claim }
+        Self {
+            file,
+            replaced: Vec::new(),
+            claim,
+        }
     }
 
     /// The claim that took the lock.
@@ -41,11 +48,12 @@ impl DaemonLock {
         &self.claim
     }
 
-    /// Hold the lock of `file` in place of the lock of the old file. The old file is unlocked, so a copy of its
-    /// descriptor in a child does not keep a lock on a file that no path names.
+    /// Hold the lock of `file` as the lock file. The old file keeps its lock until the drop: a leave that opened it
+    /// before a cleaner deleted it waits on that lock, and the daemon has not ended. A cleaner deletes a file that is
+    /// 3 days old, and the refresh keeps the lock file new, so few files collect here.
     pub(crate) fn replace_file(&mut self, file: File) {
         let old = mem::replace(&mut self.file, file);
-        drop(old.unlock());
+        self.replaced.push(old);
     }
 
     /// The lock file, to write the record of the daemon under the lock, or for a copy of its descriptor in a test.
@@ -62,5 +70,8 @@ impl Drop for DaemonLock {
         // An unlock that fails leaves nothing to undo: closing the file, right after, still ends the lock unless a
         // copy of the descriptor lives, and nobody can act on the error here.
         drop(self.file.unlock());
+        for old in &self.replaced {
+            drop(old.unlock());
+        }
     }
 }

@@ -776,6 +776,41 @@ mod tests {
         );
     }
 
+    // A leave opened the lock file and waits on its lock for the daemon to end. A cleaner deletes the path, and the
+    // refresh takes the lock again on a new file: the daemon still runs, so the wait goes on.
+    #[test]
+    fn a_wait_for_the_end_of_the_daemon_does_not_end_when_the_refresh_makes_the_lock_file_again() {
+        use std::sync::mpsc;
+        use std::thread;
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("lock-wait");
+        let state = dir.path().join("nick.state.json");
+        let (lock, path) = daemon_lock_of(dir.path(), &state);
+        let mut fresh = KeepFresh::new(Some(lock), None, None, None);
+        let (ended_tx, ended_rx) = mpsc::channel();
+        let wait_path = path.clone();
+        let waiter = thread::spawn(move || {
+            let guard = registry::wait_daemon_lock(&wait_path);
+            ended_tx.send(()).expect("the test waits for the end");
+            drop(guard);
+        });
+        // The waiter opens the file before the cleaner deletes it.
+        thread::sleep(Duration::from_millis(200));
+        fs::remove_file(&path).expect("the cleaner deletes the lock file");
+
+        fresh.refresh(SystemTime::now());
+
+        let ended_early = ended_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        drop(fresh);
+        let ended_at_drop = ended_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        waiter.join().expect("the waiter ends");
+        assert!(
+            !ended_early,
+            "the wait ended while the daemon still ran: the restore unlocked the old lock file"
+        );
+        assert!(ended_at_drop, "the wait did not end when the daemon ended");
+    }
+
     #[test]
     fn a_refresh_takes_a_lock_file_that_a_refused_start_left_at_the_path() {
         let _guard = ::habilis_network_test_tracing::init();
