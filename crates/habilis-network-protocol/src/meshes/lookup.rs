@@ -1221,7 +1221,9 @@ mod lookup_tests {
     fn a_relay_url_at_the_wire_ceiling_is_read_and_one_byte_more_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
         let prefix = "https://a.example/";
-        let at = format!("{prefix}{}", "p".repeat(512 - prefix.len()));
+        // The url ends in "/": a relay URL gets a trailing "/" when it is parsed, so the
+        // url of 512 bytes is the one that is already in that form.
+        let at = format!("{prefix}{}/", "p".repeat(511 - prefix.len()));
         let over = format!("{at}p");
         assert_eq!(at.len(), 512, "the url at the ceiling");
 
