@@ -29,6 +29,7 @@ use super::key_lock::KeyLock;
 #[cfg(all(unix, feature = "host"))]
 use super::locks_folder::{LOCKS_FOLDER_CAP, LocksFolder};
 use super::setup_error::SetupError;
+use super::shutdown::OwnedEndpoints;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
 use tokio::sync::{mpsc, oneshot};
@@ -1953,28 +1954,46 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     // Read out of `build` before anything below moves what it borrows
     // (`author`, `sink`, `rung_tx`).
 
+    // A step below that fails ends the setup: it closes the endpoint and waits for the probes of the busy rungs, as
+    // the end of a run does, so no endpoint drops unclosed.
+    let assembled_endpoints = || OwnedEndpoints {
+        router: router.clone(),
+        owner: endpoint_owner,
+        #[cfg(feature = "multihop")]
+        multihop: multihop_handle.clone(),
+    };
     #[cfg(feature = "host")]
     let daemon_lock: Option<DaemonLock> = match known_lock {
         Some(lock) => Some(lock),
-        None => {
-            hold_daemon_lock_off_the_runtime(
-                runtime_base.clone(),
-                mesh_id.clone(),
-                author.clone(),
-                state_file.clone(),
-            )
-            .await?
-        }
+        None => match hold_daemon_lock_off_the_runtime(
+            runtime_base.clone(),
+            mesh_id.clone(),
+            author.clone(),
+            state_file.clone(),
+        )
+        .await
+        {
+            Ok(lock) => lock,
+            Err(error) => {
+                return Err(close_assembled(assembled_endpoints(), prober_closes, error).await);
+            }
+        },
     };
     tracing::info!(target: "habilis_network::lifecycle", phase = "run_keys", "startup phase started");
-    let keys = run_keys_for(
+    let keys = match run_keys_for(
         state_file.as_deref(),
         runtime_base.as_deref(),
         keys_in_default_state,
         (&mesh_id, &author),
         key_lock,
     )
-    .await?;
+    .await
+    {
+        Ok(keys) => keys,
+        Err(error) => {
+            return Err(close_assembled(assembled_endpoints(), prober_closes, error).await);
+        }
+    };
     tracing::info!(target: "habilis_network::lifecycle", phase = "run_keys", "startup phase completed");
     Ok(EventLoopConfig {
         mesh: MeshSpec {
@@ -2036,6 +2055,19 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             daemon_lock,
         },
     })
+}
+
+/// Closes what assemble made for a setup that fails after it, and gives the error of the setup back.
+async fn close_assembled(
+    owned: OwnedEndpoints,
+    prober_closes: Vec<oneshot::Receiver<()>>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    tokio::join!(
+        owned.close(),
+        super::cohost_arm::wait_for_prober_closes(prober_closes)
+    );
+    error
 }
 
 async fn assemble(
@@ -5283,6 +5315,44 @@ mod tests {
             );
             assert!(!key_made, "a refused start made a member key");
             assert!(!run_made, "a refused start made a run counter");
+        });
+    }
+
+    // A new mesh takes its daemon lock after assemble, once it has the id. A lock that fails there ends the setup,
+    // and the setup closes the endpoint and the probes that assemble made: an endpoint that drops with no close makes
+    // iroh log an ERROR, which fails the test.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_that_fails_after_assemble_closes_its_endpoint() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::{MeshConfig, MeshName};
+            let (base, _mesh, _id, author) = held_lock_start("lock-after-assemble");
+            // A file where the locks folder goes: the lock of the new mesh cannot be taken.
+            fs::write(base.path().join("locks"), b"not a folder")
+                .expect("a file at the locks path");
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base);
+            let kind = super::SetupKind::Create {
+                name: MeshName::try_new("chat").expect("a name"),
+                config: MeshConfig::resolve(&[], None, &[]).expect("a loopback config"),
+                advertise: None,
+                password: None,
+                invite_only: false,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let failed = matches!(started, Ok(Err(_)));
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert!(
+                failed,
+                "a setup whose daemon lock cannot be taken did not fail"
+            );
         });
     }
 
