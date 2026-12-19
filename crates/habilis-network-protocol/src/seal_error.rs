@@ -459,9 +459,6 @@ mod tests {
         let opened = open_symmetric(&SymmetricKey::from(key), &blob).expect("open");
         assert_eq!(opened, text);
     }
-    use crate::crypto::SymmetricKey;
-    use std::error::Error;
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     /// An error with a failing step names its cause through `source`, and one without a cause names none.
     #[test]

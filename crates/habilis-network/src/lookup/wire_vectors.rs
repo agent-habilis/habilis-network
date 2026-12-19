@@ -1,6 +1,6 @@
 //! The wire vectors of the lookups: the fixtures are in `wire-vectors/` of the crate.
 
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::TopicId;
 
 use crate::lookup::lan;
 use crate::row::{Row, check_text_rows};
