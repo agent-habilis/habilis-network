@@ -77,31 +77,18 @@ fn ensure_folder(path: &Path) -> io::Result<()> {
     habilis_network_util::ensure_parent_private(base.as_deref(), path)
 }
 
-/// If `path` no longer names the open file (a cleaner deleted it, or another file took the path), open the log at
-/// `path` again, so that the next lines are on disk. A file that took the path keeps its bytes, the lines go after
-/// them, and they count toward the rotation. If the open fails (a link took the path, for example), keep the old
-/// handle and check again later.
+/// If `path` names no file (a cleaner deleted the log), make the log again at `path`, so that the next lines are on
+/// disk. Only a path that names no file gets a new log: a file, a FIFO or a link that another put at the path is not
+/// the log of this member, so the sink keeps its old handle, writes nothing into that file, and checks again later.
 fn reopen_if_moved(file: &mut fs::File, path: &Path, written: &mut u64) {
-    if names_file(path, file) {
+    if fs::symlink_metadata(path).is_ok() {
         return;
     }
-    let Ok(opened) = ensure_folder(path).and_then(|()| open_appended(path)) else {
+    let Ok(made) = ensure_folder(path).and_then(|()| open_new(path)) else {
         return;
     };
-    let Ok(meta) = opened.metadata() else {
-        return;
-    };
-    *file = opened;
-    *written = meta.len();
-}
-
-fn names_file(path: &Path, file: &fs::File) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    match (fs::metadata(path), file.metadata()) {
-        (Ok(at_path), Ok(open)) => at_path.dev() == open.dev() && at_path.ino() == open.ino(),
-        _ => false,
-    }
+    *file = made;
+    *written = 0;
 }
 
 fn open_truncated(path: &Path) -> io::Result<fs::File> {
@@ -110,9 +97,9 @@ fn open_truncated(path: &Path) -> io::Result<fs::File> {
     open_log(path, &mut options)
 }
 
-fn open_appended(path: &Path) -> io::Result<fs::File> {
+fn open_new(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create_new(true).write(true);
     open_log(path, &mut options)
 }
 
@@ -300,12 +287,12 @@ impl<'writer> MakeWriter<'writer> for LogSink {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::io::Write;
     use std::os::unix::fs as unix_fs;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    use std::{fs, thread};
 
     use super::{LogSink, PATH_CHECK_EVERY, State};
 
@@ -494,36 +481,66 @@ mod tests {
         (LogSink(Arc::clone(&state)), state)
     }
 
-    // Another file took the path of the log: the sink writes its lines after the bytes of that file, and does not
-    // cut it.
+    // Another file took the path of the log, readable by all: the sink writes no line into it, and keeps its bytes.
     #[test]
-    fn a_line_after_another_file_took_the_path_keeps_the_bytes_of_that_file() {
+    fn a_file_that_took_the_path_of_the_log_gets_no_line() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let _guard = ::habilis_network_test_tracing::init();
         let dir = env::temp_dir().join(format!("habilis-network-logsink-taken-{}", process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("taken.log");
-        let (mut sink, state) = sink_due_for_a_check(&path);
+        let (mut sink, _state) = sink_due_for_a_check(&path);
         fs::remove_file(&path).expect("delete the log");
         fs::write(&path, b"another file\n").expect("another file takes the path");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("readable by all");
 
         sink.write_all(b"a line\n").expect("write");
         sink.flush().expect("flush");
 
         let on_disk = fs::read(&path);
-        let written: Option<u64> = match &*state.lock().expect("lock the sink state") {
-            State::Attached { written, .. } => Some(*written),
-            State::Pending(_) | State::Stderr => None,
-        };
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(
-            on_disk.expect("the log is at its path"),
-            b"another file\na line\n",
-            "the reopen cut the file that took the path"
+            on_disk.expect("the file is at the path"),
+            b"another file\n",
+            "the sink wrote a line into a file that another put at the path of the log"
         );
+    }
+
+    // A FIFO with no reader took the path of the log: a write does not wait for a reader.
+    #[test]
+    fn a_fifo_at_the_path_of_the_log_does_not_stop_a_write() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = env::temp_dir().join(format!("habilis-network-logsink-fifo-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("fifo.log");
+        let (sink, _state) = sink_due_for_a_check(&path);
+        fs::remove_file(&path).expect("delete the log");
+        let made = process::Command::new("mkfifo").arg(&path).status();
+        assert!(
+            made.is_ok_and(|status| status.success()),
+            "mkfifo made no FIFO at {}",
+            path.display()
+        );
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let name: String = thread::current().name().unwrap_or_default().to_owned();
+        let writer = thread::Builder::new().name(name).spawn(move || {
+            let mut sink = sink;
+            let written: io::Result<()> = sink.write_all(b"a line\n").and_then(|()| sink.flush());
+            let _ = done_tx.send(written.is_ok());
+        });
+        let done = done_rx.recv_timeout(Duration::from_secs(2));
+        // A write that still waits on the FIFO goes on once a reader opens it, so the thread ends. A write that is
+        // done holds the FIFO no more, and an open to read would then wait for a writer.
+        let reader: Option<io::Result<fs::File>> = done.is_err().then(|| fs::File::open(&path));
+        drop(writer.map(thread::JoinHandle::join));
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
         assert_eq!(
-            written,
-            Some(20),
-            "the bytes of the file that took the path do not count toward the rotation"
+            done,
+            Ok(true),
+            "the write waited for a reader of the FIFO at the path of the log"
         );
     }
 
