@@ -48,6 +48,8 @@ mod runtime_dir;
 #[cfg(all(unix, feature = "host"))]
 pub use runtime_base_check::RuntimeBaseCheck;
 #[cfg(all(unix, feature = "host"))]
+pub use runtime_dir::SOCKET_PATH_CAPACITY;
+#[cfg(all(unix, feature = "host"))]
 pub use runtime_dir::check_runtime_base;
 pub use runtime_dir::mesh_prefix;
 #[cfg(feature = "host")]

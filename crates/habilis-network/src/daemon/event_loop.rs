@@ -177,6 +177,15 @@ async fn run_checked<Driver: NodeDriver>(
     let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
     let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
         driver_channels(runtime.driver);
+    let (ipc_rx, owned_files) = open_run_control_socket(
+        ipc_listener_disabled,
+        runtime.runtime_base.as_deref(),
+        &mesh,
+        &owned,
+        &runtime.sink,
+        &mut rendezvous,
+    )
+    .await?;
     let mut state: EventLoopState = initial_state(
         mesh.keys.for_mesh(&mesh.mesh),
         MeshSecrets {
@@ -210,14 +219,6 @@ async fn run_checked<Driver: NodeDriver>(
     .await;
     let (sender, receiver) = join_gossip(&mut state, endpoints.topic);
 
-    let (ipc_rx, owned_files) = control_socket(
-        ipc_listener_disabled,
-        runtime.runtime_base.as_deref(),
-        &mesh.mesh,
-        &mesh.author,
-        &runtime.sink,
-    );
-
     // Arrival announce is deferred to the first `NeighborUp` — see
     // `gossip::handle_gossip_event`.
 
@@ -230,8 +231,8 @@ async fn run_checked<Driver: NodeDriver>(
     // "Serving" means: in CLI mode the IPC socket is bound — `spawn_ipc_rx`
     // binds *synchronously*, so a `Some` receiver proves an accepting socket
     // exists and a gate that observes the flag is guaranteed a subsequent
-    // `poll`/`msg` connect succeeds; a `None` here is a bind failure, and we
-    // must NOT advertise readiness (the daemon still gossips, but has no IPC).
+    // `poll`/`msg` connect succeeds. A bind failure never gets here: it ends the run above.
+    // A `None` is a CLI run with no runtime base, which has no socket and is not ready.
     // In-process mode (in-process) has no socket by design (`req_rx` drives it)
     // and no `--state-file`, so it is always considered serving.
     //
@@ -332,6 +333,10 @@ fn signal_handling(driver: &DriverMode) -> SignalHandling {
 /// The control socket of the daemon, bound here, before the caller marks the session ready, and the
 /// files that the run owns under the runtime base. No socket (`None`) when the driver has none:
 /// in-process drivers take requests on their own channel.
+///
+/// # Errors
+/// The bind of the socket failed. A CLI daemon with no control socket cannot be told anything, so
+/// the run ends instead of serving without it.
 #[cfg(feature = "host")]
 fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     disabled: bool,
@@ -340,10 +345,10 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     author: &Nickname,
     // The IPC task keeps a handle to the sink after this call returns.
     sink: &Arc<dyn NodeSink>,
-) -> (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles) {
-    let ipc_rx = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink);
+) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
+    let ipc_rx = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink)?;
     let owned = owned_files(runtime_base, mesh_id, author, ipc_rx.is_some());
-    (ipc_rx, owned)
+    Ok((ipc_rx, owned))
 }
 
 /// A browser binds no control socket. The loop keeps its IPC `select!` arm — `IpcMessage` is
@@ -356,8 +361,8 @@ fn control_socket<Ipc>(
     _author: &Nickname,
     // Same shape as the host variant, which shares this sink with the IPC task.
     _sink: &Arc<dyn NodeSink>,
-) -> (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles) {
-    (None, OwnedFiles::default())
+) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
+    Ok((None, OwnedFiles::default()))
 }
 
 /// The loop's quit channel. A session inside a foreground command that owns its own lifetime
@@ -510,6 +515,27 @@ async fn open_run_chunks(
 ) -> Result<MeshChunks> {
     match open_chunks(runtime.runtime_base.as_deref(), &mesh.mesh, &mesh.author) {
         Ok(chunks) => Ok(chunks),
+        Err(error) => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            Err(error)
+        }
+    }
+}
+
+/// [`control_socket`] for the run, which ends at once when the socket cannot bind: it closes the endpoints and the
+/// probes of setup first, as a refused start does, so that nothing is dropped without a close. It runs before the
+/// node joins the gossip, so that a node with no control socket never serves.
+async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
+    disabled: bool,
+    runtime_base: Option<&path::Path>,
+    mesh: &MeshSpec,
+    owned: &OwnedEndpoints,
+    // The IPC task keeps a handle to the sink after this call returns.
+    sink: &Arc<dyn NodeSink>,
+    rendezvous: &mut RendezvousConfig,
+) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
+    match control_socket(disabled, runtime_base, &mesh.mesh, &mesh.author, sink) {
+        Ok(socket) => Ok(socket),
         Err(error) => {
             tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
             Err(error)
@@ -2212,6 +2238,9 @@ async fn run_loop<Driver: NodeDriver>(
 ///
 /// `disabled` is set by the in-process drivers (library API / MCP), which use
 /// the typed `session_rx` and bind no socket.
+///
+/// # Errors
+/// The bind of the socket failed.
 #[cfg(feature = "host")]
 fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
     disabled: bool,
@@ -2220,37 +2249,30 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
     author: &Nickname,
     // the IPC server takes its own clone of the shared sink
     sink: &Arc<dyn NodeSink>,
-) -> Option<mpsc::Receiver<IpcMessage<Cmd>>> {
+) -> Result<Option<mpsc::Receiver<IpcMessage<Cmd>>>> {
     // In-process mode (in-process: library API or MCP): no socket. Returning `None` leaves
     // the loop's IPC `select!` arm inert (it pends forever), so the
     // unix-socket listener is never bound — those drivers use the typed
     // `session_rx` instead.
     if disabled {
-        return None;
+        return Ok(None);
     }
     // No base, no socket: an embedder that configured no runtime root has
     // nowhere to put one. Same inert `select!` arm as the in-process drivers.
-    let base = runtime_base?;
+    let Some(base) = runtime_base else {
+        return Ok(None);
+    };
     // Bind synchronously here, *before* the caller marks the session ready,
     // so an accepting socket always exists by the time the readiness flag
     // flips. Only the (always-running) accept loop is spawned. A bind
-    // failure is non-fatal — the daemon still gossips; it just can't take
-    // IPC — matching the prior best-effort behavior, only now observed
-    // before readiness rather than racing it.
-    let listener = match ipc::bind(base, mesh, author) {
-        Ok(listener) => listener,
-        Err(error) => {
-            sink.emit(NodeEvent::Error(format!("IPC: {error}")));
-            tracing::warn!(%error, "IPC: failed to bind socket");
-            return None;
-        }
-    };
+    // failure is fatal: a node that gossips and takes no IPC command cannot be told to leave or to send.
+    let listener = ipc::bind(base, mesh, author)?;
     let (ipc_tx, rx): (
         mpsc::Sender<IpcMessage<Cmd>>,
         mpsc::Receiver<IpcMessage<Cmd>>,
     ) = mpsc::channel(32);
     tokio::spawn(ipc::serve(listener, ipc_tx, Arc::clone(sink)));
-    Some(rx)
+    Ok(Some(rx))
 }
 
 /// Sleep until a ping round's deadline, or pend forever when no round

@@ -115,7 +115,7 @@ pub mod util {
     };
     // What the IPC client reads of the runtime base before it connects.
     #[cfg(all(unix, feature = "host"))]
-    pub use habilis_network_util::{RuntimeBaseCheck, check_runtime_base};
+    pub use habilis_network_util::{RuntimeBaseCheck, SOCKET_PATH_CAPACITY, check_runtime_base};
     // `line_read` is gated on `habilis-network-util`'s `async-io`, which this crate
     // turns on unconditionally in its manifest — so it is always here, and a
     // `#[cfg(feature = "async-io")]` would be checking a feature *this* crate
