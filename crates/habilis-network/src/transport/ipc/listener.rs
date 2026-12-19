@@ -306,4 +306,29 @@ mod tests {
 
         bind(&base, &mesh, &nick).expect("a path with room for the NUL binds");
     }
+
+    /// A forced exit (`shutdown::limit_exit`) removes no file: the next start finds the socket file of the dead run
+    /// at its path, and must bind over it.
+    #[tokio::test]
+    async fn a_start_after_a_forced_exit_binds_over_the_socket_file_that_it_left() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = Root::new("ipcl-f");
+        let mesh = a_mesh_id();
+        let nick = Nickname::try_new("ab").expect("a nickname");
+        let base = base_for_socket_len(&root, &mesh, &nick, sun_path_capacity() - 1);
+        let first = bind(&base, &mesh, &nick).expect("the first start binds");
+        drop(first);
+        let left = socket_path(&base, &mesh, &nick);
+        assert!(
+            path::Path::new(&left).exists(),
+            "the end with no clean up leaves the socket file at {left}"
+        );
+
+        let second = bind(&base, &mesh, &nick);
+
+        assert!(
+            second.is_ok(),
+            "the start after the forced exit must bind: {second:?}"
+        );
+    }
 }
