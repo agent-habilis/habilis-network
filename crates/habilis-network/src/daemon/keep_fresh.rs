@@ -321,30 +321,11 @@ impl MemberFiles {
     /// this run holds the lock of the member key: the files of a key that another process locked are its own.
     fn restore(&mut self) {
         if self.holds_key_lock() {
-            self.key.restore();
-            if !self.run_copy_is_behind() {
-                self.run.restore();
-            }
+            self.key.restore(|_| true);
+            let key_path: &Path = &self.key.path;
+            self.run
+                .restore(|copy| !run_counter_is_behind(copy, key_path));
         }
-    }
-
-    /// Whether the counter file is gone and the copy of this run names a run below the last run that the key file
-    /// names, or the key file names no run (it is gone, short, or not trusted). Another start of the state path took
-    /// that run while this run did not hold the lock of the member key, and its counter file is gone too. The counter
-    /// stays missing then: the next start counts as it does for a lost counter, and gives a run above the last one.
-    fn run_copy_is_behind(&self) -> bool {
-        use std::os::unix::fs::FileExt as _;
-        let gone = fs::symlink_metadata(&self.run.path)
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
-        let Some(copy) = self.run.file.as_ref().filter(|_| gone) else {
-            return false;
-        };
-        let mut counter = [0u8; 8];
-        if copy.read_exact_at(&mut counter, 0).is_err() {
-            return false;
-        }
-        setup::last_recorded_run_in(&self.key.path)
-            .is_none_or(|last| u64::from_le_bytes(counter) < last)
     }
 
     fn touch(&self) {
@@ -388,6 +369,19 @@ impl MemberFiles {
     }
 }
 
+/// Whether `copy`, the counter of this run, names a run below the last run that the key file at `key_path` names, or
+/// the key file names no run (it is gone, short, or not trusted). Another start of the state path took that run while
+/// this run did not hold the lock of the member key, and its counter file is gone too. The counter stays missing then:
+/// the next start counts as it does for a lost counter, and gives a run above the last one.
+fn run_counter_is_behind(copy: &File, key_path: &Path) -> bool {
+    use std::os::unix::fs::FileExt as _;
+    let mut counter = [0u8; 8];
+    if copy.read_exact_at(&mut counter, 0).is_err() {
+        return false;
+    }
+    setup::last_recorded_run_in(key_path).is_none_or(|last| u64::from_le_bytes(counter) < last)
+}
+
 impl Streak {
     /// Notes a failure of a restore, and logs it when it starts a streak.
     fn fail(&mut self, path: &Path, error: &dyn fmt::Display, what: &str) {
@@ -409,13 +403,14 @@ impl HeldCopy {
         }
     }
 
-    /// Writes the file again from the open copy when it is gone. A file that another write put at the path is the
-    /// newer one: the copy follows it, and it is not written over. A file there that the copy cannot open keeps the
-    /// copy that the run has. A file at the path that the copy holds ends a streak of failures.
-    fn restore(&mut self) {
+    /// Writes the file again from the open copy when it is gone and `may_write` allows the copy: the check comes from
+    /// the same read of the path as the write. A file that another write put at the path is the newer one: the copy
+    /// follows it, and it is not written over. A file there that the copy cannot open keeps the copy that the run
+    /// has. A file at the path that the copy holds ends a streak of failures.
+    fn restore(&mut self, may_write: impl FnOnce(&File) -> bool) {
         match fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let Some(copy) = self.file.as_ref() else {
+                let Some(copy) = self.file.as_ref().filter(|copy| may_write(copy)) else {
                     return;
                 };
                 match write_again(&self.path, copy) {
