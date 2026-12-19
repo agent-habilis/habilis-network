@@ -1327,13 +1327,22 @@ fn daemon_holder(lock: &File) -> Option<u32> {
     holder.map(|line| line.pid)
 }
 
-/// Why a run whose lock file is no longer at its path does not start: the daemon that holds the file at the path,
-/// or the loss of the file when the path names none.
+/// Why a run whose lock file is no longer at its path does not start: the daemon that holds the file at the path, or
+/// the loss of the lock when nobody holds that file or the path names none. The caller holds the locks folder, so the
+/// try of the lock races no start.
 #[cfg(all(unix, feature = "host"))]
 fn lost_lock(mesh: &MeshId, author: &Nickname, lock_path: &Path) -> SetupError {
     use super::registry;
-    match registry::open_existing(lock_path) {
-        Ok(file) => SetupError::DaemonRuns {
+    use std::fs::TryLockError;
+    let file: File = match registry::open_existing(lock_path) {
+        Ok(file) => file,
+        Err(error) => return SetupError::internal(anyhow::Error::new(error).context(format!(
+            "the lock file {} of this daemon is gone since the setup, so the run does not start: set up the mesh again",
+            lock_path.display()
+        ))),
+    };
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => SetupError::DaemonRuns {
             mesh: mesh.clone(),
             nickname: author.clone(),
             holder: daemon_holder(&file).map_or_else(
@@ -1341,8 +1350,13 @@ fn lost_lock(mesh: &MeshId, author: &Nickname, lock_path: &Path) -> SetupError {
                 DaemonHolder::Process,
             ),
         },
-        Err(error) => SetupError::internal(anyhow::Error::new(error).context(format!(
-            "the lock file {} of this daemon is gone since the setup, so the run does not start",
+        // The close of `file` at the return lets go of the lock that the try took.
+        Ok(()) => SetupError::internal(anyhow::anyhow!(
+            "the lock file {} of this daemon was replaced since the setup, and no daemon holds the new one, so the run does not start: set up the mesh again",
+            lock_path.display()
+        )),
+        Err(TryLockError::Error(error)) => SetupError::internal(anyhow::Error::new(error).context(format!(
+            "the lock file {} of this daemon was replaced since the setup, and its lock cannot be tried",
             lock_path.display()
         ))),
     }
@@ -5896,6 +5910,81 @@ mod tests {
             assert!(
                 matches!(refused, Err(super::SetupError::DaemonRuns { .. })),
                 "a second daemon of the same nickname on the mesh is refused"
+            );
+        });
+    }
+
+    // A caller kept a setup and did not start its run. A cleaner deleted the lock file, and a twin start made a new
+    // lock file at its path and wrote its record, but nobody holds the lock of that file now. The run must not start,
+    // and it must not say that a daemon runs: no daemon holds the lock, so the caller can set up again.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_run_whose_lock_file_was_replaced_by_a_free_one_does_not_report_a_daemon() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::error::Error;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-left-free-lock");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
+            fs::write(&lock, twin_record_line(twin_process.id(), &runtime_base))
+                .expect("the twin makes a new lock file with its record, and holds no lock of it");
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_millis(500)).await;
+            let made_folder = folder.exists();
+            let left = node.leave().await;
+            let twin_pid = twin_process.id();
+            drop(twin_process.kill());
+            drop(twin_process.wait());
+
+            assert!(
+                !made_folder,
+                "the run made the chunk folder after its lock file was replaced"
+            );
+            let error = left.expect_err("the run started after its lock file was replaced");
+            let mut refusal: String = error.to_string();
+            let mut cause: Option<&(dyn Error + 'static)> = error.source();
+            while let Some(inner) = cause {
+                refusal.push_str(": ");
+                refusal.push_str(&inner.to_string());
+                cause = inner.source();
+            }
+            assert!(
+                !refusal.contains("already runs")
+                    && !refusal.contains(&format!("(pid {twin_pid})")),
+                "the run says that a daemon runs, but no daemon holds the new lock file: {refusal}"
+            );
+            assert!(
+                refusal.contains("set up the mesh again"),
+                "the error of the run does not tell the caller to set up again: {refusal}"
             );
         });
     }
