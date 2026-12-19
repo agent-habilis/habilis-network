@@ -64,26 +64,35 @@ fn rotate(path: &Path, reopen: impl FnOnce(&Path) -> io::Result<fs::File>) -> io
     })
 }
 
-/// Open the log at `path` in its private folder, and make the folder if it is gone. If a squatted or symlinked base is
-/// found, `ensure_parent_private` fails, and the caller does not follow the symlink. A `--log-dir` override outside the
-/// base is not checked. The log is 0600, but a hijacked folder could still swap the file for one that an attacker owns
-/// under a create with truncate.
+/// Open the log at `path` in its private folder, cut to empty, and make the folder if it is gone. If a squatted or
+/// symlinked base is found, `ensure_parent_private` fails, and the caller does not follow the symlink. A `--log-dir`
+/// override outside the base is not checked. The log is 0600, and no open of the log follows a link at its path.
 fn open_private(path: &Path) -> io::Result<fs::File> {
-    let base = log_config::configured_base();
-    habilis_network_util::ensure_parent_private(base.as_deref(), path)?;
+    ensure_folder(path)?;
     open_truncated(path)
 }
 
+fn ensure_folder(path: &Path) -> io::Result<()> {
+    let base = log_config::configured_base();
+    habilis_network_util::ensure_parent_private(base.as_deref(), path)
+}
+
 /// If `path` no longer names the open file (a cleaner deleted it, or another file took the path), open the log at
-/// `path` again, so that the next lines are on disk. If the open fails, keep the old handle and check again later.
+/// `path` again, so that the next lines are on disk. A file that took the path keeps its bytes, the lines go after
+/// them, and they count toward the rotation. If the open fails (a link took the path, for example), keep the old
+/// handle and check again later.
 fn reopen_if_moved(file: &mut fs::File, path: &Path, written: &mut u64) {
     if names_file(path, file) {
         return;
     }
-    if let Ok(reopened) = open_private(path) {
-        *file = reopened;
-        *written = 0;
-    }
+    let Ok(opened) = ensure_folder(path).and_then(|()| open_appended(path)) else {
+        return;
+    };
+    let Ok(meta) = opened.metadata() else {
+        return;
+    };
+    *file = opened;
+    *written = meta.len();
 }
 
 fn names_file(path: &Path, file: &fs::File) -> bool {
@@ -96,13 +105,26 @@ fn names_file(path: &Path, file: &fs::File) -> bool {
 }
 
 fn open_truncated(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let mut options = fs::OpenOptions::new();
     options.create(true).write(true).truncate(true);
+    open_log(path, &mut options)
+}
+
+fn open_appended(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    open_log(path, &mut options)
+}
+
+fn open_log(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     // Owner-only: the log records the mesh's nicknames, peers and (with
     // `--log-raw`) message bodies, so it must not be world-readable.
-    options.mode(0o600).open(path)
+    options
+        .mode(0o600)
+        .custom_flags(habilis_network_util::no_link_flags())
+        .open(path)
 }
 
 /// Rotate the attached file once `written` reaches `max` (`max == 0`
@@ -280,6 +302,7 @@ impl<'writer> MakeWriter<'writer> for LogSink {
 mod tests {
     use std::fs;
     use std::io::Write;
+    use std::os::unix::fs as unix_fs;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -451,6 +474,81 @@ mod tests {
             on_disk.expect("the log is at its path again"),
             b"after the cleaner\n",
             "the line after the delete is on disk at the path of the log"
+        );
+    }
+
+    /// A sink attached to a log at `path`, whose next line checks the path.
+    fn sink_due_for_a_check(path: &path::Path) -> (LogSink, Arc<Mutex<State>>) {
+        let file = fs::File::create(path).expect("open test log");
+        let long_ago = Instant::now()
+            .checked_sub(PATH_CHECK_EVERY)
+            .expect("an instant one check ago");
+        // the sink clones share its state, as in production
+        let state = Arc::new(Mutex::new(State::Attached {
+            file,
+            path: path.to_path_buf(),
+            written: 0,
+            max: 0,
+            checked: long_ago,
+        }));
+        (LogSink(Arc::clone(&state)), state)
+    }
+
+    // Another file took the path of the log: the sink writes its lines after the bytes of that file, and does not
+    // cut it.
+    #[test]
+    fn a_line_after_another_file_took_the_path_keeps_the_bytes_of_that_file() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = env::temp_dir().join(format!("habilis-network-logsink-taken-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("taken.log");
+        let (mut sink, state) = sink_due_for_a_check(&path);
+        fs::remove_file(&path).expect("delete the log");
+        fs::write(&path, b"another file\n").expect("another file takes the path");
+
+        sink.write_all(b"a line\n").expect("write");
+        sink.flush().expect("flush");
+
+        let on_disk = fs::read(&path);
+        let written: Option<u64> = match &*state.lock().expect("lock the sink state") {
+            State::Attached { written, .. } => Some(*written),
+            State::Pending(_) | State::Stderr => None,
+        };
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            on_disk.expect("the log is at its path"),
+            b"another file\na line\n",
+            "the reopen cut the file that took the path"
+        );
+        assert_eq!(
+            written,
+            Some(20),
+            "the bytes of the file that took the path do not count toward the rotation"
+        );
+    }
+
+    // A link took the path of the log: the sink does not open the file that it points to.
+    #[test]
+    fn a_link_at_the_path_of_the_log_is_not_followed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = env::temp_dir().join(format!("habilis-network-logsink-link-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("linked.log");
+        let target = dir.join("target");
+        fs::write(&target, b"not a log\n").expect("a file of another owner");
+        let (mut sink, _state) = sink_due_for_a_check(&path);
+        fs::remove_file(&path).expect("delete the log");
+        unix_fs::symlink(&target, &path).expect("a link takes the path");
+
+        sink.write_all(b"a line\n").expect("write");
+        sink.flush().expect("flush");
+
+        let target_bytes = fs::read(&target);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            target_bytes.expect("the target is there"),
+            b"not a log\n",
+            "the reopen followed the link at the path of the log"
         );
     }
 

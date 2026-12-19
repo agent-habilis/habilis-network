@@ -377,6 +377,27 @@ pub fn is_under_runtime_base(base: &path::Path, path: &path::Path) -> bool {
     path.starts_with(base)
 }
 
+/// The flags of an open that follows no link at the last part of its path: a link that took the path of a file of
+/// the run makes the open fail, and the file that the link points to is not opened.
+///
+/// ```no_run
+/// use std::fs::OpenOptions;
+/// use std::os::unix::fs::OpenOptionsExt as _;
+///
+/// use habilis_network_util::no_link_flags;
+///
+/// # fn demo() -> std::io::Result<()> {
+/// let log = OpenOptions::new().append(true).custom_flags(no_link_flags()).open("node.log")?;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(all(unix, feature = "host"))]
+#[must_use]
+pub fn no_link_flags() -> i32 {
+    use rustix::fs::OFlags;
+    i32::try_from(OFlags::NOFOLLOW.bits()).unwrap_or(0)
+}
+
 /// Prepare the parent directory of a file about to be written at `path`, with
 /// the fail-closed base policy in one place: when `path` is under `base`,
 /// validate the private base first (aborting on a squat/symlink) so

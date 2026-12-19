@@ -16,8 +16,10 @@ The files of a live daemon under the runtime base, and what keeps each one.
 - `<state>.json`: rewritten each 10 s.
 - `<nick>.tracing.log`: rewritten (census lines each 10 s), restored. A
   line checks at most once each 1 s that the path still names the open log.
-  If not, the sink opens the log at its path again. The lines between the
-  delete and that check are lost: at most 1 s of lines.
+  If not, the sink opens the log at its path again. A file that another
+  process put at the path keeps its bytes, and the lines go after them. No
+  open of the log follows a link at its path. The lines between the delete
+  and that check are lost: at most 1 s of lines.
 - `<nick>.ipc.sock`: restored while this daemon holds its daemon lock (the
   cleaner skips a socket).
 - `<nick>.chunks/` chunk, map and bind files: kept fresh (walk each hour).

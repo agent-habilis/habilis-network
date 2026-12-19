@@ -50,6 +50,8 @@ pub use runtime_base_check::RuntimeBaseCheck;
 #[cfg(all(unix, feature = "host"))]
 pub use runtime_dir::check_runtime_base;
 pub use runtime_dir::mesh_prefix;
+#[cfg(all(unix, feature = "host"))]
+pub use runtime_dir::no_link_flags;
 #[cfg(feature = "host")]
 pub use runtime_dir::{
     ensure_mesh_runtime_dir, ensure_parent_private, ensure_runtime_base, is_under_runtime_base,
