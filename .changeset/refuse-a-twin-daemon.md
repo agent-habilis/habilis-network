@@ -17,3 +17,7 @@ names no live daemon.
 `runtime::ipc::daemon_answers` gives `false` for a daemon that holds its lock
 and has no socket (an in-process driver, or a socket that a cleaner deleted).
 The lock refuses that start.
+
+A start waits up to 30 s for the locks folder of the runtime base, which
+another start or the end of a run holds for a few file steps. Past that
+wait, `setup_mesh` gives `Err(SetupError::LocksFolderHeld { folder, waited })`.
