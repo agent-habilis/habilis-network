@@ -1,11 +1,17 @@
 //! The walks that keep the files of a live run fresh, and when a walk is due.
 
-use std::fs::{self, File};
+use std::ffi::CStr;
+use std::fs::File;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, futimens, utimensat};
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT,
+    futimens, openat, statat, utimensat,
+};
 use rustix::io::Errno;
+use rustix::path::Arg;
 
 /// How often a run walks the folders whose files a peer fetches. A walk touches each file, up to some 16 thousand,
 /// and the macOS `tmp_cleaner` takes a file only when its times are all 3 days old, so once an hour is enough.
@@ -76,31 +82,121 @@ pub fn touch_file(file: &File) -> Result<(), Errno> {
     futimens(file, &ACCESS_NOW)
 }
 
-/// Sets the access time of each regular file under `folder` to now, and goes into no link. A file that cannot be
-/// touched is left: the next walk tries again.
+/// Sets the access time of each regular file under `folder` to now, and goes into no link: not at `folder`, and not
+/// below it. Each folder is opened by its name in the open folder above it, with no link followed, so a link that
+/// takes a path during the walk is not followed either. A file that cannot be touched is left: the next walk tries
+/// again.
 pub fn touch_files_under(folder: &Path) {
-    let Ok(entries) = fs::read_dir(folder) else {
+    if let Ok(opened) = open_folder(CWD, folder) {
+        touch_files_in(&opened);
+    }
+}
+
+/// Opens the folder `name` in the folder `parent`. A link at `name` is refused, and so is a file that is not a
+/// folder.
+fn open_folder<Name: Arg>(parent: impl AsFd, name: Name) -> Result<OwnedFd, Errno> {
+    openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Sets the access time of each regular file in the open `folder` and in the folders below it to now.
+fn touch_files_in(folder: &OwnedFd) {
+    let Ok(entries) = Dir::read_from(folder) else {
         return;
     };
-    let readable = entries.flatten();
-    for entry in readable {
-        let Ok(kind) = entry.file_type() else {
+    for entry in entries.flatten() {
+        let name: &CStr = entry.file_name();
+        if name == c"." || name == c".." {
             continue;
-        };
-        if kind.is_dir() {
-            touch_files_under(&entry.path());
-        } else if kind.is_file() {
-            // A file that cannot be touched is left for the next walk.
-            let _left: Result<(), Errno> = touch_path(&entry.path());
+        }
+        match kind_of(folder, name, entry.file_type()) {
+            FileType::Directory => {
+                if let Ok(child) = open_folder(folder, name) {
+                    touch_files_in(&child);
+                }
+            }
+            FileType::RegularFile => {
+                // A file that cannot be touched is left for the next walk.
+                let _left: Result<(), Errno> =
+                    utimensat(folder, name, &ACCESS_NOW, AtFlags::SYMLINK_NOFOLLOW);
+            }
+            FileType::Symlink
+            | FileType::Fifo
+            | FileType::Socket
+            | FileType::CharacterDevice
+            | FileType::BlockDevice
+            | FileType::Unknown => {}
         }
     }
 }
 
+/// The type of the entry `name` of `folder`. A file system that gives no type in its entries gets a read of the
+/// entry itself, which follows no link.
+fn kind_of(folder: &OwnedFd, name: &CStr, listed: FileType) -> FileType {
+    if listed != FileType::Unknown {
+        return listed;
+    }
+    statat(folder, name, AtFlags::SYMLINK_NOFOLLOW).map_or(FileType::Unknown, |stat| {
+        FileType::from_raw_mode(stat.st_mode)
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs as unix_fs;
+    use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
+    use std::{env, fs, process};
 
-    use super::{FOLDER_WALK_EVERY, FolderWalk};
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+
+    use super::{FOLDER_WALK_EVERY, FolderWalk, touch_files_under};
+
+    /// A folder that goes away when the test ends, also when an assert fails.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    // A link took the path of the walked folder: the walk does not go into the folder that it points to.
+    #[test]
+    fn a_walk_does_not_go_into_a_link_at_the_path_of_the_folder() {
+        let dir = TempDir(env::temp_dir().join(format!("folder-walk-link-{}", process::id())));
+        drop(fs::remove_dir_all(&dir.0));
+        let target = dir.0.join("target");
+        fs::create_dir_all(&target).expect("a target folder");
+        let file = target.join("file");
+        fs::write(&file, b"x").expect("a file in the target");
+        let old = Timespec {
+            tv_sec: 1_000_000,
+            tv_nsec: 0,
+        };
+        let times = Timestamps {
+            last_access: old,
+            last_modification: old,
+        };
+        utimensat(CWD, &file, &times, AtFlags::empty()).expect("a backdate");
+        let link = dir.0.join("chunks");
+        unix_fs::symlink(&target, &link).expect("a link at the path of the folder");
+
+        touch_files_under(&link);
+
+        let accessed: SystemTime = fs::metadata(&file)
+            .and_then(|meta| meta.accessed())
+            .expect("an access time");
+        assert_eq!(
+            accessed,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000),
+            "the walk went into the folder that a link at its path points to"
+        );
+    }
 
     // The monotonic clock stops while the machine sleeps: a sleep of 2 hours that the wall clock counts makes a walk
     // due at once.
