@@ -6124,6 +6124,122 @@ mod tests {
         });
     }
 
+    // The run checks its lock file under the hold of the locks folder, and it must keep that hold until it made its
+    // shared files. A twin start tries the folder right after the check, while the run seeds its state file, which
+    // comes before the chunk folder: the try must fail. A run that let go of the hold right after the check would let
+    // the twin take a new lock file at the path before the run made the chunk folder.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_twin_cannot_take_the_locks_folder_between_the_check_of_a_run_and_its_shared_files() {
+        use crate::daemon::app::NodeDriver;
+        use crate::daemon::handler_ctx::HandlerCtx;
+        use crate::daemon::state::EventLoopState;
+        use crate::daemon::state_file::StateFile;
+        use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+        use crate::protocol::messages::Authored;
+        use std::sync::{Mutex, mpsc as std_mpsc};
+
+        /// An app that stops the run where it seeds the state file, after the check of the lock file and before the
+        /// chunk folder. It says that the run is there, and lets the run go on when the twin is done.
+        struct PausedAtStateFile {
+            reached: std_mpsc::Sender<()>,
+            resume: Mutex<std_mpsc::Receiver<()>>,
+        }
+
+        #[async_trait::async_trait]
+        impl NodeApp for PausedAtStateFile {
+            fn classify(&self, _message: &Authored) -> AppClass {
+                AppClass::BEAT.union(AppClass::VALID)
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                _frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _context: &HandlerCtx<'_>,
+            ) -> bool {
+                false
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl NodeDriver for PausedAtStateFile {
+            type Session = ();
+            type Http = ();
+            type Ipc = ();
+
+            fn init_state_file(&self, _state_file: Option<&StateFile>) {
+                let _ = self.reached.send(());
+                if let Ok(resume) = self.resume.lock() {
+                    let _ = resume.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-after-check");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(runtime_base.join("first.json"));
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let locks_folder = fs::File::open(lock.parent().expect("the lock file has a folder"))
+                .expect("the locks folder opens");
+
+            let (reached_tx, reached_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            // The run stops on the thread of the runtime, so the twin tries the folder on a thread of its own.
+            let twin_start = thread::spawn(move || {
+                let reached = reached_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+                let taken = reached && locks_folder.try_lock().is_ok();
+                let made_folder = folder.exists();
+                drop(locks_folder);
+                let _ = resume_tx.send(());
+                (reached, taken, made_folder)
+            });
+            let node = node::Node::spawn(
+                config,
+                PausedAtStateFile {
+                    reached: reached_tx,
+                    resume: Mutex::new(resume_rx),
+                },
+                None,
+                SignalHandling::Leave,
+            );
+            while !twin_start.is_finished() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            let (reached, taken, made_folder) = twin_start.join().expect("the twin start ends");
+            let left = node.leave().await;
+
+            assert!(
+                reached && !made_folder,
+                "the run did not stop between its check and its chunk folder (stopped: {reached}, \
+                 folder made: {made_folder})"
+            );
+            assert!(
+                !taken,
+                "a twin took the locks folder after the run checked its lock file and before it made its shared \
+                 files"
+            );
+            left.expect("the node leaves");
+        });
+    }
+
     /// The id of a loopback mesh that no run serves, for a start that knows its mesh.
     #[cfg(all(unix, feature = "host"))]
     fn known_loopback_mesh(seed: u8) -> String {
