@@ -45,22 +45,19 @@ enum State {
     Stderr,
 }
 
-/// Rotate `path` → `<path>.1` (overwriting any prior backup) and reopen
-/// `path` truncating. Bounds disk to `2 × max` per member while keeping
+/// Rotate `path` → `<path>.1` (overwriting any prior backup) and make
+/// a new log at `path`. Bounds disk to `2 × max` per member while keeping
 /// the most recent ≥`max` bytes of history.
 fn rotate(path: &Path, reopen: impl FnOnce(&Path) -> io::Result<fs::File>) -> io::Result<fs::File> {
     let mut backup = path.as_os_str().to_owned();
     backup.push(".1");
     let backup = PathBuf::from(backup);
-    let renamed = fs::rename(path, &backup).is_ok();
+    // A rename that fails (a folder at `<path>.1`) moves nothing, and the caller keeps its handle.
+    fs::rename(path, &backup)?;
     reopen(path).inspect_err(|_| {
         // The caller keeps writing through its old handle, which now points
-        // at the backup. Move it back so that handle stays on `path`. Only
-        // when it moved: otherwise `backup` is a stale file from an earlier
-        // rotation.
-        if renamed {
-            let _ = fs::rename(&backup, path);
-        }
+        // at the backup. Move it back so that handle stays on `path`.
+        let _ = fs::rename(&backup, path);
     })
 }
 
@@ -91,10 +88,13 @@ fn reopen_if_moved(file: &mut fs::File, path: &Path, written: &mut u64) {
     *written = 0;
 }
 
+/// The cut comes after the open, so only a regular file at the path is cut.
 fn open_truncated(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    open_log(path, &mut options)
+    options.create(true).write(true);
+    let file = open_log(path, &mut options)?;
+    file.set_len(0)?;
+    Ok(file)
 }
 
 fn open_new(path: &Path) -> io::Result<fs::File> {
@@ -108,17 +108,14 @@ fn open_log(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> 
 
     // Owner-only: the log records the mesh's nicknames, peers and (with
     // `--log-raw`) message bodies, so it must not be world-readable.
-    options
-        .mode(0o600)
-        .custom_flags(habilis_network_util::no_link_flags())
-        .open(path)
+    habilis_network_util::open_regular_file(options.mode(0o600), path)
 }
 
 /// Rotate the attached file once `written` reaches `max` (`max == 0`
 /// disables rotation). Best-effort: on rotate failure keep the current file
 /// (temporarily over cap) and retry a little later — never drop the sink.
 fn maybe_rotate(file: &mut fs::File, path: &Path, written: &mut u64, max: u64) {
-    maybe_rotate_with(file, path, written, max, open_truncated);
+    maybe_rotate_with(file, path, written, max, open_new);
 }
 
 fn maybe_rotate_with(
@@ -566,6 +563,124 @@ mod tests {
             target_bytes.expect("the target is there"),
             b"not a log\n",
             "the reopen followed the link at the path of the log"
+        );
+    }
+
+    /// A FIFO with no reader at the path of the log when the sink attaches: the attach does not wait for a reader,
+    /// and the sink writes to stderr.
+    #[test]
+    fn an_attach_to_a_fifo_with_no_reader_does_not_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = env::temp_dir().join(format!(
+            "habilis-network-logsink-fifo-start-{}",
+            process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("fifo-start.log");
+        make_fifo(&path);
+        // the clones of a sink share its state, as in production
+        let sink = LogSink(Arc::new(Mutex::new(State::Pending(Vec::new()))));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let name: String = thread::current().name().unwrap_or_default().to_owned();
+        let attach_sink = sink.clone();
+        let attach_path = path.clone();
+        let attach = thread::Builder::new().name(name).spawn(move || {
+            attach_sink.open(attach_path);
+            let _ = done_tx.send(());
+        });
+        let done = done_rx.recv_timeout(Duration::from_secs(2));
+        // An open that still waits on the FIFO goes on once a reader opens it, so the thread ends.
+        let reader: Option<io::Result<fs::File>> = done.is_err().then(|| fs::File::open(&path));
+        drop(attach.map(thread::JoinHandle::join));
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            done,
+            Ok(()),
+            "the attach waited for a reader of the FIFO at the path of the log"
+        );
+        assert!(
+            matches!(*sink.0.lock().expect("lock"), State::Stderr),
+            "a sink that cannot open its log writes to stderr"
+        );
+    }
+
+    /// A FIFO that a reader holds open at the path of the log when the sink attaches: the sink does not take a file
+    /// that is not a regular file, and it writes to stderr.
+    #[test]
+    fn an_attach_to_a_file_that_is_not_regular_writes_to_stderr() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = env::temp_dir().join(format!(
+            "habilis-network-logsink-irregular-{}",
+            process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("irregular.log");
+        make_fifo(&path);
+        // An open to read and write does not wait for the other end of a FIFO.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("a reader holds the FIFO open");
+        // the clones of a sink share its state, as in production
+        let sink = LogSink(Arc::new(Mutex::new(State::Pending(Vec::new()))));
+
+        sink.open(path);
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            matches!(*sink.0.lock().expect("lock"), State::Stderr),
+            "the sink took a file at the path of the log that is not a regular file"
+        );
+    }
+
+    /// The backup path `<log>.1` is a folder, so the rename of a rotation fails, and a file readable by all took the
+    /// path of the log. The rotation keeps its handle, and it does not cut that file.
+    #[test]
+    fn a_rotation_that_cannot_rename_keeps_the_file_at_the_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir =
+            env::temp_dir().join(format!("habilis-network-logsink-rot-dir-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("rot.log");
+        fs::create_dir_all(backup_of(&path).join("inside")).expect("a folder at the backup path");
+        let file = fs::File::create(&path).expect("open test log");
+        let max = 100u64;
+        // the sink clones share its state, as in production
+        let mut sink = LogSink(Arc::new(Mutex::new(State::Attached {
+            file,
+            path: path.clone(),
+            written: 0,
+            max,
+            checked: Instant::now(),
+        })));
+        fs::remove_file(&path).expect("delete the log");
+        fs::write(&path, b"another file\n").expect("another file takes the path");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("readable by all");
+
+        sink.write_all(&[b'x'; 120]).expect("write past the cap");
+        sink.flush().expect("flush");
+
+        let on_disk = fs::read(&path);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            on_disk.expect("the file is at the path"),
+            b"another file\n",
+            "the rotation cut a file that another put at the path of the log"
+        );
+    }
+
+    fn make_fifo(path: &path::Path) {
+        let made = process::Command::new("mkfifo").arg(path).status();
+        assert!(
+            made.is_ok_and(|status| status.success()),
+            "mkfifo made no FIFO at {}",
+            path.display()
         );
     }
 
