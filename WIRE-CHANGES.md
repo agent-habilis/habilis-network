@@ -10,3 +10,4 @@ newest last: the date, the file, the reason.
 2026-12-18 crates/habilis-network-protocol/wire-vectors/digest-v1-page-last-of-two.json: the same: the last row is at version 2^53 - 1, so the page hash changes.
 2026-12-18 crates/habilis-network-protocol/wire-vectors/digest-v1-page-hash.hex: the same: the third row is at version 2^53 - 1, so the hash of the rows changes.
 2026-12-18 crates/habilis-network/wire-vectors/daemon-record-escaped-path.json: the start of the process is 2^53 - 1 (js_int::MAX_SAFE_INTEGER), not u64::MAX: a JSON integer above the bound is not a plain JavaScript number, and the registry record refuses to write or read one.
+2026-12-19 crates/habilis-network/wire-vectors/webrtc-close-codes.txt: the close code of a gossip connection whose path may not carry payload is 12, not 4, because 4 is `CLOSE_RETIRED` of upstream iroh-gossip 0.103 (the change is in `webrtc/close_code.rs` of the iroh 1.7 update).

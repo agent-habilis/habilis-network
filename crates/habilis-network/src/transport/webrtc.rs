@@ -1515,10 +1515,10 @@ mod tests {
             ended.set(session_ended.notified());
             ended.as_mut().enable();
             dial_ok = dial().await;
-            let rang = time::timeout(Duration::from_secs(5), ended.as_mut())
+            let rang_again = time::timeout(Duration::from_secs(5), ended.as_mut())
                 .await
                 .is_ok();
-            old_session_ended = rang || !server_hub.has_session(&client.id());
+            old_session_ended = rang_again || !server_hub.has_session(&client.id());
         }
         let mut new_session_carries = false;
         if dial_ok {
