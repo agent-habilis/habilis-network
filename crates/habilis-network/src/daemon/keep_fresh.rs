@@ -512,6 +512,17 @@ fn write_again(path: &Path, copy: &File) -> io::Result<Option<File>> {
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::hard_link(&temp, path));
     let removed: io::Result<()> = fs::remove_file(&temp);
+    published(linked, removed, file, &temp)
+}
+
+/// What a write gives once the link and the removal of the temp name are done. A link that worked gives the file,
+/// whatever the removal gave: the caller keeps it and syncs the folder.
+fn published(
+    linked: io::Result<()>,
+    removed: io::Result<()>,
+    file: File,
+    temp: &Path,
+) -> io::Result<Option<File>> {
     match linked {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             return removed.map(|()| None);
@@ -519,7 +530,11 @@ fn write_again(path: &Path, copy: &File) -> io::Result<Option<File>> {
         Err(error) => return Err(error),
         Ok(()) => {}
     }
-    removed?;
+    // The key is back at its path, so the write is done. The temp name holds the same bytes, private to this user,
+    // and the next write of this pid removes it first.
+    if let Err(error) = removed {
+        tracing::warn!(target: "habilis_network::lifecycle", path = %temp.display(), %error, "the temp name of a restored file of the member key could not be removed");
+    }
     Ok(Some(file))
 }
 
@@ -1622,6 +1637,28 @@ mod tests {
             "the key holds the bytes of the copy"
         );
         assert!(!leftover.exists(), "the write leaves no temp file");
+    }
+
+    // The link put the key at its path, and only the removal of the temp name failed: the key is back, so the write
+    // gives it, and the folder sync that makes the new name last still runs.
+    #[test]
+    fn a_failed_removal_of_the_temp_name_after_the_link_still_gives_the_key() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", "could not be removed");
+        let (dir, _key, copy) = kept_key("kt");
+        let temp = dir.path().join(".nick.key.restore-test");
+
+        let written = super::published(
+            Ok(()),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            copy,
+            &temp,
+        );
+
+        assert!(
+            matches!(written, Ok(Some(_))),
+            "the write lost the key that its link put at the path: {written:?}"
+        );
     }
 
     // Another write put a file at the path after the check that found none: that file is the newer one, and the
