@@ -21,12 +21,17 @@ use crate::transport::UdpTransport;
 
 use anyhow::Result;
 
+#[cfg(feature = "host")]
+use super::DaemonHolder;
 #[cfg(all(unix, feature = "host"))]
 use super::daemon_lock::DaemonLock;
 #[cfg(all(unix, feature = "host"))]
 use super::key_file::{KeyFile, RUN_AT};
 use super::key_lock::KeyLock;
+#[cfg(all(unix, feature = "host"))]
+use super::locks_folder::{LOCKS_FOLDER_CAP, LocksFolder};
 use super::setup_error::SetupError;
+use super::shutdown::OwnedEndpoints;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
 use tokio::sync::{mpsc, oneshot};
@@ -682,12 +687,34 @@ pub async fn setup_mesh(
     params: SetupParams,
 ) -> Result<EventLoopConfig, SetupError> {
     check_max_connections(params.max_connections)?;
+    #[cfg(feature = "host")]
+    refuse_twin(&kind, params.runtime_base.as_deref(), &params.author).await?;
     // `Box::pin` keeps the assembly future off the frame of every caller that awaits it, so those
     // callers stay under clippy's `large_futures` threshold. The size depends on the target, so
     // boxing the one await is more robust than shaving fields.
     Box::pin(setup_mesh_inner(kind, params))
         .await
-        .map_err(SetupError::internal)
+        .map_err(SetupError::of_setup)
+}
+
+/// Refuses a start of a nickname on a mesh while a daemon of that pair answers on its control socket in the runtime
+/// base. It runs before the start writes a file: the member key lock, the daemon lock and the socket come after. A new
+/// mesh has a random id, so no daemon serves it yet. A run can bind the socket after this probe, while the start waits
+/// for the locks folder, so the start probes again under the hold of that folder ([`hold_daemon_lock`]).
+#[cfg(feature = "host")]
+async fn refuse_twin(
+    kind: &SetupKind,
+    runtime_base: Option<&Path>,
+    author: &Nickname,
+) -> Result<(), SetupError> {
+    let (Some(base), SetupKind::Join { mesh, .. } | SetupKind::Topic { mesh, .. }) =
+        (runtime_base, kind)
+    else {
+        return Ok(());
+    };
+    let id =
+        MeshId::try_new(&mesh.to_string()).expect("Mesh::to_string always produces a valid MeshId");
+    refuse_answering_socket(base, &id, author).await
 }
 
 /// The mesh config the setup runs with. Create mints it from the caller's choices; join decodes
@@ -711,7 +738,7 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
     let Some(state) = state else {
         return Ok(identity::Identity::generate());
     };
-    let key_path = state.with_extension("key");
+    let key_path = key_path(state);
     let mut reading = OpenOptions::new();
     reading.read(true);
     match open_trusted_key_file(&key_path, &mut reading) {
@@ -747,7 +774,10 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
 /// on the path, so a link or a file that is put at the path between a check and the open cannot slip through. A
 /// missing file is `NotFound`; a file that fails a check is `PermissionDenied`.
 #[cfg(all(unix, feature = "host"))]
-fn open_trusted_key_file(key_path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+pub(crate) fn open_trusted_key_file(
+    key_path: &Path,
+    options: &mut OpenOptions,
+) -> io::Result<File> {
     use rustix::io::Errno;
     use rustix::process::geteuid;
     use std::io::{Error, ErrorKind};
@@ -783,7 +813,7 @@ fn open_trusted_key_file(key_path: &Path, options: &mut OpenOptions) -> io::Resu
 /// that it points to. `NONBLOCK`: an open of a FIFO with no peer waits for one, and a regular file ignores the
 /// flag.
 #[cfg(all(unix, feature = "host"))]
-fn no_link_flags() -> i32 {
+pub(crate) fn no_link_flags() -> i32 {
     use rustix::fs::OFlags;
     i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0)
 }
@@ -821,7 +851,7 @@ fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Re
     let Some(state) = state else {
         return Ok(1);
     };
-    let run_path = state.with_extension("run");
+    let run_path = run_path(state);
     // The read of the counter and the write of the next one are one step: two starts of one state path
     // would otherwise read one count and publish one run. The lock is on a file of its own, because the
     // counter file is replaced by a rename; it is held until `run_lock` drops at the end of the call.
@@ -873,7 +903,7 @@ fn record_last_run(state: &Path, run: u64) {
     use std::os::unix::fs::FileExt as _;
     let mut writing = OpenOptions::new();
     writing.write(true);
-    let opened = open_trusted_key_file(&state.with_extension("key"), &mut writing);
+    let opened = open_trusted_key_file(&key_path(state), &mut writing);
     let file = match opened {
         Ok(file) => file,
         // No key file, no second record: a state path with no member key keeps the one counter file.
@@ -891,12 +921,12 @@ fn record_last_run(state: &Path, run: u64) {
 /// The last run that the member key file of `state` names, if it names one.
 #[cfg(all(unix, feature = "host"))]
 fn last_recorded_run(state: &Path) -> Option<u64> {
-    last_recorded_run_in(&state.with_extension("key"))
+    last_recorded_run_in(&key_path(state))
 }
 
 /// The last run that the key file at `key_path` names, if it names one.
 #[cfg(all(unix, feature = "host"))]
-fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
+pub(crate) fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
     use std::os::unix::fs::FileExt as _;
     let mut reading = OpenOptions::new();
     reading.read(true);
@@ -936,14 +966,10 @@ fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
             folder.display()
         );
     }
-    let lock_path = key_lock_path(state);
-    let mut lock = open_lock(&lock_path)?;
-    if try_lock(&lock, &lock_path)? {
-        record_key_holder(&mut lock)?;
+    match take_key_lock(&key_lock_path(state))? {
         // shared with every clone of the keys: the lock goes when the last one drops
-        Ok(Some(sync::Arc::new(KeyLock::new(lock))))
-    } else {
-        Err(key_held_error(state, &lock))
+        LockTry::Taken(lock) => Ok(Some(sync::Arc::new(KeyLock::new(lock)))),
+        LockTry::Held { holder } => Err(key_held_error(state, holder)),
     }
 }
 
@@ -965,12 +991,12 @@ fn record_key_holder(lock: &mut File) -> Result<()> {
     Ok(())
 }
 
-/// The pid of the process that holds the key lock `lock`, or `unknown`. It is read from the checked handle of
+/// The pid of the live process that holds the key lock `lock`, if the lock file names one. It is read from the checked handle of
 /// the lock file, so no second open goes round the checks of [`open_lock`]. The file keeps the line of an
 /// earlier holder until the next holder writes its own, so the pid counts only when a process with that pid
 /// runs with the recorded start.
 #[cfg(all(unix, feature = "host"))]
-fn key_holder_pid(lock: &File) -> String {
+fn key_holder(lock: &File) -> Option<u32> {
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
     use std::os::unix::fs::FileExt as _;
@@ -982,13 +1008,11 @@ fn key_holder_pid(lock: &File) -> String {
     let recorded_pid: Option<u32> = fields.next().and_then(|field| field.parse().ok());
     let recorded_start: Option<u64> = fields.next().and_then(|field| field.parse().ok());
     let (Some(holder), Some(start)) = (recorded_pid, recorded_start) else {
-        return "unknown".to_owned();
+        return None;
     };
     match process::start_of(holder) {
-        ProcessStart::Live(running) if running == start => holder.to_string(),
-        ProcessStart::Live(_) | ProcessStart::Gone | ProcessStart::Unknown(_) => {
-            "unknown".to_owned()
-        }
+        ProcessStart::Live(running) if running == start => Some(holder),
+        ProcessStart::Live(_) | ProcessStart::Gone | ProcessStart::Unknown(_) => None,
     }
 }
 
@@ -1075,10 +1099,28 @@ fn refuse_foreign_lock_file(lock: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The lock file of the member key of `state`.
+/// The lock of the member key of the state file `state`.
 #[cfg(all(unix, feature = "host"))]
-fn key_lock_path(state: &Path) -> PathBuf {
+pub(crate) fn key_lock_path(state: &Path) -> PathBuf {
     state.with_extension("key.lock")
+}
+
+/// The member key of the state file `state`: the seed, the start of the owner and the last run.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn key_path(state: &Path) -> PathBuf {
+    state.with_extension("key")
+}
+
+/// The run counter of the state file `state`.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn run_path(state: &Path) -> PathBuf {
+    state.with_extension("run")
+}
+
+/// The lock of the run counter of the state file `state`, held for the one step that allocates a run.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn run_lock_path(state: &Path) -> PathBuf {
+    state.with_extension("run.lock")
 }
 
 /// Open the lock file at `lock_path`, mode 0600.
@@ -1119,49 +1161,151 @@ fn try_lock(lock: &File, lock_path: &Path) -> Result<bool> {
 /// named by the mesh and the nickname alone, so two daemons of one pair, with two state files, would clear the files
 /// of each other; a lock on the state file does not keep them apart, as each has its own. The lock file stays in the
 /// locks folder when the run ends, and nothing removes it: a lock file that is removed leaves a race between a start
-/// that holds the old file and a start that makes a new one. An OS lock on the descriptor goes with the process, and
-/// the [`DaemonLock`] unlocks when it drops, so a child of the daemon does not keep it. The try is one and does not
-/// wait: a start that meets a held lock fails at once and names the holder. A restart after a leave meets no holder,
+/// that holds the old file and a start that makes a new one. A cleaner of old temp files can still delete it under a live daemon: the state refresh then takes the lock again on a new file ([`KeepFresh`](super::keep_fresh::KeepFresh)). An OS lock on the descriptor goes with the process, and
+/// the [`DaemonLock`] unlocks when it drops, so a child of the daemon does not keep it. The try of the lock is one and
+/// does not wait: a start that meets a held lock fails at once and names the holder. The wait for the locks folder
+/// before it, up to [`LOCKS_FOLDER_CAP`], sleeps on the runtime: a caller that drops the start takes no lock and
+/// writes no record. A restart after a leave meets no holder,
 /// because the leave waits for the daemon to end ([`wait_daemon_lock`](super::registry)). `state_file` is the state
 /// file of the run, or `None` for a run with no state file of its own: the record then names the default state path of
 /// the pair. No runtime base means no files to protect.
 /// # Errors
-/// The folder or the lock file cannot be used, the start of this process cannot be read, or another daemon holds
-/// the lock.
+/// The folder or the lock file cannot be used, the start of this process cannot be read, another daemon holds the
+/// lock or answers on its control socket, or another start or run holds the locks folder for the whole wait
+/// ([`SetupError::LocksFolderHeld`]).
 #[cfg(all(unix, feature = "host"))]
-pub(crate) fn hold_daemon_lock(
+pub(crate) async fn hold_daemon_lock(
     base: Option<&Path>,
     mesh: &MeshId,
     author: &Nickname,
     state_file: Option<&Path>,
 ) -> Result<Option<DaemonLock>> {
+    let Some(claim) = daemon_claim(base, mesh, author, state_file)? else {
+        return Ok(None);
+    };
+    let held = locks_folder_of_start(&claim).await?;
+    refuse_answering_socket(&claim.base, mesh, author).await?;
+    lock_of_start(claim, &held, mesh, author)
+}
+
+/// Refuses a start of a nickname on a mesh while a daemon of that pair answers on its control socket in the runtime
+/// base. The daemon lock keeps two starts apart while its file lives, and a cleaner of old temp files can delete that
+/// file under a live daemon; the socket stays. [`hold_daemon_lock`] calls it under the hold of the locks folder: a run
+/// binds its socket while it holds that folder, so a socket that a run bound while the start waited answers there.
+///
+/// Limits: a daemon of an in-process driver binds no socket, so this probe does not see it, and only its lock file
+/// keeps a twin out. The state refresh binds a deleted socket again, and that refresh runs on a timer whose clock
+/// stops while the machine sleeps: in the first seconds after a wake, a deleted socket can still be absent.
+#[cfg(feature = "host")]
+async fn refuse_answering_socket(
+    base: &Path,
+    mesh: &MeshId,
+    author: &Nickname,
+) -> Result<(), SetupError> {
+    use crate::transport::ipc;
+    if ipc::daemon_answers(base, mesh, author).await {
+        return Err(SetupError::DaemonRuns {
+            mesh: mesh.clone(),
+            nickname: author.clone(),
+            holder: DaemonHolder::Socket,
+        });
+    }
+    Ok(())
+}
+
+/// The locks folder for a start, within [`LOCKS_FOLDER_CAP`].
+/// # Errors
+/// The folder cannot be used, or another start or run holds it for the whole wait
+/// ([`SetupError::LocksFolderHeld`]).
+#[cfg(all(unix, feature = "host"))]
+async fn locks_folder_of_start(claim: &super::daemon_lock::DaemonClaim) -> Result<LocksFolder> {
+    let Some(held) = hold_locks_folder(claim, LOCKS_FOLDER_CAP).await? else {
+        return Err(anyhow::Error::from(SetupError::LocksFolderHeld {
+            folder: locks_folder_of(claim)?.to_path_buf(),
+            waited: LOCKS_FOLDER_CAP,
+        }));
+    };
+    Ok(held)
+}
+
+/// The locks folder for the run of a setup that holds `lock`, once the path still names its lock file. The run holds
+/// it while it makes its shared files and binds its socket, so a twin start cannot take a new lock file at the path
+/// between the check and those steps. Later, the refresh of the run keeps the lock file at its path.
+/// # Errors
+/// As [`hold_daemon_lock`] for the folder, and [`lost_lock`] when the path no longer names the lock file.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) async fn hold_run_start(
+    lock: &DaemonLock,
+    mesh: &MeshId,
+    author: &Nickname,
+) -> Result<LocksFolder> {
+    let claim = lock.claim();
+    let held = locks_folder_of_start(claim).await?;
+    if super::keep_fresh::moved_away(lock.file(), &claim.lock_path) {
+        return Err(anyhow::Error::from(lost_lock(
+            mesh,
+            author,
+            &claim.lock_path,
+        )));
+    }
+    Ok(held)
+}
+
+/// [`hold_daemon_lock`] that tries the locks folder once, for a test that holds no runtime.
+/// # Errors
+/// As [`hold_daemon_lock`], and an error when another holds the locks folder.
+#[cfg(all(test, unix, feature = "host"))]
+pub(crate) fn hold_daemon_lock_now(
+    base: Option<&Path>,
+    mesh: &MeshId,
+    author: &Nickname,
+    state_file: Option<&Path>,
+) -> Result<Option<DaemonLock>> {
+    use anyhow::Context as _;
+    let Some(claim) = daemon_claim(base, mesh, author, state_file)? else {
+        return Ok(None);
+    };
+    let held = try_hold_locks_folder(&claim)?.context("another holds the locks folder")?;
+    lock_of_start(claim, &held, mesh, author)
+}
+
+/// The daemon lock of `claim` for a start that holds the locks folder, or the refusal of a daemon that holds it.
+#[cfg(all(unix, feature = "host"))]
+fn lock_of_start(
+    claim: super::daemon_lock::DaemonClaim,
+    held: &LocksFolder,
+    mesh: &MeshId,
+    author: &Nickname,
+) -> Result<Option<DaemonLock>> {
+    match take_daemon_lock_in(&claim, held)? {
+        LockTry::Taken(file) => Ok(Some(DaemonLock::new(file, claim))),
+        LockTry::Held { holder } => Err(anyhow::Error::from(SetupError::DaemonRuns {
+            mesh: mesh.clone(),
+            nickname: author.clone(),
+            holder: holder.map_or(DaemonHolder::Lock(claim.lock_path), DaemonHolder::Process),
+        })),
+    }
+}
+
+/// The claim of the daemon lock of a nickname on a mesh in a runtime base: the lock path and the record of this
+/// process. No runtime base means no files to protect.
+/// # Errors
+/// The start of this process cannot be read, or the state path cannot be made absolute.
+#[cfg(all(unix, feature = "host"))]
+fn daemon_claim(
+    base: Option<&Path>,
+    mesh: &MeshId,
+    author: &Nickname,
+    state_file: Option<&Path>,
+) -> Result<Option<super::daemon_lock::DaemonClaim>> {
+    use super::daemon_lock::DaemonClaim;
     use super::registry::{self, DaemonRecord};
-    use crate::util;
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
-    use std::io::Write as _;
     use std::{path, process as std_process};
     let Some(base) = base else {
         return Ok(None);
     };
-    let lock_path = registry::daemon_lock_path(base, mesh, author);
-    util::ensure_parent_private(Some(base), &lock_path)?;
-    let file = open_lock(&lock_path)?;
-    if !try_lock(&file, &lock_path)? {
-        // The first start takes the lock before it writes its record, so for a moment the file holds the
-        // record of an earlier daemon: a pid that does not run now is not the holder, and the system may have
-        // given it to another process.
-        let holder: Option<DaemonRecord> = registry::read_record(&lock_path)
-            .ok()
-            .flatten()
-            .filter(|record| matches!(record.state(), registry::DaemonState::Live));
-        let pid = holder.map_or_else(|| "unknown".to_owned(), |record| record.pid.to_string());
-        anyhow::bail!(
-            "another daemon already runs as {author} on mesh {mesh} in this runtime folder (pid {pid}): use another nickname"
-        );
-    }
-    // Held from here, so that a start that fails below unlocks too.
-    let lock = DaemonLock::new(file);
     let pid = std_process::id();
     let ProcessStart::Live(start) = process::start_of(pid) else {
         anyhow::bail!("the start of this process (pid {pid}) could not be read");
@@ -1180,11 +1324,156 @@ pub(crate) fn hold_daemon_lock(
         author.clone(),
         path::absolute(state_path)?,
     );
-    // One truncate and one write under the lock. The file is never replaced: a new file would not carry the lock.
-    let mut record_file = lock.file();
-    record_file.set_len(0)?;
-    record_file.write_all(record.to_line()?.as_bytes())?;
-    Ok(Some(lock))
+    Ok(Some(DaemonClaim {
+        base: base.to_path_buf(),
+        lock_path: registry::daemon_lock_path(base, mesh, author),
+        record,
+    }))
+}
+
+/// The pid of the live daemon that the record in the held lock file `lock` names, read from the handle that was
+/// checked, with no second open of the path. The first start takes the lock
+/// before it writes its record, so for a moment the file holds the record of an earlier daemon: a pid that does not
+/// run now with the recorded start is not the holder, and the system may have given it to another process.
+#[cfg(all(unix, feature = "host"))]
+fn daemon_holder(lock: &File) -> Option<u32> {
+    use super::registry::{self, DaemonRecord};
+    let written: Option<DaemonRecord> = registry::record_in(lock).ok().flatten();
+    let holder: Option<DaemonRecord> =
+        written.filter(|line| matches!(line.state(), registry::DaemonState::Live));
+    holder.map(|line| line.pid)
+}
+
+/// Why a run whose lock file is no longer at its path does not start: the daemon that holds the file at the path, or
+/// the loss of the lock when nobody holds that file or the path names none. The caller holds the locks folder, so the
+/// try of the lock races no start.
+#[cfg(all(unix, feature = "host"))]
+fn lost_lock(mesh: &MeshId, author: &Nickname, lock_path: &Path) -> SetupError {
+    use super::registry;
+    use std::fs::TryLockError;
+    let file: File = match registry::open_existing(lock_path) {
+        Ok(file) => file,
+        Err(error) => return SetupError::internal(anyhow::Error::new(error).context(format!(
+            "the lock file {} of this daemon is gone since the setup, so the run does not start: set up the mesh again",
+            lock_path.display()
+        ))),
+    };
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => SetupError::DaemonRuns {
+            mesh: mesh.clone(),
+            nickname: author.clone(),
+            holder: daemon_holder(&file).map_or_else(
+                || DaemonHolder::Lock(lock_path.to_path_buf()),
+                DaemonHolder::Process,
+            ),
+        },
+        // The close of `file` at the return lets go of the lock that the try took.
+        Ok(()) => SetupError::internal(anyhow::anyhow!(
+            "the lock file {} of this daemon was replaced since the setup, and no daemon holds the new one, so the run does not start: set up the mesh again",
+            lock_path.display()
+        )),
+        Err(TryLockError::Error(error)) => SetupError::internal(anyhow::Error::new(error).context(format!(
+            "the lock file {} of this daemon was replaced since the setup, and its lock cannot be tried",
+            lock_path.display()
+        ))),
+    }
+}
+
+/// One try at a lock file.
+#[cfg(all(unix, feature = "host"))]
+#[derive(Debug)]
+pub(crate) enum LockTry {
+    /// This process holds the lock of the file.
+    Taken(File),
+    /// Another open of the file holds the lock.
+    Held {
+        /// The pid of the live process that the file names as its holder, if it names one.
+        holder: Option<u32>,
+    },
+}
+
+/// Open the lock file at `lock_path` (made when it is missing) and try its lock once. `holder` reads the pid of the
+/// live holder from a lock file that is held.
+#[cfg(all(unix, feature = "host"))]
+fn try_lock_file(lock_path: &Path, holder: fn(&File) -> Option<u32>) -> Result<LockTry> {
+    let file = open_lock(lock_path)?;
+    if try_lock(&file, lock_path)? {
+        Ok(LockTry::Taken(file))
+    } else {
+        Ok(LockTry::Held {
+            holder: holder(&file),
+        })
+    }
+}
+
+/// Make the locks folder of `claim` when it is missing, and take its lock: see [`LocksFolder`]. The wait for another
+/// holder is bounded by `cap`, and sleeps on the runtime. `None`: the folder stayed held for the whole cap.
+/// # Errors
+/// The folder cannot be made, opened or locked.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) async fn hold_locks_folder(
+    claim: &super::daemon_lock::DaemonClaim,
+    cap: Duration,
+) -> Result<Option<LocksFolder>> {
+    Ok(LocksFolder::hold_within(locks_folder_of(claim)?, cap).await?)
+}
+
+/// [`hold_locks_folder`] with one try and no wait. `None`: another start or run holds the folder.
+/// # Errors
+/// The folder cannot be made, opened or locked.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn try_hold_locks_folder(
+    claim: &super::daemon_lock::DaemonClaim,
+) -> Result<Option<LocksFolder>> {
+    Ok(LocksFolder::try_hold(locks_folder_of(claim)?)?)
+}
+
+/// The locks folder of `claim`, made when it is missing.
+/// # Errors
+/// The folder cannot be made, or the lock path has no folder.
+#[cfg(all(unix, feature = "host"))]
+fn locks_folder_of(claim: &super::daemon_lock::DaemonClaim) -> Result<&Path> {
+    use crate::util;
+    use anyhow::Context as _;
+    util::ensure_parent_private(Some(&claim.base), &claim.lock_path)?;
+    claim
+        .lock_path
+        .parent()
+        .context("the daemon lock file has no folder")
+}
+
+/// Take the daemon lock of `claim` and write its record into the lock file, as a start does and as a run does when a
+/// cleaner deleted the file, for a caller that holds the lock of the locks folder. The file is never replaced: a new
+/// file would not carry the lock, and the registry lists every file of the locks folder, so no temp file is made there.
+/// # Errors
+/// The lock file cannot be used, or the record cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn take_daemon_lock_in(
+    claim: &super::daemon_lock::DaemonClaim,
+    _held: &LocksFolder,
+) -> Result<LockTry> {
+    use std::io::Write as _;
+    let taken = try_lock_file(&claim.lock_path, daemon_holder)?;
+    if let LockTry::Taken(file) = &taken {
+        // One truncate and one write under the lock.
+        let mut record_file = file;
+        record_file.set_len(0)?;
+        record_file.write_all(claim.record.to_line()?.as_bytes())?;
+    }
+    Ok(taken)
+}
+
+/// Take the lock of the member key at `lock_path` and write this process into it, as a start does and as a run does
+/// when a cleaner deleted the file.
+/// # Errors
+/// The lock file cannot be used, or the line of the holder cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn take_key_lock(lock_path: &Path) -> Result<LockTry> {
+    let mut taken = try_lock_file(lock_path, key_holder)?;
+    if let LockTry::Taken(file) = &mut taken {
+        record_key_holder(file)?;
+    }
+    Ok(taken)
 }
 
 /// The lock is an OS lock of a file, and the host feature builds on a unix system only (the process
@@ -1197,11 +1486,12 @@ compile_error!(
 
 /// The error of a start that finds the member key held.
 #[cfg(all(unix, feature = "host"))]
-fn key_held_error(state: &Path, lock: &File) -> anyhow::Error {
+fn key_held_error(state: &Path, holder: Option<u32>) -> anyhow::Error {
+    let holder_pid: String = holder.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
     anyhow::anyhow!(
         "another daemon still runs on this state file and holds the member key {} (pid {}): wait for it to exit and retry, or use another nickname or --state-file",
-        state.with_extension("key").display(),
-        key_holder_pid(lock)
+        key_path(state).display(),
+        holder_pid
     )
 }
 
@@ -1254,7 +1544,7 @@ fn lock_run_counter_within(
     use std::fs::{self, TryLockError};
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::thread;
-    let lock_path = state.with_extension("run.lock");
+    let lock_path = run_lock_path(state);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false).mode(0o600);
     options.custom_flags(no_link_flags());
@@ -1262,7 +1552,7 @@ fn lock_run_counter_within(
     refuse_foreign_lock_file(&lock, &lock_path)?;
     // When the counter file was written last: a holder that lets go writes it, so a change is a start that made
     // progress, and the wait for it starts again.
-    let run_path = state.with_extension("run");
+    let run_path = run_path(state);
     // `symlink_metadata`: no link is followed. A link at the counter path moves only when it is replaced, and
     // another user cannot make progress by touching the file that the link points to.
     let moved = || {
@@ -1318,7 +1608,7 @@ fn write_run(state: &Path, run: u64) -> Result<()> {
     use std::fs::{self, File, OpenOptions};
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let run_path = state.with_extension("run");
+    let run_path = run_path(state);
     // A crash after the write and before the rename leaves the old counter, never a cut short one.
     let tmp_path = state.with_extension("run.tmp");
     let mut options = OpenOptions::new();
@@ -1408,7 +1698,7 @@ pub(crate) fn bind_to_owner(
     let (Some(state), Some(member)) = (state, keys.member.as_ref()) else {
         return keys;
     };
-    let key_path = state.with_extension("key");
+    let key_path = key_path(state);
     // The read takes the seed as well as the owner start, so the buffer wipes itself.
     let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(fs::read(&key_path).unwrap_or_default());
     let held = KeyFile::parse(&bytes).map(|file| file.owner_start);
@@ -1439,7 +1729,7 @@ pub(crate) fn bind_to_owner(
 #[cfg(all(unix, feature = "host"))]
 fn replace_member(keys: RunKeys, state: &Path, owner_start: u64) -> RunKeys {
     let member = identity::Identity::generate();
-    let key_path = state.with_extension("key");
+    let key_path = key_path(state);
     let seed = member.seed();
     let key_written = write_key_file(&key_path, seed.as_slice(), owner_start);
     let written = key_written.and_then(|()| write_run(state, 1));
@@ -1584,6 +1874,18 @@ async fn run_keys_off_the_runtime(
 /// The state path of the keys of a start, as far as it is known before the endpoint is bound: the explicit
 /// state file, or the default path of a mesh that the id names (a join or a topic). A new mesh has no id yet,
 /// and a random one, so its default state path is nobody else's.
+/// The id of the mesh that a start joins, known before setup: `None` for a new mesh, whose id setup mints.
+#[cfg(feature = "host")]
+fn known_mesh_id(kind: &SetupKind) -> Option<MeshId> {
+    match kind {
+        SetupKind::Join { mesh, .. } | SetupKind::Topic { mesh, .. } => Some(
+            MeshId::try_new(&mesh.to_string())
+                .expect("Mesh::to_string always produces a valid MeshId"),
+        ),
+        SetupKind::Create { .. } => None,
+    }
+}
+
 fn early_keys_state_path(
     kind: &SetupKind,
     state_file: Option<&Path>,
@@ -1656,7 +1958,18 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         protocols,
         transports,
     } = params;
-    // The member key is taken first, before an endpoint is bound or a topic joined: a start that another
+    // The daemon lock of a mesh that the start knows is taken first, before the member key, an endpoint or a file of
+    // the member: a start that a daemon of its nickname holds the lock of fails with `DaemonRuns`, before it makes a
+    // file of the member. A start that fails later drops the lock, which cuts its record, so the lock file names no
+    // daemon. A new mesh has a random id, so no daemon holds its lock, and it takes the lock once it has the id.
+    #[cfg(feature = "host")]
+    let known_lock: Option<DaemonLock> = match known_mesh_id(&kind) {
+        Some(id) => {
+            hold_daemon_lock(runtime_base.as_deref(), &id, &author, state_file.as_deref()).await?
+        }
+        None => None,
+    };
+    // The member key is taken next, before an endpoint is bound or a topic joined: a start that another
     // daemon holds the key of fails with nothing left behind.
     tracing::info!(target: "habilis_network::lifecycle", phase = "member_key_lock", "startup phase started");
     let early_state = early_keys_state_path(
@@ -1742,15 +2055,46 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     // Read out of `build` before anything below moves what it borrows
     // (`author`, `sink`, `rung_tx`).
 
+    // A step below that fails ends the setup: it closes the endpoint and waits for the probes of the busy rungs, as
+    // the end of a run does, so no endpoint drops unclosed.
+    let assembled_endpoints = || OwnedEndpoints {
+        router: router.clone(),
+        owner: endpoint_owner,
+        #[cfg(feature = "multihop")]
+        multihop: multihop_handle.clone(),
+    };
+    #[cfg(feature = "host")]
+    let daemon_lock: Option<DaemonLock> = match known_lock {
+        Some(lock) => Some(lock),
+        None => match hold_daemon_lock(
+            runtime_base.as_deref(),
+            &mesh_id,
+            &author,
+            state_file.as_deref(),
+        )
+        .await
+        {
+            Ok(lock) => lock,
+            Err(error) => {
+                return Err(close_assembled(assembled_endpoints(), prober_closes, error).await);
+            }
+        },
+    };
     tracing::info!(target: "habilis_network::lifecycle", phase = "run_keys", "startup phase started");
-    let keys = run_keys_for(
+    let keys = match run_keys_for(
         state_file.as_deref(),
         runtime_base.as_deref(),
         keys_in_default_state,
         (&mesh_id, &author),
         key_lock,
     )
-    .await?;
+    .await
+    {
+        Ok(keys) => keys,
+        Err(error) => {
+            return Err(close_assembled(assembled_endpoints(), prober_closes, error).await);
+        }
+    };
     tracing::info!(target: "habilis_network::lifecycle", phase = "run_keys", "startup phase completed");
     Ok(EventLoopConfig {
         mesh: MeshSpec {
@@ -1810,8 +2154,22 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             owner: None,
             #[cfg(feature = "host")]
             exit_when_owner_lost: false,
+            daemon_lock,
         },
     })
+}
+
+/// Closes what assemble made for a setup that fails after it, and gives the error of the setup back.
+async fn close_assembled(
+    owned: OwnedEndpoints,
+    prober_closes: Vec<oneshot::Receiver<()>>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    tokio::join!(
+        owned.close(),
+        super::cohost_arm::wait_for_prober_closes(prober_closes)
+    );
+    error
 }
 
 async fn assemble(
@@ -2174,6 +2532,8 @@ mod tests {
     use crate::daemon::state::RunKeys;
     #[cfg(all(unix, feature = "host"))]
     use crate::protocol::AuthorKey;
+    #[cfg(all(unix, feature = "host"))]
+    use crate::protocol::{Mesh, MeshId};
     use crate::util::js_number::{JsUint, MAX_SAFE_INTEGER};
     #[cfg(all(unix, feature = "host"))]
     use std::path::{Path, PathBuf};
@@ -2279,7 +2639,7 @@ mod tests {
             "the first start takes the lock"
         );
 
-        let error = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+        let error = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
             .expect_err("a held lock refuses the second start");
 
         let message = error.to_string();
@@ -2288,8 +2648,15 @@ mod tests {
             "the error names the pid of a dead daemon: {message}"
         );
         assert!(
-            message.contains("pid unknown"),
-            "the error names no pid that it cannot vouch for: {message}"
+            message.contains(&format!(
+                "a process holds the daemon lock {}",
+                lock_path.display()
+            )),
+            "the error does not say that a process holds the lock, and where: {message}"
+        );
+        assert!(
+            !message.contains("another daemon already runs"),
+            "the error says that a daemon runs, which no live record shows: {message}"
         );
     }
 
@@ -2335,13 +2702,43 @@ mod tests {
             "the first start takes the lock"
         );
 
-        let error = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+        let error = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
             .expect_err("a held lock refuses the second start");
 
         let message = error.to_string();
         assert!(
             message.contains(&format!("pid {pid}")),
             "the error names the live holder: {message}"
+        );
+    }
+
+    /// A start that meets the held lock of a live daemon is refused with the same typed error as a start that meets
+    /// its socket: both say that a daemon of the nickname runs on the mesh in this runtime folder.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_meets_a_held_daemon_lock_is_refused_as_a_running_daemon() {
+        use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-held-daemon-runs");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([5u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("swift-cedar").expect("a nickname");
+        let held = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
+            .expect("the first start takes the lock");
+
+        let error = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
+            .expect_err("a held lock refuses the second start");
+
+        drop(held);
+        let refusal: Option<&super::SetupError> = error.downcast_ref();
+        assert!(
+            matches!(
+                refusal,
+                Some(super::SetupError::DaemonRuns { holder: super::DaemonHolder::Process(pid), .. }) if *pid == process::id()
+            ),
+            "a held lock is not refused as a running daemon that names its pid: {error:?}"
         );
     }
 
@@ -2361,7 +2758,7 @@ mod tests {
         let mesh = Mesh::try_new(Seed::new([5u8; 32]), name, config).expect("a mesh");
         let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
         let author = Nickname::try_new("swift-cedar").expect("a nickname");
-        let held = super::hold_daemon_lock(Some(dir.path()), &id, &author, None)
+        let held = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None)
             .expect("the first start")
             .expect("a runtime base has a daemon lock");
         // a copy of the descriptor, as the child of a fork holds it before its exec
@@ -2372,7 +2769,7 @@ mod tests {
 
         drop(held);
 
-        let again = super::hold_daemon_lock(Some(dir.path()), &id, &author, None);
+        let again = super::hold_daemon_lock_now(Some(dir.path()), &id, &author, None);
         assert!(
             again.is_ok(),
             "the restart takes the daemon lock while a copy of the descriptor lives: {again:?}"
@@ -2733,7 +3130,6 @@ mod tests {
 
     /// A restarted member keeps its identity: the same state file gives the same key, and a
     /// missing file gives a new one.
-    #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_restart_keeps_its_identity() {
         let dir = TempDir::new("habilis-identity");
@@ -4791,6 +5187,364 @@ mod tests {
         });
     }
 
+    // A cleaner of old temp files deletes the lock file of a live daemon and leaves its socket. A second start of
+    // its nickname on the mesh then takes a new lock, and its bind removes the socket of the live daemon. The start
+    // must see the socket that answers, and refuse before it writes a file.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_is_refused_with_no_new_file_while_a_daemon_of_its_nickname_answers_on_the_socket() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Seed};
+            use crate::transport::ipc;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::net::UnixStream;
+            let base = TempDir::new("twin-socket");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let name = MeshName::try_new("chat").expect("a name");
+            let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+            let mesh = Mesh::try_new(Seed::new([7u8; 32]), name, config).expect("a mesh");
+            let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+            let author = Nickname::try_new("twin").expect("a nickname");
+            // The live daemon: its socket, bound as a run binds it. Its lock file is gone.
+            let _live =
+                ipc::bind(base.path(), &id, &author).expect("the socket of the live daemon");
+            let socket = ipc::socket_path(base.path(), &id, &author);
+            let state = base.path().join("second.json");
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base)
+                .state_file(state.clone());
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let refused = matches!(started, Ok(Err(super::SetupError::DaemonRuns { .. })));
+            let key_lock_made = super::key_lock_path(&state).exists();
+            let key_made = super::key_path(&state).exists();
+            let run_made = super::run_path(&state).exists();
+            let locks_made = base.path().join("locks").exists();
+            let still_answers = UnixStream::connect(&socket).is_ok();
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert!(
+                refused,
+                "a start while the daemon answers on its socket was not refused"
+            );
+            assert!(
+                !key_lock_made,
+                "a refused start made the lock file of its member key"
+            );
+            assert!(!locks_made, "a refused start made the locks folder");
+            assert!(!key_made, "a refused start made a second member key");
+            assert!(!run_made, "a refused start made a second run counter");
+            assert!(
+                still_answers,
+                "the socket of the live daemon stopped answering"
+            );
+        });
+    }
+
+    // A start that waits for the locks folder waits off the runtime: the timers of a runtime on one thread go on.
+    // The holder lets the folder go only after 5 ticks of a timer of the runtime, so a wait that stops the runtime
+    // gets no tick, and the holder lets go after its own limit.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_waits_for_the_locks_folder_lets_the_runtime_run() {
+        use crate::daemon::daemon_lock::DaemonLock;
+        use crate::daemon::registry;
+        use std::fs::File;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{self, mpsc};
+        use std::thread;
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (base, _mesh, id, author) = held_lock_start("folder-wait-runtime");
+            let lock_path = registry::daemon_lock_path(base.path(), &id, &author);
+            let locks = lock_path.parent().expect("the locks folder").to_path_buf();
+            fs::create_dir_all(&locks).expect("the locks folder");
+            let folder = File::open(&locks).expect("the locks folder opens");
+            folder.lock().expect("the locks folder is locked");
+            let (ticked_tx, ticked_rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel();
+            let holder = thread::spawn(move || {
+                let ticked = ticked_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+                drop(folder.unlock());
+                ticked
+            });
+            // shared by the timer task, which counts, and the test, which reads the count
+            let ticks = sync::Arc::new(AtomicUsize::new(0));
+            let counted = sync::Arc::clone(&ticks);
+            let ticker = tokio::spawn(async move {
+                loop {
+                    time::sleep(Duration::from_millis(10)).await;
+                    if counted.fetch_add(1, Ordering::Relaxed) == 4 {
+                        let _sent: Result<(), mpsc::SendError<()>> = ticked_tx.send(());
+                    }
+                }
+            });
+
+            let lock: Option<DaemonLock> =
+                super::hold_daemon_lock(Some(base.path()), &id, &author, None)
+                    .await
+                    .expect("the start takes the lock once the folder is free");
+
+            ticker.abort();
+            let ticked_while_held: bool = holder.join().expect("the holder ends");
+            drop(lock);
+            assert!(
+                ticked_while_held,
+                "the timers of the runtime stopped while the start waited for the locks folder ({} ticks)",
+                ticks.load(Ordering::Relaxed)
+            );
+        });
+    }
+
+    // A caller can drop a start while it waits for the locks folder. The dropped start writes no record into the lock
+    // file: a record that names this live process with no lock behind it would make a later start take the lock of
+    // a daemon that does not run.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_dropped_while_it_waits_for_the_locks_folder_writes_no_record() {
+        use crate::daemon::registry;
+        use std::fs::File;
+        use std::io;
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (base, _mesh, id, author) = held_lock_start("folder-wait-drop");
+            let lock_path = registry::daemon_lock_path(base.path(), &id, &author);
+            let locks = lock_path.parent().expect("the locks folder").to_path_buf();
+            fs::create_dir_all(&locks).expect("the locks folder");
+            let folder = File::open(&locks).expect("the locks folder opens");
+            folder.lock().expect("the locks folder is locked");
+
+            let start = super::hold_daemon_lock(Some(base.path()), &id, &author, None);
+            let dropped = time::timeout(Duration::from_millis(100), start)
+                .await
+                .is_err();
+            drop(folder.unlock());
+            time::sleep(Duration::from_millis(300)).await;
+
+            let record = registry::read_record(&lock_path);
+            assert!(dropped, "the start did not wait for the locks folder");
+            assert!(
+                matches!(&record, Ok(None))
+                    || record
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                "the dropped start wrote a record into the lock file: {record:?}"
+            );
+        });
+    }
+
+    /// A runtime base, a mesh to join, its id and a nickname, for a start that meets a daemon that holds its lock.
+    #[cfg(all(unix, feature = "host"))]
+    fn held_lock_start(tag: &str) -> (TempDir, Mesh, MeshId, Nickname) {
+        use crate::protocol::{MeshConfig, MeshName, Seed};
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = TempDir::new(tag);
+        fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+            .expect("a private runtime base");
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([8u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        let author = Nickname::try_new("twin").expect("a nickname");
+        (base, mesh, id, author)
+    }
+
+    // A daemon of an in-process driver binds no socket, so only its locks keep a twin out. A start of its nickname
+    // with the same state file meets the lock of the member key and the daemon lock: the refusal is the typed one
+    // of the daemon lock.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_with_the_state_file_of_a_daemon_that_holds_its_locks_is_refused_as_a_daemon_that_runs()
+     {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (base, mesh, id, author) = held_lock_start("twin-lock-same");
+            let state = base.path().join("first.json");
+            let _daemon_lock =
+                super::hold_daemon_lock(Some(base.path()), &id, &author, Some(&state))
+                    .await
+                    .expect("the first daemon takes its lock");
+            let _key_lock = super::hold_member_key(Some(&state))
+                .expect("the first daemon takes its member key");
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base)
+                .state_file(state);
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let refusal: String = match &started {
+                Ok(Err(error)) => format!("{error:?}"),
+                Ok(Ok(_)) => "a start".to_owned(),
+                Err(_) => "a timeout".to_owned(),
+            };
+            let refused = matches!(
+                &started,
+                Ok(Err(super::SetupError::DaemonRuns {
+                    mesh: refused_mesh,
+                    nickname,
+                    holder: super::DaemonHolder::Process(pid),
+                })) if *refused_mesh == id && nickname.as_str() == "twin" && *pid == process::id()
+            );
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert!(
+                refused,
+                "a start that meets the held locks of a daemon of its nickname was not refused as that daemon, which runs in this process: {refusal}"
+            );
+        });
+    }
+
+    // A start of the nickname with another state file meets only the daemon lock. It is refused before it writes a
+    // member key or a run counter.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_with_another_state_file_beside_a_daemon_that_holds_its_lock_writes_no_member_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (base, mesh, id, author) = held_lock_start("twin-lock-other");
+            let first = base.path().join("first.json");
+            let _daemon_lock =
+                super::hold_daemon_lock(Some(base.path()), &id, &author, Some(&first))
+                    .await
+                    .expect("the first daemon takes its lock");
+            let state = base.path().join("second.json");
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base)
+                .state_file(state.clone());
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let refused = matches!(started, Ok(Err(super::SetupError::DaemonRuns { .. })));
+            let key_lock_made = super::key_lock_path(&state).exists();
+            let key_made = super::key_path(&state).exists();
+            let run_made = super::run_path(&state).exists();
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert!(
+                refused,
+                "a start beside a daemon that holds its lock was not refused in setup"
+            );
+            assert!(
+                !key_lock_made,
+                "a refused start made the lock file of its member key"
+            );
+            assert!(!key_made, "a refused start made a member key");
+            assert!(!run_made, "a refused start made a run counter");
+        });
+    }
+
+    // A new mesh takes its daemon lock after assemble, once it has the id. A lock that fails there ends the setup,
+    // and the setup closes the endpoint and the probes that assemble made: an endpoint that drops with no close makes
+    // iroh log an ERROR, which fails the test.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_that_fails_after_assemble_closes_its_endpoint() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::{MeshConfig, MeshName};
+            let (base, _mesh, _id, author) = held_lock_start("lock-after-assemble");
+            // A file where the locks folder goes: the lock of the new mesh cannot be taken.
+            fs::write(base.path().join("locks"), b"not a folder")
+                .expect("a file at the locks path");
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base);
+            let kind = super::SetupKind::Create {
+                name: MeshName::try_new("chat").expect("a name"),
+                config: MeshConfig::resolve(&[], None, &[]).expect("a loopback config"),
+                advertise: None,
+                password: None,
+                invite_only: false,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let failed = matches!(started, Ok(Err(_)));
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert!(
+                failed,
+                "a setup whose daemon lock cannot be taken did not fail"
+            );
+        });
+    }
+
+    // A daemon that crashed leaves its socket file, and nothing listens on it. A restart must go on: only a socket
+    // that answers is a live daemon.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_goes_on_past_a_socket_file_that_no_daemon_listens_on() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Seed};
+            use crate::transport::ipc;
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::net::UnixListener;
+            let base = TempDir::new("stale-socket");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let name = MeshName::try_new("chat").expect("a name");
+            let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+            let mesh = Mesh::try_new(Seed::new([8u8; 32]), name, config).expect("a mesh");
+            let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+            let author = Nickname::try_new("crashed").expect("a nickname");
+            util::ensure_mesh_runtime_dir(base.path(), id.as_str()).expect("the mesh folder");
+            let socket = ipc::socket_path(base.path(), &id, &author);
+            drop(UnixListener::bind(&socket).expect("a socket of a daemon that crashed"));
+            assert!(
+                Path::new(&socket).exists(),
+                "the premise: the socket file stays"
+            );
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base);
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            let outcome: String = match &started {
+                Ok(Ok(_)) => "set up".to_owned(),
+                Ok(Err(error)) => format!("refused: {error}"),
+                Err(_) => "timed out".to_owned(),
+            };
+            if let Ok(Ok(set_up)) = started {
+                drop(leave_and_keep_handles(set_up).await);
+            }
+            assert_eq!(
+                outcome, "set up",
+                "a socket file with no daemon stopped a restart"
+            );
+        });
+    }
+
     // A node never starts again under its nickname, so the chunk folder that the run opened under
     // the runtime base is of no use after a clean leave.
     #[cfg(all(unix, feature = "host"))]
@@ -4835,6 +5589,255 @@ mod tests {
         });
     }
 
+    /// The record line of a daemon that the live process `pid` stands for.
+    #[cfg(all(unix, feature = "host"))]
+    fn twin_record_line(pid: u32, base: &Path) -> String {
+        use crate::daemon::registry::DaemonRecord;
+        use crate::protocol::MeshId;
+        use crate::util::js_number::JsUint;
+        use crate::util::process as system;
+        use crate::util::process_start::ProcessStart;
+        let ProcessStart::Live(start) = system::start_of(pid) else {
+            panic!("the start of pid {pid} could not be read");
+        };
+        let record = DaemonRecord::new(
+            pid,
+            JsUint::new(start).expect("a start below the bound"),
+            MeshId::from("abcdefghijkmnpqr"),
+            Nickname::from("twin"),
+            base.join("twin.json"),
+        );
+        record.to_line().expect("a record line")
+    }
+
+    // A cleaner deleted the lock file of a live daemon, and a twin start holds a new lock file at its path. The twin
+    // bound the control socket at the same path and uses the same chunk folder, so the end of the first daemon must
+    // leave them.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_daemon_whose_lock_file_a_twin_holds_leaves_the_chunk_folder_at_its_end() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.allow_warn(
+            "habilis_network::lifecycle",
+            "another daemon of this nickname holds a new one",
+        );
+        ::habilis_network_test_tracing::run(guard, async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-holds-lock");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            let deadline = time::Instant::now() + Duration::from_secs(10);
+            while !(folder.exists() && lock.exists()) && time::Instant::now() < deadline {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
+            let twin_lock = fs::File::create(&lock).expect("the twin makes a new lock file");
+            twin_lock
+                .try_lock()
+                .expect("the twin holds the new lock file");
+            let twin_record = twin_record_line(twin_process.id(), &runtime_base);
+            fs::write(&lock, twin_record).expect("the twin writes its record");
+
+            node.leave().await.expect("the first node leaves");
+            drop(twin_process.kill());
+            drop(twin_process.wait());
+
+            assert!(
+                folder.exists(),
+                "the end of the first daemon removed the chunk folder that its twin uses"
+            );
+        });
+    }
+
+    // A caller kept a setup and did not start its run. A cleaner deleted the lock file, and a twin start holds a new
+    // lock file at its path. The run of the kept setup must not start beside the twin: it makes no shared file, such
+    // as the chunk folder, and it ends with an error.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_run_whose_lock_file_a_twin_took_after_the_setup_does_not_start() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::error::Error;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-took-lock");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
+            let twin_lock = fs::File::create(&lock).expect("the twin makes a new lock file");
+            twin_lock
+                .try_lock()
+                .expect("the twin holds the new lock file");
+            fs::write(&lock, twin_record_line(twin_process.id(), &runtime_base))
+                .expect("the twin writes its record");
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_millis(500)).await;
+            let made_folder = folder.exists();
+            let left = node.leave().await;
+            let twin_pid = twin_process.id();
+            drop(twin_process.kill());
+            drop(twin_process.wait());
+
+            assert!(
+                !made_folder,
+                "the run made the chunk folder of the twin that holds the new lock file"
+            );
+            let error =
+                left.expect_err("the run started beside the twin that holds the new lock file");
+            let mut refusal: String = error.to_string();
+            let mut cause: Option<&(dyn Error + 'static)> = error.source();
+            while let Some(inner) = cause {
+                refusal.push_str(": ");
+                refusal.push_str(&inner.to_string());
+                cause = inner.source();
+            }
+            assert!(
+                refusal.contains(&format!("(pid {twin_pid})")),
+                "the error of the run does not name the twin that holds the new lock file: {refusal}"
+            );
+        });
+    }
+
+    // A twin start holds the locks folder when the run of a kept setup starts, and it takes a new lock file at the
+    // path while it holds the folder. The run must not make a shared file before the twin lets go of the folder: it
+    // then finds the lock file of the twin at its path, makes no chunk folder, and ends with an error.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_run_waits_for_a_start_that_holds_the_locks_folder_before_it_makes_a_shared_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::error::Error;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-holds-folder");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let locks_folder = fs::File::open(lock.parent().expect("the lock file has a folder"))
+                .expect("the locks folder opens");
+            locks_folder
+                .try_lock()
+                .expect("the twin start holds the locks folder");
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_millis(500)).await;
+            fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
+            let twin_lock = fs::File::create(&lock).expect("the twin makes a new lock file");
+            twin_lock
+                .try_lock()
+                .expect("the twin holds the new lock file");
+            fs::write(&lock, twin_record_line(twin_process.id(), &runtime_base))
+                .expect("the twin writes its record");
+            let made_folder_while_held = folder.exists();
+            locks_folder
+                .unlock()
+                .expect("the twin start lets go of the locks folder");
+            time::sleep(Duration::from_millis(500)).await;
+            let made_folder = folder.exists();
+            let left = node.leave().await;
+            let twin_pid = twin_process.id();
+            drop(twin_process.kill());
+            drop(twin_process.wait());
+
+            assert!(
+                !made_folder_while_held && !made_folder,
+                "the run made the chunk folder while a twin start held the locks folder \
+                 (made while held: {made_folder_while_held})"
+            );
+            let error =
+                left.expect_err("the run started beside the twin that holds the new lock file");
+            let mut refusal: String = error.to_string();
+            let mut cause: Option<&(dyn Error + 'static)> = error.source();
+            while let Some(inner) = cause {
+                refusal.push_str(": ");
+                refusal.push_str(&inner.to_string());
+                cause = inner.source();
+            }
+            assert!(
+                refusal.contains(&format!("(pid {twin_pid})")),
+                "the error of the run does not name the twin that holds the new lock file: {refusal}"
+            );
+        });
+    }
+
     // The runtime folder keys the chunk folder, the control socket and the tracing log by mesh and
     // nickname, so one runtime base holds one live daemon for each pair. A second start with
     // another state file passes the lock of its state file, and it must not clear the chunk folder
@@ -4843,13 +5846,14 @@ mod tests {
     #[test]
     fn a_second_start_of_the_same_nickname_on_the_mesh_leaves_the_chunk_folder_of_the_first() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::MeshId;
             use crate::util;
             use std::os::unix::fs::PermissionsExt as _;
             let base = TempDir::new("second-start-chunks");
             fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
                 .expect("a private runtime base");
             let runtime_base = base.path().to_path_buf();
-            let start = |mesh: Option<String>, state: &str| {
+            let set_up = |mesh: Option<String>, state: &str| {
                 let runtime_base = runtime_base.clone();
                 let state = runtime_base.join(state);
                 async move {
@@ -4862,9 +5866,14 @@ mod tests {
                             .max_connections(8)
                             .runtime_base(runtime_base.clone())
                             .state_file(state);
-                    let config = super::setup_mesh(kind, params)
-                        .await
-                        .expect("a loopback mesh sets up");
+                    super::setup_mesh(kind, params).await
+                }
+            };
+            let start = |mesh: Option<String>, state: &str| {
+                let runtime_base = runtime_base.clone();
+                let setup = set_up(mesh, state);
+                async move {
+                    let config = setup.await.expect("a loopback mesh sets up");
                     let folder = super::default_chunks_path(
                         &runtime_base,
                         &config.mesh.mesh,
@@ -4890,14 +5899,17 @@ mod tests {
             let marker = folder.join("marker");
             fs::write(&marker, b"the first run uses this folder").expect("a file in the folder");
 
-            let (second, second_folder, _) = start(Some(mesh.clone()), "second.json").await;
+            let second = set_up(Some(mesh.clone()), "second.json").await;
+            let mesh_id = MeshId::try_new(&mesh).expect("the id of the first mesh");
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let second_folder = super::default_chunks_path(&runtime_base, &mesh_id, &twin);
             assert_eq!(folder, second_folder, "both starts name one chunk folder");
             let cleared_by = time::Instant::now() + Duration::from_secs(2);
             while marker.exists() && time::Instant::now() < cleared_by {
                 time::sleep(Duration::from_millis(20)).await;
             }
             let kept = marker.exists();
-            let refused = second.leave().await;
+            let refused = second;
             first.leave().await.expect("the first node leaves");
             let lock = base
                 .path()
@@ -4914,8 +5926,370 @@ mod tests {
                 "the second start cleared the chunk folder of the first run"
             );
             assert!(
-                refused.is_err(),
+                matches!(refused, Err(super::SetupError::DaemonRuns { .. })),
                 "a second daemon of the same nickname on the mesh is refused"
+            );
+        });
+    }
+
+    // A caller kept a setup and did not start its run. A cleaner deleted the lock file, and a twin start made a new
+    // lock file at its path and wrote its record, but nobody holds the lock of that file now. The run must not start,
+    // and it must not say that a daemon runs: no daemon holds the lock, so the caller can set up again.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_run_whose_lock_file_was_replaced_by_a_free_one_does_not_report_a_daemon() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::error::Error;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-left-free-lock");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            fs::remove_file(&lock).expect("the cleaner deletes the lock file");
+            let mut twin_process = process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("a process that stands for the twin");
+            fs::write(&lock, twin_record_line(twin_process.id(), &runtime_base))
+                .expect("the twin makes a new lock file with its record, and holds no lock of it");
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_millis(500)).await;
+            let made_folder = folder.exists();
+            let left = node.leave().await;
+            let twin_pid = twin_process.id();
+            drop(twin_process.kill());
+            drop(twin_process.wait());
+
+            assert!(
+                !made_folder,
+                "the run made the chunk folder after its lock file was replaced"
+            );
+            let error = left.expect_err("the run started after its lock file was replaced");
+            let mut refusal: String = error.to_string();
+            let mut cause: Option<&(dyn Error + 'static)> = error.source();
+            while let Some(inner) = cause {
+                refusal.push_str(": ");
+                refusal.push_str(&inner.to_string());
+                cause = inner.source();
+            }
+            assert!(
+                !refusal.contains("already runs")
+                    && !refusal.contains(&format!("(pid {twin_pid})")),
+                "the run says that a daemon runs, but no daemon holds the new lock file: {refusal}"
+            );
+            assert!(
+                refusal.contains("set up the mesh again"),
+                "the error of the run does not tell the caller to set up again: {refusal}"
+            );
+        });
+    }
+
+    // A start that knows its mesh waits for the locks folder that another start or run holds. A run of its nickname
+    // binds the control socket in that time, and a cleaner deleted the lock file of that run. The start must not take
+    // a new lock file beside the run: it sees the socket under the hold of the folder, and it is refused.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_waited_for_the_locks_folder_sees_a_socket_bound_in_the_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use crate::transport::ipc;
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::net::UnixListener;
+            use tokio::task;
+            let base = TempDir::new("sfw");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let mesh = known_loopback_mesh(9);
+            let mesh_id = MeshId::try_new(&mesh).expect("the id of the mesh");
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let lock = registry::daemon_lock_path(&runtime_base, &mesh_id, &twin);
+            let folder_path = lock.parent().expect("the lock file has a folder");
+            fs::create_dir(folder_path).expect("the locks folder");
+            fs::set_permissions(folder_path, fs::Permissions::from_mode(0o700))
+                .expect("a private locks folder");
+            let locks_folder = fs::File::open(folder_path).expect("the locks folder opens");
+            locks_folder
+                .try_lock()
+                .expect("another start holds the locks folder");
+
+            let options = membership::JoinOptions::default().mesh(Some(mesh));
+            let (kind, author) =
+                membership::resolve_kind(&options, Some(twin.clone())).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("second.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let start = task::spawn(super::setup_mesh(kind, params));
+            time::sleep(Duration::from_millis(500)).await;
+            util::ensure_mesh_runtime_dir(&runtime_base, mesh_id.as_str())
+                .expect("the folder of the mesh");
+            let socket = UnixListener::bind(ipc::socket_path(&runtime_base, &mesh_id, &twin))
+                .expect("the run binds its control socket");
+            locks_folder
+                .unlock()
+                .expect("the other start lets go of the locks folder");
+            let set_up = start.await.expect("the start ends");
+            drop(socket);
+
+            assert!(
+                matches!(
+                    set_up,
+                    Err(super::SetupError::DaemonRuns {
+                        holder: super::DaemonHolder::Socket,
+                        ..
+                    })
+                ),
+                "a start took the lock beside a run that answers on its control socket"
+            );
+        });
+    }
+
+    // A run waits for the locks folder before it makes a shared file, and another start holds that folder. The caller
+    // leaves the node in that wait. The run must see the quit, close the endpoints of its setup, and end: the leave
+    // returns at once, and does not abort a run that is still in the wait.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_leave_ends_a_run_that_waits_for_the_locks_folder() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("quit-in-folder-wait");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let locks_folder = fs::File::open(lock.parent().expect("the lock file has a folder"))
+                .expect("the locks folder opens");
+            locks_folder
+                .try_lock()
+                .expect("another start holds the locks folder");
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let node = node::Node::spawn(
+                config,
+                membership::MembershipApp::new(inbound_tx),
+                None,
+                SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_millis(300)).await;
+            let asked = time::Instant::now();
+            let left = node.leave().await;
+            let took = asked.elapsed();
+            let made_folder = folder.exists();
+            drop(locks_folder);
+
+            assert!(
+                left.is_ok() && took < Duration::from_secs(5),
+                "the leave of a run in the wait for the locks folder took {took:?} and gave {left:?}"
+            );
+            assert!(
+                !made_folder,
+                "the run made the chunk folder while another start held the locks folder"
+            );
+        });
+    }
+
+    // The run checks its lock file under the hold of the locks folder, and it must keep that hold until it made its
+    // shared files. A twin start tries the folder right after the check, while the run seeds its state file, which
+    // comes before the chunk folder: the try must fail. A run that let go of the hold right after the check would let
+    // the twin take a new lock file at the path before the run made the chunk folder.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_twin_cannot_take_the_locks_folder_between_the_check_of_a_run_and_its_shared_files() {
+        use crate::daemon::app::NodeDriver;
+        use crate::daemon::handler_ctx::HandlerCtx;
+        use crate::daemon::state::EventLoopState;
+        use crate::daemon::state_file::StateFile;
+        use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+        use crate::protocol::messages::Authored;
+        use std::sync::{Mutex, mpsc as std_mpsc};
+
+        /// An app that stops the run where it seeds the state file, after the check of the lock file and before the
+        /// chunk folder. It says that the run is there, and lets the run go on when the twin is done.
+        struct PausedAtStateFile {
+            reached: std_mpsc::Sender<()>,
+            resume: Mutex<std_mpsc::Receiver<()>>,
+        }
+
+        #[async_trait::async_trait]
+        impl NodeApp for PausedAtStateFile {
+            fn classify(&self, _message: &Authored) -> AppClass {
+                AppClass::BEAT.union(AppClass::VALID)
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                _frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _context: &HandlerCtx<'_>,
+            ) -> bool {
+                false
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl NodeDriver for PausedAtStateFile {
+            type Session = ();
+            type Http = ();
+            type Ipc = ();
+
+            fn init_state_file(&self, _state_file: Option<&StateFile>) {
+                let _ = self.reached.send(());
+                if let Ok(resume) = self.resume.lock() {
+                    let _ = resume.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("twin-after-check");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let options = membership::JoinOptions::default();
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            let state_file: PathBuf = runtime_base.join("first.json");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let folder =
+                super::default_chunks_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let lock =
+                registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
+            let locks_folder = fs::File::open(lock.parent().expect("the lock file has a folder"))
+                .expect("the locks folder opens");
+
+            let (reached_tx, reached_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            // The run stops on the thread of the runtime, so the twin tries the folder on a thread of its own.
+            let twin_start = thread::spawn(move || {
+                let reached = reached_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+                let taken = reached && locks_folder.try_lock().is_ok();
+                let made_folder = folder.exists();
+                drop(locks_folder);
+                let _ = resume_tx.send(());
+                (reached, taken, made_folder)
+            });
+            let node = node::Node::spawn(
+                config,
+                PausedAtStateFile {
+                    reached: reached_tx,
+                    resume: Mutex::new(resume_rx),
+                },
+                None,
+                SignalHandling::Leave,
+            );
+            while !twin_start.is_finished() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            let (reached, taken, made_folder) = twin_start.join().expect("the twin start ends");
+            let left = node.leave().await;
+
+            assert!(
+                reached && !made_folder,
+                "the run did not stop between its check and its chunk folder (stopped: {reached}, \
+                 folder made: {made_folder})"
+            );
+            assert!(
+                !taken,
+                "a twin took the locks folder after the run checked its lock file and before it made its shared \
+                 files"
+            );
+            left.expect("the node leaves");
+        });
+    }
+
+    /// The id of a loopback mesh that no run serves, for a start that knows its mesh.
+    #[cfg(all(unix, feature = "host"))]
+    fn known_loopback_mesh(seed: u8) -> String {
+        use crate::protocol::{MeshConfig, MeshName, Seed};
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let name = MeshName::try_new("twin-mesh").expect("a valid mesh name");
+        let mesh = Mesh::try_new(Seed::new([seed; 32]), name, config).expect("a loopback mesh");
+        mesh.to_string()
+    }
+
+    // A start that knows its mesh takes the daemon lock first and writes its record. A later step of the setup
+    // fails, so no daemon runs: the lock file must not keep a record that names this live process.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_that_fails_after_it_took_the_daemon_lock_leaves_no_record() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::registry;
+            use std::os::unix::fs::PermissionsExt as _;
+            let base = TempDir::new("failed-setup-record");
+            fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))
+                .expect("a private runtime base");
+            let runtime_base = base.path().to_path_buf();
+            let mesh = known_loopback_mesh(7);
+            let options = membership::JoinOptions::default().mesh(Some(mesh.clone()));
+            let twin = Nickname::try_new("twin").expect("a valid nickname");
+            let (kind, author) = membership::resolve_kind(&options, Some(twin)).expect("a kind");
+            // Nothing makes the folder of a state file, so the setup fails after it took the daemon lock.
+            let state_file: PathBuf = runtime_base.join("missing").join("first.json");
+            let mesh_id = MeshId::try_new(&mesh).expect("the id of the mesh");
+            let lock = registry::daemon_lock_path(&runtime_base, &mesh_id, &author);
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base.clone())
+                .state_file(state_file);
+            let set_up = super::setup_mesh(kind, params).await;
+            let record = registry::read_record(&lock);
+
+            assert!(
+                set_up.is_err(),
+                "a setup with no folder for its state file did not fail"
+            );
+            assert!(
+                matches!(record, Ok(None)),
+                "the lock file of a failed setup keeps a record of this process: {record:?}"
             );
         });
     }

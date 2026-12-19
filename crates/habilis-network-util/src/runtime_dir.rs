@@ -377,6 +377,63 @@ pub fn is_under_runtime_base(base: &path::Path, path: &path::Path) -> bool {
     path.starts_with(base)
 }
 
+/// The flags of an open that follows no link at the last part of its path: a link that took the path of a file of
+/// the run makes the open fail, and the file that the link points to is not opened.
+///
+/// ```no_run
+/// use std::fs::OpenOptions;
+/// use std::os::unix::fs::OpenOptionsExt as _;
+///
+/// use habilis_network_util::no_link_flags;
+///
+/// # fn demo() -> std::io::Result<()> {
+/// let log = OpenOptions::new().append(true).custom_flags(no_link_flags()).open("node.log")?;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(all(unix, feature = "host"))]
+#[must_use]
+pub fn no_link_flags() -> i32 {
+    use rustix::fs::OFlags;
+    i32::try_from(OFlags::NOFOLLOW.bits()).unwrap_or(0)
+}
+
+/// Opens `path` with `options` as a regular file: the open follows no link at the last part of the path
+/// ([`no_link_flags`]) and does not wait. A FIFO with no reader fails the open, in place of a wait for a reader, and
+/// any file that is not a regular file (a FIFO with a reader, a device, a socket) is refused. The file then waits
+/// on a write again, as a regular file does.
+///
+/// ```no_run
+/// use std::fs::OpenOptions;
+///
+/// use habilis_network_util::open_regular_file;
+///
+/// # fn demo() -> std::io::Result<()> {
+/// let log = open_regular_file(OpenOptions::new().create(true).append(true), "node.log".as_ref())?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+/// The open fails, or `path` names a file that is not a regular file.
+#[cfg(all(unix, feature = "host"))]
+pub fn open_regular_file(options: &mut fs::OpenOptions, path: &path::Path) -> io::Result<fs::File> {
+    use rustix::fs::{self as unix_fs, OFlags};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0);
+    let file = options.custom_flags(flags).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "the path names a file that is not a regular file",
+        ));
+    }
+    let open_flags: OFlags = unix_fs::fcntl_getfl(&file)?;
+    unix_fs::fcntl_setfl(&file, open_flags - OFlags::NONBLOCK)?;
+    Ok(file)
+}
+
 /// Prepare the parent directory of a file about to be written at `path`, with
 /// the fail-closed base policy in one place: when `path` is under `base`,
 /// validate the private base first (aborting on a squat/symlink) so
@@ -496,8 +553,24 @@ mod tests {
 
     use super::{
         RuntimeBaseCheck, check_runtime_base, check_runtime_base_owned_by, current_uid,
-        ensure_runtime_base, runtime_base_with,
+        ensure_runtime_base, open_regular_file, runtime_base_with,
     };
+
+    // A regular file that the open took without a wait waits on a write again, as any regular file does.
+    #[test]
+    fn a_regular_file_opened_without_a_wait_waits_on_a_write_again() {
+        use rustix::fs::{self as rustix_fs, OFlags};
+
+        let root = TempRoot::new("regular-open");
+        let path = root.0.join("node.log");
+        let file = open_regular_file(fs::OpenOptions::new().create(true).write(true), &path)
+            .expect("a regular file opens");
+        let flags: OFlags = rustix_fs::fcntl_getfl(&file).expect("the flags of the file");
+        assert!(
+            !flags.contains(OFlags::NONBLOCK),
+            "the open left O_NONBLOCK on the regular file: {flags:?}"
+        );
+    }
 
     /// A test folder under the temp dir, removed also when an assertion fails.
     struct TempRoot(PathBuf);

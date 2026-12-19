@@ -1,8 +1,10 @@
 use std::{error, fmt};
+
 /// Why the event loop of a mesh stopped with an error.
 ///
 /// [`EventLoopError::Internal`] holds the causes that no caller acts on: the loop ended
-/// on a failure of one of its tasks or of its endpoint. It keeps their text and chain.
+/// on a failure of one of its tasks or of its endpoint. It keeps their text and chain. A start that a caller acts on
+/// fails before the run: `setup_mesh` gives a [`SetupError`](crate::runtime::SetupError).
 ///
 /// # Examples
 ///

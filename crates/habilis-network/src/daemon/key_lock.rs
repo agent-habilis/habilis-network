@@ -21,8 +21,8 @@ impl KeyLock {
         Self { file }
     }
 
-    /// The lock file, for a copy of its descriptor in a test.
-    #[cfg(all(test, unix, feature = "host"))]
+    /// The lock file, to keep its times fresh, or for a copy of its descriptor in a test.
+    #[cfg(all(unix, feature = "host"))]
     pub(crate) fn file(&self) -> &File {
         &self.file
     }

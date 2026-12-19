@@ -108,6 +108,15 @@ impl BlobStore {
         })
     }
 
+    /// The spool file of each blob that the ledger names.
+    pub(crate) fn spool_files(&self) -> Vec<PathBuf> {
+        self.ledger
+            .entries
+            .values()
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
     /// The entry for `hash`, if spooled.
     pub(crate) fn get(&self, hash: &BlobDigest) -> Option<&BlobEntry> {
         self.ledger.entries.get(hash)

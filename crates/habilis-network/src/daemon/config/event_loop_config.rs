@@ -3,6 +3,8 @@
 use super::co_host_policy::CoHostPolicy;
 use super::driver_mode::DriverMode;
 use super::endpoint_owner::EndpointOwner;
+#[cfg(feature = "host")]
+use crate::daemon::daemon_lock::DaemonLock;
 use crate::daemon::setup::LiveCount;
 #[cfg(feature = "host")]
 use crate::daemon::shutdown::{Owner, OwnerPidError};
@@ -229,6 +231,10 @@ pub(crate) struct RuntimeConfig {
     /// Set by [`set_exit_when_owner_lost`](EventLoopConfig::set_exit_when_owner_lost).
     #[cfg(feature = "host")]
     pub(crate) exit_when_owner_lost: bool,
+    /// The lock of the one live daemon of this nickname on the mesh, which setup took before it wrote a file. The run
+    /// holds it until it ends. `None` with no runtime base.
+    #[cfg(feature = "host")]
+    pub(crate) daemon_lock: Option<DaemonLock>,
 }
 
 impl fmt::Debug for RuntimeConfig {

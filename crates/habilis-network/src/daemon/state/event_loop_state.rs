@@ -17,6 +17,8 @@ use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 
+#[cfg(feature = "host")]
+use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -929,6 +931,9 @@ pub struct EventLoopState {
     pub(crate) pending_outbound: BoundedQueue<(Verified, WireFrame)>,
     #[cfg(feature = "host")]
     pub(crate) state_file: Option<StateFile>,
+    /// The files of this run that the state refresh keeps fresh. Empty until the run hands them over.
+    #[cfg(feature = "host")]
+    pub(crate) keep_fresh: KeepFresh,
     /// The lock on the member key of this start, held as long as this node runs. Its state file
     /// holds it too (see [`state_file_holding_the_key_lock`]).
     #[expect(dead_code, reason = "held for the lock it carries, never read")]
@@ -1220,6 +1225,8 @@ impl EventLoopState {
                 init.state_file,
                 init.keys.key_lock.clone(),
             ),
+            #[cfg(feature = "host")]
+            keep_fresh: KeepFresh::default(),
             key_lock: init.keys.key_lock,
             live_count: None,
             receive_memory: ReceiveMemory::default(),

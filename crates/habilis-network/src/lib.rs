@@ -128,6 +128,9 @@ pub mod util {
     pub use habilis_network_util::process;
     #[cfg(feature = "host")]
     pub use habilis_network_util::process_start;
+    // The walks that keep the files of a live run fresh: the state refresh and the blob server use them.
+    #[cfg(all(unix, feature = "host"))]
+    pub use habilis_network_util::folder_walk;
 
     /// Deferred `tracing` sink and the pinned directive filter.
     pub mod logging {

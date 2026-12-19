@@ -53,6 +53,8 @@ use std::process as std_process;
 pub(super) use owned_endpoints::OwnedEndpoints;
 pub(super) use owned_files::OwnedFiles;
 #[cfg(feature = "host")]
+pub(super) use owned_files::remove_set_aside;
+#[cfg(feature = "host")]
 pub(crate) use owner::Owner;
 #[cfg(feature = "host")]
 pub use owner_pid_error::OwnerPidError;
