@@ -470,7 +470,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use crate::daemon::keep_fresh::KeepFresh;
             use iroh::endpoint::presets;
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
             use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
             use std::path::{Path, PathBuf};
             use std::time::{Duration, SystemTime};

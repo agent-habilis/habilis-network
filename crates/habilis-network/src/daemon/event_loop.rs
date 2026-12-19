@@ -76,7 +76,9 @@ use super::config::{
 #[cfg(feature = "host")]
 use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
-use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
+use super::heal::{
+    GossipLink, ResubscribeEnv, apply_rung_change, relink_after_lag, resubscribe_tick, run_heal,
+};
 #[cfg(feature = "host")]
 use super::keep_fresh::KeepFresh;
 #[cfg(feature = "host")]
@@ -173,6 +175,7 @@ async fn run_checked<Driver: NodeDriver>(
     else {
         return Ok(());
     };
+    let _run_guard = entry.run_guard;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, entry.claim.named);
     #[cfg(not(feature = "host"))]
@@ -199,7 +202,8 @@ async fn run_checked<Driver: NodeDriver>(
     let (ipc_rx, owned_files) = open_run_control_socket(
         entry.ipc_disabled,
         runtime.runtime_base.as_deref(),
-        &mesh,
+        &mesh.mesh,
+        &mesh.author,
         &entry.owned,
         &runtime.sink,
         &mut state,
@@ -324,6 +328,8 @@ struct RunEntry {
     external_quit_rx: Option<mpsc::Receiver<()>>,
     external_msg_tx: Option<broadcast::Sender<Authored>>,
     ipc_disabled: bool,
+    // Held for the run: the signal handlers end with it.
+    run_guard: shutdown::RunGuard,
     #[cfg(feature = "host")]
     claim: HostClaim,
 }
@@ -338,7 +344,8 @@ async fn enter_run(
     rendezvous: &mut RendezvousConfig,
     exit_on_quit: bool,
 ) -> Result<Option<RunEntry>> {
-    let (mut quit_rx, owned) = take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
+    let (mut quit_rx, run_guard, owned) =
+        take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
     let (mut external_quit_rx, external_msg_tx, ipc_disabled) =
         driver_channels(&mut runtime.driver);
     let quits = (&mut quit_rx, &mut external_quit_rx);
@@ -351,6 +358,7 @@ async fn enter_run(
         external_quit_rx,
         external_msg_tx,
         ipc_disabled,
+        run_guard,
         claim,
     }))
 }
@@ -364,7 +372,8 @@ async fn enter_run(
     rendezvous: &mut RendezvousConfig,
     exit_on_quit: bool,
 ) -> Result<Option<RunEntry>> {
-    let (quit_rx, owned) = take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
+    let (quit_rx, run_guard, owned) =
+        take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
     let (external_quit_rx, external_msg_tx, ipc_disabled) = driver_channels(&mut runtime.driver);
     Ok(Some(RunEntry {
         owned,
@@ -372,6 +381,7 @@ async fn enter_run(
         external_quit_rx,
         external_msg_tx,
         ipc_disabled,
+        run_guard,
     }))
 }
 
@@ -434,14 +444,15 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
 async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     disabled: bool,
     runtime_base: Option<&path::Path>,
-    mesh: &MeshSpec,
+    mesh_id: &MeshId,
+    author: &Nickname,
     owned: &OwnedEndpoints,
     // The IPC task keeps a handle to the sink after this call returns.
     sink: &Arc<dyn NodeSink>,
     state: &mut EventLoopState,
     rendezvous: &mut RendezvousConfig,
 ) -> Result<(Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles)> {
-    match control_socket(disabled, runtime_base, &mesh.mesh, &mesh.author, sink, state) {
+    match control_socket(disabled, runtime_base, mesh_id, author, sink, state) {
         Ok(socket) => Ok(socket),
         Err(error) => {
             tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
@@ -460,7 +471,8 @@ async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
 async fn open_run_control_socket<Ipc>(
     _disabled: bool,
     _runtime_base: Option<&path::Path>,
-    _mesh: &MeshSpec,
+    _mesh_id: &MeshId,
+    _author: &Nickname,
     _owned: &OwnedEndpoints,
     // Same shape as the host variant, which shares this sink with the IPC task.
     _sink: &Arc<dyn NodeSink>,
@@ -2121,7 +2133,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         .await;
         #[cfg(feature = "host")]
         if exits {
-            shutdown::limit_exit(self.owned_files.clone());
+            shutdown::limit_exit();
         }
         exits
     }

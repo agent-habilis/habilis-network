@@ -153,8 +153,10 @@ pub(super) fn ending(part: &'static str) {
 
 /// Starts the limit on the end of the CLI daemon. Call it when the `Left` is out and its propagation
 /// wait is over. A thread, so that a close that blocks a runtime thread cannot stop the limit.
+/// The files of the run stay: this exit has no proof that the daemon holds the lock of its nickname, and a twin
+/// binds the same socket path. The next start removes a stale socket file and takes the chunk folder again.
 #[cfg(feature = "host")]
-pub(super) fn limit_exit(files: OwnedFiles) {
+pub(super) fn limit_exit() {
     let rest = EXIT_AFTER_LEFT.saturating_sub(tuning::LEFT_PROPAGATION);
     let limit = thread::Builder::new().name("habilis-exit-limit".to_owned());
     let spawned = limit.spawn(move || {
@@ -165,7 +167,6 @@ pub(super) fn limit_exit(files: OwnedFiles) {
             waiting_for,
             "the daemon did not end within 5 s of its Left; it ends now"
         );
-        files.remove();
         exit_now(0)
     });
     if let Err(error) = spawned {
