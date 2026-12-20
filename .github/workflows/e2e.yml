@@ -54,6 +54,16 @@ jobs:
       - name: Stream suite
         run: cargo task e2e --suite stream --only cft
 
+      # The log holds the console of the tab and the log of the CLI. It is kept
+      # whatever the outcome, so a red run shows its cause.
+      - name: Keep the log of the stream run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-e2e-log
+          path: target/stream-e2e.log
+          if-no-files-found: warn
+
   # The mesh matrix: a real tab and a native peer, 18 cells. It is the only run in which a tab
   # accepts a direct message. No retry: a retry would hide a fault.
   mesh:
@@ -81,12 +91,16 @@ jobs:
       - name: Install
         run: bun install --frozen-lockfile
 
+      # The step limit is under the job limit: a run that hangs fails the step, and the
+      # next step still keeps the logs. A job that hits its own limit is cancelled, and no
+      # step of it keeps anything.
       - name: Mesh suite
         run: cargo task e2e --suite mesh --only cft
+        timeout-minutes: 33
 
       # A failed cell writes the console of the tab and the log of the native peer.
       - name: Keep the logs of the failed cells
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mesh-cell-logs
