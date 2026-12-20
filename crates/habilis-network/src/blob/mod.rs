@@ -40,6 +40,7 @@ mod wire;
 mod wire_vectors;
 
 pub use blob_digest::BlobDigest;
+pub use close_on_drop::finish_closes;
 pub(crate) use consts::{
     BLOB_ALPN, DONE, DONE_REASON, REFUSED, REFUSED_REASON, RELAY_REFUSED_CODE, TOO_SLOW,
     TOO_SLOW_REASON,
@@ -1156,6 +1157,7 @@ mod tests {
                     out, b"bytes behind a stalled path",
                     "the fetch returns the registered bytes"
                 );
+                super::finish_closes(Duration::from_secs(10)).await;
                 fs::remove_file(&src).ok();
                 server.shutdown().await;
             },
@@ -1281,6 +1283,7 @@ mod tests {
                     out, b"bytes behind a slow path",
                     "the fetch returns the registered bytes"
                 );
+                super::finish_closes(Duration::from_secs(10)).await;
                 fs::remove_file(&src).ok();
                 server.shutdown().await;
             },
@@ -1927,6 +1930,203 @@ mod tests {
                 );
                 fs::remove_file(&src).ok();
                 server.shutdown().await;
+            },
+        );
+    }
+
+    /// **A fetch that the hedge won does not wait for the close of the first endpoint.**
+    ///
+    /// The first socket gets no reply, and the hedge socket gets through a path with a round trip
+    /// of 1.2 s. The first endpoint holds a handshake that no peer answers, and `Endpoint::close`
+    /// waits for the closing state of that handshake, about 3 s. The data is already in `out`, so
+    /// the fetch returns while that close runs. The endpoint still closes afterwards.
+    #[test]
+    fn a_fetch_that_the_hedge_won_does_not_wait_for_the_close_of_the_first_endpoint() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let server = BlobServer::start(
+                    LookupOpts::loopback(),
+                    temp_spool(),
+                    None,
+                    PayloadPath::DirectOnly,
+                )
+                .await
+                .expect("start producer");
+                let src = temp_file(b"bytes behind a slow first socket");
+                let mut ticket = server
+                    .register(&src, ContentId::new("blob-test-hedge-wins-no-close-wait"))
+                    .await
+                    .expect("register");
+                let upstream = only_ip_address(&ticket.address);
+                let delay = Duration::from_millis(600);
+                let proxy = lossy_proxy(upstream, true, delay).await;
+                ticket.address = iroh::EndpointAddr::new(ticket.address.id).with_ip_addr(proxy);
+                let bound = Bound::default();
+                let build = || bound.build_anyhow();
+                let mut out = Vec::new();
+                let started = time::Instant::now();
+                let fetched = time::timeout(
+                    Duration::from_secs(30),
+                    super::consume::fetch_building(
+                        &ticket,
+                        &mut out,
+                        &ticket.secret,
+                        &[Duration::from_secs(20); 3],
+                        Some(Duration::from_millis(300)),
+                        build,
+                    ),
+                )
+                .await;
+                let returned_after = started.elapsed();
+                assert!(
+                    matches!(fetched, Ok(Ok(()))),
+                    "the fetch completes within 30 s: {fetched:?}"
+                );
+                assert!(
+                    !bound.first().is_closed(),
+                    "the fetch returned after the close of the first endpoint: the data was in out, \
+                     so the return did not need that close"
+                );
+                // The hedge starts after its delay. Its handshake, the request with the reply, and
+                // the close of the winner take 1 round trip each. The fourth round trip is the
+                // margin. The close of the first endpoint adds 3 s or more to a return that waits
+                // for it.
+                let round_trip = 2 * delay;
+                let limit = Duration::from_millis(300) + 4 * round_trip;
+                assert!(
+                    returned_after < limit,
+                    "the fetch returned after {returned_after:?}, over {limit:?}"
+                );
+                assert_eq!(
+                    out, b"bytes behind a slow first socket",
+                    "the fetch returns the registered bytes"
+                );
+                assert_eq!(
+                    bound.count(),
+                    2,
+                    "the first socket gets no reply, so the hedge binds an endpoint"
+                );
+                assert!(
+                    bound.all_closed().await,
+                    "both endpoints are closed within 6 s after the return"
+                );
+                fs::remove_file(&src).ok();
+                server.shutdown().await;
+            },
+        );
+    }
+
+    /// **A retry does not wait for the close of the endpoint that stalled.**
+    ///
+    /// The first socket gets no reply and the first attempt stalls at its cap of 1 s. The retry
+    /// binds a new endpoint at once, and does not wait the 3 s that `Endpoint::close` takes for a
+    /// handshake with no reply.
+    #[test]
+    fn a_retry_does_not_wait_for_the_close_of_the_endpoint_that_stalled() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let server = BlobServer::start(
+                    LookupOpts::loopback(),
+                    temp_spool(),
+                    None,
+                    PayloadPath::DirectOnly,
+                )
+                .await
+                .expect("start producer");
+                let src = temp_file(b"bytes behind a stalled first socket");
+                let mut ticket = server
+                    .register(&src, ContentId::new("blob-test-retry-no-close-wait"))
+                    .await
+                    .expect("register");
+                let upstream = only_ip_address(&ticket.address);
+                let proxy = lossy_proxy(upstream, true, Duration::ZERO).await;
+                ticket.address = iroh::EndpointAddr::new(ticket.address.id).with_ip_addr(proxy);
+                let bound = Bound::default();
+                let built_at: Arc<Mutex<Vec<time::Instant>>> = Arc::default();
+                let build = || {
+                    let (bound, built_at) = (bound.clone(), Arc::clone(&built_at));
+                    async move {
+                        let endpoint = bound.build_anyhow().await;
+                        built_at.lock().expect("lock").push(time::Instant::now());
+                        endpoint
+                    }
+                };
+                let mut out = Vec::new();
+                let fetched = time::timeout(
+                    Duration::from_secs(30),
+                    super::consume::fetch_building(
+                        &ticket,
+                        &mut out,
+                        &ticket.secret,
+                        &[
+                            Duration::from_secs(1),
+                            Duration::from_secs(20),
+                            Duration::from_secs(20),
+                        ],
+                        None,
+                        build,
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(fetched, Ok(Ok(()))),
+                    "the fetch completes through a new endpoint within 30 s: {fetched:?}"
+                );
+                let build_times = built_at.lock().expect("lock").clone();
+                assert_eq!(
+                    build_times.len(),
+                    2,
+                    "the stalled attempt is retried on one new endpoint"
+                );
+                let gap = build_times[1].duration_since(build_times[0]);
+                assert!(
+                    gap < Duration::from_secs(2),
+                    "the retry started {gap:?} after the first endpoint: the 1 s cap and no wait \
+                     for the close of the first endpoint"
+                );
+                super::finish_closes(Duration::from_secs(10)).await;
+                fs::remove_file(&src).ok();
+                server.shutdown().await;
+            },
+        );
+    }
+
+    /// **A clean exit waits for the close of an endpoint that a fetch gave up.**
+    ///
+    /// The endpoint holds a dial that no peer answers, so its close takes about 3 s. The endpoint
+    /// is dropped, and `finish_closes` returns after the close ended.
+    #[test]
+    fn finish_closes_waits_for_the_close_of_a_dropped_endpoint() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let silent = UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind a silent peer");
+                let target = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+                    .with_ip_addr(silent.local_addr().expect("silent peer address"));
+                let endpoint = lookup::build_peer_endpoint(&LookupOpts::loopback())
+                    .await
+                    .expect("bind endpoint");
+                let dialing = endpoint.clone();
+                tokio::spawn(async move { dialing.connect(target, super::BLOB_ALPN).await });
+                // The handshake has started: the close has a connection to drain.
+                time::sleep(Duration::from_millis(300)).await;
+                drop(super::close_on_drop::CloseOnDrop::new(endpoint.clone()));
+                assert!(
+                    !endpoint.is_closed(),
+                    "the close takes seconds, so the endpoint is open at once"
+                );
+                super::finish_closes(Duration::from_secs(10)).await;
+                assert!(
+                    endpoint.is_closed(),
+                    "finish_closes returned after the close of the dropped endpoint ended"
+                );
             },
         );
     }
