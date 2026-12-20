@@ -265,7 +265,8 @@ async fn assert_each_message_reaches_all(members: &mut [Member]) {
     let texts: Vec<String> = (0..members.len())
         .map(|index| format!("from {index}"))
         .collect();
-    for (member, text) in members.iter().zip(&texts) {
+    let pairs = members.iter().zip(&texts);
+    for (member, text) in pairs {
         let body = membership::msg_body(text).expect("fits one frame");
         let sent = member
             .membership

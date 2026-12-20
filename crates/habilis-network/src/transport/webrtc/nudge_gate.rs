@@ -8,7 +8,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use habilis_network_iroh_webrtc_transport::custom_addr;
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use n0_future::task;
 
@@ -16,6 +15,7 @@ use super::nudge_acceptor;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct NudgeGate {
+    // The gate is cloned into each dial task, and all clones share 1 table.
     in_flight: Arc<Mutex<InFlight>>,
 }
 
@@ -78,7 +78,7 @@ fn without_other_custom(mut address: EndpointAddr) -> EndpointAddr {
 }
 
 fn session_address_of(peer: EndpointId) -> TransportAddr {
-    TransportAddr::Custom(custom_addr(peer))
+    TransportAddr::Custom(habilis_network_iroh_webrtc_transport::custom_addr(peer))
 }
 
 /// Frees its peer when dropped: at the end of the dials, at an abort and at a panic.
@@ -183,7 +183,7 @@ mod tests {
     use iroh::{EndpointAddr, EndpointId};
     use n0_future::task;
 
-    use super::super::nudge_acceptor::session_address;
+    use super::super::nudge_acceptor;
     use super::{NudgeGate, without_other_custom};
 
     fn address(peer: EndpointId, relay: &str) -> EndpointAddr {
@@ -197,7 +197,7 @@ mod tests {
         let first = address(peer, "https://first.example");
         let permit = gate.start(&first).expect("first");
         assert!(gate.start(&first).is_none(), "a dial runs");
-        assert!(permit.next().is_none());
+        assert!(permit.next().is_none(), "no second dial is waiting");
     }
 
     #[test]
@@ -208,14 +208,17 @@ mod tests {
         let changed = address(peer, "https://changed.example");
         let newer = address(peer, "https://newer.example");
         let newest = address(peer, "https://newest.example");
-        let session = session_address(peer);
+        let session = nudge_acceptor::session_address(peer);
         let permit = gate.start(&first).expect("first");
         for call in [&changed, &session, &newer, &newest] {
             assert!(gate.start(call).is_none(), "a dial runs");
         }
         let next = permit.next().expect("a second dial");
         let wanted = newest.addrs.union(&session.addrs).cloned().collect();
-        assert_eq!(next.addrs, wanted);
+        assert_eq!(
+            next.addrs, wanted,
+            "the second dial takes the newest address and the session"
+        );
         assert!(permit.next().is_none(), "and no third one");
     }
 
@@ -223,19 +226,21 @@ mod tests {
     fn a_dial_takes_no_custom_address_but_the_one_of_the_session() {
         let peer = iroh::SecretKey::generate().public();
         let gate = NudgeGate::default();
-        let session = session_address(peer);
+        let session = nudge_acceptor::session_address(peer);
         let permit = gate
             .start(&address(peer, "https://first.example"))
             .expect("first");
         assert!(gate.start(&session).is_none(), "a dial runs");
         for _ in 0..3 {
             let mut call = address(peer, "https://changed.example");
-            call.addrs
-                .extend(session_address(iroh::SecretKey::generate().public()).addrs);
+            call.addrs.extend(
+                nudge_acceptor::session_address(iroh::SecretKey::generate().public()).addrs,
+            );
             assert!(gate.start(&call).is_none(), "a dial runs");
             assert_eq!(
                 without_other_custom(call),
-                address(peer, "https://changed.example")
+                address(peer, "https://changed.example"),
+                "the other session address is removed"
             );
         }
         let next = permit.next().expect("a second dial");
@@ -244,7 +249,10 @@ mod tests {
             .union(&session.addrs)
             .cloned()
             .collect();
-        assert_eq!(next.addrs, wanted);
+        assert_eq!(
+            next.addrs, wanted,
+            "the second dial takes the changed address and the session"
+        );
     }
 
     #[test]
@@ -255,9 +263,10 @@ mod tests {
         let permit = gate.start(&first).expect("first");
         assert!(
             gate.start(&address(peer, "https://changed.example"))
-                .is_none()
+                .is_none(),
+            "a dial runs"
         );
-        assert!(gate.start(&first).is_none());
+        assert!(gate.start(&first).is_none(), "a dial runs");
         assert!(permit.next().is_none(), "the running dial names it");
     }
 
@@ -285,7 +294,8 @@ mod tests {
                 let permit = gate.start(&address).expect("first");
                 let dial = task::spawn(async move {
                     let _permit = permit;
-                    future::pending::<()>().await;
+                    let never: future::Pending<()> = future::pending();
+                    never.await;
                 });
                 dial.abort();
                 assert!(dial.await.is_err(), "the task was aborted");

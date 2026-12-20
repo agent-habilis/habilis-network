@@ -4,6 +4,8 @@
 
 mod budget_plan;
 mod byte_ledger;
+mod chunks;
+pub use chunks::Chunks;
 mod group_rules;
 mod reassembly_store;
 pub use reassembly_store::{ReassemblyStore, slot_charge, synthesize_from};

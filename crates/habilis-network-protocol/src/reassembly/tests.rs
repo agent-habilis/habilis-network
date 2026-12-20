@@ -1167,7 +1167,9 @@ fn escaped_len_counts_json_escapes() {
 #[test]
 fn chunks_concatenate_back_and_respect_budget() {
     let body = "0123456789".repeat(6); // 60 ASCII bytes
-    let chunks = split_body(&body, 16).expect("60 bytes at budget 16 fits in MAX shards");
+    let chunks: Vec<&str> = split_body(&body, 16)
+        .expect("60 bytes at budget 16 fits in MAX shards")
+        .collect();
     assert!(chunks.len() > 1, "the body must actually split");
     assert!(
         chunks.len() <= MAX_SHARD_TOTAL as usize,
@@ -1183,7 +1185,7 @@ fn chunks_concatenate_back_and_respect_budget() {
 #[test]
 fn splits_multibyte_on_char_boundaries() {
     let body = "héllo🌍".repeat(8); // 2-byte é and 4-byte emoji
-    let chunks = split_body(&body, 8).expect("fits in MAX shards");
+    let chunks: Vec<&str> = split_body(&body, 8).expect("fits in MAX shards").collect();
     assert_eq!(chunks.concat(), body, "no char is split mid-codepoint");
     assert!(
         chunks.iter().all(|chunk| !chunk.is_empty()),
@@ -1228,7 +1230,9 @@ fn a_full_shard_at_the_budget_stays_under_the_wire_cap() {
 
 /// The shard frames of `body` as the sender builds them: split at `budget`, one frame per chunk.
 fn shards_of(body: &str, budget: usize) -> Vec<Verified> {
-    let chunks = split_body(body, budget).expect("the body fits the shard cap");
+    let chunks: Vec<&str> = split_body(body, budget)
+        .expect("the body fits the shard cap")
+        .collect();
     let total = u32::try_from(chunks.len()).expect("the chunk count is bounded by MAX_SHARD_TOTAL");
     chunks
         .iter()
@@ -1245,7 +1249,8 @@ fn reassembled(frames: &[Verified]) -> String {
     let mut store = ReassemblyStore::default();
     let now = Instant::now();
     let mut done = None;
-    for frame in frames.iter().rev() {
+    let last_to_first = frames.iter().rev();
+    for frame in last_to_first {
         if let ShardIngest::Complete(logical) = ingest(&mut store, frame, now) {
             done = Some(logical.body.as_str().to_owned());
         }

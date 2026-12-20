@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 
 use futures_util::{FutureExt as _, Stream, StreamExt as _, stream};
-use iroh::address_lookup::{AddressLookup, EndpointData, EndpointInfo, Error, Item};
+use iroh::address_lookup::{AddressLookup, EndpointData, Error, Item};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::boxed::BoxStream;
@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::unconstrained;
 
 use super::LanEvent;
+use super::mdns_handle::{MdnsHandle, Present};
 
 use iroh::endpoint_info;
 use n0_future::task;
@@ -33,8 +34,8 @@ pub(crate) const MDNS_SERVICE: &str = "habilisnetv1";
 /// what is on the LAN now. A sighting that a pending resolve takes goes to the resolve alone, so the
 /// endpoint gets the lookup inside [`Heard`], which hands each resolve to the same reader.
 pub(super) async fn wire(endpoint: &Endpoint) -> Result<MdnsHandle> {
-    let lookup = MdnsAddressLookup::builder()
-        .service_name(MDNS_SERVICE)
+    let builder = MdnsAddressLookup::builder().service_name(MDNS_SERVICE);
+    let lookup = builder
         .build(endpoint.id())
         .context("building mDNS address-lookup")?;
     let events = lookup.subscribe().await;
@@ -48,16 +49,6 @@ pub(super) async fn wire(endpoint: &Endpoint) -> Result<MdnsHandle> {
     services.add(Heard { lookup, resolves });
     tracing::debug!("mDNS address-lookup wired (LAN multicast publish + resolve)");
     Ok(MdnsHandle { present: handle })
-}
-
-/// The records that are on the LAN now. It holds what the lookup itself holds, and no more: an
-/// entry goes when its record expires.
-type Present = HashMap<EndpointId, EndpointInfo>;
-
-/// What the mDNS lookup of an endpoint heard, for the mesh that takes it later.
-#[derive(Debug, Clone)]
-pub struct MdnsHandle {
-    present: watch::Receiver<Present>,
 }
 
 /// What a resolve of the lookup answers.
@@ -97,7 +88,7 @@ async fn write_down(
     mut from_endpoint: mpsc::Receiver<Resolve>,
     present: watch::Sender<Present>,
 ) {
-    let mut resolving = stream::SelectAll::<Answers>::new();
+    let mut resolving: stream::SelectAll<Answers> = stream::SelectAll::new();
     loop {
         tokio::select! {
             event = events.next() => match event {
@@ -191,19 +182,16 @@ pub(crate) fn spawn_lan_contacts(
         let mut known = HashMap::new();
         loop {
             let now = present.borrow_and_update().clone();
-            let gone: Vec<_> = known
-                .keys()
-                .filter(|id| !now.contains_key(*id))
-                .copied()
-                .map(LanEvent::Gone)
+            let absent = known.keys().filter(|id| !now.contains_key(*id));
+            let gone: Vec<LanEvent> = absent.copied().map(LanEvent::Gone).collect();
+            let ours = now.into_values().filter(|info| {
+                info.endpoint_id != own && is_member_tag(info.data.user_data(), &tag)
+            });
+            let seen: Vec<LanEvent> = ours
+                .map(|info| LanEvent::Seen(info.into_endpoint_addr()))
                 .collect();
-            let seen = now
-                .into_values()
-                .filter(|info| {
-                    info.endpoint_id != own && is_member_tag(info.data.user_data(), &tag)
-                })
-                .map(|info| LanEvent::Seen(info.into_endpoint_addr()));
-            for event in gone.into_iter().chain(seen) {
+            let news: Vec<LanEvent> = gone.into_iter().chain(seen).collect();
+            for event in news {
                 let Some(event) = news_only(event, &mut known) else {
                     continue;
                 };
@@ -226,8 +214,9 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::{StreamExt as _, stream};
-    use iroh::SecretKey;
     use iroh::address_lookup::{EndpointData, EndpointInfo, Item};
+    use iroh::endpoint_info::UserData;
+    use iroh::{EndpointId, SecretKey};
     use iroh_mdns_address_lookup::DiscoveryEvent;
     use n0_future::{task, time};
     use tokio::sync::{mpsc, watch};
@@ -236,8 +225,9 @@ mod tests {
     use super::{LanEvent, MdnsHandle, Present, Resolve, spawn_lan_contacts, write_down};
 
     fn member(port: u16, tag: &str) -> EndpointInfo {
-        let data = EndpointData::from_iter([iroh::TransportAddr::Ip(([10, 0, 0, 1], port).into())])
-            .with_user_data(tag.parse().expect("the tag fits"));
+        let address = iroh::TransportAddr::Ip(([10, 0, 0, 1], port).into());
+        let user_data: UserData = tag.parse().expect("the tag fits");
+        let data = EndpointData::from_iter([address]).with_user_data(user_data);
         EndpointInfo {
             endpoint_id: SecretKey::generate().public(),
             data,
@@ -263,9 +253,10 @@ mod tests {
             2,
             async {
                 let (present, handle) = lan();
-                let ours: Vec<_> = (0..500).map(|port| member(port, "ours")).collect();
+                let ours: Vec<EndpointInfo> = (0..500).map(|port| member(port, "ours")).collect();
                 let other = member(9000, "other");
-                for info in ours.iter().chain([&other]) {
+                let everyone: Vec<&EndpointInfo> = ours.iter().chain([&other]).collect();
+                for info in everyone {
                     present.send_modify(|all| {
                         all.insert(info.endpoint_id, info.clone());
                     });
@@ -282,7 +273,9 @@ mod tests {
                     };
                     assert!(seen.insert(address.id), "told twice");
                 }
-                assert_eq!(seen, ours.iter().map(|info| info.endpoint_id).collect());
+                let expected: HashSet<EndpointId> =
+                    ours.iter().map(|info| info.endpoint_id).collect();
+                assert_eq!(seen, expected, "the members that the LAN told");
             },
         );
     }
@@ -347,13 +340,20 @@ mod tests {
                 present.send_modify(|all| {
                     all.insert(id, info);
                 });
-                assert!(matches!(next(&mut events).await, Some(LanEvent::Seen(_))));
+                assert!(
+                    matches!(next(&mut events).await, Some(LanEvent::Seen(_))),
+                    "the member that appeared was not seen"
+                );
 
                 present.send_modify(|all| {
                     all.remove(&id);
                 });
 
-                assert_eq!(next(&mut events).await, Some(LanEvent::Gone(id)));
+                assert_eq!(
+                    next(&mut events).await,
+                    Some(LanEvent::Gone(id)),
+                    "the member whose record expired is not gone"
+                );
             },
         );
     }

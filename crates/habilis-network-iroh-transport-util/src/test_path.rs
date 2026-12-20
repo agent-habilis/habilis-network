@@ -6,8 +6,8 @@ use iroh::endpoint::transports::FourTuple;
 
 use crate::Candidate;
 
-pub(crate) struct TestPath<'a> {
-    pub(crate) tuple: &'a FourTuple,
+pub(crate) struct TestPath<'tuple> {
+    pub(crate) tuple: &'tuple FourTuple,
     pub(crate) rtt: Option<Duration>,
 }
 

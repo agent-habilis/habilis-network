@@ -1487,9 +1487,10 @@ mod tests {
         );
         web_rtc_signal_acceptor::register_session_addr(&book, server.id());
         let connect = || async {
+            let server_address = EndpointAddr::new(server.id());
             time::timeout(
                 Duration::from_secs(10),
-                client.connect(EndpointAddr::new(server.id()), NUDGE_ALPN),
+                client.connect(server_address, NUDGE_ALPN),
             )
             .await
             .expect("a bare-id dial must not hang")
@@ -1498,9 +1499,10 @@ mod tests {
         let session_ended = server_hub.session_ended();
         let mut ended = std::pin::pin!(session_ended.notified());
         ended.as_mut().enable();
+        let client_id = client.id();
         let round = own_round.then(|| {
             admission
-                .try_admit_offer(client.id(), &NoSessions)
+                .try_admit_offer(client_id, &NoSessions)
                 .expect("an offer round of the server to the client")
         });
         let mut dial_ok = dial().await;
@@ -2550,8 +2552,11 @@ mod tests {
     /// Counts the nudge dials of its endpoint, and holds them while `held` is set.
     #[derive(Debug, Clone)]
     struct HoldNudges {
+        // The test reads the count that the endpoint hook writes.
         dials: Arc<AtomicUsize>,
+        // The test sets the flag that the endpoint hook reads.
         held: Arc<AtomicBool>,
+        // The test frees the dials that the endpoint hook holds.
         release: Arc<Semaphore>,
     }
 
@@ -2585,22 +2590,27 @@ mod tests {
             SignalAdmission::new(MAX_CONNECTIONS),
             IceProfile { host_only: true },
         );
-        let router = Router::builder(server.clone())
-            .accept(NUDGE_ALPN, NudgeAcceptor)
+        let nudge_builder = Router::builder(server.clone()).accept(NUDGE_ALPN, NudgeAcceptor);
+        let router = nudge_builder
             .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
             .spawn();
 
         let hook = HoldNudges {
+            // The test reads the count that the endpoint hook writes.
             dials: Arc::new(AtomicUsize::new(0)),
+            // The test sets the flag that the endpoint hook reads.
             held: Arc::new(AtomicBool::new(false)),
+            // The test frees the dials that the endpoint hook holds.
             release: Arc::new(Semaphore::new(0)),
         };
         let key = SecretKey::generate();
         let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
-        let endpoint: Endpoint = Endpoint::builder(presets::Minimal)
+        let transport = handle.transport();
+        let builder = Endpoint::builder(presets::Minimal)
             .secret_key(key)
             .relay_mode(RelayMode::Disabled)
-            .add_custom_transport(handle.transport())
+            .add_custom_transport(transport);
+        let endpoint: Endpoint = builder
             .hooks(hook.clone())
             .bind()
             .await
@@ -2704,6 +2714,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Debug, Clone)]
+        // The test reads the count that the router handler writes.
         struct CountNudges(Arc<AtomicUsize>);
         impl ProtocolHandler for CountNudges {
             async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
@@ -2714,6 +2725,7 @@ mod tests {
         }
 
         let (server, server_hub) = endpoint_with_lookup().await;
+        // The test reads the count that the router handler writes.
         let nudges = Arc::new(AtomicUsize::new(0));
         let signal = WebRtcSignalAcceptor::new(
             server_hub.clone(),
@@ -2723,8 +2735,9 @@ mod tests {
             SignalAdmission::new(MAX_CONNECTIONS),
             IceProfile { host_only: true },
         );
-        let router = Router::builder(server.clone())
-            .accept(NUDGE_ALPN, CountNudges(Arc::clone(&nudges)))
+        let nudge_builder =
+            Router::builder(server.clone()).accept(NUDGE_ALPN, CountNudges(Arc::clone(&nudges)));
+        let router = nudge_builder
             .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
             .spawn();
 

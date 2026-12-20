@@ -6,6 +6,7 @@
 
 use habilis_network_util::consts::MAX_SHARD_TOTAL;
 
+use super::chunks::Chunks;
 use crate::messages::{Shard, ShardGroup};
 
 /// Headroom subtracted from a shard's body budget so the first shard's measured
@@ -69,6 +70,22 @@ pub fn probe_shard(group: &ShardGroup) -> Shard {
     Shard::new(group.clone(), MAX_SHARD_TOTAL).index(MAX_SHARD_TOTAL - 1)
 }
 
+/// The byte length of the first chunk of `body` whose JSON-escaped length fits `budget`: 0 when
+/// not one char fits.
+pub(super) fn chunk_len(body: &str, budget: usize) -> usize {
+    let mut used = 0;
+    let mut end = 0;
+    for (offset, ch) in body.char_indices() {
+        let cost = escaped_char_len(ch);
+        if used + cost > budget {
+            break;
+        }
+        used += cost;
+        end = offset + ch.len_utf8();
+    }
+    end
+}
+
 /// Split `body` into the fewest UTF-8-safe chunks whose JSON-escaped length each fits `budget`.
 ///
 /// `None` if it would need more than [`MAX_SHARD_TOTAL`] shards (the caller refuses the send), or
@@ -80,35 +97,26 @@ pub fn probe_shard(group: &ShardGroup) -> Shard {
 /// use habilis_network_protocol::reassembly::split_body;
 ///
 /// let chunks = split_body("héllo wörld", 6).expect("a small body fits the shard cap");
-/// assert_eq!(chunks.concat(), "héllo wörld");
+/// assert_eq!(chunks.collect::<String>(), "héllo wörld");
 /// assert!(split_body("a", 0).is_none());
 /// ```
 #[must_use]
-pub fn split_body(body: &str, budget: usize) -> Option<Vec<&str>> {
+pub fn split_body(body: &str, budget: usize) -> Option<Chunks<'_>> {
     if budget == 0 {
         return None;
     }
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    while start < body.len() {
-        let mut used = 0;
-        let mut end = start;
-        for (offset, ch) in body[start..].char_indices() {
-            let cost = escaped_char_len(ch);
-            if used + cost > budget {
-                break;
-            }
-            used += cost;
-            end = start + offset + ch.len_utf8();
-        }
-        if end == start {
+    let mut rest = body;
+    let mut count: usize = 0;
+    while !rest.is_empty() {
+        let len = chunk_len(rest, budget);
+        if len == 0 {
             return None; // a single char exceeds the budget — never, for a sane budget
         }
-        chunks.push(&body[start..end]);
-        start = end;
-        if chunks.len() > MAX_SHARD_TOTAL as usize {
+        rest = &rest[len..];
+        count += 1;
+        if count > MAX_SHARD_TOTAL as usize {
             return None;
         }
     }
-    Some(chunks)
+    Some(Chunks::new(body, budget, count))
 }

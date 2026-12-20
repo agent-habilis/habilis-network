@@ -1050,15 +1050,17 @@ mod tests {
         address
     }
 
+    /// A datagram and the time to send it.
+    type Held = (time::Instant, Vec<u8>);
+
     /// A queue that sends each datagram at its time, in the order the datagrams came in.
-    fn ordered_delay<Deliver, Delivering>(
-        deliver: Deliver,
-    ) -> mpsc::UnboundedSender<(time::Instant, Vec<u8>)>
+    fn ordered_delay<Deliver, Delivering>(deliver: Deliver) -> mpsc::UnboundedSender<Held>
     where
         Deliver: Fn(Vec<u8>) -> Delivering + Send + 'static,
         Delivering: Future<Output = ()> + Send,
     {
-        let (queue, mut held) = mpsc::unbounded_channel::<(time::Instant, Vec<u8>)>();
+        let (queue, mut held): (mpsc::UnboundedSender<Held>, mpsc::UnboundedReceiver<Held>) =
+            mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some((send_at, datagram)) = held.recv().await {
                 time::sleep_until(send_at).await;
@@ -2046,6 +2048,7 @@ mod tests {
                 let proxy = lossy_proxy(upstream, true, Duration::ZERO).await;
                 ticket.address = iroh::EndpointAddr::new(ticket.address.id).with_ip_addr(proxy);
                 let bound = Bound::default();
+                // the build closure and the assert read the same record of build times
                 let built_at: Arc<Mutex<Vec<time::Instant>>> = Arc::default();
                 let build = || {
                     let (bound, built_at) = (bound.clone(), Arc::clone(&built_at));
@@ -2108,8 +2111,9 @@ mod tests {
                 let silent = UdpSocket::bind("127.0.0.1:0")
                     .await
                     .expect("bind a silent peer");
+                let silent_address = silent.local_addr().expect("silent peer address");
                 let target = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
-                    .with_ip_addr(silent.local_addr().expect("silent peer address"));
+                    .with_ip_addr(silent_address);
                 let endpoint = lookup::build_peer_endpoint(&LookupOpts::loopback())
                     .await
                     .expect("bind endpoint");
@@ -2145,8 +2149,9 @@ mod tests {
                 let silent = UdpSocket::bind("127.0.0.1:0")
                     .await
                     .expect("bind a silent peer");
+                let silent_address = silent.local_addr().expect("silent peer address");
                 let target = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
-                    .with_ip_addr(silent.local_addr().expect("silent peer address"));
+                    .with_ip_addr(silent_address);
                 let endpoint = lookup::build_peer_endpoint(&LookupOpts::loopback())
                     .await
                     .expect("bind endpoint");
@@ -2156,11 +2161,10 @@ mod tests {
                 drop(super::close_on_drop::CloseOnDrop::new(endpoint.clone()));
 
                 let other = thread::spawn(|| {
-                    Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("build the second runtime")
-                        .block_on(super::finish_closes(Duration::from_secs(1)));
+                    let mut builder = Builder::new_current_thread();
+                    builder.enable_all();
+                    let runtime = builder.build().expect("build the second runtime");
+                    runtime.block_on(super::finish_closes(Duration::from_secs(1)));
                 });
                 task::spawn_blocking(move || other.join().expect("second runtime"))
                     .await

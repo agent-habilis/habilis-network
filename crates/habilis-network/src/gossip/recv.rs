@@ -2216,10 +2216,9 @@ mod first_contact_tests {
     use crate::daemon::state::{Overlay, RendezvousFlag};
     use crate::gossip::digest_round::RootVerdict;
     use crate::gossip::merge_ctx;
-    use crate::lifecycle;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
-    use crate::testing::gossip_message;
     use crate::transport::UdpTransport;
+    use crate::{lifecycle, testing};
     use habilis_network_util::js_number::JsUint;
     use iroh::EndpointId;
     use iroh::endpoint::presets;
@@ -5482,7 +5481,8 @@ mod first_contact_tests {
             let mut receiver = split::spawn_split(events);
             for message in &frames {
                 let wire = message.serialize().expect("serialize").into_bytes();
-                let delivered = gossip_message(wire, DeliveryScope::Neighbors, endpoint_id(9));
+                let delivered =
+                    testing::gossip_message(wire, DeliveryScope::Neighbors, endpoint_id(9));
                 feed_topic
                     .send(Ok(Event::Received(delivered)))
                     .expect("the splitter reads the topic");

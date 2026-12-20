@@ -90,6 +90,10 @@ mod tests {
                 offered_at.push(tenth / 10);
             }
         }
-        assert_eq!(offered_at, [0, 1, 3, 7, 15, 31, 61, 91, 121]);
+        assert_eq!(
+            offered_at,
+            [0, 1, 3, 7, 15, 31, 61, 91, 121],
+            "the seconds at which the pace lets an offer pass"
+        );
     }
 }

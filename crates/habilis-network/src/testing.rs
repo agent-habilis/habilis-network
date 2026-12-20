@@ -183,11 +183,10 @@ const TEST_PORTS: Range<u16> = 20_000..32_000;
 fn lease(port: u16) -> Option<File> {
     let folder = env::temp_dir().join("habilis-network-test-ports");
     fs::create_dir_all(&folder).expect("the folder of the port leases");
-    let file = File::options()
-        .create(true)
-        .append(true)
-        .open(folder.join(port.to_string()))
-        .expect("the lease file of a port");
+    let mut options = File::options();
+    options.create(true).append(true);
+    let lease_path = folder.join(port.to_string());
+    let file = options.open(lease_path).expect("the lease file of a port");
     match file.try_lock() {
         Ok(()) => Some(file),
         Err(TryLockError::WouldBlock) => None,
@@ -227,7 +226,8 @@ pub(crate) fn port_states(ports: &[u16]) -> String {
         None => format!("{port} free"),
         Some(error) => format!("{port} {error}"),
     });
-    states.collect::<Vec<_>>().join(", ")
+    let listed: Vec<String> = states.collect();
+    listed.join(", ")
 }
 
 /// A deterministic endpoint id from `seed`, so a test can name the same peer

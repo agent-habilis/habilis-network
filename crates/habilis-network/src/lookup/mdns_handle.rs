@@ -1,5 +1,14 @@
+#[cfg(all(feature = "host", feature = "mdns"))]
+use std::collections::HashMap;
 #[cfg(not(all(feature = "host", feature = "mdns")))]
 use std::convert::Infallible;
+
+#[cfg(all(feature = "host", feature = "mdns"))]
+use iroh::EndpointId;
+#[cfg(all(feature = "host", feature = "mdns"))]
+use iroh::address_lookup::EndpointInfo;
+#[cfg(all(feature = "host", feature = "mdns"))]
+use tokio::sync::watch;
 // Only the `host` loopback bind names a socket address; a browser has no IP
 // stack to bind one on.
 
@@ -18,7 +27,16 @@ use std::convert::Infallible;
 /// # }
 /// ```
 #[cfg(all(feature = "host", feature = "mdns"))]
-pub use super::mdns::MdnsHandle;
+#[derive(Debug, Clone)]
+pub struct MdnsHandle {
+    pub(super) present: watch::Receiver<Present>,
+}
+
+/// The records that are on the LAN now. It holds what the lookup itself holds, and no more: an
+/// entry goes when its record expires.
+#[cfg(all(feature = "host", feature = "mdns"))]
+pub(super) type Present = HashMap<EndpointId, EndpointInfo>;
+
 /// The mDNS handle, when mDNS is not compiled in: no value can exist.
 ///
 /// # Examples

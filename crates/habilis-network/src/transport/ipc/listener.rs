@@ -222,7 +222,11 @@ mod tests {
     /// test does not trust the constant it guards.
     fn sun_path_capacity() -> usize {
         let capacity = SOCKET_PATH_CAPACITY;
-        assert_eq!(capacity, if cfg!(target_os = "macos") { 104 } else { 108 });
+        assert_eq!(
+            capacity,
+            if cfg!(target_os = "macos") { 104 } else { 108 },
+            "the capacity of sun_path on this OS"
+        );
         capacity
     }
 

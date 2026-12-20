@@ -427,12 +427,9 @@ mod tests {
             lookup.publish(&data);
             time::sleep(Duration::from_secs(8)).await;
 
-            let _node = Dht::builder()
-                .mode(Mode::Server)
-                .no_bootstrap()
-                .port(port)
-                .build()
-                .expect("the node of the DHT");
+            let mut server = Dht::builder();
+            server.mode(Mode::Server).no_bootstrap().port(port);
+            let _node = server.build().expect("the node of the DHT");
 
             let services = AddressLookupServices::default();
             let reading = DhtAddressLookup::builder().dht_builder(dht()).no_publish();

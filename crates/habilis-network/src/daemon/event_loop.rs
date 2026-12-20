@@ -2303,6 +2303,7 @@ async fn run_loop<Driver: NodeDriver>(
     address_changes: &mut (impl n0_future::Stream<Item = EndpointAddr> + Unpin),
     slot_freed: &Notify,
     underlay_slot_freed: &Notify,
+    // the admission tables ring these handles from their own tasks
     offers_due: &[Arc<Notify>; 2],
     underlay_session_ended: &Notify,
     route_wake: &Notify,
@@ -2510,6 +2511,7 @@ fn route_wake_of(_state: &EventLoopState) -> Arc<Notify> {
 
 /// The wake of each admission table when a wait ends.
 #[cfg(feature = "multihop")]
+// the handles are shared with the admission tables that ring them
 fn offers_due_of(state: &EventLoopState) -> [Arc<Notify>; 2] {
     let lane = state.webrtc_admission.retry_due();
     let underlay = state.underlay_webrtc.as_ref();
@@ -2519,6 +2521,7 @@ fn offers_due_of(state: &EventLoopState) -> [Arc<Notify>; 2] {
 
 /// Without the `multihop` feature there is no underlay: its wake never rings.
 #[cfg(not(feature = "multihop"))]
+// the handles are shared with the admission tables that ring them
 fn offers_due_of(state: &EventLoopState) -> [Arc<Notify>; 2] {
     [state.webrtc_admission.retry_due(), Arc::default()]
 }

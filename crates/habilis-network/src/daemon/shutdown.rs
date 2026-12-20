@@ -9,7 +9,7 @@ use std::mem;
 use std::path::PathBuf;
 #[cfg(all(unix, feature = "host"))]
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Mutex, PoisonError, mpsc as std_mpsc};
+use std::sync::{Mutex, mpsc as std_mpsc};
 #[cfg(feature = "host")]
 use std::thread;
 #[cfg(feature = "host")]
@@ -148,7 +148,7 @@ const EXIT_AFTER_LEFT: Duration = Duration::from_secs(5);
 static ENDING: Mutex<&str> = Mutex::new("the loop of the daemon");
 
 pub(super) fn ending(part: &'static str) {
-    *ENDING.lock().unwrap_or_else(PoisonError::into_inner) = part;
+    *ENDING.lock().expect("the lock of the ending part") = part;
 }
 
 /// Starts the limit on the end of the CLI daemon. Call it when the `Left` is out and its propagation
@@ -161,7 +161,7 @@ pub(super) fn limit_exit() {
     let limit = thread::Builder::new().name("habilis-exit-limit".to_owned());
     let spawned = limit.spawn(move || {
         thread::sleep(rest);
-        let waiting_for = *ENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting_for = *ENDING.lock().expect("the lock of the ending part");
         tracing::warn!(
             target: "habilis_network::lifecycle",
             waiting_for,

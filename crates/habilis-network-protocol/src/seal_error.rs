@@ -453,11 +453,12 @@ mod tests {
                 0x94, 0x18, 0x99, 0xbe, 0x88, 0x67, 0xf6, 0x85, 0xae, 0x0d, 0x6f, 0x54, 0xa5, 0x83,
                 0x84, 0xb3, 0x07, 0x7a, 0x2f, 0xfe, 0x3e, 0x6f, 0x18, 0xb2, 0x1d, 0xf1, 0xf8, 0x71,
                 0xf8, 0xdc, 0x4f, 0x2d, 0x6d, 0xa6, 0x8b, 0x77,
-            ]
+            ],
+            "the sealed bytes of the fixed key, nonce and text"
         );
         let blob = [nonce.as_slice(), &sealed].concat();
         let opened = open_symmetric(&SymmetricKey::from(key), &blob).expect("open");
-        assert_eq!(opened, text);
+        assert_eq!(opened, text, "the opened text is the sealed text");
     }
 
     /// An error with a failing step names its cause through `source`, and one without a cause names none.

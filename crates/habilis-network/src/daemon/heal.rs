@@ -424,9 +424,9 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::daemon::state::{EventLoopState, Standing};
     #[cfg(feature = "host")]
-    use crate::gossip::app::NodeApp;
+    use crate::gossip;
     #[cfg(feature = "host")]
-    use crate::gossip::handle_gossip_event;
+    use crate::gossip::app::NodeApp;
     #[cfg(feature = "host")]
     use crate::gossip::split;
     #[cfg(feature = "host")]
@@ -549,15 +549,18 @@ mod tests {
 
     #[cfg(feature = "host")]
     async fn loopback_peer(book: &MemoryLookup) -> (iroh::Endpoint, Gossip, Router) {
-        let endpoint = iroh::Endpoint::builder(presets::Minimal)
-            .relay_mode(iroh::RelayMode::Disabled)
-            .address_lookup(book.clone())
+        let builder = iroh::Endpoint::builder(presets::Minimal);
+        let offline = builder.relay_mode(iroh::RelayMode::Disabled);
+        let lookup = book.clone();
+        let endpoint = offline
+            .address_lookup(lookup)
             .bind()
             .await
             .expect("bind a loopback endpoint");
         let gossip = Gossip::builder().spawn(endpoint.clone());
+        let accepted = gossip.clone();
         let router = Router::builder(endpoint.clone())
-            .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(iroh_gossip::ALPN, accepted)
             .spawn();
         (endpoint, gossip, router)
     }
@@ -608,7 +611,7 @@ mod tests {
         {
             let event = next_event("NeighborUp for b and c", &mut stalled).await;
             let context = parts.handler_ctx(&sender);
-            handle_gossip_event(Some(Ok(event)), state, app, &context).await;
+            gossip::handle_gossip_event(Some(Ok(event)), state, app, &context).await;
         }
         // A broadcast goes nowhere until c has its own side of the link.
         while next_event("link on the side of c", &mut stays_topic).await
@@ -634,7 +637,7 @@ mod tests {
                 }
             } else {
                 let context = parts.handler_ctx(&sender);
-                handle_gossip_event(Some(Ok(event)), state, app, &context).await;
+                gossip::handle_gossip_event(Some(Ok(event)), state, app, &context).await;
             }
         }
         Lagged {
@@ -716,8 +719,9 @@ mod tests {
                 "gossip event stream lagged",
             );
             let node = LaneNode::start().await;
+            let accepted = node.gossip.clone();
             let _router = Router::builder(node.endpoint.clone())
-                .accept(iroh_gossip::ALPN, node.gossip.clone())
+                .accept(iroh_gossip::ALPN, accepted)
                 .spawn();
             let topic_id = proto::TopicId::from_bytes([9u8; 32]);
             let params = rendezvous_params(topic_id);
@@ -757,7 +761,7 @@ mod tests {
             while state.unconfirmed_links.contains(&room.stays.id()) {
                 let event = within("NeighborUp for c on the new stream", receiver.next()).await;
                 let context = parts.handler_ctx(&room.sender);
-                handle_gossip_event(event, &mut state, &mut app, &context).await;
+                gossip::handle_gossip_event(event, &mut state, &mut app, &context).await;
             }
             let context = parts.handler_ctx(&room.sender);
             run_heal(NO_GAP, &mut state, &context, &params).await;
@@ -770,7 +774,10 @@ mod tests {
                 state.linked_endpoints.contains(&room.stays.id()),
                 "a neighbor that stayed was taken down"
             );
-            assert!(!state.standing.contains(&Standing::Lagged));
+            assert!(
+                !state.standing.contains(&Standing::Lagged),
+                "the node is no longer lagged after the heal"
+            );
             for endpoint in [room.gone, room.stays, node.endpoint.clone()] {
                 endpoint.close().await;
             }

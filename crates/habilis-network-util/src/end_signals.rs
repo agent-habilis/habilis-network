@@ -5,7 +5,7 @@ use std::{future, io};
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use crate::process::ignores_signal;
+use crate::process;
 
 /// A signal that asks the process to end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,7 @@ impl EndSignals {
             EndSignal::Hangup,
             EndSignal::Quit,
         ] {
-            if !ignores_signal(end.kind().as_raw_value()) {
+            if !process::ignores_signal(end.kind().as_raw_value()) {
                 streams.push((end, signal(end.kind())?));
             }
         }

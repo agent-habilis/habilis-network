@@ -21,9 +21,9 @@ use crate::protocol::meshes::{LookupOpts, RelayChoice};
 const OTHER_ALPN: &[u8] = b"habilis-network/test/no-link";
 
 async fn lan_endpoint() -> (Endpoint, MdnsHandle) {
-    let opts = LookupOpts::new(RelayChoice::Disabled).mdns(true);
+    let local_options = LookupOpts::new(RelayChoice::Disabled).mdns(true);
     let (endpoint, handle) = super::build_endpoint_keeping_mdns(
-        &opts,
+        &local_options,
         None,
         None,
         Vec::new(),
@@ -50,10 +50,8 @@ fn record(topic: &proto::TopicId, port: u16) -> EndpointData {
 /// A record on the LAN with the member tag of `topic`, and no endpoint behind it. It is announced
 /// once, so it makes 1 sighting.
 fn announce(id: EndpointId, topic: &proto::TopicId) -> MdnsAddressLookup {
-    let lookup = MdnsAddressLookup::builder()
-        .service_name(mdns::MDNS_SERVICE)
-        .build(id)
-        .expect("an announcer");
+    let builder = MdnsAddressLookup::builder().service_name(mdns::MDNS_SERVICE);
+    let lookup = builder.build(id).expect("an announcer");
     lookup.publish(&record(topic, 4433));
     lookup
 }
@@ -87,11 +85,12 @@ fn a_reader_that_stalls_ends_with_what_the_lan_says() {
             const PEERS: usize = 30;
             let topic = proto::TopicId::from_bytes([32u8; 32]);
             let (first, handle) = lan_endpoint().await;
-            let witness = MdnsAddressLookup::builder()
-                .service_name(mdns::MDNS_SERVICE)
+            let witness_builder = MdnsAddressLookup::builder().service_name(mdns::MDNS_SERVICE);
+            let witness = witness_builder
                 .build(SecretKey::generate().public())
                 .expect("a witness");
             let mut said = witness.subscribe().await;
+            // The reader task writes what it hears, and this test reads it at the end.
             let heard = Arc::new(Mutex::new(HashMap::new()));
             let writer = Arc::clone(&heard);
             let tag = lan::lan_member_tag(&topic);
@@ -131,10 +130,10 @@ fn a_reader_that_stalls_ends_with_what_the_lan_says() {
                 "the witness heard {}",
                 announced.len()
             );
-            let behind = announced
+            let missed = announced
                 .iter()
-                .filter(|(id, address)| told.get(*id) != Some(*address))
-                .count();
+                .filter(|(id, address)| told.get(*id) != Some(*address));
+            let behind = missed.count();
             assert_eq!(
                 behind,
                 0,
@@ -166,7 +165,10 @@ fn a_first_sighting_that_a_pending_resolve_takes_is_reported() {
 
             let announcer = announce(peer, &topic);
 
-            assert!(seen(&mut events, 1).await.contains(&peer));
+            assert!(
+                seen(&mut events, 1).await.contains(&peer),
+                "the pending resolve took the sighting and it was not reported"
+            );
             resolve.abort();
             drop(announcer);
             first.close().await;
@@ -184,15 +186,16 @@ struct Member {
 
 async fn member(endpoint: &Endpoint, topic: proto::TopicId) -> Member {
     let gossip = Gossip::builder().spawn(endpoint.clone());
-    let router = Router::builder(endpoint.clone())
+    let router_builder = Router::builder(endpoint.clone());
+    let router_builder = router_builder
         .accept(GOSSIP_ALPN, gossip.clone())
-        .accept(OTHER_ALPN, Ignore)
-        .spawn();
-    let (sender, receiver) = gossip
+        .accept(OTHER_ALPN, Ignore);
+    let router = router_builder.spawn();
+    let topic_handle = gossip
         .subscribe(topic, Vec::new())
         .await
-        .expect("subscribe without a bootstrap")
-        .split();
+        .expect("subscribe without a bootstrap");
+    let (sender, receiver) = topic_handle.split();
     Member {
         book: super::address_book(endpoint),
         sender,
@@ -256,7 +259,10 @@ fn a_peer_known_before_the_mesh_subscribes_gets_its_link() {
 
             let mut events = contacts(&handle, &topic, &first);
 
-            assert!(links(&mut here, &mut events, second.id()).await);
+            assert!(
+                links(&mut here, &mut events, second.id()).await,
+                "the peer known before the subscribe got no link"
+            );
             first.close().await;
             second.close().await;
         },
@@ -283,9 +289,9 @@ fn a_peer_that_another_dial_resolved_gets_its_link() {
             let dial = task::spawn(async move { dialer.connect(peer, OTHER_ALPN).await });
             time::sleep(Duration::from_millis(500)).await;
 
-            let opts = LookupOpts::new(RelayChoice::Disabled).mdns(true);
+            let local_options = LookupOpts::new(RelayChoice::Disabled).mdns(true);
             let (second, _second_handle) = super::build_endpoint_keeping_mdns(
-                &opts,
+                &local_options,
                 Some(secret),
                 None,
                 Vec::new(),
@@ -300,7 +306,10 @@ fn a_peer_that_another_dial_resolved_gets_its_link() {
                 .expect("no panic")
                 .expect("the dial resolves the peer");
 
-            assert!(links(&mut here, &mut events, peer).await);
+            assert!(
+                links(&mut here, &mut events, peer).await,
+                "the peer that another dial resolved got no link"
+            );
             drop(connection);
             first.close().await;
             second.close().await;

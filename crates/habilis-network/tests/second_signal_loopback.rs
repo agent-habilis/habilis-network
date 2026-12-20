@@ -16,7 +16,7 @@ use std::{env, fs, future, process, thread};
 use tokio::time;
 
 use habilis_network_iroh_transport_util::ProtocolSet;
-use habilis_network_util::process::ignores_signal;
+use habilis_network_util::process as signals;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 
@@ -65,7 +65,8 @@ impl ProtocolHandler for Hung {
     }
 
     async fn shutdown(&self) {
-        future::pending::<()>().await;
+        let never: future::Pending<()> = future::pending();
+        never.await;
     }
 }
 
@@ -174,7 +175,9 @@ impl NodeDriver for Watching {
     }
 }
 
+// The test reads the presence that the node writes into the sink.
 async fn watcher(mesh: Mesh) -> (Node<Watching>, Arc<Seen>) {
+    // The same sink goes to the setup and back to the caller.
     let seen = Arc::new(Seen::default());
     let nickname = Nickname::try_new("watcher").expect("a nickname");
     let params = SetupParams::new(nickname, Arc::clone(&seen)).cohost(CoHostPolicy::Eager);
@@ -239,7 +242,8 @@ impl NodeDriver for HungLeave {
                 time::sleep(Duration::from_secs(2)).await;
             }
         } else {
-            future::pending::<()>().await;
+            let never: future::Pending<()> = future::pending();
+            never.await;
         }
     }
 }
@@ -264,7 +268,7 @@ fn run_child(dir: &Path) {
 async fn child_daemon(dir: &Path) {
     let base = dir.join("run");
     private_dir(&base);
-    let kind = match env::var(MESH_SEED) {
+    let kind: SetupKind = match env::var(MESH_SEED) {
         Ok(seed) => SetupKind::Join {
             mesh: mesh_of(seed.parse().expect("a number")),
             password: None,
@@ -298,8 +302,9 @@ async fn child_daemon(dir: &Path) {
                     .ppid_watch_interval(Duration::from_millis(50))
                     .owner_exit_grace(Duration::from_millis(grace)),
             );
+            let pid: u32 = owner.parse().expect("a pid");
             config
-                .set_owner_pid(owner.parse().expect("a pid"))
+                .set_owner_pid(pid)
                 .expect("a live owner")
                 .set_exit_when_owner_lost()
         }
@@ -317,8 +322,9 @@ async fn child_daemon(dir: &Path) {
 }
 
 fn signal(child: &Child, name: &str) {
-    let sent = Command::new("kill")
-        .args([name, &child.id().to_string()])
+    let pid = child.id().to_string();
+    let sent: ExitStatus = Command::new("kill")
+        .args([name, &pid])
         .status()
         .expect("kill can be run");
     assert!(sent.success(), "kill could not signal the child");
@@ -339,7 +345,8 @@ fn wait_for_line(lines: &mpsc::Receiver<String>, mark: &str) {
 /// Sends each line of `pipe` until the pipe or the channel closes.
 fn forward_lines(pipe: impl Read + Send + 'static, lines: mpsc::Sender<String>) {
     thread::spawn(move || {
-        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+        let read = BufReader::new(pipe).lines().map_while(Result::ok);
+        for line in read {
             if lines.send(line).is_err() {
                 return;
             }
@@ -398,15 +405,11 @@ fn spawn_daemon(
     // The tests read the WARN lines of the child, and the default filter prints ERROR only.
     command.env("RUST_LOG", "warn");
     command.envs(envs.iter().copied());
-    let mut child = Daemon(
-        command
-            .args(["--exact", test, "--nocapture", "--test-threads=1"])
-            .env(CHILD, &dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run the test binary"),
-    );
+    command
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, &dir);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = Daemon(command.spawn().expect("run the test binary"));
     let (line_tx, lines) = mpsc::channel();
     forward_lines(child.stdout.take().expect("a pipe"), line_tx.clone());
     forward_lines(child.stderr.take().expect("a pipe"), line_tx);
@@ -473,7 +476,7 @@ fn exit_code_after(test: &str, first: &str, second: &str) -> Option<i32> {
 /// A shell that starts a job in the background with no job control ignores SIGINT for it, and the
 /// child inherits that.
 fn assert_interrupt_not_ignored() {
-    let ignored = env::var_os(CHILD).is_none() && ignores_signal(2);
+    let ignored = env::var_os(CHILD).is_none() && signals::ignores_signal(2);
     assert!(!ignored, "run this test with SIGINT at its default action");
 }
 

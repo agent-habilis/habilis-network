@@ -112,6 +112,7 @@ impl SignalAdmission {
             watch_dialed_gossip: Arc::new(AtomicBool::new(false)),
             // the slot-freed signal is shared with the pool that waits on it
             freed: Arc::new(tokio_Notify::new()),
+            // the retry signal is shared with the event loop that waits on it
             due: Arc::new(tokio_Notify::new()),
         }
     }
@@ -355,6 +356,7 @@ impl SignalAdmission {
         });
     }
 
+    // the handle is shared with the event loop that waits for the retry
     pub(crate) fn retry_due(&self) -> Arc<Notify> {
         Arc::clone(&self.due)
     }
