@@ -2,9 +2,12 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
 
+use super::DaemonHolder;
 use crate::invite::InviteError;
-use crate::protocol::UnlockError;
+use crate::protocol::{MeshId, Nickname, UnlockError};
 use crate::resolver::ResolveError;
 use crate::util::tuning;
 use habilis_network_protocol::ConfigError;
@@ -53,6 +56,29 @@ pub enum SetupError {
         /// The lowest cap that the engine accepts.
         minimum: usize,
     },
+    /// A daemon of this nickname on the mesh runs in the runtime base, so the start would be its twin: it answers on
+    /// its control socket, or it holds the daemon lock. The lock file of the daemon can be gone, because a cleaner of
+    /// old temp files deletes it: the socket that answers is then the proof that the daemon lives.
+    ///
+    /// Limits: a daemon of an in-process driver binds no socket, so only its lock file refuses a twin of it. A
+    /// deleted socket is bound again on a state refresh, whose timer stops while the machine sleeps, so a start in the
+    /// first seconds after a wake can miss it.
+    DaemonRuns {
+        /// The mesh of the live daemon.
+        mesh: MeshId,
+        /// The nickname of the live daemon.
+        nickname: Nickname,
+        /// What shows that the daemon runs: its socket, its pid, or a held lock file.
+        holder: DaemonHolder,
+    },
+    /// Another start or run held the locks folder of the runtime base for the whole wait of the start. Each holder
+    /// holds it for a few file steps only, so a holder that keeps it is a stuck process.
+    LocksFolderHeld {
+        /// The locks folder.
+        folder: PathBuf,
+        /// How long the start waited.
+        waited: Duration,
+    },
     /// A cause no caller acts on. The text and the chain are the cause's own.
     Internal(Box<dyn Error + Send + Sync>),
 }
@@ -61,6 +87,13 @@ impl SetupError {
     /// Wraps a cause no caller acts on, keeping its text and its chain.
     pub(crate) fn internal(error: anyhow::Error) -> Self {
         Self::Internal(error.into())
+    }
+
+    /// The error of a setup: a [`SetupError`] inside it keeps its type, so a caller can match it, and any other
+    /// cause is [`SetupError::Internal`].
+    pub(crate) fn of_setup(error: anyhow::Error) -> Self {
+        let typed: Result<Self, anyhow::Error> = error.downcast();
+        typed.unwrap_or_else(Self::internal)
     }
 }
 
@@ -84,6 +117,31 @@ impl fmt::Display for SetupError {
                 "max connections is {value}: the lowest value is {minimum} (the default is {})",
                 tuning::MAX_CONNECTIONS
             ),
+            Self::DaemonRuns {
+                mesh,
+                nickname,
+                holder,
+            } => match holder {
+                DaemonHolder::Socket => write!(
+                    formatter,
+                    "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder, and it answers on its control socket: use it, or leave it before a new start, or use another nickname"
+                ),
+                DaemonHolder::Process(pid) => write!(
+                    formatter,
+                    "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder (pid {pid}): use it, or leave it before a new start, or use another nickname"
+                ),
+                DaemonHolder::Lock(path) => write!(
+                    formatter,
+                    "a process holds the daemon lock {} of {nickname} on mesh {mesh}, and the lock file names no live daemon: end that process, or use another nickname",
+                    path.display()
+                ),
+            },
+            Self::LocksFolderHeld { folder, waited } => write!(
+                formatter,
+                "another start or run held the locks folder {} for {} s: end the process that holds it, then start again",
+                folder.display(),
+                waited.as_secs()
+            ),
             Self::Internal(error) => fmt::Display::fmt(error.as_ref(), formatter),
         }
     }
@@ -103,7 +161,9 @@ impl Error for SetupError {
             | Self::InviteNoPassword
             | Self::MeshAndTopic
             | Self::EmptyTopic
-            | Self::MaxConnectionsBelowMinimum { .. } => return None,
+            | Self::MaxConnectionsBelowMinimum { .. }
+            | Self::DaemonRuns { .. }
+            | Self::LocksFolderHeld { .. } => return None,
         };
         inner.source()
     }

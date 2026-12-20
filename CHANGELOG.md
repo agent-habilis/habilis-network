@@ -1,3 +1,114 @@
+## 0.9.2 (2026-12-20)
+
+### Fixes
+
+#### A blob ticket and a stream hash each have one text
+
+`BlobTicket::decode` and `StreamHash::decode` read the address inside them as free JSON, so the same ticket or hash with its address spaced out, its keys in another order, or a key the reader ignores decoded too, and wrote back a different text. Both now refuse an address that is not the exact JSON their encoder writes.
+
+The address encoder now writes each socket as a reader gets it back: the IPv6 flow label, which the text of a socket does not carry, is set to 0, so two sockets that differ only in it are written once. Every ticket and hash this library wrote still decodes, except one whose address held two sockets of the same IPv6 address and port with a flow label other than 0 on one of them: the encoder now writes such sockets once or in another order, so the old text is refused and the ticket or hash is made again. A flow label other than 0 is rare.
+
+## 0.9.1 (2026-12-19)
+
+### Fixes
+
+#### A live daemon keeps its runtime files fresh, so that a cleaner of old temp files does not take them while the machine is awake
+
+A refresh each 10 s and a walk of the chunk folder and the blob spool each
+hour keep the times of the files new. After a sleep of the machine of 3 days
+or more, the cleaner can run before the first walk, and it can then delete
+chunk files and spool files (see the restore of deleted runtime files).
+
+#### A start refuses with `SetupError::DaemonRuns` while a daemon of its nickname answers on its control socket or holds its daemon lock, and `runtime::ipc::daemon_answers` asks only whether a daemon answers on the control socket
+
+`setup_mesh` gives `Err(SetupError::DaemonRuns { mesh, nickname, holder })`.
+It checks the control socket first, then it takes the daemon lock before
+the member key, the endpoint and any file of the member. Once it holds the
+locks folder, it checks the control socket again, before it takes the lock:
+a run can bind its socket while the start waits for the folder. The run
+holds that lock until it ends.
+
+The drop of the daemon lock cuts the record in the lock file: a setup that
+fails after it took the lock, and a run that ends, leave no record that
+names a live process. A daemon that dies leaves its record, which names a
+process that is gone.
+
+`SetupError::DaemonRuns` has a `holder` field of the type `DaemonHolder`:
+`Socket` when the socket answered, `Process(pid)` when the lock file names a
+live daemon, and `Lock(path)` when a process holds the lock and the lock file
+names no live daemon.
+
+`runtime::ipc::daemon_answers` gives `false` for a daemon that holds its lock
+and has no socket (an in-process driver, or a socket that a cleaner deleted).
+The lock refuses that start.
+
+A start waits up to 30 s for the locks folder of the runtime base, which
+another start or the end of a run holds for a few file steps. Past that
+wait, `setup_mesh` gives `Err(SetupError::LocksFolderHeld { folder, waited })`.
+
+The end of a daemon waits up to `tuning::LOCKS_FOLDER_END_WAIT` (2 s) for
+the locks folder, and leaves its files past it. `tuning::NODE_LEAVE` counts
+that wait, so it grows from 22.5 s to 24.5 s.
+
+`runtime::wait_daemon_lock` follows the lock path: a run that makes its
+lock file again after a cleaner of old temp files deleted it lets go of
+the old file, and the wait goes on with the file at the path. If the path
+names no file, the wait ends only when the record in the file that it holds
+names no live process: it looks at the path again each 20 ms until then.
+
+A run checks that the path of its lock file still names the file that setup
+locked, before it makes a shared file. If a cleaner deleted the lock file
+between the setup and the run, the run ends with an error and makes no file.
+The error is `DaemonRuns` only when a process holds the lock of the file at
+the path; else it says that no daemon holds it, and the caller sets up the
+mesh again.
+The run does that check while it holds the locks folder, and it holds the
+folder until it made its chunk folder and bound its control socket. A start
+takes a new lock file only while it holds that folder, so no start can take
+the lock file between the check and those steps. The run now binds its
+control socket before the rendezvous starts, not after. A quit (a signal or
+a leave) that comes while the run waits for the locks folder ends the run at
+once: it closes the endpoints of its setup and gives no error.
+
+A wait for the locks folder never takes it after its cap: a take after a
+late wake of the runtime lets go at once. The last try of a wait comes at
+the cap, not one step before it.
+
+#### A live daemon makes its lock files, its member key, its run counter and its tracing log again when a cleaner of old temp files deletes them, and it leaves its socket and chunk folder at its end when another process holds its lock
+
+The files of a live daemon under the runtime base, and what keeps each one.
+`<state>` is the state file path without its extension.
+
+- `locks/<mesh16>-<nick>.lock`: kept fresh, restored.
+- `<state>.key.lock`: kept fresh, restored.
+- `<state>.key`: kept fresh, restored.
+- `<state>.run`: kept fresh, restored.
+- `<state>.run.lock`: kept fresh; safe to lose (only a start uses it).
+- `<state>.run.tmp`: safe to lose (it lives only while a start writes).
+- `<state>.json`: rewritten each 10 s.
+- `<nick>.tracing.log`: rewritten (census lines each 10 s), restored. A
+  line checks at most once each 1 s that the path still names the open log.
+  If the path names no file, the sink makes the log again at its path. A
+  file, a FIFO or a link that another process put at the path gets no
+  line, and the sink checks again later. The lines between the delete
+  and that check are lost: at most 1 s of lines. The start opens the log
+  without a wait and takes only a regular file: a FIFO or a device at the
+  path sends the log to stderr. A rotation whose rename to `<log>.1`
+  fails keeps the open log and tries again later.
+- `<nick>.ipc.sock`: restored while this daemon holds its daemon lock (the
+  cleaner skips a socket).
+- `<nick>.chunks/` chunk, map and bind files: kept fresh (walk each hour).
+- `<nick>.chunks/` empty folders: safe to lose (a write makes them again).
+- blob spool files that the ledger names: kept fresh (walk each hour).
+- blob spool files of an earlier run: safe to lose.
+- `<mesh16>/` mesh folder: safe to lose (a start makes it again).
+- `locks/` folder: safe to lose (never empty while its lock file lives).
+
+The loss: the cleaner deletes a file whose times are all 3 days old. After
+a sleep of the machine of 3 days or more, the cleaner can run before the
+first walk of the chunk folder or the blob spool. It can then delete chunk
+files and spool files, and the daemon does not make these files again.
+
 ## 0.9.0 (2026-12-18)
 
 ### Breaking Changes
