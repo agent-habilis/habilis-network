@@ -206,7 +206,7 @@ gives 29.7 MB show how the RSS per daemon grows with N.
 
 ## Load gates
 
-`gate.ts` holds the numbers, from the idle meshes on nyc-macmini1 (8 cores, 8 GiB). `b4.ts` applies them.
+`gate.ts` holds the numbers, from the idle meshes on the perf host (an 8-core Mac mini, 8 GiB). `b4.ts` applies them.
 
 - Start gate: load1 is at most 2.0 now, and at most 2.5 in the 3 min before. (First values 1.5 and 2.0: the host idles at 1.5 to 1.76 with no daemon of ours, so that gate never opened.) The driver waits up to 20 min.
 - Phase gate: the median load1 of a phase is at most 4.0, and the max is at most 6.0. A run with a phase over
@@ -243,7 +243,7 @@ until every daemon lists the other N-1 members.
 ## Ratio test
 
 `ratio.test.ts` holds the goal: at N = 16 the frame-layer metadata bytes per delivered data byte are at most half of
-the baseline (`baseline-ratio.json`: 78.9, from pairs 2 and 3 of B4 on nyc-macmini1). A second test is the regression
+the baseline (`baseline-ratio.json`: 78.9, from pairs 2 and 3 of B4 on the perf host). A second test is the regression
 budget: at most the `head_value` of that file plus 10 percent. Both tests run `bench.ts` for about 20 min on the
 binary in `RATIO_BIN` (a build with the wire counters), so run them on a quiet host:
 
