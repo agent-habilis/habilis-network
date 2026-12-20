@@ -4065,7 +4065,9 @@ mod tests {
             // The child says that it runs: before its exec it still holds a copy of every descriptor of this
             // process, the lock file too, and a holder that is dropped in that gap leaves the lock held for it.
             let mut child: process::Child = process::Command::new("sh")
-                .args(["-c", "echo ready; sleep 30"])
+                // `exec`: the shell becomes the sleep, so the kill below stops the child itself. A sleep that stays
+                // as a grandchild keeps the output pipes of the test open, and nextest reports the test as leaky.
+                .args(["-c", "echo ready; exec sleep 30"])
                 .stdout(process::Stdio::piped())
                 .spawn()
                 .expect("a child that outlives the holder");
