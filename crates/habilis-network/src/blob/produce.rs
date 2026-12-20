@@ -13,12 +13,13 @@ mod serve_limits;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream};
 use rand::RngCore;
+use rustix::io::Errno;
 use sha2::Sha256;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -31,6 +32,7 @@ use crate::protocol::crypto::{Password, TicketAuth, TicketSecret, ct_eq};
 use crate::protocol::meshes::LookupOpts;
 use crate::transport::PayloadPath;
 use crate::util::consts::MAX_BLOB_BYTES;
+use crate::util::folder_walk::{self, FolderWalk};
 
 use super::store::{BlobEntry, BlobStore};
 use super::ticket::BlobTicket;
@@ -106,6 +108,7 @@ impl BlobServer {
         }
         // the accept loop and the server share the store
         let store = Arc::new(Mutex::new(BlobStore::try_new(spool_dir)?));
+        spawn_spool_walk(endpoint.clone(), Arc::clone(&store), limits.walk_ask);
         // the accept loop, its serve tasks and the server share the count
         let inflight = Arc::new(AtomicUsize::new(0));
         spawn_accept_loop(
@@ -237,6 +240,54 @@ impl BlobServer {
     pub async fn shutdown(self) {
         self.endpoint.close().await;
     }
+}
+
+/// Keeps the spool files of the blobs that this server registered fresh, once soon after the first registration and
+/// then each [`FOLDER_WALK_EVERY`](folder_walk::FOLDER_WALK_EVERY) of wall time, until the endpoint closes. It asks
+/// each `ask`. A ticket names a
+/// spooled blob for as long as the server runs, and a cleaner of old temp files deletes a file whose times are all 3
+/// days old. A file in the spool that the ledger does not name is the leftover of an earlier run, and is left to the
+/// cleaner. The walk lives here and not on the state refresh of the run: the app holds the server and names its
+/// spool, and the run holds neither.
+fn spawn_spool_walk(endpoint: Endpoint, store: Arc<Mutex<BlobStore>>, ask: Duration) {
+    tokio::spawn(async move {
+        // The first ask comes one `ask` after the start: a server that just started has no blob yet.
+        let mut asks = time::interval_at(Instant::now() + ask, ask);
+        let mut walk = FolderWalk::default();
+        let closed = endpoint.closed();
+        tokio::pin!(closed);
+        loop {
+            tokio::select! {
+                () = &mut closed => break,
+                _ = asks.tick() => {}
+            }
+            walk_spool(&mut walk, SystemTime::now(), &store).await;
+        }
+    });
+}
+
+/// Sets the access time of each spool file that the ledger of `store` names, when `walk` says that a walk is due at
+/// `now`. The store is locked only for a due walk. A ledger that names no blob is no walk: the first blob that the
+/// server registers gets its walk at the next ask, not an hour later.
+async fn walk_spool(walk: &mut FolderWalk, now: SystemTime, store: &Mutex<BlobStore>) {
+    if !walk.due(now) {
+        return;
+    }
+    let spooled: Vec<PathBuf> = store.lock().await.spool_files();
+    if spooled.is_empty() {
+        *walk = FolderWalk::default();
+        return;
+    }
+    // Each touch is a blocking call, kept off the runtime.
+    drop(
+        task::spawn_blocking(move || {
+            for path in &spooled {
+                // A file that cannot be touched is left for the next walk.
+                let _left: Result<(), Errno> = folder_walk::touch_path(path);
+            }
+        })
+        .await,
+    );
 }
 
 /// Spawn the accept loop: each inbound connection is one fetch, served on its own
@@ -465,3 +516,145 @@ async fn hash_file(path: PathBuf) -> Result<(BlobDigest, u64)> {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+    use std::{env, fs, process};
+
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+    use tokio::sync::Mutex;
+
+    use crate::blob::store::{BlobStore, ContentMeta, NewSecret};
+    use crate::blob::{BlobDigest, ContentId, HASH_LEN, SECRET_LEN};
+    use crate::protocol::crypto::TicketSecret;
+    use crate::util::folder_walk::FolderWalk;
+
+    const OLD: Duration = Duration::from_hours(96);
+
+    fn backdate(path: &Path) {
+        let since_epoch: Duration = (SystemTime::now() - OLD)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after the epoch");
+        let old = Timespec {
+            tv_sec: i64::try_from(since_epoch.as_secs()).expect("a time that fits"),
+            tv_nsec: 0,
+        };
+        let times = Timestamps {
+            last_access: old,
+            last_modification: old,
+        };
+        utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW).expect("a backdate");
+    }
+
+    fn access_age(path: &Path) -> Duration {
+        let accessed: SystemTime = fs::metadata(path)
+            .and_then(|meta| meta.accessed())
+            .expect("an access time");
+        SystemTime::now()
+            .duration_since(accessed)
+            .unwrap_or(Duration::ZERO)
+    }
+
+    // A file in the spool that the ledger does not name is the leftover of an earlier run: no ticket of this run
+    // names it, and a walk that kept it fresh would keep it from the cleaner for ever.
+    #[test]
+    fn a_spool_walk_touches_the_blobs_of_the_ledger_and_leaves_a_leftover_of_an_earlier_run() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir: PathBuf = env::temp_dir().join(format!("blob-walk-{}", process::id()));
+            drop(fs::remove_dir_all(&dir));
+            let spool = dir.join("spool");
+            let src = dir.join("payload.bin");
+            fs::create_dir_all(&spool).expect("a spool folder");
+            fs::write(&src, b"a blob of this run").expect("a source file");
+            let mut store = BlobStore::try_new(spool.clone()).expect("a store");
+            let hash = BlobDigest::from([3u8; HASH_LEN]);
+            let secret = NewSecret {
+                ticket_secret: TicketSecret::from([5u8; SECRET_LEN]),
+                compare_secret: TicketSecret::from([5u8; SECRET_LEN]),
+                password: false,
+            };
+            let meta = ContentMeta {
+                sha256: hash,
+                size: 18,
+                content_id: ContentId::new("walk-test"),
+            };
+            store
+                .snapshot(&src, meta, &secret)
+                .expect("a registered blob");
+            let registered: PathBuf = store
+                .spool_files()
+                .pop()
+                .expect("the spool file of the blob");
+            let leftover = spool.join("a-blob-of-an-earlier-run");
+            fs::write(&leftover, b"old").expect("a leftover");
+            backdate(&registered);
+            backdate(&leftover);
+
+            let shared = Mutex::new(store);
+            super::walk_spool(&mut FolderWalk::default(), SystemTime::now(), &shared).await;
+
+            let registered_age = access_age(&registered);
+            let leftover_age = access_age(&leftover);
+            drop(shared);
+            drop(fs::remove_dir_all(&dir));
+            assert!(
+                registered_age < Duration::from_mins(1),
+                "the blob of this run is {registered_age:?} old after the walk: the cleaner deletes it"
+            );
+            assert!(
+                leftover_age > Duration::from_hours(72),
+                "the walk touched a leftover of an earlier run, which no ticket of this run names"
+            );
+        });
+    }
+    // An ask that finds no blob is no walk: the first blob that the server registers after it gets its walk at the
+    // next ask, not an hour later.
+    #[test]
+    fn an_ask_that_finds_no_blob_leaves_the_walk_due() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir: PathBuf = env::temp_dir().join(format!("blob-walk-empty-{}", process::id()));
+            drop(fs::remove_dir_all(&dir));
+            let spool = dir.join("spool");
+            let src = dir.join("payload.bin");
+            fs::create_dir_all(&spool).expect("a spool folder");
+            fs::write(&src, b"a blob of this run").expect("a source file");
+            let shared = Mutex::new(BlobStore::try_new(spool.clone()).expect("a store"));
+            let mut walk = FolderWalk::default();
+            let now = SystemTime::now();
+            super::walk_spool(&mut walk, now, &shared).await;
+            let secret = NewSecret {
+                ticket_secret: TicketSecret::from([5u8; SECRET_LEN]),
+                compare_secret: TicketSecret::from([5u8; SECRET_LEN]),
+                password: false,
+            };
+            let meta = ContentMeta {
+                sha256: BlobDigest::from([3u8; HASH_LEN]),
+                size: 18,
+                content_id: ContentId::new("walk-empty-test"),
+            };
+            let registered: PathBuf = {
+                let mut store = shared.lock().await;
+                store
+                    .snapshot(&src, meta, &secret)
+                    .expect("a registered blob");
+                store
+                    .spool_files()
+                    .pop()
+                    .expect("the spool file of the blob")
+            };
+            backdate(&registered);
+
+            super::walk_spool(&mut walk, now, &shared).await;
+
+            let registered_age = access_age(&registered);
+            drop(shared);
+            drop(fs::remove_dir_all(&dir));
+            assert!(
+                registered_age < Duration::from_mins(1),
+                "the ask that found no blob used up the walk: the blob is {registered_age:?} old"
+            );
+        });
+    }
+}

@@ -30,6 +30,9 @@ pub(crate) struct ServeLimits {
     /// the budget: each retry starts again at byte 0, so the same cut follows. At 16 KiB/s a 5 MB
     /// file gets 30 s plus 320 s.
     pub(crate) min_bytes_per_second: u64,
+    /// How often the walk of the spool asks the wall clock whether a walk is due. A sleep of the machine stops the
+    /// clock of a timer, so the timer only asks, and the wall clock decides.
+    pub(crate) walk_ask: Duration,
 }
 
 impl ServeLimits {
@@ -40,5 +43,6 @@ impl ServeLimits {
         max_inflight: 64,
         ack_stall: Duration::from_secs(30),
         min_bytes_per_second: 16 * 1024,
+        walk_ask: Duration::from_mins(1),
     };
 }

@@ -160,6 +160,160 @@ mod tests {
         );
     }
 
+    /// A file in the spool at the start of a server is the leftover of an earlier run: no ticket of this server names
+    /// it, so the walk of the spool leaves it to the cleaner of old temp files. A registered blob, set back as old as
+    /// the leftover, is the control: once the walk made it fresh, the walk has run, and the leftover must still be old.
+    #[test]
+    fn a_started_blob_server_leaves_a_leftover_of_an_earlier_run_in_its_spool_old() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::produce::ServeLimits;
+            use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+            use std::path::Path;
+            use std::time::SystemTime;
+            let spool = temp_spool();
+            let leftover = spool.join("0");
+            fs::create_dir_all(&spool).expect("a spool folder");
+            fs::write(&leftover, b"a spooled blob").expect("a spooled blob");
+            let old: Duration = (SystemTime::now() - Duration::from_hours(96))
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("after the epoch");
+            let old_time = Timespec {
+                tv_sec: i64::try_from(old.as_secs()).expect("a time that fits"),
+                tv_nsec: 0,
+            };
+            let times = Timestamps {
+                last_access: old_time,
+                last_modification: old_time,
+            };
+            let age_of = |path: &Path| -> Duration {
+                let accessed: SystemTime = fs::metadata(path)
+                    .and_then(|meta| meta.accessed())
+                    .expect("an access time");
+                SystemTime::now()
+                    .duration_since(accessed)
+                    .unwrap_or(Duration::ZERO)
+            };
+            utimensat(CWD, &leftover, &times, AtFlags::SYMLINK_NOFOLLOW).expect("a backdate");
+            let limits = ServeLimits {
+                walk_ask: Duration::from_millis(200),
+                ..ServeLimits::DEFAULT
+            };
+            let server = BlobServer::start_with_limits(
+                LookupOpts::loopback(),
+                spool.clone(),
+                None,
+                PayloadPath::RelayAllowed,
+                limits,
+            )
+            .await
+            .expect("start producer");
+            let src = temp_file(b"a blob of this server");
+            let ticket = server
+                .register(&src, ContentId::new("blob-test-leftover"))
+                .await
+                .expect("register");
+            let control = spool.join(ticket.sha256.to_string());
+            utimensat(CWD, &control, &times, AtFlags::SYMLINK_NOFOLLOW).expect("a backdate");
+
+            let deadline = time::Instant::now() + Duration::from_secs(10);
+            while age_of(&control) > Duration::from_mins(1) && time::Instant::now() < deadline {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            let control_age = age_of(&control);
+            let leftover_age = age_of(&leftover);
+            server.shutdown().await;
+            fs::remove_file(&src).ok();
+            drop(fs::remove_dir_all(&spool));
+
+            assert!(
+                control_age < Duration::from_mins(1),
+                "the walk did not run: the registered blob is {control_age:?} old"
+            );
+            assert!(
+                leftover_age > Duration::from_hours(72),
+                "the walk touched a leftover of an earlier run, which no ticket of the server names"
+            );
+        });
+    }
+
+    /// A blob that the server registered is kept fresh by the walk of its spool: a ticket names it for as long as
+    /// the server runs, and a cleaner of old temp files deletes a file whose times are all 3 days old. The first ask of
+    /// the walk comes 2 s after the start: the spool file is set back and checked old before it, so a green run needs
+    /// the walk.
+    #[test]
+    fn a_started_blob_server_moves_the_access_time_of_a_blob_that_it_registered() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::produce::ServeLimits;
+            use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+            use std::time::SystemTime;
+            let since_epoch = |age: Duration| -> i64 {
+                let at: Duration = (SystemTime::now() - age)
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .expect("after the epoch");
+                i64::try_from(at.as_secs()).expect("a time that fits")
+            };
+            // An access time after the modification time: a read of the file does not move it.
+            let times = Timestamps {
+                last_access: Timespec {
+                    tv_sec: since_epoch(Duration::from_hours(96)),
+                    tv_nsec: 0,
+                },
+                last_modification: Timespec {
+                    tv_sec: since_epoch(Duration::from_hours(120)),
+                    tv_nsec: 0,
+                },
+            };
+            let limits = ServeLimits {
+                walk_ask: Duration::from_secs(2),
+                ..ServeLimits::DEFAULT
+            };
+            let spool = temp_spool();
+            let server = BlobServer::start_with_limits(
+                LookupOpts::loopback(),
+                spool.clone(),
+                None,
+                PayloadPath::RelayAllowed,
+                limits,
+            )
+            .await
+            .expect("start producer");
+            let src = temp_file(b"a blob of this server");
+
+            let ticket = server
+                .register(&src, ContentId::new("blob-test-walk"))
+                .await
+                .expect("register");
+
+            let spooled = spool.join(ticket.sha256.to_string());
+            let accessed_age = || -> Duration {
+                let accessed: SystemTime = fs::metadata(&spooled)
+                    .and_then(|meta| meta.accessed())
+                    .expect("an access time");
+                SystemTime::now()
+                    .duration_since(accessed)
+                    .unwrap_or(Duration::ZERO)
+            };
+            utimensat(CWD, &spooled, &times, AtFlags::SYMLINK_NOFOLLOW).expect("a backdate");
+            let old_age = accessed_age();
+            let deadline = time::Instant::now() + Duration::from_secs(10);
+            while accessed_age() > Duration::from_mins(1) && time::Instant::now() < deadline {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            let age = accessed_age();
+            server.shutdown().await;
+            fs::remove_file(&src).ok();
+            drop(fs::remove_dir_all(&spool));
+            assert!(
+                old_age > Duration::from_hours(72),
+                "the spool file was {old_age:?} old before the walk: a green run would not show the walk"
+            );
+            assert!(
+                age < Duration::from_mins(1),
+                "the blob that the server registered is {age:?} old: the cleaner deletes it"
+            );
+        });
+    }
+
     /// Start a loopback producer serving `payload`, fetch it back over a second
     /// loopback endpoint, and return the fetched bytes.
     async fn round_trip(payload: &[u8]) -> Vec<u8> {
