@@ -1,32 +1,45 @@
-use std::sync::{LazyLock, Mutex, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::sync::LazyLock;
 use std::time::Duration;
-use std::{future, mem};
 
 use iroh::Endpoint;
-use n0_future::task::JoinSet;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::time;
 
-/// The closes that dropped endpoints started and that have not ended. A clean exit waits for
-/// them with [`finish_closes`]: a close that the runtime cancels sends no close frame.
-static CLOSING: LazyLock<Mutex<JoinSet<()>>> = LazyLock::new(|| Mutex::new(JoinSet::new()));
+/// How many closes that dropped endpoints started and that have not ended. A clean exit waits for
+/// them with [`finish_closes`]: a close that the runtime cancels sends no close frame. The count
+/// is shared by all runtimes of the process, and a waiter only reads it: it takes no close from
+/// another runtime and cancels none.
+static CLOSING: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::channel(0).0);
 
-/// Wait until every endpoint that a fetch gave up has finished its close, or until `bound` has
-/// passed. A fetch does not wait for the close of an endpoint that it gave up (the loser of a
-/// hedge, the endpoint of a stalled attempt): the close of an endpoint with a handshake that no
-/// peer answers takes about 3 s, and more on a path with a long round trip. A process that exits
-/// right after a fetch calls this first, so that those closes send their close frames. A close
-/// that is still running at `bound` is cancelled.
+/// One close in the count. The count falls when the close ends and when the runtime drops the
+/// close before it ends.
+struct Closing;
+
+impl Closing {
+    fn start() -> Self {
+        CLOSING.send_modify(|count| *count += 1);
+        Self
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        CLOSING.send_modify(|count| *count -= 1);
+    }
+}
+
+/// Wait for the closes that dropped endpoints started, for at most `bound`. It waits for every
+/// such close in the process, also one that another runtime runs. It cancels no close, and it
+/// returns at `bound` if a close is still running; that close runs on until its runtime ends.
+///
+/// A fetch does not wait for the close of an endpoint that it gave up (the loser of a hedge, the
+/// endpoint of a stalled attempt): the close of an endpoint with a handshake that no peer answers
+/// takes about 3 s, and more on a path with a long round trip. A process that exits right after
+/// a fetch calls this first, so that those closes send their close frames.
 pub async fn finish_closes(bound: Duration) {
-    let mut closing = mem::take(&mut *CLOSING.lock().unwrap_or_else(PoisonError::into_inner));
-    let ended = async {
-        while future::poll_fn(|cx| closing.poll_join_next(cx))
-            .await
-            .is_some()
-        {}
-    };
-    let _ = time::timeout(bound, ended).await;
+    let mut count = CLOSING.subscribe();
+    let _ = time::timeout(bound, count.wait_for(|running| *running == 0)).await;
 }
 
 /// An endpoint that closes itself when the fetch future is dropped before it closes the
@@ -60,12 +73,11 @@ impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         if !self.closed {
             let endpoint = self.endpoint.clone();
-            let _entered = self.runtime.enter();
-            let mut closing = CLOSING.lock().expect("the close list is not poisoned");
-            // Reap the closes that ended, so that a long-lived process keeps no entry for them.
-            let mut reap = Context::from_waker(Waker::noop());
-            while let Poll::Ready(Some(_)) = closing.poll_join_next(&mut reap) {}
-            closing.spawn(async move { endpoint.close().await });
+            let closing = Closing::start();
+            self.runtime.spawn(async move {
+                let _closing = closing;
+                endpoint.close().await;
+            });
         }
     }
 }

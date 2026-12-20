@@ -76,7 +76,7 @@ mod tests {
     use tokio::net::UdpSocket;
     use tokio::runtime::Builder;
     use tokio::sync::mpsc;
-    use tokio::time;
+    use tokio::{task, time};
     /// A secret that is already in a wiped buffer (the blob salt, the token read off
     /// the wire) moves into its type whole, through the constructor that takes the
     /// buffer, with no plain `[u8; 32]` copy on the way. This does not compile
@@ -2126,6 +2126,50 @@ mod tests {
                 assert!(
                     endpoint.is_closed(),
                     "finish_closes returned after the close of the dropped endpoint ended"
+                );
+            },
+        );
+    }
+
+    /// **`finish_closes` of one runtime does not cancel the closes of another runtime.**
+    ///
+    /// A close runs on the runtime of its fetch. A second runtime (another test of the same
+    /// process, or another embedder) calls `finish_closes` while the close of the first runtime
+    /// is still running. The close of the first runtime must survive and end.
+    #[test]
+    fn finish_closes_leaves_the_closes_of_another_runtime_alone() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let silent = UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind a silent peer");
+                let target = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+                    .with_ip_addr(silent.local_addr().expect("silent peer address"));
+                let endpoint = lookup::build_peer_endpoint(&LookupOpts::loopback())
+                    .await
+                    .expect("bind endpoint");
+                let dialing = endpoint.clone();
+                tokio::spawn(async move { dialing.connect(target, super::BLOB_ALPN).await });
+                time::sleep(Duration::from_millis(300)).await;
+                drop(super::close_on_drop::CloseOnDrop::new(endpoint.clone()));
+
+                let other = thread::spawn(|| {
+                    Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build the second runtime")
+                        .block_on(super::finish_closes(Duration::from_secs(1)));
+                });
+                task::spawn_blocking(move || other.join().expect("second runtime"))
+                    .await
+                    .expect("join the second runtime");
+
+                super::finish_closes(Duration::from_secs(10)).await;
+                assert!(
+                    endpoint.is_closed(),
+                    "the second runtime cancelled the close of this runtime"
                 );
             },
         );
