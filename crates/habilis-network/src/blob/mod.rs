@@ -74,6 +74,7 @@ mod tests {
     use std::{env, thread};
     use tokio::net::UdpSocket;
     use tokio::runtime::Builder;
+    use tokio::sync::mpsc;
     use tokio::time;
     /// A secret that is already in a wiped buffer (the blob salt, the token read off
     /// the wire) moves into its type whole, through the constructor that takes the
@@ -984,7 +985,10 @@ mod tests {
     /// A UDP relay on loopback between a consumer and `upstream`. With `drop_first_socket` it drops
     /// every datagram of the first socket that talks to it, both ways, and forwards every later
     /// socket: a path where the handshake of one consumer endpoint never completes while a new
-    /// endpoint gets through. `delay` holds each datagram for that long in each direction.
+    /// endpoint gets through. `delay` holds each datagram for that long in each direction, and a
+    /// direction keeps the order of its datagrams: a path that swaps two datagrams of a handshake
+    /// flight makes a peer drop the one that comes before its keys, and the handshake then waits
+    /// for a resend.
     async fn lossy_proxy(
         upstream: SocketAddr,
         drop_first_socket: bool,
@@ -997,7 +1001,8 @@ mod tests {
         tokio::spawn(async move {
             let mut dropped = None;
             // One socket per client, shared by its reply task and the loop.
-            let mut routes: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+            let mut routes: HashMap<SocketAddr, mpsc::UnboundedSender<(time::Instant, Vec<u8>)>> =
+                HashMap::new();
             let mut buffer = vec![0u8; 2048];
             loop {
                 let Ok((read, client)) = front.recv_from(&mut buffer).await else {
@@ -1006,36 +1011,60 @@ mod tests {
                 if drop_first_socket && *dropped.get_or_insert(client) == client {
                     continue;
                 }
-                let route = if let Some(route) = routes.get(&client) {
-                    Arc::clone(route)
+                let forward = if let Some(forward) = routes.get(&client) {
+                    forward.clone()
                 } else {
                     let route = UdpSocket::bind("127.0.0.1:0").await.expect("bind route");
                     route.connect(upstream).await.expect("connect route");
-                    // One socket per client, read by a task and written by this loop.
+                    // One socket per client, read by a task and written by a queue.
                     let route = Arc::new(route);
                     let (reply, front) = (Arc::clone(&route), Arc::clone(&front));
+                    let reply_queue = ordered_delay(move |datagram| {
+                        let front = Arc::clone(&front);
+                        async move {
+                            let _ = front.send_to(&datagram, client).await;
+                        }
+                    });
                     tokio::spawn(async move {
                         let mut reply_buffer = vec![0u8; 2048];
                         while let Ok(replied) = reply.recv(&mut reply_buffer).await {
-                            let datagram = reply_buffer[..replied].to_vec();
-                            let front = Arc::clone(&front);
-                            tokio::spawn(async move {
-                                time::sleep(delay).await;
-                                let _ = front.send_to(&datagram, client).await;
-                            });
+                            let _ = reply_queue.send((
+                                time::Instant::now() + delay,
+                                reply_buffer[..replied].to_vec(),
+                            ));
                         }
                     });
-                    routes.insert(client, Arc::clone(&route));
-                    route
+                    let forward = ordered_delay(move |datagram| {
+                        let route = Arc::clone(&route);
+                        async move {
+                            let _ = route.send(&datagram).await;
+                        }
+                    });
+                    routes.insert(client, forward.clone());
+                    forward
                 };
-                let datagram = buffer[..read].to_vec();
-                tokio::spawn(async move {
-                    time::sleep(delay).await;
-                    let _ = route.send(&datagram).await;
-                });
+                let _ = forward.send((time::Instant::now() + delay, buffer[..read].to_vec()));
             }
         });
         address
+    }
+
+    /// A queue that sends each datagram at its time, in the order the datagrams came in.
+    fn ordered_delay<Deliver, Delivering>(
+        deliver: Deliver,
+    ) -> mpsc::UnboundedSender<(time::Instant, Vec<u8>)>
+    where
+        Deliver: Fn(Vec<u8>) -> Delivering + Send + 'static,
+        Delivering: Future<Output = ()> + Send,
+    {
+        let (queue, mut held) = mpsc::unbounded_channel::<(time::Instant, Vec<u8>)>();
+        tokio::spawn(async move {
+            while let Some((send_at, datagram)) = held.recv().await {
+                time::sleep_until(send_at).await;
+                deliver(datagram).await;
+            }
+        });
+        queue
     }
 
     /// A UDP relay on loopback that passes every datagram of the consumer at once and paces the
