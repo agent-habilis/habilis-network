@@ -808,10 +808,11 @@ mod tests {
         });
     }
 
-    /// A fake socket whose `recv_from` fails `errors_left` times before it
-    /// delivers a Binding Success for the first probe sent through it — the
-    /// shape Windows produces when dead servers' ICMP port-unreachables
-    /// surface as receive errors while a live server's answer is in flight.
+    /// A fake socket whose `recv_from` waits for the first probe, then fails
+    /// `errors_left` times before it delivers a Binding Success for that
+    /// probe — the shape Windows produces when dead servers' ICMP
+    /// port-unreachables surface as receive errors while a live server's
+    /// answer is in flight.
     struct StormySocket {
         errors_left: cell::Cell<usize>,
         sent: cell::RefCell<Vec<(Vec<u8>, SocketAddr)>>,
@@ -826,11 +827,14 @@ mod tests {
             future::ready(Ok(self.send(buffer, target)))
         }
 
-        fn recv_from(
-            &self,
-            buffer: &mut [u8],
-        ) -> impl Future<Output = io::Result<(usize, SocketAddr)>> {
-            future::ready(self.receive(buffer))
+        async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            // A real socket has nothing to report before a probe went out.
+            // A receive that is ready at once starves the resolver branch of
+            // the gather loop, and the burst is spent before the first probe.
+            while self.sent.borrow().is_empty() {
+                task::yield_now().await;
+            }
+            self.receive(buffer)
         }
     }
 
