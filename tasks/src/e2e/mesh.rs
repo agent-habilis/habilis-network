@@ -367,6 +367,28 @@ impl fmt::Display for CellFailure {
     }
 }
 
+/// The key of the reloaded tab: the first roster key under the nickname `browser` that is not one
+/// of `old_keys`.
+async fn wait_for_new_key(native: &Native, old_keys: &[String]) -> Result<String, CellFailure> {
+    let deadline = tokio_Instant::now() + LINK_TIMEOUT;
+    loop {
+        let fresh = native
+            .keys_of("browser")
+            .await
+            .into_iter()
+            .find(|key| !old_keys.contains(key));
+        if let Some(key) = fresh {
+            return Ok(key);
+        }
+        if tokio_Instant::now() >= deadline {
+            return Err(CellFailure(
+                "the reloaded tab never joined the native roster under a new key".to_owned(),
+            ));
+        }
+        time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 fn native_opts(
     cell: &Cell,
     relay_url: &str,
@@ -563,25 +585,7 @@ async fn run_cell(
             "the reloaded tab never saw the native peer".to_owned(),
         ));
     }
-    let new_key = {
-        let deadline = tokio_Instant::now() + LINK_TIMEOUT;
-        loop {
-            let fresh = native
-                .keys_of("browser")
-                .await
-                .into_iter()
-                .find(|key| !old_keys.contains(key));
-            if let Some(key) = fresh {
-                break key;
-            }
-            if tokio_Instant::now() >= deadline {
-                return Err(fail(
-                    "the reloaded tab never joined the native roster under a new key".to_owned(),
-                ));
-            }
-            time::sleep(Duration::from_secs(1)).await;
-        }
-    };
+    let new_key = wait_for_new_key(&native, &old_keys).await?;
     check_payload_lanes(page, &mut native, "reload-", Addressee::Key(&new_key))
         .await
         .map_err(|failure| fail(format!("after a reload: {failure}")))?;
