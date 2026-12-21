@@ -231,12 +231,39 @@ pub(super) async fn native_send_with_retry(
     }
 }
 
+pub(super) async fn native_send_to_key_with_retry(
+    native: &Native,
+    key: &str,
+    text: &str,
+) -> Result<(), String> {
+    let deadline = tokio_Instant::now() + PAYLOAD_TIMEOUT;
+    loop {
+        let Err(error) = native.send_to_key(key, text).await else {
+            return Ok(());
+        };
+        if tokio_Instant::now() >= deadline {
+            return Err(error);
+        }
+        time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// `round` marks the texts and state keys, so a second check cannot pass on what the first one
 /// delivered.
+/// Who the native side addresses in the directed check. After a reload the old tab is still
+/// rostered until the alive timeout, so two live members use one nickname and only a key names
+/// the new tab.
+#[derive(Clone, Copy)]
+enum Addressee<'key> {
+    Nickname,
+    Key(&'key str),
+}
+
 async fn check_payload_lanes(
     page: &Page,
     native: &mut Native,
     round: &str,
+    addressee: Addressee<'_>,
 ) -> Result<(), CellFailure> {
     let fail = |message: String| CellFailure(message);
     let messages_text =
@@ -266,9 +293,12 @@ async fn check_payload_lanes(
     }
 
     // ── directed both ways ──────────────────────────────────────────
-    native_send_with_retry(native, Some("browser"), &format!("{round}native-directed"))
-        .await
-        .map_err(|error| fail(format!("native directed send refused: {error}")))?;
+    let directed = format!("{round}native-directed");
+    match addressee {
+        Addressee::Nickname => native_send_with_retry(native, Some("browser"), &directed).await,
+        Addressee::Key(key) => native_send_to_key_with_retry(native, key, &directed).await,
+    }
+    .map_err(|error| fail(format!("native directed send refused: {error}")))?;
     call_page(
         page,
         "harness",
@@ -510,9 +540,12 @@ async fn run_cell(
         time::sleep(Duration::from_secs(1)).await;
     }
 
-    check_payload_lanes(page, &mut native, "").await?;
+    check_payload_lanes(page, &mut native, "", Addressee::Nickname).await?;
 
     // ── reload: the tab goes without a goodbye and comes back ───────
+    // The old tab sends no goodbye, so the native roster keeps it until the alive timeout. The
+    // reloaded tab has a new key, and for that time two live members use the nickname `browser`.
+    let old_keys = native.keys_of("browser").await;
     page.navigate(&page_url(&harness.url, cell, relay_url, &selector));
     wait_ready(page, Duration::from_secs(30), Duration::from_millis(500))
         .ok_or_else(|| fail("the reloaded page never became ready".to_owned()))?
@@ -530,18 +563,37 @@ async fn run_cell(
             "the reloaded tab never saw the native peer".to_owned(),
         ));
     }
-    check_payload_lanes(page, &mut native, "reload-")
+    let new_key = {
+        let deadline = tokio_Instant::now() + LINK_TIMEOUT;
+        loop {
+            let fresh = native
+                .keys_of("browser")
+                .await
+                .into_iter()
+                .find(|key| !old_keys.contains(key));
+            if let Some(key) = fresh {
+                break key;
+            }
+            if tokio_Instant::now() >= deadline {
+                return Err(fail(
+                    "the reloaded tab never joined the native roster under a new key".to_owned(),
+                ));
+            }
+            time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    check_payload_lanes(page, &mut native, "reload-", Addressee::Key(&new_key))
         .await
         .map_err(|failure| fail(format!("after a reload: {failure}")))?;
 
     // ── leave: the browser departs, the native side hears it ────────
     call_page(page, "harness", "close()").map_err(&fail)?;
     let left = wait_for(PAYLOAD_TIMEOUT, Duration::from_secs(1), || {
-        native.saw_event("left", "browser").then_some(())
+        native.saw_left_key(&new_key).then_some(())
     });
     if left.is_none() {
         return Err(fail(
-            "the browser left but the native side never surfaced it".to_owned(),
+            "the reloaded tab left but the native side never surfaced it".to_owned(),
         ));
     }
 
