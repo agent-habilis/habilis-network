@@ -5,7 +5,7 @@ use std::io::{Read as _, SeekFrom};
 use std::iter::Enumerate;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::{fs, future, slice};
+use std::{fs, future, io, slice};
 
 use super::disk_store::store;
 use crate::ChunkError;
@@ -17,6 +17,45 @@ use crate::{
 };
 
 use std::time;
+
+/// The leaf row of what `reader` gives, read once, one chunk at a time.
+///
+/// A chunk shorter than [`CHUNK_BYTES`] ends the read: it is the end of the file when it was
+/// read. A file that grows after that point gives more bytes to a next read, and a chunk after a
+/// short one would make `ChunkMapBuilder::push` panic. The row is then of the file as it was
+/// read: the caller compares its size with the size the file was described with, and a later
+/// serve refuses a file whose size changed.
+fn leaf_map(reader: &mut impl io::Read) -> Result<ChunkMap, ChunkError> {
+    let mut builder = ChunkMapBuilder::new();
+    let mut buffer = vec![0u8; CHUNK_BYTES_USIZE];
+    loop {
+        let mut filled = 0usize;
+        // `read` may return short without being at EOF, and a short read
+        // treated as a chunk boundary would produce addresses nobody else
+        // computes. Fill the buffer before hashing.
+        while filled < buffer.len() {
+            // An interrupted read is retried, as `read_exact` does: it is not an error of the file.
+            let read = match reader.read(&mut buffer[filled..]) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(store(|| "read a file for hashing")(error)),
+            };
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            break;
+        }
+        builder.push(&buffer[..filled]);
+        if filled < buffer.len() {
+            break;
+        }
+    }
+    Ok(builder.finish())
+}
+
 /// One file this origin serves, where it sits.
 #[derive(Debug, Clone)]
 struct Borrowed {
@@ -80,31 +119,7 @@ impl DiskOrigin {
         let path = path.as_ref().to_path_buf();
         let mut handle =
             fs::File::open(&path).map_err(store(|| format!("opening {}", path.display())))?;
-        let mut builder = ChunkMapBuilder::new();
-        let mut buffer = vec![0u8; CHUNK_BYTES_USIZE];
-        loop {
-            let mut filled = 0usize;
-            // `read` may return short without being at EOF, and a short read
-            // treated as a chunk boundary would produce addresses nobody else
-            // computes. Fill the buffer before hashing.
-            while filled < buffer.len() {
-                let read = handle
-                    .read(&mut buffer[filled..])
-                    .map_err(store(|| "read a file for hashing"))?;
-                if read == 0 {
-                    break;
-                }
-                filled += read;
-            }
-            if filled == 0 {
-                break;
-            }
-            builder.push(&buffer[..filled]);
-            if filled < buffer.len() {
-                break;
-            }
-        }
-        let map = builder.finish();
+        let map = leaf_map(&mut handle)?;
         if map.size() != file.size {
             return Err(ChunkError::Malformed(format!(
                 "{} is {} bytes but was described as {}; it changed while being read",
@@ -349,4 +364,94 @@ mod proofs;
 #[must_use]
 pub fn max_read_window() -> u64 {
     CHUNK_BYTES
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+
+    use crate::CHUNK_BYTES_USIZE;
+
+    /// A reader that gives its parts one `read` at a time, and an empty part as an end of file:
+    /// a file that was read to its end and then grew.
+    struct Growing {
+        parts: VecDeque<Vec<u8>>,
+    }
+
+    impl io::Read for Growing {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let Some(mut part) = self.parts.pop_front() else {
+                return Ok(0);
+            };
+            let len = part.len().min(buffer.len());
+            buffer[..len].copy_from_slice(&part[..len]);
+            if len < part.len() {
+                self.parts.push_front(part.split_off(len));
+            }
+            Ok(len)
+        }
+    }
+
+    /// A reader that is interrupted once before each part it gives.
+    struct Interrupted {
+        inner: Growing,
+        interrupt: bool,
+    }
+
+    impl io::Read for Interrupted {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.inner.read(buffer)
+        }
+    }
+
+    /// An interrupted read is retried, not an error of the file: the row is the same as with no
+    /// interruption.
+    #[test]
+    fn an_interrupted_read_is_retried() {
+        let bytes = vec![4u8; 100];
+        let mut reader = Interrupted {
+            inner: Growing {
+                parts: VecDeque::from([bytes, Vec::new()]),
+            },
+            interrupt: false,
+        };
+
+        let map = super::leaf_map(&mut reader).expect("the row of the file");
+
+        assert_eq!(
+            map.size(),
+            100,
+            "the row holds the bytes read after each interruption"
+        );
+    }
+
+    /// A file that grows after a short chunk was read to its end gives a row of what it held at
+    /// that end. The read stops at the short chunk, and the bytes that came after are not read:
+    /// a chunk after a short one would panic the builder.
+    #[test]
+    fn a_file_that_grows_after_its_short_last_chunk_is_read_up_to_that_chunk() {
+        let first = vec![1u8; CHUNK_BYTES_USIZE];
+        let short = vec![2u8; 100];
+        let grown = vec![3u8; 100];
+        let mut reader = Growing {
+            parts: VecDeque::from([first, short, Vec::new(), grown]),
+        };
+
+        let map = super::leaf_map(&mut reader).expect("the row of the file");
+
+        assert_eq!(
+            map.size(),
+            u64::try_from(CHUNK_BYTES_USIZE + 100).expect("a small size"),
+            "the row ends at the short chunk"
+        );
+        assert_eq!(map.leaves().len(), 2, "one full chunk and the short one");
+    }
 }
