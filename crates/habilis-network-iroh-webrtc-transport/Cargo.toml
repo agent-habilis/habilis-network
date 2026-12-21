@@ -174,6 +174,12 @@ web-sys = { workspace = true, features = [
 name = "loopback"
 required-features = ["native"]
 
+# Same reason: it drives a native transport, and a build of every test target with
+# default features (cargo-mutants builds so) cannot resolve its imports.
+[[test]]
+name = "session_end"
+required-features = ["native"]
+
 # Its browser twin, and the only coverage browser↔browser has. Same reason for
 # being declared: `--all-targets` off wasm32 must not try to build it.
 [[test]]
