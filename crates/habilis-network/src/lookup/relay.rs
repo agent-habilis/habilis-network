@@ -13,6 +13,7 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
+mod client_identity;
 mod return_watch;
 mod rung_decision;
 mod rung_follower;
@@ -27,10 +28,12 @@ use std::time::Duration;
 
 use futures_util::future as future_util;
 use futures_util::stream::FuturesUnordered;
-use iroh::endpoint::{RelayStatus, presets};
+use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
+pub(crate) use client_identity::endpoint_builder;
+pub use client_identity::{ClientIdentity, set_client_identity};
 pub use habilis_network_iroh_webrtc_transport::{DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath};
 use habilis_network_iroh_webrtc_transport::{ladder_relay_configs, relay_config};
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
@@ -819,7 +822,7 @@ async fn relay_rung_reachable(
     if stop.as_ref().is_some_and(is_stopped) {
         return false;
     }
-    let Ok(endpoint) = Endpoint::builder(presets::Minimal)
+    let Ok(endpoint) = endpoint_builder()
         .relay_mode(probe_relay_mode(rung))
         .bind()
         .await
