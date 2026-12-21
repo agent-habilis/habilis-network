@@ -4,23 +4,26 @@ use std::sync::LazyLock;
 
 use iroh::{RelayConfig, RelayMode, RelayUrl};
 
-use super::{DEFAULT_QAD_PORT, RENDEZVOUS_RELAY_LADDER};
+use super::{DEFAULT_QAD_PORT, DefaultRung, RENDEZVOUS_RELAY_LADDER};
 
 /// The relay config of each rung of the default ladder, parsed once.
-static LADDER_RELAY_CONFIGS: LazyLock<Vec<RelayConfig>> = LazyLock::new(|| {
-    RENDEZVOUS_RELAY_LADDER
-        .iter()
-        .map(|rung| {
-            let url: RelayUrl = rung
-                .url()
-                .parse()
-                .expect("RENDEZVOUS_RELAY_LADDER entries are valid relay URL constants");
-            config_with_qad(url, rung.path().qad_port())
-        })
-        .collect()
-});
+static LADDER_RELAY_CONFIGS: LazyLock<Vec<RelayConfig>> = LazyLock::new(parse_ladder);
 
-/// The relay config of each rung of the default ladder, in ladder order.
+/// Parses every rung of the default ladder.
+fn parse_ladder() -> Vec<RelayConfig> {
+    RENDEZVOUS_RELAY_LADDER.iter().map(rung_config).collect()
+}
+
+/// Parses the URL of `rung` and adds the QUIC address discovery port of its path.
+fn rung_config(rung: &DefaultRung) -> RelayConfig {
+    let url: RelayUrl = rung
+        .url()
+        .parse()
+        .expect("RENDEZVOUS_RELAY_LADDER entries are valid relay URL constants");
+    config_with_qad(url, rung.path().qad_port())
+}
+
+/// The configs that [`default_relay_mode`] holds, one for each rung and in the order of the ladder.
 ///
 /// # Examples
 ///
@@ -113,26 +116,24 @@ mod tests {
     /// so only this test ties the two.
     #[test]
     fn the_default_qad_port_is_the_default_relay_port_of_iroh() {
-        assert_eq!(DEFAULT_QAD_PORT, DEFAULT_RELAY_QUIC_PORT);
+        assert_eq!(
+            DEFAULT_QAD_PORT, DEFAULT_RELAY_QUIC_PORT,
+            "the QAD port of this crate is the default relay port of iroh"
+        );
     }
 
     /// A direct rung asks for QUIC address discovery on its port, and a tunnel rung asks for none.
     #[test]
     fn each_rung_config_takes_the_path_of_its_rung() {
-        for (rung, config) in RENDEZVOUS_RELAY_LADDER.iter().zip(ladder_relay_configs()) {
+        let pairs = RENDEZVOUS_RELAY_LADDER.iter().zip(ladder_relay_configs());
+        for (rung, config) in pairs {
+            let rung_url: RelayUrl = rung.url().parse().expect("a relay url");
             assert_eq!(
-                config.url.to_string(),
-                rung.url()
-                    .parse::<RelayUrl>()
-                    .expect("a relay url")
-                    .to_string()
+                config.url, rung_url,
+                "the config follows the URL of its rung"
             );
-            assert_eq!(
-                config.quic.as_ref().map(|quic| quic.port),
-                rung.path().qad_port(),
-                "{}",
-                rung.url()
-            );
+            let asked_port = config.quic.as_ref().map(|quic| quic.port);
+            assert_eq!(asked_port, rung.path().qad_port(), "{}", rung.url());
         }
     }
 
@@ -142,7 +143,9 @@ mod tests {
         for config in ladder_relay_configs() {
             assert_eq!(
                 relay_config(&config.url).quic.map(|quic| quic.port),
-                config.quic.as_ref().map(|quic| quic.port)
+                config.quic.as_ref().map(|quic| quic.port),
+                "{}",
+                config.url
             );
         }
     }
@@ -155,18 +158,26 @@ mod tests {
         let http: RelayUrl = "http://relay.example.test/".parse().expect("a relay url");
         assert_eq!(
             relay_config(&https).quic.map(|quic| quic.port),
-            Some(DEFAULT_QAD_PORT)
+            Some(DEFAULT_QAD_PORT),
+            "an https relay asks for QAD on the default port"
         );
-        assert!(relay_config(&http).quic.is_none());
+        assert!(
+            relay_config(&http).quic.is_none(),
+            "an http relay has no TLS, so it asks for no QAD"
+        );
     }
 
-    /// The default relay mode holds every rung.
+    /// The mode has one relay for each rung, found by the URL of the rung.
     #[test]
     fn the_default_relay_mode_holds_every_rung() {
         let RelayMode::Custom(map) = default_relay_mode() else {
             panic!("the default ladder is a custom relay mode");
         };
-        assert_eq!(map.len(), RENDEZVOUS_RELAY_LADDER.len());
+        assert_eq!(
+            map.len(),
+            RENDEZVOUS_RELAY_LADDER.len(),
+            "the mode holds one relay for each rung"
+        );
         for config in ladder_relay_configs() {
             assert!(map.contains(&config.url), "{}", config.url);
         }
