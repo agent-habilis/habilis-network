@@ -1262,7 +1262,7 @@ checksum = "6a756c3fac73139e83f14c2d742155dd2b78d3ee56597b419a0579b7bdd6dd78"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=36d3b8b4df385d09b036b8bb3d34ab983018ded0#36d3b8b4df385d09b036b8bb3d34ab983018ded0"
+source = "git+https://github.com/agent-habilis/iroh?rev=c612749a34c76e974bc028eaeb4b4a0c8c3d2444#c612749a34c76e974bc028eaeb4b4a0c8c3d2444"
 dependencies = [
  "backon",
  "blake3",
@@ -1310,7 +1310,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=36d3b8b4df385d09b036b8bb3d34ab983018ded0#36d3b8b4df385d09b036b8bb3d34ab983018ded0"
+source = "git+https://github.com/agent-habilis/iroh?rev=c612749a34c76e974bc028eaeb4b4a0c8c3d2444#c612749a34c76e974bc028eaeb4b4a0c8c3d2444"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1329,7 +1329,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=36d3b8b4df385d09b036b8bb3d34ab983018ded0#36d3b8b4df385d09b036b8bb3d34ab983018ded0"
+source = "git+https://github.com/agent-habilis/iroh?rev=c612749a34c76e974bc028eaeb4b4a0c8c3d2444#c612749a34c76e974bc028eaeb4b4a0c8c3d2444"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1378,7 +1378,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=36d3b8b4df385d09b036b8bb3d34ab983018ded0#36d3b8b4df385d09b036b8bb3d34ab983018ded0"
+source = "git+https://github.com/agent-habilis/iroh?rev=c612749a34c76e974bc028eaeb4b4a0c8c3d2444#c612749a34c76e974bc028eaeb4b4a0c8c3d2444"
 dependencies = [
  "blake3",
  "bytes",
