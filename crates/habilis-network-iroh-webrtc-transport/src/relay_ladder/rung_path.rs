@@ -6,7 +6,7 @@
 /// A tunnel rung has no port for QUIC address discovery.
 ///
 /// ```
-/// use habilis_network::RungPath;
+/// use habilis_network_iroh_webrtc_transport::RungPath;
 ///
 /// assert_eq!(RungPath::Tunnel.qad_port(), None);
 /// ```
