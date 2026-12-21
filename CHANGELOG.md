@@ -1,3 +1,11 @@
+## 0.9.3 (2026-12-21)
+
+### Fixes
+
+#### A file adopt retries an interrupted read
+
+`DiskOrigin::adopt` failed with a store error when a read of the file was interrupted (`ErrorKind::Interrupted`), though the file was readable. It now retries the read, as `read_exact` does.
+
 ## 0.9.2 (2026-12-20)
 
 ### Fixes
