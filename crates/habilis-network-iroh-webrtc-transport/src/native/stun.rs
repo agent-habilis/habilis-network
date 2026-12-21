@@ -475,6 +475,7 @@ mod tests {
 
     use std::future::{self, Future};
     use std::io::ErrorKind;
+    use std::task::Poll;
     use std::{cell, io, net};
     use tokio::{task, time};
     const TXID: [u8; TRANSACTION_ID_LEN] = [9u8; TRANSACTION_ID_LEN];
@@ -830,7 +831,15 @@ mod tests {
             &self,
             buffer: &mut [u8],
         ) -> impl Future<Output = io::Result<(usize, SocketAddr)>> {
-            future::ready(self.receive(buffer))
+            // A socket that nothing was sent through has nothing to read yet, so the read waits, as
+            // a real one does. Ready at once, it raced the resolver's probe in the `select!` of the
+            // gather, and it could win before the probe went out.
+            future::poll_fn(move |_| {
+                if self.errors_left.get() == 0 && self.sent.borrow().is_empty() {
+                    return Poll::Pending;
+                }
+                Poll::Ready(self.receive(buffer))
+            })
         }
     }
 
@@ -884,6 +893,35 @@ mod tests {
                 reflexive,
                 Some("203.0.113.7:41234".parse().expect("addr")),
                 "receive errors ended the gather while the answer was still coming"
+            );
+        });
+    }
+
+    /// A resolver that answers after the error burst is over: the socket then has nothing to read
+    /// until the probe goes out, and the gather must wait for the resolver rather than read first.
+    #[test]
+    fn a_resolver_slower_than_the_error_burst_still_gets_its_answer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let socket = StormySocket {
+                errors_left: cell::Cell::new(10),
+                sent: cell::RefCell::new(Vec::new()),
+            };
+            let config = IceConfig {
+                stun_servers: vec!["203.0.113.9:3478".to_owned()],
+                stun_timeout: Duration::from_secs(2),
+                ..IceConfig::host_only()
+            };
+            let reflexive =
+                super::gather_with_resolver(&socket, &config, |name: String| async move {
+                    time::sleep(Duration::from_millis(300)).await;
+                    let parsed: Option<SocketAddr> = name.parse().ok();
+                    Ok(parsed)
+                })
+                .await;
+            assert_eq!(
+                reflexive,
+                Some("203.0.113.7:41234".parse().expect("addr")),
+                "the answer to a probe sent after the error burst was lost"
             );
         });
     }
