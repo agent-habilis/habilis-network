@@ -4,7 +4,7 @@
 
 use std::{error, fs, iter};
 use tokio::runtime;
-mod load;
+mod before;
 mod measured;
 mod order;
 mod outcome;
@@ -26,7 +26,7 @@ use crate::util::{output, repo_root, wasm};
 use super::engine::Engine::{Chrome, Safari};
 use super::{Args, Cell, Direction, browser, multihop, native, serve, wanted};
 
-use load::Before;
+use before::Before;
 pub(crate) use measured::Measured;
 pub(crate) use outcome::Outcome;
 pub(crate) use rtt::Rtt;
@@ -485,7 +485,7 @@ pub(crate) fn run(args: &Args) -> TaskOutcome {
     let mut rows = Vec::new();
     for cell in cells {
         output::status("Running", cell.label());
-        let before = load::before_cell(args.max_load);
+        let before = before::before_cell(args.max_load);
         if before.busy {
             output::caution(
                 "busy",
