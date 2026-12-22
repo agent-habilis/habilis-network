@@ -13,7 +13,8 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
-mod client_identity;
+#[cfg(test)]
+mod client_identity_tests;
 mod return_watch;
 mod rung_decision;
 mod rung_follower;
@@ -32,9 +33,10 @@ use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
-pub(crate) use client_identity::endpoint_builder;
-pub use client_identity::{ClientIdentity, set_client_identity};
-pub use habilis_network_iroh_webrtc_transport::{DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath};
+pub(crate) use habilis_network_iroh_webrtc_transport::endpoint_builder;
+pub use habilis_network_iroh_webrtc_transport::{
+    ClientIdentity, DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, set_client_identity,
+};
 use habilis_network_iroh_webrtc_transport::{ladder_relay_configs, relay_config};
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
