@@ -36,6 +36,12 @@ impl AccessControl for Recorder {
     }
 }
 
+impl Recorder {
+    fn agents(&self) -> Vec<Option<String>> {
+        self.agents.lock().expect("the recorder lock").clone()
+    }
+}
+
 /// A plain-HTTP relay on this machine that reports each connect to a recorder.
 async fn recording_relay() -> (RelayUrl, Server, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
@@ -61,8 +67,7 @@ async fn agents_seen_by_a_relay(make: impl FnOnce(RelayMode) -> Builder) -> Vec<
         .await
         .expect("the endpoint is online within 15 s");
     endpoint.close().await;
-    let agents = recorder.agents.lock().expect("the recorder lock").clone();
-    agents
+    recorder.agents()
 }
 
 /// **A builder of the app, made with `with_client_identity`, carries the identity.**
@@ -116,8 +121,7 @@ where
         .await
         .expect("the endpoint is online within 15 s");
     endpoint.close().await;
-    let agents = recorder.agents.lock().expect("the recorder lock").clone();
-    agents
+    recorder.agents()
 }
 
 fn assert_all_carry(agents: &[Option<String>], what: &str) {
