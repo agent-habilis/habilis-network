@@ -420,7 +420,8 @@ mod tests {
     fn an_upload_sample_counts_the_bulk_it_sent() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let args = Args {
-                only: None,
+                only: Vec::new(),
+                skip: Vec::new(),
                 bytes: 64 * 1024,
                 rounds: 1,
                 direction: Direction::Up,
@@ -451,7 +452,8 @@ mod tests {
     fn a_both_ways_sample_counts_both_directions() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let args = Args {
-                only: None,
+                only: Vec::new(),
+                skip: Vec::new(),
                 bytes: 64 * 1024,
                 rounds: 1,
                 direction: Direction::Both,
@@ -534,7 +536,8 @@ mod tests {
 
     fn small_args() -> Args {
         Args {
-            only: None,
+            only: Vec::new(),
+            skip: Vec::new(),
             bytes: 64 * 1024,
             rounds: 2,
             direction: Direction::Down,

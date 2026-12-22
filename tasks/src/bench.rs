@@ -36,8 +36,12 @@ mod serve;
 #[derive(ClapArgs)]
 pub(crate) struct Args {
     /// Only cells whose label contains this (e.g. `chrome`, `safari`, `native`, `raw`).
+    /// Repeat it to run the cells of any of the filters.
     #[arg(long)]
-    pub(crate) only: Option<String>,
+    pub(crate) only: Vec<String>,
+    /// Not the cells whose label contains this. Repeat it for more. A skip wins over an `--only`.
+    #[arg(long)]
+    pub(crate) skip: Vec<String>,
     /// Bytes per transfer. Capped by the protocol's 64 `MiB` ceiling.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     pub(crate) bytes: usize,
@@ -147,12 +151,13 @@ impl Cell {
 pub(crate) fn wanted(args: &Args) -> Vec<Cell> {
     CELLS
         .into_iter()
-        .filter(|cell| {
-            args.only
-                .as_ref()
-                .is_none_or(|filter| cell.label().contains(filter.as_str()))
-        })
+        .filter(|cell| selects(cell.label(), &args.only, &args.skip))
         .collect()
+}
+
+fn selects(label: &str, only: &[String], skip: &[String]) -> bool {
+    let named = |filter: &String| label.contains(filter.as_str());
+    (only.is_empty() || only.iter().any(named)) && !skip.iter().any(named)
 }
 
 pub(crate) fn run(args: &Args) -> TaskOutcome {
@@ -166,4 +171,42 @@ pub(crate) fn run(args: &Args) -> TaskOutcome {
     return run::run(args);
     #[cfg(not(feature = "bench"))]
     util::reexec_with_feature("bench", "the benchmark", true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selects;
+
+    fn filters(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn no_filter_selects_every_cell() {
+        assert!(selects("ladder relay", &[], &[]));
+    }
+
+    #[test]
+    fn a_repeated_only_selects_the_cells_of_any_filter() {
+        let only = filters(&["ladder", "raw"]);
+        assert!(selects("ladder relay", &only, &[]));
+        assert!(selects("raw chrome-chrome", &only, &[]));
+        assert!(!selects("iroh native-native", &only, &[]));
+    }
+
+    #[test]
+    fn a_skip_removes_the_cells_that_it_names() {
+        let skip = filters(&["safari", "raw"]);
+        assert!(!selects("habilis-network safari-native", &[], &skip));
+        assert!(!selects("raw chrome-chrome", &[], &skip));
+        assert!(selects("ladder relay", &[], &skip));
+    }
+
+    #[test]
+    fn a_skip_wins_over_an_only() {
+        let only = filters(&["ladder"]);
+        let skip = filters(&["relay"]);
+        assert!(selects("ladder udp", &only, &skip));
+        assert!(!selects("ladder relay", &only, &skip));
+    }
 }

@@ -41,6 +41,7 @@ does not set the throughput.
 cargo task benchmark                         # the matrix, 8 MiB × 5 rounds
 cargo task benchmark --only native --rounds 20 --json target/bench.json
 cargo task benchmark --only safari           # the two STP cells
+cargo task benchmark --only ladder --skip relay   # `--only` and `--skip` repeat
 cargo task benchmark --direction up          # or `both`
 ```
 
