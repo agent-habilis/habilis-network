@@ -632,3 +632,43 @@ fn a_chunk_is_served_from_the_second_owner_when_the_first_file_changed() {
         );
     });
 }
+
+/// The same chunk, when the first file changed under a stable stat: its bytes fail the re-hash, and the search goes
+/// on to the second owner instead of ending there.
+#[test]
+fn a_chunk_is_served_from_the_second_owner_when_the_first_changed_under_a_stable_stat() {
+    let dir = TempDir::new("shared-inplace");
+    let start = body(CHUNK_BYTES_USIZE, 9);
+    let first_bytes = [start.as_slice(), &body(100, 10)].concat();
+    let second_bytes = [start.as_slice(), &body(200, 11)].concat();
+    let first_path = write(&dir, "first.bin", &first_bytes);
+    let second_path = write(&dir, "second.bin", &second_bytes);
+    let origin = DiskOrigin::new();
+    let shared = chunk_hash(&start);
+
+    block_on(async {
+        let described = describe(&first_path);
+        let first = origin.adopt(&described, &first_path).expect("adopt");
+        origin
+            .adopt(&describe(&second_path), &second_path)
+            .expect("adopt");
+        let mut altered = first_bytes.clone();
+        altered[0] ^= 0xff;
+        fs::write(&first_path, &altered).expect("rewrite the first file");
+        set_mtime(&first_path, described.mtime);
+        assert!(
+            origin
+                .coverage(first)
+                .await
+                .expect("coverage")
+                .is_complete(),
+            "the stat of the first file is unchanged, so the version gate still passes it"
+        );
+
+        assert_eq!(
+            origin.get(shared).await.expect("get"),
+            Some(start),
+            "the first file fails the re-hash, but the second still holds the chunk"
+        );
+    });
+}
