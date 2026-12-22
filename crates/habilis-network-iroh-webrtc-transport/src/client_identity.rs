@@ -49,13 +49,34 @@ fn identity_for(url: &RelayUrl) -> Option<ClientIdentity> {
     identity().filter(|_| is_our_relay(url))
 }
 
-/// The endpoint builder of a member: the `Minimal` preset, and the identity of the process on
-/// each relay of ours that the endpoint connects to, mapped or not. A dial to a relay that the
-/// address of a peer names but the relay map does not hold goes through the same rule as a relay of
-/// the map. Every endpoint of the engine that can reach a relay starts from this builder, so a
-/// new one cannot forget the identity.
+/// Make `builder` send the identity of the process to each relay of ours that the endpoint
+/// connects to, mapped or not. A dial to a relay that the address of a peer names but the relay
+/// map does not hold goes through the same rule as a relay of the map.
+///
+/// **Every endpoint that can reach a relay must be built with this function**, or from
+/// [`endpoint_builder`]. An endpoint built without it sends no identity, whatever
+/// [`set_client_identity`] was given: the setter only stores the identity, and this function is
+/// what hands it to the endpoint. An app that builds its own endpoint, with its own preset and its
+/// own transports, calls it on its builder.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_iroh_webrtc_transport::iroh::Endpoint;
+/// use habilis_network_iroh_webrtc_transport::iroh::endpoint::presets;
+/// use habilis_network_iroh_webrtc_transport::with_client_identity;
+///
+/// let builder = with_client_identity(Endpoint::builder(presets::Minimal));
+/// # let _ = builder;
+/// ```
+pub fn with_client_identity(builder: Builder) -> Builder {
+    builder.relay_client_identity_fn(identity_for)
+}
+
+/// The endpoint builder of a member: the `Minimal` preset, with [`with_client_identity`] applied.
+/// Every endpoint of the engine starts from this builder, so a new one cannot forget the identity.
 pub fn endpoint_builder() -> Builder {
-    Endpoint::builder(presets::Minimal).relay_client_identity_fn(identity_for)
+    with_client_identity(Endpoint::builder(presets::Minimal))
 }
 
 /// Whether `url` is an `https` URL whose host is `agent-habilis.com` or one of its subdomains. A

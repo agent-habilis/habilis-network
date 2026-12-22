@@ -117,7 +117,9 @@ pub use address::{WEBRTC_TRANSPORT_ID, custom_addr, parse_custom_addr};
 #[cfg(all(feature = "test-hooks", any(feature = "native", feature = "web")))]
 pub use client_identity::test_override;
 #[cfg(any(feature = "native", feature = "web"))]
-pub use client_identity::{ClientIdentity, endpoint_builder, set_client_identity};
+pub use client_identity::{
+    ClientIdentity, endpoint_builder, set_client_identity, with_client_identity,
+};
 pub use consts::{DATA_CHANNEL_LABEL, DEFAULT_STUN_HOSTS};
 #[cfg(any(feature = "native", feature = "web"))]
 pub(crate) use consts::{IN_QUEUE, OUT_QUEUE};

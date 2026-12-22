@@ -33,9 +33,9 @@ use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
-pub(crate) use habilis_network_iroh_webrtc_transport::endpoint_builder;
 pub use habilis_network_iroh_webrtc_transport::{
-    ClientIdentity, DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, set_client_identity,
+    ClientIdentity, DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, endpoint_builder,
+    set_client_identity, with_client_identity,
 };
 use habilis_network_iroh_webrtc_transport::{ladder_relay_configs, relay_config};
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
