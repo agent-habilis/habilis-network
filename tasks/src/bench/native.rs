@@ -422,6 +422,9 @@ mod tests {
             let args = Args {
                 only: Vec::new(),
                 skip: Vec::new(),
+                shuffle: false,
+                seed: None,
+                max_load: None,
                 bytes: 64 * 1024,
                 rounds: 1,
                 direction: Direction::Up,
@@ -454,6 +457,9 @@ mod tests {
             let args = Args {
                 only: Vec::new(),
                 skip: Vec::new(),
+                shuffle: false,
+                seed: None,
+                max_load: None,
                 bytes: 64 * 1024,
                 rounds: 1,
                 direction: Direction::Both,
@@ -538,6 +544,9 @@ mod tests {
         Args {
             only: Vec::new(),
             skip: Vec::new(),
+            shuffle: false,
+            seed: None,
+            max_load: None,
             bytes: 64 * 1024,
             rounds: 2,
             direction: Direction::Down,

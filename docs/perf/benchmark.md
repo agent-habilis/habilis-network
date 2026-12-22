@@ -57,6 +57,14 @@ variation (CV) of its rounds. A row whose CV is over 10% has `noisy: true`, and
 the run prints a `noisy` line for it: its median says little, so run it again
 on an idle machine, with more `--rounds`.
 
+A cell next to a noisy neighbour reads low. `--shuffle` runs the cells in a
+random order, prints the seed and keeps it in `meta.shuffle_seed`; `--shuffle
+--seed N` runs the order of an earlier run. `--max-load N` makes each cell wait,
+up to 5 minutes, for the 1-minute load average to fall to N. A cell that still
+sees more load runs and is flagged `busy` in the JSON, and each row keeps the
+load that it saw in `load1_before`. A cell that fails does not stop the run: the
+other cells run, and the run fails at the end.
+
 ## Results
 
 Apple M5, macOS 27.0, rustc 1.95.0, Chrome for Testing 152.0.7977.42.

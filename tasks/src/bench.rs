@@ -52,6 +52,17 @@ pub(crate) struct Args {
     /// Which way the bulk flows.
     #[arg(long, value_enum, default_value_t = Direction::Down)]
     pub(crate) direction: Direction,
+    /// Run the cells in a random order, so that a cell next to a noisy neighbour is not always the same one.
+    /// The seed is printed and kept in the JSON.
+    #[arg(long)]
+    pub(crate) shuffle: bool,
+    /// The seed of `--shuffle`, to run in the order of an earlier run.
+    #[arg(long, requires = "shuffle")]
+    pub(crate) seed: Option<u64>,
+    /// Wait, up to 5 minutes before each cell, for the 1-minute load average to fall to this. A cell that
+    /// still sees more load runs, and is flagged `busy`.
+    #[arg(long)]
+    pub(crate) max_load: Option<f64>,
     /// List the cells that would run, without building or launching anything.
     #[arg(long)]
     pub(crate) list: bool,
