@@ -228,7 +228,12 @@ fn bytes_that_changed_under_a_stable_stat_are_still_caught() {
 /// runs on and avoids a dependency for one syscall.
 fn set_mtime(path: &Path, mtime: i64) {
     let mut command = process::Command::new("touch");
-    command.arg("-t").arg(format_stamp(mtime)).arg(path);
+    // `touch -t` reads its stamp in the local zone, and the stamp is in UTC.
+    command
+        .env("TZ", "UTC")
+        .arg("-t")
+        .arg(format_stamp(mtime))
+        .arg(path);
     let stamp = command.status();
     assert!(stamp.is_ok_and(|status| status.success()), "touch");
 }
