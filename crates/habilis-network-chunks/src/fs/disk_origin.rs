@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::{Read as _, SeekFrom};
 use std::iter::Enumerate;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::{fs, future, io, slice};
@@ -216,7 +217,6 @@ impl DiskOrigin {
 
 impl DiskOrigin {
     fn get_now(&self, hash: ChunkHash) -> Result<Option<Vec<u8>>, ChunkError> {
-        use std::io::Seek as _;
         let owners: Vec<(Root, usize)> = {
             let locations = self
                 .locations
@@ -224,40 +224,20 @@ impl DiskOrigin {
                 .map_err(|_| ChunkError::Poisoned("location"))?;
             locations.get(&hash).cloned().unwrap_or_default()
         };
-        // The first owner whose file still matches the version that was hashed. An owner that is
-        // forgotten or has changed is passed over, not the end of the search: a chunk that two files
-        // share is still held by the other.
-        let found = first_current(&owners, |root, index| {
+        // The first owner whose file still holds the chunk. An owner that is forgotten, has changed, or
+        // gives other bytes is passed over, not the end of the search: a chunk that two files share is
+        // still held by the other.
+        first_current(&owners, |root, index| {
             let Some(borrowed) = self.borrowed(*root)? else {
                 return Ok(None);
             };
             // Unbound: the bytes this address named are gone. The caller will find the chunk
             // elsewhere or re-fetch the row.
-            Ok(Self::still_current(&borrowed).then_some((borrowed, index)))
-        })?;
-        let Some((borrowed, index)) = found else {
-            return Ok(None);
-        };
-        let range = borrowed.map.range_of(index);
-        let len = usize::try_from(range.end - range.start)
-            .map_err(|_| ChunkError::Malformed("a chunk fits in memory".to_owned()))?;
-        let mut handle =
-            fs::File::open(&borrowed.path).map_err(store(|| "open the file of a chunk"))?;
-        handle
-            .seek(SeekFrom::Start(range.start))
-            .map_err(store(|| "seek in the file of a chunk"))?;
-        let mut bytes = vec![0u8; len];
-        handle
-            .read_exact(&mut bytes)
-            .map_err(store(|| "read a chunk from its file"))?;
-        // Re-verify against the row before answering. Reading through to a file
-        // we do not own means the bytes can move under us between the `stat`
-        // and the read, and serving unverified bytes is how a peer becomes the
-        // thing everyone else has to defend against.
-        if chunk_hash(&bytes) != hash {
-            return Ok(None);
-        }
-        Ok(Some(bytes))
+            if !Self::still_current(&borrowed) {
+                return Ok(None);
+            }
+            read_chunk(&borrowed.path, borrowed.map.range_of(index), hash)
+        })
     }
 
     fn has_now(&self, hash: ChunkHash) -> Result<bool, ChunkError> {
@@ -325,6 +305,37 @@ fn add_owner<Owner: Copy + PartialEq>(
     }
 }
 
+/// The bytes of the chunk `hash` at `range` of the file at `path`, re-hashed before they are given. `None` when
+/// the file no longer gives them: it went or shrank after its stat, or its bytes changed under a stable stat.
+fn read_chunk(
+    path: &Path,
+    range: Range<u64>,
+    hash: ChunkHash,
+) -> Result<Option<Vec<u8>>, ChunkError> {
+    use std::io::Seek as _;
+    let len = usize::try_from(range.end - range.start)
+        .map_err(|_| ChunkError::Malformed("a chunk fits in memory".to_owned()))?;
+    let mut handle = match fs::File::open(path) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(store(|| "open the file of a chunk")(error)),
+    };
+    handle
+        .seek(SeekFrom::Start(range.start))
+        .map_err(store(|| "seek in the file of a chunk"))?;
+    let mut bytes = vec![0u8; len];
+    match handle.read_exact(&mut bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(store(|| "read a chunk from its file")(error)),
+    }
+    // Re-verify against the row before answering. Reading through to a file
+    // we do not own means the bytes can move under us between the `stat`
+    // and the read, and serving unverified bytes is how a peer becomes the
+    // thing everyone else has to defend against.
+    Ok((chunk_hash(&bytes) == hash).then_some(bytes))
+}
+
 /// Take `gone` out of the owners of a chunk, leaving every other owner as it was.
 fn drop_owner<Owner: PartialEq>(owners: &mut Vec<(Owner, usize)>, gone: &Owner) {
     owners.retain(|(held, _)| held != gone);
@@ -369,9 +380,9 @@ pub fn max_read_window() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::io;
+    use std::{env, fs, io, process};
 
-    use crate::CHUNK_BYTES_USIZE;
+    use crate::{CHUNK_BYTES_USIZE, chunk_hash};
 
     /// A reader that gives its parts one `read` at a time, and an empty part as an end of file:
     /// a file that was read to its end and then grew.
@@ -453,5 +464,31 @@ mod tests {
             "the row ends at the short chunk"
         );
         assert_eq!(map.leaves().len(), 2, "one full chunk and the short one");
+    }
+
+    /// A file that shrank or went after its stat gives no chunk, and that is a refusal, not a
+    /// failure of the store: the caller finds the chunk elsewhere.
+    #[test]
+    fn a_file_that_shrank_or_went_after_its_stat_gives_no_chunk() {
+        let folder = env::temp_dir().join(format!("habilis-network-chunks-read-{}", process::id()));
+        fs::create_dir_all(&folder).expect("a temp folder");
+        let short = folder.join("short.bin");
+        fs::write(&short, [7u8; 10]).expect("write a short file");
+        let hash = chunk_hash(&[7u8; 20]);
+
+        let shrank = super::read_chunk(&short, 0..20, hash);
+        let went = super::read_chunk(&folder.join("gone.bin"), 0..20, hash);
+        let _ = fs::remove_dir_all(&folder);
+
+        assert_eq!(
+            shrank.expect("a refusal, not an error"),
+            None,
+            "a shrunk file has no chunk at the range"
+        );
+        assert_eq!(
+            went.expect("a refusal, not an error"),
+            None,
+            "a file that went has no chunk"
+        );
     }
 }
