@@ -10,6 +10,8 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use habilis_network::net::{TransportHandles, build_endpoint, build_peer_endpoint};
+use habilis_network::protocol::meshes::{LookupOpts, RelayChoice};
 use habilis_network::{ClientIdentity, endpoint_builder, with_client_identity};
 use habilis_network_iroh_webrtc_transport::{relay_config, test_override};
 use iroh::endpoint::{Builder, presets};
@@ -99,6 +101,71 @@ fn a_builder_from_endpoint_builder_carries_the_identity() {
             agents.iter().all(|agent| *agent == expected),
             "every connect carries the identity: {agents:?}"
         );
+    });
+}
+
+/// The agents that a relay saw when the endpoint that `build` made went online on it.
+async fn agents_seen_by_a_built_endpoint<F, Fut>(build: F) -> Vec<Option<String>>
+where
+    F: FnOnce(LookupOpts) -> Fut,
+    Fut: Future<Output = Endpoint>,
+{
+    let (url, _server, recorder) = recording_relay().await;
+    let endpoint = build(LookupOpts::new(RelayChoice::Custom(vec![url]))).await;
+    time::timeout(Duration::from_secs(15), endpoint.online())
+        .await
+        .expect("the endpoint is online within 15 s");
+    endpoint.close().await;
+    let agents = recorder.agents.lock().expect("the recorder lock").clone();
+    agents
+}
+
+fn assert_all_carry(agents: &[Option<String>], what: &str) {
+    let expected = Some("agent-share/0.3.0".to_owned());
+    assert!(!agents.is_empty(), "the relay saw a connect of {what}");
+    assert!(
+        agents.iter().all(|agent| *agent == expected),
+        "every connect of {what} carries the identity: {agents:?}"
+    );
+}
+
+/// **`net::build_endpoint` carries the identity.**
+#[test]
+fn net_build_endpoint_carries_the_identity() {
+    let guard = ::habilis_network_test_tracing::init();
+    let identity = ClientIdentity::new("agent-share", "0.3.0").expect("a valid identity");
+    let _set = test_override::set(Some(identity));
+    ::habilis_network_test_tracing::run(guard, async {
+        let agents = agents_seen_by_a_built_endpoint(|lookups| async move {
+            build_endpoint(
+                &lookups,
+                None,
+                None,
+                Vec::new(),
+                TransportHandles::default(),
+            )
+            .await
+            .expect("build_endpoint")
+        })
+        .await;
+        assert_all_carry(&agents, "build_endpoint");
+    });
+}
+
+/// **`net::build_peer_endpoint` carries the identity.**
+#[test]
+fn net_build_peer_endpoint_carries_the_identity() {
+    let guard = ::habilis_network_test_tracing::init();
+    let identity = ClientIdentity::new("agent-share", "0.3.0").expect("a valid identity");
+    let _set = test_override::set(Some(identity));
+    ::habilis_network_test_tracing::run(guard, async {
+        let agents = agents_seen_by_a_built_endpoint(|lookups| async move {
+            build_peer_endpoint(&lookups)
+                .await
+                .expect("build_peer_endpoint")
+        })
+        .await;
+        assert_all_carry(&agents, "build_peer_endpoint");
     });
 }
 
