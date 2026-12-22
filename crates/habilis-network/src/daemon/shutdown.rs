@@ -60,7 +60,7 @@ pub(crate) use owner::Owner;
 pub use owner_pid_error::OwnerPidError;
 pub(super) use quit_params::QuitParams;
 /// Graceful shutdown: remove the statusline state file first, then
-/// announce `Left` and give the broadcast a moment to reach peers.
+/// announce `Left`, send the tombstones, and give the broadcast a moment to reach peers.
 /// Shared by both the external-quit and ctrl-c/SIGTERM/SIGHUP paths so
 /// they can't drift apart.
 ///
@@ -87,8 +87,9 @@ pub(super) async fn shutdown<Driver: NodeDriver>(
         .sink
         .emit(NodeEvent::Info(format!("left {}", quit.leave_label)));
     let merge_ctx: MergeCtx<'_> = context.into();
-    send_tombstones(state, &merge_ctx).await;
-    // The `Left` rides gossip only — deliberately NOT mirrored over unicast
+    // The `Left` is the first frame handed to gossip. A page that unloads sends within one
+    // macrotask, so a frame behind the first one can miss it, and the `Left` is the frame that ends
+    // the presence of the key. It rides gossip only — deliberately NOT mirrored over unicast
     // (unlike the meta retraction in `on_shutdown`): presence drives the
     // survivors' rendezvous fast-reclaim, and a `Left` that lands while a
     // survivor's gossip still holds the dying beacon's link re-stands the
@@ -99,6 +100,7 @@ pub(super) async fn shutdown<Driver: NodeDriver>(
         &Message::new_left(context.mesh, context.author).sign(&state.identity),
     )
     .await;
+    send_tombstones(state, &merge_ctx).await;
     // After the broadcast, so peers get the `Left` even when logging fails.
     lifecycle::log_leaving(quit.name.as_str());
     n0future_time::sleep(tuning::LEFT_PROPAGATION).await;
@@ -681,6 +683,62 @@ mod tests {
                 stdout.contains(&format!("QUIT_ANNOUNCED exit={exit}")),
                 "the process exited inside the quit, before the loop released its endpoints: {stdout}"
             );
+        });
+    }
+
+    /// **The `Left` is the first frame that a shutdown hands to gossip, and the tombstones follow it.**
+    ///
+    /// A page that unloads sends within one macrotask, so the frame that ends the presence of the
+    /// key must lead the ones behind it. The tap of the sender lists the broadcast frames in the
+    /// order that gossip got them.
+    #[test]
+    fn the_left_is_the_first_frame_handed_to_gossip() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::{QuitParams, shutdown};
+            use crate::daemon::state::RendezvousFlag;
+            use crate::protocol::{Message, MessageKind, PresenceSubtype};
+            use crate::testing::LaneNode;
+
+            let node = LaneNode::start().await;
+            let context = node.context();
+            let mut state = node.state();
+            state.rendezvous_flags.insert(RendezvousFlag::Linked);
+            let (inbound, _unread) = mpsc::channel(1);
+            let mut app = membership::MembershipApp::new(inbound);
+            let name = protocol::MeshName::try_new("test").expect("a name");
+            shutdown(
+                &mut state,
+                &mut app,
+                &context,
+                &QuitParams {
+                    name: &name,
+                    leave_label: "#test",
+                    exit_on_quit: false,
+                },
+            )
+            .await;
+
+            let kinds: Vec<MessageKind> = node
+                .sender
+                .broadcast_frames()
+                .iter()
+                .map(|frame| Message::parse(frame).expect("a frame that parses").kind)
+                .collect();
+            assert!(
+                matches!(
+                    kinds.first(),
+                    Some(MessageKind::Presence {
+                        subtype: PresenceSubtype::Left
+                    })
+                ),
+                "the first frame handed to gossip is the `Left`: {kinds:?}"
+            );
+            assert_eq!(
+                kinds.len(),
+                3,
+                "the `Left` and the tombstone of each channel go by gossip: {kinds:?}"
+            );
+            node.endpoint.close().await;
         });
     }
 

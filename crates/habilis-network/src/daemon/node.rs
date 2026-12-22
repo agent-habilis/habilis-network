@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::daemon::app::NodeDriver;
 use crate::daemon::config::{DriverMode, EventLoopConfig};
+use crate::daemon::goodbye_handle::GoodbyeHandle;
 use crate::protocol::meshes::MeshName;
 use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname};
@@ -278,6 +279,13 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
     #[must_use]
     pub fn sender(&self) -> mpsc::Sender<Driver::Session> {
         self.req_tx.clone()
+    }
+
+    /// A handle that asks the loop to quit now, with no grace before the `Left`. It stays usable
+    /// after [`Self::leave`] took the node. See [`GoodbyeHandle::now`].
+    #[must_use]
+    pub fn goodbye_handle(&self) -> GoodbyeHandle {
+        GoodbyeHandle::new(self.quit_tx.clone())
     }
 
     /// Ask the loop to broadcast `Left` and wind down, waiting up to

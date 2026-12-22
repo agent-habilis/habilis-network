@@ -46,6 +46,8 @@ pub(super) use native::Native;
 /// negotiation or a hole punch, and one alive-tick retry.
 pub(super) const LINK_TIMEOUT: Duration = Duration::from_mins(4);
 pub(super) const PAYLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long after a reload the native side may take to hear the goodbye of the old tab.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
@@ -367,6 +369,18 @@ impl fmt::Display for CellFailure {
     }
 }
 
+/// Waits for the `left` of the old tab, which its `pagehide` handler sent with `mesh.goodbye()`.
+fn wait_for_goodbye(native: &mut Native, old_key: &str) -> Result<(), CellFailure> {
+    wait_for(GOODBYE_TIMEOUT, Duration::from_millis(50), || {
+        native.saw_left_key(old_key).then_some(())
+    })
+    .ok_or_else(|| {
+        CellFailure(format!(
+            "the old tab left no `left` within {GOODBYE_TIMEOUT:?} of the reload"
+        ))
+    })
+}
+
 /// The key of the reloaded tab: the first roster key under the nickname `browser` that is not one
 /// of `old_keys`.
 async fn wait_for_new_key(native: &Native, old_keys: &[String]) -> Result<String, CellFailure> {
@@ -564,11 +578,15 @@ async fn run_cell(
 
     check_payload_lanes(page, &mut native, "", Addressee::Nickname).await?;
 
-    // ── reload: the tab goes without a goodbye and comes back ───────
-    // The old tab sends no goodbye, so the native roster keeps it until the alive timeout. The
-    // reloaded tab has a new key, and for that time two live members use the nickname `browser`.
+    // ── reload: the old tab says goodbye in `pagehide`, and the new tab comes back ──
+    // The page calls `mesh.goodbye()` in `pagehide`, so the native side hears `left` of the old
+    // key at once. The reloaded tab has a new key.
     let old_keys = native.keys_of("browser").await;
+    let old_key = old_keys
+        .first()
+        .ok_or_else(|| fail("the native roster has no browser key before the reload".to_owned()))?;
     page.navigate(&page_url(&harness.url, cell, relay_url, &selector));
+    wait_for_goodbye(&mut native, old_key)?;
     wait_ready(page, Duration::from_secs(30), Duration::from_millis(500))
         .ok_or_else(|| fail("the reloaded page never became ready".to_owned()))?
         .map_err(|error| {

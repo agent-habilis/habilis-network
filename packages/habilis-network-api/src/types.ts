@@ -187,4 +187,20 @@ export interface Mesh extends AsyncDisposable {
   events(signal?: AbortSignal): AsyncIterable<MeshEvent>
 
   leave(): Promise<void>
+
+  /**
+   * Say goodbye at once, for a page that unloads. Call it from a `pagehide` handler, in the
+   * same stack: the `Left` that tells the other peers goes out before the page is gone, and a
+   * call to `leave()` could not do that, because it waits on timers. It returns at once and
+   * the mesh is left: every later call on it is refused, like after `leave()`. It is safe after
+   * `leave()` and when it repeats.
+   *
+   * A page that comes back from the back/forward cache (`pageshow` with `persisted` true) has no
+   * mesh: open a new one with `join()` or `create()`.
+   *
+   * Limit: a page that unloads has one macrotask to send, and a page with a loaded connection can
+   * be gone before the `Left` leaves it. The other peers then drop the key when its alive timeout
+   * ends, 90 to 100 seconds after the last frame.
+   */
+  goodbye(): void
 }

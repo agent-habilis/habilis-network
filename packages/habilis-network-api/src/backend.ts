@@ -73,6 +73,13 @@ export interface MeshBackend {
    */
   stateMerge(patchJson: string): Promise<string>
   close(): Promise<void>
+  /**
+   * Leave at once, in the stack of a `pagehide` handler: sign a new `Left`, hand it to the
+   * transports first, and wait for nothing. A timer does not fire after `pagehide`, so this does
+   * not use one. The backend is gone after it, and the call is safe after `close` and when it
+   * repeats. A backend with no page to unload leaves as `close` does.
+   */
+  goodbye(): void
 }
 
 export interface BackendOpen {

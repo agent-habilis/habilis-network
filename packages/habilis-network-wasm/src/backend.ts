@@ -140,6 +140,11 @@ export function openWasm(module: HabilisNetworkWasmModule, optsJson: string): Op
           clearInterval(poll)
           await peer.close()
         },
+        goodbye: () => {
+          closed = true
+          clearInterval(poll)
+          peer.goodbye()
+        },
       },
       rosterJson,
       stateJson,
