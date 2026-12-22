@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use futures_util::future as future_util;
 use futures_util::stream::FuturesUnordered;
-use iroh::endpoint::RelayStatus;
+use iroh::endpoint::{RelayStatus, presets};
 use iroh::{Endpoint, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
@@ -824,7 +824,7 @@ async fn relay_rung_reachable(
     if stop.as_ref().is_some_and(is_stopped) {
         return false;
     }
-    let Ok(endpoint) = endpoint_builder()
+    let Ok(endpoint) = endpoint_builder(presets::Minimal)
         .relay_mode(probe_relay_mode(rung))
         .bind()
         .await

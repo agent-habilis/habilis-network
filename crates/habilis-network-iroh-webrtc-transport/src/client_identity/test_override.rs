@@ -1,7 +1,7 @@
 //! A per-thread identity for a test, because the process holds one identity for good. It makes
 //! the loopback relay of the test ours too, so a test can see what a relay of ours gets.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::ClientIdentity;
 
@@ -18,6 +18,7 @@ enum Override {
 
 thread_local! {
     static OVERRIDE: RefCell<Override> = const { RefCell::new(Override::Real) };
+    static LOOPBACK_IS_OURS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Holds the override until it drops.
@@ -27,7 +28,15 @@ pub struct Guard;
 impl Drop for Guard {
     fn drop(&mut self) {
         OVERRIDE.with(|cell| *cell.borrow_mut() = Override::Real);
+        LOOPBACK_IS_OURS.with(|cell| cell.set(false));
     }
+}
+
+/// Make this thread treat the loopback relay as one of ours, and leave the identity as the process
+/// holds it. A test that goes through `set_client_identity` uses this one.
+pub fn loopback_relay_is_ours() -> Guard {
+    LOOPBACK_IS_OURS.with(|cell| cell.set(true));
+    Guard
 }
 
 /// Make this thread see `identity` (or none) as the identity of the process.
@@ -47,5 +56,6 @@ pub(super) fn identity() -> Option<ClientIdentity> {
 }
 
 pub(super) fn loopback_is_ours() -> bool {
-    OVERRIDE.with(|cell| !matches!(*cell.borrow(), Override::Real))
+    LOOPBACK_IS_OURS.with(Cell::get)
+        || OVERRIDE.with(|cell| !matches!(*cell.borrow(), Override::Real))
 }

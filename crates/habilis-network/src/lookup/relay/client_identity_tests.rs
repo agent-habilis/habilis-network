@@ -86,10 +86,10 @@ fn every_relay_connect_of_a_session_carries_the_identity() {
         let (first, _first_server, first_recorder) = recording_relay().await;
         let (second, _second_server, second_recorder) = recording_relay().await;
         let one_builder: Builder =
-            super::endpoint_builder().relay_mode(one_rung_mode(Some(&first)));
+            super::endpoint_builder(presets::Minimal).relay_mode(one_rung_mode(Some(&first)));
         let one = online(one_builder).await;
         let other_builder: Builder =
-            super::endpoint_builder().relay_mode(one_rung_mode(Some(&first)));
+            super::endpoint_builder(presets::Minimal).relay_mode(one_rung_mode(Some(&first)));
         let other = online(other_builder).await;
         move_relay_in_place(&one, &first, &second).await;
         time::timeout(Duration::from_secs(15), async {
@@ -132,7 +132,7 @@ fn a_relay_of_a_ladder_like_map_carries_the_identity() {
                 .into_iter()
                 .collect(),
         );
-        let builder: Builder = super::endpoint_builder().relay_mode(map);
+        let builder: Builder = super::endpoint_builder(presets::Minimal).relay_mode(map);
         let endpoint = online(builder).await;
         let agents: Vec<Option<String>> =
             [first_recorder.agents(), second_recorder.agents()].concat();
@@ -188,7 +188,8 @@ fn no_relay_connect_carries_an_identity_before_the_setter_runs() {
     let _unset = test_override::set(None);
     ::habilis_network_test_tracing::run(guard, async {
         let (relay, _server, recorder) = recording_relay().await;
-        let builder: Builder = super::endpoint_builder().relay_mode(one_rung_mode(Some(&relay)));
+        let builder: Builder =
+            super::endpoint_builder(presets::Minimal).relay_mode(one_rung_mode(Some(&relay)));
         let endpoint = online(builder).await;
         let agents = recorder.agents();
         assert!(!agents.is_empty(), "the relay saw a connect");
@@ -216,7 +217,7 @@ async fn agents_seen_on_the_relay_of_an_unmapped_dial() -> Vec<Option<String>> {
         .alpns(vec![ALPN.to_vec()]);
     let producer = online(producer_builder).await;
     let consumer_builder: Builder =
-        super::endpoint_builder().relay_mode(one_rung_mode(Some(&relay_b)));
+        super::endpoint_builder(presets::Minimal).relay_mode(one_rung_mode(Some(&relay_b)));
     let consumer = online(consumer_builder).await;
     let accepting = producer.clone();
     let accept = task::spawn(async move {

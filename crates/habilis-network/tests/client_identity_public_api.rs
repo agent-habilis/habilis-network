@@ -10,7 +10,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use habilis_network::{ClientIdentity, with_client_identity};
+use habilis_network::{ClientIdentity, endpoint_builder, with_client_identity};
 use habilis_network_iroh_webrtc_transport::{relay_config, test_override};
 use iroh::endpoint::{Builder, presets};
 use iroh::{Endpoint, RelayMode, RelayUrl};
@@ -74,6 +74,25 @@ fn a_builder_of_the_app_carries_the_identity() {
             with_client_identity(Endpoint::builder(presets::Minimal)).relay_mode(mode)
         })
         .await;
+        let expected = Some("agent-share/0.3.0".to_owned());
+        assert!(!agents.is_empty(), "the relay saw a connect");
+        assert!(
+            agents.iter().all(|agent| *agent == expected),
+            "every connect carries the identity: {agents:?}"
+        );
+    });
+}
+
+/// **A builder from `endpoint_builder(preset)` carries the identity.**
+#[test]
+fn a_builder_from_endpoint_builder_carries_the_identity() {
+    let guard = ::habilis_network_test_tracing::init();
+    let identity = ClientIdentity::new("agent-share", "0.3.0").expect("a valid identity");
+    let _set = test_override::set(Some(identity));
+    ::habilis_network_test_tracing::run(guard, async {
+        let agents =
+            agents_seen_by_a_relay(|mode| endpoint_builder(presets::Minimal).relay_mode(mode))
+                .await;
         let expected = Some("agent-share/0.3.0".to_owned());
         assert!(!agents.is_empty(), "the relay saw a connect");
         assert!(

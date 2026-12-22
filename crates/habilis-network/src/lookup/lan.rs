@@ -1,6 +1,7 @@
 use tokio::sync::mpsc;
 
 use anyhow::{Context, Result};
+use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMode, SecretKey};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -109,7 +110,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // `bind_port` is the deterministic rendezvous port when
         // co-hosting the beacon, else 0 (ephemeral).
         {
-            let builder = super::relay::endpoint_builder();
+            let builder = super::relay::endpoint_builder(presets::Minimal);
             #[cfg(feature = "host")]
             let builder =
                 habilis_network_iroh_transport_util::loopback(builder, bind_port.unwrap_or(0))
@@ -125,7 +126,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // companion crates and need the bound endpoint's id.
         let (mode, followed) = super::relay::peer_relay_mode(&lookups.relay_lookup);
         homing = followed;
-        super::relay::endpoint_builder().relay_mode(mode)
+        super::relay::endpoint_builder(presets::Minimal).relay_mode(mode)
     };
 
     #[cfg(all(feature = "host", feature = "iroh-test-utils"))]

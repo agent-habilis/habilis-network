@@ -8,7 +8,8 @@ pub mod test_override;
 use std::sync::OnceLock;
 
 pub use iroh::ClientIdentity;
-use iroh::endpoint::{Builder, presets};
+use iroh::endpoint::Builder;
+use iroh::endpoint::presets::Preset;
 use iroh::{Endpoint, RelayUrl};
 
 /// The domain of the relays that carry our identity. A host matches when it is this domain or a
@@ -73,10 +74,22 @@ pub fn with_client_identity(builder: Builder) -> Builder {
     builder.relay_client_identity_fn(identity_for)
 }
 
-/// The endpoint builder of a member: the `Minimal` preset, with [`with_client_identity`] applied.
-/// Every endpoint of the engine starts from this builder, so a new one cannot forget the identity.
-pub fn endpoint_builder() -> Builder {
-    with_client_identity(Endpoint::builder(presets::Minimal))
+/// The endpoint builder of a member: `Endpoint::builder(preset)` with [`with_client_identity`]
+/// applied. **Every endpoint that can reach a relay is built with this function**, or with
+/// [`with_client_identity`] on a builder that the caller assembled. The engine starts each of its
+/// endpoints here, so a new one cannot forget the identity.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_iroh_webrtc_transport::endpoint_builder;
+/// use habilis_network_iroh_webrtc_transport::iroh::endpoint::presets;
+///
+/// let builder = endpoint_builder(presets::Minimal);
+/// # let _ = builder;
+/// ```
+pub fn endpoint_builder(preset: impl Preset) -> Builder {
+    with_client_identity(Endpoint::builder(preset))
 }
 
 /// Whether `url` is an `https` URL whose host is `agent-habilis.com` or one of its subdomains. A

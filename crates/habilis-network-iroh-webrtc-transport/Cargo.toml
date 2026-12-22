@@ -148,6 +148,8 @@ tokio = { workspace = true, features = ["io-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-std"] }
 serde_json.workspace = true
 habilis-network-util = { path = "../habilis-network-util" }
+# The relay of `tests/client_identity_public_api.rs`, which records the `User-Agent` of each connect.
+iroh-relay = { workspace = true, features = ["server"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
@@ -179,6 +181,10 @@ required-features = ["native"]
 [[test]]
 name = "session_end"
 required-features = ["native"]
+
+[[test]]
+name = "client_identity_public_api"
+required-features = ["native", "test-hooks"]
 
 # Its browser twin, and the only coverage browser↔browser has. Same reason for
 # being declared: `--all-targets` off wasm32 must not try to build it.
