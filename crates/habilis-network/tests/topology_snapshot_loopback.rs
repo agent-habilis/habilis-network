@@ -1,8 +1,8 @@
 //! The topology snapshot of a real member on a local relay: three members form a full mesh, and
 //! the snapshot of one of them names its peers, counts its units against `max_connections`, and
 //! carries the multihop graph. The test is `#[ignore]`: it stands up real members, so it runs
-//! alone (`cargo test --features iroh-test-utils --test topology_snapshot_loopback --
-//! --include-ignored --test-threads=1`).
+//! alone, in `cargo task matrix` (or `cargo test --features iroh-test-utils --test
+//! topology_snapshot_loopback -- --include-ignored --test-threads=1`).
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
@@ -93,7 +93,7 @@ async fn rosters_hold(members: &[&Member], peers: usize) -> bool {
 }
 
 #[test]
-#[ignore = "runs real members; run alone in the host slot"]
+#[ignore = "run by cargo task matrix"]
 fn the_snapshot_of_a_member_names_its_peers_units_cap_and_graph() {
     let guard = habilis_network_test_tracing::init();
     // The list has no relay: a cell that reaches a hop over the relay is refused, and said once.

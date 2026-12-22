@@ -240,7 +240,7 @@ async fn wait_for_claim(node: &str, deadline: Duration) -> bool {
 /// engine reads that as a held rendezvous, and when the relay is back the joiner meshes with the
 /// creator.
 #[test]
-#[ignore = "timed; enable after 10 local runs, see PR body"]
+#[ignore = "run by cargo task matrix"]
 fn a_joiner_whose_relay_refuses_does_not_claim_and_meshes_when_it_is_back() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network=info");
     habilis_network_test_tracing::run_multi_thread(
@@ -254,7 +254,7 @@ fn a_joiner_whose_relay_refuses_does_not_claim_and_meshes_when_it_is_back() {
 /// reads free; every later probe has no address to dial and reads held, so 2 free readings in a row
 /// never come. When the relay is back the joiner meshes with the creator.
 #[test]
-#[ignore = "timed; enable after 10 local runs, see PR body"]
+#[ignore = "run by cargo task matrix"]
 fn a_joiner_whose_relay_is_silent_does_not_claim_and_meshes_when_it_is_back() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network=info");
     habilis_network_test_tracing::run_multi_thread(
