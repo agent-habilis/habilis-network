@@ -8,8 +8,13 @@ mod measured;
 mod outcome;
 mod rtt;
 mod sample;
+mod spread;
 
-use std::time::Duration;
+use std::env::consts::{ARCH, OS};
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use habilis_network_iroh_webrtc_transport::bench;
 
@@ -23,6 +28,7 @@ pub(crate) use measured::Measured;
 pub(crate) use outcome::Outcome;
 pub(crate) use rtt::Rtt;
 pub(crate) use sample::Sample;
+use spread::Spread;
 
 impl Direction {
     pub(crate) fn protocol(self) -> bench::Direction {
@@ -224,6 +230,16 @@ impl Row {
         ])
     }
 
+    fn spread(&self) -> Option<Spread> {
+        match &self.outcome {
+            Outcome::Ok(measured) => {
+                let rates: Vec<f64> = measured.rounds.iter().map(Sample::mbit_per_s).collect();
+                Spread::of(&rates)
+            }
+            Outcome::Skipped(_) | Outcome::Failed(_) => None,
+        }
+    }
+
     fn passed(&self) -> bool {
         match &self.outcome {
             Outcome::Ok(measured) => measured.path == self.cell.expected_path(),
@@ -237,6 +253,7 @@ impl Row {
             Outcome::Ok(measured) => measured.rtt.as_ref(),
             Outcome::Skipped(_) | Outcome::Failed(_) => None,
         };
+        let spread = self.spread();
         let extra = match &self.outcome {
             Outcome::Ok(measured) => measured.extra.clone(),
             Outcome::Skipped(_) | Outcome::Failed(_) => None,
@@ -274,9 +291,42 @@ impl Row {
             "rtt_p50_ms": rtt.as_ref().map(|rtt| rtt.p50_ms),
             "rtt_p99_ms": rtt.as_ref().map(|rtt| rtt.p99_ms),
             "extra": extra,
+            "spread": spread.map(|spread| serde_json::json!({
+                "mean_mbit_per_s": spread.mean,
+                "stdev_mbit_per_s": spread.stdev,
+                "cv_percent": spread.cv_percent,
+                "noisy": spread.is_noisy(),
+            })),
             "rounds": samples,
         })
     }
+}
+
+/// What a reader of the JSON needs to know about the run without the terminal: the tree, the machine, the
+/// filters and the clock.
+fn meta(args: &Args, cells: &[Cell]) -> serde_json::Value {
+    let git = |git_args: &[&str]| {
+        Command::new("git")
+            .args(git_args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    serde_json::json!({
+        "git_head": git(&["rev-parse", "HEAD"]),
+        "git_dirty": git(&["status", "--porcelain"]).map(|status| !status.is_empty()),
+        "os": OS,
+        "arch": ARCH,
+        "cpus": thread::available_parallelism().ok().map(usize::from),
+        "started_unix_s": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|since| since.as_secs()),
+        "only": args.only,
+        "skip": args.skip,
+        "cells": cells.iter().map(|cell| cell.label()).collect::<Vec<_>>(),
+    })
 }
 
 fn serve_page() -> Result<serve::StaticServer, Box<dyn error::Error>> {
@@ -292,8 +342,46 @@ fn serve_page() -> Result<serve::StaticServer, Box<dyn error::Error>> {
     Ok(server)
 }
 
+/// A row whose rounds scatter widely has a median that says little: the run says so under the table.
+fn warn_noisy(rows: &[Row]) {
+    for row in rows {
+        if let Some(spread) = row.spread().filter(Spread::is_noisy) {
+            output::caution(
+                "noisy",
+                &format!(
+                    "{}: the rounds scatter {:.0}% (stdev over mean), more than {:.0}%; the median says little. Run it again on an idle machine, with more --rounds",
+                    row.cell.label(),
+                    spread.cv_percent,
+                    spread::NOISY_CV_PERCENT,
+                ),
+            );
+        }
+    }
+}
+
+fn write_json(
+    path: &Path,
+    args: &Args,
+    meta: &serde_json::Value,
+    rows: &[Row],
+) -> Result<(), String> {
+    let dump = serde_json::json!({
+        "schema": 2,
+        "meta": meta,
+        "bytes": args.bytes,
+        "rounds": args.rounds,
+        "direction": args.direction.protocol().label(),
+        "rows": rows.iter().map(Row::json).collect::<Vec<_>>(),
+    });
+    fs::write(path, serde_json::to_string_pretty(&dump).expect("json"))
+        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    output::detail(&format!("json: {}", path.display()));
+    Ok(())
+}
+
 pub(crate) fn run(args: &Args) -> TaskOutcome {
     let cells = wanted(args);
+    let meta = meta(args, &cells);
     if args.bytes > bench::MAX_TRANSFER_BYTES {
         return Err(format!(
             "--bytes {} is past the protocol's {} byte ceiling",
@@ -402,17 +490,10 @@ pub(crate) fn run(args: &Args) -> TaskOutcome {
         "ms/transfer: median wall time of one transfer. JSEP ms: the signaling round, outside the timed window.",
     );
     output::detail("path: what carried the bytes, checked against the cell's expectation.");
+    warn_noisy(&rows);
 
     if let Some(path) = &args.json {
-        let dump = serde_json::json!({
-            "bytes": args.bytes,
-            "rounds": args.rounds,
-            "direction": args.direction.protocol().label(),
-            "rows": rows.iter().map(Row::json).collect::<Vec<_>>(),
-        });
-        fs::write(path, serde_json::to_string_pretty(&dump).expect("json"))
-            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-        output::detail(&format!("json: {}", path.display()));
+        write_json(path, args, &meta, &rows)?;
     }
 
     let bad = rows.iter().filter(|row| !row.passed()).count();

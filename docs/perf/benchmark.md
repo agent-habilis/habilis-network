@@ -49,6 +49,14 @@ With `--direction both`, a sample counts the bytes of both directions, so its
 rate is the total of the two. The JSON's top-level `bytes` is the requested
 size, and each sample's `bytes` is twice that.
 
+The JSON describes its own run. `meta` holds the git head and whether the tree
+was dirty, the OS, the architecture, the CPU count, the start time, the
+`--only` and `--skip` filters and the cells that ran. Each measured row has a
+`spread` with the mean, the sample standard deviation and the coefficient of
+variation (CV) of its rounds. A row whose CV is over 10% has `noisy: true`, and
+the run prints a `noisy` line for it: its median says little, so run it again
+on an idle machine, with more `--rounds`.
+
 ## Results
 
 Apple M5, macOS 27.0, rustc 1.95.0, Chrome for Testing 152.0.7977.42.
