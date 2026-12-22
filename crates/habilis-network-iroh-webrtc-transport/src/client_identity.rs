@@ -204,7 +204,8 @@ mod tests {
             }
         }
         let _set = test_override::set(Some(identity()));
-        for (index, rung) in rungs.iter().enumerate() {
+        let numbered = rungs.iter().enumerate();
+        for (index, rung) in numbered {
             let expected = (index < 3).then(identity);
             assert_eq!(identity_for(rung), expected, "rung {index}: {rung}");
         }

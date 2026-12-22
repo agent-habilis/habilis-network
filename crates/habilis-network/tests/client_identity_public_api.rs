@@ -44,6 +44,7 @@ impl Recorder {
 
 /// A plain-HTTP relay on this machine that reports each connect to a recorder.
 async fn recording_relay() -> (RelayUrl, Server, Arc<Recorder>) {
+    // The relay task and the test both hold the recorder.
     let recorder = Arc::new(Recorder::default());
     let mut config = ServerConfig::default();
     let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
@@ -133,7 +134,7 @@ fn assert_all_carry(agents: &[Option<String>], what: &str) {
     );
 }
 
-/// **`net::build_endpoint` carries the identity.**
+/// **The endpoint that the engine builds for a node sends the identity to the relay.**
 #[test]
 fn net_build_endpoint_carries_the_identity() {
     let guard = ::habilis_network_test_tracing::init();
@@ -156,7 +157,7 @@ fn net_build_endpoint_carries_the_identity() {
     });
 }
 
-/// **`net::build_peer_endpoint` carries the identity.**
+/// **The endpoint that the engine builds for a peer sends the identity to the relay.**
 #[test]
 fn net_build_peer_endpoint_carries_the_identity() {
     let guard = ::habilis_network_test_tracing::init();

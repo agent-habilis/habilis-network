@@ -21,18 +21,9 @@ thread_local! {
     static LOOPBACK_IS_OURS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Holds the override until it drops.
-#[derive(Debug)]
-#[non_exhaustive]
-#[must_use = "the override ends when the guard drops"]
-pub struct Guard;
+mod guard;
 
-impl Drop for Guard {
-    fn drop(&mut self) {
-        OVERRIDE.with(|cell| *cell.borrow_mut() = Override::Real);
-        LOOPBACK_IS_OURS.with(|cell| cell.set(false));
-    }
-}
+pub use guard::Guard;
 
 /// Make this thread treat the loopback relay as one of ours, and leave the identity as the process
 /// holds it. A test that goes through `set_client_identity` uses this one.

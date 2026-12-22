@@ -42,6 +42,7 @@ impl Recorder {
 
 /// A plain-HTTP relay on this machine that reports each connect to a recorder.
 async fn recording_relay() -> (RelayUrl, Server, Arc<Recorder>) {
+    // The relay task and the test both hold the recorder.
     let recorder = Arc::new(Recorder::default());
     let mut config = ServerConfig::default();
     let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
