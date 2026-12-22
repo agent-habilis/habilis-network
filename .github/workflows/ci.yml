@@ -841,3 +841,10 @@ jobs:
         env:
           WASM_BINDGEN_USE_BROWSER: "1"
         run: cargo test --target wasm32-unknown-unknown -p habilis-network-chunks --test idb_browser
+
+      # The wasm runtime guard of the engine: the primitives that compile on wasm32 and then panic
+      # (`std::time::Instant`, `tokio::time`, `tokio::spawn`). `Wasm` only compiles it. It needs no
+      # browser: the runner of `.cargo/config.toml` runs it under node, so this step leaves
+      # `WASM_BINDGEN_USE_BROWSER` unset.
+      - name: wasm runtime guard in node
+        run: cargo test --target wasm32-unknown-unknown -p habilis-network --no-default-features --test wasm_runtime
