@@ -18,6 +18,7 @@
 use std::{env, fs, io, mem};
 use tokio::time;
 mod bun_server;
+mod goodbye_tally;
 mod native;
 
 use std::fmt;
@@ -41,6 +42,7 @@ use tokio::runtime::Builder;
 use tokio::time::{Instant, Instant as tokio_Instant};
 
 pub(super) use bun_server::BunServer;
+use goodbye_tally::GoodbyeTally;
 pub(super) use native::Native;
 /// A linked pair has to survive the beacon claim (~8 s), a `WebRTC`
 /// negotiation or a hole punch, and one alive-tick retry.
@@ -370,15 +372,32 @@ impl fmt::Display for CellFailure {
 }
 
 /// Waits for the `left` of the old tab, which its `pagehide` handler sent with `mesh.goodbye()`.
-fn wait_for_goodbye(native: &mut Native, old_key: &str) -> Result<(), CellFailure> {
+/// `None` when it did not come in time: the page can end before the first packet leaves.
+fn wait_for_goodbye(native: &mut Native, old_key: &str) -> Option<Duration> {
+    let started = Instant::now();
     wait_for(GOODBYE_TIMEOUT, Duration::from_millis(50), || {
         native.saw_left_key(old_key).then_some(())
     })
-    .ok_or_else(|| {
-        CellFailure(format!(
-            "the old tab left no `left` within {GOODBYE_TIMEOUT:?} of the reload"
-        ))
-    })
+    .map(|()| started.elapsed())
+}
+
+/// Counts the `left` of one reload and says how it went. A miss is a line, not a failure of the
+/// cell: see `GoodbyeTally`.
+fn report_goodbye(cell: &Cell, waited: Option<Duration>, goodbyes: &mut GoodbyeTally) {
+    goodbyes.record(waited.is_some());
+    match waited {
+        Some(waited) => output::detail(&format!(
+            "goodbye: left seen after {} ms",
+            waited.as_millis()
+        )),
+        None => output::caution(
+            "goodbye",
+            &format!(
+                "{}  MISSED: no `left` of the old tab within {GOODBYE_TIMEOUT:?}",
+                cell.label()
+            ),
+        ),
+    }
 }
 
 /// The key of the reloaded tab: the first roster key under the nickname `browser` that is not one
@@ -472,6 +491,7 @@ async fn run_cell(
     relay_url: &str,
     harness: &BunServer,
     page: &Page,
+    goodbyes: &mut GoodbyeTally,
 ) -> Result<String, CellFailure> {
     let fail = |message: String| CellFailure(message);
     let topic = format!("mesh-matrix-{}", rand_token());
@@ -586,7 +606,7 @@ async fn run_cell(
         .first()
         .ok_or_else(|| fail("the native roster has no browser key before the reload".to_owned()))?;
     page.navigate(&page_url(&harness.url, cell, relay_url, &selector));
-    wait_for_goodbye(&mut native, old_key)?;
+    report_goodbye(cell, wait_for_goodbye(&mut native, old_key), goodbyes);
     wait_ready(page, Duration::from_secs(30), Duration::from_millis(500))
         .ok_or_else(|| fail("the reloaded page never became ready".to_owned()))?
         .map_err(|error| {
@@ -668,6 +688,7 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
     let cell_filter = env::var("MESH_CELL").ok();
     let mut failures = 0usize;
     let mut passed = 0usize;
+    let mut goodbyes = GoodbyeTally::default();
     for cell in &cells {
         if let Some(filter) = &cell_filter
             && !cell.label().contains(filter.as_str())
@@ -684,7 +705,13 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
                 continue;
             }
         };
-        let outcome = runtime.block_on(run_cell(cell, relay_url.as_str(), &harness, &page));
+        let outcome = runtime.block_on(run_cell(
+            cell,
+            relay_url.as_str(),
+            &harness,
+            &page,
+            &mut goodbyes,
+        ));
         match outcome {
             Ok(detail) => {
                 passed += 1;
@@ -732,8 +759,12 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
         output::detail(&page.version());
     }
 
+    output::status("Goodbye", &goodbyes.to_string());
     if failures > 0 {
         return Err(format!("{failures} mesh cell(s) failed").into());
+    }
+    if goodbyes.too_many_missed() {
+        return Err(format!("{goodbyes}: 2 in 5 or more missed").into());
     }
     // A skipped cell must not leave the run green. `MESH_CELL` narrows the run on purpose, but
     // a filter that matches nothing is still an empty run.
