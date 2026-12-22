@@ -198,9 +198,10 @@ export interface Mesh extends AsyncDisposable {
    * A page that comes back from the back/forward cache (`pageshow` with `persisted` true) has no
    * mesh: open a new one with `join()` or `create()`.
    *
-   * Limit: a page that unloads has one macrotask to send, and a page with a loaded connection can
-   * be gone before the `Left` leaves it. The other peers then drop the key when its alive timeout
-   * ends, 90 to 100 seconds after the last frame.
+   * Limit: the `Left` is a race against the end of the page. The browser can end the page about
+   * 3 ms after `pagehide`, before the first packet has left, and a page with a loaded connection
+   * loses the race more often. The other peers then drop the key when its alive timeout ends,
+   * 90 to 100 seconds after the last frame.
    */
   goodbye(): void
 }
