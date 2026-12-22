@@ -23,6 +23,8 @@ thread_local! {
 
 /// Holds the override until it drops.
 #[derive(Debug)]
+#[non_exhaustive]
+#[must_use = "the override ends when the guard drops"]
 pub struct Guard;
 
 impl Drop for Guard {
@@ -34,12 +36,14 @@ impl Drop for Guard {
 
 /// Make this thread treat the loopback relay as one of ours, and leave the identity as the process
 /// holds it. A test that goes through `set_client_identity` uses this one.
+#[must_use = "the override ends when the guard drops"]
 pub fn loopback_relay_is_ours() -> Guard {
     LOOPBACK_IS_OURS.with(|cell| cell.set(true));
     Guard
 }
 
 /// Make this thread see `identity` (or none) as the identity of the process.
+#[must_use = "the override ends when the guard drops"]
 pub fn set(identity: Option<ClientIdentity>) -> Guard {
     let value = identity.map_or(Override::Unset, Override::Set);
     OVERRIDE.with(|cell| *cell.borrow_mut() = value);

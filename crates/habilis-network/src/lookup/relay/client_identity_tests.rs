@@ -14,8 +14,7 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl};
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
 
 use super::{
-    ClientIdentity, RENDEZVOUS_RELAY_LADDER_URLS, move_relay_in_place, one_rung_mode, relay_config,
-    relay_rung_reachable,
+    ClientIdentity, move_relay_in_place, one_rung_mode, relay_config, relay_rung_reachable,
 };
 use crate::lookup::{TransportHandles, build_endpoint_keeping_mdns};
 use crate::protocol::meshes::{LookupOpts, RelayChoice};

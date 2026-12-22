@@ -114,7 +114,10 @@ mod signal_error;
 mod wire_vectors;
 
 pub use address::{WEBRTC_TRANSPORT_ID, custom_addr, parse_custom_addr};
-#[cfg(all(feature = "test-hooks", any(feature = "native", feature = "web")))]
+#[cfg(all(
+    any(test, feature = "test-hooks"),
+    any(feature = "native", feature = "web")
+))]
 pub use client_identity::test_override;
 #[cfg(any(feature = "native", feature = "web"))]
 pub use client_identity::{

@@ -177,6 +177,18 @@ mod tests {
         }
     }
 
+    /// **The loopback relay is ours only under the seam of the tests.**
+    #[test]
+    fn the_loopback_relay_is_ours_only_under_the_seam() {
+        let loopback = url("http://127.0.0.1:3340/");
+        assert!(!is_our_relay(&loopback), "a loopback relay is not ours");
+        {
+            let _ours = test_override::loopback_relay_is_ours();
+            assert!(is_our_relay(&loopback), "the seam makes it ours");
+        }
+        assert!(!is_our_relay(&loopback), "the seam ends with its guard");
+    }
+
     /// **The identity goes to our relays and to no other, and only once it is set.**
     #[test]
     fn the_identity_is_for_our_relays_only_and_only_once_it_is_set() {
