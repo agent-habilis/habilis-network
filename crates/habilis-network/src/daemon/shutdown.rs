@@ -718,12 +718,11 @@ mod tests {
             )
             .await;
 
-            let kinds: Vec<MessageKind> = node
-                .sender
-                .broadcast_frames()
-                .iter()
-                .map(|frame| Message::parse(frame).expect("a frame that parses").kind)
-                .collect();
+            let mut kinds: Vec<MessageKind> = Vec::new();
+            for frame in node.sender.broadcast_frames() {
+                let message = Message::parse(&frame).expect("a frame that parses");
+                kinds.push(message.kind);
+            }
             assert!(
                 matches!(
                     kinds.first(),
