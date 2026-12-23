@@ -724,6 +724,53 @@ pub enum Blocking {
         /// Gets `Ok` when the request is done, or `UnknownPeer` when no member has that nickname.
         reply: oneshot::Sender<Result<(), UnknownPeer>>,
     },
+    /// Tests only: take a path away from the multihop underlay of this node. The underlay is an
+    /// endpoint of its own, so the other blocks do not reach it. The reply comes before the nudges
+    /// complete, so a test polls for the new route.
+    #[cfg(feature = "multihop")]
+    CutUnderlay {
+        /// The path to take away.
+        cut: UnderlayCut,
+        /// Gets `()` when the request is done. Dropped when this node runs without multihop.
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// What [`Blocking::CutUnderlay`] takes away.
+#[derive(Debug)]
+#[non_exhaustive]
+#[cfg(all(
+    feature = "iroh-test-utils",
+    not(target_arch = "wasm32"),
+    feature = "multihop"
+))]
+pub enum UnderlayCut {
+    /// IP, to the underlays bound on these ports (see `Node::underlay_ports`). It replaces the
+    /// ports of the cut before.
+    IpTo(Vec<u16>),
+    /// One rung of the path ladder, to every remote.
+    Rung(Rung),
+    /// One rung of the path ladder, to the underlay with this id only.
+    RungTo(Rung, iroh::EndpointId),
+}
+
+#[cfg(all(
+    feature = "iroh-test-utils",
+    not(target_arch = "wasm32"),
+    feature = "multihop"
+))]
+impl UnderlayCut {
+    fn apply(self, local: iroh::EndpointId) {
+        match self {
+            Self::IpTo(ports) => habilis_network_iroh_webrtc_transport::block_ip_to(local, ports),
+            Self::Rung(rung) => {
+                habilis_network_iroh_webrtc_transport::block_rung(local, rung, true);
+            }
+            Self::RungTo(rung, remote) => {
+                habilis_network_iroh_webrtc_transport::block_rung_to(local, rung, remote, true);
+            }
+        }
+    }
 }
 
 /// Test-only beacon and claim controls.
@@ -1513,6 +1560,19 @@ impl MembershipApp {
                     underlay_webrtc::tick_now(state);
                 }
                 let _ = reply.send(member.map(|_| ()));
+                false
+            }
+            #[cfg(feature = "multihop")]
+            Blocking::CutUnderlay { cut, reply } => {
+                if let Some(multihop) = state.multihop() {
+                    cut.apply(multihop.underlay_id().get());
+                    for member in &state.member_addresses() {
+                        multihop.nudge_hop_for_test(
+                            habilis_network_iroh_multihop_transport::AppId::new(member.id),
+                        );
+                    }
+                    let _ = reply.send(());
+                }
                 false
             }
             Blocking::AddExternalAddr { address, reply } => {

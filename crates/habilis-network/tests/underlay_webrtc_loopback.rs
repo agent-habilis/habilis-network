@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectHost, InspectTest, Membership, Messaging, Request,
-    Routing, Rung,
+    Routing, Rung, UnderlayCut,
 };
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
@@ -100,6 +100,14 @@ impl Member {
 
     fn ports(&self) -> Vec<u16> {
         self.membership.node.bound_ports().to_vec()
+    }
+
+    /// Take a path away from the underlay of this member.
+    async fn cut_underlay(&self, cut: UnderlayCut) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::CutUnderlay { cut, reply }))
+            .await
+            .expect("multihop is on");
     }
 
     async fn block_ip_to(&self, ports: Vec<u16>) {
@@ -333,38 +341,35 @@ async fn cut_application_ip_from_alice(alice: &Member, bob: &Member, carol: &Mem
 
 /// IP: alice to bob, and with `with_carol` alice to carol too, on the underlay of
 /// each member. Carol and bob keep it to each other.
-fn cut_underlay_ip_from_alice(alice: &Member, bob: &Member, carol: &Member, with_carol: bool) {
+async fn cut_underlay_ip_from_alice(
+    alice: &Member,
+    bob: &Member,
+    carol: &Member,
+    with_carol: bool,
+) {
     let mut from_alice = bob.underlay_ports();
     if with_carol {
         from_alice.extend(carol.underlay_ports());
-        habilis_network_iroh_webrtc_transport::block_ip_to(
-            carol.underlay_id(),
-            alice.underlay_ports(),
-        );
+        carol
+            .cut_underlay(UnderlayCut::IpTo(alice.underlay_ports()))
+            .await;
     }
-    habilis_network_iroh_webrtc_transport::block_ip_to(alice.underlay_id(), from_alice);
-    habilis_network_iroh_webrtc_transport::block_ip_to(bob.underlay_id(), alice.underlay_ports());
+    alice.cut_underlay(UnderlayCut::IpTo(from_alice)).await;
+    bob.cut_underlay(UnderlayCut::IpTo(alice.underlay_ports()))
+        .await;
 }
 
 /// `WebRTC` between alice and bob, both ways, on the application endpoints and on
-/// the underlays, from the shared tables: the direct link between the two is
-/// impossible, whatever the topology still holds. A session of the underlays
-/// between them would be a one-hop route, correct on its own, so the test forbids it.
+/// the underlays: the direct link between the two is impossible, whatever the topology
+/// still holds. A session of the underlays between them would be a one-hop route,
+/// correct on its own, so the test forbids it.
 async fn cut_webrtc_between_alice_and_bob(alice: &Member, bob: &Member) {
     alice.block_rung_to(Rung::WebRtc, "bob", true).await;
     bob.block_rung_to(Rung::WebRtc, "alice", true).await;
-    habilis_network_iroh_webrtc_transport::block_rung_to(
-        alice.underlay_id(),
-        Rung::WebRtc,
-        bob.underlay_id(),
-        true,
-    );
-    habilis_network_iroh_webrtc_transport::block_rung_to(
-        bob.underlay_id(),
-        Rung::WebRtc,
-        alice.underlay_id(),
-        true,
-    );
+    for (from, to) in [(alice, bob), (bob, alice)] {
+        from.cut_underlay(UnderlayCut::RungTo(Rung::WebRtc, to.underlay_id()))
+            .await;
+    }
 }
 
 /// The same mesh of three, with IP cut on the application endpoints only: the
@@ -415,7 +420,7 @@ fn a_cell_is_forwarded_over_a_webrtc_underlay_edge_through_a_third_member() {
         // (on demand, from a send that a payload path carries; a pair with no such
         // path would never be offered one).
         cut_webrtc_between_alice_and_bob(&alice, &bob).await;
-        cut_underlay_ip_from_alice(&alice, &bob, &carol, false);
+        cut_underlay_ip_from_alice(&alice, &bob, &carol, false).await;
         cut_application_ip_from_alice(&alice, &bob, &carol).await;
         alice
             .wait_for_rung("carol", "webrtc", "alice to carol")
@@ -434,7 +439,7 @@ fn a_cell_is_forwarded_over_a_webrtc_underlay_edge_through_a_third_member() {
 
         // Then the underlay of alice and carol loses IP too: the edge between them is
         // the WebRTC session, and the only way from alice to bob is carol.
-        cut_underlay_ip_from_alice(&alice, &bob, &carol, true);
+        cut_underlay_ip_from_alice(&alice, &bob, &carol, true).await;
         alice
             .wait_for_rung("bob", "multihop", "IP and WebRTC cut between alice and bob")
             .await;

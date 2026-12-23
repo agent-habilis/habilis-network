@@ -48,7 +48,7 @@ use futures_util::future;
 use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectHost, InspectTest, Membership, Messaging, Request,
-    Routing,
+    Routing, UnderlayCut,
 };
 use habilis_network::net;
 use habilis_network::net::Bind;
@@ -150,6 +150,14 @@ impl Member {
 
     fn underlay_ports(&self) -> Vec<u16> {
         self.membership.node.underlay_ports().to_vec()
+    }
+
+    /// Take a path away from the underlay of this member.
+    async fn cut_underlay(&self, cut: UnderlayCut) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::CutUnderlay { cut, reply }))
+            .await
+            .expect("multihop is on");
     }
 
     async fn block_ip_to(&self, ports: Vec<u16>) {
@@ -303,13 +311,13 @@ async fn cut_far_from(far: &Member, far_nick: &str, others: &[(&str, &Member)]) 
         far_app_ports.extend(other.ports());
         far_underlay_ports.extend(other.underlay_ports());
         other.block_ip_to(far.ports()).await;
-        habilis_network_iroh_webrtc_transport::block_ip_to(
-            other.underlay_id(),
-            far.underlay_ports(),
-        );
+        other
+            .cut_underlay(UnderlayCut::IpTo(far.underlay_ports()))
+            .await;
     }
     far.block_ip_to(far_app_ports).await;
-    habilis_network_iroh_webrtc_transport::block_ip_to(far.underlay_id(), far_underlay_ports);
+    far.cut_underlay(UnderlayCut::IpTo(far_underlay_ports))
+        .await;
 }
 
 /// The relay too, both ways, on the application endpoints and on the underlays: the pair has no
@@ -323,12 +331,8 @@ async fn cut_relay_between(first: &Member, second: &Member) {
             to.endpoint_id().await,
             true,
         );
-        habilis_network_iroh_webrtc_transport::block_rung_to(
-            from.underlay_id(),
-            Rung::Relay,
-            to.underlay_id(),
-            true,
-        );
+        from.cut_underlay(UnderlayCut::RungTo(Rung::Relay, to.underlay_id()))
+            .await;
     }
 }
 

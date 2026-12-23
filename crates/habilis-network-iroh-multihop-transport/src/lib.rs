@@ -91,6 +91,8 @@ use habilis_network_util::js_number::JsUint;
 use iroh::address_lookup::AddressLookup;
 use iroh::endpoint::transports::{CustomTransport, PathSelector};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
+#[cfg(feature = "test-hooks")]
+use n0_future::task;
 use n0_future::time::{Duration, Instant};
 
 pub use handle_error::HandleError;
@@ -523,6 +525,22 @@ impl MultihopHandle {
             self.inner
                 .forwarder
                 .stick_hop_for_test(UnderlayId::new(underlay.id), hop);
+        }
+    }
+
+    /// Make the underlay select its path to the hop `hop` (an application id) again. iroh selects a path only on
+    /// a path event, and a cut of the test hooks is none; a connect that completes is one. A hop whose underlay
+    /// is unknown is left alone. A connect that fails is no event, and the hooks drop no packet, so no timeout
+    /// comes in its place: the old path stays selected.
+    #[cfg(feature = "test-hooks")]
+    pub fn nudge_hop_for_test(&self, hop: AppId) {
+        if let Some(address) = self.underlay_addr_of(hop) {
+            let underlay = self.inner.underlay.clone();
+            task::spawn(async move {
+                if let Ok(connection) = underlay.connect(address, underlay::FORWARD_ALPN).await {
+                    connection.close(0u32.into(), b"nudge");
+                }
+            });
         }
     }
 
