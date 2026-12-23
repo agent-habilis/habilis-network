@@ -59,8 +59,8 @@ use tokio::sync::oneshot;
 /// dial runs on a task, and the caller awaits the handle off its event loop.
 ///
 /// # Errors
-/// Refuses a body too large for one frame, propagates a serialize/deliver
-/// failure, and errors if the unmeshed buffer is full. A directed frame names its recipient by
+/// Refuses each send of a superseded run ([`transport::SendError::Superseded`]) and a body too large for one
+/// frame, propagates a serialize/deliver failure, and errors if the unmeshed buffer is full. A directed frame names its recipient by
 /// author key, so two live peers that use one nickname are two addressees, and neither send is
 /// refused. A caller that holds only a nickname asks `EventLoopState::key_of` first. A directed
 /// frame does not wait for the gossip overlay: an unmeshed node sends it too. A peer with no
@@ -87,6 +87,7 @@ pub async fn send_app(
     context: &HandlerCtx<'_>,
     frame: Verified,
 ) -> Result<transport::Delivered, transport::SendError> {
+    state.refuse_if_superseded()?;
     if frame.wire_len() > MAX_MESSAGE_SIZE {
         return Err(transport::SendError::Oversize(format!(
             "app frame too large: {} bytes exceeds the {MAX_MESSAGE_SIZE}-byte single-frame limit",
@@ -255,20 +256,7 @@ pub fn sealed_body_len_bound(plain_len: usize) -> usize {
 /// failed serialize must not block the daemon. A failed *broadcast* is
 /// logged — it means the gossip actor refused the send (the wedge the
 /// roster-collapse soak hit silently), not a routine empty gossip.
-///
-/// # Examples
-///
-/// It broadcasts a signed message on the gossip, and a failure to send is only logged. The doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network::ops::{MeshSender, broadcast_msg};
-/// use habilis_network::protocol::Verified;
-///
-/// # async fn demo(sender: &MeshSender, message: &Verified) {
-/// broadcast_msg(sender, message).await;
-/// # }
-/// ```
-pub async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
+pub(crate) async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
     messages::log_out(message);
     if let Ok(bytes) = message.serialize()
         && let Err(error) = sender.broadcast(bytes).await
@@ -285,6 +273,9 @@ pub async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
 /// at the middle of the window (`send_second_probe`); the round ends at its deadline and reports
 /// the first pong of each peer. This is the one place that starts a round.
 ///
+/// # Errors
+/// A superseded run ([`transport::SendError::Superseded`]). It starts no round, and `response` closes.
+///
 /// # Examples
 ///
 /// It starts a round of pings to the peers, and an optional channel gets the round trip times. The doc test compiles it but does not run it.
@@ -294,19 +285,21 @@ pub async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
 /// use habilis_network::ops::start_ping_round;
 ///
 /// # async fn demo(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
-/// start_ping_round(state, context, None).await;
+/// let _ = start_ping_round(state, context, None).await;
 /// # }
 /// ```
 pub async fn start_ping_round(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
     response: Option<oneshot::Sender<Vec<(Nickname, u64)>>>,
-) {
+) -> Result<(), transport::SendError> {
+    state.refuse_if_superseded()?;
     let now = n0future_Instant::now();
     let window = tuning::ping_window();
     let probe = Message::new_ping(context.mesh, context.author).sign(context.identity);
     state.arm_ping_round(PingRound::new(&probe, now, now + window, response));
     broadcast_msg(context.sender, &probe).await;
+    Ok(())
 }
 
 /// Send the second probe of the round in flight, a fresh ping: a repeat of the first one would be
@@ -485,8 +478,8 @@ pub enum Farewell {
 /// "you changed shared state" event (nor race into a `fetch_messages` long-poll).
 ///
 /// # Errors
-/// Unrepresentable merge, a slice too large for one frame, or a write past the rate
-/// limit. A write that is committed is `Ok`: a frame that gossip refuses waits in the outbound buffer, and
+/// A superseded run ([`transport::SendError::Superseded`]), unrepresentable merge, a slice too large for one
+/// frame, or a write past the rate limit. A write that is committed is `Ok`: a frame that gossip refuses waits in the outbound buffer, and
 /// when that buffer is full the call answers `Ok` too, because the slice is kept and the digest round carries
 /// it to the peers that missed it.
 ///
@@ -513,6 +506,7 @@ pub async fn broadcast_state_merge(
         surface,
         farewell,
     } = params;
+    state.refuse_if_superseded()?;
 
     // 1. The own slice with the merge patch applied (RFC 7386). A merge that changes nothing is a
     //    silent success.
@@ -707,21 +701,7 @@ pub(crate) async fn send_tombstones(state: &mut EventLoopState, context: &MergeC
 /// still holds the dying beacon's link, and the presence-driven fast-reclaim
 /// then re-stands the beacon into a stale connection and stalls
 /// (iroh-gossip#10).
-///
-/// # Examples
-///
-/// It sends a farewell frame to each live peer that owns a dial hint. The doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network::embed::EventLoopState;
-/// use habilis_network::ops::unicast_farewell;
-/// use habilis_network::protocol::messages::WireFrame;
-///
-/// # fn demo(state: &EventLoopState, bytes: &WireFrame) {
-/// unicast_farewell(state, bytes);
-/// # }
-/// ```
-pub fn unicast_farewell(state: &EventLoopState, bytes: &WireFrame) {
+pub(crate) fn unicast_farewell(state: &EventLoopState, bytes: &WireFrame) {
     for endpoint_id in farewell_targets(state) {
         let pool = state.unicast_pool.clone();
         let bytes = bytes.clone();

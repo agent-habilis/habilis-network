@@ -32,7 +32,7 @@ use n0_future::task;
 /// reads relay, is sent by a task, and the verdict comes through [`Delivered::Pending`].
 ///
 /// # Errors
-/// Propagates a gossip broadcast failure, a refused path, or a cold peer on the dial-failure
+/// A superseded run ([`SendError::Superseded`]). Propagates a gossip broadcast failure, a refused path, or a cold peer on the dial-failure
 /// cooldown. A directed message whose addressee has no dialable endpoint (its `PeerInfo`
 /// hasn't arrived, or its advertised endpoint is the rendezvous pseudo-node)
 /// is undeliverable — the error names which; callers retry once a real
@@ -58,6 +58,7 @@ pub async fn deliver(
     state: &EventLoopState,
     sender: &MeshSender,
 ) -> Result<Delivered, SendError> {
+    state.refuse_if_superseded()?;
     match resolve(message, bytes, state)? {
         Resend::Broadcast(bytes) => {
             broadcast(sender, bytes)
@@ -135,7 +136,7 @@ fn undeliverable(addressee: Option<&AuthorKey>, state: &EventLoopState) -> SendE
 /// of the loop, after the handler in progress ends. The send does not wait for it.
 ///
 /// # Errors
-/// One of the refusals above, a frame that does not serialize, or the failure of a send to a warm
+/// A superseded run ([`SendError::Superseded`]), one of the refusals above, a frame that does not serialize, or the failure of a send to a warm
 /// connection.
 ///
 /// # Examples
@@ -157,6 +158,7 @@ pub async fn deliver_to(
     message: &Verified,
     state: &EventLoopState,
 ) -> Result<Delivered, SendError> {
+    state.refuse_if_superseded()?;
     let (eid, bytes) = resolve_to(to, message, state)?;
     announce_directed_send(state, eid);
     send_unicast(eid, bytes, &state.unicast_pool, || {

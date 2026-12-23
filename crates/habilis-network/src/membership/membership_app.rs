@@ -1170,7 +1170,10 @@ impl MembershipApp {
                 true
             }
             MessagingTest::Ping { reply } => {
-                ops::start_ping_round(state, context, Some(reply)).await;
+                // A refused round drops `reply`, so its sender sees that no round runs.
+                if let Err(error) = ops::start_ping_round(state, context, Some(reply)).await {
+                    tracing::debug!(target: "habilis_network::gossip", %error, "no ping round");
+                }
                 true
             }
         }

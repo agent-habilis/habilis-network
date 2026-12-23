@@ -2182,6 +2182,8 @@ mod arms_reclaim_tests {
 
 #[cfg(test)]
 mod first_contact_tests {
+    use std::fmt;
+
     use crate::daemon::state::{Overlay, RendezvousFlag};
     use crate::gossip::digest_round::RootVerdict;
     use crate::gossip::merge_ctx;
@@ -3643,6 +3645,96 @@ mod first_contact_tests {
                 state.superseded_by(),
                 Some(6),
                 "the node keeps the newest run that it saw"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// What a send answered, with a refusal as its text.
+    fn answer<T: fmt::Debug>(outcome: Result<T, transport::SendError>) -> String {
+        format!("{:?}", outcome.map_err(|error| error.to_string()))
+    }
+
+    /// A superseded run left the network. A send of its app must say so: a frame that the run buffers, or gives to a
+    /// closed topic, reaches nobody.
+    #[test]
+    fn a_superseded_run_refuses_each_send_of_its_app() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::lifecycle",
+                "a newer run of our member is active",
+            );
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let member = state
+                .member_identity
+                .clone()
+                .expect("a test state has a member key");
+            let session = Identity::generate();
+            let author = session.author_key();
+            let run = JsUint::saturating(5);
+            let proof = member.prove(&author, node.author.as_ref(), node.mesh.as_ref(), run);
+            let joined =
+                Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&session);
+            let told = joined.serialize().expect("serialize").into_bytes();
+            ingest(told, &mut state, &mut Inert, &context).await;
+            assert_eq!(
+                state.superseded_by(),
+                Some(5),
+                "the run 5 replaces the run 1"
+            );
+            // A key that the run can reach, so that only the refusal stops a send to it.
+            let peer = test_key("peer");
+            state.names.insert(peer, nick("peer"));
+            state.bind_peer_endpoint(peer, nick("peer"), iroh::EndpointAddr::new(endpoint_id(5)));
+            state.direct.insert(endpoint_id(5), DirectState::Direct);
+
+            let frame = Message::new_app(
+                &node.mesh,
+                &node.author,
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("late"),
+                ),
+            )
+            .sign(&state.identity);
+            let bytes = frame.serialize().expect("serialize");
+            let delivered = ops::deliver(&frame, bytes.clone(), &state, context.sender).await;
+            let delivered_late =
+                ops::deliver_in_background(&frame, bytes, &state, context.sender).await;
+            let delivered_to = ops::deliver_to(&peer, &frame, &state).await;
+            let delivered_to_late = ops::deliver_to_in_background(&peer, &frame, &state).await;
+            let pinged = ops::start_ping_round(&mut state, &context, None).await;
+            let sent = ops::send_app(&mut state, &context, frame).await;
+            let merge = serde_json::json!({ "late": true });
+            let params = merge_ctx::StateMergeParams::new((&context).into(), Channel::State, merge);
+            let merged = merge_ctx::broadcast_state_merge(&mut state, params).await;
+
+            let refusal = transport::SendError::Superseded { newer_run: 5 }.to_string();
+            let refused = format!("Err({refusal:?})");
+            let answers: [(&str, String, &str); 7] = [
+                ("deliver", answer(delivered), &refused),
+                ("deliver_in_background", delivered_late.to_string(), "false"),
+                ("deliver_to", answer(delivered_to), &refused),
+                (
+                    "deliver_to_in_background",
+                    delivered_to_late.to_string(),
+                    "false",
+                ),
+                ("start_ping_round", answer(pinged), &refused),
+                ("send_app", answer(sent), &refused),
+                ("broadcast_state_merge", answer(merged), &refused),
+            ];
+            let wrong: Vec<_> = answers
+                .iter()
+                .filter(|(_, answer, expected)| answer != expected)
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "a superseded run did not refuse: {wrong:#?}"
             );
             node.endpoint.close().await;
         });

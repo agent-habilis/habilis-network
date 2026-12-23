@@ -16,6 +16,7 @@ use super::{EarlyVector, ParkedLinkStates};
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
+use crate::transport::SendError;
 #[cfg(all(unix, feature = "host"))]
 use std::path::PathBuf;
 
@@ -3535,6 +3536,20 @@ impl EventLoopState {
     #[must_use]
     pub fn superseded_by(&self) -> Option<u64> {
         (self.newest_own_run_seen > self.run).then_some(self.newest_own_run_seen)
+    }
+
+    /// The refusal of a send after a newer run of our member replaced this run. The run left the network, so a frame
+    /// that it buffers, or gives to a closed topic, reaches nobody. Each send entry of the engine answers with it,
+    /// and an application asks it before a command that acts as the member. The goodbye of the run does not pass
+    /// here.
+    ///
+    /// # Errors
+    /// [`SendError::Superseded`] on a superseded run.
+    pub fn refuse_if_superseded(&self) -> Result<(), SendError> {
+        match self.superseded_by() {
+            Some(newer_run) => Err(SendError::Superseded { newer_run }),
+            None => Ok(()),
+        }
     }
 
     /// Whether the run of the session `key`, which speaks as our own nickname, passes the gate. The pending proof counts: the
