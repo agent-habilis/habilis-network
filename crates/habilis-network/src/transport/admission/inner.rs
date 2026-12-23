@@ -21,14 +21,8 @@ use std::fmt;
 #[derive(Clone)]
 pub(crate) struct Inner {
     pub(crate) slots: HashMap<EndpointId, Slot>,
-    /// Peers that refused us at their cap, each with its wait.
+    /// What the ended rounds with each peer said, and how long our next offer to it waits.
     pub(crate) refused: RefusalBackoff,
-    /// Peers whose `WebRTC` negotiation round failed (ICE, signaling, or timeout); cleared on
-    /// session success or refusal reset.
-    pub(crate) failed_rounds: HashSet<EndpointId>,
-    /// The peers of `failed_rounds` that the pass at the end of a round leaves out. A timer of
-    /// [`tuning::FAILED_ROUND_RETRY`](crate::util::tuning::FAILED_ROUND_RETRY) takes each one out.
-    pub(crate) resting: HashSet<EndpointId>,
     /// The hub whose sessions the cap counts, learned at the first admission.
     pub(crate) hub: Option<Arc<dyn Sessions>>,
     pub(crate) sampler_running: bool,

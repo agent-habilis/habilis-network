@@ -90,8 +90,6 @@ impl SignalAdmission {
             inner: Arc::new(Mutex::new(Inner {
                 slots: HashMap::new(),
                 refused: RefusalBackoff::default(),
-                failed_rounds: HashSet::new(),
-                resting: HashSet::new(),
                 hub: None,
                 sampler_running: false,
                 closed: false,
@@ -339,8 +337,8 @@ impl SignalAdmission {
     /// The identity of `peer` has a new holder, or none: a round of this node that was started
     /// against the previous holder cannot find the new one, and holds the slot for the whole round
     /// deadline. End it, so that the next offer is made at once, and forget the wait that the
-    /// refusals of the previous holder earned. An aborted round never reaches its error branch, so
-    /// this records no wait of its own. Returns whether a round was ended.
+    /// refusals of the previous holder earned. The round that was ended holds no slot any more, so whatever its
+    /// task still notes is dropped (see [`AdmissionGuard`]). Returns whether a round was ended.
     pub(crate) fn cancel_round(&self, peer: EndpointId) -> bool {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
@@ -379,16 +377,15 @@ impl SignalAdmission {
         }
     }
 
-    /// Note that `peer` refused us at its cap; stop offering for a while, longer
-    /// each time in a row.
+    /// Tests only: `peer` refused us at its cap, with no round that says so (see [`AdmissionGuard::note_refused`]).
+    #[cfg(test)]
     pub(crate) fn note_refused(&self, peer: EndpointId) {
         self.lock().refused.note(peer, Instant::now());
     }
 
-    /// Note that the underlay of `peer` turned our offer away as not a neighbor. Whether to offer
-    /// again soon: only the first time in a row. A second one waits like a refusal at the cap,
-    /// and a success starts the row over.
-    #[cfg(any(feature = "multihop", test))]
+    /// Tests only: the underlay of `peer` turned us away, with no round that says so (see
+    /// [`AdmissionGuard::note_not_a_neighbor`]).
+    #[cfg(test)]
     pub(crate) fn note_not_a_neighbor(&self, peer: EndpointId) -> bool {
         self.lock().refused.note_stranger(peer, Instant::now())
     }
@@ -397,7 +394,7 @@ impl SignalAdmission {
     /// turn-away earned: this node just sent its link vector, and the vector is what they lacked.
     #[cfg(any(feature = "multihop", test))]
     pub(crate) fn forget_not_a_neighbor(&self) {
-        self.lock().refused.forget_strangers();
+        self.lock().refused.forget_strangers(Instant::now());
     }
 
     /// A round with `peer` ended in a session: it is no longer refusing us, so
@@ -405,49 +402,55 @@ impl SignalAdmission {
     pub(crate) fn note_success(&self, peer: EndpointId) {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
-        inner.failed_rounds.remove(&peer);
         let evictions = inner.ceiling.register_session(peer, Instant::now());
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);
         victims.end();
     }
 
-    /// Drop the wait that `peer`'s refusals earned, because the peer at that
-    /// address is not the one that refused: a new holder of the rendezvous id.
+    /// Drop what the ended rounds with `peer` said, and the wait that its refusals earned: the peer at that
+    /// address is not the one that refused (a new holder of the rendezvous id), or the endpoint is gone.
     pub(crate) fn forget_refusal(&self, peer: EndpointId) {
-        let mut inner = self.lock();
-        inner.refused.forget(&peer);
-        inner.failed_rounds.remove(&peer);
+        self.lock().refused.forget(&peer);
     }
 
-    /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout). The
-    /// peer then rests for [`tuning::FAILED_ROUND_RETRY`], and the end of the rest wakes the loop, so
-    /// that the peer is offered again.
+    /// Tests only: a round with `peer` failed, with no round that says so (see [`AdmissionGuard::note_failed`]).
+    #[cfg(test)]
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
-        let starts_rest = {
-            let mut inner = self.lock();
-            inner.failed_rounds.insert(peer);
-            inner.resting.insert(peer)
-        };
-        if !starts_rest {
-            return;
+        let rest = self.lock().refused.note_failed(peer, Instant::now());
+        if let Some(since) = rest {
+            self.end_rest_later(peer, since);
         }
+    }
+
+    /// End the rest of `peer` that started at `since` after [`tuning::FAILED_ROUND_RETRY`], and wake the loop, so
+    /// that the peer is offered again.
+    pub(crate) fn end_rest_later(&self, peer: EndpointId, since: Instant) {
         let admission = self.clone();
         task::spawn(async move {
             time::sleep(tuning::FAILED_ROUND_RETRY).await;
-            admission.lock().resting.remove(&peer);
+            let ended = Instant::now();
+            admission.lock().refused.end_rest(peer, since, ended);
             admission.freed.notify_one();
         });
     }
 
-    /// Whether `peer` rests after a round that failed, see [`Self::note_round_failed`].
-    pub(crate) fn is_resting(&self, peer: &EndpointId) -> bool {
-        self.lock().resting.contains(peer)
+    /// Whether the pass at the end of a round leaves `peer` out: it rests after a round that failed, until
+    /// [`Self::end_rest_later`] ends the rest, or our next offer to it waits after a refusal.
+    pub(crate) fn is_left_out(&self, peer: &EndpointId) -> bool {
+        self.lock().refused.is_left_out(peer, Instant::now())
     }
 
-    /// Whether a `WebRTC` negotiation round with `peer` has failed since its last success.
+    /// Whether a `WebRTC` negotiation round with `peer` has failed, or was refused, since its last success. A peer
+    /// that no round was tried with for [`tuning::CAP_REFUSAL_COOLDOWN_MAX`] counts as untried.
     pub(crate) fn has_failed_round(&self, peer: &EndpointId) -> bool {
-        self.lock().failed_rounds.contains(peer)
+        self.lock().refused.has_failed(peer, Instant::now())
+    }
+
+    /// How many peers have an entry that says how their ended rounds went.
+    #[cfg(test)]
+    pub(crate) fn remembered_rounds(&self) -> usize {
+        self.lock().refused.len()
     }
 
     /// Cancel every round in flight and refuse all later admissions.
@@ -475,11 +478,6 @@ impl SignalAdmission {
             .slots
             .get(&peer)
             .is_some_and(|slot| slot.state.is_held())
-    }
-
-    /// Whether `peer` is currently on the `WebRTC` refusal cooldown.
-    pub(crate) fn on_refusal_cooldown(&self, peer: &EndpointId) -> bool {
-        self.lock().refused.on_cooldown(peer, Instant::now())
     }
 
     /// Woken once, with a stored permit, after any round ended: several ends in a row wake it

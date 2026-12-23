@@ -64,14 +64,14 @@ pub(crate) fn spawn_offer_round(
     let epoch = guard.epoch();
     let node = endpoint.id();
     let task = task::spawn(async move {
-        let _guard = guard;
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
         if let Err(error) = Box::pin(dial_signal(&endpoint, &book, address, &handle, ice)).await {
             if matches!(error, EndpointError::CapRefused { .. }) {
-                admission.note_refused(peer);
+                guard.note_refused();
+            } else {
+                guard.note_failed();
             }
-            admission.note_round_failed(peer);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }

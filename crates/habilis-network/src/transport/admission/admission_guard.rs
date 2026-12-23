@@ -2,7 +2,8 @@
 
 use iroh::EndpointId;
 
-use super::{RoundEpoch, SignalAdmission};
+use super::{RefusalBackoff, RoundEpoch, SignalAdmission};
+use crate::util::clock::Instant;
 
 /// Holds a peer's negotiation slot for as long as the round runs.
 ///
@@ -21,6 +22,42 @@ impl AdmissionGuard {
     /// Which round of the peer this guard holds.
     pub(crate) fn epoch(&self) -> RoundEpoch {
         self.epoch
+    }
+
+    /// The peer refused the offer of this round at its cap: our next offers wait.
+    pub(crate) fn note_refused(&self) {
+        self.while_held(|refused, now| refused.note(self.peer, now));
+    }
+
+    /// This round failed for no reason that lasts (ICE, signaling, or timeout): the peer rests, see
+    /// [`SignalAdmission::is_left_out`].
+    pub(crate) fn note_failed(&self) {
+        let rest = self.while_held(|refused, now| refused.note_failed(self.peer, now));
+        if let Some(since) = rest.flatten() {
+            self.admission.end_rest_later(self.peer, since);
+        }
+    }
+
+    /// The underlay of the peer turned the offer of this round away as not a neighbor. Whether to offer
+    /// again soon: only the first time in a row. A second one waits like a refusal at the cap,
+    /// and a success starts the row over.
+    #[cfg(any(feature = "multihop", test))]
+    pub(crate) fn note_not_a_neighbor(&self) -> bool {
+        self.while_held(|refused, now| refused.note_stranger(self.peer, now))
+            .unwrap_or(false)
+    }
+
+    /// Run `note` if this round still holds the slot, under the lock that says so. A round that was given up (another
+    /// node holds the identity of the peer, or the offer of the peer is answered) says nothing about the peer, and
+    /// the abort of its task does not stop a task that is past its last await.
+    fn while_held<Said>(
+        &self,
+        note: impl FnOnce(&mut RefusalBackoff, Instant) -> Said,
+    ) -> Option<Said> {
+        let mut inner = self.admission.lock();
+        let slot = inner.slots.get(&self.peer);
+        let holds = slot.is_some_and(|slot| slot.holds(self.epoch));
+        holds.then(|| note(&mut inner.refused, Instant::now()))
     }
 }
 

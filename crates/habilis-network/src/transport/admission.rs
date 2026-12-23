@@ -60,6 +60,7 @@ mod admission_guard;
 mod busy_guard;
 mod connection_hook;
 mod inner;
+mod last_round;
 mod ledger_view;
 mod refusal;
 mod refusal_backoff;
@@ -75,6 +76,7 @@ pub(crate) use admission_guard::AdmissionGuard;
 pub(crate) use busy_guard::BusyGuard;
 pub(crate) use connection_hook::ConnectionHook;
 pub(crate) use inner::Inner;
+pub(crate) use last_round::{LastRound, RoundEvent};
 pub(crate) use ledger_view::LedgerView;
 pub(crate) use refusal::Refusal;
 pub(crate) use refusal_backoff::RefusalBackoff;
@@ -106,7 +108,7 @@ mod tests {
     use crate::util::clock::Instant;
     use crate::util::tuning;
 
-    use super::{Refusal, RefusalBackoff, Sessions, SignalAdmission};
+    use super::{AdmissionGuard, Refusal, RefusalBackoff, Sessions, SignalAdmission};
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
     use crate::transport::ceiling::DialPlan;
@@ -999,6 +1001,122 @@ mod tests {
         assert!(
             inner.take_idle(start + window * 3, window).is_empty(),
             "a peer with no session is not idle after three windows"
+        );
+    }
+
+    /// The vector of this node tells a peer that we are its neighbor. It makes no room at a peer that is full, so
+    /// the wait after a refusal at the cap stays, also when the peer turned us away as not a neighbor before it.
+    #[test]
+    fn a_vector_that_this_node_sent_keeps_the_wait_of_a_refusal_at_the_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(4);
+        let full = peer(34);
+        assert!(
+            admission.note_not_a_neighbor(full),
+            "one turn-away: offer again soon"
+        );
+        admission.note_refused(full);
+
+        admission.forget_not_a_neighbor();
+
+        assert!(
+            admission.lock().refused.on_cooldown(&full, Instant::now()),
+            "the peer is full, whatever vector we sent"
+        );
+    }
+
+    /// What starts a peer over.
+    type StartOver = fn(&SignalAdmission, EndpointId);
+
+    /// A note of how a round ended.
+    type LateNote = fn(&AdmissionGuard);
+
+    /// A session, a new holder of the identity of the peer, and the end of its round because of one each start the
+    /// peer over: no failure and no rest of the time before is left.
+    #[test]
+    fn whatever_starts_a_peer_over_leaves_no_failure_and_no_rest() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let ways: [(&str, StartOver); 3] = [
+                    ("a session", SignalAdmission::note_success),
+                    ("a new holder", SignalAdmission::forget_refusal),
+                    (
+                        "a round that was ended for a new holder",
+                        |admission, peer| {
+                            admission.cancel_round(peer);
+                        },
+                    ),
+                ];
+                for (what, start_over) in ways {
+                    let admission = SignalAdmission::new(4);
+                    admission.note_round_failed(peer(35));
+                    start_over(&admission, peer(35));
+                    let left = (
+                        admission.has_failed_round(&peer(35)),
+                        admission.is_left_out(&peer(35)),
+                    );
+                    assert_eq!(left, (false, false), "(failure, rest) left after {what}");
+                }
+            },
+        );
+    }
+
+    /// The abort of a round does not stop a task that is past its last await, so a round that was given up can still
+    /// note how it ended. The new holder of the identity did not refuse us, and its first offer is made at once.
+    #[test]
+    fn a_round_that_was_given_up_says_nothing_about_the_new_holder() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let late: [(&str, LateNote); 3] = [
+                    ("a refusal", AdmissionGuard::note_refused),
+                    ("a failure", AdmissionGuard::note_failed),
+                    ("2 turn-aways", |guard| {
+                        guard.note_not_a_neighbor();
+                        guard.note_not_a_neighbor();
+                    }),
+                ];
+                for (what, note) in late {
+                    let admission = SignalAdmission::new(4);
+                    let guard = admission
+                        .try_admit_offer(peer(36), &hub())
+                        .expect("the offer to the holder that goes");
+                    admission.cancel_round(peer(36));
+
+                    note(&guard);
+
+                    assert!(
+                        !admission.has_failed_round(&peer(36)) && !admission.is_left_out(&peer(36)),
+                        "{what} of the round that was given up is left"
+                    );
+                    assert!(
+                        admission.try_admit_offer(peer(36), &hub()).is_ok(),
+                        "the first offer to the new holder waits after {what}"
+                    );
+                }
+            },
+        );
+    }
+
+    /// The end of a round that holds its slot counts: the guard is the way of the 3 notes to the table.
+    #[test]
+    fn a_round_that_holds_its_slot_says_how_it_ended() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(4);
+        let guard = admission
+            .try_admit_offer(peer(37), &hub())
+            .expect("an offer");
+        guard.note_refused();
+        drop(guard);
+        assert!(
+            matches!(
+                admission.try_admit_offer(peer(37), &hub()),
+                Err(Refusal::Cooling)
+            ),
+            "a refusal at the cap makes the next offer wait"
         );
     }
 

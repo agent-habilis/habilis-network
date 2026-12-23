@@ -273,7 +273,6 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // lives. The guard and the round deadline below are what replace those
         // two guarantees.
         let task = task::spawn(async move {
-            let _guard = guard;
             // Boxed: the answer future carries the whole sans-io str0m state,
             // large enough that clippy flags it on this task's stack.
             match time::timeout(
@@ -308,12 +307,12 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                 // fails, peers vanish mid-handshake, a NAT refuses. The peer
                 // stays reachable over whatever path it already had.
                 Ok(Err(error)) => {
-                    admission.note_round_failed(remote);
+                    guard.note_failed();
                     connection.close(SIGNAL_FAILED.into(), b"answer failed");
                     tracing::debug!(target: LOG_TARGET, %remote, %error, "webrtc answer failed");
                 }
                 Err(_elapsed) => {
-                    admission.note_round_failed(remote);
+                    guard.note_failed();
                     connection.close(SIGNAL_ABORTED.into(), b"answer timed out");
                     tracing::debug!(
                         target: LOG_TARGET,

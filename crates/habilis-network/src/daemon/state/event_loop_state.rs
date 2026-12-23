@@ -1418,9 +1418,7 @@ impl EventLoopState {
         if webrtc_active || self.webrtc_admission.negotiating(eid) {
             return false;
         }
-        let untried_webrtc = self.webrtc.is_some()
-            && !self.webrtc_admission.has_failed_round(&eid)
-            && !self.webrtc_admission.on_refusal_cooldown(&eid);
+        let untried_webrtc = self.webrtc.is_some() && !self.webrtc_admission.has_failed_round(&eid);
         if untried_webrtc {
             return false;
         }
@@ -1864,8 +1862,16 @@ impl EventLoopState {
     /// the dead endpoint, and `heal::rebridge_known` will not re-dial it.
     pub(crate) fn clear_departed_reconnect_state(&mut self, endpoint: EndpointId) {
         self.known_endpoints.remove(&endpoint);
+        self.clear_reconnect_state(endpoint);
+    }
+
+    /// Whatever makes this node dial `endpoint`, offer it a session or graft it: its address in the pool and in the
+    /// book, its direct state, and each step that is planned for it.
+    fn clear_reconnect_state(&mut self, endpoint: EndpointId) {
         self.direct.remove(&endpoint);
         self.regraft_at.remove(&endpoint);
+        self.route_dialed.remove(&endpoint);
+        self.clear_lane_wanted(endpoint);
         self.address_book.remove_endpoint_info(endpoint);
         self.unicast_pool.forget_addr(endpoint);
     }
@@ -1876,17 +1882,17 @@ impl EventLoopState {
         self.drop_endpoint_state(endpoint);
     }
 
-    /// The state of `endpoint` that sync code can drop: its address, backoff, proof, rival flag, direct path, path
-    /// watch and kind, and its address in the pool. It queues no teardown of the pool.
+    /// The state of `endpoint` that sync code can drop: what makes this node reconnect, its backoff, proof, rival
+    /// flag, path watch and kind, and what its `WebRTC` rounds said. It queues no teardown of the pool. The relink
+    /// cooldown stays: it limits how often an endpoint that comes and goes is dialed, so a release must not end it.
     fn drop_endpoint_state(&mut self, endpoint: EndpointId) {
-        self.address_book.remove_endpoint_info(endpoint);
+        self.clear_reconnect_state(endpoint);
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
-        self.direct.remove(&endpoint);
         self.path_watchers.remove(&endpoint);
         self.path_kinds.remove(&endpoint);
-        self.unicast_pool.forget_addr(endpoint);
+        self.webrtc_admission.forget_refusal(endpoint);
         self.departed_endpoints.remove(&endpoint);
     }
 

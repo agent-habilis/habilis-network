@@ -88,14 +88,15 @@ pub(crate) async fn retry_one(
 /// [`SignalAdmission::slot_freed`](crate::transport::admission::SignalAdmission::slot_freed)), so that the
 /// next members do not wait for the alive tick. A member whose round failed rests
 /// for [`FAILED_ROUND_RETRY`](crate::util::tuning::FAILED_ROUND_RETRY) first, and the end of the rest
-/// calls this again. The members are not served in a fair order: the random start spreads the load, and
-/// nothing more is promised.
+/// calls this again. A member whose refusal makes our next offer wait is left out until the wait ends, and a
+/// later pass can offer to it. The members are not served in a fair order: the random start spreads the load,
+/// and nothing more is promised.
 pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     if state.relay_transport.relay_allowed() || state.webrtc.is_none() {
         return;
     }
     let offerable = |address: &iroh::EndpointAddr| {
-        is_lane_offer(state, context, address) && !state.webrtc_admission.is_resting(&address.id)
+        is_lane_offer(state, context, address) && !state.webrtc_admission.is_left_out(&address.id)
     };
     let lane: Vec<_> =
         regraft::retry_candidates(state, context.rendezvous_id, context.max_connections, false)

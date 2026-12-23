@@ -3230,6 +3230,91 @@ mod tests {
         );
     }
 
+    /// **A member that refused us at its cap takes no place of the top-up.** Our next offer to it waits, so a
+    /// place that it takes starts no round. With no round there is no end of a round, and the members that were
+    /// left out wait for the alive tick.
+    #[test]
+    fn the_top_up_gives_no_place_to_a_member_whose_wait_runs() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::protocol::MeshId;
+                use crate::protocol::identity::Identity;
+                use crate::util::tuning::LANE_OFFERS_IN_FLIGHT;
+
+                let (endpoint, handle) = endpoint().await;
+                let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = transport::MeshSender::new(gossip_sender);
+                let mesh = MeshId::from("test");
+                let identity = Identity::generate();
+                let our_pubkey = identity.author_key();
+                let author = testing::nick("alice");
+                let sink = event::SilentSink;
+                let context = handler_ctx::HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey,
+                    max_connections: 16,
+                    rendezvous_id: testing::endpoint_id(99),
+                    external_msg_tx: None,
+                    sink: &sink,
+                };
+                let mut state = testing::fresh_state();
+                state.webrtc = Some(handle);
+                state.local_udp_transport = UdpTransport::Present;
+                state.relay_transport = PayloadPath::DirectOnly;
+                state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+                let members: Vec<EndpointId> = (1..=6).map(testing::endpoint_id).collect();
+                let indexed_members: Vec<(usize, &EndpointId)> =
+                    members.iter().enumerate().collect();
+                for (index, id) in indexed_members {
+                    let address = EndpointAddr::new(*id)
+                        .with_relay_url("https://relay.invalid".parse().expect("relay url"));
+                    state
+                        .peer_endpoints
+                        .insert(testing::nick(&format!("member{index}")), address);
+                }
+
+                let (free, full) = members.split_last().expect("six members");
+                for id in full {
+                    state.webrtc_admission.note_refused(*id);
+                }
+                assert!(
+                    full.len() > LANE_OFFERS_IN_FLIGHT,
+                    "the members that wait can take every place"
+                );
+
+                probe::top_up_lane_offers(&mut state, &context).await;
+
+                let touched: Vec<&EndpointId> = members
+                    .iter()
+                    .filter(|id| state.direct.contains_key(*id))
+                    .collect();
+                assert_eq!(
+                    touched,
+                    vec![free],
+                    "the one member that does not wait is offered, and no other"
+                );
+                assert!(
+                    state.webrtc_admission.negotiating(*free),
+                    "a round with it runs"
+                );
+
+                state.webrtc_admission.close();
+                endpoint.close().await;
+            },
+        );
+    }
+
     /// **Glare.** Both nodes of a pair offer at once. The lower id wins: the higher id gives its
     /// offer up when the offer of the lower id arrives, and answers it. The pair ends with exactly
     /// one session, and the offer that was given up is cancelled.

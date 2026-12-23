@@ -3939,6 +3939,31 @@ mod tests {
         );
     }
 
+    /// A peer that restarts comes back with a new endpoint id, so what the rounds with an endpoint said must go with
+    /// the endpoint, or a node with much churn keeps an entry of each peer for its whole life.
+    #[test]
+    fn a_released_endpoint_leaves_nothing_of_its_rounds() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let mut state = fresh_state();
+                for number in 0_u16..1000 {
+                    let mut seed = [7_u8; 32];
+                    seed[..2].copy_from_slice(&number.to_le_bytes());
+                    let endpoint = iroh::SecretKey::from_bytes(&seed).public();
+                    state.webrtc_admission.note_round_failed(endpoint);
+                    state.forget_endpoint_state(endpoint);
+                }
+                assert_eq!(
+                    state.webrtc_admission.remembered_rounds(),
+                    0,
+                    "1000 endpoints failed one round each and were released"
+                );
+            },
+        );
+    }
+
     // After a failover the rendezvous keeps its id, but a refusal from the old
     // holder says nothing about the new one: the wait starts over.
     #[test]
@@ -4681,6 +4706,36 @@ mod tests {
             json["peers"][0]["member"],
             serde_json::Value::String(member.author_key().to_string()),
             "the member key as hex"
+        );
+    }
+
+    /// Nothing names a released endpoint any more, so no step that was planned for it is left: no re-graft, no
+    /// wanted session, and no route that it was dialed over.
+    #[test]
+    fn a_released_endpoint_has_no_planned_step_left() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        let peer = endpoint_id(7);
+        let mut state = fresh_state();
+        state.note_path_known(peer);
+        state.path_kinds.insert(peer, PathKind::Ip);
+        state.on_link_loss(peer, now, Spread::new(0.0));
+        assert!(state.regraft_planned(peer), "a lost link plans a re-graft");
+        state.want_lane_session(peer, now);
+        let route = iroh::TransportAddr::Ip(([192, 0, 2, 1], 7).into());
+        state.route_dialed.insert(peer, route);
+
+        state.forget_endpoint_state(peer);
+
+        let left = (
+            state.regraft_planned(peer),
+            state.lane_session_wanted(peer, now),
+            state.route_dialed.contains_key(&peer),
+        );
+        assert_eq!(
+            left,
+            (false, false, false),
+            "(planned re-graft, wanted session, dialed route) of a released endpoint"
         );
     }
 

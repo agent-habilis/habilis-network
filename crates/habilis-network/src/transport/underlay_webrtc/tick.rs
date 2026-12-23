@@ -133,7 +133,6 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         let ice = state.webrtc_ice;
         let epoch = guard.epoch();
         let task = task::spawn(async move {
-            let _guard = guard;
             match Box::pin(webrtc::dial_signal::dial_signal(
                 &endpoint, &book, address, &handle, ice,
             ))
@@ -150,14 +149,14 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
                 }
                 Err(error) => {
                     if matches!(error, EndpointError::CapRefused { .. }) {
-                        admission.note_refused(peer);
+                        guard.note_refused();
                     }
                     tracing::debug!(target: LOG_TARGET, %peer, %error, "underlay webrtc offer failed");
                     // The guard of the round is held for the delay: its end rings the table, and
                     // the loop ticks and offers again (see `event_loop`). A second turn-away in
                     // a row is noted as a refusal: the peer waits, and the round ends at once.
                     if matches!(error, EndpointError::NotANeighbor { .. })
-                        && admission.note_not_a_neighbor(peer)
+                        && guard.note_not_a_neighbor()
                     {
                         time::sleep(plan::REFUSAL_RETRY).await;
                     }

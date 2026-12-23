@@ -70,10 +70,15 @@ impl<Abort, Conn> Slot<Abort, Conn> {
         }
     }
 
+    /// Whether the round `epoch` still holds the slot: it did not end, and no one gave it up.
+    pub(crate) fn holds(&self, epoch: RoundEpoch) -> bool {
+        self.epoch.holds(epoch)
+    }
+
     /// The guard of the round `epoch` lets go: the slot has no round, only if that round still holds it. Gives
     /// whether it did.
     pub(crate) fn release(&mut self, epoch: RoundEpoch) -> bool {
-        let holds = self.epoch.holds(epoch);
+        let holds = self.holds(epoch);
         if holds {
             self.state = RoundState::Free;
         }
@@ -83,7 +88,7 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     /// The task of the round `epoch` is spawned: record it, only if that round still holds a slot that is
     /// claimed. Gives the handle back when it was not recorded, for the caller to cancel.
     pub(crate) fn track(&mut self, epoch: RoundEpoch, abort: Abort) -> Option<Abort> {
-        if !self.epoch.holds(epoch) {
+        if !self.holds(epoch) {
             return Some(abort);
         }
         match mem::replace(&mut self.state, RoundState::Free).with_task(abort) {
