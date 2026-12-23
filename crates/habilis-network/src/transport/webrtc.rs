@@ -2777,6 +2777,28 @@ mod tests {
         );
     }
 
+    /// **A node answers a peer that rests after failed rounds.** The rest is for our own offers. An offer that arrives
+    /// says that the peer sees a way, so it needs no end of the rest to be fast.
+    #[test]
+    fn a_peer_whose_rounds_failed_is_answered_on_its_first_offer() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (rounds, attached) = Box::pin(offers_within(
+                    Duration::from_secs(1),
+                    SignalAdmission::new(8),
+                    |admission, _hub, offerer| {
+                        admission.note_round_failed(offerer);
+                        assert!(admission.is_resting(&offerer), "the answerer rests");
+                    },
+                ))
+                .await;
+                assert!(attached, "the offer is answered; rounds in 1 s: {rounds}");
+            },
+        );
+    }
+
     /// A peer that refuses for a reason that lasts is not offered a session in a tight loop: at its cap
     /// the wait after a refusal holds, and while a round of the pair is open there, the next offer waits
     /// for `FAILED_ROUND_RETRY`.

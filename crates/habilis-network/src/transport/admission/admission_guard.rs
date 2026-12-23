@@ -33,8 +33,8 @@ impl AdmissionGuard {
     /// [`SignalAdmission::is_resting`].
     pub(crate) fn note_failed(&self) {
         let rest = self.while_held(|refused, now| refused.note_failed(self.peer, now));
-        if let Some(since) = rest.flatten() {
-            self.admission.end_rest_later(self.peer, since);
+        if let Some(rest) = rest.flatten() {
+            self.admission.end_rest_later(self.peer, rest);
         }
     }
 

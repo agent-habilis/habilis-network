@@ -15,7 +15,7 @@ use crate::util::jitter::Spread;
 use crate::util::tuning;
 
 use super::{
-    AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Preempted, Refusal,
+    AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, NewRest, Preempted, Refusal,
     RefusalBackoff, RoundEpoch, Sessions, Side, Slot, sampler,
 };
 use tokio::sync::mpsc;
@@ -402,19 +402,35 @@ impl SignalAdmission {
     #[cfg(test)]
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
         let rest = self.lock().refused.note_failed(peer, Instant::now());
-        if let Some(since) = rest {
-            self.end_rest_later(peer, since);
+        if let Some(rest) = rest {
+            self.end_rest_later(peer, rest);
         }
     }
 
-    /// End the rest of `peer` that started at `since` after [`tuning::FAILED_ROUND_RETRY`], and wake the loop, so
-    /// that the peer is offered again.
-    pub(crate) fn end_rest_later(&self, peer: EndpointId, since: Instant) {
+    /// The network of this node changed (an outage, or another address of its own): the rounds that failed before it
+    /// say nothing about the paths of now. The peers that rest are offered again at once, and the next failure starts
+    /// at the first step of the wait.
+    pub(crate) fn note_network_changed(&self) {
+        self.lock().refused.network_changed(Instant::now());
+        self.freed.notify_one();
+    }
+
+    /// `peer` names another address. That ends the longest rest after its failed rounds, and no shorter one: the peer
+    /// says it, and it can say it at any time.
+    pub(crate) fn note_peer_moved(&self, peer: EndpointId) {
+        let ended = self.lock().refused.peer_moved(peer, Instant::now());
+        if ended {
+            self.freed.notify_one();
+        }
+    }
+
+    /// End `rest` of `peer` after its window, and wake the loop, so that the peer is offered again.
+    pub(crate) fn end_rest_later(&self, peer: EndpointId, rest: NewRest) {
         let admission = self.clone();
         task::spawn(async move {
-            time::sleep(tuning::FAILED_ROUND_RETRY).await;
+            time::sleep(rest.window).await;
             let ended = Instant::now();
-            admission.lock().refused.end_rest(peer, since, ended);
+            admission.lock().refused.end_rest(peer, rest.since, ended);
             admission.freed.notify_one();
         });
     }

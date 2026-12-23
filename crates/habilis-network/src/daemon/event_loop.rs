@@ -1468,6 +1468,17 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         );
     }
 
+    /// The endpoint published its own address. One that differs from the address of our last flood goes out now, and
+    /// the members that rest after a failed round are offered again: the paths are others.
+    async fn own_address(&mut self, address: EndpointAddr) {
+        self.state.idle.ext.address += 1;
+        if self.state.note_own_address(&address) {
+            let context = self.parts.handler_ctx(&self.sender);
+            gossip::broadcast_peer_info(&mut self.state, &context).await;
+            self.state.last_sent_at = Instant::now();
+        }
+    }
+
     /// A lane slot freed: the offers that waited for it are made now.
     async fn top_up_lanes(&mut self) {
         self.state.idle.ext.other += 1;
@@ -2254,14 +2265,7 @@ async fn run_loop<Driver: NodeDriver>(
                 None => { lp.lan_contacts = None; },
                 Some(event) => { lp.lan_event(event).await; },
             },
-            Some(address) = address_changes.next() => {
-                lp.state.idle.ext.address += 1;
-                if lp.state.address_flood_due(&address) {
-                    let context = lp.parts.handler_ctx(&lp.sender);
-                    gossip::broadcast_peer_info(&mut lp.state, &context).await;
-                    lp.state.last_sent_at = Instant::now();
-                }
-            }
+            Some(address) = address_changes.next() => { lp.own_address(address).await; }
             Some(change) = lp.path_rx.recv() => { lp.path_change(change).await; },
             Some(peer) = lp.send_started_rx.recv() => { lp.directed_send_started(peer); },
             Some(refused) = lp.relay_refused_rx.recv() => { lp.relay_refused(refused); },

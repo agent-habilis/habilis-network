@@ -1714,6 +1714,16 @@ impl EventLoopState {
             .is_some_and(|flooded| flooded != current)
     }
 
+    /// The endpoint published `current` as its own address. Whether it is due a flood, see [`Self::address_flood_due`].
+    /// An address that is another one also ends the wait after each failed round: the paths are others.
+    pub(crate) fn note_own_address(&self, current: &EndpointAddr) -> bool {
+        let due = self.address_flood_due(current);
+        if due {
+            self.webrtc_admission.note_network_changed();
+        }
+        due
+    }
+
     /// Whether our `PeerInfo` is due for a refresh at `now`. It is due for a meshed node that has
     /// flooded before, when the refresh period has passed since the last flood, whatever caused
     /// that flood. The period is [`tuning::peerinfo_refresh_period`] for the live members,
@@ -2989,6 +2999,10 @@ impl EventLoopState {
         endpoint: EndpointAddr,
     ) {
         let bound_id = endpoint.id;
+        let held = self.peer_endpoints.get(&nickname);
+        if held.is_some_and(|held| held.id == bound_id && *held != endpoint) {
+            self.webrtc_admission.note_peer_moved(bound_id);
+        }
         match owner {
             Some(key) => self.hint_owner.insert(nickname.clone(), key),
             None => self.hint_owner.remove(&nickname),

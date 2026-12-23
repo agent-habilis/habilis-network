@@ -17,6 +17,8 @@ pub(crate) enum LastRound {
     Failed {
         /// When the rest after the failure started.
         since: Instant,
+        /// How long the rest is: the next one in a row is twice as long.
+        window: Duration,
         /// Whether the rest still runs.
         rest: Rest,
     },
@@ -35,6 +37,16 @@ pub(crate) enum LastRound {
         /// What the peer refused for.
         by: RefusedFor,
     },
+}
+
+/// A rest that a failure started. Its caller ends it after the window, with [`RoundEvent::RestEnded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "the peer rests until its caller ends the rest"]
+pub(crate) struct NewRest {
+    /// When the rest started.
+    pub(crate) since: Instant,
+    /// How long it is.
+    pub(crate) window: Duration,
 }
 
 /// Whether a peer whose last round failed still rests.
@@ -83,6 +95,12 @@ pub(crate) enum RoundEvent {
         /// The start of the rest.
         since: Instant,
     },
+    /// The network of this node changed: an outage ended, or the node has another address. A round that failed on the
+    /// paths of before says nothing about the paths of now. What a peer refused for is not a path, and stays.
+    NetworkChanged,
+    /// The peer names another address. That is the word of the peer, so it counts for less than
+    /// [`Self::NetworkChanged`]: it ends the longest wait only. A shorter one ends soon by itself.
+    PeerMoved,
 }
 
 impl LastRound {
@@ -107,10 +125,7 @@ impl LastRound {
                     }
                     | Self::TurnedAway { .. }
                     | Self::Refused { .. },
-                ) => Self::Failed {
-                    since: now,
-                    rest: Rest::Resting,
-                },
+                ) => Self::failed(last, now),
             }),
             RoundEvent::TurnedAway => Some(match last {
                 Some(
@@ -138,12 +153,39 @@ impl LastRound {
                 } => true,
             }),
             RoundEvent::RestEnded { since: ended } => last.map(|last| match last {
-                Self::Failed { since, .. } if since == ended => Self::Failed {
+                Self::Failed { since, window, .. } if since == ended => Self::Failed {
                     since,
+                    window,
                     rest: Rest::Over,
                 },
                 Self::Failed { .. } | Self::TurnedAway { .. } | Self::Refused { .. } => last,
             }),
+            RoundEvent::NetworkChanged => last.filter(|last| match last {
+                Self::Failed { .. } => false,
+                Self::TurnedAway { .. } | Self::Refused { .. } => true,
+            }),
+            RoundEvent::PeerMoved => last.filter(|last| match last {
+                Self::Failed { window, .. } => *window < tuning::FAILED_ROUND_RETRY_MAX,
+                Self::TurnedAway { .. } | Self::Refused { .. } => true,
+            }),
+        }
+    }
+
+    /// A failure at `now` that starts a rest: the first one rests for [`tuning::FAILED_ROUND_RETRY`], and each
+    /// further one in a row rests twice as long, up to [`tuning::FAILED_ROUND_RETRY_MAX`].
+    fn failed(last: Option<Self>, now: Instant) -> Self {
+        let window = match last {
+            Some(Self::Failed { window, .. }) => {
+                Ladder::new(tuning::FAILED_ROUND_RETRY_MAX).doubled(window)
+            }
+            None | Some(Self::TurnedAway { .. } | Self::Refused { .. }) => {
+                tuning::FAILED_ROUND_RETRY
+            }
+        };
+        Self::Failed {
+            since: now,
+            window,
+            rest: Rest::Resting,
         }
     }
 
@@ -201,124 +243,155 @@ mod tests {
     use crate::util::clock::Instant;
     use crate::util::tuning;
 
-    /// Each event in each state. The states are at `now`: a refusal whose wait runs and one whose wait ended are 2
-    /// states, for each of the 2 reasons. No round of ours starts while a wait runs, so a refusal and a turn-away
-    /// do not reach the 2 states of a wait that runs: these 4 cells are there for the total function only.
-    #[test]
-    fn each_event_in_each_state_has_the_next_state_of_the_table() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let first = tuning::CAP_REFUSAL_COOLDOWN;
-        let second = Duration::from_secs(1);
-        let start = Instant::now();
-        let now = start + first * 2;
-        let failed = |since, rest| Some(LastRound::Failed { since, rest });
-        let refused = |until, window, by| Some(LastRound::Refused { until, window, by });
-        let away = |at| Some(LastRound::TurnedAway { at });
-        let (cap, neighbor) = (RefusedFor::Cap, RefusedFor::NotANeighbor);
+    fn failed(since: Instant, window: Duration, rest: Rest) -> LastRound {
+        LastRound::Failed {
+            since,
+            window,
+            rest,
+        }
+    }
 
-        let since = start + first;
-        let none = None;
-        let resting = failed(since, Rest::Resting);
-        let over = failed(since, Rest::Over);
-        let turned = away(since);
-        let cap_waits = refused(now + second, first, cap);
-        let cap_ended = refused(since, first, cap);
-        let neighbor_waits = refused(now + second, first, neighbor);
-        let neighbor_ended = refused(since, first, neighbor);
+    /// A state, and what each event makes of it: cap refusal, failure, turn-away, vector, its rest ended, the rest of
+    /// another failure ended, the network changed, the peer moved.
+    type Row = (&'static str, Option<LastRound>, [Option<LastRound>; 8]);
 
-        let new_rest = failed(now, Rest::Resting);
-        let first_cap = refused(now + first, first, cap);
-        let next_cap = refused(now + first * 2, first * 2, cap);
-        let first_neighbor = refused(now + first, first, neighbor);
-        let next_neighbor = refused(now + first * 2, first * 2, neighbor);
-
-        let ended = RoundEvent::RestEnded { since };
-        let other_ended = RoundEvent::RestEnded { since: start };
-        // state, then what each event makes of it: cap refusal, failure, turn-away, vector, its rest ended, the
-        // rest of an earlier failure ended
-        let table = [
-            (
-                "none",
-                none,
-                [first_cap, new_rest, away(now), none, none, none],
-            ),
-            (
-                "resting",
-                resting,
-                [first_cap, resting, away(now), resting, over, resting],
-            ),
-            (
-                "rest over",
-                over,
-                [first_cap, new_rest, away(now), over, over, over],
-            ),
-            (
-                "turned away",
-                turned,
-                [first_cap, new_rest, first_neighbor, none, turned, turned],
-            ),
-            (
-                "cap, waits",
-                cap_waits,
-                [
-                    next_cap, cap_waits, cap_waits, cap_waits, cap_waits, cap_waits,
-                ],
-            ),
-            (
-                "cap, wait ended",
-                cap_ended,
-                [
-                    next_cap,
-                    new_rest,
-                    away(now),
-                    cap_ended,
-                    cap_ended,
-                    cap_ended,
-                ],
-            ),
-            (
-                "neighbor, waits",
-                neighbor_waits,
-                [
-                    next_cap,
-                    neighbor_waits,
-                    next_neighbor,
-                    none,
-                    neighbor_waits,
-                    neighbor_waits,
-                ],
-            ),
-            (
-                "neighbor, wait ended",
-                neighbor_ended,
-                [
-                    next_cap,
-                    new_rest,
-                    next_neighbor,
-                    none,
-                    neighbor_ended,
-                    neighbor_ended,
-                ],
-            ),
-        ];
+    /// Check each cell of `table` at `now`, for the states since `since`.
+    fn assert_table(table: &[Row], since: Instant, now: Instant) {
         let events = [
             RoundEvent::CapRefused,
             RoundEvent::Failed,
             RoundEvent::TurnedAway,
             RoundEvent::VectorSent,
-            ended,
-            other_ended,
+            RoundEvent::RestEnded { since },
+            RoundEvent::RestEnded {
+                since: since + Duration::from_millis(1),
+            },
+            RoundEvent::NetworkChanged,
+            RoundEvent::PeerMoved,
         ];
         for (name, state, row) in table {
             let cells = events.into_iter().zip(row);
             for (event, expected) in cells {
                 assert_eq!(
-                    LastRound::next(state, event, now),
-                    expected,
+                    LastRound::next(*state, event, now),
+                    *expected,
                     "{event:?} in the state `{name}`"
                 );
             }
         }
+    }
+
+    /// Each event in each state with no refusal that lasts.
+    #[test]
+    fn each_event_in_each_state_has_the_next_state_of_the_table() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let since = Instant::now();
+        let now = since + tuning::CAP_REFUSAL_COOLDOWN;
+        let (first, max) = (tuning::FAILED_ROUND_RETRY, tuning::FAILED_ROUND_RETRY_MAX);
+        let rest = |window| Some(failed(since, window, Rest::Resting));
+        let over = |window| Some(failed(since, window, Rest::Over));
+        let fails = |window| Some(failed(now, window, Rest::Resting));
+        let (rest_1, over_1, rest_max, over_max) = (rest(first), over(first), rest(max), over(max));
+        let turned = Some(LastRound::TurnedAway { at: since });
+
+        let none = None;
+        let (fail_1, fail_2, fail_max) = (fails(first), fails(first * 2), fails(max));
+        let away = Some(LastRound::TurnedAway { at: now });
+        let window = tuning::CAP_REFUSAL_COOLDOWN;
+        let until = now + window;
+        let refused = |by| Some(LastRound::Refused { until, window, by });
+        let (cap, away_2) = (refused(RefusedFor::Cap), refused(RefusedFor::NotANeighbor));
+        let table = [
+            (
+                "none",
+                none,
+                [cap, fail_1, away, none, none, none, none, none],
+            ),
+            (
+                "resting",
+                rest_1,
+                [cap, rest_1, away, rest_1, over_1, rest_1, none, rest_1],
+            ),
+            (
+                "rest over",
+                over_1,
+                [cap, fail_2, away, over_1, over_1, over_1, none, over_1],
+            ),
+            (
+                "longest rest",
+                rest_max,
+                [
+                    cap, rest_max, away, rest_max, over_max, rest_max, none, none,
+                ],
+            ),
+            (
+                "longest rest over",
+                over_max,
+                [
+                    cap, fail_max, away, over_max, over_max, over_max, none, none,
+                ],
+            ),
+            (
+                "turned away",
+                turned,
+                [cap, fail_1, away_2, none, turned, turned, turned, turned],
+            ),
+        ];
+        assert_table(&table, since, now);
+    }
+
+    /// Each event after a refusal. A refusal whose wait runs and one whose wait ended are 2 states, for each of the 2
+    /// reasons. No round of ours starts while a wait runs, so a refusal and a turn-away do not reach the 2 states of a
+    /// wait that runs: these 4 cells are there for the total function only.
+    #[test]
+    fn each_event_after_a_refusal_has_the_next_state_of_the_table() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let since = Instant::now();
+        let first = tuning::CAP_REFUSAL_COOLDOWN;
+        let now = since + first;
+        let refused = |until, window, by| Some(LastRound::Refused { until, window, by });
+        let (cap, neighbor) = (RefusedFor::Cap, RefusedFor::NotANeighbor);
+        let soon = now + Duration::from_secs(1);
+        let (cap_runs, cap_over) = (refused(soon, first, cap), refused(since, first, cap));
+        let away_runs = refused(soon, first, neighbor);
+        let away_over = refused(since, first, neighbor);
+
+        let none = None;
+        let fail_1 = Some(failed(now, tuning::FAILED_ROUND_RETRY, Rest::Resting));
+        let away = Some(LastRound::TurnedAway { at: now });
+        let next = |by| refused(now + first * 2, first * 2, by);
+        let (cap_2, away_2) = (next(cap), next(neighbor));
+        let table = [
+            (
+                "cap, waits",
+                cap_runs,
+                [
+                    cap_2, cap_runs, cap_runs, cap_runs, cap_runs, cap_runs, cap_runs, cap_runs,
+                ],
+            ),
+            (
+                "cap, wait ended",
+                cap_over,
+                [
+                    cap_2, fail_1, away, cap_over, cap_over, cap_over, cap_over, cap_over,
+                ],
+            ),
+            (
+                "neighbor, waits",
+                away_runs,
+                [
+                    cap_2, away_runs, away_2, none, away_runs, away_runs, away_runs, away_runs,
+                ],
+            ),
+            (
+                "neighbor, wait ended",
+                away_over,
+                [
+                    cap_2, fail_1, away_2, none, away_over, away_over, away_over, away_over,
+                ],
+            ),
+        ];
+        assert_table(&table, since, now);
     }
 
     /// What a round said counts for the longest wait. Then the peer is one that no round was tried with: each event
@@ -333,10 +406,9 @@ mod tests {
             window: tuning::CAP_REFUSAL_COOLDOWN,
             by,
         };
-        let failed = |rest| LastRound::Failed { since: start, rest };
         let states = [
-            failed(Rest::Resting),
-            failed(Rest::Over),
+            failed(start, tuning::FAILED_ROUND_RETRY, Rest::Resting),
+            failed(start, tuning::FAILED_ROUND_RETRY, Rest::Over),
             LastRound::TurnedAway { at: start },
             refused(RefusedFor::Cap),
             refused(RefusedFor::NotANeighbor),
@@ -347,6 +419,8 @@ mod tests {
             RoundEvent::TurnedAway,
             RoundEvent::VectorSent,
             RoundEvent::RestEnded { since: start },
+            RoundEvent::NetworkChanged,
+            RoundEvent::PeerMoved,
             RoundEvent::TimePassed,
         ];
         for state in states {

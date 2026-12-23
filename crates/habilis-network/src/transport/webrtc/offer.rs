@@ -37,6 +37,17 @@ pub(crate) enum Offer {
     AfterLoss,
 }
 
+/// Note what a lane round that ended with `error` says about the peer. A peer that turns us away as a stranger counts
+/// as a failure too. The underlay offers again soon after such an answer, because its link vector is on the way, and a
+/// lane has no such reason.
+fn note_error(guard: &AdmissionGuard, error: &EndpointError) {
+    if matches!(error, EndpointError::CapRefused { .. }) {
+        guard.note_refused();
+    } else {
+        guard.note_failed();
+    }
+}
+
 /// The shared tail of every offer: hold the admission slot in a spawned
 /// task (released by `Drop`, so the slot comes back whether the task
 /// returns, is dropped, or is aborted at shutdown), run the JSEP round,
@@ -67,11 +78,7 @@ pub(crate) fn spawn_offer_round(
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
         if let Err(error) = Box::pin(dial_signal(&endpoint, &book, address, &handle, ice)).await {
-            if matches!(error, EndpointError::CapRefused { .. }) {
-                guard.note_refused();
-            } else {
-                guard.note_failed();
-            }
+            note_error(&guard, &error);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }
@@ -117,4 +124,46 @@ pub(crate) fn spawn_offer_round(
     state
         .webrtc_admission
         .track(peer, epoch, task.abort_handle());
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lookup::EndpointError;
+    use crate::testing;
+    use crate::transport::admission::SignalAdmission;
+
+    use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
+    use std::io;
+    use tokio::time;
+
+    /// **Each error of a lane round but a refusal at the cap makes the peer rest.** An error that starts no rest lets
+    /// the next round start at once.
+    #[test]
+    fn a_lane_round_that_is_turned_away_counts_as_a_failed_round() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let remote = testing::endpoint_id(1);
+            let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(2)));
+            let source = || io::Error::other("the exchange ended");
+            let turned_away = EndpointError::NotANeighbor {
+                remote,
+                source: source().into(),
+            };
+            let at_cap = EndpointError::CapRefused {
+                remote,
+                source: source().into(),
+            };
+            for (error, rests) in [
+                (turned_away, true),
+                (EndpointError::Internal(source().into()), true),
+                (at_cap, false),
+            ] {
+                let admission = SignalAdmission::new(8);
+                let round = admission.try_admit_offer(remote, &hub).expect("a round");
+                super::note_error(&round, &error);
+                assert_eq!(admission.is_resting(&remote), rests, "{error}");
+            }
+        });
+    }
 }

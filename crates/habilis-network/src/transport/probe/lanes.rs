@@ -97,9 +97,9 @@ pub(crate) async fn retry_one(
 /// allow. The event loop calls this when a round ends, whatever its end (see
 /// [`SignalAdmission::slot_freed`](crate::transport::admission::SignalAdmission::slot_freed)), so that the
 /// next members do not wait for the alive tick. A member whose round failed rests
-/// for [`FAILED_ROUND_RETRY`](crate::util::tuning::FAILED_ROUND_RETRY) first, and the end of the rest
-/// calls this again. The members are not served in a fair order: the random start spreads the load,
-/// and nothing more is promised.
+/// first, from [`FAILED_ROUND_RETRY`](crate::util::tuning::FAILED_ROUND_RETRY) and twice as long after each
+/// further failure in a row, and the end of the rest calls this again. The members are not served in a fair
+/// order: the random start spreads the load, and nothing more is promised.
 pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     if state.relay_transport.relay_allowed() || state.webrtc.is_none() {
         return;
@@ -119,10 +119,15 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
+    use tokio::time;
+
     use super as lanes;
     use crate::testing;
     use crate::transport::SignalAdmission;
-    use crate::util::tuning::LANE_OFFERS_IN_FLIGHT;
+    use crate::util::tuning::{self, LANE_OFFERS_IN_FLIGHT};
 
     /// **A member whose last round failed takes no place that another member can take.** A round with a member that
     /// is gone lasts up to 45 s. When the failed members and the others drew lots, the members that are gone took the
@@ -155,6 +160,113 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// The offers of a node to `members` whose rounds all fail after `round`, on a paused clock: the pass of the alive
+    /// tick, and one more each time the table wakes the loop.
+    struct Fault {
+        members: u8,
+        round: Duration,
+        /// When a round can succeed again, and the run ends after the first one that does or after this window.
+        ends_after: Duration,
+        /// What the end of the fault tells the table.
+        end: fn(&SignalAdmission),
+    }
+
+    impl Fault {
+        /// How many rounds the node started before the end of the fault, and how long after it the first good round
+        /// started.
+        async fn run(self) -> (usize, Duration) {
+            time::pause();
+            let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+            let lane: Vec<iroh::EndpointAddr> = (1..=self.members)
+                .map(|seed| {
+                    iroh::EndpointAddr::new(testing::endpoint_id(seed))
+                        .with_relay_url(relay.clone())
+                })
+                .collect();
+            let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(0)));
+            let admission = SignalAdmission::new(128);
+            let round_ended = admission.slot_freed();
+            let mut alive = time::interval(tuning::ALIVE_INTERVAL);
+            let started = time::Instant::now();
+            let fault_ends = time::sleep(self.ends_after);
+            tokio::pin!(fault_ends);
+            let mut rounds = 0;
+            loop {
+                let ended = started.elapsed() >= self.ends_after;
+                let pass_of_the_tick = tokio::select! {
+                    () = &mut fault_ends, if !ended => {
+                        (self.end)(&admission);
+                        continue;
+                    }
+                    _ = alive.tick() => true,
+                    () = round_ended.notified() => false,
+                };
+                let offerable = lane
+                    .iter()
+                    .filter(|address| pass_of_the_tick || !admission.is_resting(&address.id));
+                for address in lanes::plan_lane_offers(&admission, offerable.cloned().collect()) {
+                    let guard = admission.try_admit_offer(address.id, &hub);
+                    let guard =
+                        guard.expect("the planner picks a member that a round can start with");
+                    if started.elapsed() >= self.ends_after {
+                        return (rounds, started.elapsed().saturating_sub(self.ends_after));
+                    }
+                    rounds += 1;
+                    let round = self.round;
+                    tokio::spawn(async move {
+                        time::sleep(round).await;
+                        guard.note_failed();
+                    });
+                }
+            }
+        }
+    }
+
+    /// The run of [`Fault::run`] on its own runtime.
+    fn run_fault(fault: Fault) -> (usize, Duration) {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), fault.run())
+    }
+
+    /// **A member that never connects is offered fewer and fewer rounds.** The wait after a failed round did not grow,
+    /// so a node behind a NAT that never opens started a round each second, with no end: 475 in 10 minutes. What is
+    /// left is one round for each longest wait, one for each alive tick, and 5 at most for the short waits before the
+    /// longest one.
+    #[test]
+    fn a_member_that_never_connects_is_offered_fewer_and_fewer_rounds() {
+        let window = Duration::from_mins(10);
+        let one_each = |wait: Duration| window.as_secs() / wait.as_secs();
+        let most = one_each(tuning::FAILED_ROUND_RETRY_MAX) + one_each(tuning::ALIVE_INTERVAL) + 5;
+        let (rounds, _) = run_fault(Fault {
+            members: 1,
+            round: Duration::from_millis(300),
+            ends_after: window,
+            end: |_| {},
+        });
+        let most = usize::try_from(most).expect("a small count");
+        assert!(
+            rounds <= most,
+            "rounds in 10 minutes: {rounds}, at most {most}"
+        );
+    }
+
+    /// **A change of the network ends each wait after a failed round.** A pair whose fault lasted for minutes is offered
+    /// at once when this node finds an outage or gets another address, and not after the rest of a long wait.
+    #[test]
+    fn a_change_of_the_network_ends_the_wait_after_a_failed_round() {
+        for seconds in [5, 40, 70, 300] {
+            let (_, waited) = run_fault(Fault {
+                members: 1,
+                round: Duration::from_millis(300),
+                ends_after: Duration::from_secs(seconds),
+                end: SignalAdmission::note_network_changed,
+            });
+            assert!(
+                waited <= Duration::from_millis(300),
+                "the fault of {seconds} s ended, and the next round started {waited:?} later"
+            );
+        }
     }
 
     /// A member of a test lane: its id and whether it is a browser.

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use iroh::EndpointId;
 
-use super::{LastRound, RoundEvent};
+use super::{LastRound, NewRest, RoundEvent};
 use crate::util::clock::Instant;
 
 /// How long to leave a peer alone after a round that ended with no session, and how that grows.
@@ -56,12 +56,14 @@ impl RefusalBackoff {
         self.apply(peer, RoundEvent::CapRefused, now);
     }
 
-    /// A round with `peer` failed for no reason that lasts. Gives the start of the rest when one starts now: the
-    /// caller ends it with [`Self::end_rest`].
-    pub(crate) fn note_failed(&mut self, peer: EndpointId, now: Instant) -> Option<Instant> {
+    /// A round with `peer` failed for no reason that lasts. Gives the rest when one starts now: the caller ends it
+    /// with [`Self::end_rest`].
+    pub(crate) fn note_failed(&mut self, peer: EndpointId, now: Instant) -> Option<NewRest> {
         let rested = self.rests(&peer, now);
         match self.apply(peer, RoundEvent::Failed, now) {
-            Some(last @ LastRound::Failed { since, .. }) if last.rests() && !rested => Some(since),
+            Some(last @ LastRound::Failed { since, window, .. }) if last.rests() && !rested => {
+                Some(NewRest { since, window })
+            }
             Some(
                 LastRound::Failed { .. } | LastRound::TurnedAway { .. } | LastRound::Refused { .. },
             )
@@ -86,6 +88,18 @@ impl RefusalBackoff {
     #[cfg(any(feature = "multihop", test))]
     pub(crate) fn forget_strangers(&mut self, now: Instant) {
         self.keep_after(RoundEvent::VectorSent, now);
+    }
+
+    /// The network of this node changed: see [`RoundEvent::NetworkChanged`].
+    pub(crate) fn network_changed(&mut self, now: Instant) {
+        self.keep_after(RoundEvent::NetworkChanged, now);
+    }
+
+    /// `peer` names another address: see [`RoundEvent::PeerMoved`]. Whether that ended its rest.
+    pub(crate) fn peer_moved(&mut self, peer: EndpointId, now: Instant) -> bool {
+        let rested = self.rests(&peer, now);
+        self.apply(peer, RoundEvent::PeerMoved, now);
+        rested && !self.rests(&peer, now)
     }
 
     /// `peer` starts over, see [`LastRound`].
@@ -124,7 +138,7 @@ mod tests {
     use proptest::prelude::{Just, Strategy};
     use proptest::{collection, prop_assert, prop_assert_eq, prop_oneof, proptest};
 
-    use super::RefusalBackoff;
+    use super::{NewRest, RefusalBackoff};
     use crate::util::clock::Instant;
     use crate::util::tuning;
     use crate::{proptest_support, testing};
@@ -137,6 +151,8 @@ mod tests {
         TurnedAway,
         VectorSent,
         RestEnded,
+        NetworkChanged,
+        PeerMoved,
         StartedOver,
     }
 
@@ -148,6 +164,8 @@ mod tests {
             Just(Step::TurnedAway),
             Just(Step::VectorSent),
             Just(Step::RestEnded),
+            Just(Step::NetworkChanged),
+            Just(Step::PeerMoved),
             Just(Step::StartedOver),
         ];
         (0_u8..6, step, prop_oneof![0_u64..3, 0_u64..400])
@@ -163,7 +181,15 @@ mod tests {
         let first = Instant::now();
         let later = first + tuning::CAP_REFUSAL_COOLDOWN_MAX;
         let first_rest = backoff.note_failed(peer, first);
-        assert_eq!(first_rest, Some(first), "the first failure starts a rest");
+        let window = tuning::FAILED_ROUND_RETRY;
+        assert_eq!(
+            first_rest,
+            Some(NewRest {
+                since: first,
+                window
+            }),
+            "the first failure starts a rest"
+        );
         assert!(backoff.rests(&peer, first), "the peer rests");
         assert!(
             !backoff.rests(&peer, later),
@@ -173,7 +199,10 @@ mod tests {
         let second_rest = backoff.note_failed(peer, later);
         assert_eq!(
             second_rest,
-            Some(later),
+            Some(NewRest {
+                since: later,
+                window
+            }),
             "the failure starts a rest of its own"
         );
         backoff.end_rest(peer, later, later);
@@ -206,8 +235,10 @@ mod tests {
                         prop_assert!(backoff.on_cooldown(&peer, now), "a refusal at the cap makes us wait");
                     }
                     Step::Failed => {
-                        if let Some(since) = backoff.note_failed(peer, now) {
-                            rests.insert(number, since);
+                        if let Some(rest) = backoff.note_failed(peer, now) {
+                            let bounds = tuning::FAILED_ROUND_RETRY..=tuning::FAILED_ROUND_RETRY_MAX;
+                            prop_assert!(bounds.contains(&rest.window), "a rest is as long as {:?}", rest.window);
+                            rests.insert(number, rest.since);
                         }
                         let waits = (backoff.on_cooldown(&peer, now), backoff.on_cooldown(&peer, half));
                         prop_assert_eq!(waits, waited, "a failed round leaves the wait as it is");
@@ -223,6 +254,18 @@ mod tests {
                             backoff.end_rest(peer, since, now);
                             prop_assert!(!backoff.rests(&peer, now), "the rest that ended is over");
                         }
+                    }
+                    Step::NetworkChanged => {
+                        backoff.network_changed(now);
+                        prop_assert!(!backoff.rests(&peer, now), "the paths of before make nobody rest");
+                        prop_assert_eq!(backoff.on_cooldown(&peer, now), waited.0, "a refusal stays");
+                    }
+                    Step::PeerMoved => {
+                        let rested = backoff.rests(&peer, now);
+                        let ended = backoff.peer_moved(peer, now);
+                        prop_assert_eq!(ended, rested && !backoff.rests(&peer, now), "it says what it did");
+                        prop_assert!(!backoff.peer_moved(peer, now), "a second move ends nothing");
+                        prop_assert_eq!(backoff.on_cooldown(&peer, now), waited.0, "a refusal stays");
                     }
                     Step::StartedOver => {
                         backoff.forget(&peer);
@@ -241,7 +284,11 @@ mod tests {
                         let of_late = last_event.values().filter(|at| now.duration_since(**at) <= longest);
                         prop_assert!(backoff.len() <= of_late.count(), "an entry of a peer that was quiet for long");
                     }
-                    Step::VectorSent | Step::RestEnded | Step::StartedOver => {}
+                    Step::VectorSent
+                    | Step::RestEnded
+                    | Step::NetworkChanged
+                    | Step::PeerMoved
+                    | Step::StartedOver => {}
                 }
             }
         }

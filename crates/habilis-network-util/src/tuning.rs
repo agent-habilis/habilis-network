@@ -912,11 +912,18 @@ pub const REGRAFT_AFTER: Duration = Duration::from_secs(1);
 /// members left out of a pass are picked by the next one, and by the end of any round.
 pub const LANE_OFFERS_IN_FLIGHT: usize = 4;
 
-/// How long the pass at the end of a round leaves out a member whose last round failed. The end of
-/// the failed round is what runs that pass, so without a wait a peer that refuses fast is offered
-/// hundreds of rounds each second. The wait is short, because a peer that never offers, a browser
-/// for example, has no other offer before the alive tick, up to [`ALIVE_INTERVAL`] away.
+/// How long the pass at the end of a round leaves out a member whose last round failed, the first
+/// time. The end of the failed round is what runs that pass, so without a wait a peer that refuses
+/// fast is offered hundreds of rounds each second. The first wait is short, because a peer that
+/// never offers, a browser for example, has no other offer before the alive tick, up to
+/// [`ALIVE_INTERVAL`] away. Each further failure in a row doubles the wait, up to
+/// [`FAILED_ROUND_RETRY_MAX`].
 pub const FAILED_ROUND_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest wait after failed rounds in a row. No event tells of each fault that ends, so this is
+/// also how long a pair that can connect again waits at most. With 64 members that never connect, 8 s
+/// costs 3 times the rounds of 30 s, and 15 s costs 1.7 times.
+pub const FAILED_ROUND_RETRY_MAX: Duration = Duration::from_secs(15);
 
 /// How many events the mesh topic may queue for the splitter before iroh-gossip reports a lag
 /// and keeps the subscription (the engine counts the lag). It is also the size of the queue of

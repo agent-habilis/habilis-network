@@ -76,7 +76,7 @@ pub(crate) use admission_guard::AdmissionGuard;
 pub(crate) use busy_guard::BusyGuard;
 pub(crate) use connection_hook::ConnectionHook;
 pub(crate) use inner::Inner;
-pub(crate) use last_round::{LastRound, RoundEvent};
+pub(crate) use last_round::{LastRound, NewRest, RoundEvent};
 pub(crate) use ledger_view::LedgerView;
 pub(crate) use refusal::Refusal;
 pub(crate) use refusal_backoff::RefusalBackoff;
