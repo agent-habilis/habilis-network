@@ -63,7 +63,7 @@ use crate::protocol::{Seed, SymmetricKey, TransportPolicy as crate_TransportPoli
 #[cfg(any(feature = "host", feature = "multihop"))]
 use crate::transport::underlay_webrtc;
 use crate::transport::webrtc;
-use crate::util::{consts, tuning};
+use crate::util::{clock, consts, tuning};
 use iroh::address_lookup::memory;
 use iroh::protocol::{Router, Router as iroh_Router};
 
@@ -832,13 +832,16 @@ fn write_key_file(key_path: &Path, seed: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The run number of this start, kept in `<state>.run`. It counts up by 1 at each start and never
-/// reads the clock, so a clock that went back cannot make a newer run look older. The one exception
-/// is a lost file: then the count restarts from the clock (see `counter_lost`). A missing file is a
-/// lost file when a member key exists, since peers hold runs above 1 for that member. No state file
-/// means run 1.
+/// The run number of this start, kept in `<state>.run`: see [`run_after`]. A counter file that is lost or
+/// unreadable counts from the last run that the key file names. No state file means run 1. A release that
+/// counts by 1 has lower numbers, so a copy on it loses against a copy that reads the clock.
 #[cfg(all(unix, feature = "host"))]
-fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Result<u64> {
+fn next_run(
+    state: Option<&Path>,
+    member_known: bool,
+    cancel: &AtomicBool,
+    clock: Option<u64>,
+) -> Result<u64> {
     use std::io::ErrorKind;
     let Some(state) = state else {
         return Ok(1);
@@ -848,21 +851,34 @@ fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Re
     // would otherwise read one count and publish one run. The lock is on a file of its own, because the
     // counter file is replaced by a rename; it is held until `run_lock` drops at the end of the call.
     let run_lock = lock_run_counter(state, cancel)?;
-    let run = match read_run_file(&run_path) {
+    let last = match read_run_file(&run_path) {
         Ok(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-            Ok(last) => JsUint::saturating(u64::from_le_bytes(last).saturating_add(1)).get(),
-            Err(_) => counter_lost(state),
+            Ok(last) => u64::from_le_bytes(last),
+            Err(_) => run_without_counter(state),
         },
-        // No counter, but a member key from an earlier start: the counter was deleted. Peers hold
-        // runs above 1 for this member, so the count restarts from the clock, as for a bad file.
-        Err(error) if error.kind() == ErrorKind::NotFound && member_known => counter_lost(state),
-        Err(error) if error.kind() == ErrorKind::NotFound => 1,
-        Err(_) => counter_lost(state),
+        // No counter, but a member key from an earlier start: the counter was deleted.
+        Err(error) if error.kind() == ErrorKind::NotFound && member_known => {
+            run_without_counter(state)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(_) => run_without_counter(state),
     };
+    let run = run_after(last, clock);
     write_run(state, run)?;
     record_last_run(state, run);
     drop(run_lock);
     Ok(run)
+}
+
+/// The run of a start whose last known run is `last`: the microseconds of the wall clock, or `last + 1` when the
+/// clock is not past it. So the later start has the higher number, also when 2 computers start from 1 copy of the
+/// state files, and a clock that went back does not make a newer run look older. A clock that a run cannot hold
+/// counts as no clock.
+#[cfg(all(unix, feature = "host"))]
+fn run_after(last: u64, clock: Option<u64>) -> u64 {
+    let next = JsUint::saturating(last.saturating_add(1)).get();
+    let clock = clock.and_then(JsUint::new);
+    clock.map_or(next, |clock| next.max(clock.get()))
 }
 
 /// The bytes of the run counter file, read like the key file: no link is followed, a file that is not a regular
@@ -1637,18 +1653,13 @@ fn write_run(state: &Path, run: u64) -> Result<()> {
     Ok(())
 }
 
-/// The counter file is unreadable, so the count restarts from the unix seconds: the counter grows by
-/// 1 per start and the seconds grow faster, so the number is above any count that peers kept. A clock that went
-/// back since an earlier loss could still give a lower number, so the run is never below the last run that the
-/// key file names, plus one.
+/// The last known run of `state` when its counter file is unreadable or deleted: the one that the key file
+/// names, or 0.
 #[cfg(all(unix, feature = "host"))]
-fn counter_lost(state: &Path) -> u64 {
-    use crate::protocol::UnixSecs;
-    let clock = u64::try_from(UnixSecs::now().as_secs()).unwrap_or(1).max(1);
-    let run = last_recorded_run(state).map_or(clock, |last| clock.max(last.saturating_add(1)));
-    let run = JsUint::saturating(run).get();
-    tracing::warn!(target: "habilis_network::lifecycle", new_run = run, "run counter file is unreadable, so its old run is unknown; the count restarts from the clock");
-    run
+fn run_without_counter(state: &Path) -> u64 {
+    let last = last_recorded_run(state).unwrap_or(0);
+    tracing::warn!(target: "habilis_network::lifecycle", last_known_run = last, "run counter file is unreadable, so its old run is unknown; the count restarts from the clock");
+    last
 }
 
 /// A target with no files has no state to count in, so each start is run 1.
@@ -1657,7 +1668,12 @@ fn counter_lost(state: &Path) -> u64 {
     clippy::unnecessary_wraps,
     reason = "the same signature as the file-backed version, so the caller is one call"
 )]
-fn next_run(_state: Option<&Path>, _member_known: bool, _cancel: &AtomicBool) -> Result<u64> {
+fn next_run(
+    _state: Option<&Path>,
+    _member_known: bool,
+    _cancel: &AtomicBool,
+    _clock: Option<u64>,
+) -> Result<u64> {
     Ok(1)
 }
 
@@ -1861,7 +1877,7 @@ fn run_keys_holding(
         // shared with the loop and its handlers, which hold clones
         session: sync::Arc::new(identity::Identity::generate()),
         member: member_key(state)?,
-        run: next_run(state, member_known, cancel)?,
+        run: next_run(state, member_known, cancel, clock::unix_micros())?,
     })
 }
 
@@ -2776,7 +2792,13 @@ mod tests {
         let (run_state, run_target) = planted("run-lock");
         symlink(&run_target, run_state.with_extension("run.lock")).expect("a link at the run lock");
         assert!(
-            super::next_run(Some(&run_state), false, &super::NEVER_CANCELLED).is_err(),
+            super::next_run(
+                Some(&run_state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros()
+            )
+            .is_err(),
             "the run lock was opened through a link"
         );
 
@@ -2784,7 +2806,13 @@ mod tests {
         symlink(&tmp_target, tmp_state.with_extension("run.tmp"))
             .expect("a link at the temporary file");
         assert!(
-            super::next_run(Some(&tmp_state), false, &super::NEVER_CANCELLED).is_err(),
+            super::next_run(
+                Some(&tmp_state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros()
+            )
+            .is_err(),
             "the temporary run file was opened through a link"
         );
         assert_eq!(
@@ -2977,7 +3005,13 @@ mod tests {
         holder.lock().expect("the holder takes the lock");
         let (done, outcome) = mpsc::channel();
         thread::spawn(move || {
-            let refused = super::next_run(Some(&state), false, &super::NEVER_CANCELLED).is_err();
+            let refused = super::next_run(
+                Some(&state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros(),
+            )
+            .is_err();
             // the test has stopped waiting when this fails, and then nothing needs the answer
             done.send(refused).expect("the test waits for the answer");
         });
@@ -3040,12 +3074,24 @@ mod tests {
         let dir = TempDir::new("habilis-no-files");
         let state = dir.path().join("session.json");
         assert_eq!(
-            super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("run"),
+            super::next_run(
+                Some(&state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros()
+            )
+            .expect("run"),
             1,
             "the first start is run 1"
         );
         assert_eq!(
-            super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("run"),
+            super::next_run(
+                Some(&state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros()
+            )
+            .expect("run"),
             1,
             "with no counter file the second start is run 1 as well"
         );
@@ -3082,30 +3128,103 @@ mod tests {
         );
     }
 
-    /// The run number rises at each start, and a clock that went back cannot lower it: the counter
-    /// never reads the clock.
+    /// The run of a start is the clock, or 1 more than the last run when the clock is not past it: it rises at
+    /// each start, and a clock that went back cannot lower it.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn the_run_number_rises_at_each_start() {
         let dir = TempDir::new("habilis-run-number");
         let state = dir.path().join("session.json");
-        let runs: Vec<u64> = (0..3)
-            .map(|_| {
-                super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("a run number")
-            })
-            .collect();
-        assert_eq!(runs, [1, 2, 3], "each start counts one more");
-        let ahead: u64 = 4_000_000_000_000;
-        fs::write(state.with_extension("run"), ahead.to_le_bytes()).expect("a counter ahead");
+        let start = |clock: u64| {
+            super::next_run(Some(&state), false, &super::NEVER_CANCELLED, Some(clock))
+                .expect("a run number")
+        };
+        let now: u64 = 1_800_000_000_000_000;
+        assert_eq!(start(now), now, "a first start takes the clock");
+        assert_eq!(start(now), now + 1, "2 starts at 1 clock value have 2 runs");
         assert_eq!(
-            super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("a run number"),
-            ahead + 1,
-            "a counter ahead of any clock still rises"
+            start(now - 5_000_000),
+            now + 2,
+            "a clock that went back does not lower the run"
         );
         assert_eq!(
-            super::next_run(None, false, &super::NEVER_CANCELLED).expect("no state file"),
+            start(now + 5_000_000),
+            now + 5_000_000,
+            "a later clock is the run"
+        );
+        assert_eq!(
+            super::next_run(None, false, &super::NEVER_CANCELLED, Some(now))
+                .expect("no state file"),
             1,
             "no file means run 1"
+        );
+    }
+
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_clock_that_a_run_cannot_hold_counts_as_no_clock() {
+        assert_eq!(super::run_after(7, None), 8, "a clock before 1970");
+        assert_eq!(
+            super::run_after(7, Some(u64::MAX)),
+            8,
+            "a clock past the largest run"
+        );
+    }
+
+    /// A copy of the state on a computer whose clock is far ahead has a run that a right clock does not pass for
+    /// a long time. A restart of that copy still counts up, and a start with a right clock has the older run.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_run_from_a_clock_far_ahead_still_counts_up_and_beats_a_right_clock() {
+        let now: u64 = 1_800_000_000_000_000;
+        let far_ahead = now + 1_000_000_000_000;
+        assert_eq!(
+            super::run_after(far_ahead, Some(now)),
+            far_ahead + 1,
+            "it counts up"
+        );
+        assert!(
+            super::run_after(now - 1_000_000, Some(now)) < far_ahead,
+            "a right clock is behind it"
+        );
+    }
+
+    #[cfg(all(unix, feature = "host"))]
+    fn a_second_ago() -> u64 {
+        use crate::util::clock;
+        let millis = clock::unix_millis();
+        millis.saturating_sub(1000).saturating_mul(1000)
+    }
+
+    /// Peers hold the run of an earlier start, and both records of it are gone: the next start is still above
+    /// it, because the count restarts from the clock in the unit of the runs.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_with_no_record_of_its_run_is_above_an_earlier_start() {
+        let _guard = ::habilis_network_test_tracing::init();
+        ::habilis_network_test_tracing::expect_warn(
+            "habilis_network::lifecycle",
+            "run counter file is unreadable",
+        );
+        let dir = TempDir::new("habilis-run-no-record");
+        let state = dir.path().join("session.json");
+        drop(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"));
+        fs::remove_file(state.with_extension("run")).expect("the run file is deleted");
+        let key_file: fs::File = fs::OpenOptions::new()
+            .write(true)
+            .open(state.with_extension("key"))
+            .expect("the key file opens");
+        key_file
+            .set_len(40)
+            .expect("the key file loses its last run");
+        let held_by_peers = a_second_ago();
+
+        let next = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the next start");
+
+        assert!(
+            next.run > held_by_peers,
+            "the run {} is below the run {held_by_peers} that peers hold",
+            next.run
         );
     }
 
@@ -3119,8 +3238,13 @@ mod tests {
         for held in [MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER, u64::MAX] {
             fs::write(state.with_extension("run"), held.to_le_bytes()).expect("a counter file");
 
-            let run = super::next_run(Some(&state), false, &super::NEVER_CANCELLED)
-                .expect("a run number");
+            let run = super::next_run(
+                Some(&state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros(),
+            )
+            .expect("a run number");
 
             assert_eq!(run, MAX_SAFE_INTEGER, "a counter at {held} gives the bound");
         }
@@ -3283,8 +3407,13 @@ mod tests {
                     scope.spawn(|| {
                         let own: Vec<u64> = (0..rounds)
                             .map(|_| {
-                                super::next_run(Some(&state), false, &super::NEVER_CANCELLED)
-                                    .expect("a run number")
+                                super::next_run(
+                                    Some(&state),
+                                    false,
+                                    &super::NEVER_CANCELLED,
+                                    super::clock::unix_micros(),
+                                )
+                                .expect("a run number")
                             })
                             .collect();
                         own
@@ -3320,15 +3449,20 @@ mod tests {
         let dir = TempDir::new("habilis-run-twice-lost");
         let state = dir.path().join("session.json");
         let key = state.with_extension("key");
-        let ahead_of_the_clock: u64 = 4_000_000_000_000;
+        let ahead_of_the_clock: u64 = 8_000_000_000_000_000;
         let mut bytes = vec![7u8; 32];
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.extend_from_slice(&ahead_of_the_clock.to_le_bytes());
         fs::write(&key, bytes).expect("a key file that names a last run");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("a private mode");
 
-        let run =
-            super::next_run(Some(&state), true, &super::NEVER_CANCELLED).expect("a run number");
+        let run = super::next_run(
+            Some(&state),
+            true,
+            &super::NEVER_CANCELLED,
+            super::clock::unix_micros(),
+        )
+        .expect("a run number");
 
         assert!(
             run > ahead_of_the_clock,
@@ -3366,6 +3500,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"),
             );
+            let stored = store_a_run_ahead(&state, first.run);
             let second = start_again(&state).expect("the second start");
 
             let bytes = fs::read(state.with_extension("key")).expect("the key file");
@@ -3374,8 +3509,11 @@ mod tests {
                 .and_then(|tail| <[u8; 8]>::try_from(tail).ok())
                 .map(u64::from_le_bytes);
 
-            assert_eq!(first.run, 1, "the first start is run 1");
-            assert_eq!(second.run, 2, "the second start is run 2");
+            assert_eq!(
+                second.run,
+                stored + 1,
+                "the second start takes the next run"
+            );
             assert_eq!(named, Some(second.run), "the key file names the last run");
         });
     }
@@ -3477,7 +3615,7 @@ mod tests {
         let state = dir.path().join("session.json");
         let cancelled = AtomicBool::new(true);
 
-        let run = super::next_run(Some(&state), false, &cancelled);
+        let run = super::next_run(Some(&state), false, &cancelled, super::clock::unix_micros());
 
         assert!(
             run.is_err(),
@@ -3509,6 +3647,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&default), &super::NEVER_CANCELLED).expect("the first start"),
             );
+            let stored = store_a_run_ahead(&default, first.run);
             let second = start_again(&default).expect("the restart");
 
             assert!(
@@ -3520,7 +3659,7 @@ mod tests {
                 member_of(&second),
                 "the restart made a new member key"
             );
-            assert_eq!(second.run, first.run + 1, "the run counts on");
+            assert_eq!(second.run, stored + 1, "the run counts on");
             assert!(path(None, false).is_none(), "no flag keeps ephemeral keys");
             assert_eq!(
                 path(Some(&explicit), true).as_deref(),
@@ -3603,8 +3742,13 @@ mod tests {
         let dir = TempDir::new("habilis-run-cut");
         let state = dir.path().join("session.json");
         fs::write(state.with_extension("run"), b"").expect("a cut short file");
-        let run =
-            super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("a run number");
+        let run = super::next_run(
+            Some(&state),
+            false,
+            &super::NEVER_CANCELLED,
+            super::clock::unix_micros(),
+        )
+        .expect("a run number");
         assert!(
             run > 1_000_000_000,
             "the run after a cut short file is {run}"
@@ -3643,31 +3787,32 @@ mod tests {
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"),
             );
             let second = ended(start_again(&state).expect("the second start"));
-            assert_eq!(
-                (first.run, second.run),
-                (1, 2),
-                "the first starts count 1, 2"
-            );
+            assert!(second.run > first.run, "each start has a later run");
             fs::remove_file(state.with_extension("run")).expect("the run file is deleted");
 
+            let before = super::clock::unix_micros().expect("a clock after 1970");
             let third = start_again(&state).expect("the start after the deletion");
 
             assert!(
-                third.run > 1_000_000_000,
+                third.run >= before && third.run > second.run,
                 "the run after a deleted file is {}, below the runs that peers hold",
                 third.run
             );
         });
     }
 
-    /// A first start has no run file and no member key: the count starts at 1, with no warning.
+    /// A first start has no run file and no member key: its run is the clock, with no warning.
+    #[cfg(all(unix, feature = "host"))]
     #[test]
-    fn a_first_start_with_no_files_counts_from_1() {
+    fn a_first_start_with_no_files_takes_the_clock() {
         let dir = TempDir::new("habilis-run-first");
         let state = dir.path().join("session.json");
         let first =
             super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start");
-        assert_eq!(first.run, 1, "a new member starts at run 1");
+        assert!(
+            first.run >= a_second_ago(),
+            "a new member starts at the clock"
+        );
     }
 
     /// An agent is updated while its key file is on disk: the file of a release up to 0.9.5 holds the start time of an
@@ -3684,6 +3829,7 @@ mod tests {
         old_layout[32..40].copy_from_slice(&1_700_000_123_u64.to_le_bytes());
         fs::write(state.with_extension("key"), &old_layout).expect("the old layout");
 
+        let stored = store_a_run_ahead(&state, made.run);
         let next = ended(start_again(&state).expect("the start after the update"));
 
         assert_eq!(
@@ -3691,7 +3837,7 @@ mod tests {
             member_of(&next),
             "an old key file is another member"
         );
-        assert_eq!((made.run, next.run), (1, 2), "and the run goes on");
+        assert_eq!(next.run, stored + 1, "and the run goes on");
     }
 
     /// The member key survives a restart and the session key does not: the session key signs the
@@ -3704,6 +3850,7 @@ mod tests {
             let state = dir.path().join("session.json");
             let first =
                 ended(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"));
+            let stored = store_a_run_ahead(&state, first.run);
             let second = start_again(&state).expect("restart");
             assert_eq!(
                 member_of(&first),
@@ -3720,11 +3867,7 @@ mod tests {
                 member_of(&first),
                 "the session key is not the member key"
             );
-            assert_eq!(
-                (first.run, second.run),
-                (1, 2),
-                "the run number counts the starts"
-            );
+            assert_eq!(second.run, stored + 1, "each start takes the next run");
         });
     }
 
@@ -3881,6 +4024,15 @@ mod tests {
         drop(copy);
     }
 
+    /// Stores a run that is far ahead of the clock as the last run of `state`, and gives it. The next start takes
+    /// this number plus 1, so a test knows the run of that start.
+    #[cfg(all(unix, feature = "host"))]
+    fn store_a_run_ahead(state: &Path, first_run: u64) -> u64 {
+        let stored = first_run + 1_000_000_000_000;
+        fs::write(state.with_extension("run"), stored.to_le_bytes()).expect("a counter file");
+        stored
+    }
+
     /// The lock goes with the daemon: when the holder is dropped (or dies, since the lock is an OS
     /// lock on a descriptor) the next start of the path works and keeps the member key. A child that
     /// the daemon spawned must not keep the lock after the daemon is gone, so the lock file is
@@ -3896,6 +4048,7 @@ mod tests {
             let first =
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
             let first_member = member_of(&first);
+            let stored = store_a_run_ahead(&state, first.run);
             // The child says that it runs: before its exec it still holds a copy of every descriptor of this
             // process, the lock file too, and a holder that is dropped in that gap leaves the lock held for it.
             let mut child: process::Child = process::Command::new("sh")
@@ -3914,7 +4067,7 @@ mod tests {
             let second = second.expect("the child does not keep the lock");
             assert_eq!(
                 (member_of(&second), second.run),
-                (first_member, 2),
+                (first_member, stored + 1),
                 "the restart keeps the member key and takes the next run"
             );
         });
@@ -3965,6 +4118,7 @@ mod tests {
             let first =
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start");
             let first_member = member_of(&first);
+            let stored = store_a_run_ahead(&state, first.run);
             let (mut forked, mut forked_tx) = io::pipe().expect("a pipe");
             let mut command = process::Command::new("true");
             // SAFETY: the hook makes 1 write and 1 sleep, and touches no lock or allocator of the parent.
@@ -3992,7 +4146,7 @@ mod tests {
             let second = second.expect("the restart takes the key while the child is in the gap");
             assert_eq!(
                 (member_of(&second), second.run),
-                (first_member, 2),
+                (first_member, stored + 1),
                 "the restart keeps the member key and takes the next run"
             );
         });
@@ -4249,6 +4403,7 @@ mod tests {
             };
 
             let first = start(first_owner.0.id()).await;
+            let stored = store_a_run_ahead(&state, first.run);
             let next = start(second_owner.0.id()).await;
 
             assert_eq!(
@@ -4256,7 +4411,7 @@ mod tests {
                 member_key(&next),
                 "a new owner of the state file is another member"
             );
-            assert_eq!((first.run, next.run), (1, 2), "and the run goes on");
+            assert_eq!(next.run, stored + 1, "and the run goes on");
         });
     }
 
@@ -4303,6 +4458,7 @@ mod tests {
             let left_state_file = state.exists();
             let key_stays = state.with_extension("key").exists();
             let run_stays = state.with_extension("run").exists();
+            let stored = store_a_run_ahead(&state, first_run);
             let ((second_key, second_run), _) = stay(Some(mesh)).await;
 
             assert!(!left_state_file, "the state file goes at a clean leave");
@@ -4310,11 +4466,7 @@ mod tests {
             assert!(run_stays, "and the run counter");
             assert!(first_key.is_some(), "a member key is shown");
             assert_eq!(first_key, second_key, "the same node is the same member");
-            assert_eq!(
-                (first_run, second_run),
-                (1, 2),
-                "one run later, as a restart goes on"
-            );
+            assert_eq!(second_run, stored + 1, "a later run, as a restart goes on");
         });
     }
 
