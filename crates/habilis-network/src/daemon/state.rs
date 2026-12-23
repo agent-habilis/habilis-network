@@ -3952,14 +3952,20 @@ mod tests {
         let hub = WebRtcHandle::new(WebRtcTransport::new(endpoint_id(0)));
         state.webrtc_admission.note_refused(rendezvous);
         assert!(
-            state.webrtc_admission.try_admit(rendezvous, &hub).is_err(),
+            state
+                .webrtc_admission
+                .try_admit_offer(rendezvous, &hub)
+                .is_err(),
             "the refusal makes us wait"
         );
 
         state.forget_rendezvous_verdict();
 
         assert!(
-            state.webrtc_admission.try_admit(rendezvous, &hub).is_ok(),
+            state
+                .webrtc_admission
+                .try_admit_offer(rendezvous, &hub)
+                .is_ok(),
             "a new verdict ends the wait"
         );
     }

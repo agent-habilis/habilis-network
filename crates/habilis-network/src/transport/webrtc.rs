@@ -2673,6 +2673,183 @@ mod tests {
         );
     }
 
+    /// The offers of one node to one peer that never offers, as the event loop makes them for `window`:
+    /// a pass now, and one more each time the table wakes the loop. `refuse` prepares the table of the
+    /// peer, and what it returns is held to the end. Returns how often the loop was woken, which is at
+    /// least the count of the rounds that ended, and whether a session attached.
+    async fn offers_within<Held>(
+        window: Duration,
+        peer_admission: SignalAdmission,
+        refuse: impl FnOnce(&SignalAdmission, &WebRtcHandle, EndpointId) -> Held,
+    ) -> (usize, bool) {
+        use crate::daemon::state::DirectState;
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let (server, server_hub) = endpoint().await;
+        let router = serve(&server, &server_hub, &peer_admission);
+        let (endpoint, handle) = endpoint().await;
+        let held = refuse(&peer_admission, &server_hub, endpoint.id());
+
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey,
+            max_connections: 16,
+            rendezvous_id: testing::endpoint_id(9),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle.clone());
+        state.local_udp_transport = UdpTransport::Absent;
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.address_book = lookup::address_book(&endpoint);
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        // The peer advertises no ip address, as a browser does; the book knows where it is.
+        lookup::add_peer_addr(&state.address_book, server.addr());
+        let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+        let advertised = EndpointAddr::new(server.id()).with_relay_url(relay);
+        state
+            .peer_endpoints
+            .insert(testing::nick("bob"), advertised);
+
+        // The pair lost its direct path: the state in which the offers looped.
+        state.direct.insert(server.id(), DirectState::RelayOnly);
+
+        let round_ended = state.webrtc_admission.slot_freed();
+        let mut wakes = 0;
+        probe::retry_direct(&mut state, &context, false).await;
+        let _ = time::timeout(window, async {
+            while !handle.has_session(&server.id()) {
+                round_ended.notified().await;
+                wakes += 1;
+                probe::top_up_lane_offers(&mut state, &context).await;
+            }
+        })
+        .await;
+        let attached = handle.has_session(&server.id());
+
+        drop(held);
+        state.webrtc_admission.close();
+        router.shutdown().await.expect("shutdown");
+        server.close().await;
+        endpoint.close().await;
+        (wakes, attached)
+    }
+
+    /// **A peer that refused us at its cap can still offer to us.** The wait after the refusal is for our
+    /// own offers. When it also refused the offer of the peer, the peer noted no wait, the end of its
+    /// round woke the loop, and the loop offered again at once: hundreds of rounds each second, until
+    /// our wait ended after 30 s to 5 min.
+    #[test]
+    fn a_peer_that_refused_us_is_answered_on_its_first_offer() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (rounds, attached) = Box::pin(offers_within(
+                    Duration::from_secs(1),
+                    SignalAdmission::new(8),
+                    |admission, _hub, offerer| {
+                        admission.note_refused(offerer);
+                    },
+                ))
+                .await;
+                assert!(attached, "the offer is answered; rounds in 1 s: {rounds}");
+                assert!(rounds <= 1, "one offer is enough; rounds in 1 s: {rounds}");
+            },
+        );
+    }
+
+    /// A peer that refuses for a reason that lasts is not offered a session in a tight loop: at its cap
+    /// the wait after a refusal holds, and while a round of the pair is open there, the next offer waits
+    /// for `FAILED_ROUND_RETRY`.
+    #[test]
+    fn a_peer_that_goes_on_refusing_is_offered_few_rounds() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (at_cap, attached_at_cap) = Box::pin(offers_within(
+                    Duration::from_secs(1),
+                    SignalAdmission::new_route_table(1),
+                    |admission, hub, _offerer| {
+                        admission
+                            .try_admit(testing::endpoint_id(5), hub)
+                            .expect("the one place")
+                    },
+                ))
+                .await;
+                assert!(!attached_at_cap, "the peer is at its cap");
+                let (in_flight, attached_in_flight) = Box::pin(offers_within(
+                    Duration::from_secs(1),
+                    SignalAdmission::new(8),
+                    |admission, hub, offerer| {
+                        admission
+                            .try_admit(offerer, hub)
+                            .expect("a round of the pair")
+                    },
+                ))
+                .await;
+                assert!(
+                    !attached_in_flight,
+                    "a round of the pair is open at the peer"
+                );
+                assert!(
+                    at_cap <= 2 && in_flight <= 2,
+                    "rounds in 1 s: {at_cap} at the cap, {in_flight} with a round open"
+                );
+            },
+        );
+    }
+
+    /// A peer that never offers, as a browser does not to a native, gets a session soon after it stops
+    /// refusing: the next offer does not wait for the alive tick.
+    #[test]
+    fn a_round_that_failed_is_offered_again_before_the_alive_tick() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (wakes, attached) = Box::pin(offers_within(
+                    Duration::from_secs(5),
+                    SignalAdmission::new(8),
+                    |admission, hub, offerer| {
+                        let open_round = admission
+                            .try_admit(offerer, hub)
+                            .expect("a round of the pair");
+                        tokio::spawn(async move {
+                            time::sleep(Duration::from_millis(300)).await;
+                            drop(open_round);
+                        })
+                    },
+                ))
+                .await;
+                assert!(
+                    attached,
+                    "the peer refused for 300 ms only; wakes in 5 s: {wakes}"
+                );
+                assert!(wakes <= 6, "at most one offer each second; wakes: {wakes}");
+            },
+        );
+    }
+
     /// A session carries the pair whatever one connection reads: a connection opened before the
     /// attach reads `Relay` until a path event moves it. With a session attached the proof stands:
     /// no demotion, no offer.

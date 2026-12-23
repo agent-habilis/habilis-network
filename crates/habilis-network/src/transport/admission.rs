@@ -273,7 +273,7 @@ mod tests {
             assert!(admission.cancel_round(peer(1)), "a round was ended");
 
             assert!(
-                admission.try_admit(peer(1), &hub).is_ok(),
+                admission.try_admit_offer(peer(1), &hub).is_ok(),
                 "the slot is free and the old refusals are gone"
             );
         });
@@ -439,15 +439,20 @@ mod tests {
         admission.note_refused(peer(1));
         assert_eq!(
             admission
-                .try_admit(peer(1), &hub)
-                .expect_err("a peer refused at its cap is still refused"),
+                .try_admit_offer(peer(1), &hub)
+                .expect_err("no offer to a peer that refused us at its cap"),
             Refusal::Cooling,
-            "a refused peer waits out its cooldown"
+            "our offer to the peer that refused us waits"
         );
         // Unrelated peers are unaffected.
         assert!(
-            admission.try_admit(peer(2), &hub).is_ok(),
-            "peer 2 is admitted while peer 1 cools down"
+            admission.try_admit_offer(peer(2), &hub).is_ok(),
+            "peer 2 is offered a session while peer 1 cools down"
+        );
+        // The wait is ours: the offer of the peer itself is answered.
+        assert!(
+            admission.try_admit(peer(1), &hub).is_ok(),
+            "the peer that refused us offers, and is admitted"
         );
     }
 

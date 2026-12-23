@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 
 use crate::transport;
 use iroh::endpoint::ConnectionError;
-use n0_future::task;
+use n0_future::{task, time};
 use tokio::sync::{Notify, Notify as tokio_Notify};
 /// The one place a direct-peer slot is granted, for both roles.
 ///
@@ -91,6 +91,7 @@ impl SignalAdmission {
                 slots: HashMap::new(),
                 refused: RefusalBackoff::default(),
                 failed_rounds: HashSet::new(),
+                resting: HashSet::new(),
                 hub: None,
                 sampler_running: false,
                 closed: false,
@@ -250,7 +251,8 @@ impl SignalAdmission {
         if handle.has_session(&peer) {
             return Err(Refusal::HaveSession);
         }
-        if inner.refused.on_cooldown(&peer, now) {
+        // Only our own offer waits: a peer that offers is not refusing us now.
+        if outgoing && inner.refused.on_cooldown(&peer, now) {
             return Err(Refusal::Cooling);
         }
         // Only the offer of the peer: our own offer, from a frame that is held for it, is a send.
@@ -418,9 +420,29 @@ impl SignalAdmission {
         inner.failed_rounds.remove(&peer);
     }
 
-    /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout).
+    /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout). The
+    /// peer then rests for [`tuning::FAILED_ROUND_RETRY`], and the end of the rest wakes the loop, so
+    /// that the peer is offered again.
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
-        self.lock().failed_rounds.insert(peer);
+        let starts_rest = {
+            let mut inner = self.lock();
+            inner.failed_rounds.insert(peer);
+            inner.resting.insert(peer)
+        };
+        if !starts_rest {
+            return;
+        }
+        let admission = self.clone();
+        task::spawn(async move {
+            time::sleep(tuning::FAILED_ROUND_RETRY).await;
+            admission.lock().resting.remove(&peer);
+            admission.freed.notify_one();
+        });
+    }
+
+    /// Whether `peer` rests after a round that failed, see [`Self::note_round_failed`].
+    pub(crate) fn is_resting(&self, peer: &EndpointId) -> bool {
+        self.lock().resting.contains(peer)
     }
 
     /// Whether a `WebRTC` negotiation round with `peer` has failed since its last success.

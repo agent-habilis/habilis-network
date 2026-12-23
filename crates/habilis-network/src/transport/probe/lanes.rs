@@ -86,16 +86,21 @@ pub(crate) async fn retry_one(
 /// Offer a session to the lane members that a pass left out, as far as the rounds in flight
 /// allow. The event loop calls this when a round ends, whatever its end (see
 /// [`SignalAdmission::slot_freed`](crate::transport::admission::SignalAdmission::slot_freed)), so that the
-/// next members do not wait for the alive tick. The members are not served in a fair order: the
-/// random start spreads the load, and nothing more is promised.
+/// next members do not wait for the alive tick. A member whose round failed rests
+/// for [`FAILED_ROUND_RETRY`](crate::util::tuning::FAILED_ROUND_RETRY) first, and the end of the rest
+/// calls this again. The members are not served in a fair order: the random start spreads the load, and
+/// nothing more is promised.
 pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     if state.relay_transport.relay_allowed() || state.webrtc.is_none() {
         return;
     }
+    let offerable = |address: &iroh::EndpointAddr| {
+        is_lane_offer(state, context, address) && !state.webrtc_admission.is_resting(&address.id)
+    };
     let lane: Vec<_> =
         regraft::retry_candidates(state, context.rendezvous_id, context.max_connections, false)
             .into_iter()
-            .filter(|address| is_lane_offer(state, context, address))
+            .filter(offerable)
             .collect();
     let pick = lane_pick();
     for address in plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick) {

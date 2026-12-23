@@ -116,7 +116,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         let Some(address) = wanted_addrs.iter().find(|address| address.id == peer) else {
             continue;
         };
-        let guard = match underlay.admission.try_admit(peer, &underlay.handle) {
+        let guard = match underlay.admission.try_admit_offer(peer, &underlay.handle) {
             Ok(guard) => guard,
             Err(reason) => {
                 tracing::debug!(target: LOG_TARGET, %peer, ?reason, "not offering an underlay session");
