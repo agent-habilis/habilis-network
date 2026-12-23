@@ -41,6 +41,16 @@ pub enum NodeEvent {
     Info(String),
     /// An error line.
     Error(String),
+    /// A newer run of this member is active elsewhere, for example a copy of its state file on another
+    /// computer. This run stops as the member: it says the goodbye of its own session, leaves the network and
+    /// sends nothing more. It answers the requests of its app about what it has, until a quit or the end of its
+    /// session.
+    Superseded {
+        /// The nickname of this member.
+        nickname: Nickname,
+        /// The run number of the newer run.
+        run: u64,
+    },
     /// A member went quiet.
     PeerTimeout {
         /// The nickname of the member. A label: two keys can use one.

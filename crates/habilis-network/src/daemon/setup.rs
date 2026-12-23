@@ -910,6 +910,23 @@ fn record_last_run(state: &Path, run: u64) {
     }
 }
 
+/// Keep `seen`, the run of a newer session of our member, as the count of `state`: the next start on this state
+/// path counts from it, so it is the newest run and it takes the member back. A count that is higher stays.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn keep_seen_run(state: &Path, seen: u64) -> Result<()> {
+    let run_lock = lock_run_counter(state, &AtomicBool::new(false))?;
+    let kept = read_run_file(&run_path(state))
+        .ok()
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+        .map_or(0, u64::from_le_bytes);
+    if seen > kept {
+        write_run(state, seen)?;
+        record_last_run(state, seen);
+    }
+    drop(run_lock);
+    Ok(())
+}
+
 /// The last run that the member key file of `state` names, if it names one.
 #[cfg(all(unix, feature = "host"))]
 fn last_recorded_run(state: &Path) -> Option<u64> {

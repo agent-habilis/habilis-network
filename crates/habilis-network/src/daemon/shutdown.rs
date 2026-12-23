@@ -82,6 +82,14 @@ pub(super) async fn shutdown<Driver: NodeDriver>(
     context
         .sink
         .emit(NodeEvent::Info(format!("left {}", quit.leave_label)));
+    say_goodbye(state, context).await;
+    // After the broadcast, so peers get the `Left` even when logging fails.
+    lifecycle::log_leaving(quit.name.as_str());
+    n0future_time::sleep(tuning::LEFT_PROPAGATION).await;
+}
+/// Take the entries of this run back from the shared documents and say `Left`, both signed by the session key of
+/// this run. The caller gives the broadcast [`tuning::LEFT_PROPAGATION`] before it closes the network.
+pub(super) async fn say_goodbye(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     let merge_ctx: MergeCtx<'_> = context.into();
     send_tombstones(state, &merge_ctx).await;
     // The `Left` rides gossip only — deliberately NOT mirrored over unicast
@@ -95,10 +103,8 @@ pub(super) async fn shutdown<Driver: NodeDriver>(
         &Message::new_left(context.mesh, context.author).sign(&state.identity),
     )
     .await;
-    // After the broadcast, so peers get the `Left` even when logging fails.
-    lifecycle::log_leaving(quit.name.as_str());
-    n0future_time::sleep(tuning::LEFT_PROPAGATION).await;
 }
+
 /// Announce departure, and say whether the loop must hard-exit the process once it has ended.
 ///
 /// `exit_on_quit` is the CLI hard-exit: the CLI process exits on quit rather than tearing down

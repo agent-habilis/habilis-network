@@ -54,8 +54,8 @@ use crate::util::jitter::Spread;
 // `tokio::time::Instant`). Aliased rather than path-qualified, matching
 // `daemon::state` / `daemon::app`.
 use crate::util::tuning::{
-    ALIVE_INTERVAL, DIGEST_ROUND_TICK, LINKSTATE_INTERVAL, RECLAIM_INTERVAL, STATE_REFRESH,
-    backfill_interval, heal_interval, sweep_interval,
+    ALIVE_INTERVAL, DIGEST_ROUND_TICK, LEFT_PROPAGATION, LINKSTATE_INTERVAL, RECLAIM_INTERVAL,
+    STATE_REFRESH, backfill_interval, heal_interval, sweep_interval,
 };
 use n0_future::time::Instant as TokioInstant;
 // Gated with `spawn_orphan_watch`, its only caller.
@@ -86,7 +86,9 @@ use super::locks_folder::LocksFolder;
 use super::node::SignalHandling;
 #[cfg(feature = "host")]
 use super::shutdown;
-use super::shutdown::{OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit};
+use super::shutdown::{
+    OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit, say_goodbye,
+};
 use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
 use super::timers;
 use crate::daemon::setup::LiveCount;
@@ -1288,7 +1290,8 @@ struct Loop<'node, Driver: NodeDriver> {
     relay_refused_rx: mpsc::UnboundedReceiver<probe::RelayRefused>,
     anchors: TickAnchors,
     resubscribe_attempts: u32,
-    owned: OwnedEndpoints,
+    /// `None` once the loop left the network.
+    owned: Option<OwnedEndpoints>,
     owned_files: OwnedFiles,
 }
 impl<Driver: NodeDriver> Loop<'_, Driver> {
@@ -1299,9 +1302,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         webrtc::rendezvous::offer_rendezvous_off_tick(&mut self.state, &context);
     }
 
-    /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
-    /// run asked for it. An error ends the run as it returns.
-    async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+    /// Releases the beacon and the endpoints that the loop owns. A second call does nothing.
+    async fn leave_network(&mut self) {
+        let Some(owned) = self.owned.take() else {
+            return;
+        };
         release_rendezvous(
             &mut self.rendezvous,
             &mut self.rival_probe,
@@ -1309,11 +1314,44 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             &mut self.holder_prober,
             &mut self.rung_probe,
             &mut self.state.rungs,
-            self.owned,
+            owned,
         )
         .await;
         super::cohost_arm::wait_for_shed_close(&mut self.state).await;
-        super::cohost_arm::wait_for_prober_closes(self.prober_closes).await;
+        super::cohost_arm::wait_for_prober_closes(mem::take(&mut self.prober_closes)).await;
+    }
+
+    /// A newer run of our member is active elsewhere: this run stops as that member. It says the goodbye of its own
+    /// session and leaves the network. A peer that got the proof of the newer run ended this session already, and a
+    /// peer that did not drops it now, not at the quiet timeout. The control socket stays, so that the app can read
+    /// what happened.
+    async fn retire(&mut self) {
+        let context = self.parts.handler_ctx(&self.sender);
+        self.app.on_shutdown(&mut self.state, &context).await;
+        // The next start here counts from the newer run, so it takes the member back: the last start wins.
+        #[cfg(all(unix, feature = "host"))]
+        if let (Some(state), Some(seen)) = (&self.state.keys_state, self.state.superseded_by())
+            && let Err(error) = setup::keep_seen_run(state, seen)
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "the newer run could not be recorded");
+        }
+        // This run is no member now, so no reader may show it as one. The drop removes the state file, and no
+        // later count of peers writes it again.
+        #[cfg(feature = "host")]
+        drop(self.state.state_file.take());
+        say_goodbye(&mut self.state, &context).await;
+        time::sleep(LEFT_PROPAGATION).await;
+        self.leave_network().await;
+        // Nobody answers a request of the local HTTP binding now: its sender must see that. The requests of the
+        // app itself stay: it reads what happened through them.
+        self.http_rx = None;
+        tracing::info!(target: "habilis_network::lifecycle", "left the mesh: a newer run of our member is active");
+    }
+
+    /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
+    /// run asked for it. An error ends the run as it returns.
+    async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+        self.leave_network().await;
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
         if outcome.is_ok() {
@@ -2190,7 +2228,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         relay_refused_rx,
         anchors,
         resubscribe_attempts,
-        owned,
+        owned: Some(owned),
         owned_files,
     };
     lp.start().await;
@@ -2313,8 +2351,41 @@ async fn run_loop<Driver: NodeDriver>(
         }
         lp.state.idle.wakeups += 1;
         lp.app.drain_surfaced();
+        if lp.state.superseded_by().is_some() {
+            lp.retire().await;
+            exit_after_release = run_superseded(lp).await;
+            break;
+        }
     }
     Ok(exit_after_release)
+}
+
+/// The rest of a run that a newer run of our member replaced: no network, only the requests of the app about
+/// what it has, until a quit. The result says whether the process exits once the files are released.
+async fn run_superseded<Driver: NodeDriver>(lp: &mut Loop<'_, Driver>) -> bool {
+    loop {
+        tokio::select! {
+            () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
+            () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
+                None => { lp.ipc_rx = None; },
+                Some(message) => { lp.ipc(message).await; },
+            },
+            request = recv_opt(&mut lp.external_req_rx) => match request {
+                None => { lp.external_req_rx = None; },
+                Some(request) => { lp.session_request(request).await; },
+            },
+            _ = recv_opt(&mut lp.external_quit_rx) => {
+                lp.app.close_poll_waiters();
+                return false;
+            }
+            _ = lp.quit_rx.recv() => {
+                lp.app.close_poll_waiters();
+                return lp.exit_on_quit && !cfg!(feature = "dhat-heap");
+            }
+        }
+        lp.app.drain_surfaced();
+    }
 }
 
 /// Resolve the IPC receiver: reuse a pre-wired channel (MCP / library API) or,

@@ -337,7 +337,8 @@ mod churn_red {
                 | NodeEvent::Info(_)
                 | NodeEvent::Error(_)
                 | NodeEvent::PingReport { .. }
-                | NodeEvent::StateChanged { .. } => return,
+                | NodeEvent::StateChanged { .. }
+                | NodeEvent::Superseded { .. } => return,
             };
             self.lines.lock().expect("the recorder lock").push(line);
         }

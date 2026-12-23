@@ -16,6 +16,8 @@ use super::{EarlyVector, ParkedLinkStates};
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
+#[cfg(all(unix, feature = "host"))]
+use std::path::PathBuf;
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -938,6 +940,9 @@ pub struct EventLoopState {
     #[expect(dead_code, reason = "held for the lock it carries, never read")]
     // shared with the loop state's state file, which holds the same lock
     key_lock: Option<Arc<KeyLock>>,
+    /// The state path of the member key and the run counter of this start.
+    #[cfg(all(unix, feature = "host"))]
+    pub(crate) keys_state: Option<PathBuf>,
     /// When advertising (`create --advertise`), the directory's
     /// re-broadcast task reads the live peer count from here.
     /// Mirrors `peer_count` (`peers.len() + 1`), refreshed
@@ -1226,6 +1231,8 @@ impl EventLoopState {
             #[cfg(feature = "host")]
             keep_fresh: KeepFresh::default(),
             key_lock: init.keys.key_lock,
+            #[cfg(all(unix, feature = "host"))]
+            keys_state: init.keys.keys_state,
             live_count: None,
             receive_memory: ReceiveMemory::default(),
             reassembly: ReassemblyStore::default(),
@@ -3521,6 +3528,13 @@ impl EventLoopState {
             return Some(run);
         }
         None
+    }
+
+    /// The run number of a newer run of our member that is active elsewhere, when one was shown: this run is
+    /// then superseded, and it must send nothing more.
+    #[must_use]
+    pub fn superseded_by(&self) -> Option<u64> {
+        (self.newest_own_run_seen > self.run).then_some(self.newest_own_run_seen)
     }
 
     /// Whether the run of the session `key`, which speaks as our own nickname, passes the gate. The pending proof counts: the

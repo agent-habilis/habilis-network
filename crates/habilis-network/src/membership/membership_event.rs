@@ -103,7 +103,8 @@ pub enum MembershipEvent {
 }
 
 /// Map one engine surfacing onto the consumer vocabulary. `None` for a surfacing
-/// there is no API for — `PingReport`, since nothing here starts a ping round.
+/// there is no API for — `PingReport`, since nothing here starts a ping round, and
+/// `Superseded`, since a node here has no state path, so no other node has its member key.
 ///
 /// No `_ =>` arm: `clippy::wildcard_enum_match_arm` is a workspace warn, so a
 /// new [`NodeEvent`] variant fails this build instead of vanishing.
@@ -170,7 +171,7 @@ fn classify(event: NodeEvent) -> Option<MembershipEvent> {
         }),
         NodeEvent::Info(text) => Some(MembershipEvent::Info { text }),
         NodeEvent::Error(text) => Some(MembershipEvent::Error { text }),
-        NodeEvent::PingReport { .. } => None,
+        NodeEvent::PingReport { .. } | NodeEvent::Superseded { .. } => None,
     }
 }
 

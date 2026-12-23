@@ -1100,11 +1100,11 @@ async fn roster_gate(
             end_displaced_sessions(verified, state, app, context).await;
         }
         if let Some(run) = state.newer_run_of_our_member(verified, context.author) {
-            let line = format!(
-                "Another, newer run of this member is active (run {run}): this node is superseded: stop it"
-            );
             tracing::warn!(target: "habilis_network::lifecycle", run, "a newer run of our member is active");
-            context.sink.emit(NodeEvent::Error(line));
+            context.sink.emit(NodeEvent::Superseded {
+                nickname: context.author.clone(),
+                run,
+            });
         }
         let observed = lifecycle::observe(verified, state, context);
         if observed.update.enters_roster() {
@@ -3576,6 +3576,21 @@ mod first_contact_tests {
         });
     }
 
+    /// A sink that keeps the run of each supersession event.
+    #[derive(Default)]
+    struct SupersededRuns(Mutex<Vec<u64>>);
+
+    impl NodeSink for SupersededRuns {
+        fn emit(&self, event: NodeEvent) {
+            if let NodeEvent::Superseded { run, .. } = event {
+                self.0
+                    .lock()
+                    .expect("the runs lock is not poisoned")
+                    .push(run);
+            }
+        }
+    }
+
     /// A newer run of our own member is admitted, and the newest run wins at the other nodes: this node is
     /// superseded and says so, once for each run number.
     #[test]
@@ -3586,9 +3601,9 @@ mod first_contact_tests {
                 "a newer run of our member is active",
             );
             let node = Node::spawn().await;
-            let lines = ErrorLines::default();
+            let runs = SupersededRuns::default();
             let context = HandlerCtx {
-                sink: &lines,
+                sink: &runs,
                 ..node.context()
             };
             let mut state = fresh_state();
@@ -3614,19 +3629,20 @@ mod first_contact_tests {
                 ingest(bytes, &mut state, &mut app, &context).await;
             }
 
-            let seen = lines
+            let seen = runs
                 .0
                 .lock()
-                .expect("the lines lock is not poisoned")
+                .expect("the runs lock is not poisoned")
                 .clone();
-            let superseded: Vec<&String> = seen
-                .iter()
-                .filter(|line| line.contains("newer run of this member"))
-                .collect();
             assert_eq!(
-                superseded.len(),
-                2,
-                "one line for the run 5 and one for the run 6, none for the second run 5 or the older run: {seen:?}"
+                seen,
+                vec![5, 6],
+                "one event for the run 5 and one for the run 6, none for the second run 5 or the older run"
+            );
+            assert_eq!(
+                state.superseded_by(),
+                Some(6),
+                "the node keeps the newest run that it saw"
             );
             node.endpoint.close().await;
         });
@@ -9550,6 +9566,50 @@ mod dedup_counter_tests {
         );
     }
 
+    /// A superseded run says goodbye for its own session. A peer can get that goodbye before or after the proof of
+    /// the newer run: in both orders the member stays, under the session of the newer run.
+    #[test]
+    fn the_goodbye_of_a_superseded_session_leaves_the_newer_run_of_its_member() {
+        for goodbye_first in [false, true] {
+            let member = Identity::generate();
+            let (old, new) = (Identity::generate(), Identity::generate());
+            let mesh = MeshId::from("test");
+            let mut initial = fresh_state();
+            initial.peers.insert(old.author_key());
+            initial.names.insert(old.author_key(), nick("alice"));
+            let first = member.prove(&old.author_key(), "alice", mesh.as_ref(), JsUint::from(1));
+            let held =
+                initial
+                    .proofs
+                    .accept(&old.author_key(), &nick("alice"), &mesh, first, |_| true);
+            assert!(held, "the proof of the old session is held");
+            let left = Message::new_left(&mesh, &nick("alice")).sign(&old);
+            let goodbye = left.serialize().expect("serialize").into_bytes();
+            let newer = joined_of(&new, &member, "alice", 2);
+            let frames = if goodbye_first {
+                vec![goodbye, newer]
+            } else {
+                vec![newer, goodbye]
+            };
+
+            let reader = reader_with(initial, frames);
+
+            assert!(
+                reader.peers.contains(&new.author_key()),
+                "goodbye first {goodbye_first}: the newer run is a peer"
+            );
+            assert_eq!(
+                reader.nickname_of(&new.author_key()),
+                Some(nick("alice")),
+                "goodbye first {goodbye_first}: the newer run holds the name"
+            );
+            assert!(
+                !reader.peers.contains(&old.author_key()),
+                "goodbye first {goodbye_first}: the old session is no peer"
+            );
+        }
+    }
+
     /// The nickname of this node is held by its member key. A session that claims it with no proof
     /// is no peer, and the session of the same member (its old run) is.
     #[test]
@@ -9580,9 +9640,7 @@ mod dedup_counter_tests {
 
     impl NodeSink for SupersededLines {
         fn emit(&self, event: NodeEvent) {
-            if let NodeEvent::Error(text) = event
-                && text.contains("newer run of this member")
-            {
+            if let NodeEvent::Superseded { .. } = event {
                 *self.0.lock().expect("the count lock is not poisoned") += 1;
             }
         }
