@@ -82,6 +82,12 @@ pub enum SetupError {
         /// How long the start waited for that daemon to end, when it waited for the whole bound.
         waited: Option<Duration>,
     },
+    /// A run that a newer run of its member replaced holds the path of this start. It is no member now, and the app
+    /// that it runs for still reads it: that app leaves, and then a start here takes the member back.
+    HolderReplaced {
+        /// The pid of the replaced run.
+        holder: u32,
+    },
     /// Another start or run held the locks folder of the runtime base for the whole wait of the start. Each holder
     /// holds it for a few file steps only, so a holder that keeps it is a stuck process.
     LocksFolderHeld {
@@ -98,6 +104,12 @@ impl SetupError {
     /// Wraps a cause no caller acts on, keeping its text and its chain.
     pub(crate) fn internal(error: anyhow::Error) -> Self {
         Self::Internal(error.into())
+    }
+
+    /// Whether this refusal is about a run that holds the path of the start.
+    #[cfg(all(unix, feature = "host"))]
+    pub(crate) fn names_a_holder(&self) -> bool {
+        matches!(self, Self::DaemonRuns { .. } | Self::KeyHeld { .. })
     }
 
     /// This refusal, from a start that first waited `waited` for an earlier daemon that did not end.
@@ -155,6 +167,10 @@ impl fmt::Display for SetupError {
                     key_file.display()
                 )
             }
+            Self::HolderReplaced { holder } => write!(
+                formatter,
+                "a newer session of this member replaced the daemon on this path (pid {holder}), which is no member now: leave the mesh there, then join again, which takes the member back, or use another --state-file"
+            ),
             Self::DaemonRuns {
                 mesh,
                 nickname,
@@ -207,6 +223,7 @@ impl Error for SetupError {
             | Self::MaxConnectionsBelowMinimum { .. }
             | Self::DaemonRuns { .. }
             | Self::KeyHeld { .. }
+            | Self::HolderReplaced { .. }
             | Self::LocksFolderHeld { .. } => return None,
         };
         inner.source()

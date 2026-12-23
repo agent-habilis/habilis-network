@@ -1339,6 +1339,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         {
             tracing::warn!(target: "habilis_network::lifecycle", %error, "the newer run could not be recorded");
         }
+        #[cfg(feature = "host")]
+        self.state.keep_fresh.say_replaced();
         // This run is no member now, so no reader may show it as one. Its app still finds it by the state file.
         #[cfg(feature = "host")]
         if let Some(newer) = self.state.superseded_by()

@@ -420,3 +420,101 @@ fn a_start_waits_for_a_superseded_run_whose_owner_is_gone() {
         assert!(waits, "the start did not wait for a run that ends");
     });
 }
+
+/// A start on the state file in `dir`, from the runtime base `base`.
+async fn start_on(mesh: &str, base: PathBuf, dir: &Path) -> Result<EventLoopConfig, SetupError> {
+    private_dir(&base);
+    let nickname = Nickname::try_new("member").expect("a nickname");
+    let (heard_tx, _heard) = mpsc::unbounded_channel();
+    let params: SetupParams = SetupParams::new(nickname, Listener(heard_tx))
+        .runtime_base(base)
+        .state_file(dir.join("member.json"));
+    setup_mesh(join_of(mesh), params).await
+}
+
+fn says_it_was_replaced(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("member.key.lock"))
+        .expect("the key lock file")
+        .contains(" replaced")
+}
+
+#[test]
+fn a_take_back_of_the_member_leaves_no_word_of_the_replaced_run_in_its_key_lock() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let pair = superseded_pair("replaced-word", None).await;
+        wait_until_no_member(&pair.old).await;
+        let replaced = says_it_was_replaced(&pair.old);
+        let current = says_it_was_replaced(&pair.new);
+        pair.old_run.leave().await.expect("the superseded run ends");
+        let (heard_tx, _heard) = mpsc::unbounded_channel();
+        let back = setup(join_of(&pair.mesh), pair.old.clone(), heard_tx)
+            .await
+            .expect("the path is free");
+        let back = spawn(back);
+        let after = says_it_was_replaced(&pair.old);
+        back.leave().await.expect("the run that took back ends");
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        assert!(replaced, "the lock of the replaced run does not say so");
+        assert!(
+            !current,
+            "the lock of the current run says that it was replaced"
+        );
+        assert!(
+            !after,
+            "the run that took the member back says that it was replaced"
+        );
+    });
+}
+
+#[test]
+fn a_start_on_the_path_of_a_replaced_run_is_told_that_it_was_replaced() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let pair = superseded_pair("replaced-holder", None).await;
+        wait_until_no_member(&pair.old).await;
+
+        // The same runtime base meets the daemon lock of the nickname, and another one meets the key lock only.
+        let mut beside_the_replaced_run = Vec::new();
+        for base in ["run", "elsewhere"] {
+            let refused = start_on(&pair.mesh, pair.old.join(base), &pair.old).await;
+            beside_the_replaced_run.push(
+                refused
+                    .map(drop)
+                    .expect_err("the replaced run holds the path"),
+            );
+        }
+        let beside_the_current_run = start_on(&pair.mesh, pair.new.join("run"), &pair.new)
+            .await
+            .map(drop)
+            .expect_err("the newer run holds the path");
+        pair.old_run.leave().await.expect("the superseded run ends");
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        for refused in beside_the_replaced_run {
+            assert!(
+                refused
+                    .to_string()
+                    .contains("a newer session of this member replaced"),
+                "the replaced holder: {refused}"
+            );
+            assert!(
+                matches!(refused, SetupError::HolderReplaced { holder } if holder == process::id()),
+                "the type of the refusal: {refused:?}"
+            );
+        }
+        assert!(
+            matches!(beside_the_current_run, SetupError::DaemonRuns { .. }),
+            "the current holder: {beside_the_current_run:?}"
+        );
+    });
+}

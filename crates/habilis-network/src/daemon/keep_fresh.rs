@@ -97,14 +97,22 @@ struct KeptKeyLock {
     streak: Streak,
     /// The process that the run lives for, which the lock names.
     owner: Option<Owner>,
+    /// A newer run of the member replaced the run, which the lock says.
+    replaced: bool,
 }
 
 impl KeptKeyLock {
-    fn write_owner(&self) {
+    /// Writes in the line of the lock what the run has to say of itself: each new lock file needs it again.
+    fn write_words(&self) {
         if let Some(owner) = self.owner
             && let Err(error) = setup::say_holder_owner(self.lock.file(), owner)
         {
             tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read the owner of this run");
+        }
+        if self.replaced
+            && let Err(error) = setup::say_holder_replaced(self.lock.file())
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read that this run was replaced");
         }
     }
 }
@@ -144,6 +152,7 @@ impl KeepFresh {
                 path: setup::key_lock_path(state),
                 streak: Streak::Clear,
                 owner: None,
+                replaced: false,
             }),
             key: HeldCopy::open(setup::key_path(state)),
             run: HeldCopy::open(setup::run_path(state)),
@@ -183,7 +192,19 @@ impl KeepFresh {
             .and_then(|member| member.key_lock.as_mut());
         if let Some(kept) = kept {
             kept.owner = Some(owner);
-            kept.write_owner();
+            kept.write_words();
+        }
+    }
+
+    /// Says in the key lock that a newer run of the member replaced this run.
+    pub(in crate::daemon) fn say_replaced(&mut self) {
+        let kept = self
+            .member
+            .as_mut()
+            .and_then(|member| member.key_lock.as_mut());
+        if let Some(kept) = kept {
+            kept.replaced = true;
+            kept.write_words();
         }
     }
 
@@ -390,7 +411,7 @@ impl MemberFiles {
                 // shared as the run shares the lock that it replaces
                 kept.lock = Arc::new(KeyLock::new(file));
                 kept.streak = Streak::Clear;
-                kept.write_owner();
+                kept.write_words();
                 true
             }
             Ok(LockTry::Held { .. }) => {

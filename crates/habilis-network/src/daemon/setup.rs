@@ -698,6 +698,9 @@ pub async fn setup_mesh(
         .map_err(SetupError::of_setup)?;
     #[cfg(not(all(unix, feature = "host")))]
     let waited: Option<Duration> = None;
+    // Read before the setup, which takes the kind and the params.
+    #[cfg(all(unix, feature = "host"))]
+    let path = StartPath::of(&kind, &params).map_err(SetupError::of_setup)?;
     let set_up = async move {
         #[cfg(feature = "host")]
         refuse_twin(&kind, params.runtime_base.as_deref(), &params.author).await?;
@@ -708,10 +711,17 @@ pub async fn setup_mesh(
             .await
             .map_err(SetupError::of_setup)
     };
-    set_up.await.map_err(|refusal| match waited {
-        Some(waited) => refusal.after_wait(waited),
-        None => refusal,
-    })
+    match set_up.await {
+        Ok(config) => Ok(config),
+        Err(refusal) => {
+            #[cfg(all(unix, feature = "host"))]
+            let refusal = path.name_replaced_holder(refusal).await;
+            Err(match waited {
+                Some(waited) => refusal.after_wait(waited),
+                None => refusal,
+            })
+        }
+    }
 }
 
 /// The log line of a start that waits for an earlier run of its member.
@@ -727,20 +737,10 @@ const EARLIER_RUN_CHECK: Duration = Duration::from_millis(100);
 /// step that meets a run that is still there refuses it.
 #[cfg(all(unix, feature = "host"))]
 async fn wait_for_earlier_run(kind: &SetupKind, params: &SetupParams) -> Result<Option<Duration>> {
-    let mesh = known_mesh_id(kind);
-    let state = early_keys_state_path(
-        kind,
-        params.state_file.as_deref(),
-        params.runtime_base.as_deref(),
-        params.keys_in_default_state,
-        &params.author,
-    )?;
-    let base = params.runtime_base.as_deref();
+    let path = StartPath::of(kind, params)?;
     let gone = async {
         let mut said = false;
-        while let Some(held) =
-            earlier_run_that_ends(base, mesh.as_ref(), &params.author, state.as_deref()).await
-        {
+        while let Some(held) = path.earlier_run_that_ends().await {
             if !said {
                 said = true;
                 tracing::warn!(target: "habilis_network::lifecycle", ?held, "{EARLIER_RUN_WAIT}");
@@ -754,43 +754,83 @@ async fn wait_for_earlier_run(kind: &SetupKind, params: &SetupParams) -> Result<
     Ok(stays.then_some(bound))
 }
 
-/// What an earlier run of the member holds, when that run ends (see [`holder_ends`]). Each other run stays, and the
-/// setup refuses a twin of it at once.
+/// What a start looks at to find the run that holds its path.
 #[cfg(all(unix, feature = "host"))]
-async fn earlier_run_that_ends(
-    base: Option<&Path>,
-    mesh: Option<&MeshId>,
-    author: &Nickname,
-    state: Option<&Path>,
-) -> Option<HeldByEarlierRun> {
-    use super::registry;
-    use crate::transport::ipc;
-    if let Some(state) = state
-        && held_by(&key_lock_path(state), key_holder).is_some()
-    {
-        return holder_ends(state).then_some(HeldByEarlierRun::StateFile);
-    }
-    let (base, mesh) = base.zip(mesh)?;
-    let record = held_by(&registry::daemon_lock_path(base, mesh, author), live_record);
-    if record.is_none() && !ipc::daemon_answers(base, mesh, author).await {
-        return None;
-    }
-    let of_holder = record.map(|record| record.state_file);
-    let state = of_holder.as_deref().or(state);
-    state
-        .is_some_and(holder_ends)
-        .then_some(HeldByEarlierRun::Nickname)
+struct StartPath {
+    base: Option<PathBuf>,
+    mesh: Option<MeshId>,
+    author: Nickname,
+    state: Option<PathBuf>,
 }
 
-/// Whether the run that the key lock of `state` names ends: it said so there, or the owner that the line names does
-/// not run. A run that says nothing stays, so a start beside it is refused at once. The lock can be free again when
-/// this reads it: a run lets go of the key lock and of the daemon lock one after the other.
 #[cfg(all(unix, feature = "host"))]
-fn holder_ends(state: &Path) -> bool {
+impl StartPath {
+    fn of(kind: &SetupKind, params: &SetupParams) -> Result<Self> {
+        let state = early_keys_state_path(
+            kind,
+            params.state_file.as_deref(),
+            params.runtime_base.as_deref(),
+            params.keys_in_default_state,
+            &params.author,
+        )?;
+        Ok(Self {
+            base: params.runtime_base.clone(),
+            mesh: known_mesh_id(kind),
+            author: params.author.clone(),
+            state,
+        })
+    }
+
+    /// What holds the path, with the line of the key lock of the holder: the key lock of the state path of the start,
+    /// or else of the state path that the daemon of its nickname names. The lock can be free again when this reads it:
+    /// a run lets go of the key lock and of the daemon lock one after the other.
+    async fn holder(&self) -> Option<(HeldByEarlierRun, Option<KeyLine>)> {
+        use super::registry;
+        use crate::transport::ipc;
+        let state = self.state.as_deref();
+        if let Some(state) = state
+            && held_by(&key_lock_path(state), key_holder).is_some()
+        {
+            return Some((HeldByEarlierRun::StateFile, line_of_state(state)));
+        }
+        let (base, mesh) = self.base.as_deref().zip(self.mesh.as_ref())?;
+        let lock = registry::daemon_lock_path(base, mesh, &self.author);
+        let record = held_by(&lock, live_record);
+        if record.is_none() && !ipc::daemon_answers(base, mesh, &self.author).await {
+            return None;
+        }
+        let of_holder = record.map(|record| record.state_file);
+        let state = of_holder.as_deref().or(state);
+        Some((HeldByEarlierRun::Nickname, state.and_then(line_of_state)))
+    }
+
+    /// What an earlier run of the member holds, when that run ends: it said so in its key lock, or the owner that the
+    /// line names does not run. Each other run stays, and the setup refuses a twin of it at once.
+    async fn earlier_run_that_ends(&self) -> Option<HeldByEarlierRun> {
+        let (held, line) = self.holder().await?;
+        line.is_some_and(|holder| holder.ends || holder.owner.is_some_and(Owner::lost))
+            .then_some(held)
+    }
+
+    /// `refusal`, or that a replaced run holds the path, when the refusal is about the holder and its line says so.
+    async fn name_replaced_holder(&self, refusal: SetupError) -> SetupError {
+        if !refusal.names_a_holder() {
+            return refusal;
+        }
+        let line = self.holder().await.and_then(|(_, line)| line);
+        match line.filter(|holder| holder.replaced) {
+            Some(holder) => SetupError::HolderReplaced { holder: holder.pid },
+            None => refusal,
+        }
+    }
+}
+
+/// The line of the key lock of `state`.
+#[cfg(all(unix, feature = "host"))]
+fn line_of_state(state: &Path) -> Option<KeyLine> {
     use super::registry;
-    let lock = registry::open_existing(&key_lock_path(state)).ok();
-    lock.and_then(|lock| key_line(&lock))
-        .is_some_and(|holder| holder.ends || holder.owner.is_some_and(Owner::lost))
+    let lock = registry::open_existing(&key_lock_path(state)).ok()?;
+    key_line(&lock)
 }
 
 /// The holder that the record of the lock file at `lock_path` names, while the lock is held.
@@ -1134,6 +1174,8 @@ struct KeyLine {
     start: u64,
     /// The process that the run lives for, see [`say_holder_owner`].
     owner: Option<Owner>,
+    /// A newer run of the member replaced the run, see [`say_holder_replaced`].
+    replaced: bool,
     /// The run said that it ends, see [`say_holder_ends`].
     ends: bool,
 }
@@ -1142,13 +1184,17 @@ struct KeyLine {
 #[cfg(all(unix, feature = "host"))]
 const HOLDER_OWNER: &str = "owner";
 
+/// The word of the line of a holder that a newer run of its member replaced.
+#[cfg(all(unix, feature = "host"))]
+const HOLDER_REPLACED: &str = "replaced";
+
 /// The word of the line of a holder that ends.
 #[cfg(all(unix, feature = "host"))]
 const HOLDER_ENDS: &str = "ends";
 
 #[cfg(all(unix, feature = "host"))]
 impl KeyLine {
-    /// The line `<pid> <start>[ owner <pid> <start>][ ends]`. An older release writes and reads the first 2 words
+    /// The line `<pid> <start>[ owner <pid> <start>][ replaced][ ends]`. An older release writes and reads the first 2 words
     /// only, so a word that this reader does not know says nothing.
     fn parse(text: &str) -> Option<Self> {
         let mut words = text.split_whitespace();
@@ -1158,6 +1204,7 @@ impl KeyLine {
             pid,
             start,
             owner: None,
+            replaced: false,
             ends: false,
         };
         while let Some(word) = words.next() {
@@ -1167,6 +1214,7 @@ impl KeyLine {
                     let owner_start: u64 = words.next()?.parse().ok()?;
                     line.owner = Some(Owner::recorded(owner_pid, owner_start));
                 }
+                HOLDER_REPLACED => line.replaced = true,
                 HOLDER_ENDS => line.ends = true,
                 _ => {}
             }
@@ -1179,17 +1227,23 @@ impl KeyLine {
             pid,
             start,
             owner,
+            replaced,
             ends,
         } = self;
         let owner = owner.map_or_else(String::new, |owner| {
             format!(" {HOLDER_OWNER} {} {}", owner.pid(), owner.start())
         });
+        let replaced = if replaced {
+            format!(" {HOLDER_REPLACED}")
+        } else {
+            String::new()
+        };
         let ends = if ends {
             format!(" {HOLDER_ENDS}")
         } else {
             String::new()
         };
-        format!("{pid} {start}{owner}{ends}\n")
+        format!("{pid} {start}{owner}{replaced}{ends}\n")
     }
 }
 
@@ -1205,6 +1259,7 @@ fn own_line() -> Option<KeyLine> {
             pid,
             start,
             owner: None,
+            replaced: false,
             ends: false,
         }),
         ProcessStart::Gone | ProcessStart::Unknown(_) => None,
@@ -1231,6 +1286,16 @@ fn say_of_holder(lock: &File, say: impl FnOnce(&mut KeyLine)) -> io::Result<()> 
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn say_holder_ends(lock: &File) -> io::Result<()> {
     say_of_holder(lock, |line| line.ends = true)
+}
+
+/// Say in the key lock `lock`, which this process holds, that a newer run of the member replaced its run, so that a
+/// start that meets the run does not tell its user to use it.
+///
+/// # Errors
+/// The line cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn say_holder_replaced(lock: &File) -> io::Result<()> {
+    say_of_holder(lock, |line| line.replaced = true)
 }
 
 /// Name in the key lock `lock`, which this process holds, the process that its run lives for, so that a start that
@@ -4796,6 +4861,39 @@ mod tests {
 
             let line = super::key_line(&earlier).expect("the line of this process");
             assert!(line.ends, "the line does not say that the run ends");
+            assert_eq!(
+                line.owner.map(super::Owner::pid),
+                Some(owner.0.id()),
+                "the line lost the owner"
+            );
+            let text = fs::read_to_string(super::key_lock_path(&state)).expect("the lock file");
+            let first: Vec<&str> = text.split_whitespace().take(2).collect();
+            assert_eq!(
+                first,
+                [process::id().to_string(), line.start.to_string()],
+                "an older release does not find the holder: {text:?}"
+            );
+        });
+    }
+
+    /// An older release reads the first 2 words of the line only, also of the line with each word.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_line_of_a_replaced_holder_keeps_each_word() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-replaced-line");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            super::say_holder_replaced(&earlier).expect("the line of the holder");
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+
+            let line = super::key_line(&earlier).expect("the line of this process");
+            assert!(
+                line.replaced && line.ends,
+                "a later word dropped an earlier one"
+            );
             assert_eq!(
                 line.owner.map(super::Owner::pid),
                 Some(owner.0.id()),
