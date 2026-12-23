@@ -746,9 +746,8 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
             // process.
             let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
             file.read_to_end(&mut bytes)?;
-            let seed: Option<Zeroizing<[u8; 32]>> = bytes
-                .get(..32)
-                .and_then(|seed| <[u8; 32]>::try_from(seed).ok())
+            let seed: Option<Zeroizing<[u8; 32]>> = KeyFile::parse(&bytes)
+                .and_then(|parsed| <[u8; 32]>::try_from(parsed.seed).ok())
                 .map(Zeroizing::new);
             if let Some(seed) = seed {
                 return Ok(identity::Identity::from_seed(&seed));
@@ -762,7 +761,7 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
         ),
     }
     let identity = identity::Identity::generate();
-    write_key_file(&key_path, identity.seed().as_slice(), 0)?;
+    write_key_file(&key_path, identity.seed().as_slice())?;
     Ok(identity)
 }
 
@@ -816,24 +815,19 @@ pub(crate) fn no_link_flags() -> i32 {
     i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0)
 }
 
-/// Write the member key file: the 32 bytes of the seed, then the start time of the process that owns
-/// the daemon (0 until the owner is known), as 8 bytes. The file is private to the user.
+/// Write the member key file ([`KeyFile`]) for `seed`. The file is private to the user.
 #[cfg(all(unix, feature = "host"))]
-fn write_key_file(key_path: &Path, seed: &[u8], owner_start: u64) -> Result<()> {
+fn write_key_file(key_path: &Path, seed: &[u8]) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    // The last run that the file names stays: the owner of the file changes, the count does not.
+    // The last run that the file names stays: a new key does not take the count back.
     let last_run = last_recorded_run_in(key_path);
     // No truncate at the open: a file that fails the checks is not touched, and one that passes is cut after.
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false).mode(0o600);
     let mut file = open_trusted_key_file(key_path, &mut options)?;
     file.set_len(0)?;
-    let contents = KeyFile {
-        seed,
-        owner_start,
-        last_run,
-    };
+    let contents = KeyFile { seed, last_run };
     file.write_all(&contents.encode())?;
     Ok(())
 }
@@ -892,7 +886,7 @@ fn read_run_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Keep `run` in the member key file too, at bytes 40 to 48 (after the seed and the owner start), as the second
+/// Keep `run` in the member key file too, at bytes 40 to 48 (see [`KeyFile`]), as the second
 /// record of the counter. A start that loses the counter file a second time, after the clock went back, reads it
 /// there. A key file that is too short to hold it is left as it is.
 #[cfg(all(unix, feature = "host"))]
@@ -1103,7 +1097,7 @@ pub(crate) fn key_lock_path(state: &Path) -> PathBuf {
     state.with_extension("key.lock")
 }
 
-/// The member key of the state file `state`: the seed, the start of the owner and the last run.
+/// The member key file of the state file `state`: the seed and the last run.
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn key_path(state: &Path) -> PathBuf {
     state.with_extension("key")
@@ -1487,7 +1481,7 @@ compile_error!(
 fn key_held_error(state: &Path, holder: Option<u32>) -> anyhow::Error {
     let holder_pid: String = holder.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
     anyhow::anyhow!(
-        "another daemon still runs on this state file and holds the member key {} (pid {}): wait for it to exit and retry, or use another nickname or --state-file",
+        "another daemon still runs on this state file and holds the member key {} (pid {}): wait for it to exit and retry, or use another --state-file",
         key_path(state).display(),
         holder_pid
     )
@@ -1668,80 +1662,6 @@ fn member_key(state: Option<&Path>) -> Result<Option<sync::Arc<identity::Identit
 // the key is shared with the loop and its handlers, which hold clones
 fn member_key(_state: Option<&Path>) -> Result<Option<sync::Arc<identity::Identity>>> {
     Ok(None)
-}
-
-/// [`bind_to_owner`] for the keys of a start, under the path that they came from. The explicit state
-/// file is not that path: a start with no state file of its own keeps its pair under the default
-/// path of the mesh, and a caller that read the explicit file alone would bind nothing.
-#[cfg(feature = "host")]
-pub(crate) fn bind_keys_to_owner(keys: RunKeys, owner_start: Option<u64>) -> RunKeys {
-    let state = keys.keys_state.clone();
-    bind_to_owner(keys, state.as_deref(), owner_start)
-}
-
-/// Bind the member key and the run counter to the process that owns the daemon. The pair is kept in
-/// files so that a restart of the same agent keeps its identity, and the files are named for the pid
-/// of the agent. After a crash a later agent can get the same pid, and it must not take the identity
-/// of the one that crashed. The key file holds the start time of the owner, which differs for two
-/// processes of one pid: they start in different seconds, unless the pid wrapped within one second of
-/// the first. A pair made by this very start is stamped. A pair of another owner, with no stamp, or
-/// with no start time to check against, is not reused: a new member, at run 1.
-#[cfg(all(unix, feature = "host"))]
-pub(crate) fn bind_to_owner(
-    keys: RunKeys,
-    state: Option<&Path>,
-    owner_start: Option<u64>,
-) -> RunKeys {
-    use std::fs;
-    let (Some(state), Some(member)) = (state, keys.member.as_ref()) else {
-        return keys;
-    };
-    let key_path = key_path(state);
-    // The read takes the seed as well as the owner start, so the buffer wipes itself.
-    let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(fs::read(&key_path).unwrap_or_default());
-    let held = KeyFile::parse(&bytes).map(|file| file.owner_start);
-    match (owner_start, held) {
-        (Some(start), Some(held)) if held == start => keys,
-        (Some(start), _) if keys.member_new => {
-            if let Err(error) = write_key_file(&key_path, member.seed().as_slice(), start) {
-                tracing::warn!(target: "habilis_network::lifecycle", %error, "the owner of the member key could not be kept");
-            }
-            keys
-        }
-        (None, _) if keys.member_new => keys,
-        _ => replace_member(keys, state, owner_start.unwrap_or(0)),
-    }
-}
-
-/// A target with no files has no pair of files to bind to an owner.
-#[cfg(all(not(all(unix, feature = "host")), feature = "host"))]
-pub(crate) fn bind_to_owner(
-    keys: RunKeys,
-    _state: Option<&Path>,
-    _owner_start: Option<u64>,
-) -> RunKeys {
-    keys
-}
-
-/// A new member key and run 1, kept in the files, for a pair that another owner left behind.
-#[cfg(all(unix, feature = "host"))]
-fn replace_member(keys: RunKeys, state: &Path, owner_start: u64) -> RunKeys {
-    let member = identity::Identity::generate();
-    let key_path = key_path(state);
-    let seed = member.seed();
-    let key_written = write_key_file(&key_path, seed.as_slice(), owner_start);
-    let written = key_written.and_then(|()| write_run(state, 1));
-    if let Err(error) = written {
-        tracing::warn!(target: "habilis_network::lifecycle", %error, "the new member key could not be kept");
-    }
-    tracing::warn!(target: "habilis_network::lifecycle", "the member key and the run counter are from another owner, so a new member key replaces them and the run starts at 1");
-    RunKeys {
-        // shared with the loop and its handlers, which hold clones
-        member: Some(sync::Arc::new(member)),
-        run: 1,
-        member_new: true,
-        ..keys
-    }
 }
 
 /// The state path that the member key and the run counter live under: the state file when there is one, and
@@ -1925,7 +1845,6 @@ fn run_keys_holding(
         session: sync::Arc::new(identity::Identity::generate()),
         member: member_key(state)?,
         run: next_run(state, member_known, cancel)?,
-        member_new: !member_known,
     })
 }
 
@@ -3303,7 +3222,7 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("a private mode");
         symlink(&target, &key).expect("a link in place of the key file");
 
-        let written = super::write_key_file(&key, &[1u8; 32], 5);
+        let written = super::write_key_file(&key, &[1u8; 32]);
         super::record_last_run(&key.with_extension("json"), 9);
 
         assert!(
@@ -3319,7 +3238,7 @@ mod tests {
         fs::remove_file(&key).expect("remove the link");
         fs::write(&key, b"old").expect("a wide file");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("a loose mode");
-        let over_wide = super::write_key_file(&key, &[2u8; 32], 5);
+        let over_wide = super::write_key_file(&key, &[2u8; 32]);
         assert!(
             over_wide.is_err(),
             "a key file that others can read was written over"
@@ -3418,52 +3337,6 @@ mod tests {
     fn start_again(state: &Path) -> anyhow::Result<RunKeys> {
         let key_lock = super::hold_member_key(Some(state))?;
         super::run_keys_holding(Some(state), key_lock, &super::NEVER_CANCELLED)
-    }
-
-    /// The owner binding reads the path that the keys came from. A start with no state file of its
-    /// own keeps its pair under the default path of the mesh, and the explicit state file is `None`
-    /// there: a binding that read that field alone stamped nothing, and a later owner of the same
-    /// pid kept the key and the run of this one.
-    #[cfg(all(unix, feature = "host"))]
-    #[test]
-    fn the_owner_binding_reads_the_path_that_the_keys_came_from() {
-        let dir = TempDir::new("habilis-owner-default-path");
-        // The path of the keys of a start that named no state file: the default path of its mesh.
-        let state = dir.path().join("in-the-default-folder.state.json");
-        let start = 1_700_000_123;
-        let keys = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the keys");
-        assert!(keys.member_new, "the premise: this start made the pair");
-
-        // What the caller of this binding passed before: the explicit state file, which such a
-        // start does not have.
-        let unbound = super::bind_to_owner(keys.clone(), None, Some(start));
-        assert_eq!(
-            owner_in_key_file(&state),
-            Some(0),
-            "a binding without the path of the keys stamps no owner"
-        );
-        assert!(
-            unbound.member.is_some(),
-            "and it keeps the member key as it was"
-        );
-
-        let bound = super::bind_keys_to_owner(keys, Some(start));
-
-        assert_eq!(
-            owner_in_key_file(&state),
-            Some(start),
-            "the binding that reads the path of the keys stamps the owner of this start"
-        );
-        assert!(bound.member.is_some(), "the member key stays");
-    }
-
-    /// The start time of the owner that the key file of `state` names.
-    #[cfg(all(unix, feature = "host"))]
-    fn owner_in_key_file(state: &Path) -> Option<u64> {
-        let bytes = fs::read(state.with_extension("key")).ok()?;
-        let tail = bytes.get(32..40)?;
-        let eight = <[u8; 8]>::try_from(tail).ok()?;
-        Some(u64::from_le_bytes(eight))
     }
 
     /// Each start records its run in the key file, beside the counter file.
@@ -3780,82 +3653,28 @@ mod tests {
         assert_eq!(first.run, 1, "a new member starts at run 1");
     }
 
-    /// The pair of files (the member key and the run counter) is bound to the start time of the process
-    /// that owns the daemon. A restart of the same owner keeps it. Another process that got the same
-    /// pid has another start time, and starts as a new member, at run 1.
-    #[cfg(all(unix, feature = "host"))]
+    /// An agent is updated while its key file is on disk: the file of a release up to 0.9.5 holds the start time of an
+    /// owner process between the seed and the last run, and the start after the update is the same member.
     #[cfg(all(unix, feature = "host"))]
     #[test]
-    fn a_pair_of_files_from_another_owner_is_not_reused() {
-        let guard = ::habilis_network_test_tracing::init();
-        guard.expect_warn("habilis_network::lifecycle", "from another owner");
-        ::habilis_network_test_tracing::run(guard, async {
-            let dir = TempDir::new("habilis-owner");
-            let state = dir.path().join("session.json");
-            let first = ended(super::bind_to_owner(
-                super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"),
-                Some(&state),
-                Some(100),
-            ));
-            let restart = ended(super::bind_to_owner(
-                start_again(&state).expect("restart"),
-                Some(&state),
-                Some(100),
-            ));
-            assert_eq!(
-                member_of(&first),
-                member_of(&restart),
-                "the same owner keeps the member key"
-            );
-            assert_eq!(restart.run, 2, "and the run counter goes on");
+    fn a_key_file_with_an_owner_time_gives_the_same_member() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-old-key-file");
+        let state = dir.path().join("session.json");
+        let made =
+            ended(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"));
+        let mut old_layout = fs::read(state.with_extension("key")).expect("the key file");
+        old_layout[32..40].copy_from_slice(&1_700_000_123_u64.to_le_bytes());
+        fs::write(state.with_extension("key"), &old_layout).expect("the old layout");
 
-            let reused_pid = ended(super::bind_to_owner(
-                start_again(&state).expect("a start of another process"),
-                Some(&state),
-                Some(200),
-            ));
+        let next = ended(start_again(&state).expect("the start after the update"));
 
-            assert_ne!(
-                member_of(&first),
-                member_of(&reused_pid),
-                "another owner start time is a new member"
-            );
-            assert_eq!(reused_pid.run, 1, "and its run counter starts again");
-            let next = start_again(&state).expect("the start after");
-            assert_eq!(
-                member_of(&reused_pid),
-                member_of(&next),
-                "the new member key is kept, for the restarts of the new owner"
-            );
-        });
-    }
-
-    /// An owner whose start time cannot be read gets no reuse of an old pair: the safe side. A pair
-    /// that this start made is kept.
-    #[cfg(all(unix, feature = "host"))]
-    #[cfg(all(unix, feature = "host"))]
-    #[test]
-    fn with_no_start_time_an_old_pair_is_not_reused_and_a_new_one_is_kept() {
-        let guard = ::habilis_network_test_tracing::init();
-        guard.expect_warn("habilis_network::lifecycle", "from another owner");
-        ::habilis_network_test_tracing::run(guard, async {
-            let dir = TempDir::new("habilis-owner-none");
-            let state = dir.path().join("session.json");
-            let made = ended(super::bind_to_owner(
-                super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"),
-                Some(&state),
-                None,
-            ));
-            let old = start_again(&state).expect("a start with the pair of the first");
-            let checked = super::bind_to_owner(old.clone(), Some(&state), None);
-
-            assert_eq!(made.run, 1, "a pair made by this start is kept");
-            assert_ne!(
-                member_of(&old),
-                member_of(&checked),
-                "an old pair is not reused with no start time to check"
-            );
-        });
+        assert_eq!(
+            member_of(&made),
+            member_of(&next),
+            "an old key file is another member"
+        );
+        assert_eq!((made.run, next.run), (1, 2), "and the run goes on");
     }
 
     /// The member key survives a restart and the session key does not: the session key signs the
@@ -3906,10 +3725,12 @@ mod tests {
         let text = format!("{error:#}");
         let key_file = state.with_extension("key").display().to_string();
         assert!(
-            text.contains(&key_file)
-                && text.contains("another nickname")
-                && text.contains("--state-file"),
+            text.contains(&key_file) && text.contains("use another --state-file"),
             "the error names the key file and the way out: {text}"
+        );
+        assert!(
+            !text.contains("another nickname"),
+            "a named state file is the same file under another nickname: {text}"
         );
         drop(first);
     }
@@ -4374,18 +4195,13 @@ mod tests {
         }
     }
 
-    /// The owner of the daemon, set through `set_owner_pid`, binds the pair of files: the same owner
-    /// restarts with its member key and the run goes on, and another process with another start time
-    /// that names the same state file starts as a new member at run 1.
+    /// The member of a state file does not depend on the process that owns the daemon: an agent that restarts
+    /// is a new owner, and its peers must see the same member, 1 run later.
     #[cfg(all(unix, feature = "host"))]
     #[cfg(all(unix, feature = "host"))]
     #[test]
-    fn set_owner_pid_binds_the_member_key_to_its_owner() {
+    fn a_new_owner_of_a_state_file_is_the_same_member_and_a_later_run() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "habilis_network::lifecycle",
-                "from another owner",
-            );
             let dir = TempDir::new("habilis-owner-wiring");
             let state = dir.path().join("session.json");
             let (first_owner, second_owner) = (Sleeper::spawn(), Sleeper::spawn());
@@ -4416,21 +4232,14 @@ mod tests {
             };
 
             let first = start(first_owner.0.id()).await;
-            let restart = start(first_owner.0.id()).await;
-            let reused_pid = start(second_owner.0.id()).await;
+            let next = start(second_owner.0.id()).await;
 
             assert_eq!(
                 member_key(&first),
-                member_key(&restart),
-                "the same owner keeps the member key"
+                member_key(&next),
+                "a new owner of the state file is another member"
             );
-            assert_eq!((first.run, restart.run), (1, 2), "and the run goes on");
-            assert_ne!(
-                member_key(&first),
-                member_key(&reused_pid),
-                "another owner that names the same state file is a new member"
-            );
-            assert_eq!(reused_pid.run, 1, "at run 1");
+            assert_eq!((first.run, next.run), (1, 2), "and the run goes on");
         });
     }
 

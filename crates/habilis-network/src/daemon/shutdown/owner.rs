@@ -30,11 +30,6 @@ impl Owner {
         self.pid
     }
 
-    /// The start time that the run recorded for its owner.
-    pub(crate) fn start(self) -> u64 {
-        self.start
-    }
-
     pub(super) fn lost(self) -> bool {
         self.lost_given(&process::start_of(self.pid))
     }

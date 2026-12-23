@@ -1703,7 +1703,7 @@ mod tests {
         let key = state.with_extension("key");
         let run = state.with_extension("run");
         let key_lock = state.with_extension("key.lock");
-        // The seed and the owner start, then the last run, as a start writes them.
+        // The seed and the 8 unused bytes, then the last run, as a start writes them.
         let mut seed: Vec<u8> = (0u8..40).collect();
         seed.extend_from_slice(&7u64.to_le_bytes());
         private_file(&key, &seed);

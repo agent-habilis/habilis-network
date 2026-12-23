@@ -23,24 +23,16 @@ pub(crate) struct RunKeys {
     pub(crate) member: Option<Arc<Identity>>,
     /// The run number of this start, which the proof of the session names.
     pub(crate) run: u64,
-    /// The member key and the run counter were made by this start, not read from files of an
-    /// earlier one.
-    #[cfg_attr(
-        not(all(unix, feature = "host")),
-        expect(dead_code, reason = "only the binding of a host to its owner reads it")
-    )]
-    pub(crate) member_new: bool,
     /// The lock on `<state>.key.lock`, held for as long as this start lives, so that no second live
     /// start reads the same member key. The lock is an OS lock on the descriptor: it goes when the
     /// process ends, so a crash frees the key. `None` where there is no member key to keep.
     // shared with every clone of the keys: the lock goes when the last one drops
     pub(crate) key_lock: Option<Arc<KeyLock>>,
     /// The state path that the member key and the run counter live under, as the setup resolved it:
-    /// the explicit state file, or the default path of the mesh. A caller that binds the pair to an
-    /// owner reads it, because the explicit state file alone names no pair under the default path.
+    /// the explicit state file, or the default path of the mesh. The run keeps those files fresh.
     #[cfg_attr(
         not(all(unix, feature = "host")),
-        expect(dead_code, reason = "only the binding of a host to its owner reads it")
+        expect(dead_code, reason = "only a host keeps files")
     )]
     pub(crate) keys_state: Option<PathBuf>,
 }

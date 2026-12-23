@@ -10,3 +10,4 @@ newest last: the date, the file, the reason.
 2026-12-18 crates/habilis-network-protocol/wire-vectors/digest-v1-page-last-of-two.json: the same: the last row is at version 2^53 - 1, so the page hash changes.
 2026-12-18 crates/habilis-network-protocol/wire-vectors/digest-v1-page-hash.hex: the same: the third row is at version 2^53 - 1, so the hash of the rows changes.
 2026-12-18 crates/habilis-network/wire-vectors/daemon-record-escaped-path.json: the start of the process is 2^53 - 1 (js_int::MAX_SAFE_INTEGER), not u64::MAX: a JSON integer above the bound is not a plain JavaScript number, and the registry record refuses to write or read one.
+2026-12-24 crates/habilis-network/wire-vectors/key-file-new.hex: the 8 bytes after the seed held the start time of the owner process. They are written as 0 and not read now, because the lock on the key lock file says who holds the key. A release up to 0.9.5 still reads the same seed and last run from such a file.

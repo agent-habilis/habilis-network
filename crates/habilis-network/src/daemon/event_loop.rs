@@ -495,9 +495,9 @@ async fn release_setup_probes(rendezvous: &mut RendezvousConfig) {
     super::cohost_arm::wait_for_prober_closes(mem::take(&mut rendezvous.prober_closes)).await;
 }
 
-/// Whether the member key and the run counter stay at a clean end. A state file that the caller named, or an
-/// owner of the run, is what ties a kept member key to one node: the default path of a run with neither is
-/// not named by anyone, and the key leaves with the run.
+/// Whether the member key and the run counter stay at a clean end, so that the next start on the same path is
+/// the same member. A state file that the caller named, or a session that owns the run, says that the node comes
+/// back. A run with neither leaves no identity behind.
 #[cfg(feature = "host")]
 fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
     explicit_state_file || has_owner

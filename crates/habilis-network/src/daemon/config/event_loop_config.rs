@@ -255,10 +255,6 @@ impl EventLoopConfig {
     pub fn set_owner_pid(mut self, pid: u32) -> Result<Self, OwnerPidError> {
         let owner = Owner::try_new(pid)?;
         self.runtime.owner = Some(owner);
-        // The pair of files that holds the identity of this member belongs to this owner, and to no
-        // later process that gets the same pid.
-        let keys = self.mesh.keys.clone();
-        self.mesh.keys = super::super::setup::bind_keys_to_owner(keys, Some(owner.start()));
         Ok(self)
     }
 
