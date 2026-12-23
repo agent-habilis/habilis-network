@@ -59,7 +59,7 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
             "a session is asked for exactly when the pair needs the lane"
         );
         assert!(
-            needs_webrtc || known == Some(DirectState::Pending),
+            needs_webrtc || matches!(known, Some(DirectState::Pending(_))),
             "a pair that waits has a session coming or a probe in flight: Pending names its owner"
         );
         assert!(
@@ -70,7 +70,7 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
     if plan == DirectPlan::Probe {
         assert!(
             !needs_webrtc
-                && known != Some(DirectState::Pending)
+                && !matches!(known, Some(DirectState::Pending(_)))
                 && known != Some(DirectState::Direct)
                 && has_room,
             "a probe runs only for an unknown or relay-only IP pair with a place"

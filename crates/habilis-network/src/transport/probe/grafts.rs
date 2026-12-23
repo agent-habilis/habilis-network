@@ -1,7 +1,7 @@
 //! Grafting a peer once its direct path is proven.
 
 use super::candidacy::Pass;
-use super::direct_outcome::DirectOutcome;
+use super::direct_outcome::{DirectOutcome, PathNews};
 use super::graft_request::{GraftRequest, GraftTarget};
 use super::{graft_request, lanes, regraft};
 
@@ -33,8 +33,7 @@ pub(crate) enum DirectPlan {
     GraftOnRelay,
     /// The path is proven (a probe said so, or a session is attached): record it `Direct` and graft.
     GraftProven,
-    /// Wait for the proof: record `Pending` for a peer with no record, and ask for a session when the pair
-    /// needs the lane.
+    /// Wait for the proof, and ask for a session when the pair needs the lane.
     Wait { want_session: bool },
     /// The pair needs the lane and the node has no `WebRTC` handle: nothing can move it, so it keeps no record.
     NoLane,
@@ -91,7 +90,7 @@ pub(crate) fn direct_plan(facts: PeerFacts, room: impl FnOnce() -> bool) -> Dire
     if needs_webrtc && session == LaneSession::NoHandle {
         return DirectPlan::NoLane;
     }
-    if needs_webrtc || known == Some(DirectState::Pending) {
+    if needs_webrtc || matches!(known, Some(DirectState::Pending(_))) {
         return DirectPlan::Wait {
             want_session: needs_webrtc,
         };
@@ -139,9 +138,10 @@ pub(crate) fn ensure_direct(
         DirectPlan::Wait { want_session } => {
             // A browser peer proves itself through `negotiate_session`; an IP peer's probe is already
             // running. A graft is the one proactive reason for a session (the exception of plan D4 for
-            // gossip links), as a held frame is: a cold pair that nobody sends to would stay `Pending`
-            // for ever, and no member would link to another.
-            state.direct.entry(peer).or_insert(DirectState::Pending);
+            // gossip links), as a held frame is: a cold pair that nobody sends to would stay without a
+            // session for ever, and no member would link to another. The pair gets no `Pending` mark: a
+            // round that fails sends no verdict, so nothing would end it, and it would hide the member
+            // from the passes that offer again.
             if want_session {
                 state.want_lane_session(peer, Instant::now());
                 webrtc::negotiate_session::negotiate_session(
@@ -173,7 +173,7 @@ pub(crate) fn ensure_direct(
         }
         DirectPlan::Probe => {}
     }
-    state.direct.insert(peer, DirectState::Pending);
+    let probe = state.start_probe(peer);
     let pool = state.unicast_pool.clone();
     let tx = state.direct_proven.clone();
     task::spawn(async move {
@@ -189,34 +189,32 @@ pub(crate) fn ensure_direct(
         pool.probe_done(peer).await;
         let _ = tx.send(DirectOutcome {
             peer,
-            direct,
-            answered: false,
+            news: PathNews::ProbeEnded { probe, direct },
         });
     });
     false
 }
 
-/// Apply a probe's verdict: a proven peer is grafted, an unproven one is
-/// recorded `RelayOnly` for the alive tick to retry, unless it proved itself
-/// another way while the probe ran.
+/// Apply news of a direct path: a proven peer is grafted, and a peer whose probe saw no direct path is
+/// recorded `RelayOnly` for the alive tick to retry.
 pub(crate) async fn on_outcome(
     outcome: DirectOutcome,
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
+    let DirectOutcome { peer, news } = outcome;
     if !outcome.applies(state, Instant::now()) {
+        tracing::debug!(target: transport::LOG_TARGET, %peer, ?news, "path news ignored");
         return;
     }
-    let DirectOutcome { peer, direct, .. } = outcome;
-    if direct {
-        // The probe is new information: a refusal of the peer before it no longer holds.
-        state.note_path_proven(peer);
-        graft_proven(state, context, peer).await;
-    } else if state.demote_unproven(peer) {
+    if let PathNews::ProbeEnded { direct: false, .. } = news {
+        state.direct.insert(peer, DirectState::RelayOnly);
         tracing::info!(target: transport::LOG_TARGET, %peer, "no direct path within the probe deadline; peer stays relay-only");
-    } else {
-        tracing::debug!(target: transport::LOG_TARGET, %peer, "late probe verdict ignored; the peer is no longer pending");
+        return;
     }
+    // The news is new information: a refusal of the peer before it no longer holds.
+    state.note_path_proven(peer);
+    graft_proven(state, context, peer).await;
 }
 
 /// Ask gossip for the link to `peer`, in the way [`graft_request()`] says.
@@ -306,7 +304,7 @@ pub(crate) async fn retry_direct(
         return;
     }
     // The lane offers are paced: a browser pays an ICE gathering budget per round. The members
-    // left out are not touched, so that no `Pending` mark hides them from the next pass.
+    // left out are not touched: the next pass picks them.
     if state.linked_endpoints.is_empty() {
         tracing::debug!(
             target: transport::LOG_TARGET,

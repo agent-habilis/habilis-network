@@ -71,7 +71,7 @@ use backend_web::{build_answer, build_offer};
 // *share's* signal ALPN, not this one.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use crate::daemon::state::RendezvousFlag;
+    use crate::daemon::state::{DirectState, ProbeId, RendezvousFlag};
     use crate::transport::webrtc::session_policy::Role;
     use std::time::Duration;
     #[cfg(feature = "iroh-test-utils")]
@@ -1672,8 +1672,6 @@ mod tests {
     /// `RelayOnly`, a session is the way out, so the pair is no longer held back.
     #[test]
     fn a_pair_whose_probe_failed_on_a_lookup_only_relay_is_offered_a_session() {
-        use crate::daemon::state::DirectState;
-
         let _guard = ::habilis_network_test_tracing::init();
         let peer = testing::endpoint_id(7);
         let ip_pair = EndpointAddr::new(peer).with_ip_addr("127.0.0.1:4000".parse().expect("addr"));
@@ -1683,7 +1681,7 @@ mod tests {
 
         for (known, held) in [
             (None, true),
-            (Some(DirectState::Pending), true),
+            (Some(DirectState::Pending(ProbeId::default())), true),
             (Some(DirectState::Direct), true),
             (Some(DirectState::RelayOnly), false),
         ] {
@@ -1717,8 +1715,6 @@ mod tests {
     /// that is held for the peer still passes, because a send dials at once.
     #[test]
     fn a_peer_that_evicted_us_is_not_offered_a_session_unless_a_frame_is_held() {
-        use crate::daemon::state::DirectState;
-
         let _guard = ::habilis_network_test_tracing::init();
         let peer = testing::endpoint_id(7);
         let pair = EndpointAddr::new(peer).with_ip_addr("127.0.0.1:4000".parse().expect("addr"));
@@ -1965,7 +1961,6 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                use crate::daemon::state::DirectState;
                 use crate::protocol::MeshId;
                 use crate::protocol::identity::Identity;
                 use crate::transport::probe::PathKind;
@@ -2186,7 +2181,7 @@ mod tests {
 
     /// **A graft that this node asks for opens the session of a lane peer.** In a mesh where every
     /// pair needs the lane and nothing is sent, no frame is held. The graft of a member is the
-    /// reason for its session: without it the pair stays `Pending` for ever and no member links
+    /// reason for its session: without it the pair waits for ever and no member links
     /// to another member.
     #[test]
     fn a_graft_of_a_cold_lane_peer_opens_its_session() {
@@ -2381,7 +2376,6 @@ mod tests {
     /// that a multihop route carries and has proved. The `script` runs, and the outcome is read.
     /// A multihop route has no lane of its own, so the lane opens for the pair on purpose.
     async fn scene(cap: usize, candidates: usize, script: Script) -> Outcome {
-        use crate::daemon::state::DirectState;
         use crate::protocol::MeshId;
         use crate::protocol::identity::Identity;
 
@@ -2674,15 +2668,16 @@ mod tests {
     }
 
     /// The offers of one node to one peer that never offers, as the event loop makes them for `window`:
-    /// a pass now, and one more each time the table wakes the loop. `refuse` prepares the table of the
-    /// peer, and what it returns is held to the end. Returns how often the loop was woken, which is at
+    /// a pass now, and one more each time the table wakes the loop. The node reads `verdict` of the peer
+    /// before the first pass. `refuse` prepares the table of the peer, and what it returns is held to
+    /// the end. Returns how often the loop was woken, which is at
     /// least the count of the rounds that ended, and whether a session attached.
     async fn offers_within<Held>(
         window: Duration,
+        verdict: Option<DirectState>,
         peer_admission: SignalAdmission,
         refuse: impl FnOnce(&SignalAdmission, &WebRtcHandle, EndpointId) -> Held,
     ) -> (usize, bool) {
-        use crate::daemon::state::DirectState;
         use crate::protocol::MeshId;
         use crate::protocol::identity::Identity;
 
@@ -2729,8 +2724,9 @@ mod tests {
             .peer_endpoints
             .insert(testing::nick("bob"), advertised);
 
-        // The pair lost its direct path: the state in which the offers looped.
-        state.direct.insert(server.id(), DirectState::RelayOnly);
+        state
+            .direct
+            .extend(verdict.map(|verdict| (server.id(), verdict)));
 
         let round_ended = state.webrtc_admission.slot_freed();
         let mut wakes = 0;
@@ -2765,6 +2761,8 @@ mod tests {
             async {
                 let (rounds, attached) = Box::pin(offers_within(
                     Duration::from_secs(1),
+                    // The pair lost its direct path: the state in which the offers looped.
+                    Some(DirectState::RelayOnly),
                     SignalAdmission::new(8),
                     |admission, _hub, offerer| {
                         admission.note_refused(offerer);
@@ -2787,6 +2785,7 @@ mod tests {
             async {
                 let (rounds, attached) = Box::pin(offers_within(
                     Duration::from_secs(1),
+                    Some(DirectState::RelayOnly),
                     SignalAdmission::new(8),
                     |admission, _hub, offerer| {
                         admission.note_round_failed(offerer);
@@ -2810,6 +2809,8 @@ mod tests {
             async {
                 let (at_cap, attached_at_cap) = Box::pin(offers_within(
                     Duration::from_secs(1),
+                    // The pair lost its direct path: the state in which the offers looped.
+                    Some(DirectState::RelayOnly),
                     SignalAdmission::new_route_table(1),
                     |admission, hub, _offerer| {
                         admission
@@ -2821,6 +2822,8 @@ mod tests {
                 assert!(!attached_at_cap, "the peer is at its cap");
                 let (in_flight, attached_in_flight) = Box::pin(offers_within(
                     Duration::from_secs(1),
+                    // The pair lost its direct path: the state in which the offers looped.
+                    Some(DirectState::RelayOnly),
                     SignalAdmission::new(8),
                     |admission, hub, offerer| {
                         admission
@@ -2842,32 +2845,38 @@ mod tests {
     }
 
     /// A peer that never offers, as a browser does not to a native, gets a session soon after it stops
-    /// refusing: the next offer does not wait for the alive tick.
+    /// refusing: the next offer does not wait for the alive tick, whatever the node read of the pair before.
     #[test]
     fn a_round_that_failed_is_offered_again_before_the_alive_tick() {
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let (wakes, attached) = Box::pin(offers_within(
-                    Duration::from_secs(5),
-                    SignalAdmission::new(8),
-                    |admission, hub, offerer| {
-                        let open_round = admission
-                            .try_admit(offerer, hub)
-                            .expect("a round of the pair");
-                        tokio::spawn(async move {
-                            time::sleep(Duration::from_millis(300)).await;
-                            drop(open_round);
-                        })
-                    },
-                ))
-                .await;
-                assert!(
-                    attached,
-                    "the peer refused for 300 ms only; wakes in 5 s: {wakes}"
-                );
-                assert!(wakes <= 6, "at most one offer each second; wakes: {wakes}");
+                for verdict in [Some(DirectState::RelayOnly), None] {
+                    let (wakes, attached) = Box::pin(offers_within(
+                        Duration::from_secs(5),
+                        verdict,
+                        SignalAdmission::new(8),
+                        |admission, hub, offerer| {
+                            let open_round = admission
+                                .try_admit(offerer, hub)
+                                .expect("a round of the pair");
+                            tokio::spawn(async move {
+                                time::sleep(Duration::from_millis(300)).await;
+                                drop(open_round);
+                            })
+                        },
+                    ))
+                    .await;
+                    assert!(
+                        attached,
+                        "{verdict:?}: the peer refused for 300 ms only; wakes in 5 s: {wakes}"
+                    );
+                    assert!(
+                        wakes <= 6,
+                        "{verdict:?}: at most one offer each second; wakes: {wakes}"
+                    );
+                }
             },
         );
     }
@@ -2881,7 +2890,6 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                use crate::daemon::state::DirectState;
                 use crate::protocol::MeshId;
                 use crate::protocol::identity::Identity;
                 use crate::transport::probe::PathKind;
@@ -2985,7 +2993,6 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                use crate::daemon::state::DirectState;
                 use crate::protocol::MeshId;
                 use crate::protocol::identity::Identity;
                 use crate::transport::probe::PathKind;
@@ -3082,7 +3089,7 @@ mod tests {
     }
 
     /// **A pass paces the lane offers.** Six lane members, none linked: the pass offers a session
-    /// to `LANE_OFFERS_IN_FLIGHT` of them. The others are not touched: no `Pending` mark, so the
+    /// to `LANE_OFFERS_IN_FLIGHT` of them. The others are not touched: the
     /// next pass picks them.
     #[test]
     fn a_retry_pass_offers_to_the_budget_of_lane_members_and_leaves_the_others_alone() {
@@ -3142,13 +3149,9 @@ mod tests {
                     LANE_OFFERS_IN_FLIGHT,
                     "the budget of rounds, not one per member"
                 );
-                let touched: usize = members
-                    .iter()
-                    .filter(|id| state.direct.contains_key(*id))
-                    .count();
-                assert_eq!(
-                    touched, LANE_OFFERS_IN_FLIGHT,
-                    "the members left out have no mark"
+                assert!(
+                    state.direct.is_empty(),
+                    "a round writes no mark that would hide its member from a later pass"
                 );
 
                 // The dials to a closed signal port would hold their slots for a long deadline.
@@ -3212,34 +3215,32 @@ mod tests {
                 }
 
                 probe::retry_direct(&mut state, &context, false).await;
-                let touched = |node: &state::EventLoopState| {
-                    let direct = &node.direct;
-                    members.iter().filter(|id| direct.contains_key(*id)).count()
+                let offered_to = |node: &state::EventLoopState| -> Vec<EndpointId> {
+                    let ids = members.iter().copied();
+                    ids.filter(|id| node.webrtc_admission.negotiating(*id))
+                        .collect()
                 };
-                assert_eq!(touched(&state), LANE_OFFERS_IN_FLIGHT, "the first pass");
+                let first_pass = offered_to(&state);
+                assert_eq!(first_pass.len(), LANE_OFFERS_IN_FLIGHT, "the first pass");
 
                 probe::top_up_lane_offers(&mut state, &context).await;
                 assert_eq!(
-                    touched(&state),
-                    LANE_OFFERS_IN_FLIGHT,
+                    offered_to(&state),
+                    first_pass,
                     "the budget is spent: the top-up offers nothing"
                 );
 
-                // One round ends: its slot is free.
-                let offered: EndpointId = *members
-                    .iter()
-                    .find(|id| state.direct.contains_key(*id))
-                    .expect("an offered member");
+                // One round fails: its slot is free, and its member rests.
+                let failed = *first_pass.first().expect("an offered member");
                 assert!(
-                    state.webrtc_admission.preempt_offer(offered),
+                    state.webrtc_admission.preempt_offer(failed),
                     "a round to end"
                 );
+                state.webrtc_admission.note_round_failed(failed);
                 probe::top_up_lane_offers(&mut state, &context).await;
-                assert_eq!(
-                    touched(&state),
-                    LANE_OFFERS_IN_FLIGHT + 1,
-                    "one more member is offered"
-                );
+                let second_pass = offered_to(&state);
+                let added = second_pass.iter().filter(|id| !first_pass.contains(id));
+                assert_eq!(added.count(), 1, "one more member is offered");
                 assert_eq!(
                     state.webrtc_admission.in_flight(),
                     LANE_OFFERS_IN_FLIGHT,
@@ -3319,16 +3320,12 @@ mod tests {
 
                 let touched: Vec<&EndpointId> = members
                     .iter()
-                    .filter(|id| state.direct.contains_key(*id))
+                    .filter(|id| state.webrtc_admission.negotiating(**id))
                     .collect();
                 assert_eq!(
                     touched,
                     vec![free],
                     "the one member that does not wait is offered, and no other"
-                );
-                assert!(
-                    state.webrtc_admission.negotiating(*free),
-                    "a round with it runs"
                 );
 
                 state.webrtc_admission.close();
@@ -3357,7 +3354,6 @@ mod tests {
         pass: TickPass,
         prepare: impl Fn(&mut state::EventLoopState),
     ) -> (Vec<EndpointId>, state::EventLoopState) {
-        use crate::daemon::state::DirectState;
         use crate::protocol::MeshId;
         use crate::protocol::identity::Identity;
 
@@ -3502,8 +3498,6 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                use crate::daemon::state::DirectState;
-
                 let waits = testing::endpoint_id(1);
                 let (rounds, state) =
                     Box::pin(rounds_of_a_pass(50, &[1], TickPass::Sessions, |node| {
@@ -3650,6 +3644,7 @@ mod tests {
     /// answerer tells the event loop, through the table, which flushes what is held for the peer.
     #[test]
     fn the_answering_side_reports_the_attach_to_the_event_loop() {
+        use crate::transport::probe::PathNews;
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             4,
@@ -3686,9 +3681,10 @@ mod tests {
                     lower.id(),
                     "the answering side reports the attach with the lower peer's id"
                 );
-                assert!(
-                    outcome.direct && outcome.answered,
-                    "the answering side reports a direct, answered attach"
+                assert_eq!(
+                    outcome.news,
+                    PathNews::Answered,
+                    "the answering side reports an answered attach"
                 );
 
                 higher_router.shutdown().await.expect("shutdown");
@@ -3701,7 +3697,7 @@ mod tests {
     /// The loop acts on an answered session only when a frame is held for the peer.
     #[test]
     fn an_answered_session_is_applied_only_when_a_frame_is_held_for_the_peer() {
-        use crate::transport::probe::DirectOutcome;
+        use crate::transport::probe::{DirectOutcome, PathNews};
 
         let _guard = ::habilis_network_test_tracing::init();
         let peer = testing::endpoint_id(7);
@@ -3709,12 +3705,11 @@ mod tests {
         let mut state = testing::fresh_state();
         let answered = DirectOutcome {
             peer,
-            direct: true,
-            answered: true,
+            news: PathNews::Answered,
         };
         let offered = DirectOutcome {
-            answered: false,
-            ..answered
+            peer,
+            news: PathNews::Offered,
         };
 
         assert!(

@@ -490,8 +490,7 @@ impl SignalAdmission {
     /// Woken once, with a stored permit, after any round ended: several ends in a row wake it
     /// once, and the pass that follows spends the whole budget that they freed, so one wake is
     /// enough. The end of a round that failed counts as much as one that attached, and no
-    /// `DirectOutcome` is sent for it, because a verdict of `direct: false` would mark a lane peer
-    /// relay-only.
+    /// `DirectOutcome` is sent for it: a round writes no `Pending` mark, so there is none to end.
     pub(crate) fn slot_freed(&self) -> Arc<Notify> {
         Arc::clone(&self.freed)
     }
@@ -782,8 +781,7 @@ impl SignalAdmission {
         if let Some(sink) = &self.lock().proven_sink {
             let _ = sink.send(probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: true,
+                news: probe::PathNews::Answered,
             });
         }
     }

@@ -7,7 +7,7 @@ use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
     BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, IdleCounters,
-    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound,
+    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, ProbeId,
     QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit,
     Syncing, key_of_error, watchdog,
 };
@@ -590,6 +590,8 @@ pub struct EventLoopState {
     /// relay is lookup only it is also what the send lanes consult before
     /// carrying payload.
     pub(crate) direct: HashMap<EndpointId, DirectState>,
+    /// The number of the last direct-path probe that started, see [`Self::start_probe`].
+    last_probe: ProbeId,
     /// Mirrors `TransportPolicy::relay`, set once at loop start.
     pub(crate) relay_transport: transport::PayloadPath,
     /// Where a direct-path probe reports its verdict; the loop's receiver
@@ -1129,6 +1131,7 @@ impl EventLoopState {
             departed_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
             zero_links_since: None,
             direct: HashMap::new(),
+            last_probe: ProbeId::default(),
             relay_transport: transport::PayloadPath::DirectOnly,
             direct_proven: mpsc::unbounded_channel().0,
             path_changes: mpsc::unbounded_channel().0,
@@ -1624,7 +1627,7 @@ impl EventLoopState {
                 *verdict = DirectState::RelayOnly;
                 "demoted"
             }
-            Some(DirectState::Pending) => "ignored: pending",
+            Some(DirectState::Pending(_)) => "ignored: pending",
             Some(DirectState::RelayOnly) => "ignored: relay-only",
             None => "ignored: unknown",
         };
@@ -2514,17 +2517,13 @@ impl EventLoopState {
         }
     }
 
-    /// A probe reported no direct path to `peer`. A peer that proved itself
-    /// another way while the probe ran (its inbound graft landed), or that
-    /// left meanwhile, keeps what it has.
-    pub(crate) fn demote_unproven(&mut self, peer: EndpointId) -> bool {
-        match self.direct.get_mut(&peer) {
-            Some(verdict @ DirectState::Pending) => {
-                *verdict = DirectState::RelayOnly;
-                true
-            }
-            _ => false,
-        }
+    /// A direct-path probe of `peer` starts: the one place that writes a `Pending` mark. The mark ends with the result
+    /// of this probe, with a link, or with the endpoint.
+    pub(crate) fn start_probe(&mut self, peer: EndpointId) -> ProbeId {
+        self.last_probe = self.last_probe.next();
+        self.direct
+            .insert(peer, DirectState::Pending(self.last_probe));
+        self.last_probe
     }
 
     /// Record `message` as seen and report whether it was *already* seen.
@@ -2588,7 +2587,7 @@ impl EventLoopState {
             match state {
                 DirectState::Direct => counts.direct += 1,
                 DirectState::RelayOnly => counts.relay_only += 1,
-                DirectState::Pending => counts.pending += 1,
+                DirectState::Pending(_) => counts.pending += 1,
             }
         }
         counts

@@ -1244,6 +1244,7 @@ mod tests {
     /// state lags the connection by a few milliseconds after a join, so it must not refuse alone.
     #[test]
     fn a_directed_frame_to_a_pair_that_a_probe_proved_relay_only_is_sent() {
+        use crate::daemon::state::ProbeId;
         let _guard = ::habilis_network_test_tracing::init();
         let (mut state, bob) = state_knowing_bob();
         state.direct.insert(bob, DirectState::RelayOnly);
@@ -1256,7 +1257,10 @@ mod tests {
         state.relay_transport = PayloadPath::DirectOnly;
         for (reading, expected) in [
             (None, Route::Unicast(bob)),
-            (Some(DirectState::Pending), Route::Unicast(bob)),
+            (
+                Some(DirectState::Pending(ProbeId::default())),
+                Route::Unicast(bob),
+            ),
             (Some(DirectState::RelayOnly), Route::Unicast(bob)),
             (Some(DirectState::Direct), Route::Unicast(bob)),
         ] {

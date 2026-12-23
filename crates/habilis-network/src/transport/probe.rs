@@ -25,7 +25,7 @@ mod regraft;
 mod relay_refused;
 mod step;
 mod watchers;
-pub(crate) use direct_outcome::DirectOutcome;
+pub(crate) use direct_outcome::{DirectOutcome, PathNews};
 pub(crate) use graft_request::graft_request;
 pub(crate) use grafts::{ensure_direct, on_outcome, request_graft, retry_direct};
 pub(crate) use kinds::{any_not_ip, best_kind, pair_kind, selected_kind};

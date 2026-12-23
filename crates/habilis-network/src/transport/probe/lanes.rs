@@ -15,7 +15,7 @@ use crate::transport::{SignalAdmission, webrtc};
 /// A member whose last round failed comes after each other member: a member that is gone fails again, after up to
 /// 45 s, and it must not hold a place that a member with no failed round can take. In each half the natives come
 /// before the browsers, and each group is ordered by id, as in `next_fill`, from a random start, so that the members
-/// of a mesh do not all offer to the same few. The others are left as they are: no mark, no want.
+/// of a mesh do not all offer to the same few. The others are left as they are: no want.
 pub(crate) fn plan_lane_offers(
     admission: &SignalAdmission,
     mut lane: Vec<iroh::EndpointAddr>,

@@ -66,13 +66,7 @@ fn holds_of(
     now: Instant,
 ) -> Holds {
     let direct = state.direct.get(&address.id);
-    let has_session = state
-        .webrtc
-        .as_ref()
-        .is_some_and(|handle| handle.has_session(&address.id));
-    // A pair that rides a lane and holds its session is not stuck: the session carries the proof.
-    let pending = direct == Some(&DirectState::Pending)
-        && !(webrtc::lane_needs::needs_webrtc_lane(address) && has_session);
+    let pending = matches!(direct, Some(DirectState::Pending(_)));
     Holds::holding([
         (Hold::Rendezvous, address.id == rendezvous_id),
         (Hold::Linked, state.linked_endpoints.contains(&address.id)),
@@ -388,7 +382,7 @@ mod tests {
     fn the_line_of_a_fill_names_a_pending_member_that_the_fill_picks_as_a_candidate() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = state_with_a_member_to_fill(3);
-        state.direct.insert(endpoint_id(2), DirectState::Pending);
+        state.start_probe(endpoint_id(2));
         let now = Instant::now();
 
         let picked = next_fill(&state, MAX_CONNECTIONS, rendezvous(), now, 0);

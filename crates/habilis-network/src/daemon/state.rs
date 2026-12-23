@@ -83,7 +83,7 @@ pub(crate) use wire_out_tally::{Arrival, FrameShape, WireOut, WireOutTally, by_a
 
 pub(crate) use beacon_note::BeaconNote;
 pub(crate) use direct_counts::DirectCounts;
-pub(crate) use direct_state::DirectState;
+pub(crate) use direct_state::{DirectState, ProbeId};
 #[cfg(feature = "multihop")]
 pub(crate) use early_vector::EarlyVector;
 pub use key_of_error::KeyOfError;
@@ -2873,7 +2873,7 @@ mod tests {
         state.relay_transport = PayloadPath::RelayAllowed;
         state.observe_path(endpoint_id(1), PathSummary::Direct);
         state.observe_path(endpoint_id(2), PathSummary::Relay);
-        state.direct.insert(endpoint_id(3), DirectState::Pending);
+        state.start_probe(endpoint_id(3));
         assert_eq!(
             state.direct_counts(),
             DirectCounts {
@@ -2946,7 +2946,7 @@ mod tests {
         let mut state = fresh_state();
         state.relay_transport = PayloadPath::RelayAllowed;
         state.direct.insert(endpoint_id(1), DirectState::Direct);
-        state.direct.insert(endpoint_id(2), DirectState::Pending);
+        let probe = state.start_probe(endpoint_id(2));
         state.direct.insert(endpoint_id(3), DirectState::RelayOnly);
 
         for summary in [PathSummary::Relay, PathSummary::Mixed, PathSummary::Unknown] {
@@ -2964,7 +2964,7 @@ mod tests {
         );
         assert_eq!(
             state.direct.get(&endpoint_id(2)),
-            Some(&DirectState::Pending),
+            Some(&DirectState::Pending(probe)),
             "a peer with a probe in flight is not overwritten by any reading"
         );
         assert_eq!(
@@ -3850,44 +3850,6 @@ mod tests {
             state.direct.get(&bob),
             Some(&DirectState::Direct),
             "unlinking a peer keeps its path verdict"
-        );
-    }
-
-    #[test]
-    fn a_late_unproven_verdict_only_demotes_a_pending_peer() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let mut state = fresh_state();
-        let pending = endpoint_id(1);
-        let proven = endpoint_id(2);
-        let gone = endpoint_id(3);
-        state.direct.insert(pending, DirectState::Pending);
-        state.direct.insert(proven, DirectState::Direct);
-
-        assert!(
-            state.demote_unproven(pending),
-            "a late unproven verdict demotes a pending peer"
-        );
-        assert_eq!(
-            state.direct.get(&pending),
-            Some(&DirectState::RelayOnly),
-            "the pending peer reads as relay-only after the verdict"
-        );
-        assert!(
-            !state.demote_unproven(proven),
-            "a proven peer is not demoted by a late unproven verdict"
-        );
-        assert_eq!(
-            state.direct.get(&proven),
-            Some(&DirectState::Direct),
-            "the proven peer keeps its direct state"
-        );
-        assert!(
-            !state.demote_unproven(gone),
-            "an unknown peer is not demoted"
-        );
-        assert!(
-            !state.direct.contains_key(&gone),
-            "an unknown peer gets no direct entry"
         );
     }
 

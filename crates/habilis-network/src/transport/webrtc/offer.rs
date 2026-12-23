@@ -53,9 +53,8 @@ fn note_error(guard: &AdmissionGuard, error: &EndpointError) {
 /// returns, is dropped, or is aborted at shutdown), run the JSEP round,
 /// note a cap refusal — and on attach report the proven path, so the
 /// loop's `DirectOutcome` arm grafts inside the freshly proven window.
-/// Without that send nothing ever moves a webrtc-shaped peer out of
-/// `Pending`: the session attaches and the graft still never fires
-/// (observed native↔browser: `links_pending=1` for the life of a cell).
+/// Without that send nothing grafts a webrtc-shaped peer: the session
+/// attaches and the graft never fires.
 /// Written once — the two offer entry points had grown diverging copies.
 pub(crate) fn spawn_offer_round(
     state: &mut state::EventLoopState,
@@ -98,8 +97,7 @@ pub(crate) fn spawn_offer_round(
             admission.note_success(peer);
             let _ = proven.send(probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: false,
+                news: probe::PathNews::Offered,
             });
             return;
         }
@@ -116,8 +114,7 @@ pub(crate) fn spawn_offer_round(
             }
             let _ = proven.send(probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: false,
+                news: probe::PathNews::Offered,
             });
         }
     });

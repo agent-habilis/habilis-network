@@ -1,5 +1,18 @@
 use crate::gossip::PathSummary;
 
+/// The number of a direct-path probe of this node. A result names its probe, so the result of an older probe never
+/// ends the mark of the probe that runs now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) struct ProbeId(u64);
+
+impl ProbeId {
+    /// The number of the probe after this one.
+    pub(crate) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
 /// What a linked peer's selected data path is, as last observed. A link
 /// starts on the relay and migrates to a direct path once iroh punches one,
 /// so a value taken at `NeighborUp` is a first reading, refreshed by the
@@ -7,9 +20,10 @@ use crate::gossip::PathSummary;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(crate) enum DirectState {
-    /// A probe (or a `WebRTC` negotiation) is in flight; the peer is held off
-    /// the overlay until it reports.
-    Pending,
+    /// This probe of the peer is in flight; the peer is held off the overlay
+    /// until it reports. A `WebRTC` round writes no mark: the admission table
+    /// knows the rounds in flight.
+    Pending(ProbeId),
     /// A hole-punched IP path or a custom transport (`WebRTC`, multihop).
     Direct,
     /// The relay is the only active path.
