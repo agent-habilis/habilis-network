@@ -25,7 +25,8 @@ use crate::daemon::node::SignalHandling;
 #[non_exhaustive]
 pub enum DriverMode {
     /// A long-running CLI daemon. Owns the unix-socket IPC listener
-    /// (for `msg` / `poll`); ctrl-c / SIGTERM `std::process::exit`s.
+    /// (for `msg` / `poll`); ctrl-c / SIGTERM `std::process::exit`s. A watch aborts the
+    /// process when its runtime runs no task for 30 seconds.
     Cli,
     /// Fully in-process, driven by a [`Node`](crate::daemon::node::Node). Outbound sends +
     /// polls arrive **typed** on the `session_rx` that [`run`](crate::daemon::run) takes

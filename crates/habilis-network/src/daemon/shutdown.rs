@@ -17,6 +17,8 @@ mod owner;
 #[cfg(feature = "host")]
 mod owner_pid_error;
 mod quit_params;
+#[cfg(all(unix, feature = "host"))]
+mod runtime_watch;
 
 #[cfg(all(unix, feature = "host"))]
 use std::time::Duration;
@@ -172,6 +174,7 @@ pub(super) fn spawn_quit_signal_tasks(
     #[cfg(unix)]
     if exit_on_quit {
         spawn_orphan_watch(quit_tx, owner);
+        runtime_watch::spawn();
     }
     Ok(quit_rx)
 }
