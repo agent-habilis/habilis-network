@@ -153,7 +153,7 @@ pub(crate) async fn rebridge_known(state: &mut EventLoopState, context: &Handler
 /// ([`EventLoopState::starvation_due`]) — the roster-collapse signature,
 /// where the overlay is wedged but heal's rendezvous re-graft alone
 /// never re-admits us. Degrade `meshed` (outbound buffers until traffic
-/// proves the mesh again), reset the per-peer throttles, re-dial every
+/// proves the mesh again), forget the old proofs and the relink cooldowns, re-dial every
 /// remembered peer directly, and re-announce (`joined` + `PeerInfo`) so
 /// peers that evicted us re-seed their rosters the moment a link
 /// re-forms. Loud by design: this is the watchdog the 11h silent
@@ -169,8 +169,7 @@ pub(crate) async fn recover_from_starvation(state: &mut EventLoopState, context:
     context.sink.emit(NodeEvent::Info(format!(
         "mesh starvation: no traffic for {starved_secs}s; attempting recovery"
     )));
-    state.note_degraded();
-    state.relink.clear();
+    state.note_outage();
     rebridge_known(state, context).await;
     super::merge_ctx::announce_arrival(state, context).await;
     let now = Instant::now();

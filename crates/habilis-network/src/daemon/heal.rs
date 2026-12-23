@@ -93,7 +93,7 @@ pub(super) async fn run_heal(
             wall_gap_ms = millis_saturating(gap.wall),
             "heal: hard re-bootstrap edge"
         );
-        state.note_degraded();
+        state.note_outage();
         // The frozen-era link view is stale by definition; clearing this
         // re-arms the regular tick's probe until a fresh NeighborUp. Every link
         // is stale too, so a node that had let go of the rendezvous is owed
@@ -361,6 +361,15 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(feature = "host")]
+    use super::{EventLoopState, TickGap, run_heal};
+    #[cfg(feature = "host")]
+    use crate::daemon::state::DirectState;
+    #[cfg(feature = "host")]
+    use crate::util::clock::Instant;
+    #[cfg(feature = "host")]
+    use iroh::{EndpointAddr, EndpointId};
+
+    #[cfg(feature = "host")]
     use crate::beacon;
     #[cfg(feature = "host")]
     use crate::gossip::split;
@@ -483,6 +492,149 @@ mod tests {
             assert!(
                 stdout.contains("FATAL_RETURNED err=true"),
                 "the process exited inside the resubscribe, before the loop released its endpoints: {stdout}"
+            );
+        });
+    }
+
+    /// What a node knows of its members after 1 heal tick that comes `late` by the wall clock. `prepare` sets what it
+    /// knows before the tick.
+    #[cfg(feature = "host")]
+    async fn state_after_a_heal_tick(
+        late: Duration,
+        prepare: impl FnOnce(&mut EventLoopState),
+    ) -> EventLoopState {
+        let node = testing::LaneNode::start().await;
+        let secret = iroh::SecretKey::generate();
+        let params = beacon::RendezvousParams {
+            topic_id: proto::TopicId::from_bytes([8u8; 32]),
+            id: secret.public(),
+            secret,
+            bind_ports: Vec::new(),
+            lookups: meshes::LookupOpts::loopback(),
+            relay_transport: PayloadPath::DirectOnly,
+            bootstrap_relay: None,
+            rung_tx: mpsc::unbounded_channel().0,
+            bind_options: TransportOpts::default(),
+        };
+        let mut state = node.state();
+        state.webrtc = None;
+        state.relay_transport = PayloadPath::DirectOnly;
+        prepare(&mut state);
+        let gap = TickGap {
+            mono: Duration::ZERO,
+            wall: late,
+        };
+        run_heal(gap, &mut state, &node.context(), &params).await;
+        // The tick dials the rendezvous. A close of the endpoint in the middle of that dial logs a WARN.
+        node.stop_gossip().await;
+        node.endpoint.close().await;
+        state
+    }
+
+    /// The node knows the member `seed`, which it can dial with no session, and it holds a proof of a direct path.
+    #[cfg(feature = "host")]
+    fn add_proven(state: &mut EventLoopState, seed: u8) -> EndpointId {
+        let id = testing::endpoint_id(seed);
+        let address = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 9).into());
+        let nickname = testing::nick(&format!("member{seed}"));
+        state.peer_endpoints.insert(nickname, address);
+        state.known_endpoints.insert(id);
+        state.direct.insert(id, DirectState::Direct);
+        id
+    }
+
+    /// **An outage makes each older proof void.** A directed send trusts a proof: it asks for no session, and the relay
+    /// path refuses its frame. The re-bridge that follows asks at most 4 of the members that need a session, so it cannot
+    /// be the place that forgets the proofs. It must ask a linked member that was linked a moment ago too, because no
+    /// later pass asks a linked member. A mark of a probe of before is void too: it dialed the network of before, and
+    /// it hides the member from the re-bridge. A refusal of a link of before is void too: in an outage each member is
+    /// silent, and the wait would keep the re-bridge from the member.
+    #[cfg(feature = "host")]
+    #[test]
+    fn an_outage_makes_each_older_proof_void() {
+        use crate::daemon::state::Standing;
+        use crate::util::tuning::{GRAFT_REFUSED_AFTER, starvation_threshold};
+
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::gossip", "hard re-bootstrap edge");
+        guard.expect_warn("habilis_network::gossip", "mesh starvation");
+        ::habilis_network_test_tracing::run(guard, async {
+            for starved in [false, true] {
+                let late = Duration::from_hours(u64::from(!starved));
+                let [waits, blocked, cooling, linked] = [25, 31, 32, 33].map(testing::endpoint_id);
+                let rests = testing::endpoint_id(34);
+                let state = Box::pin(state_after_a_heal_tick(late, |node| {
+                    let now = Instant::now();
+                    for seed in 1..=25 {
+                        let id = add_proven(node, seed);
+                        let relay: iroh::RelayUrl =
+                            "https://relay.invalid".parse().expect("relay url");
+                        let address = EndpointAddr::new(id).with_relay_url(relay);
+                        let nickname = testing::nick(&format!("member{seed}"));
+                        node.peer_endpoints.insert(nickname, address);
+                    }
+                    for seed in [31, 32, 33] {
+                        add_proven(node, seed);
+                    }
+                    node.start_probe(waits);
+                    node.webrtc_admission.note_round_failed(rests);
+                    let refused_at = now.checked_sub(GRAFT_REFUSED_AFTER).expect("a clock");
+                    node.graft_backoff.asked(blocked, refused_at);
+                    node.settle_graft_backoff(now);
+                    node.note_relink(cooling, now);
+                    node.note_relink(linked, now);
+                    node.linked_endpoints.insert(linked);
+                    assert!(node.graft_blocked(blocked, now), "the member waits");
+                    if starved {
+                        let silent = starvation_threshold() * 2;
+                        node.standing.insert(Standing::Announced);
+                        node.last_inbound_at = now.checked_sub(silent).expect("a clock");
+                    }
+                }))
+                .await;
+                let verdicts = state.direct.iter();
+                let kept = verdicts.filter(|(_, verdict)| **verdict == DirectState::Direct);
+                assert_eq!(kept.count(), 0, "starved {starved}: proofs of before");
+                assert_eq!(
+                    state.direct.get(&waits),
+                    None,
+                    "starved {starved}: the mark of a probe of before hides the member"
+                );
+                assert!(
+                    !state.webrtc_admission.is_resting(&rests),
+                    "starved {starved}: the wait after a round that failed before it"
+                );
+                assert!(
+                    !state.graft_backoff.is_blocked(&blocked, Instant::now()),
+                    "starved {starved}: the wait after a refused link"
+                );
+                for (member, what) in [(linked, "linked"), (blocked, "refused")] {
+                    assert!(
+                        matches!(state.direct.get(&member), Some(DirectState::Pending(_))),
+                        "starved {starved}: the {what} member is asked again"
+                    );
+                }
+            }
+        });
+    }
+
+    /// **A heal tick with no outage keeps a fresh proof.** A node with no link re-bridges on each heal tick. The starved
+    /// `Join` goes only to a member that reads `Direct`, also to one on its relink cooldown, which the re-bridge does
+    /// not ask.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_heal_tick_with_no_outage_keeps_a_fresh_proof() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let cooling = testing::endpoint_id(32);
+            let state = Box::pin(state_after_a_heal_tick(Duration::ZERO, |node| {
+                add_proven(node, 32);
+                node.note_relink(cooling, Instant::now());
+            }))
+            .await;
+            assert_eq!(
+                state.direct.get(&cooling),
+                Some(&DirectState::Direct),
+                "the proof that the starved `Join` reads"
             );
         });
     }

@@ -277,7 +277,7 @@ mod tests {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto::TopicId;
 
-    use super::{graft_one, isolated_tick, next_fill, retry_candidates_at};
+    use super::{graft_one, isolated_tick, join_pick, next_fill, retry_candidates_at};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState, JoinAsk};
     use crate::gossip::event::CountingSink;
@@ -566,6 +566,27 @@ mod tests {
             );
         });
     }
+
+    /// When the relay carries the payload, no probe writes a verdict again. So an outage leaves the
+    /// starved `Join` the member that read `Direct` before it.
+    #[test]
+    fn an_outage_leaves_the_starved_join_its_members_on_the_relay() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let member = endpoint_id(2);
+        let mut state = state_with_a_member_to_fill(3);
+        state.relay_transport = PayloadPath::RelayAllowed;
+        state.direct.insert(member, DirectState::Direct);
+
+        state.note_outage();
+
+        let asked = join_pick(&state, rendezvous(), Instant::now(), 0);
+        assert_eq!(
+            asked.map(|address| address.id),
+            Some(member),
+            "the outage took the candidate of the `Join`"
+        );
+    }
+
     /// What one run of [`join_delay`] saw.
     struct JoinRun {
         /// From the first `Neighbor` request to the first `Join`, if a `Join` went out.

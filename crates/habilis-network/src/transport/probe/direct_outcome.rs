@@ -31,7 +31,7 @@ pub(crate) enum PathNews {
 
 impl DirectOutcome {
     /// Whether the loop acts on this outcome at `now`. The result of a probe counts only while the mark of that probe
-    /// is there: a peer that a link proved meanwhile, that left, or that has a new probe, keeps what it
+    /// is there: a peer that a link proved meanwhile, that left, or that an outage gave a new probe, keeps what it
     /// has. An answered session matters only when a frame is held for the peer, which waits for the attach to be
     /// flushed.
     pub(crate) fn applies(self, state: &EventLoopState, now: Instant) -> bool {

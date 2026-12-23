@@ -2518,7 +2518,7 @@ impl EventLoopState {
     }
 
     /// A direct-path probe of `peer` starts: the one place that writes a `Pending` mark. The mark ends with the result
-    /// of this probe, with a link, or with the endpoint.
+    /// of this probe, with a link, with an outage, or with the endpoint.
     pub(crate) fn start_probe(&mut self, peer: EndpointId) -> ProbeId {
         self.last_probe = self.last_probe.next();
         self.direct
@@ -2616,6 +2616,25 @@ impl EventLoopState {
     /// ([`Self::overlay_reachable`]).
     pub(crate) fn note_degraded(&mut self) {
         self.overlay = self.overlay.faulted();
+    }
+
+    /// An outage was found: the process was frozen (the resume edge), or no traffic came in for long (the starvation
+    /// recovery). What the node measured of its peers before it is void. The overlay is suspect. No proof of a direct
+    /// path holds: a send must not trust it, and the re-bridge that follows proves the path again. No `Pending` mark
+    /// holds: its probe dialed the network of before, and the member is probed again at once. No relink cooldown holds,
+    /// so that the re-bridge can ask each linked member: a later pass asks no linked member. No refusal of a graft
+    /// holds: it is read from the silence of a peer, and in an outage each peer is silent. No wait after a failed round
+    /// holds: the round took the paths of before.
+    ///
+    /// A `RelayOnly` verdict proves no path, so it stays, and `webrtc::retry::held_back` reads it. The heal tick of a
+    /// node with no link is no outage edge: it re-bridges too, and it needs the proofs that are fresh.
+    pub(crate) fn note_outage(&mut self) {
+        self.note_degraded();
+        self.relink.clear();
+        self.graft_backoff.clear();
+        self.webrtc_admission.note_network_changed();
+        self.direct
+            .retain(|_, verdict| *verdict == DirectState::RelayOnly);
     }
 
     /// Record an admitted inbound gossip message: refresh the starvation

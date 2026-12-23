@@ -333,6 +333,8 @@ mod proofs;
 mod tests {
     use super::{DirectPlan, LaneSession, PeerFacts, direct_plan};
     #[cfg(feature = "host")]
+    use crate::daemon::state::DirectState;
+    #[cfg(feature = "host")]
     use crate::testing;
     #[cfg(feature = "host")]
     use crate::transport::SignalAdmission;
@@ -365,51 +367,73 @@ mod tests {
     #[cfg(feature = "host")]
     #[test]
     fn members_that_are_gone_do_not_keep_the_units_from_the_others() {
+        for outage in [false, true] {
+            ::habilis_network_test_tracing::run(
+                ::habilis_network_test_tracing::init(),
+                probe_members_that_are_gone(outage),
+            );
+        }
+    }
+
+    /// 4 passes of a node with 16 free units over 64 members that are gone. With `outage`, each member had a proof
+    /// before, and the first pass is the one of the re-bridge.
+    #[cfg(feature = "host")]
+    async fn probe_members_that_are_gone(outage: bool) {
         const UNITS: usize = 16;
         const PASSES: usize = 4;
 
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let node = testing::LaneNode::start().await;
-            let context = node.context();
-            let (tx, mut ended) = mpsc::unbounded_channel();
-            let mut state = node.state();
-            state.webrtc = None;
-            state.direct_proven = tx;
-            state.webrtc_admission = SignalAdmission::new(UNITS);
-            state
-                .unicast_pool
-                .set_admission(state.webrtc_admission.clone());
-            let members: Vec<EndpointId> = (100..164).map(testing::endpoint_id).collect();
-            assert_eq!(members.len(), UNITS * PASSES, "a unit for each, in turn");
-            for id in &members {
-                let gone = EndpointAddr::new(*id).with_ip_addr(([127, 0, 0, 1], 9).into());
-                let nickname = testing::nick(&format!("member-{}", id.fmt_short()));
-                state.peer_endpoints.insert(nickname, gone);
-                state.known_endpoints.insert(*id);
-            }
-            time::pause();
+        let node = testing::LaneNode::start().await;
+        let context = node.context();
+        let (tx, mut ended) = mpsc::unbounded_channel();
+        let mut state = node.state();
+        state.webrtc = None;
+        state.direct_proven = tx;
+        state.webrtc_admission = SignalAdmission::new(UNITS);
+        state
+            .unicast_pool
+            .set_admission(state.webrtc_admission.clone());
+        let members: Vec<EndpointId> = (100..164).map(testing::endpoint_id).collect();
+        assert_eq!(members.len(), UNITS * PASSES, "a unit for each, in turn");
+        for id in &members {
+            let gone = EndpointAddr::new(*id).with_ip_addr(([127, 0, 0, 1], 9).into());
+            let nickname = testing::nick(&format!("member-{}", id.fmt_short()));
+            state.peer_endpoints.insert(nickname, gone);
+            state.known_endpoints.insert(*id);
+        }
+        if outage {
+            let proofs = members.iter().map(|id| (*id, DirectState::Direct));
+            state.direct.extend(proofs);
+            state.note_outage();
+        }
+        time::pause();
 
-            for pass in 1..=PASSES {
-                super::retry_direct(&mut state, &context, false).await;
-                let started = state.direct_counts().pending;
-                assert_eq!(started, UNITS, "pass {pass}: the probes that started");
-                for _ in 0..started {
-                    let outcome = ended.recv().await.expect("a probe always ends");
-                    super::on_outcome(outcome, &mut state, &context).await;
-                }
-                for id in &members {
-                    let measured = state.unicast_pool.dials_to(*id) > 0;
-                    let verdict = state.direct.get(id);
-                    assert_eq!(verdict.is_some(), measured, "pass {pass}: {verdict:?}");
-                }
+        for pass in 1..=PASSES {
+            super::retry_direct(&mut state, &context, outage && pass == 1).await;
+            let started = state.direct_counts().pending;
+            assert_eq!(
+                started, UNITS,
+                "outage {outage}, pass {pass}: the probes that started"
+            );
+            for _ in 0..started {
+                let outcome = ended.recv().await.expect("a probe always ends");
+                super::on_outcome(outcome, &mut state, &context).await;
             }
             for id in &members {
-                let dials = state.unicast_pool.dials_to(*id);
-                assert_eq!(dials, 1, "one probe for each member in {PASSES} passes");
+                let measured = state.unicast_pool.dials_to(*id) > 0;
+                let verdict = state.direct.get(id);
+                assert_eq!(
+                    verdict.is_some(),
+                    measured,
+                    "outage {outage}, pass {pass}: {verdict:?}"
+                );
             }
-            time::resume();
-            node.stop_gossip().await;
-            node.endpoint.close().await;
-        });
+        }
+        for id in &members {
+            let dials = state.unicast_pool.dials_to(*id);
+            assert_eq!(dials, 1, "one probe for each member in {PASSES} passes");
+        }
+        time::resume();
+        node.stop_gossip().await;
+        node.endpoint.close().await;
     }
 }
