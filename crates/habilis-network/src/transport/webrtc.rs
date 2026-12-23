@@ -3315,6 +3315,236 @@ mod tests {
         );
     }
 
+    /// A pass that offers sessions to the lane members.
+    #[derive(Debug, Clone, Copy)]
+    enum TickPass {
+        /// [`retry::retry_sessions`] of the alive tick.
+        Sessions,
+        /// [`probe::retry_direct`] of the alive tick.
+        Direct,
+        /// [`probe::top_up_lane_offers`] at the end of a round.
+        TopUp,
+    }
+
+    /// The members that `pass` starts a round with, and what the node knows after it, on a node with the key of `own`
+    /// and the members `seeds`, all relay only and none linked. `prepare` sets what the node knows of them before the
+    /// pass.
+    async fn rounds_of_a_pass(
+        own: u8,
+        seeds: &[u8],
+        pass: TickPass,
+        prepare: impl Fn(&mut state::EventLoopState),
+    ) -> (Vec<EndpointId>, state::EventLoopState) {
+        use crate::daemon::state::DirectState;
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let (endpoint, handle) = endpoint_with(SecretKey::from_bytes(&[own; 32])).await;
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey,
+            max_connections: 64,
+            rendezvous_id: testing::endpoint_id(99),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle);
+        state.local_udp_transport = UdpTransport::Present;
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        state.webrtc_admission = SignalAdmission::new(64);
+        for seed in seeds {
+            let id = testing::endpoint_id(*seed);
+            let address = EndpointAddr::new(id)
+                .with_relay_url("https://relay.invalid".parse().expect("relay url"));
+            state
+                .peer_endpoints
+                .insert(testing::nick(&format!("member{seed}")), address);
+            state.direct.insert(id, DirectState::RelayOnly);
+        }
+        prepare(&mut state);
+
+        match pass {
+            TickPass::Sessions => retry::retry_sessions(&mut state, &context),
+            TickPass::Direct => probe::retry_direct(&mut state, &context, false).await,
+            TickPass::TopUp => probe::top_up_lane_offers(&mut state, &context).await,
+        }
+        let rounds = seeds.iter().map(|seed| testing::endpoint_id(*seed));
+        let rounds = rounds
+            .filter(|id| state.webrtc_admission.negotiating(*id))
+            .collect();
+
+        // The dials to a closed signal port would hold their slots for a long deadline.
+        state.webrtc_admission.close();
+        endpoint.close().await;
+        (rounds, state)
+    }
+
+    /// Pin `peer` to multihop: each unit of the ceiling is taken, so the dial of a member with a route pins it.
+    fn pin(node: &state::EventLoopState, peer: EndpointId) {
+        for unit in 101..=164 {
+            node.webrtc_admission
+                .note_success(testing::endpoint_id(unit));
+        }
+        node.webrtc_admission.plan_dial(peer, true);
+        assert!(node.webrtc_admission.is_pinned(peer), "the pair is pinned");
+    }
+
+    /// Each pass on a node that wants a session with `blocked` members that `block` holds back and with 1
+    /// member that nothing holds back: that one gets a round. When the others took every place, no round started, so no
+    /// end of a round offered to it, and it waited for the next tick. The start of a pass is random, so each pass
+    /// runs a few times.
+    fn the_free_member_gets_a_round(
+        blocked: u8,
+        block: impl Fn(&state::EventLoopState, EndpointId),
+    ) {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let seeds: Vec<u8> = (1..=blocked + 1).collect();
+                let free = testing::endpoint_id(blocked + 1);
+                for pass in [TickPass::Sessions, TickPass::Direct, TickPass::TopUp] {
+                    for run in 0..5 {
+                        let (rounds, _) = Box::pin(rounds_of_a_pass(50, &seeds, pass, |node| {
+                            let now = clock::Instant::now();
+                            for seed in &seeds {
+                                let id = testing::endpoint_id(*seed);
+                                node.want_lane_session(id, now);
+                                if id != free {
+                                    block(node, id);
+                                }
+                            }
+                        }))
+                        .await;
+                        assert!(
+                            rounds.contains(&free),
+                            "{pass:?}, run {run}: the free member got no round: {rounds:?}"
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    /// **A member whose refusal makes our next offer wait takes no place of the alive tick.**
+    #[test]
+    fn a_tick_gives_no_place_to_a_member_whose_wait_runs() {
+        the_free_member_gets_a_round(23, |node, id| node.webrtc_admission.note_refused(id));
+    }
+
+    /// **A pair that is pinned to multihop takes no place of the alive tick.**
+    #[test]
+    fn a_tick_gives_no_place_to_a_pinned_pair() {
+        the_free_member_gets_a_round(23, pin);
+    }
+
+    /// **A member whose round runs takes no second place of the alive tick.** The round holds a place already.
+    #[test]
+    fn a_tick_gives_no_second_place_to_a_member_whose_round_runs() {
+        use crate::util::tuning::LANE_OFFERS_IN_FLIGHT;
+        use std::cell::RefCell;
+
+        let one_place_left = u8::try_from(LANE_OFFERS_IN_FLIGHT - 1).expect("a small number");
+        let running = RefCell::new(Vec::new());
+        the_free_member_gets_a_round(one_place_left, |node, id| {
+            let handle = node.webrtc.as_ref().expect("a handle");
+            let round = node.webrtc_admission.try_admit_offer(id, handle);
+            running.borrow_mut().push(round.expect("the round starts"));
+        });
+    }
+
+    /// **A tick takes a stale proof back from a member whose wait runs.** The proof says direct, the connection reads as
+    /// the relay, and only the lower id has a path watcher. With the stale proof a directed send asks for no session.
+    /// The member gets no round and no place, and the pass still reads it.
+    #[test]
+    fn a_tick_takes_a_stale_proof_back_from_a_member_whose_wait_runs() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::daemon::state::DirectState;
+
+                let waits = testing::endpoint_id(1);
+                let (rounds, state) =
+                    Box::pin(rounds_of_a_pass(50, &[1], TickPass::Sessions, |node| {
+                        node.want_lane_session(waits, clock::Instant::now());
+                        node.direct.insert(waits, DirectState::Direct);
+                        node.path_kinds.insert(waits, PathKind::Relay);
+                        node.webrtc_admission.note_refused(waits);
+                    }))
+                    .await;
+                assert_eq!(rounds, vec![], "our next offer waits");
+                assert_eq!(
+                    state.direct.get(&waits),
+                    Some(&DirectState::RelayOnly),
+                    "the pass takes the stale proof back"
+                );
+            },
+        );
+    }
+
+    /// **A place goes to a pair only when its pass starts a round with it, whichever side offers.** The lower id offers,
+    /// so the retry of the sessions of the higher id does nothing for such a pair, and it took the place of a pair that
+    /// this node offers to. The 2 passes of the probe want a session with each member that they ask, and a node that
+    /// wants one offers from either side.
+    #[test]
+    fn a_pass_gives_each_place_to_a_round_whichever_side_offers() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::util::tuning::LANE_OFFERS_IN_FLIGHT;
+
+                let mut ranked: Vec<u8> = (1..=25).collect();
+                ranked.sort_unstable_by_key(|seed| testing::endpoint_id(*seed));
+                // As many members above our id as a pass has places, and every other member below it.
+                let own = ranked.remove(ranked.len() - 1 - LANE_OFFERS_IN_FLIGHT);
+                let below = &ranked[..ranked.len() - LANE_OFFERS_IN_FLIGHT];
+                for run in 0..5 {
+                    for pass in [TickPass::Sessions, TickPass::Direct, TickPass::TopUp] {
+                        let (rounds, _) =
+                            Box::pin(rounds_of_a_pass(own, &ranked, pass, |_| {})).await;
+                        assert_eq!(
+                            rounds.len(),
+                            LANE_OFFERS_IN_FLIGHT,
+                            "{pass:?}, run {run}: each place starts a round"
+                        );
+                    }
+                }
+                for (pass, expected) in [
+                    (TickPass::Sessions, 0),
+                    (TickPass::Direct, LANE_OFFERS_IN_FLIGHT),
+                    (TickPass::TopUp, LANE_OFFERS_IN_FLIGHT),
+                ] {
+                    let (rounds, _) = Box::pin(rounds_of_a_pass(own, below, pass, |_| {})).await;
+                    assert_eq!(
+                        rounds.len(),
+                        expected,
+                        "{pass:?}: rounds with members that offer to us"
+                    );
+                }
+            },
+        );
+    }
+
     /// **Glare.** Both nodes of a pair offer at once. The lower id wins: the higher id gives its
     /// offer up when the offer of the lower id arrives, and answers it. The pair ends with exactly
     /// one session, and the offer that was given up is cancelled.

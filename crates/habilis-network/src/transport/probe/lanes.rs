@@ -5,24 +5,25 @@ use crate::util::tuning;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
-use crate::transport::webrtc;
+use crate::transport::{SignalAdmission, webrtc};
 
 /// The members of `lane` that a pass offers a session to: at most
-/// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the `in_flight`
-/// rounds. The natives come before every browser and each group is ordered by id, as in
-/// `next_fill`; `pick` is the random start in each group, so that the members of a mesh do not
-/// all offer to the same few. The others are left as they are: no mark, no want.
+/// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the rounds in flight of
+/// `admission`. A member that this node cannot offer to now takes no place, see [`SignalAdmission::can_offer`].
+/// The natives come before every browser and each group is ordered by id, as in `next_fill`, from a random start,
+/// so that the members of a mesh do not all offer to the same few. The others are left as they are: no mark, no
+/// want.
 pub(crate) fn plan_lane_offers(
-    lane: Vec<iroh::EndpointAddr>,
-    in_flight: usize,
-    pick: usize,
+    admission: &SignalAdmission,
+    mut lane: Vec<iroh::EndpointAddr>,
 ) -> Vec<iroh::EndpointAddr> {
+    lane.retain(|address| admission.can_offer(address.id));
     order_offers(
         lane,
         webrtc::lane_needs::needs_webrtc_lane,
         |address| address.id,
-        tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(in_flight),
-        pick,
+        tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(admission.in_flight()),
+        lane_pick(),
     )
 }
 
@@ -49,7 +50,7 @@ fn order_offers<Member, Rank: Ord>(
 }
 
 /// The random start of a pass over the lane members.
-pub(crate) fn lane_pick() -> usize {
+fn lane_pick() -> usize {
     let start: u32 = rand::random();
     usize::try_from(start).unwrap_or_default()
 }
@@ -88,23 +89,21 @@ pub(crate) async fn retry_one(
 /// [`SignalAdmission::slot_freed`](crate::transport::admission::SignalAdmission::slot_freed)), so that the
 /// next members do not wait for the alive tick. A member whose round failed rests
 /// for [`FAILED_ROUND_RETRY`](crate::util::tuning::FAILED_ROUND_RETRY) first, and the end of the rest
-/// calls this again. A member whose refusal makes our next offer wait is left out until the wait ends, and a
-/// later pass can offer to it. The members are not served in a fair order: the random start spreads the load,
+/// calls this again. The members are not served in a fair order: the random start spreads the load,
 /// and nothing more is promised.
 pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     if state.relay_transport.relay_allowed() || state.webrtc.is_none() {
         return;
     }
     let offerable = |address: &iroh::EndpointAddr| {
-        is_lane_offer(state, context, address) && !state.webrtc_admission.is_left_out(&address.id)
+        is_lane_offer(state, context, address) && !state.webrtc_admission.is_resting(&address.id)
     };
     let lane: Vec<_> =
         regraft::retry_candidates(state, context.rendezvous_id, context.max_connections, false)
             .into_iter()
             .filter(offerable)
             .collect();
-    let pick = lane_pick();
-    for address in plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick) {
+    for address in plan_lane_offers(&state.webrtc_admission, lane) {
         retry_one(state, context, address, false).await;
     }
 }

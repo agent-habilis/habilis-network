@@ -11,7 +11,7 @@ use iroh::endpoint::WeakConnectionHandle;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
-use super::{RefusalBackoff, Sessions, Slot, Victims};
+use super::{Refusal, RefusalBackoff, Sessions, Side, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
@@ -111,6 +111,32 @@ impl Inner {
 
     pub(crate) fn slot(&mut self, peer: EndpointId) -> &mut Slot {
         self.slots.entry(peer).or_insert_with(Slot::new)
+    }
+
+    /// Whether a round with `peer` runs, offered or answered.
+    pub(crate) fn negotiating(&self, peer: EndpointId) -> bool {
+        self.slots
+            .get(&peer)
+            .is_some_and(|slot| slot.state.is_held())
+    }
+
+    /// Why no round with `peer` can start now, for what the table knows of the peer alone. Only our own offer waits
+    /// after a refusal: a peer that offers is not refusing us now.
+    pub(crate) fn round_refusal(
+        &self,
+        peer: EndpointId,
+        side: Side,
+        now: Instant,
+    ) -> Option<Refusal> {
+        if self.denied.contains(&peer) {
+            Some(Refusal::Denied)
+        } else if self.negotiating(peer) {
+            Some(Refusal::InFlight)
+        } else if side == Side::Offering && self.refused.on_cooldown(&peer, now) {
+            Some(Refusal::Cooling)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn rounds_in_flight(&self) -> usize {

@@ -331,8 +331,7 @@ pub(crate) async fn retry_direct(
     for address in rest {
         lanes::retry_one(state, context, address, distrust_links).await;
     }
-    let pick = lanes::lane_pick();
-    for address in lanes::plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick) {
+    for address in lanes::plan_lane_offers(&state.webrtc_admission, lane) {
         lanes::retry_one(state, context, address, distrust_links).await;
     }
 }

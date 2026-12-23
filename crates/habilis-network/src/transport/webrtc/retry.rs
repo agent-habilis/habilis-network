@@ -1,5 +1,6 @@
 //! The retry tick: re-attempts the sessions a peer still lacks.
 
+use super::session_policy::SessionPlan;
 use super::{lane_needs, negotiate_session, session_policy};
 use crate::daemon::handler_ctx::HandlerCtx;
 
@@ -70,13 +71,25 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
     peers.sort_unstable_by_key(|address| address.id);
     // The lane offers are paced like those of `retry_direct`: one helper decides how many a
     // pass starts and which, so that the two passes do not add up to a round per member.
-    let (lane, rest): (Vec<_>, Vec<_>) = peers
+    let (lane, mut offers): (Vec<_>, Vec<_>) = peers
         .into_iter()
         .partition(|address| own_needs_lane || lane_needs::needs_webrtc_lane(address));
-    let pick = probe::lane_pick();
-    let lane = probe::plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick);
-    let mut offers: Vec<EndpointAddr> = rest;
-    offers.extend(lane);
+    let mut ready = Vec::new();
+    for address in lane {
+        let facts = negotiate_session::facts_of(state, context, &address);
+        match facts.map(session_policy::session_plan) {
+            Some(SessionPlan::Offer { .. }) if state.webrtc_admission.can_offer(address.id) => {
+                ready.push(address);
+            }
+            // No round can start now, so the pair takes no place. A directed send must not trust its stale proof
+            // until one can.
+            Some(SessionPlan::Offer { demote: true, .. }) => {
+                negotiate_session::take_proof_back(state, address.id);
+            }
+            _ => {}
+        }
+    }
+    offers.extend(probe::plan_lane_offers(&state.webrtc_admission, ready));
     for address in offers {
         negotiate_session::negotiate_session(state, context, address.id, address);
     }

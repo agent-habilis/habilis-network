@@ -30,7 +30,7 @@ impl AdmissionGuard {
     }
 
     /// This round failed for no reason that lasts (ICE, signaling, or timeout): the peer rests, see
-    /// [`SignalAdmission::is_left_out`].
+    /// [`SignalAdmission::is_resting`].
     pub(crate) fn note_failed(&self) {
         let rest = self.while_held(|refused, now| refused.note_failed(self.peer, now));
         if let Some(since) = rest.flatten() {

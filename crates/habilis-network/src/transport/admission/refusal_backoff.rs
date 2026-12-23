@@ -98,15 +98,8 @@ impl RefusalBackoff {
         self.last(peer, now).is_some_and(|last| last.waits(now))
     }
 
-    /// Whether the pass at the end of a round leaves `peer` out: it rests, or our next offer to it waits. An offer
-    /// that the table refuses starts no round, and it would take the place of a peer that can have one.
-    pub(crate) fn is_left_out(&self, peer: &EndpointId, now: Instant) -> bool {
-        self.last(peer, now)
-            .is_some_and(|last| last.rests() || last.waits(now))
-    }
-
-    /// Whether `peer` rests after a round that failed.
-    fn rests(&self, peer: &EndpointId, now: Instant) -> bool {
+    /// Whether `peer` rests after a round that failed: the pass at the end of a round leaves it out.
+    pub(crate) fn rests(&self, peer: &EndpointId, now: Instant) -> bool {
         self.last(peer, now).is_some_and(|last| last.rests())
     }
 

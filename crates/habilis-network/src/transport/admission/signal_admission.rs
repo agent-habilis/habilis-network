@@ -217,7 +217,7 @@ impl SignalAdmission {
     where
         Handle: Sessions + Clone,
     {
-        self.admit(peer, handle, now, false)
+        self.admit(peer, handle, now, Side::Answering)
     }
 
     pub(crate) fn admit<Handle>(
@@ -225,7 +225,7 @@ impl SignalAdmission {
         peer: EndpointId,
         handle: &Handle,
         now: Instant,
-        outgoing: bool,
+        side: Side,
     ) -> Result<AdmissionGuard, Refusal>
     where
         Handle: Sessions + Clone,
@@ -234,32 +234,21 @@ impl SignalAdmission {
         if inner.closed {
             return Err(Refusal::ShuttingDown);
         }
-        if inner.denied.contains(&peer) {
-            return Err(Refusal::Denied);
-        }
-        if inner
-            .slots
-            .get(&peer)
-            .is_some_and(|slot| slot.state.is_held())
-        {
-            return Err(Refusal::InFlight);
+        if let Some(refusal) = inner.round_refusal(peer, side, now) {
+            return Err(refusal);
         }
         // Nesting the transport's own lock is safe: it is a leaf, with no path
         // back into us.
         if handle.has_session(&peer) {
             return Err(Refusal::HaveSession);
         }
-        // Only our own offer waits: a peer that offers is not refusing us now.
-        if outgoing && inner.refused.on_cooldown(&peer, now) {
-            return Err(Refusal::Cooling);
-        }
         // Only the offer of the peer: our own offer, from a frame that is held for it, is a send.
-        if !outgoing && inner.we_evicted.holds(&peer, now) {
+        if side == Side::Answering && inner.we_evicted.holds(&peer, now) {
             return Err(Refusal::Evicted);
         }
         // The remote side of a pinned pair is not pinned on its own side, and offers. A session
         // would take a unit, or evict a peer, at the ceiling that pinned the pair.
-        if !outgoing && inner.ceiling.pinned(peer) {
+        if side == Side::Answering && inner.ceiling.pinned(peer) {
             return Err(Refusal::Pinned);
         }
         // At the cap, a sample first: a session that ended frees its unit only when it is reaped.
@@ -273,11 +262,6 @@ impl SignalAdmission {
             // the table keeps the hub as a shared trait object
             inner.hub = Some(Arc::new(handle.clone()));
         }
-        let side = if outgoing {
-            Side::Offering
-        } else {
-            Side::Answering
-        };
         let epoch = inner.slot(peer).begin(side);
         drop(inner);
         Ok(AdmissionGuard {
@@ -309,7 +293,7 @@ impl SignalAdmission {
     where
         Handle: Sessions + Clone,
     {
-        self.admit(peer, handle, now, true)
+        self.admit(peer, handle, now, Side::Offering)
     }
 
     /// The peer offers a session while this node's own offer to it runs: give ours up, so that the
@@ -435,10 +419,20 @@ impl SignalAdmission {
         });
     }
 
-    /// Whether the pass at the end of a round leaves `peer` out: it rests after a round that failed, until
-    /// [`Self::end_rest_later`] ends the rest, or our next offer to it waits after a refusal.
-    pub(crate) fn is_left_out(&self, peer: &EndpointId) -> bool {
-        self.lock().refused.is_left_out(peer, Instant::now())
+    /// Whether `peer` rests after a round that failed: the pass at the end of a round leaves it out, until
+    /// [`Self::end_rest_later`] ends the rest.
+    pub(crate) fn is_resting(&self, peer: &EndpointId) -> bool {
+        self.lock().refused.rests(peer, Instant::now())
+    }
+
+    /// Whether an offer of this node to `peer` can start a round now: the table refuses none with the peer, and the
+    /// pair is not pinned to multihop, which the plan of a session leaves alone. This reads the reasons of the peer
+    /// alone. A table that is closed refuses each peer, and only a route table ([`Self::new_route_table`]) refuses at
+    /// its cap.
+    pub(crate) fn can_offer(&self, peer: EndpointId) -> bool {
+        let inner = self.lock();
+        let refusal = inner.round_refusal(peer, Side::Offering, Instant::now());
+        refusal.is_none() && !inner.ceiling.pinned(peer)
     }
 
     /// Whether a `WebRTC` negotiation round with `peer` has failed, or was refused, since its last success. A peer
@@ -474,10 +468,7 @@ impl SignalAdmission {
 
     /// Whether a round with `peer` holds a slot right now, in either role.
     pub(crate) fn negotiating(&self, peer: EndpointId) -> bool {
-        self.lock()
-            .slots
-            .get(&peer)
-            .is_some_and(|slot| slot.state.is_held())
+        self.lock().negotiating(peer)
     }
 
     /// Woken once, with a stored permit, after any round ended: several ends in a row wake it

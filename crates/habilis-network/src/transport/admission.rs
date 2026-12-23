@@ -1055,7 +1055,7 @@ mod tests {
                     start_over(&admission, peer(35));
                     let left = (
                         admission.has_failed_round(&peer(35)),
-                        admission.is_left_out(&peer(35)),
+                        admission.is_resting(&peer(35)),
                     );
                     assert_eq!(left, (false, false), "(failure, rest) left after {what}");
                 }
@@ -1089,7 +1089,7 @@ mod tests {
                     note(&guard);
 
                     assert!(
-                        !admission.has_failed_round(&peer(36)) && !admission.is_left_out(&peer(36)),
+                        !admission.has_failed_round(&peer(36)) && !admission.is_resting(&peer(36)),
                         "{what} of the round that was given up is left"
                     );
                     assert!(
