@@ -57,6 +57,62 @@ fn leaf_map(reader: &mut impl io::Read) -> Result<ChunkMap, ChunkError> {
     Ok(builder.finish())
 }
 
+/// What a write to a file changes in its stat: its size and modification time, and on unix its
+/// change time, which a writer that restores the modification time still moves.
+#[derive(Debug, PartialEq, Eq)]
+struct Version {
+    len: u64,
+    modified: Option<time::SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Version {
+    fn of(meta: &fs::Metadata) -> Self {
+        let modified = meta.modified().ok();
+        Self {
+            len: meta.len(),
+            modified,
+            #[cfg(unix)]
+            changed: Self::changed(meta),
+        }
+    }
+
+    /// The change time of the file, in seconds and nanoseconds.
+    #[cfg(unix)]
+    fn changed(meta: &fs::Metadata) -> (i64, i64) {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.ctime(), meta.ctime_nsec())
+    }
+}
+
+/// The leaf row of what `reader` gives, refused when the file changed while it was read.
+///
+/// A rewrite during the read gives a row that mixes the two versions: its root names neither, so
+/// it can never be served, and its coverage still says complete. The size check of the caller does
+/// not see a rewrite of the same size, so the stat of the file is taken before and after the
+/// read, by `stat`, and the row is kept only when the two are the same.
+fn leaf_map_of_one_version<Reader: io::Read>(
+    reader: &mut Reader,
+    stat: impl Fn(&Reader) -> io::Result<fs::Metadata>,
+    path: &Path,
+) -> Result<ChunkMap, ChunkError> {
+    let version = |source: &Reader| {
+        stat(source)
+            .map(|meta| Version::of(&meta))
+            .map_err(store(|| format!("stat {}", path.display())))
+    };
+    let before = version(reader)?;
+    let map = leaf_map(reader)?;
+    if version(reader)? != before {
+        return Err(ChunkError::Malformed(format!(
+            "{} changed while being read",
+            path.display()
+        )));
+    }
+    Ok(map)
+}
+
 /// One file this origin serves, where it sits.
 #[derive(Debug, Clone)]
 struct Borrowed {
@@ -120,7 +176,7 @@ impl DiskOrigin {
         let path = path.as_ref().to_path_buf();
         let mut handle =
             fs::File::open(&path).map_err(store(|| format!("opening {}", path.display())))?;
-        let map = leaf_map(&mut handle)?;
+        let map = leaf_map_of_one_version(&mut handle, fs::File::metadata, &path)?;
         if map.size() != file.size {
             return Err(ChunkError::Malformed(format!(
                 "{} is {} bytes but was described as {}; it changed while being read",
@@ -380,7 +436,9 @@ pub fn max_read_window() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::{env, fs, io, process};
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    use std::path::PathBuf;
+    use std::{env, fs, io, process, time};
 
     use crate::{CHUNK_BYTES_USIZE, chunk_hash};
 
@@ -489,6 +547,63 @@ mod tests {
             went.expect("a refusal, not an error"),
             None,
             "a file that went has no chunk"
+        );
+    }
+
+    /// A file that a writer rewrites in place, at the same size, once its first chunk was read.
+    struct RewrittenMidRead {
+        file: fs::File,
+        path: PathBuf,
+        given: usize,
+        rewrite: Option<Vec<u8>>,
+    }
+
+    impl io::Read for RewrittenMidRead {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.given >= CHUNK_BYTES_USIZE
+                && let Some(bytes) = self.rewrite.take()
+            {
+                let mut writer = fs::OpenOptions::new().write(true).open(&self.path)?;
+                writer.seek(SeekFrom::Start(0))?;
+                writer.write_all(&bytes)?;
+            }
+            let read = self.file.read(buffer)?;
+            self.given += read;
+            Ok(read)
+        }
+    }
+
+    /// A rewrite of the same size during the read is refused: the row would mix the two versions,
+    /// and its root would name neither.
+    #[test]
+    fn a_same_size_rewrite_during_the_read_is_refused() {
+        let folder =
+            env::temp_dir().join(format!("habilis-network-chunks-rewrite-{}", process::id()));
+        fs::create_dir_all(&folder).expect("a temp folder");
+        let path = folder.join("rewritten.bin");
+        fs::write(&path, vec![1u8; CHUNK_BYTES_USIZE * 2]).expect("write the first version");
+        // An old mtime, so that the rewrite moves it on a file system with coarse timestamps too.
+        let old = time::UNIX_EPOCH + time::Duration::from_secs(1_000_000_000);
+        let file = fs::File::open(&path).expect("open the file");
+        let writer = fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open the file to write");
+        writer.set_modified(old).expect("set an old mtime");
+        let mut reader = RewrittenMidRead {
+            file,
+            path: path.clone(),
+            given: 0,
+            rewrite: Some(vec![2u8; CHUNK_BYTES_USIZE * 2]),
+        };
+
+        let map =
+            super::leaf_map_of_one_version(&mut reader, |reader| reader.file.metadata(), &path);
+        let _ = fs::remove_dir_all(&folder);
+
+        assert!(
+            matches!(map, Err(crate::ChunkError::Malformed(_))),
+            "a row of two versions is refused, got {map:?}"
         );
     }
 }
