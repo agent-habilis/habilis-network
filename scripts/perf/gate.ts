@@ -1,7 +1,7 @@
 import { loadavg } from "node:os";
 
 // The load gates of the benchmark, accepted by the leader: see README.md, "Load gates". The phase numbers come
-// from the idle meshes on nyc-macmini1 (8 cores). The start numbers were widened on 2026-11-02: the host
+// from the idle meshes on the perf host (8 cores). The start numbers were widened on 2026-11-02: the host
 // idles at load1 1.5 to 1.76 with none of our daemons, so the first start gate (1.5) never opened. The pair gate
 // was changed on 2026-11-07, after it voided two pairs of arms that differ in load: see README.md, "Load gates".
 

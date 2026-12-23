@@ -1,6 +1,7 @@
 //! Tests of the directory.
 
 use habilis_network_util::clock::Instant;
+use habilis_network_util::js_number::JsUint;
 use std::time::Duration;
 
 use super::{Ad, ListingChange, Listings, directory_mesh};
@@ -113,7 +114,7 @@ fn ad_round_trips_through_body() {
     let advertised = advertised_id("demo");
     let ad = Ad {
         id: advertised.clone(),
-        peers: 4,
+        peers: JsUint::from(4),
     };
     let body = ad.to_body();
     let parsed = Ad::parse(body.as_str()).expect("ad parses");
@@ -122,7 +123,8 @@ fn ad_round_trips_through_body() {
         "an ad round trips its id through the body"
     );
     assert_eq!(
-        parsed.peers, 4,
+        parsed.peers,
+        JsUint::from(4),
         "an ad round trips its peer count through the body"
     );
 }
@@ -148,7 +150,7 @@ fn note_found_then_updated_then_expire_lost() {
     let advertised = advertised_id("demo");
     let body = Ad {
         id: advertised.clone(),
-        peers: 2,
+        peers: JsUint::from(2),
     }
     .to_body();
 
@@ -167,13 +169,17 @@ fn note_found_then_updated_then_expire_lost() {
         "demo",
         "the found listing keeps its name"
     );
-    assert_eq!(listing.peers, 2, "the found listing counts two peers");
+    assert_eq!(
+        listing.peers,
+        JsUint::from(2),
+        "the found listing counts two peers"
+    );
     assert!(listing.public, "the found listing is public");
 
     // Re-ad with a changed peer count ⇒ Updated.
     let refreshed = Ad {
         id: advertised,
-        peers: 5,
+        peers: JsUint::from(5),
     }
     .to_body();
     let second_event = dir.note(refreshed.as_str(), start + Duration::from_secs(20));
@@ -183,7 +189,7 @@ fn note_found_then_updated_then_expire_lost() {
     );
     assert_eq!(
         dir.snapshot().next().expect("one listing").peers,
-        5,
+        JsUint::from(5),
         "the updated listing counts five peers"
     );
 
@@ -203,7 +209,7 @@ fn unchanged_re_ad_refreshes_liveness_without_an_event() {
     let _guard = ::habilis_network_test_tracing::init();
     let body = Ad {
         id: advertised_id("demo"),
-        peers: 3,
+        peers: JsUint::from(3),
     }
     .to_body();
     let mut dir = Listings::new();
@@ -252,4 +258,38 @@ fn junk_directory_traffic_is_ignored() {
         dir.snapshot().next().is_none(),
         "junk directory traffic adds no listing"
     );
+}
+
+/// The ad of the mesh number `number`, as a directory message body.
+fn ad_body(number: u16) -> String {
+    use crate::crypto::Seed;
+    use crate::meshes::{Mesh, MeshConfig};
+
+    let mut seed = [0u8; 32];
+    seed[..2].copy_from_slice(&number.to_be_bytes());
+    let mesh = Mesh::try_new(Seed::new(seed), directory("chat"), MeshConfig::loopback())
+        .expect("a loopback mesh");
+    format!(r#"{{"id":"{mesh}","peers":1}}"#)
+}
+
+/// Which listing goes when the set is full is the one that arrived first among equal last-seen
+/// instants, so it does not depend on the order of a hash map: every ad here has the same instant,
+/// and the 257th ad takes the place of the first.
+#[test]
+fn the_listing_that_goes_when_the_set_is_full_is_the_first_to_arrive() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let now = Instant::now();
+    let bodies: Vec<String> = (0..257).map(ad_body).collect();
+    for _ in 0..4 {
+        let mut listings = Listings::new();
+        for body in &bodies {
+            let _ = listings.note(body, now);
+        }
+        let snapshot: Vec<_> = listings.snapshot().collect();
+        let first = Ad::parse(&bodies[0]).expect("the first ad parses").id;
+        let last = Ad::parse(&bodies[256]).expect("the last ad parses").id;
+        assert_eq!(snapshot.len(), 256, "the set holds its cap");
+        assert!(listings.get(&first).is_none(), "the first to arrive went");
+        assert!(listings.get(&last).is_some(), "the 257th ad is kept");
+    }
 }

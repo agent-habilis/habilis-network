@@ -1,0 +1,6 @@
+alpn	habilis-network/stream/1
+done	0
+unknown	1
+taken	2
+relay-refused	3
+abandoned	4

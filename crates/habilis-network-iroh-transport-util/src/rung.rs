@@ -1,15 +1,7 @@
-#[cfg(feature = "test-hooks")]
-use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use iroh::endpoint::transports::{Addr, FourTuple, PathSelectionData, Transmit};
 
-#[cfg(feature = "test-hooks")]
-use std::sync;
-#[cfg(feature = "test-hooks")]
-use std::sync::atomic;
-#[cfg(feature = "test-hooks")]
-use std::sync::atomic::Ordering;
 use std::{iter, net};
 /// The RTT that another path of a rung must beat the current path by before the selection moves to it. It is
 /// the value of `RTT_SWITCHING_MIN` in the default selector of iroh (`BiasedRttPathSelector`, in
@@ -64,20 +56,27 @@ where
 fn lowest_rtt<'a>(
     iter: impl Iterator<Item = &'a PathSelectionData<'a>>,
 ) -> Option<&'a PathSelectionData<'a>> {
-    let mut best: Option<(&PathSelectionData<'_>, Duration)> = None;
-    let mut fallback: Option<&PathSelectionData<'_>> = None;
-    for path in iter {
+    lowest_measured(iter.map(|path| (path, path.stats().map(|stats| stats.rtt))))
+}
+
+/// The item with the lowest measured RTT, the first of equal ones, or the first item when none is measured.
+fn lowest_measured<Item>(items: impl Iterator<Item = (Item, Option<Duration>)>) -> Option<Item>
+where
+    Item: Copy,
+{
+    let mut best: Option<(Item, Duration)> = None;
+    let mut fallback: Option<Item> = None;
+    for (item, measured) in items {
         if fallback.is_none() {
-            fallback = Some(path);
+            fallback = Some(item);
         }
-        if let Some(stats) = path.stats() {
-            let rtt = stats.rtt;
-            if best.is_none_or(|(_, known)| rtt < known) {
-                best = Some((path, rtt));
-            }
+        if let Some(rtt) = measured
+            && best.is_none_or(|(_, known)| rtt < known)
+        {
+            best = Some((item, rtt));
         }
     }
-    best.map(|(path, _)| path).or(fallback)
+    best.map(|(item, _)| item).or(fallback)
 }
 
 /// Whether the current path `kept` stays selected against `best`: it has no stats yet, or `best` is not faster than it by
@@ -86,7 +85,13 @@ fn stays(kept: &PathSelectionData<'_>, best: &PathSelectionData<'_>) -> bool {
     let (Some(kept_stats), Some(best_stats)) = (kept.stats(), best.stats()) else {
         return true;
     };
-    kept_stats.rtt < best_stats.rtt + RTT_SWITCHING_MIN
+    stays_at(kept_stats.rtt, best_stats.rtt)
+}
+
+/// Whether a path measured at `kept` stays against one measured at `best`: `best` is not faster by
+/// `RTT_SWITCHING_MIN`. It compares the gap, so no RTT overflows it.
+fn stays_at(kept: Duration, best: Duration) -> bool {
+    kept.saturating_sub(best) < RTT_SWITCHING_MIN
 }
 
 /// One rung of the path ladder, best first: a direct IP path, then `WebRTC`, then
@@ -382,235 +387,11 @@ pub fn is_blocked_to(
 }
 
 #[cfg(feature = "test-hooks")]
-static IP_BLOCKED: atomic::AtomicBool = atomic::AtomicBool::new(false);
-
+mod hooks;
 #[cfg(feature = "test-hooks")]
-type PortBlocks = sync::Mutex<Option<HashMap<iroh::EndpointId, HashSet<u16>>>>;
-
-#[cfg(feature = "test-hooks")]
-static IP_BLOCKED_TO: PortBlocks = sync::Mutex::new(None);
-
-#[cfg(feature = "test-hooks")]
-static RUNGS_BLOCKED: sync::Mutex<Option<HashSet<(iroh::EndpointId, Rung)>>> =
-    sync::Mutex::new(None);
-
-#[cfg(feature = "test-hooks")]
-static RUNGS_BLOCKED_TO: sync::Mutex<Option<HashSet<(iroh::EndpointId, Rung, iroh::EndpointId)>>> =
-    sync::Mutex::new(None);
-
-/// The pure table behind [`blocked`]: whether `rung` is taken from `local`, for a
-/// path whose IP remote is `remote` (`None` for a path that has no IP address).
-/// A block of one remote endpoint ([`block_rung_to`]) is not read here: use
-/// [`is_blocked_to`] for a path that may have one.
-///
-/// # Panics
-///
-/// Panics if another thread panicked while it held a block table.
-///
-/// # Examples
-///
-/// It reads the path selection of a live connection, so the doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network_iroh_transport_util::{Rung, is_blocked};
-///
-/// # fn demo(local: iroh::EndpointId) -> bool {
-/// is_blocked(local, Rung::Ip, None)
-/// # }
-/// ```
-#[cfg(feature = "test-hooks")]
-#[must_use]
-pub fn is_blocked(local: iroh::EndpointId, rung: Rung, remote: Option<net::SocketAddr>) -> bool {
-    is_blocked_to(local, rung, remote, None)
-}
-
-/// [`is_blocked`], and also the blocks of one remote endpoint
-/// ([`block_rung_to`]): `remote_id` is the endpoint a `WebRTC` or a relay path
-/// leads to (`None` for a path that has no single remote id).
-///
-/// # Panics
-///
-/// Panics if another thread panicked while it held a block table.
-///
-/// # Examples
-///
-/// It reads the block list of a live connection, so the doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network_iroh_transport_util::{Rung, is_blocked_to};
-///
-/// # fn demo(local: iroh::EndpointId, remote: iroh::EndpointId) -> bool {
-/// is_blocked_to(local, Rung::Ip, None, Some(remote))
-/// # }
-/// ```
-#[cfg(feature = "test-hooks")]
-#[must_use]
-pub fn is_blocked_to(
-    local: iroh::EndpointId,
-    rung: Rung,
-    remote: Option<net::SocketAddr>,
-    remote_id: Option<iroh::EndpointId>,
-) -> bool {
-    let rung_blocked: bool = {
-        let guard = RUNGS_BLOCKED.lock().expect("rung blocks");
-        guard
-            .as_ref()
-            .is_some_and(|blocks| blocks.contains(&(local, rung)))
-    };
-    if rung_blocked {
-        return true;
-    }
-    let remote_blocked = remote_id.is_some_and(|remote_id| {
-        let guard = RUNGS_BLOCKED_TO.lock().expect("rung blocks to a remote");
-        guard
-            .as_ref()
-            .is_some_and(|blocks| blocks.contains(&(local, rung, remote_id)))
-    });
-    if remote_blocked {
-        return true;
-    }
-    rung == Rung::Ip
-        && (IP_BLOCKED.load(Ordering::SeqCst)
-            || remote.is_some_and(|remote| {
-                let guard = IP_BLOCKED_TO.lock().expect("ip blocks");
-                let ports = guard.as_ref().and_then(|blocks| blocks.get(&local));
-                ports.is_some_and(|set| set.contains(&remote.port()))
-            }))
-}
-
-/// Tests only: while set, no IP path is selected, in every endpoint of the
-/// process. iroh re-runs selection on its path-stat updates, so a live
-/// connection leaves UDP within a few seconds and returns once it is cleared.
-///
-/// # Examples
-///
-/// It changes the block list of the test hooks for the whole process, so the doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network_iroh_transport_util::block_ip_paths;
-///
-/// # fn demo() {
-/// block_ip_paths(false);
-/// # }
-/// ```
-#[cfg(feature = "test-hooks")]
-pub fn block_ip_paths(
-    // true blocks every IP path, false clears the block
-    blocked: bool,
-) {
-    IP_BLOCKED.store(blocked, Ordering::SeqCst);
-}
-
-/// Tests only: from now on the endpoint `local` selects no IP path whose remote
-/// port is one of `remote_ports`. It replaces the node's earlier set, and an
-/// empty set clears it. Another node of the process is not affected, which is
-/// what lets a test cut one group of nodes from another while each group keeps
-/// its own links. iroh tells a selector the remote *address* of a path, not the
-/// remote endpoint, so the key is the port: every address one endpoint binds
-/// shares it, and a test names the ports of the endpoints it means.
-///
-/// # Panics
-///
-/// Panics if another thread panicked while it held the block table.
-///
-/// # Examples
-///
-/// It changes the block list of the test hooks for the whole process, so the doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network_iroh_transport_util::block_ip_to;
-///
-/// # fn demo(local: iroh::EndpointId) {
-/// block_ip_to(local, [7000]);
-/// # }
-/// ```
-#[cfg(feature = "test-hooks")]
-pub fn block_ip_to(local: iroh::EndpointId, remote_ports: impl IntoIterator<Item = u16>) {
-    let ports: HashSet<u16> = remote_ports.into_iter().collect();
-    let mut blocks = IP_BLOCKED_TO.lock().expect("ip blocks");
-    let blocks = blocks.get_or_insert_with(HashMap::new);
-    if ports.is_empty() {
-        blocks.remove(&local);
-    } else {
-        blocks.insert(local, ports);
-    }
-}
-
-/// Tests only: while `blocked`, the endpoint `local` selects no path of `rung`,
-/// whoever the remote is. With [`block_ip_to`] it takes a node down the ladder
-/// one rung at a time, so a test can show each step. A path of a custom
-/// transport carries no remote id that a selector can read for multihop, so a
-/// rung is blocked whole, and another node of the process is not affected.
-///
-/// # Panics
-///
-/// Panics if another thread panicked while it held the block table.
-///
-/// # Examples
-///
-/// It changes the block list of the test hooks for the whole process, so the doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network_iroh_transport_util::{Rung, block_rung};
-///
-/// # fn demo(local: iroh::EndpointId) {
-/// block_rung(local, Rung::Ip, false);
-/// # }
-/// ```
-#[cfg(feature = "test-hooks")]
-pub fn block_rung(
-    local: iroh::EndpointId,
-    rung: Rung,
-    // true blocks the rung for local, false clears it
-    blocked: bool,
-) {
-    let mut blocks = RUNGS_BLOCKED.lock().expect("rung blocks");
-    let blocks = blocks.get_or_insert_with(HashSet::new);
-    if blocked {
-        blocks.insert((local, rung));
-    } else {
-        blocks.remove(&(local, rung));
-    }
-}
-
-/// Tests only: while `blocked`, the endpoint `local` selects no path of `rung`
-/// that leads to the endpoint `remote`, and keeps the same rung to every other
-/// remote. It is [`block_rung`] for one remote, which a test needs to cut one pair
-/// of a group of nodes. Only a `WebRTC` path and a relay path name their remote in
-/// their address ([`remote_id_of`]), so only those two rungs are blocked this way:
-/// the block of any other rung has no effect.
-///
-/// # Panics
-///
-/// Panics if another thread panicked while it held the block table.
-///
-/// # Examples
-///
-/// It changes the block list of the test hooks for the whole process, so the doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network_iroh_transport_util::{Rung, block_rung_to};
-///
-/// # fn demo(local: iroh::EndpointId, remote: iroh::EndpointId) {
-/// block_rung_to(local, Rung::Ip, remote, false);
-/// # }
-/// ```
-#[cfg(feature = "test-hooks")]
-pub fn block_rung_to(
-    local: iroh::EndpointId,
-    rung: Rung,
-    remote: iroh::EndpointId,
-    // true blocks the rung from local to remote, false clears it
-    blocked: bool,
-) {
-    let mut blocks = RUNGS_BLOCKED_TO.lock().expect("rung blocks to a remote");
-    let blocks = blocks.get_or_insert_with(HashSet::new);
-    if blocked {
-        blocks.insert((local, rung, remote));
-    } else {
-        blocks.remove(&(local, rung, remote));
-    }
-}
+pub use hooks::{
+    block_ip_paths, block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to,
+};
 
 /// Undo a transmit's GSO batching: one QUIC datagram per element.
 ///
@@ -662,6 +443,9 @@ pub fn split_segments(contents: &[u8], segment_size: Option<usize>) -> impl Iter
     }))
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -670,7 +454,7 @@ mod tests {
     use iroh::endpoint::PathStats;
     use iroh::endpoint::transports::{Addr, FourTuple, PathSelectionData};
 
-    use super::{best_of, climb, custom_rung};
+    use super::{best_of, climb, custom_rung, stays_at};
 
     /// An IP path to `port` on the host.
     fn ip(port: u16) -> FourTuple {
@@ -823,5 +607,74 @@ mod tests {
             Some(&direct),
             "a direct path beats the relay whatever the RTT"
         );
+    }
+
+    #[test]
+    fn a_path_stays_against_an_rtt_at_the_top_of_the_range() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(
+            stays_at(Duration::MAX, Duration::MAX),
+            "equal RTTs stay, even at the largest span"
+        );
+        assert!(
+            !stays_at(Duration::MAX, Duration::ZERO),
+            "a far faster path moves the selection"
+        );
+    }
+
+    /// Of paths with the same RTT the first is kept, and a faster one later takes over.
+    #[test]
+    fn the_first_of_equal_rtts_is_the_lowest_and_a_faster_later_one_wins() {
+        let ms = Duration::from_millis;
+        let equal = [(1_u8, Some(ms(10))), (2, Some(ms(10)))];
+        assert_eq!(
+            super::lowest_measured(equal.into_iter()),
+            Some(1),
+            "the first of two equal RTTs is the lowest"
+        );
+        let faster_later = [(1_u8, Some(ms(10))), (2, Some(ms(9)))];
+        assert_eq!(
+            super::lowest_measured(faster_later.into_iter()),
+            Some(2),
+            "a later path with a lower RTT is the lowest"
+        );
+        let unmeasured = [(1_u8, None), (2, None)];
+        assert_eq!(
+            super::lowest_measured(unmeasured.into_iter()),
+            Some(1),
+            "with no measure the first path is kept"
+        );
+    }
+
+    /// A path stays against one that is faster by less than the switching minimum, and goes against one that is faster by exactly it.
+    #[test]
+    fn a_path_goes_at_exactly_the_switching_minimum_and_stays_below_it() {
+        let kept = Duration::from_millis(50);
+        let min = super::RTT_SWITCHING_MIN;
+        let just_inside = kept.saturating_sub(min) + Duration::from_millis(1);
+        assert!(stays_at(kept, just_inside), "a gap below the minimum stays");
+        assert!(
+            !stays_at(kept, kept.saturating_sub(min)),
+            "a gap of exactly the minimum goes"
+        );
+    }
+
+    /// Without the test hooks nothing is blocked, for any rung and any path.
+    #[cfg(not(feature = "test-hooks"))]
+    #[test]
+    fn without_the_test_hooks_nothing_is_blocked() {
+        let local = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let remote = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        for rung in super::Rung::LADDER {
+            assert!(
+                !super::is_blocked(local, rung, None),
+                "{rung:?} is blocked with no hook"
+            );
+            assert!(
+                !super::is_blocked_to(local, rung, None, Some(remote)),
+                "{rung:?} to a remote is blocked with no hook"
+            );
+        }
     }
 }

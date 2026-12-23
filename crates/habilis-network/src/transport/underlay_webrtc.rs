@@ -61,6 +61,27 @@ mod tests {
         }
     }
 
+    /// A neighbor listed twice takes one place of the room, not two: the cap goes to different peers.
+    #[test]
+    fn a_neighbor_listed_twice_takes_one_place_of_the_room() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (low, high) = ordered();
+        let other = (3..=250)
+            .map(id)
+            .find(|candidate| low < *candidate && *candidate != high)
+            .expect("an id above the low one");
+        let (first, second) = if high < other {
+            (high, other)
+        } else {
+            (other, high)
+        };
+        assert_eq!(
+            plan::plan(low, &[first, first, second], &[first, second], &[], 2).dial,
+            [first, second],
+            "the room of two goes to two different peers"
+        );
+    }
+
     #[test]
     fn the_lower_id_dials_a_wanted_neighbor_with_no_session() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -190,6 +211,26 @@ mod tests {
         );
     }
 
+    /// A neighbor that is wanted keeps its session: the plan dials a wanted neighbor and detaches a session that is
+    /// not kept, so a neighbor that is wanted and not kept is dialed one tick and detached the next, for ever. A
+    /// neighbor whose application path is on IP, and whose underlay address has no IP entry, is such a neighbor.
+    #[test]
+    fn every_wanted_neighbor_is_kept() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (member, other) = (id(61), id(62));
+        let neighbors = vec![(member, relay_only(id(63)))];
+        let on_ip = neighbor_kinds(other, member, other);
+
+        let wanted = plan::wanted_underlays(&neighbors, UdpTransport::Present, &on_ip);
+        let kept = plan::kept_underlays(&neighbors, UdpTransport::Present, &on_ip);
+
+        let wanted_ids: Vec<EndpointId> = wanted.iter().map(|address| address.id).collect();
+        assert!(
+            wanted_ids.iter().all(|peer| kept.contains(peer)),
+            "a neighbor on IP whose underlay has no IP is wanted and not kept: wanted {wanted_ids:?}, kept {kept:?}"
+        );
+    }
+
     /// The rule above is for the lower id: `plan` dials only from there. A node with the higher
     /// underlay id wants the session and waits for the offer.
     #[test]
@@ -255,9 +296,9 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (low, high) = ordered();
         let (member, other) = (id(31), id(32));
-        let neighbor = vec![(member, EndpointAddr::new(high))];
+        let neighbor = vec![(member, reachable_over_ip(high))];
         let kept_with = |kind_of: &dyn Fn(EndpointId) -> Option<PathKind>| {
-            plan::kept_underlays(&neighbor, kind_of)
+            plan::kept_underlays(&neighbor, UdpTransport::Present, kind_of)
         };
 
         let on_webrtc = kept_with(&neighbor_kinds(member, other, other));
@@ -289,7 +330,11 @@ mod tests {
             "the pair climbed to IP"
         );
 
-        let left = plan::kept_underlays(&[], neighbor_kinds(member, other, other));
+        let left = plan::kept_underlays(
+            &[],
+            UdpTransport::Present,
+            neighbor_kinds(member, other, other),
+        );
         assert_eq!(
             plan::plan(low, &[], &left, &[high], usize::MAX),
             Plan {

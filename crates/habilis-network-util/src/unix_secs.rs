@@ -152,6 +152,9 @@ impl fmt::Display for UnixSecs {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod unix_secs_tests {
     use std::time::Duration;
@@ -281,22 +284,6 @@ mod unix_secs_tests {
             UnixSecs::MAX.as_secs(),
             i64::MAX,
             "max holds i64 max as its count"
-        );
-    }
-
-    #[test]
-    fn it_round_trips_its_little_endian_bytes() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let point = UnixSecs::from(1_700_000_000);
-        assert_eq!(
-            point.to_le_bytes(),
-            1_700_000_000_i64.to_le_bytes(),
-            "the little endian bytes are the count's bytes"
-        );
-        assert_eq!(
-            UnixSecs::from(point.to_le_bytes()),
-            point,
-            "the little endian bytes round trip"
         );
     }
 

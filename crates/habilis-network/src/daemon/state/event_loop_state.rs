@@ -2,11 +2,14 @@
 use super::TestDrop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use super::TestHold;
+use super::key_of_error::KeysNamed;
 use super::peer_info_flood::PeerInfoFlood;
+use super::visit::VisitFacts;
 use super::{
-    BeaconNote, DirectCounts, DirectState, IdleCounters, KeyOfError, Latch, MeshChunks,
-    MeshSecrets, PingRound, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
-    Standing, StateInit, Syncing,
+    BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, IdleCounters,
+    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound,
+    QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit,
+    Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -14,6 +17,8 @@ use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 
+#[cfg(feature = "host")]
+use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -25,6 +30,7 @@ use std::time::Duration;
 
 use iroh::{EndpointAddr, EndpointId};
 
+use super::own_run_gate::{OwnRunGate, own_run_gate};
 use super::proof_exchange::ProofExchange;
 use crate::chunk_fetch::{ChunkServeBudget, Fetches};
 #[cfg(feature = "host")]
@@ -32,6 +38,7 @@ use crate::daemon::state_file::StateFile;
 use crate::gossip::digest_round::DigestRound;
 use crate::gossip::outstanding_pulls::OutstandingPulls;
 use crate::gossip::serve_budget::ServeBudget;
+use crate::lifecycle::suspend_ledger::SuspendLedger;
 use crate::protocol::identity::{Identity, IdentityProof, verify_proof};
 use crate::protocol::meshes::Mesh;
 use crate::protocol::messages::{Authored, Message, Verified, WireFrame};
@@ -40,6 +47,8 @@ use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::bounded_queue::BoundedQueue;
 use crate::util::clock::Instant;
 use crate::util::cooldown::Cooldown;
+use crate::util::jitter::{self, JitterFraction, Spread};
+use crate::util::js_number::JsUint;
 use habilis_network_chunks::{Root, chunk_count};
 use habilis_network_doc::{ChunkPointer, SliceError, SliceIngest, SliceLimits, SliceStore};
 use habilis_network_protocol::ContentHash;
@@ -52,6 +61,9 @@ use crate::util::tuning::{
 
 use crate::gossip::lan;
 use crate::protocol::crypto;
+/// How far the re-graft after a link loss moves either way: 30 % of [`REGRAFT_AFTER`].
+const REGRAFT_JITTER: JitterFraction = JitterFraction::new(0.3);
+
 #[cfg(test)]
 use crate::testing;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -72,14 +84,6 @@ pub(crate) struct LiveRun {
     pub(crate) last: UnixSecs,
     pub(crate) at: Instant,
     pub(crate) count: u8,
-}
-
-/// A stretch of time that the wall clock counted and the monotonic clock did not, seen by the
-/// sweep, and not yet vouched for by a peer. See `heartbeat::note_suspend`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PendingSuspend {
-    pub(crate) missed: Duration,
-    pub(crate) at: Instant,
 }
 
 /// The keys that said goodbye, in two bounded sets. Any key can sign a goodbye, so the goodbyes of
@@ -105,6 +109,9 @@ impl Goodbyes {
 /// follow the live roster, which can reach `QUIET_CAP` (1024). At the cap the oldest key goes and its endpoint
 /// state with it.
 pub(crate) const REFUSED_ENDPOINTS_CAP: usize = 256;
+
+/// How many newcomers flood our `PeerInfo` on their own in one `RELINK_COOLDOWN` window.
+const NEWCOMER_FLOODS_PER_WINDOW: u8 = 4;
 /// The seal keys of unknown signers that wait for a join: 64 at most, and the oldest goes. A member
 /// mints keys for free, so the number is small: a real join follows its `PeerInfo` within a second.
 /// The cap does not follow `max_authors` on purpose. A mass join of more than 64 keys before their
@@ -136,6 +143,14 @@ pub(crate) struct ChannelDocs {
 }
 
 impl ChannelDocs {
+    /// The store of `channel` for this session: its frame overhead, and the page overheads of the session and of the worst session
+    /// of the mesh.
+    fn store(channel: protocol::Channel, frame: usize, overheads: &FrameOverheads) -> SliceStore {
+        SliceStore::new(channel, SliceLimits::default(), frame)
+            .with_page_overhead(overheads.page)
+            .with_worst_page_overhead(overheads.worst_page)
+    }
+
     fn get(&self, channel: protocol::Channel) -> &SliceStore {
         match channel {
             protocol::Channel::State => &self.state,
@@ -388,6 +403,13 @@ impl ChannelDocs {
         self.get(channel).wanted_from(page).collect()
     }
 
+    /// The most pages that a digest of `channel` can have, from any member: a store has at most its author cap of keys, and the
+    /// fewest rows that any session has are those of the longest nickname (the rows of a page depend on the nickname of its
+    /// session), so a digest has `ceil(cap / fewest rows)` pages at most.
+    pub(crate) fn max_pages(&self, channel: protocol::Channel) -> usize {
+        self.get(channel).most_pages()
+    }
+
     /// The number of keys that one pull of `channel` carries.
     pub(crate) fn pull_rows(&self, channel: protocol::Channel) -> usize {
         self.get(channel).page_rows()
@@ -486,21 +508,8 @@ pub(crate) struct ClockEvidence {
     /// in one frame. A run of frames of one key, each a time after the one before on both clocks
     /// and at the pace of our clock, shows that the peer sends now.
     pub(crate) live_run: HashMap<AuthorKey, LiveRun>,
-    /// The peers that came back from quiet and are not shown yet, because every frame so far is
-    /// stamped before our join. When the peer is shown, it is shown as returned.
-    pub(crate) returned_unshown: HashSet<AuthorKey>,
-    /// The real last-heard instant of each peer. The stall forgiveness moves the eviction mark
-    /// (`last_seen`) and leaves this one, which the roster reports.
-    pub(crate) heard: HashMap<AuthorKey, Instant>,
-    /// The silence that the wall clock counted and the monotonic clock did not (a suspend), added
-    /// to each quiet peer. A span, not a moved `Instant`: an `Instant` cannot go back past the
-    /// origin of its clock, and a browser clock starts at the page load.
-    pub(crate) quiet_aged: HashMap<AuthorKey, Duration>,
-    /// Wall-clock time that the monotonic clock missed, until a live peer vouches for it.
-    pub(crate) suspend: Option<PendingSuspend>,
-    /// The suspends that a live peer vouched for, kept for one quiet TTL. A peer that was active
-    /// then and goes quiet later is older by each suspend that came after it was last heard.
-    pub(crate) confirmed_suspends: Vec<PendingSuspend>,
+    /// The stretches that the wall clock counted and the monotonic clock did not. See `SuspendLedger`.
+    pub(crate) suspends: SuspendLedger<Instant>,
     /// The peers that left `quiet` after the quiet TTL. Their dial hint stays, because a peer that
     /// is silent for an hour and then sends again has no reason to send a `PeerInfo`: its links did
     /// not change. Bounded FIFO (cap `QUIET_CAP`), so the hints of one-shot nicknames cannot grow
@@ -517,11 +526,7 @@ impl Default for ClockEvidence {
         Self {
             step_back: HashMap::new(),
             live_run: HashMap::new(),
-            returned_unshown: HashSet::new(),
-            heard: HashMap::new(),
-            quiet_aged: HashMap::new(),
-            suspend: None,
-            confirmed_suspends: Vec::new(),
+            suspends: SuspendLedger::default(),
             lapsed_quiet: BoundedFifoSet::new(QUIET_CAP),
             name_stamp: HashMap::new(),
         }
@@ -638,6 +643,10 @@ pub struct EventLoopState {
     /// `broadcast_peer_info`; read by the `joined` and `NeighborUp` re-flood gates and by the
     /// periodic refresh.
     pub(crate) peerinfo_flood: Option<PeerInfoFlood>,
+    /// The floods that newcomers made in the current window, and when the window began. A newcomer is owed our
+    /// address at once, but a member that mints keys would make every member flood once for each key, so a window
+    /// holds a few of them (`NEWCOMER_FLOODS_PER_WINDOW`) and the rest are paid together at its end.
+    newcomer_floods: Option<(Instant, u8)>,
     /// The latches that this member has set and not yet cleared, see [`Latch`].
     pub(crate) latches: BTreeSet<Latch>,
     /// The address our last `PeerInfo` carried. `None` until the first flood.
@@ -653,12 +662,10 @@ pub struct EventLoopState {
     pub(crate) links_short: usize,
     /// The G of the last `note_link_count`, so that a link transition can refresh the count.
     link_cap: Option<usize>,
-    /// When a graft last fell back to a `Join` for a starved node.
-    pub(crate) join_fallback_at: Option<Instant>,
-    /// The peer that the last starved `Join` went to, kept beside the stamp above: the stamp is
-    /// cleared when that peer closes the dial as relay-only, because a `Join` that reached nobody
-    /// causes no churn and must not cost the node its next one.
-    pub(crate) join_target: Option<EndpointId>,
+    /// The last graft that fell back to a `Join` for a starved node, and the peer that it went to. The stamp
+    /// is cleared when that peer closes the dial as relay-only, because a `Join` that reached nobody causes no
+    /// churn and must not cost the node its next one.
+    pub(crate) join_ask: JoinAsk<Instant, EndpointId>,
     /// The peers that refused a `Neighbor` request, and the wait before they are asked again.
     pub(crate) graft_backoff: graft_backoff::GraftBackoff,
     /// The lane peers that a frame is held for, and since when. Such a peer is offered a
@@ -684,7 +691,7 @@ pub struct EventLoopState {
     pub(crate) peers: HashSet<AuthorKey>,
     /// Implicit-heartbeat tracker: author key -> last time we heard
     /// anything from that peer. Drives sweep-based eviction.
-    pub(crate) last_seen: HashMap<AuthorKey, Instant>,
+    pub(crate) heard: HeardBook,
     /// The nickname that each key of the roster last used. The roster is keyed by author key: a
     /// nickname is a label, and two live keys can hold one, so each key is a peer of its own. A key
     /// that is neither a peer, quiet nor lapsed drops its entry in the sweep.
@@ -707,9 +714,9 @@ pub struct EventLoopState {
     /// at most, and a key older than `PENDING_SEAL_KEY_TTL` is dropped when a join looks for its key.
     /// With no join, a stale key stays until the cap pushes it out: the memory is bounded by the cap.
     pending_seal_keys: VecDeque<(AuthorKey, x25519_dalek::PublicKey, Instant)>,
-    /// The keys of `refused_endpoints` in the order that they were retained, oldest first. It may hold a key
-    /// that left the map; it is cut to the keys of the map when it grows past twice the cap.
-    refused_order: VecDeque<AuthorKey>,
+    /// The keys of `refused_endpoints`, oldest first, at most the cap. A key that leaves the map leaves
+    /// this set too, so the two hold the same keys and a key has one place, the newest.
+    refused_keys: BoundedFifoSet<AuthorKey>,
     /// The newest stamp that we heard from each peer in a frame that proved it was alive, on the
     /// clock of that peer. A quiet peer returns only on a frame stamped after it: two stamps of
     /// one clock compare at any skew between that clock and ours.
@@ -750,7 +757,7 @@ pub struct EventLoopState {
     /// `last_seen` entry). Pruned to `quiet`'s membership on every sweep, so
     /// it stays bounded by `QUIET_CAP`; `roster_snapshot` only reads it for
     /// peers currently in `quiet`, so a stale entry never surfaces.
-    pub(crate) quiet_since: HashMap<AuthorKey, Instant>,
+    pub(crate) quiet_since: QuietBook,
     /// The keys that said goodbye. A key is minted per run, so a key that left never speaks again:
     /// anything it signs afterwards is a replay, whatever its timestamp says. Keyed on the key
     /// and not on the nickname, which another run may take.
@@ -767,11 +774,12 @@ pub struct EventLoopState {
     /// `peer_return`). Gates departure surfacing so a peer whose
     /// join we never showed never produces a `went quiet` / `has left`
     /// line — keeps the join-horizon view symmetric. The roster (`peers`)
-    /// stays complete for the backfill and membership; `surfaced ⊆ peers`
-    /// governs what the operator/agent is shown: the rows of the roster
-    /// snapshot hold the peers in `surfaced` and the quiet peers, and
-    /// `member_count` counts only the peers in `surfaced`.
-    pub(crate) surfaced: HashSet<AuthorKey>,
+    /// stays complete for the backfill and membership; the shown peers
+    /// govern what the operator/agent is shown: the rows of the roster
+    /// snapshot hold the shown peers and the quiet peers, and
+    /// `member_count` counts only the shown peers. A peer that came back from quiet with
+    /// frames stamped before our join is held back, and shown as returned when a frame shows it.
+    pub(crate) exposure: Exposure,
     /// Last time we broadcast anything. Lets idle daemons suppress
     /// their `Alive` keepalive when they're already chatty.
     pub(crate) last_sent_at: Instant,
@@ -783,6 +791,8 @@ pub struct EventLoopState {
     pub(crate) joined_at: UnixSecs,
     /// The steps this member has reached on its way into the mesh.
     pub(crate) standing: BTreeSet<Standing>,
+    /// Whether the overlay carries traffic: never meshed, meshed, or degraded by a fault.
+    pub(crate) overlay: Overlay,
     /// The rendezvous facts this node holds, see [`RendezvousFlag`].
     pub(crate) rendezvous_flags: BTreeSet<RendezvousFlag>,
     /// When a node that let go of the rendezvous on purpose wants it again, although it holds
@@ -916,6 +926,9 @@ pub struct EventLoopState {
     pub(crate) pending_outbound: BoundedQueue<(Verified, WireFrame)>,
     #[cfg(feature = "host")]
     pub(crate) state_file: Option<StateFile>,
+    /// The files of this run that the state refresh keeps fresh. Empty until the run hands them over.
+    #[cfg(feature = "host")]
+    pub(crate) keep_fresh: KeepFresh,
     /// The lock on the member key of this start, held as long as this node runs. Its state file
     /// holds it too (see [`state_file_holding_the_key_lock`]).
     #[expect(dead_code, reason = "held for the lock it carries, never read")]
@@ -1127,6 +1140,7 @@ impl EventLoopState {
             peer_info_proof: None,
             relink: Cooldown::new(RELINK_COOLDOWN),
             peerinfo_flood: None,
+            newcomer_floods: None,
             latches: BTreeSet::new(),
             last_flooded_addr: None,
             below_target_since: None,
@@ -1134,8 +1148,7 @@ impl EventLoopState {
             link_cap: None,
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             redials: redial::Redials::default(),
-            join_fallback_at: None,
-            join_target: None,
+            join_ask: JoinAsk::Never,
             graft_backoff: graft_backoff::GraftBackoff::default(),
             lane_wanted: HashMap::new(),
             regraft_at: HashMap::new(),
@@ -1144,25 +1157,26 @@ impl EventLoopState {
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drops_fired: 0,
             peers: HashSet::new(),
-            last_seen: HashMap::new(),
+            heard: HeardBook::default(),
             peer_endpoints: HashMap::new(),
             rendezvous_id: None,
             owed_backfill: HashMap::new(),
             quiet: BoundedFifoSet::new(QUIET_CAP),
-            quiet_since: HashMap::new(),
+            quiet_since: QuietBook::default(),
             names: HashMap::new(),
             hint_owner: HashMap::new(),
             refused_endpoints: HashMap::new(),
             seal_keys: HashMap::new(),
             pending_seal_keys: VecDeque::new(),
-            refused_order: VecDeque::new(),
+            refused_keys: BoundedFifoSet::new(REFUSED_ENDPOINTS_CAP),
             peer_stamp: HashMap::new(),
             clock_evidence: ClockEvidence::default(),
             left_keys: Goodbyes::default(),
-            surfaced: HashSet::new(),
+            exposure: Exposure::default(),
             last_sent_at: now,
             joined_at: UnixSecs::now(),
             standing: BTreeSet::from([Standing::GossipOpen]),
+            overlay: Overlay::NeverMeshed,
             rendezvous_flags: BTreeSet::from([RendezvousFlag::AnswersJsep]),
             rendezvous_return_due: None,
             rendezvous_comeback_until: None,
@@ -1204,6 +1218,8 @@ impl EventLoopState {
                 init.state_file,
                 init.keys.key_lock.clone(),
             ),
+            #[cfg(feature = "host")]
+            keep_fresh: KeepFresh::default(),
             key_lock: init.keys.key_lock,
             live_count: None,
             receive_memory: ReceiveMemory::default(),
@@ -1211,19 +1227,17 @@ impl EventLoopState {
             shard_cache: ShardCache::default(),
             chunks: init.chunks.key(chunk_key),
             docs: ChannelDocs {
-                state: SliceStore::new(
+                state: ChannelDocs::store(
                     protocol::Channel::State,
-                    SliceLimits::default(),
                     init.overheads.state,
+                    &init.overheads,
                 )
-                .with_page_overhead(init.overheads.page)
                 .with_key(state_key),
-                meta: SliceStore::new(
+                meta: ChannelDocs::store(
                     protocol::Channel::Meta,
-                    SliceLimits::default(),
                     init.overheads.meta,
+                    &init.overheads,
                 )
-                .with_page_overhead(init.overheads.page)
                 .with_key(meta_key),
             },
             identity: init.keys.session,
@@ -1280,7 +1294,7 @@ impl EventLoopState {
         let shown = self
             .peers
             .iter()
-            .filter(|peer| self.surfaced.contains(*peer));
+            .filter(|peer| self.exposure.is_surfaced(peer));
         shown.count() + 1
     }
 
@@ -1320,13 +1334,13 @@ impl EventLoopState {
     pub fn roster_snapshot(&self) -> RosterSnapshot {
         let now = Instant::now();
         let secs_since = |seen: &Instant| now.duration_since(*seen).as_secs();
-        let heard_at = |key: &AuthorKey| -> Option<&Instant> {
-            let heard = self.clock_evidence.heard.get(key);
-            heard.or_else(|| self.last_seen.get(key))
-        };
+        let heard_at = |key: &AuthorKey| -> Option<&Instant> { self.heard.real(key) };
         let lane = |key: &AuthorKey| transport::lane_for(key, self);
         let member_of = |key: &AuthorKey, nick: &Nickname| self.proofs.member_of(key, nick);
-        let shown = self.peers.iter().filter(|key| self.surfaced.contains(*key));
+        let shown = self
+            .peers
+            .iter()
+            .filter(|key| self.exposure.is_surfaced(key));
         // One row per key: two live keys under one nickname are two rows.
         let mut peers: Vec<RosterEntry> = shown
             .filter_map(|key| {
@@ -1337,7 +1351,8 @@ impl EventLoopState {
                     member: member_of(key, nick),
                     // Active peers: when they were really heard. A stall forgiveness moves
                     // `last_seen`, not `heard`.
-                    last_seen_secs_ago: heard_at(key).map(secs_since),
+                    last_seen_secs_ago: heard_at(key)
+                        .map(|heard| JsUint::saturating(secs_since(heard))),
                     quiet: false,
                     reach: self.reach_of(key),
                     transport: lane(key),
@@ -1354,7 +1369,7 @@ impl EventLoopState {
                     // peer has no live link, so it is always `Gossip`.
                     last_seen_secs_ago: self
                         .quiet_silence(key, now)
-                        .map(|silence| silence.as_secs()),
+                        .map(|silence| JsUint::saturating(silence.as_secs())),
                     quiet: true,
                     reach: Reach::Gossip,
                     transport: lane(key),
@@ -1362,12 +1377,12 @@ impl EventLoopState {
             }))
             .collect();
         // Most-recently-seen first; unknown recency (no heartbeat yet) sorts last.
-        peers.sort_by_key(|entry| entry.last_seen_secs_ago.unwrap_or(u64::MAX));
+        peers.sort_by_key(|entry| entry.last_seen_secs_ago.map_or(u64::MAX, JsUint::get));
         let own: Option<&Identity> = self.member_identity.as_deref();
         let own_member: Option<AuthorKey> = own.map(Identity::author_key);
         RosterSnapshot {
             peers,
-            count: self.member_count(),
+            count: JsUint::saturating_usize(self.member_count()),
             own_member,
             live: self.live_nicknames().cloned().collect(),
         }
@@ -1451,7 +1466,8 @@ impl EventLoopState {
     /// let every new link flood again, and every flood is answered by a graft
     /// from each peer that hears it. A flapping link floods once per window too.
     pub(crate) fn neighbor_up_refloods_peerinfo(&self, now: Instant) -> bool {
-        self.joined_refloods_peerinfo(false, now)
+        self.peerinfo_flood
+            .is_none_or(|flood| now.duration_since(flood.at) >= RELINK_COOLDOWN)
     }
 
     /// Record how many peers this node holds out of `max_connections` (G). Below G starts the
@@ -1490,51 +1506,48 @@ impl EventLoopState {
             .is_some_and(|since| now.saturating_duration_since(*since) < LANE_WANTED)
     }
 
-    /// A proven pair lost its gossip link while its path reads as the relay. Returns the address
-    /// to offer a session to, now, and marks the session wanted.
+    /// A proven pair lost its gossip link: what follows is one plan, from the verdict of the pair, the path that it
+    /// reads and the relink cooldown (see [`LinkLossPlan`]). A pair that reads as the relay races a session: the
+    /// address to offer it to is returned, now, and the session is marked wanted. A path comes from
+    /// [`Self::pair_path_kind`]: the watcher's report if there is one, else the admission table, which is the source
+    /// for a pair that only gossips. A loss that nobody can read (no kind) is left to the retry tick, or re-grafted.
     ///
-    /// The path comes from [`Self::pair_path_kind`]: the watcher's report if there is one, else
-    /// the admission table, which is the source for a pair that only gossips. A loss that nobody
-    /// can read (no kind) is left to the retry tick.
-    pub(crate) fn relay_race_on_link_loss(
+    /// A pair that is not relay is planned for a re-graft at `now` plus [`REGRAFT_AFTER`] with a jitter of 30 %
+    /// either way (`spread` in `-1.0..=1.0`). A peer on its relink cooldown is left to the heal tick, so a
+    /// flapping pair does not dial every second, and a pair that reads as the relay is not re-grafted: its graft
+    /// follows the attach, and a dial over the relay would arm the graft backoff for nothing. Both ends plan, so
+    /// their grafts can cross: the tie-break pinned in the fork (51ec92d) keeps one of the two links, and the
+    /// relink cooldown (10 s) paces what is left.
+    pub(crate) fn on_link_loss(
         &mut self,
         peer: EndpointId,
         now: Instant,
+        spread: Spread,
     ) -> Option<EndpointAddr> {
-        if self.direct.get(&peer) != Some(&DirectState::Direct)
-            || self.pair_path_kind(peer) != Some(probe::PathKind::Relay)
-        {
-            return None;
+        let plan = LinkLossPlan::of(
+            self.direct.get(&peer) == Some(&DirectState::Direct),
+            self.pair_path_kind(peer),
+            self.relink_on_cooldown(peer, now),
+        );
+        match plan {
+            LinkLossPlan::Regraft => {
+                let after = jitter::jittered(REGRAFT_AFTER, REGRAFT_JITTER, spread);
+                self.regraft_at.insert(peer, now + after);
+                None
+            }
+            LinkLossPlan::RelayRace => {
+                let address = self.member_address_of(peer)?;
+                self.want_lane_session(peer, now);
+                Some(address)
+            }
+            LinkLossPlan::Leave => None,
         }
-        let address = self.member_address_of(peer)?;
-        self.want_lane_session(peer, now);
-        Some(address)
     }
 
-    /// The gossip link of a proven peer went down: plan its re-graft at
-    /// `now` plus [`REGRAFT_AFTER`] with a jitter of 30 % either way (`spread` in
-    /// `-1.0..=1.0`). A peer on its relink cooldown is left to the heal tick, so a flapping
-    /// pair does not dial every second. A pair that reads as the relay is left to
-    /// [`Self::relay_race_on_link_loss`]: its graft follows the attach, and a dial over the relay
-    /// would arm the graft backoff for nothing. Both ends plan, so their grafts can cross: the
-    /// tie-break pinned in the fork (51ec92d) keeps one of the two links, and the relink cooldown
-    /// (10 s) paces what is left. Returns whether a re-graft is planned.
-    pub(crate) fn plan_regraft_on_link_loss(
-        &mut self,
-        peer: EndpointId,
-        now: Instant,
-        spread: f64,
-    ) -> bool {
-        if self.direct.get(&peer) != Some(&DirectState::Direct)
-            || self.pair_path_kind(peer) == Some(probe::PathKind::Relay)
-            || self.relink_on_cooldown(peer, now)
-        {
-            return false;
-        }
-        let jitter = 1.0 + 0.3 * spread.clamp(-1.0, 1.0);
-        let after = REGRAFT_AFTER.mul_f64(jitter);
-        self.regraft_at.insert(peer, now + after);
-        true
+    /// Whether a re-graft of `peer` is planned. Tests read the plan of a link loss through it.
+    #[cfg(test)]
+    pub(crate) fn regraft_planned(&self, peer: EndpointId) -> bool {
+        self.regraft_at.contains_key(&peer)
     }
 
     /// The peers whose planned re-graft is due at `now` and that are still unlinked.
@@ -1584,18 +1597,14 @@ impl EventLoopState {
     pub(crate) fn starved_join_due(&mut self, now: Instant) -> bool {
         let due = self.starved_join_ready(now);
         if due {
-            self.join_fallback_at = Some(now);
-            // The target of the Join before this one does not belong to this stamp.
-            self.join_target = None;
+            self.join_ask = JoinAsk::stamp(now);
         }
         due
     }
 
-    /// The `Join` that [`Self::starved_join_due`] stamped goes to `peer`. The stamp and the target
-    /// are written only here and there, in that order, so a target never outlives its stamp: the
-    /// stamp clears the target of the previous `Join` when it is written.
+    /// The `Join` that [`Self::starved_join_due`] stamped goes to `peer`.
     pub(crate) fn note_join_target(&mut self, peer: EndpointId) {
-        self.join_target = Some(peer);
+        self.join_ask = self.join_ask.aimed(peer);
     }
 
     /// `peer` closed a gossip link that we dialed with the relay-refused code: the pair has no
@@ -1619,11 +1628,8 @@ impl EventLoopState {
             Some(DirectState::RelayOnly) => "ignored: relay-only",
             None => "ignored: unknown",
         };
-        let stamp_cleared = self.join_target == Some(peer);
-        if stamp_cleared {
-            self.join_target = None;
-            self.join_fallback_at = None;
-        }
+        let (join_ask, stamp_cleared) = self.join_ask.refused_by(peer);
+        self.join_ask = join_ask;
         probe::RefusalEffect {
             outcome,
             stamp_cleared,
@@ -1647,8 +1653,8 @@ impl EventLoopState {
                 .below_target_since
                 .is_some_and(|since| now.duration_since(since) >= window);
         let waited = self
-            .join_fallback_at
-            .is_none_or(|at| now.duration_since(at) >= window);
+            .join_ask
+            .waited(now, window, |now, at| now.duration_since(at));
         let stuck = self.links_short >= 2 || refused;
         starved && waited && stuck
     }
@@ -1665,7 +1671,7 @@ impl EventLoopState {
 
     /// Read which `Neighbor` requests were refused. Every alive tick.
     pub(crate) fn settle_graft_backoff(&mut self, now: Instant) {
-        let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         let linked = &self.linked_endpoints;
         for (peer, wait) in self
             .graft_backoff
@@ -1714,7 +1720,7 @@ impl EventLoopState {
     /// lengthened by the spread that the last flood drew. No frame repairs a missed `PeerInfo`;
     /// only the flood of its sender does.
     pub(crate) fn peerinfo_refresh_due(&self, now: Instant) -> bool {
-        if !self.standing.contains(&Standing::Meshed) {
+        if !self.overlay.is_meshed() {
             return false;
         }
         let Some(flood) = self.peerinfo_flood else {
@@ -1725,17 +1731,30 @@ impl EventLoopState {
         now.duration_since(flood.at) >= period
     }
 
-    /// Whether a `joined` received at `now` re-floods our `PeerInfo`. A first
-    /// sighting (`joined_new`) always does: the newcomer linked to the
-    /// rendezvous, so no `NeighborUp` on this loop will send it our address.
-    /// A re-announce does only once per window since any flood: one newcomer
-    /// makes every member re-announce, and a per-trigger key would let each
-    /// member flood once per re-announce it hears (N²).
-    pub(crate) fn joined_refloods_peerinfo(&self, joined_new: bool, now: Instant) -> bool {
-        joined_new
-            || self
-                .peerinfo_flood
-                .is_none_or(|flood| now.duration_since(flood.at) >= RELINK_COOLDOWN)
+    /// Whether a `joined` received at `now` re-floods our `PeerInfo`. A first sighting (`enters_roster`) does while
+    /// the burst of its window lasts (`NEWCOMER_FLOODS_PER_WINDOW`): the newcomer linked to the rendezvous, so no
+    /// `NeighborUp` on this loop will send it our address. The newcomers beyond the burst wait for the end of the
+    /// window, when one flood serves them all (the caller defers it). A re-announce floods only once per window
+    /// since any flood: one newcomer makes every member re-announce, and a per-trigger key would let each member
+    /// flood once per re-announce it hears (N²).
+    pub(crate) fn joined_refloods_peerinfo(&mut self, enters_roster: bool, now: Instant) -> bool {
+        if enters_roster {
+            return self.newcomer_may_flood(now);
+        }
+        self.peerinfo_flood
+            .is_none_or(|flood| now.duration_since(flood.at) >= RELINK_COOLDOWN)
+    }
+
+    /// Whether a newcomer seen at `now` has a flood of its own: the window of the newcomers holds at most
+    /// `NEWCOMER_FLOODS_PER_WINDOW`, and a window that is `RELINK_COOLDOWN` old is a new one. A `true` takes a place.
+    pub(crate) fn newcomer_may_flood(&mut self, now: Instant) -> bool {
+        let (start, floods) = match self.newcomer_floods {
+            Some((start, floods)) if now.duration_since(start) < RELINK_COOLDOWN => (start, floods),
+            Some(_) | None => (now, 0),
+        };
+        let has_place = floods < NEWCOMER_FLOODS_PER_WINDOW;
+        self.newcomer_floods = Some((start, floods + u8::from(has_place)));
+        has_place
     }
 
     /// Drop `nick`'s dial hint and, with it, the path verdict keyed on that
@@ -1883,16 +1902,13 @@ impl EventLoopState {
     pub(crate) fn forget_key(&mut self, key: AuthorKey) -> Vec<EndpointAddr> {
         self.peers.remove(&key);
         self.proofs.forget(&key);
-        self.last_seen.remove(&key);
+        self.heard.remove(&key);
         self.peer_stamp.remove(&key);
         self.quiet.remove(&key);
-        self.quiet_since.remove(&key);
-        self.clock_evidence.quiet_aged.remove(&key);
-        self.surfaced.remove(&key);
+        self.quiet_since.end(&key);
+        self.exposure.forget(&key);
         self.clock_evidence.step_back.remove(&key);
         self.clock_evidence.live_run.remove(&key);
-        self.clock_evidence.heard.remove(&key);
-        self.clock_evidence.returned_unshown.remove(&key);
         self.clock_evidence.lapsed_quiet.remove(&key);
         self.proven_endpoints.forget_trust(&key);
         self.seal_keys.remove(&key);
@@ -1974,9 +1990,11 @@ impl EventLoopState {
             .then_some(address)
     }
 
-    /// The dial address of each member of the roster: one for each key that is a peer, quiet or
-    /// lapsed, as [`address_of`](Self::address_of) gives it, and the hint of a nickname that no key
-    /// of the roster uses yet. A nickname is a label that two live keys can share, so a list
+    /// The dial address of each member of the roster: one for each key that is a peer or quiet,
+    /// as [`address_of`](Self::address_of) gives it, and the hint of a nickname that no key of the
+    /// roster uses yet. A lapsed key (quiet past the quiet TTL) keeps its hint for its return, but
+    /// it is not dialed: a peer that is gone for good would be dialed for ever, at an address that
+    /// another program can own by then (habilis-network#69). A nickname is a label that two live keys can share, so a list
     /// by nickname holds one row where the roster holds two members. Two members never share an
     /// endpoint here: a row appears once for each endpoint.
     pub(crate) fn member_addresses(&self) -> Vec<EndpointAddr> {
@@ -1984,6 +2002,18 @@ impl EventLoopState {
         let mut addresses: Vec<EndpointAddr> = self.member_address_stream().collect();
         addresses.retain(|address| seen.insert(address.id));
         addresses
+    }
+
+    /// Whether `endpoint` is the address of a key that lapsed (quiet past the quiet TTL) and is
+    /// neither a peer nor quiet again: a peer that is gone for good, which no path dials.
+    pub(crate) fn lapsed_endpoint(&self, endpoint: EndpointId) -> bool {
+        self.clock_evidence.lapsed_quiet.iter().any(|key| {
+            !self.peers.contains(key)
+                && !self.quiet.contains(key)
+                && self
+                    .address_of(key)
+                    .is_some_and(|address| address.id == endpoint)
+        })
     }
 
     /// The dial address of the member whose endpoint is `endpoint`, if the roster has one. It
@@ -1994,9 +2024,16 @@ impl EventLoopState {
     }
 
     /// The rows of [`Self::member_addresses`] before the removal of repeats: the address of each
-    /// key of the roster, then the hint of each nickname that no key owns yet.
+    /// key that is not lapsed, then the hint of each nickname that no key owns yet.
     fn member_address_stream(&self) -> impl Iterator<Item = EndpointAddr> + '_ {
-        let by_key = self.names.keys().filter_map(|key| self.address_of(key));
+        // A lapsed key that came back is a peer again, and it is dialed.
+        let gone_for_good = |key: &AuthorKey| {
+            self.clock_evidence.lapsed_quiet.contains(key)
+                && !self.peers.contains(key)
+                && !self.quiet.contains(key)
+        };
+        let dialed = self.names.keys().filter(move |key| !gone_for_good(key));
+        let by_key = dialed.filter_map(|key| self.address_of(key));
         let unowned = self
             .peer_endpoints
             .iter()
@@ -2014,17 +2051,9 @@ impl EventLoopState {
     /// [`KeyOfError::Ambiguous`] when two or more live keys, or two or more quiet keys with no
     /// live key, do.
     pub fn addressee_key(&self, nickname: &Nickname) -> Result<AuthorKey, KeyOfError> {
-        match self.key_of(nickname) {
-            Err(KeyOfError::Unknown) => {
-                let named = self.keys_named(nickname);
-                match named.as_slice() {
-                    [] => Err(KeyOfError::Unknown),
-                    [key] => Ok(*key),
-                    _ => Err(KeyOfError::Ambiguous),
-                }
-            }
-            found => found,
-        }
+        let live = self.live_keys_named(nickname);
+        let quiet = self.quiet_keys_named(nickname);
+        key_of_error::sole_live_else_quiet(KeysNamed { live, quiet })
     }
 
     /// The keys of the live peers: not the quiet ones, and not a key that left. Two live keys
@@ -2059,14 +2088,31 @@ impl EventLoopState {
 
     /// How long the quiet peer `key` has been silent at `now`, suspends included.
     pub(crate) fn quiet_silence(&self, key: &AuthorKey, now: Instant) -> Option<Duration> {
-        let since = self.quiet_since.get(key)?;
-        let aged = self
-            .clock_evidence
-            .quiet_aged
-            .get(key)
-            .copied()
-            .unwrap_or_default();
-        Some(now.duration_since(*since).saturating_add(aged))
+        self.quiet_since.silence(key, now)
+    }
+
+    /// The live keys that use `nickname`.
+    fn live_keys_named<'a>(
+        &'a self,
+        nickname: &'a Nickname,
+    ) -> impl Iterator<Item = AuthorKey> + 'a {
+        let named = self
+            .peers
+            .iter()
+            .filter(|key| self.names.get(*key) == Some(nickname));
+        named.copied()
+    }
+
+    /// The quiet keys that use `nickname`.
+    fn quiet_keys_named<'a>(
+        &'a self,
+        nickname: &'a Nickname,
+    ) -> impl Iterator<Item = AuthorKey> + 'a {
+        let named = self
+            .quiet
+            .iter()
+            .filter(|key| self.names.get(*key) == Some(nickname));
+        named.copied()
     }
 
     /// The keys of the roster, live or quiet, that use `nickname`.
@@ -2103,15 +2149,7 @@ impl EventLoopState {
     /// [`KeyOfError::Unknown`] when no live key uses the nickname, and [`KeyOfError::Ambiguous`]
     /// when two or more do.
     pub fn key_of(&self, nickname: &Nickname) -> Result<AuthorKey, KeyOfError> {
-        let mut users = self
-            .peers
-            .iter()
-            .filter(|key| self.names.get(*key) == Some(nickname));
-        match (users.next(), users.next()) {
-            (Some(key), None) => Ok(*key),
-            (Some(_), Some(_)) => Err(KeyOfError::Ambiguous),
-            (None, _) => Err(KeyOfError::Unknown),
-        }
+        key_of_error::sole(self.live_keys_named(nickname))
     }
 
     /// The nickname that a live key uses now, or `None` for a quiet key and for a key we never
@@ -2192,7 +2230,7 @@ impl EventLoopState {
     /// [`silent_partition_after`](crate::util::tuning::silent_partition_after). A shorter gap is
     /// a heal on its way, or a link closed on purpose.
     pub(crate) fn silent_partition_due(&self, roster_len: usize, now: Instant) -> bool {
-        self.standing.contains(&Standing::Meshed)
+        self.overlay.is_meshed()
             && roster_len > 0
             && self.linked_endpoints.is_empty()
             && self.zero_links_since.is_some_and(|since| {
@@ -2323,12 +2361,21 @@ impl EventLoopState {
     /// others, while a return is owed, and always on the node that hosts it.
     /// Every graft and offer to the rendezvous is gated on this one answer.
     pub(crate) fn rendezvous_wanted(&self) -> bool {
-        self.rendezvous_flags
-            .contains(&RendezvousFlag::HostsRendezvous)
-            || self
-                .rendezvous_comeback_until
-                .is_some_and(|until| Instant::now() < until)
-            || self.linked_endpoints.len() < self.rendezvous_release_links
+        self.visit_facts().wanted(Instant::now())
+    }
+
+    /// What the decisions about the visit to the rendezvous read.
+    fn visit_facts(&self) -> VisitFacts<Instant> {
+        let flags = &self.rendezvous_flags;
+        VisitFacts {
+            hosts: flags.contains(&RendezvousFlag::HostsRendezvous),
+            linked: flags.contains(&RendezvousFlag::Linked),
+            released: flags.contains(&RendezvousFlag::Released),
+            comeback_until: self.rendezvous_comeback_until,
+            dwell_until: self.rendezvous_dwell_until,
+            links: self.linked_endpoints.len(),
+            release_links: self.rendezvous_release_links,
+        }
     }
 
     /// A live holder of the rendezvous was read, and it is not us: a ladder walk answered "ours",
@@ -2404,13 +2451,7 @@ impl EventLoopState {
     /// that came back to a mesh whose links are all up would otherwise wait for
     /// a link event that never comes.
     pub(crate) fn should_release_rendezvous(&self, now: Instant) -> bool {
-        let flags = &self.rendezvous_flags;
-        let linked_alone = flags.contains(&RendezvousFlag::Linked)
-            && !flags.contains(&RendezvousFlag::Released)
-            && !flags.contains(&RendezvousFlag::HostsRendezvous);
-        linked_alone
-            && self.linked_endpoints.len() >= self.rendezvous_release_links
-            && self.rendezvous_dwell_until.is_none_or(|until| now >= until)
+        self.visit_facts().should_release(now)
     }
 
     /// The release, once gossip has been told to leave the rendezvous
@@ -2501,7 +2542,8 @@ impl EventLoopState {
     }
 
     /// Record a `conn_path` reading for `peer`; a reading that proves nothing
-    /// leaves what was known — a probe verdict or a gated link — in place.
+    /// leaves what was known — a probe verdict or a gated link — in place. The reading never downgrades what is known
+    /// (see [`DirectState::after_reading`]): it fills a peer with no state and promotes a relay-only link to direct.
     ///
     /// When the relay is lookup only, a `Relay` reading is one of those: the
     /// lanes never ride the relay, so what admitted this peer was the accept
@@ -2513,7 +2555,10 @@ impl EventLoopState {
         if !self.relay_transport.relay_allowed() && summary == gossip::PathSummary::Relay {
             return;
         }
-        if let Some(state) = DirectState::classify(summary) {
+        let known = self.direct.get(&peer).copied();
+        if let Some(state) = DirectState::after_reading(known, summary)
+            && known != Some(state)
+        {
             self.direct.insert(peer, state);
         }
     }
@@ -2540,23 +2585,25 @@ impl EventLoopState {
     /// A degraded node is excluded: its overlay is suspected dead, and the
     /// relay link alone is no proof it recovered.
     pub(crate) fn overlay_reachable(&self) -> bool {
-        self.standing.contains(&Standing::Meshed)
+        self.overlay.is_meshed()
             || (self.rendezvous_flags.contains(&RendezvousFlag::Linked)
-                && !self.standing.contains(&Standing::Degraded))
+                && !self.overlay.is_degraded())
     }
 
     /// Mark the mesh degraded: a fault path (starvation recovery, hard
-    /// resume edge) cleared `meshed`, so outbound user content buffers in
+    /// resume edge) found a meshed overlay suspect, so outbound user content buffers in
     /// `pending_outbound` instead of broadcasting into a dead overlay.
-    /// `note_inbound` undoes it on the first proof of live traffic.
+    /// `note_inbound` undoes it on the first proof of live traffic. A member that never meshed has no
+    /// overlay to suspect and stays as it is; the resume edge clears `RendezvousFlag::Linked` next to it, so such a
+    /// member does not read the stale link to the rendezvous as an overlay that carries traffic
+    /// ([`Self::overlay_reachable`]).
     pub(crate) fn note_degraded(&mut self) {
-        self.standing.remove(&Standing::Meshed);
-        self.standing.insert(Standing::Degraded);
+        self.overlay = self.overlay.faulted();
     }
 
-    /// Record a verified inbound gossip message: refresh the starvation
-    /// watchdog's signal and disarm its backoff. Called *before* dedup —
-    /// a duplicate delivery still proves the mesh carries traffic. Also
+    /// Record an admitted inbound gossip message: refresh the starvation
+    /// watchdog's signal and disarm its backoff. Called after dedup and the
+    /// roster gate: a replayed copy and a refused session prove nothing. Also
     /// the moment a *degraded* node turns healthy again: inbound traffic
     /// is proof of a live path, so `meshed` is restored (the caller
     /// flushes `pending_outbound` on the flip). A fresh joiner that has
@@ -2568,9 +2615,9 @@ impl EventLoopState {
         self.last_inbound_at = now;
         self.recovery_trips = 0;
         self.last_recovery_at = None;
-        if self.standing.contains(&Standing::Degraded) {
-            self.standing.remove(&Standing::Degraded);
-            self.standing.insert(Standing::Meshed);
+        let (overlay, healed) = self.overlay.inbound();
+        self.overlay = overlay;
+        if healed {
             // A node that held no link has had no unlink to start the gap that the census counts.
             // A gap that already runs keeps its start.
             if self.linked_endpoints.is_empty() {
@@ -2593,12 +2640,13 @@ impl EventLoopState {
         if !self.standing.contains(&Standing::Announced) || self.known_endpoints.is_empty() {
             return false;
         }
-        if now.duration_since(self.last_inbound_at) <= threshold {
-            return false;
-        }
-        let backoff = threshold.saturating_mul(1 << self.recovery_trips.min(3));
-        self.last_recovery_at
-            .is_none_or(|at| now.duration_since(at) > backoff)
+        let since_recovery = self.last_recovery_at.map(|at| now.duration_since(at));
+        watchdog::due(
+            now.duration_since(self.last_inbound_at),
+            since_recovery,
+            self.recovery_trips,
+            threshold,
+        )
     }
 
     /// Record that a starvation recovery ran at `now` (arms the backoff).
@@ -2654,7 +2702,7 @@ impl EventLoopState {
     /// Whether this member has meshed (has at least one gossip neighbour).
     #[must_use]
     pub fn is_meshed(&self) -> bool {
-        self.standing.contains(&Standing::Meshed)
+        self.overlay.is_meshed()
     }
 
     /// Whether the gossip topic is currently open for broadcast.
@@ -2725,14 +2773,14 @@ impl EventLoopState {
     /// nickname; with no such key yet it has no owner; with two live keys the card does not say
     /// which one it is, so it binds no hint.
     pub fn note_peer_endpoint(&mut self, nickname: Nickname, endpoint: EndpointAddr) {
-        let (live, quiet): (Vec<AuthorKey>, Vec<AuthorKey>) = self
-            .keys_named(&nickname)
-            .into_iter()
-            .partition(|key| self.peers.contains(key));
-        let owner = match (live.as_slice(), quiet.as_slice()) {
-            ([only], _) | ([], [only]) => Some(*only),
-            ([], []) => None,
-            _ambiguous => return,
+        let keys = KeysNamed {
+            live: self.live_keys_named(&nickname),
+            quiet: self.quiet_keys_named(&nickname),
+        };
+        let owner = match key_of_error::sole_live_else_quiet(keys) {
+            Ok(only) => Some(only),
+            Err(KeyOfError::Unknown) => None,
+            Err(_ambiguous) => return,
         };
         let id = endpoint.id;
         let changed = self
@@ -2753,25 +2801,11 @@ impl EventLoopState {
     /// the only live key of its nickname.
     pub(crate) fn retain_refused_endpoint(&mut self, key: AuthorKey, endpoint: EndpointAddr) {
         let id = endpoint.id;
-        if !self.refused_endpoints.contains_key(&key) {
-            // The place that this key left in the queue when its endpoint was released is stale: at the cap
-            // it would be popped first and would release the endpoint that the key gets now. The queue is
-            // longer than the map only when some place is stale.
-            if self.refused_order.len() > self.refused_endpoints.len() {
-                self.refused_order.retain(|queued| *queued != key);
-            }
-            while self.refused_endpoints.len() >= REFUSED_ENDPOINTS_CAP {
-                let Some(oldest) = self.refused_order.pop_front() else {
-                    break;
-                };
-                self.release_refused_endpoint(&oldest);
-            }
-            self.refused_order.push_back(key);
-            if self.refused_order.len() > 2 * REFUSED_ENDPOINTS_CAP {
-                let held = &self.refused_endpoints;
-                self.refused_order
-                    .retain(|queued| held.contains_key(queued) || *queued == key);
-            }
+        // The oldest key goes out for a new one at the cap, and its endpoint is released.
+        if let Some(oldest) = self.refused_keys.insert_evicting(key)
+            && let Some(address) = self.refused_endpoints.remove(&oldest)
+        {
+            self.release_if_unowned(address.id);
         }
         let displaced = self.refused_endpoints.insert(key, endpoint);
         if let Some(old) = displaced
@@ -2785,6 +2819,7 @@ impl EventLoopState {
     /// endpoint or another retained endpoint names it.
     pub(crate) fn release_refused_endpoint(&mut self, key: &AuthorKey) -> Option<EndpointId> {
         let address = self.refused_endpoints.remove(key)?;
+        self.refused_keys.remove(key);
         self.release_if_unowned(address.id);
         Some(address.id)
     }
@@ -2904,6 +2939,7 @@ impl EventLoopState {
                 continue;
             }
             if let Some(address) = self.refused_endpoints.remove(&key) {
+                self.refused_keys.remove(&key);
                 self.bind_peer_endpoint(key, nickname, address);
             }
         }
@@ -3085,7 +3121,7 @@ impl EventLoopState {
 
     pub(crate) fn surfaced_for_test(&mut self, nickname: &str) {
         let key = self.name_key(nickname);
-        self.surfaced.insert(key);
+        self.exposure.surface(key);
     }
 
     pub(crate) fn quiet_for_test(&mut self, nickname: &str) {
@@ -3095,7 +3131,7 @@ impl EventLoopState {
 
     pub(crate) fn last_seen_for_test(&mut self, nickname: &str, at: Instant) {
         let key = self.name_key(nickname);
-        self.last_seen.insert(key, at);
+        self.heard.insert(key, at);
     }
 
     pub(crate) fn quiet_since_for_test(&mut self, nickname: &str, at: Instant) {
@@ -3124,7 +3160,7 @@ impl EventLoopState {
             &self.identity.author_key(),
             nickname.as_ref(),
             mesh.as_ref(),
-            run,
+            JsUint::saturating(run),
         ))
     }
 
@@ -3407,16 +3443,30 @@ impl EventLoopState {
         if message.author != *own || key == self.identity.author_key() {
             return None;
         }
-        let run = self
+        let proved: Option<u64> = self
             .proofs
             .proof_for(&key, own)
             .filter(|proof| proof.identity == ours)
-            .map(|proof| proof.run)?;
-        let newer = run > self.run && run > self.newest_own_run_seen;
-        newer.then(|| {
+            .map(|proof| proof.run.get());
+        if let OwnRunGate::Superseded(run) =
+            own_run_gate(self.run, self.newest_own_run_seen, proved)
+        {
             self.newest_own_run_seen = run;
-            run
-        })
+            return Some(run);
+        }
+        None
+    }
+
+    /// Whether the run of the session `key`, which speaks as our own nickname, passes the gate. The pending proof counts: the
+    /// session of a newer run of our member shows it.
+    fn admits_own_run(&self, key: &AuthorKey, own: &Nickname) -> bool {
+        let ours = self.member_identity.as_ref().map(|member| member.public());
+        let proved_run: Option<u64> = self
+            .proofs
+            .proof_for_admission(key, own)
+            .filter(|proof| Some(proof.identity) == ours)
+            .map(|proof| proof.run.get());
+        own_run_gate(self.run, self.newest_own_run_seen, proved_run) != OwnRunGate::Refuse
     }
 
     /// Whether the frames of this session reach the roster. A session that claims a nickname that
@@ -3425,21 +3475,12 @@ impl EventLoopState {
     pub(crate) fn admits_session(&mut self, message: &Verified, own: &Nickname) -> bool {
         let key = message.key();
         if message.author == *own {
-            let ours = self.member_identity.as_ref().map(|member| member.public());
             // A session of our member is a peer only when its run is not older than the run live here: a
             // replay of an older run must not enter the roster beside it.
-            let run = self.run;
-            let proved = |proof: &IdentityProof| {
-                ours.is_none_or(|ours| proof.identity == ours && proof.run >= run)
-            };
             let ours_here = key == self.identity.author_key();
-            // the pending proof counts here too: the session of a newer run of our member shows it
-            let admitted = ours_here
-                || ours.is_none()
-                || self
-                    .proofs
-                    .proof_for_admission(&key, own)
-                    .is_some_and(proved);
+            // The proofs are read only for a session that is not ours here and has a member key to be judged by.
+            let admitted =
+                ours_here || self.member_identity.is_none() || self.admits_own_run(&key, own);
             if !admitted {
                 self.proofs.note_gate_refused();
             }
@@ -3455,6 +3496,7 @@ impl EventLoopState {
 #[cfg(test)]
 mod slice_surface_tests {
     use super::ChannelDocs;
+    use crate::gossip::digest_round::{Pages, RootVerdict};
     use crate::protocol::{Channel, Identity, MeshId, Message, Nickname, SymmetricKey};
     use crate::util::clock::Instant;
     use habilis_network_doc::{SliceLimits, SliceStore};
@@ -3470,6 +3512,67 @@ mod slice_surface_tests {
             ),
         )
         .with_key(Some(SymmetricKey::from([3u8; 32])))
+    }
+
+    /// The rows of a page depend on the nickname of its session, so the most pages that a digest has are counted with the
+    /// fewest rows, those of the longest nickname, and not with the rows of this session: an honest holder with a longer nickname
+    /// than ours, at the author cap, makes more pages than our own rows allow, and its root is not impossible.
+    #[test]
+    fn a_holder_with_a_longer_nickname_at_the_author_cap_is_not_impossible() {
+        let mesh = MeshId::from("test");
+        let ours = Nickname::from("a");
+        let longest = Nickname::from("😀".repeat(32).as_str());
+        let cap = SliceLimits::default().max_authors;
+        let store = |nickname: &Nickname| {
+            let limits = SliceLimits::default();
+            let overhead = habilis_network_doc::frame_overhead(Channel::State, &mesh, nickname);
+            let page = habilis_network_doc::page_frame_overhead(&mesh, nickname);
+            SliceStore::new(Channel::State, limits, overhead).with_page_overhead(page)
+        };
+        let holder_rows = store(&longest).page_rows();
+        let our_rows = store(&ours).page_rows();
+        let worst = habilis_network_doc::page_frame_overhead(&mesh, &longest);
+        let docs = ChannelDocs {
+            state: store(&ours).with_worst_page_overhead(worst),
+            meta: store(&ours).with_worst_page_overhead(worst),
+        };
+        let holder_pages = cap.div_ceil(holder_rows);
+
+        assert!(
+            holder_rows < our_rows,
+            "the longer nickname leaves fewer rows: {holder_rows} against {our_rows}"
+        );
+        assert!(
+            holder_pages > cap.div_ceil(our_rows),
+            "the premise: the holder has more pages than our own rows allow"
+        );
+        let most = docs.max_pages(Channel::State);
+        assert_eq!(
+            RootVerdict::of(
+                false,
+                Pages {
+                    total: holder_pages,
+                    most
+                }
+            ),
+            RootVerdict::Differs,
+            "an honest holder at the cap, with the longest nickname, is read"
+        );
+        assert_eq!(
+            RootVerdict::of(
+                false,
+                Pages {
+                    total: most + 1,
+                    most
+                }
+            ),
+            RootVerdict::Impossible,
+            "one page more than any session can have is not"
+        );
+        assert!(
+            most < cap,
+            "a page lists more than one key, so the bound is under the author cap"
+        );
     }
 
     /// A sealed meta write is stored sealed, and its plain body is the value that was written.

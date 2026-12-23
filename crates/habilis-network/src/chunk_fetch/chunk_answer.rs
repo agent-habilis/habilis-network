@@ -25,3 +25,6 @@ pub(crate) fn encode_chunk(bytes: &[u8]) -> Vec<u8> {
     answer.extend_from_slice(bytes);
     answer
 }
+
+#[cfg(kani)]
+mod proofs;

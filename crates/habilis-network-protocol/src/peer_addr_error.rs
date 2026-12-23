@@ -6,7 +6,8 @@
 //! (`protocol::meshes`) — kept in its own module so the two never get
 //! conflated.
 
-use std::net::SocketAddr;
+use std::collections::BTreeSet;
+use std::net::{SocketAddr, SocketAddrV6};
 
 use std::error::Error;
 use std::fmt;
@@ -29,13 +30,29 @@ use iroh_base::{EndpointAddr, EndpointId, RelayUrl};
 /// assert_eq!(back, id);
 /// ```
 pub fn endpoint_addr_to_json(address: &EndpointAddr) -> serde_json::Value {
-    let ips: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
+    // The text of a socket has no IPv6 flow label, and a reader sets it to 0. The sockets are written as a reader holds them (the label at 0,
+    // each once, in its order), so the JSON reads back to the same JSON.
+    let sockets: BTreeSet<SocketAddr> = address
+        .ip_addrs()
+        .map(|&socket| without_flow_label(socket))
+        .collect();
+    let ips: Vec<String> = sockets.iter().map(ToString::to_string).collect();
     let relay: Option<String> = address.relay_urls().next().map(ToString::to_string);
     serde_json::json!({
         "id": address.id.to_string(),
         "ips": ips,
         "relay": relay,
     })
+}
+
+/// The socket with the `IPv6` flow label at 0, as a reader of its text gets it.
+fn without_flow_label(socket: SocketAddr) -> SocketAddr {
+    match socket {
+        SocketAddr::V6(v6) => {
+            SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, v6.scope_id()))
+        }
+        SocketAddr::V4(_) => socket,
+    }
 }
 
 /// Why a JSON value does not decode to an endpoint address.
@@ -121,4 +138,53 @@ pub fn endpoint_addr_from_json(
         address = address.with_relay_url(url);
     }
     Ok((endpoint_id, address))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeerAddrError, endpoint_addr_from_json, endpoint_addr_to_json};
+    use iroh_base::{EndpointAddr, SecretKey};
+    use std::error::Error;
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+
+    /// The JSON of an address is a fixed point of a read and a write: two sockets that differ only in the `IPv6` flow label, which the text of a
+    /// socket does not carry, are written once, in the order that a reader writes them back.
+    #[test]
+    fn the_json_of_an_address_reads_back_to_the_same_json_when_two_sockets_differ_only_in_the_flow_label()
+     {
+        let id = SecretKey::from_bytes(&[7u8; 32]).public();
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let address = EndpointAddr::new(id)
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 0, 1)))
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 1, 0)))
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 2, 1)));
+
+        let written = endpoint_addr_to_json(&address);
+        let (_, read) = endpoint_addr_from_json(&written).expect("the JSON reads back");
+
+        assert_eq!(
+            endpoint_addr_to_json(&read),
+            written,
+            "read then write gives the same JSON"
+        );
+        assert_eq!(
+            written["ips"].as_array().map(Vec::len),
+            Some(2),
+            "one text per socket text"
+        );
+    }
+
+    /// An error with a failing step names its cause through `source`, and one that misses a field names none.
+    #[test]
+    fn a_peer_address_error_names_its_cause_when_it_has_one() {
+        let caused = PeerAddrError::Source {
+            step: "bad id",
+            source: "not base32".into(),
+        };
+        let cause = Error::source(&caused).expect("a cause");
+        assert_eq!(cause.to_string(), "not base32", "the cause of the step");
+
+        let missing = PeerAddrError::Missing("no id");
+        assert!(Error::source(&missing).is_none(), "no cause to name");
+    }
 }

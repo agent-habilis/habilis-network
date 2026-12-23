@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-chunks"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "blake3",
  "js-sys",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-doc"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "bs58",
  "habilis-network-chunks",
@@ -1497,12 +1497,13 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-multihop-transport"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "blake3",
  "bytes",
  "habilis-network-iroh-transport-util",
+ "habilis-network-util",
  "iroh",
  "iroh-base",
  "n0-future",
@@ -1510,20 +1511,21 @@ dependencies = [
  "noq-udp",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1536,6 +1538,7 @@ dependencies = [
  "n0-future",
  "n0-watcher",
  "noq-udp",
+ "num-traits",
  "rand 0.9.5",
  "serde",
  "str0m",
@@ -1549,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "habilis-network-protocol",
  "habilis-network-util",
@@ -1559,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-netplay"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -1571,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1595,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1606,10 +1609,11 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.8.4"
+version = "0.9.5"
 dependencies = [
  "libc",
  "rustix 1.1.6",
+ "serde",
  "tokio",
  "tracing",
  "vergen-gitcl",
@@ -2836,9 +2840,9 @@ dependencies = [
 
 [[package]]
 name = "noq-udp"
-version = "1.1.0"
+version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bde7a5d5102f1cff03d482240f0ed20551661f63663620f4b26112ed751165e9"
+checksum = "1ef64126fa6c095c0f5afb2d06d24c94e468208bff4008225980840c7add6fe3"
 dependencies = [
  "cfg_aliases",
  "libc",

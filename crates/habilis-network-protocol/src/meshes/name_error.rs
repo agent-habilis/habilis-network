@@ -7,6 +7,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::identifier::Refusal;
 use crate::{identifier, wordlist};
 
 use std::error;
@@ -157,15 +158,11 @@ impl MeshName {
     /// values, or contains a forbidden character (control, whitespace, bidi
     /// formatting, or any of `< > #`).
     pub fn try_new(value: &str) -> Result<Self, NameError> {
-        let value: String = value.to_owned();
-        let count = value.chars().count();
-        if !(identifier::MIN_CHARS..=identifier::MAX_CHARS).contains(&count) {
-            return Err(NameError::Length(count));
+        match identifier::refusal(value.chars(), identifier::is_forbidden_mesh_name) {
+            None => Ok(Self(value.to_owned())),
+            Some(Refusal::Length(count)) => Err(NameError::Length(count)),
+            Some(Refusal::Charset) => Err(NameError::Charset(value.to_owned())),
         }
-        if value.chars().any(identifier::is_forbidden_mesh_name) {
-            return Err(NameError::Charset(value));
-        }
-        Ok(Self(value))
     }
 
     /// Generate a random `word-word` mesh name from the curated

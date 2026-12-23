@@ -14,8 +14,12 @@ mod churn_wire;
 pub(crate) mod heartbeat;
 mod logs;
 pub(crate) mod membership_update;
+mod name_step;
 mod observed;
 mod presence_event;
+mod run_step;
+mod surfacing;
+pub(crate) mod suspend_ledger;
 pub(crate) use logs::{log_leaving, log_ready};
 pub(crate) use observed::{Observed, observe};
 pub(crate) use presence_event::{
@@ -25,6 +29,19 @@ pub(crate) use presence_event::{
 
 #[cfg(test)]
 mod tests {
+    use super::Observed;
+    use super::membership_update::MembershipUpdate;
+
+    /// What the observation of a frame said, for a frame that is shown and proves presence.
+    pub(crate) fn seen(update: MembershipUpdate) -> Observed {
+        Observed {
+            surfaceable: true,
+            shown: true,
+            proves: true,
+            update,
+        }
+    }
+
     use super::observed;
     use crate::gossip::event::NodeEvent;
     use crate::protocol::identity::Identity;
@@ -78,7 +95,7 @@ mod departed_tests {
     use crate::util::tuning::QUIET_CAP;
     use std::sync::Mutex;
 
-    use super::{PresenceEvent, handle_presence, membership_update, observe};
+    use super::{PresenceEvent, handle_presence, membership_update, observe, tests};
 
     use crate::protocol;
     use iroh_gossip::proto;
@@ -157,8 +174,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut app,
@@ -210,8 +226,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut app,
@@ -224,14 +239,13 @@ mod departed_tests {
             let second_key = Identity::generate().author_key();
             state.names.insert(second_key, who.clone());
             state.peers.insert(second_key);
-            state.surfaced.insert(second_key);
+            state.exposure.surface(second_key);
             let replay = membership_update::compute_for(&left, &state);
             handle_presence(
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &replay,
-                    surfaceable: true,
+                    observed: &tests::seen(replay),
                 },
                 &mut state,
                 &mut app,
@@ -243,7 +257,7 @@ mod departed_tests {
                 "a replayed goodbye of the first run removed the second run"
             );
             assert!(
-                state.surfaced.contains(&second_key),
+                state.exposure.is_surfaced(&second_key),
                 "a replayed goodbye of the first run un-surfaced the second run"
             );
             endpoint.close().await;
@@ -278,15 +292,14 @@ mod departed_tests {
             let mut state = fresh_state();
             state.names.insert(leaver.author_key(), who.clone());
             state.peers.insert(leaver.author_key());
-            state.surfaced.insert(leaver.author_key());
+            state.exposure.surface(leaver.author_key());
             let left = Message::new_left(&mesh, &who).sign(&leaver);
             let update = membership_update::compute_for(&left, &state);
             handle_presence(
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut Inert,
@@ -345,8 +358,7 @@ mod departed_tests {
                     PresenceEvent {
                         message: &left,
                         subtype: PresenceSubtype::Left,
-                        update: &update,
-                        surfaceable: true,
+                        observed: &tests::seen(update),
                     },
                     &mut state,
                     &mut Inert,
@@ -433,8 +445,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut app,
@@ -523,8 +534,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -574,7 +584,7 @@ mod departed_tests {
             let mut state = fresh_state();
             state.names.insert(run.author_key(), recorded.clone());
             state.peers.insert(run.author_key());
-            state.surfaced.insert(run.author_key());
+            state.exposure.surface(run.author_key());
 
             let left = Message::new_left(&mesh, &nick("lost-heron")).sign(&run);
             let observed = observe(&left, &mut state, &context);
@@ -583,8 +593,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -651,8 +660,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &update,
-                    surfaceable: true,
+                    observed: &tests::seen(update),
                 },
                 &mut state,
                 &mut app,
@@ -712,8 +720,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Recorder(Vec::new()),
@@ -790,8 +797,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Recorder(Vec::new()),
@@ -853,8 +859,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Recorder(Vec::new()),
@@ -922,8 +927,7 @@ mod departed_tests {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Recorder(Vec::new()),
@@ -978,7 +982,7 @@ mod departed_tests {
 
             let replay = Message::new_left(&mesh, &who).sign(&first_run);
             let observed = observe(&replay, &mut state, &context);
-            assert!(observed.update.stale, "a copy of a goodbye is not stale");
+            assert!(observed.update.stale(), "a copy of a goodbye is not stale");
             assert!(
                 !state.peers.contains(&second_key),
                 "a replayed goodbye of the first run returned the quiet second run"
@@ -988,8 +992,8 @@ mod departed_tests {
                 "a replayed goodbye of the first run took the second run out of quiet"
             );
             assert!(
-                !state.last_seen.contains_key(&second_key)
-                    && !state.last_seen.contains_key(&first_run.author_key()),
+                !state.heard.contains_key(&second_key)
+                    && !state.heard.contains_key(&first_run.author_key()),
                 "a replayed goodbye refreshed the liveness of a key"
             );
             endpoint.close().await;
@@ -1025,11 +1029,11 @@ mod departed_tests {
             let replay = Message::new_joined(&mesh, &who).sign(&departed);
             let observed = observe(&replay, &mut state, &context);
             assert!(
-                observed.update.stale,
+                observed.update.stale(),
                 "a stale frame of a departed key is stale"
             );
             assert!(
-                !state.last_seen.contains_key(&departed.author_key()),
+                !state.heard.contains_key(&departed.author_key()),
                 "a stale frame refreshed the liveness of the departed key"
             );
             endpoint.close().await;

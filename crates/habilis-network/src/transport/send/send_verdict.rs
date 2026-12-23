@@ -53,6 +53,13 @@ impl SendVerdict {
             return verdict.clone();
         }
         let fault: Option<&SendFault> = error.downcast_ref();
+        Self::after_fault(fault, reason)
+    }
+
+    /// The verdict of a send that failed with `fault` (none for any other error, a dial that failed, say),
+    /// for the `reason` that the error gives. The commit is the line: a fault after it is not confirmed, any
+    /// other is certain.
+    pub(crate) fn after_fault(fault: Option<&SendFault>, reason: String) -> Self {
         if fault.is_some_and(SendFault::committed) {
             Self::Unconfirmed(reason)
         } else {

@@ -4,6 +4,7 @@ use crate::MeshId;
 use crate::meshes::MeshName;
 
 use habilis_network_util::clock::Instant;
+use habilis_network_util::js_number::JsUint;
 use habilis_network_util::unix_secs::UnixSecs;
 
 /// One live directory entry, decoded from an [`super::Ad`].
@@ -29,7 +30,7 @@ use habilis_network_util::unix_secs::UnixSecs;
 /// listings.note(&format!(r#"{{"id":"{text}","peers":3}}"#), Instant::now());
 /// let id = MeshId::try_new(&text).expect("a valid id");
 /// let listing = listings.get(&id).expect("the listed mesh");
-/// assert_eq!(listing.peers, 3);
+/// assert_eq!(listing.peers.get(), 3);
 /// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -45,7 +46,7 @@ pub struct Listing {
     /// needs the password, so the ad alone does not admit.
     pub password: bool,
     /// How many members the mesh has, this advertiser included.
-    pub peers: usize,
+    pub peers: JsUint,
     /// Local instant of the most recent ad; drives expiry.
     pub last_seen: Instant,
     /// When this mesh was *first* seen in the directory (preserved across

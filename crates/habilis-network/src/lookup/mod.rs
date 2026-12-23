@@ -20,6 +20,7 @@ mod lan;
 mod lan_event;
 mod mdns_handle;
 mod nic;
+mod prefix;
 mod subnet_binds;
 
 mod endpoint;
@@ -37,6 +38,8 @@ mod mdns;
 mod relay;
 mod transport_handles;
 mod transport_opts;
+#[cfg(all(test, feature = "host", feature = "mdns"))]
+mod wire_vectors;
 
 // Only the `host` loopback bind names a socket address; a browser has no IP
 // stack to bind one on.

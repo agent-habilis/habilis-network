@@ -637,13 +637,17 @@ async fn probe_lower_rungs(
 }
 
 /// The rungs of `ladder` below `home`. Empty when `home` is rung 0, or is not on the ladder.
-fn rungs_below<'ladder>(ladder: &'ladder [RelayUrl], home: &RelayUrl) -> &'ladder [RelayUrl] {
+fn rungs_below<'ladder, Rung: PartialEq>(ladder: &'ladder [Rung], home: &Rung) -> &'ladder [Rung] {
     let position = ladder.iter().position(|rung| rung == home).unwrap_or(0);
     ladder.get(..position).unwrap_or_default()
 }
 
 /// The rungs that a walk probes: the whole ladder, or without `rung` when it never connected.
-fn rungs_to_walk(ladder: &[RelayUrl], rung: &RelayUrl, skip_rung: bool) -> Vec<RelayUrl> {
+fn rungs_to_walk<Rung: Clone + PartialEq>(
+    ladder: &[Rung],
+    rung: &Rung,
+    skip_rung: bool,
+) -> Vec<Rung> {
     ladder
         .iter()
         .filter(|other| !skip_rung || *other != rung)
@@ -1069,6 +1073,9 @@ async fn monitor_relay_less(
         backoff = next_relay_backoff(backoff);
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

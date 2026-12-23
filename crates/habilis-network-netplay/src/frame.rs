@@ -15,7 +15,9 @@ use std::{fmt, num};
 ///
 /// A frame plus a count is a frame, and a frame minus a frame is a count. A
 /// frame plus a frame is not defined, so the two cannot be confused with the
-/// delays and the windows that are plain integers beside them.
+/// delays and the windows that are plain integers beside them. The arithmetic
+/// saturates at the ends of the `i32` range, so a frame number read off the
+/// wire cannot overflow it.
 ///
 /// On the wire a frame is its number. A negative number is not a frame, so
 /// `Serialize` and `Deserialize` both refuse it: a `-1` for "no frame" is a
@@ -96,13 +98,13 @@ impl Add<i32> for Frame {
     type Output = Self;
 
     fn add(self, count: i32) -> Self {
-        Self(self.0 + count)
+        Self(self.0.saturating_add(count))
     }
 }
 
 impl AddAssign<i32> for Frame {
     fn add_assign(&mut self, count: i32) {
-        self.0 += count;
+        self.0 = self.0.saturating_add(count);
     }
 }
 
@@ -110,7 +112,7 @@ impl Sub<i32> for Frame {
     type Output = Self;
 
     fn sub(self, count: i32) -> Self {
-        Self(self.0 - count)
+        Self(self.0.saturating_sub(count))
     }
 }
 
@@ -118,7 +120,7 @@ impl Sub for Frame {
     type Output = i32;
 
     fn sub(self, other: Self) -> i32 {
-        self.0 - other.0
+        self.0.saturating_sub(other.0)
     }
 }
 
@@ -161,6 +163,9 @@ pub enum InputStatus {
     Disconnected,
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::Frame;
@@ -189,5 +194,28 @@ mod tests {
             serde_json::to_string(&Frame::NULL).is_err(),
             "the null frame does not serialize"
         );
+    }
+
+    /// The zero frame is a real frame: it comes back from the wire, and only a negative number is refused.
+    #[test]
+    fn a_number_on_the_wire_is_a_frame_from_zero_up_and_a_negative_one_is_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let zero: Frame = serde_json::from_str("0").expect("zero is a frame");
+        let seven: Frame = serde_json::from_str("7").expect("seven is a frame");
+        let negative: Result<Frame, _> = serde_json::from_str("-1");
+
+        assert_eq!(zero, Frame::ZERO, "zero is the first frame");
+        assert_eq!(seven, Frame::new(7), "a positive number is that frame");
+        assert!(negative.is_err(), "a negative number is not a frame");
+    }
+
+    /// A negative number is not a frame, so a reader refuses it; it does not
+    /// read it as [`Frame::NULL`].
+    #[test]
+    fn a_negative_number_does_not_deserialize_as_a_frame() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let parsed: Result<Frame, serde_json::Error> = serde_json::from_str("-1");
+        let error = parsed.expect_err("a negative frame is refused");
+        assert!(error.to_string().contains("negative"), "{error}");
     }
 }

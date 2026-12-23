@@ -1,7 +1,8 @@
 use super::{
     BrowserHubEndpoint, BrowserSessionGuard, DataChannelCounters, InboundPacket, SelectedPairStats,
-    SessionCounters, SessionCounts, SessionHandle, SessionKeepalive, SessionMap,
+    SessionCounters, SessionHandle, SessionKeepalive, SessionMap,
 };
+use crate::SessionCounts;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

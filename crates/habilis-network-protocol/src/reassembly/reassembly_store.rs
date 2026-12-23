@@ -1,16 +1,20 @@
 //! The dedicated buffer of partial multipart bodies, and its synthesis.
 
+use super::budget_plan::{self, BudgetPlan, Budgets, Held};
+use super::byte_ledger::ByteLedger;
+use super::group_rules::{self, GroupFacts, GroupFate, ShardFacts, ShardStep};
+use super::slot_map::{self, SlotFill, SlotMap};
 use super::{RepairTicket, ShardIngest};
 
 use std::collections::{BTreeMap, HashMap};
+use std::iter;
 
 use crate::messages::{Authored, Verified};
 use crate::{AuthorKey, Message, MessageBody, MessageId, MessageKind, ShardGroup};
 use habilis_network_util::clock::Instant;
 use habilis_network_util::consts::{
-    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_MAX_GROUP_LIFETIME,
-    REASSEMBLY_REPAIR_IDLE, REASSEMBLY_REPAIR_MAX_IDXS, REASSEMBLY_SLOT_MIN_CHARGE_BYTES,
-    REASSEMBLY_SLOT_OVERHEAD_BYTES, REASSEMBLY_STALE, REASSEMBLY_TOTAL_BUDGET_BYTES,
+    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_REPAIR_MAX_IDXS, REASSEMBLY_SLOT_MIN_CHARGE_BYTES,
+    REASSEMBLY_SLOT_OVERHEAD_BYTES, REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
 
 /// What one buffered shard costs against the byte budgets: its body plus the
@@ -48,7 +52,7 @@ pub(super) struct PartialGroup {
     kind: MessageKind,
     slots: BTreeMap<u32, String>,
     header: Option<Verified>,
-    bytes: usize,
+    pub(super) bytes: usize,
     /// Last **progress** (a new slot filled) — duplicates don't refresh it,
     /// so resends can't keepalive a dead group past the idle TTL.
     last_seen: Instant,
@@ -58,16 +62,16 @@ pub(super) struct PartialGroup {
     last_repair: Option<Instant>,
 }
 
-impl PartialGroup {
-    fn is_complete(&self) -> bool {
-        self.slots.len() as u64 == u64::from(self.total)
-    }
-}
-
 /// Groups are keyed by `(author key, group)`: only the signer fills its own slots, so a
 /// crafted shard carrying a victim's group id forms a separate,
 /// never-completing set and can't inject a slice into the victim's body.
 type GroupKey = (AuthorKey, ShardGroup);
+
+/// The two byte limits that a shard is admitted under.
+const BUDGETS: Budgets = Budgets {
+    author: REASSEMBLY_AUTHOR_BUDGET_BYTES,
+    total: REASSEMBLY_TOTAL_BUDGET_BYTES,
+};
 
 /// The dedicated buffer partial multipart bodies reassemble in — decoupled
 /// from the seen set so its eviction can never break reassembly, and
@@ -90,38 +94,41 @@ type GroupKey = (AuthorKey, ShardGroup);
 #[derive(Debug, Default, Clone)]
 pub struct ReassemblyStore {
     pub(super) groups: HashMap<GroupKey, PartialGroup>,
-    pub(super) author_bytes: HashMap<AuthorKey, usize>,
-    pub(super) total_bytes: usize,
+    pub(super) ledger: ByteLedger<HashMap<AuthorKey, usize>>,
 }
 
 impl ReassemblyStore {
     /// Buffer one shard; when it completes its group, synthesize and return
     /// the logical message and free the group's budget. The caller keys
-    /// surfacing-once separately (`reassembled_groups`). A message with no shard header,
-    /// is dropped: a `Verified` shard always has its author key.
+    /// surfacing-once separately (`reassembled_groups`). A message with no shard header, or one whose
+    /// total or index is out of bounds, is dropped: a `Verified` shard always has its author key.
     ///
     /// # Panics
-    /// Never: the group that just completed is by construction still stored.
+    /// Never. Two reads can name a panic and neither can fire: the group that just completed is by construction still
+    /// stored, and a complete group has its header, because a group is complete only when its slot 0 is filled and the
+    /// ingest that fills slot 0 sets the header in the same step.
     pub fn ingest(&mut self, shard_msg: &Verified, now: Instant) -> ShardIngest {
-        let Some(shard) = shard_msg.shard.as_ref() else {
+        let Some(shard) = shard_msg.shard.as_ref().filter(|shard| shard.in_bounds()) else {
             return ShardIngest::Dropped;
         };
         let key: GroupKey = (shard_msg.key(), shard.group.clone());
         let charge = slot_charge(shard_msg.body.as_str().len());
 
-        if let Some(group) = self.groups.get(&key) {
-            // A signer contradicting its own group header (different total or
-            // kind) is a crafted stream — drop the shard, keep the group.
-            if group.total != shard.total || group.kind != shard_msg.kind {
-                return ShardIngest::Dropped;
-            }
-            if group.slots.contains_key(&shard.index) {
-                // First-seen wins per idx. Deliberately NO liveness refresh: a
-                // resent duplicate is not progress, and refreshing on it would
-                // let an attacker keepalive a dead group forever.
-                return ShardIngest::Dropped;
-            }
-            if group.bytes + charge > REASSEMBLY_GROUP_MAX_BYTES {
+        let held = self.groups.get(&key);
+        let facts = held.map(|group| GroupFacts {
+            total: group.total,
+            kind: &group.kind,
+            bytes: group.bytes,
+        });
+        let slot_filled = held.is_some_and(|group| group.slots.has(shard.index));
+        let incoming = ShardFacts {
+            total: shard.total,
+            kind: &shard_msg.kind,
+            charge,
+        };
+        match group_rules::shard_step(facts, &incoming, slot_filled) {
+            ShardStep::Drop => return ShardIngest::Dropped,
+            ShardStep::EvictGroup => {
                 self.evict(&key);
                 tracing::warn!(
                     target: LOG_TARGET,
@@ -130,9 +137,10 @@ impl ReassemblyStore {
                 );
                 return ShardIngest::Dropped;
             }
+            ShardStep::Admit => {}
         }
 
-        if !self.admit(&key, charge, now) {
+        if !self.admit(&key, charge) {
             return ShardIngest::Dropped;
         }
 
@@ -151,16 +159,18 @@ impl ReassemblyStore {
                 });
         group.last_seen = now;
         group.bytes += charge;
-        group
-            .slots
-            .insert(shard.index, shard_msg.body.as_str().to_owned());
+        let fill = slot_map::fill_slot(
+            &mut group.slots,
+            group.total,
+            shard.index,
+            shard_msg.body.as_str(),
+        );
         if shard.index == 0 {
             group.header = Some(shard_msg.clone());
         }
-        *self.author_bytes.entry(key.0).or_default() += charge;
-        self.total_bytes += charge;
+        self.ledger.charge(key.0, charge);
 
-        if !group.is_complete() {
+        if fill != SlotFill::Complete {
             return ShardIngest::Buffered;
         }
         let group_id = &key.1;
@@ -171,16 +181,17 @@ impl ReassemblyStore {
         }
     }
 
-    /// Reap partial groups that made no progress for [`REASSEMBLY_STALE`]
-    /// or outlived [`REASSEMBLY_MAX_GROUP_LIFETIME`] outright (a trickle
+    /// Reap partial groups that made no progress for `REASSEMBLY_STALE`
+    /// or outlived `REASSEMBLY_MAX_GROUP_LIFETIME` outright (a trickle
     /// of one shard per idle window must not pin its bytes forever); returns
     /// how many were dropped (the prune tick warns when non-zero).
     pub fn sweep_stale(&mut self, now: Instant) -> usize {
         let stale: Vec<(GroupKey, PartialGroup)> = self
             .groups
             .extract_if(|_, group| {
-                now.duration_since(group.last_seen) >= REASSEMBLY_STALE
-                    || now.duration_since(group.created_at) >= REASSEMBLY_MAX_GROUP_LIFETIME
+                let idle = now.duration_since(group.last_seen);
+                let age = now.duration_since(group.created_at);
+                group_rules::group_fate(idle, age) != GroupFate::Keep
             })
             .collect();
         for (key, group) in &stale {
@@ -189,56 +200,70 @@ impl ReassemblyStore {
         stale.len()
     }
 
-    /// Make room for `charge` under the author and global budgets. The author
-    /// budget evicts *that author's* stalest incomplete group (a hostile peer
-    /// exhausts only itself); a global breach refuses the newcomer outright —
-    /// evicting across authors would let a Sybil stream push out honest
-    /// transfers.
-    fn admit(&mut self, key: &GroupKey, charge: usize, _now: Instant) -> bool {
-        while self.author_bytes.get(&key.0).copied().unwrap_or(0) + charge
-            > REASSEMBLY_AUTHOR_BUDGET_BYTES
-        {
-            let Some(victim) = self.stalest_group_of(&key.0, key) else {
+    /// Make room for `charge` under the author and global budgets, by the plan of [`budget_plan::plan`]. The
+    /// author budget evicts *that author's* stalest incomplete groups (a hostile peer exhausts only itself); a
+    /// breach that no eviction of the author's fixes refuses the newcomer, and evicts nothing.
+    fn admit(&mut self, key: &GroupKey, charge: usize) -> bool {
+        let held = Held {
+            author: self.ledger.held_by(&key.0),
+            total: self.ledger.total,
+        };
+        let plan = budget_plan::plan(BUDGETS, held, charge, || self.stalest_first(&key.0, key));
+        match plan {
+            BudgetPlan::Admit { evict } => {
+                for victim in &evict {
+                    self.evict(victim);
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        group = %victim.1,
+                        "author reassembly budget breached; stalest partial group evicted"
+                    );
+                }
+                true
+            }
+            BudgetPlan::RefuseAuthor => {
                 tracing::warn!(
                     target: LOG_TARGET,
                     group = %key.1,
                     "author reassembly budget exhausted by one group; dropped"
                 );
-                return false;
-            };
-            self.evict(&victim);
-            tracing::warn!(
-                target: LOG_TARGET,
-                group = %victim.1,
-                "author reassembly budget breached; stalest partial group evicted"
-            );
+                false
+            }
+            BudgetPlan::RefuseTotal => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    group = %key.1,
+                    "global reassembly budget breached; incoming shard group dropped"
+                );
+                false
+            }
         }
-        if self.total_bytes + charge > REASSEMBLY_TOTAL_BUDGET_BYTES {
-            tracing::warn!(
-                target: LOG_TARGET,
-                group = %key.1,
-                "global reassembly budget breached; incoming shard group dropped"
-            );
-            return false;
-        }
-        true
     }
 
-    /// The author's least-recently-touched group other than `except`.
-    fn stalest_group_of(&self, author: &AuthorKey, except: &GroupKey) -> Option<GroupKey> {
-        let candidates = self
-            .groups
-            .iter()
-            .filter(|(key, _)| key.0 == *author && *key != except);
-        candidates
-            .min_by_key(|(_, group)| group.last_seen)
-            .map(|(key, _)| key.clone())
+    /// The groups of `author` other than `except` with the bytes each is charged, the least recently touched first,
+    /// one at a time: each step scans for the stalest group not yielded yet, so a breach that evicts `k` groups
+    /// allocates for `k` keys and a shard that breaches nothing never runs it.
+    fn stalest_first<'store>(
+        &'store self,
+        author: &'store AuthorKey,
+        except: &'store GroupKey,
+    ) -> impl Iterator<Item = (GroupKey, usize)> + 'store {
+        let mut yielded: Vec<GroupKey> = Vec::new();
+        iter::from_fn(move || {
+            let candidates = self
+                .groups
+                .iter()
+                .filter(|(key, _)| key.0 == *author && *key != except && !yielded.contains(key));
+            let (key, group) = candidates.min_by_key(|(_, group)| group.last_seen)?;
+            yielded.push(key.clone());
+            Some((key.clone(), group.bytes))
+        })
     }
 
     /// The partial groups that the store holds, and the bytes that they are charged.
     #[must_use]
     pub fn size(&self) -> (usize, usize) {
-        (self.groups.len(), self.total_bytes)
+        (self.groups.len(), self.ledger.total)
     }
 
     /// Accounting snapshot `(groups, total_bytes, max_author_bytes)` for the
@@ -249,32 +274,25 @@ impl ReassemblyStore {
         let groups = self.groups.len();
         (
             groups,
-            self.total_bytes,
-            self.author_bytes.values().copied().max().unwrap_or(0),
+            self.ledger.total,
+            self.ledger.authors.values().copied().max().unwrap_or(0),
         )
     }
 
     /// The groups that stalled long enough to ask their author for the missing shards, each at most
-    /// once per [`REASSEMBLY_REPAIR_IDLE`] window. Every group qualifies, a small one included: no log
+    /// once per `REASSEMBLY_REPAIR_IDLE` window. Every group qualifies, a small one included: no log
     /// keeps its shards, so the repair is their only heal.
     pub fn repair_tickets(&mut self, now: Instant) -> impl Iterator<Item = RepairTicket> {
         let mut tickets = Vec::new();
         for ((author, group_id), group) in &mut self.groups {
-            if group.is_complete() {
-                continue;
-            }
             let idle = now.duration_since(group.last_seen);
-            let asked_recently = group
-                .last_repair
-                .is_some_and(|at| now.duration_since(at) < REASSEMBLY_REPAIR_IDLE);
-            if idle < REASSEMBLY_REPAIR_IDLE || asked_recently {
+            let since_last = group.last_repair.map(|at| now.duration_since(at));
+            if !group_rules::repair_due(idle, since_last) {
                 continue;
             }
             group.last_repair = Some(now);
-            let missing: Vec<u32> = (0..group.total)
-                .filter(|index| !group.slots.contains_key(index))
-                .take(REASSEMBLY_REPAIR_MAX_IDXS)
-                .collect();
+            let missing =
+                slot_map::missing_indexes(&group.slots, group.total, REASSEMBLY_REPAIR_MAX_IDXS);
             tickets.push(RepairTicket {
                 author: *author,
                 group: group_id.clone(),
@@ -292,13 +310,7 @@ impl ReassemblyStore {
     }
 
     fn release(&mut self, author: AuthorKey, group: &PartialGroup) {
-        self.total_bytes = self.total_bytes.saturating_sub(group.bytes);
-        if let Some(bytes) = self.author_bytes.get_mut(&author) {
-            *bytes = bytes.saturating_sub(group.bytes);
-            if *bytes == 0 {
-                self.author_bytes.remove(&author);
-            }
-        }
+        self.ledger.release(author, group.bytes);
     }
 }
 
@@ -315,7 +327,10 @@ fn synthesize_logical(group: PartialGroup, group_id: &ShardGroup) -> Option<Auth
         body.push_str(slot);
     }
     let body = MessageBody::try_new(&body).ok()?;
-    let header = group.header?;
+    // A complete group has its shard 0, and the shard 0 that fills its slot sets the header in the same step.
+    let header = group
+        .header
+        .expect("a complete group has the header that its shard 0 set");
     Some(synthesize_from(&header, body, group_id))
 }
 
@@ -359,4 +374,12 @@ pub fn synthesize_from(header: &Verified, body: MessageBody, group_id: &ShardGro
     envelope.body = body;
     envelope.shard = None;
     Authored::new(envelope, header.key())
+}
+
+#[cfg(test)]
+impl PartialGroup {
+    /// Whether a slot of the group is still empty, for the tests: ingest frees a group the moment it is complete.
+    pub(super) fn lacks_a_shard(&self) -> bool {
+        (self.slots.filled() as u64) < u64::from(self.total)
+    }
 }

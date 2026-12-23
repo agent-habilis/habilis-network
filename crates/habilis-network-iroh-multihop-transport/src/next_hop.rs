@@ -3,22 +3,23 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::app_id::AppId;
+use crate::graph::DistanceMap;
 use crate::link_metric::LinkMetric;
 
 /// What a node does with a cell that is not for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NextHop {
+pub(crate) enum NextHop<Node = AppId> {
     /// Send the cell to this neighbor.
-    Forward(AppId),
+    Forward(Node),
     /// No neighbor can reach the destination now: the cell is dropped.
     Unreachable,
     /// The best neighbor is the hop that the cell came from: the tables disagree, and the cell is dropped.
     TurnedBack,
 }
 
-impl NextHop {
+impl<Node: Copy + PartialEq> NextHop<Node> {
     /// This next hop for a cell that came from `from`: a cell never goes back to the hop that it came from.
-    pub(crate) fn unless_from(self, from: Option<AppId>) -> Self {
+    pub(crate) fn unless_from(self, from: Option<Node>) -> Self {
         if let Self::Forward(neighbor) = self
             && from == Some(neighbor)
         {
@@ -45,7 +46,8 @@ pub(crate) struct GateView<'sets> {
 /// total cost of its shortest path to `dst`. The rule, in this order:
 ///
 /// 1. The cost of a neighbor is the cost of its link plus its distance to `dst`. A neighbor with no path to
-///    `dst` has no cost and is not a candidate.
+///    `dst` has no cost and is not a candidate. A cost that saturates is no cost: that neighbor is not a
+///    candidate either.
 /// 2. A neighbor that is stuck (`gate.stuck`) is removed before the choice. It is a fact of this node, and it
 ///    is certain: the node takes a longer way.
 /// 3. No candidate is left: [`NextHop::Unreachable`].
@@ -63,27 +65,64 @@ pub(crate) fn next_hop(
     gate: GateView<'_>,
     from: Option<AppId>,
 ) -> NextHop {
-    let mut best: Option<(bool, LinkMetric, AppId)> = None;
+    choose_hop(
+        neighbors,
+        distances,
+        |neighbor| gate.waiting.contains(neighbor),
+        |neighbor| gate.stuck.contains(neighbor),
+        from,
+    )
+}
+
+/// The rule of [`next_hop`] over any node type, any distance map and any two sets, which are given as
+/// the two tests `waiting` and `stuck`.
+fn choose_hop<Node>(
+    neighbors: &[(Node, LinkMetric)],
+    distances: &impl DistanceMap<Node>,
+    waiting: impl Fn(&Node) -> bool,
+    stuck: impl Fn(&Node) -> bool,
+    from: Option<Node>,
+) -> NextHop<Node>
+where
+    Node: Copy + Ord,
+{
+    match best_neighbor(neighbors, distances, waiting, stuck) {
+        None => NextHop::Unreachable,
+        Some(neighbor) => NextHop::Forward(neighbor).unless_from(from),
+    }
+}
+
+/// The neighbor that rules 1 to 5 of [`next_hop`] choose, if any. The core knows nothing of `AppId` or the
+/// gate sets, so a proof runs it on small integers.
+fn best_neighbor<Node>(
+    neighbors: &[(Node, LinkMetric)],
+    distances: &impl DistanceMap<Node>,
+    waiting: impl Fn(&Node) -> bool,
+    stuck: impl Fn(&Node) -> bool,
+) -> Option<Node>
+where
+    Node: Copy + Ord,
+{
+    let mut best: Option<(u8, LinkMetric, Node)> = None;
     for (neighbor, link) in neighbors {
-        if gate.stuck.contains(neighbor) {
+        if stuck(neighbor) {
             continue;
         }
         let Some(distance) = distances.get(neighbor) else {
             continue;
         };
-        let key = (
-            gate.waiting.contains(neighbor),
-            link.add(*distance),
-            *neighbor,
-        );
+        let cost = link.add(distance);
+        // A saturated sum is the unusable cost: no path, the same as a neighbor with no distance.
+        if !cost.is_usable() {
+            continue;
+        }
+        // The tier is 0 for a neighbor that admits and 1 for a neighbor in wait, so the order is the order of the rule.
+        let key = (u8::from(waiting(neighbor)), cost, *neighbor);
         if best.is_none_or(|known| key < known) {
             best = Some(key);
         }
     }
-    match best {
-        None => NextHop::Unreachable,
-        Some((_, _, neighbor)) => NextHop::Forward(neighbor).unless_from(from),
-    }
+    best.map(|(_, _, neighbor)| neighbor)
 }
 
 #[cfg(test)]
@@ -123,6 +162,42 @@ mod tests {
             },
             from,
         )
+    }
+
+    /// A neighbor whose link and distance are usable but add past `u32::MAX` has no path cost: it is no
+    /// candidate, so the cell is not forwarded to it. The counterexample that Kani found: a link of 2 and a
+    /// distance of `u32::MAX - 1`.
+    #[test]
+    fn a_neighbor_whose_path_cost_saturates_is_no_candidate() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let neighbor = id(1);
+        let distances = HashMap::from([(neighbor, metric(u32::MAX - 1))]);
+
+        let hop = pick(&[(neighbor, metric(2))], &distances, &[], &[], None);
+
+        assert_eq!(
+            hop,
+            NextHop::Unreachable,
+            "the cost of the path through the neighbor saturates, which is no path"
+        );
+    }
+
+    /// A neighbor whose path cost saturates does not take the cell from a neighbor in wait that has a real
+    /// path: the saturated one is no candidate, whatever its tier.
+    #[test]
+    fn a_saturated_neighbor_that_admits_does_not_beat_a_waiting_neighbor_with_a_path() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (saturated, waiting) = (id(1), id(2));
+        let distances = HashMap::from([(saturated, metric(u32::MAX - 1)), (waiting, metric(8))]);
+        let neighbors = [(saturated, metric(2)), (waiting, metric(2))];
+
+        let hop = pick(&neighbors, &distances, &[waiting], &[], None);
+
+        assert_eq!(
+            hop,
+            NextHop::Forward(waiting),
+            "the neighbor that admits has no usable path, so the one in wait is the only candidate"
+        );
     }
 
     /// Two neighbors at the same total cost: the lower app id wins, each time, whatever the order of the links.
@@ -277,3 +352,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -11,11 +11,12 @@ use iroh::endpoint::{Connection, WeakConnectionHandle};
 use n0_future::task::AbortHandle;
 
 use crate::util::clock::Instant;
+use crate::util::jitter::Spread;
 use crate::util::tuning;
 
 use super::{
-    AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Refusal, RefusalBackoff, Round,
-    Sessions, sampler,
+    AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Preempted, Refusal,
+    RefusalBackoff, RoundEpoch, Sessions, Side, Slot, sampler,
 };
 use tokio::sync::mpsc;
 
@@ -240,7 +241,7 @@ impl SignalAdmission {
         if inner
             .slots
             .get(&peer)
-            .is_some_and(|slot| slot.round.is_some())
+            .is_some_and(|slot| slot.state.is_held())
         {
             return Err(Refusal::InFlight);
         }
@@ -272,11 +273,12 @@ impl SignalAdmission {
             // the table keeps the hub as a shared trait object
             inner.hub = Some(Arc::new(handle.clone()));
         }
-        let slot = inner.slot(peer);
-        slot.round = Some(Round::Admitted);
-        slot.epoch += 1;
-        slot.outgoing = outgoing;
-        let epoch = slot.epoch;
+        let side = if outgoing {
+            Side::Offering
+        } else {
+            Side::Answering
+        };
+        let epoch = inner.slot(peer).begin(side);
         drop(inner);
         Ok(AdmissionGuard {
             admission: self.clone(),
@@ -319,18 +321,16 @@ impl SignalAdmission {
     /// the answer that took its place, so that a third round could start beside the answer.
     pub(crate) fn preempt_offer(&self, peer: EndpointId) -> bool {
         let mut inner = self.lock();
-        let Some(slot) = inner
+        let preempted = inner
             .slots
             .get_mut(&peer)
-            .filter(|slot| slot.outgoing && slot.round.is_some())
-        else {
+            .map_or(Preempted::Kept, Slot::preempt_offer);
+        let Preempted::GivenUp(task) = preempted else {
             return false;
         };
-        if let Some(Round::Running(abort)) = slot.round.take() {
+        if let Some(abort) = task {
             abort.abort();
         }
-        slot.epoch += 1;
-        slot.outgoing = false;
         true
     }
 
@@ -345,15 +345,13 @@ impl SignalAdmission {
         let Some(slot) = inner
             .slots
             .get_mut(&peer)
-            .filter(|slot| slot.round.is_some())
+            .filter(|slot| slot.state.is_held())
         else {
             return false;
         };
-        if let Some(Round::Running(abort)) = slot.round.take() {
+        if let Some(abort) = slot.end_round() {
             abort.abort();
         }
-        slot.epoch += 1;
-        slot.outgoing = false;
         drop(inner);
         tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "cancelled the signalling round of a peer whose holder changed");
         self.freed.notify_one();
@@ -368,16 +366,14 @@ impl SignalAdmission {
     ///
     /// `epoch` names the round, from [`AdmissionGuard::epoch`]. A round that was given up before
     /// its task was recorded has its task aborted here.
-    pub(crate) fn track(&self, peer: EndpointId, epoch: u64, abort: AbortHandle) {
+    pub(crate) fn track(&self, peer: EndpointId, epoch: RoundEpoch, abort: AbortHandle) {
         let mut inner = self.lock();
-        let found = inner
-            .slots
-            .get_mut(&peer)
-            .filter(|slot| slot.epoch == epoch);
-        let round = found.and_then(|slot| slot.round.as_mut());
-        match round {
-            Some(round) => *round = Round::Running(abort),
-            None => abort.abort(),
+        let unrecorded = match inner.slots.get_mut(&peer) {
+            Some(slot) => slot.track(epoch, abort),
+            None => Some(abort),
+        };
+        if let Some(cancelled) = unrecorded {
+            cancelled.abort();
         }
     }
 
@@ -445,7 +441,7 @@ impl SignalAdmission {
         inner.closed = true;
         inner.release_pins();
         for slot in inner.slots.values() {
-            if let Some(Round::Running(abort)) = &slot.round {
+            if let Some(abort) = slot.state.running() {
                 abort.abort();
             }
         }
@@ -456,7 +452,7 @@ impl SignalAdmission {
         self.lock()
             .slots
             .get(&peer)
-            .is_some_and(|slot| slot.round.is_some())
+            .is_some_and(|slot| slot.state.is_held())
     }
 
     /// Whether `peer` is currently on the `WebRTC` refusal cooldown.
@@ -473,15 +469,13 @@ impl SignalAdmission {
         Arc::clone(&self.freed)
     }
 
-    pub(crate) fn release(&self, peer: EndpointId, epoch: u64) {
+    pub(crate) fn release(&self, peer: EndpointId, epoch: RoundEpoch) {
         let ended: bool = {
             let mut inner = self.lock();
             inner
                 .slots
                 .get_mut(&peer)
-                .filter(|slot| slot.epoch == epoch)
-                .map(|slot| slot.round = None)
-                .is_some()
+                .is_some_and(|slot| slot.release(epoch))
         };
         if ended {
             self.freed.notify_one();
@@ -655,7 +649,7 @@ impl SignalAdmission {
             if let ConnectionError::ApplicationClosed(close) = reason
                 && close.error_code.into_inner() == u64::from(webrtc::close_code::EVICTED)
             {
-                let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+                let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
                 inner.evicted_by.note(peer, Instant::now(), spread);
             }
         });
@@ -689,7 +683,9 @@ impl SignalAdmission {
     /// Note an eviction by `peer`, for a test that does not run the eviction.
     #[cfg(test)]
     pub(crate) fn note_evicted(&self, peer: EndpointId) {
-        self.lock().evicted_by.note(peer, Instant::now(), 0.0);
+        self.lock()
+            .evicted_by
+            .note(peer, Instant::now(), Spread::ZERO);
     }
 
     /// Tests only: refuse every round with `peer`, the ones this node offers and the ones it

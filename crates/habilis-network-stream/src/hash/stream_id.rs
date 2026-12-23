@@ -52,3 +52,19 @@ impl fmt::Debug for StreamId {
         write!(formatter, "StreamId({self})")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ID_LEN, StreamId};
+
+    #[test]
+    fn the_bytes_of_an_id_are_the_bytes_it_was_made_from() {
+        let bytes: [u8; ID_LEN] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6];
+
+        assert_eq!(
+            StreamId::from_bytes(bytes).as_bytes(),
+            &bytes,
+            "as_bytes borrows the bytes of the id"
+        );
+    }
+}

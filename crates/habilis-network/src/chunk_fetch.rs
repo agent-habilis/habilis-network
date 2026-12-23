@@ -6,11 +6,14 @@ mod chunk_client;
 mod chunk_request;
 mod chunk_serve_budget;
 mod fetch_error;
+mod fetch_state;
 mod fetches;
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod holder;
 mod keep_held;
+#[cfg(test)]
+mod wire_vectors;
 
 pub(crate) use chunk_client::ChunkClient;
 pub(crate) use chunk_request::ChunkRequest;

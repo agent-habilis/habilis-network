@@ -64,3 +64,21 @@ impl From<BodyError> for DocError {
         Self::from_body_error(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::io;
+
+    use super::DocError;
+
+    /// An error of the doc crate names the error that caused it, so a report that walks the chain reaches it.
+    #[test]
+    fn an_encode_error_is_the_source_of_the_doc_error() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let cause = io::Error::other("the encoder failed");
+        let error = DocError::encode(cause);
+        let source = Error::source(&error).expect("the doc error did not keep its cause");
+        assert_eq!(source.to_string(), "the encoder failed", "another cause");
+    }
+}

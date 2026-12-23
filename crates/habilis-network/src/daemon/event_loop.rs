@@ -38,6 +38,8 @@ use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use iroh_gossip::api::{ApiError, Event, GossipReceiver, GossipTopic};
 use tokio::sync::{broadcast, mpsc, oneshot};
+#[cfg(feature = "host")]
+use tokio::task;
 
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
@@ -47,6 +49,7 @@ use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
 use crate::util::clock::{Instant, millis_saturating};
+use crate::util::jitter::Spread;
 // The timer-driver clock, distinct from `clock::Instant` off wasm32 (there it is
 // `tokio::time::Instant`). Aliased rather than path-qualified, matching
 // `daemon::state` / `daemon::app`.
@@ -59,9 +62,10 @@ use n0_future::time::Instant as TokioInstant;
 use crate::{beacon, gossip, lifecycle};
 
 use super::app::NodeDriver;
+use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::cohost_arm::{
-    CohostArm, apply_bind_outcome, apply_holder_answer_with_bind, arm_holder_probe,
-    claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
+    CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
+    arm_holder_probe, claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
     offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
     start_holder_probe_if_due, verdict_after_known_holders,
 };
@@ -73,6 +77,12 @@ use super::config::{
 use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
+#[cfg(feature = "host")]
+use super::keep_fresh::KeepFresh;
+#[cfg(feature = "host")]
+use super::kept_socket::{KeptSocket, ServeSpawner};
+#[cfg(feature = "host")]
+use super::locks_folder::LocksFolder;
 use super::node::SignalHandling;
 #[cfg(feature = "host")]
 use super::shutdown;
@@ -127,6 +137,19 @@ pub async fn run<Driver: NodeDriver>(
         .map_err(EventLoopError::internal)
 }
 
+/// The overheads of this session, each a probe of a real frame, and the page overhead of the longest nickname.
+fn frame_overheads(mesh: &MeshId, author: &Nickname) -> FrameOverheads {
+    // Thirty-two scalars of four UTF-8 bytes each: the longest that a nickname can be on the wire.
+    let longest = Nickname::try_new(&"😀".repeat(32))
+        .expect("thirty-two emoji are a valid nickname: thirty-two scalars, none forbidden");
+    FrameOverheads {
+        state: habilis_network_doc::frame_overhead(Channel::State, mesh, author),
+        meta: habilis_network_doc::frame_overhead(Channel::Meta, mesh, author),
+        page: habilis_network_doc::page_frame_overhead(mesh, author),
+        worst_page: habilis_network_doc::page_frame_overhead(mesh, &longest),
+    }
+}
+
 async fn run_checked<Driver: NodeDriver>(
     config: EventLoopConfig,
     app: Driver,
@@ -146,20 +169,17 @@ async fn run_checked<Driver: NodeDriver>(
     // (in-process: library API or MCP) take typed requests on `session_rx` instead.
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
+    let Some(entry) = enter_run(&mut runtime, &mesh, owned, &mut rendezvous, exit_on_quit).await?
+    else {
+        return Ok(());
+    };
     #[cfg(feature = "host")]
-    let (named_path, owned, _daemon_lock) =
-        claim_host(&mut runtime, &mesh, owned, &mut rendezvous).await?;
-    let (quit_rx, owned) =
-        take_quit_channel(&runtime, exit_on_quit, owned, &mut rendezvous).await?;
-    #[cfg(feature = "host")]
-    let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, named_path);
+    let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, entry.claim.named);
     #[cfg(not(feature = "host"))]
     let state_file = runtime.state_file.take();
     let started = Instant::now();
     let leave_label = leave_label(&mesh);
-    let chunks = open_run_chunks(&runtime, &mesh, &owned, &mut rendezvous).await?;
-    let (external_quit_rx, external_msg_tx, ipc_listener_disabled) =
-        driver_channels(runtime.driver);
+    let chunks = open_run_chunks(&runtime, &mesh, &entry.owned, &mut rendezvous).await?;
     let mut state: EventLoopState = initial_state(
         mesh.keys.for_mesh(&mesh.mesh),
         MeshSecrets {
@@ -169,13 +189,24 @@ async fn run_checked<Driver: NodeDriver>(
         &transports,
         started,
         state_file,
-        FrameOverheads {
-            state: habilis_network_doc::frame_overhead(Channel::State, &mesh.mesh, &mesh.author),
-            meta: habilis_network_doc::frame_overhead(Channel::Meta, &mesh.mesh, &mesh.author),
-            page: habilis_network_doc::page_frame_overhead(&mesh.mesh, &mesh.author),
-        },
+        frame_overheads(&mesh.mesh, &mesh.author),
         chunks,
     );
+    #[cfg(feature = "host")]
+    {
+        state.keep_fresh = entry.claim.kept;
+    }
+    let (ipc_rx, owned_files) = control_socket(
+        entry.ipc_disabled,
+        runtime.runtime_base.as_deref(),
+        &mesh.mesh,
+        &mesh.author,
+        &runtime.sink,
+        &mut state,
+    );
+    // The shared files of the run are made and its socket is bound: a start can take the locks folder again.
+    #[cfg(feature = "host")]
+    drop(entry.claim.hold);
     state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
     let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
     state.fetches = chunk_fetch::Fetches::new(fetch_tx);
@@ -196,14 +227,6 @@ async fn run_checked<Driver: NodeDriver>(
     )
     .await;
     let (sender, receiver) = join_gossip(&mut state, endpoints.topic);
-
-    let (ipc_rx, owned_files) = control_socket(
-        ipc_listener_disabled,
-        runtime.runtime_base.as_deref(),
-        &mesh.mesh,
-        &mesh.author,
-        &runtime.sink,
-    );
 
     // Arrival announce is deferred to the first `NeighborUp` — see
     // `gossip::handle_gossip_event`.
@@ -227,7 +250,7 @@ async fn run_checked<Driver: NodeDriver>(
     // on `ready` could race the listener. The two readiness signals — the
     // stdout event and the state-file flag a readiness gate polls — now
     // have one source and cannot disagree.
-    if ipc_listener_disabled || ipc_rx.is_some() {
+    if entry.ipc_disabled || ipc_rx.is_some() {
         announce_ready(
             &mut state,
             runtime.sink.as_ref(),
@@ -271,10 +294,10 @@ async fn run_checked<Driver: NodeDriver>(
         rung_reports,
         cohost: rendezvous.cohost,
         started,
-        external_quit_rx,
+        external_quit_rx: entry.external_quit_rx,
         external_req_rx: session_rx,
-        external_msg_tx,
-        quit_rx,
+        external_msg_tx: entry.external_msg_tx,
+        quit_rx: entry.quit_rx,
         exit_on_quit,
         http_rx,
         unicast_rx: Some(endpoints.unicast_rx),
@@ -285,16 +308,75 @@ async fn run_checked<Driver: NodeDriver>(
         path_rx,
         send_started_rx,
         relay_refused_rx,
-        owned,
+        owned: entry.owned,
         owned_files,
     }))
     .await
 }
 
+/// What a run takes before it makes a file: the endpoints that it owns, its quit channel, the channels of its driver,
+/// and on a host the claim of its files ([`claim_host`]).
+struct RunEntry {
+    owned: OwnedEndpoints,
+    quit_rx: mpsc::Receiver<()>,
+    external_quit_rx: Option<mpsc::Receiver<()>>,
+    external_msg_tx: Option<broadcast::Sender<Authored>>,
+    ipc_disabled: bool,
+    #[cfg(feature = "host")]
+    claim: HostClaim,
+}
+
+/// The [`RunEntry`] of a host run. `None`: a quit came while the run waited for its claim, and the run closed the
+/// endpoints and the probes of its setup.
+#[cfg(feature = "host")]
+async fn enter_run(
+    runtime: &mut RuntimeConfig,
+    mesh: &MeshSpec,
+    owned: OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
+    exit_on_quit: bool,
+) -> Result<Option<RunEntry>> {
+    let (mut quit_rx, owned) = take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
+    let (mut external_quit_rx, external_msg_tx, ipc_disabled) =
+        driver_channels(&mut runtime.driver);
+    let quits = (&mut quit_rx, &mut external_quit_rx);
+    let Some(claim) = claim_host(runtime, mesh, &owned, rendezvous, quits).await? else {
+        return Ok(None);
+    };
+    Ok(Some(RunEntry {
+        owned,
+        quit_rx,
+        external_quit_rx,
+        external_msg_tx,
+        ipc_disabled,
+        claim,
+    }))
+}
+
+/// The [`RunEntry`] of a run with no files to claim, which has no wait to quit.
+#[cfg(not(feature = "host"))]
+async fn enter_run(
+    runtime: &mut RuntimeConfig,
+    _mesh: &MeshSpec,
+    owned: OwnedEndpoints,
+    rendezvous: &mut RendezvousConfig,
+    exit_on_quit: bool,
+) -> Result<Option<RunEntry>> {
+    let (quit_rx, owned) = take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
+    let (external_quit_rx, external_msg_tx, ipc_disabled) = driver_channels(&mut runtime.driver);
+    Ok(Some(RunEntry {
+        owned,
+        quit_rx,
+        external_quit_rx,
+        external_msg_tx,
+        ipc_disabled,
+    }))
+}
+
 /// What the driver hands the loop: its quit and message channels, and whether the loop binds the
-/// unix socket.
+/// unix socket. The driver keeps a quit channel that never fires, and its other fields.
 fn driver_channels(
-    driver: DriverMode,
+    driver: &mut DriverMode,
 ) -> (
     Option<mpsc::Receiver<()>>,
     Option<broadcast::Sender<Authored>>,
@@ -304,7 +386,11 @@ fn driver_channels(
         DriverMode::Cli => (None, None, false),
         DriverMode::InProcess {
             msg_tx, quit_rx, ..
-        } => (Some(quit_rx), msg_tx, true),
+        } => (
+            Some(mem::replace(quit_rx, never_quit())),
+            msg_tx.take(),
+            true,
+        ),
     }
 }
 
@@ -327,9 +413,11 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     author: &Nickname,
     // The IPC task keeps a handle to the sink after this call returns.
     sink: &Arc<dyn NodeSink>,
+    state: &mut EventLoopState,
 ) -> (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles) {
-    let ipc_rx = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink);
+    let (ipc_rx, kept) = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink);
     let owned = owned_files(runtime_base, mesh_id, author, ipc_rx.is_some());
+    state.keep_fresh.keep_socket(kept);
     (ipc_rx, owned)
 }
 
@@ -343,6 +431,7 @@ fn control_socket<Ipc>(
     _author: &Nickname,
     // Same shape as the host variant, which shares this sink with the IPC task.
     _sink: &Arc<dyn NodeSink>,
+    _state: &mut EventLoopState,
 ) -> (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles) {
     (None, OwnedFiles::default())
 }
@@ -414,26 +503,65 @@ fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
     explicit_state_file || has_owner
 }
 
-/// What a host daemon claims before it creates a file: the lock of the one live daemon of this nickname on the mesh.
-/// The run holds it until it ends, after it removed its files. Gives the state file that the caller named, if any.
-/// A start that another daemon refuses closes the endpoint that setup bound for it, and the probes of setup, so that
-/// nothing is dropped without a close.
+/// What a host daemon holds while it runs: the lock of the one live daemon of this nickname on the mesh, which setup
+/// took before it created a file. The run holds it until it ends, after it removed its files. Gives the
+/// [`HostClaim`] of the run.
+///
+/// A caller can keep a setup and start its run later. If a cleaner deleted the lock file in that time, another start
+/// can hold a new lock file at the path, and this run would bind the socket and use the chunk folder of that daemon.
+/// The refresh restores a deleted lock file only once the run is on, so the run ends here, before it makes a shared
+/// file, when the path no longer names its lock file. The check takes the locks folder, and the run holds it
+/// ([`HostClaim::hold`]) until it made its shared files and bound its socket: a twin start takes a new lock file only
+/// while it holds that folder.
+///
+/// The wait for the folder ends on a quit of either channel in `quits`, the signals and the driver: the run then
+/// closes the endpoints and the probes of its setup and ends with no error (`None`), as a refused claim does with its
+/// error. A leave that comes in the wait does not wait for the cap of the folder.
 #[cfg(feature = "host")]
 async fn claim_host(
     runtime: &mut RuntimeConfig,
     mesh: &MeshSpec,
-    owned: OwnedEndpoints,
+    owned: &OwnedEndpoints,
     rendezvous: &mut RendezvousConfig,
-) -> Result<(Option<path::PathBuf>, OwnedEndpoints, Option<DaemonLock>)> {
-    let named_path: Option<path::PathBuf> = runtime.state_file.take();
-    let base = runtime.runtime_base.as_deref();
-    match setup::hold_daemon_lock(base, &mesh.mesh, &mesh.author, named_path.as_deref()) {
-        Ok(lock) => Ok((named_path, owned, lock)),
-        Err(error) => {
-            tokio::join!(owned.close(), release_setup_probes(rendezvous));
-            Err(error)
+    quits: (&mut mpsc::Receiver<()>, &mut Option<mpsc::Receiver<()>>),
+) -> Result<Option<HostClaim>> {
+    let (quit_rx, external_quit_rx) = quits;
+    let lock: Option<DaemonLock> = runtime.daemon_lock.take();
+    let start: Option<Result<Option<LocksFolder>>> = match lock.as_ref() {
+        Some(held) => tokio::select! {
+            start = setup::hold_run_start(held, &mesh.mesh, &mesh.author) => Some(start.map(Some)),
+            _ = quit_rx.recv() => None,
+            _ = recv_opt(external_quit_rx) => None,
+        },
+        None => Some(Ok(None)),
+    };
+    let start_hold = match start {
+        Some(Ok(start_hold)) => start_hold,
+        Some(Err(refusal)) => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            return Err(refusal);
         }
-    }
+        None => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            return Ok(None);
+        }
+    };
+    Ok(Some(HostClaim {
+        named: runtime.state_file.take(),
+        kept: keep_fresh(lock, mesh, runtime),
+        hold: start_hold,
+    }))
+}
+
+/// What a host run holds once its claim stands.
+#[cfg(feature = "host")]
+struct HostClaim {
+    /// The state file that the caller named.
+    named: Option<path::PathBuf>,
+    /// The files that the state refresh keeps fresh, the lock file among them.
+    kept: KeepFresh,
+    /// The hold of the locks folder for the start of the run, until it made its shared files and bound its socket.
+    hold: Option<LocksFolder>,
 }
 
 /// The state file of a host daemon, seeded by the app: the one that the caller named, or the default path of a CLI
@@ -530,6 +658,42 @@ fn owned_files(
         socket,
         chunks: Some(setup::default_chunks_path(base, mesh, author)),
     }
+}
+
+/// Removes the files that the run made, unless another daemon of this nickname holds the lock file that a cleaner
+/// deleted under this daemon: that daemon bound the control socket at the same path and uses the same chunk folder.
+/// The refresh keeps its locks in the loop state, which drops them after the state file: the lock of the member key
+/// lives while the drop of the state file removes the member key. The removal of the chunk folder runs on a blocking
+/// worker, as it can take thousands of files.
+#[cfg(feature = "host")]
+async fn release(state: &mut EventLoopState, owned: OwnedFiles) {
+    let Some(aside) = state.keep_fresh.release(&owned).await else {
+        return;
+    };
+    let removed = task::spawn_blocking(move || shutdown::remove_set_aside(&aside)).await;
+    if let Err(error) = removed {
+        tracing::warn!(target: "habilis_network::lifecycle", %error, "the end of the run did not remove its chunk folder");
+    }
+}
+
+/// The files of this run that the state refresh keeps fresh: the daemon lock, the files of the member key, and the
+/// chunk folder.
+#[cfg(feature = "host")]
+fn keep_fresh(
+    daemon_lock: Option<DaemonLock>,
+    mesh: &MeshSpec,
+    runtime: &RuntimeConfig,
+) -> KeepFresh {
+    let chunk_folder: Option<path::PathBuf> = runtime
+        .runtime_base
+        .as_deref()
+        .map(|base| setup::default_chunks_path(base, &mesh.mesh, &mesh.author));
+    KeepFresh::new(
+        daemon_lock,
+        mesh.keys.key_lock.clone(),
+        mesh.keys.keys_state.as_deref(),
+        chunk_folder,
+    )
 }
 
 /// The state file a daemon seeds its state with: a host daemon has one, and a browser keeps its path.
@@ -843,7 +1007,7 @@ async fn advertise_links(
             return;
         }
     }
-    if !state.standing.contains(&Standing::Meshed) || state.multihop.is_none() {
+    if !state.overlay.is_meshed() || state.multihop.is_none() {
         return;
     }
     let handle = state.multihop.as_ref().expect("checked above");
@@ -1153,6 +1317,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
         if outcome.is_ok() {
+            #[cfg(feature = "host")]
+            release(&mut self.state, self.owned_files).await;
+            // A daemon with no lock file has no twin to leave its files to.
+            #[cfg(not(feature = "host"))]
             self.owned_files.remove();
         }
         match outcome {
@@ -1460,9 +1628,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         sweep_arm(&mut self.anchors, &mut self.state, self.parts.sink);
         let context = self.parts.handler_ctx(&self.sender);
         // The sweep is one more retry for a buffered broadcast that failed to send.
-        if self.state.standing.contains(&Standing::Meshed)
-            && !self.state.pending_outbound.is_empty()
-        {
+        if self.state.overlay.is_meshed() && !self.state.pending_outbound.is_empty() {
             gossip::flush_pending(&mut self.state, &context, "silence sweep").await;
         }
         // A `PeerInfo` that a member missed is repaired by no frame, only by the flood of its sender: send it again by period.
@@ -1632,7 +1798,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn probe_verdict(&mut self, found_rival: bool) {
         self.state.idle.ext.probe_verdict += 1;
         let found_rival = verdict_after_known_holders(found_rival, &self.state);
-        let spread = rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0);
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         self.state
             .probe_backoff
             .note_verdict(found_rival, Instant::now(), spread);
@@ -1642,12 +1808,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // second copy of the id. Two frees in a row (the next reclaim tick
         // re-probes) cut those odds; a genuinely dead beacon costs one
         // extra probe round. This reason is read, not measured.
-        if !found_rival
-            && !self
-                .state
-                .rendezvous_flags
-                .contains(&RendezvousFlag::ProbeReadFree)
+        let before = if self
+            .state
+            .rendezvous_flags
+            .contains(&RendezvousFlag::ProbeReadFree)
         {
+            Reading::Free
+        } else {
+            Reading::NoneKept
+        };
+        let probe = if found_rival {
+            Probe::FoundRival
+        } else {
+            Probe::ReadFree
+        };
+        let gate = ClaimGate::after(probe, before);
+        if gate.reading_after() == Reading::Free {
             self.state
                 .rendezvous_flags
                 .insert(RendezvousFlag::ProbeReadFree);
@@ -1655,7 +1831,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::ProbeReadFree);
-            if found_rival {
+            if gate == ClaimGate::StayPeer {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
                 note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
                 return;
@@ -2151,37 +2327,46 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
     author: &Nickname,
     // the IPC server takes its own clone of the shared sink
     sink: &Arc<dyn NodeSink>,
-) -> Option<mpsc::Receiver<IpcMessage<Cmd>>> {
+) -> (Option<mpsc::Receiver<IpcMessage<Cmd>>>, Option<KeptSocket>) {
     // In-process mode (in-process: library API or MCP): no socket. Returning `None` leaves
     // the loop's IPC `select!` arm inert (it pends forever), so the
     // unix-socket listener is never bound — those drivers use the typed
     // `session_rx` instead.
     if disabled {
-        return None;
+        return (None, None);
     }
     // No base, no socket: an embedder that configured no runtime root has
     // nowhere to put one. Same inert `select!` arm as the in-process drivers.
-    let base = runtime_base?;
+    let Some(base) = runtime_base else {
+        return (None, None);
+    };
     // Bind synchronously here, *before* the caller marks the session ready,
     // so an accepting socket always exists by the time the readiness flag
     // flips. Only the (always-running) accept loop is spawned. A bind
     // failure is non-fatal — the daemon still gossips; it just can't take
     // IPC — matching the prior best-effort behavior, only now observed
     // before readiness rather than racing it.
-    let listener = match ipc::bind(base, mesh, author) {
-        Ok(listener) => listener,
-        Err(error) => {
-            sink.emit(NodeEvent::Error(format!("IPC: {error}")));
-            tracing::warn!(%error, "IPC: failed to bind socket");
-            return None;
-        }
-    };
     let (ipc_tx, rx): (
         mpsc::Sender<IpcMessage<Cmd>>,
         mpsc::Receiver<IpcMessage<Cmd>>,
     ) = mpsc::channel(32);
-    tokio::spawn(ipc::serve(listener, ipc_tx, Arc::clone(sink)));
-    Some(rx)
+    let serve_sink = Arc::clone(sink);
+    // Each bind, the first and each one after a cleaner deleted the socket file, serves into the one channel.
+    let spawn_serve: ServeSpawner = Box::new(move |listener| {
+        tokio::spawn(ipc::serve(
+            listener,
+            ipc_tx.clone(),
+            Arc::clone(&serve_sink),
+        ))
+    });
+    match KeptSocket::bind(base, mesh, author, spawn_serve) {
+        Ok(kept) => (Some(rx), Some(kept)),
+        Err(error) => {
+            sink.emit(NodeEvent::Error(format!("IPC: {error}")));
+            tracing::warn!(%error, "IPC: failed to bind socket");
+            (None, None)
+        }
+    }
 }
 
 /// Sleep until a ping round's deadline, or pend forever when no round
@@ -2366,18 +2551,19 @@ async fn read_ladder_while_unmeshed(
     holds_beacon: bool,
     endpoint: &Endpoint,
 ) {
-    let meshed = state.standing.contains(&Standing::Meshed);
+    let meshed = state.overlay.is_meshed();
     let reclaim_open = state
         .reclaim_until
         .is_some_and(|deadline| Instant::now() < deadline);
-    if reads_ladder_while_unmeshed(
+    let facts = LadderFacts {
         cohost,
         meshed,
-        started,
-        params.bind_ports.len(),
+        wait: StartupWait::of(started),
+        ladder_len: params.bind_ports.len(),
         holds_beacon,
         reclaim_open,
-    ) {
+    };
+    if reads_ladder_while_unmeshed(facts) {
         beacon::read_ladder(params, endpoint, &state.address_book, &mut state.rungs).await;
     }
 }
@@ -2459,6 +2645,64 @@ async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
+
+    // A cleaner of old temp files deleted the lock file of the member key, and the refresh took the lock again on a new
+    // file. The state file of the run holds the first lock, and its drop deletes the state file and the member key.
+    // The end of the run must keep the new lock until the state file is gone: a restart that takes the lock in
+    // between writes its own state file at the same path, and the old drop would delete it.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_end_of_a_run_keeps_the_lock_of_the_member_key_while_the_state_file_of_the_run_lives() {
+        use crate::daemon::keep_fresh::KeepFresh;
+        use crate::daemon::key_lock::KeyLock;
+        use crate::daemon::shutdown::OwnedFiles;
+        use crate::daemon::state_file::StateFile;
+        use crate::protocol::MeshName;
+        use std::fs::{self, File};
+        use std::sync::Arc;
+        use std::time::SystemTime;
+        use std::{env, process};
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = env::temp_dir().join(format!("end-key-lock-{}", process::id()));
+            drop(fs::remove_dir_all(&dir));
+            fs::create_dir_all(&dir).expect("a test folder");
+            let state_path = dir.join("nick.state.json");
+            let key_lock_path = state_path.with_extension("key.lock");
+            let first = File::create(&key_lock_path).expect("the lock file of the member key");
+            first.try_lock().expect("the lock is free");
+            // shared by the state file and the refresh, as a run shares it
+            let original = Arc::new(KeyLock::new(first));
+            let mut state: EventLoopState = fresh_state();
+            state.state_file = Some(
+                StateFile::new(
+                    state_path.clone(),
+                    &MeshId::from("abcd"),
+                    &Nickname::from("nick"),
+                    &MeshName::try_new("chat").expect("a name"),
+                    &AuthorKey::from([0xab; 32]),
+                )
+                .key_lock(Some(Arc::clone(&original))),
+            );
+            state.keep_fresh =
+                KeepFresh::new(None, Some(Arc::clone(&original)), Some(&state_path), None);
+            drop(original);
+            fs::remove_file(&key_lock_path).expect("the cleaner deletes the lock file");
+            state.keep_fresh.refresh(SystemTime::now());
+
+            super::release(&mut state, OwnedFiles::default()).await;
+
+            let other = File::open(&key_lock_path).expect("the new lock file");
+            let lock_free = other.try_lock().is_ok();
+            let state_file_lives = state.state_file.is_some();
+            drop(other);
+            drop(state);
+            drop(fs::remove_dir_all(&dir));
+            assert!(
+                !(lock_free && state_file_lives),
+                "the end of the run let go of the lock of the member key while the state file of the run still lived"
+            );
+        });
+    }
     use std::path::Path;
     use std::time::Duration;
 
@@ -2568,7 +2812,7 @@ mod tests {
         let silent = Instant::now()
             .checked_sub(tuning::alive_timeout() + Duration::from_secs(10))
             .expect("the monotonic clock has run past the alive timeout since boot");
-        state.last_seen.insert(test_key("swift-cedar"), silent);
+        state.heard.insert(test_key("swift-cedar"), silent);
         state
     }
 
@@ -2717,7 +2961,8 @@ mod tests {
         lifecycle::heartbeat::confirm_suspend(&mut state, UnixSecs::now());
         lifecycle::heartbeat::tick_sweep(&mut state, &SilentSink);
 
-        let kept: Vec<&AuthorKey> = state.quiet_since.keys().collect();
+        let kept_keys: Vec<AuthorKey> = state.quiet_since.keys();
+        let kept: Vec<&AuthorKey> = kept_keys.iter().collect();
         assert!(
             state.quiet.is_empty() && kept.is_empty(),
             "a quiet peer survived 70 min of real silence: {kept:?}"
@@ -2774,7 +3019,8 @@ mod tests {
         super::sweep_arm(&mut anchors, &mut state, &SilentSink);
         let pending = state
             .clock_evidence
-            .suspend
+            .suspends
+            .pending
             .as_mut()
             .expect("the sweep noted the stretch");
         pending.at = pending
@@ -2911,7 +3157,7 @@ mod tests {
 
 #[cfg(all(test, feature = "host"))]
 mod route_wake_tests {
-    use crate::daemon::state::Standing;
+    use crate::daemon::state::Overlay;
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint::presets;
     use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
@@ -2945,7 +3191,7 @@ mod route_wake_tests {
         let mut state = node.state();
         let me = MultihopHandle::new(secret, underlay, config).expect("a handle");
         state.multihop = Some(me.clone());
-        state.standing.insert(Standing::Meshed);
+        state.overlay = Overlay::Meshed;
         state
             .linked_endpoints
             .insert(SecretKey::generate().public());
@@ -3011,7 +3257,7 @@ mod route_wake_tests {
                 let node = LaneNode::start().await;
                 let context = node.context();
                 let mut state = node.state();
-                state.standing.insert(Standing::Meshed);
+                state.overlay = Overlay::Meshed;
                 let (first, second) = (
                     SecretKey::generate().public(),
                     SecretKey::generate().public(),
@@ -3124,12 +3370,13 @@ mod route_wake_tests {
                     multihop_handle().await,
                     multihop_handle().await,
                 );
+                // every link is named by both of its ends
                 assert!(
-                    me.feed_topology(via.link_vector(vec![(dst.app_id(), 1)])),
+                    me.feed_topology(via.link_vector(vec![(dst.app_id(), 1), (me.app_id(), 1)])),
                     "the route through the third peer is fed to the topology"
                 );
                 assert!(
-                    me.feed_topology(dst.link_vector(vec![])),
+                    me.feed_topology(dst.link_vector(vec![(me.app_id(), 1), (via.app_id(), 1)])),
                     "the route through the third peer is fed to the topology"
                 );
                 assert!(

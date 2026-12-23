@@ -144,6 +144,9 @@ impl BlobTicket {
         let secret = TicketSecret::from(secret_bytes);
         let flags = *payload.get(position).context("ticket missing flags")?;
         position += 1;
+        if flags & !(PASSWORD_BIT | RELAY_TRANSPORT_BIT) != 0 {
+            bail!("unsupported blob ticket flag bits: {flags:#04x}");
+        }
         let password = flags & PASSWORD_BIT != 0;
         let relay_transport = PayloadPath::from(flags & RELAY_TRANSPORT_BIT != 0);
         let hash_bytes: [u8; HASH_LEN] =
@@ -157,6 +160,12 @@ impl BlobTicket {
         let value: serde_json::Value =
             serde_json::from_slice(address_json).context("invalid ticket address json")?;
         let (_id, address) = endpoint_addr_from_json(&value)?;
+        // One ticket has one text: an address that is spaced out, or that holds a key the reader ignores, is not what `encode` writes.
+        let canonical = serde_json::to_vec(&endpoint_addr_to_json(&address))
+            .context("EndpointAddr JSON always serializes")?;
+        if canonical != address_json {
+            bail!("the ticket address is not in its canonical form");
+        }
         Ok(Self {
             address,
             secret,
@@ -166,5 +175,75 @@ impl BlobTicket {
             password,
             relay_transport,
         })
+    }
+}
+
+/// One ticket has one text.
+#[cfg(test)]
+mod one_text {
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::path::Path;
+    use std::{fs, str};
+
+    use super::BlobTicket;
+    use crate::protocol::base58check;
+
+    /// The address of a ticket is read as free JSON. The same ticket with its address spaced out must not decode as a second text of the one
+    /// ticket: it is refused, or it writes back the text that it was read from.
+    #[test]
+    fn an_address_that_is_not_the_canonical_json_is_not_a_second_text_of_the_ticket() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let framed =
+            base58check::decode(text.trim_end(), "fixture").expect("a fixture is a ticket");
+        let json_at = framed
+            .iter()
+            .position(|&byte| byte == b'{')
+            .expect("the address JSON starts with a brace");
+        let canonical = str::from_utf8(&framed[json_at..]).expect("the address is text");
+        let value: serde_json::Value = serde_json::from_str(canonical).expect("the address parses");
+        let spaced = serde_json::to_string_pretty(&value).expect("a value serializes");
+        let mut variant = framed[..json_at].to_vec();
+        variant.extend_from_slice(spaced.as_bytes());
+
+        let other = base58check::encode(&variant);
+
+        if let Ok(ticket) = BlobTicket::decode(&other) {
+            assert_eq!(
+                ticket.encode(),
+                other,
+                "a spaced address is a second text of the ticket"
+            );
+        }
+        assert!(
+            BlobTicket::decode(text.trim_end()).is_ok(),
+            "the canonical address still decodes"
+        );
+    }
+
+    /// A ticket that this code writes reads back, also when its address holds two sockets that differ only in the `IPv6` flow label, which the
+    /// text of a socket does not carry.
+    #[test]
+    fn a_ticket_whose_sockets_differ_only_in_the_flow_label_reads_back() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let mut ticket = BlobTicket::decode(text.trim_end()).expect("the fixture decodes");
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        ticket.address = ticket
+            .address
+            .clone()
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 0, 1)))
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 1, 0)));
+
+        let written = ticket.encode();
+
+        let read = BlobTicket::decode(&written).expect("a written ticket reads back");
+        assert_eq!(
+            read.encode(),
+            written,
+            "read then write gives the same text"
+        );
     }
 }

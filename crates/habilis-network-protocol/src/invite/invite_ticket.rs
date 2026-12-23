@@ -35,7 +35,7 @@ const PASSWORD_BIT: u8 = 0b0000_0001;
 
 /// Domain-separation prefix on the issuer-signed bytes, so an invite signature
 /// can never be replayed as any other Ed25519 signature in the system.
-const SIG_DOMAIN: &[u8] = b"habilis-mesh/invite/v1";
+const SIG_DOMAIN: &[u8] = b"habilis-mesh/invite/v2";
 
 /// A decoded invite ticket. Parsing (`decode`) is structural only — verifying
 /// the issuer signature, checking expiry, and unwrapping the root all happen in
@@ -78,14 +78,52 @@ impl fmt::Debug for InviteTicket {
 }
 
 /// The exact bytes the issuer signs / a redeemer verifies: a domain tag, the
-/// published mesh hash, the plaintext root, and the expiry.
-fn signing_bytes(mesh_hash: &str, root: &SymmetricKey, expiry: UnixSecs) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(SIG_DOMAIN.len() + mesh_hash.len() + 32 + 8);
+/// published mesh hash, the plaintext root, the expiry, and the flags byte. The flags are signed so
+/// that a creator signature of a password-protected invite cannot carry a passwordless one. The
+/// mesh hash is the only field of variable length, and the rest has a fixed size, so no two
+/// different invites share signed bytes.
+fn signing_bytes(
+    mesh_hash: &str,
+    root: &SymmetricKey,
+    expiry: UnixSecs,
+    password: bool,
+) -> Vec<u8> {
+    signing_layout(
+        mesh_hash.as_bytes(),
+        root.as_bytes(),
+        expiry.to_le_bytes(),
+        flags_byte(password),
+    )
+}
+
+/// [`signing_bytes`] on plain bytes.
+fn signing_layout(mesh_hash: &[u8], root: &[u8; 32], expiry: [u8; 8], flags: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(SIG_DOMAIN.len() + mesh_hash.len() + 32 + 8 + 1);
     bytes.extend_from_slice(SIG_DOMAIN);
-    bytes.extend_from_slice(mesh_hash.as_bytes());
-    bytes.extend_from_slice(root.as_bytes());
-    bytes.extend_from_slice(&expiry.to_le_bytes());
+    bytes.extend_from_slice(mesh_hash);
+    bytes.extend_from_slice(root);
+    bytes.extend_from_slice(&expiry);
+    bytes.push(flags);
     bytes
+}
+
+/// Whether an invite with `expiry` is spent at `now`. No expiry ([`UnixSecs::ZERO`]) never is.
+fn is_expired(expiry: UnixSecs, now: UnixSecs) -> bool {
+    expiry != UnixSecs::ZERO && now >= expiry
+}
+
+/// The flags byte of an invite: bit 0 is the password flag.
+fn flags_byte(password: bool) -> u8 {
+    if password { PASSWORD_BIT } else { 0 }
+}
+
+/// The password flag of a flags byte. A bit that no flag owns is refused: the ticket would decode to
+/// a value that encodes to another byte.
+fn parse_flags(flags: u8) -> Result<bool, InviteError> {
+    if flags & !PASSWORD_BIT != 0 {
+        return Err(InviteError::Refused("unsupported invite flag bits"));
+    }
+    Ok(flags & PASSWORD_BIT != 0)
 }
 
 /// Mint an invite for `mesh`. `ttl` `None`/`Some(Duration::ZERO)` ⇒ no expiry,
@@ -133,7 +171,8 @@ pub fn mint(
         // The first whole second at least `ttl` from now: an invite is never spent sooner than its ttl.
         Some(ttl) => UnixSecs::deadline_after(ttl),
     };
-    let signature = issuer_secret.sign(&signing_bytes(&mesh_hash, root, expiry));
+    let signature =
+        issuer_secret.sign(&signing_bytes(&mesh_hash, root, expiry, password.is_some()));
     let root_field = match password {
         Some(password) => {
             let wrap_key = crypto::invite_wrap_key(password, mesh.wrap_salt());
@@ -165,7 +204,7 @@ impl InviteTicket {
         let mut payload =
             Vec::with_capacity(8 + 1 + 64 + 2 + hash_bytes.len() + self.root_field.len());
         payload.extend_from_slice(&self.expiry.to_le_bytes());
-        payload.push(if self.password { PASSWORD_BIT } else { 0 });
+        payload.push(flags_byte(self.password));
         payload.extend_from_slice(&self.signature);
         payload.extend_from_slice(&hash_len.to_le_bytes());
         payload.extend_from_slice(hash_bytes);
@@ -216,7 +255,7 @@ impl InviteTicket {
             .get(position)
             .ok_or(InviteError::Truncated("missing flags"))?;
         position += 1;
-        let password = flags & PASSWORD_BIT != 0;
+        let password = parse_flags(flags)?;
         let signature: [u8; 64] = take_array(payload, &mut position)
             .ok_or(InviteError::Truncated("missing signature"))?;
         let hash_len_bytes: [u8; 2] = take_array(payload, &mut position)
@@ -268,14 +307,14 @@ impl InviteTicket {
         let signature = Signature::from_bytes(&self.signature);
         if !identity::verify(
             &pubkey,
-            &signing_bytes(&self.mesh_hash, &root, self.expiry),
+            &signing_bytes(&self.mesh_hash, &root, self.expiry, self.password),
             &signature,
         ) {
             return Err(InviteError::Refused(
                 "invalid invite signature — not creator-minted, or tampered",
             ));
         }
-        if self.expiry != UnixSecs::ZERO && UnixSecs::now() >= self.expiry {
+        if is_expired(self.expiry, UnixSecs::now()) {
             return Err(InviteError::Refused("this invite has expired"));
         }
         Ok(locked.redeem_with(root))
@@ -314,8 +353,12 @@ impl InviteTicket {
     }
 }
 
-/// Read `N` bytes at `*pos` into a fixed array, advancing `*pos`. `None` if the
-/// slice is too short.
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod wire_vectors;
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -345,6 +388,42 @@ mod tests {
         assert!(error.to_string().contains("upgrade"), "{error}");
     }
 
+    /// The creator signed a password-protected invite. Whoever holds that invite and its password
+    /// knows the root, and must not be able to turn the signature into a passwordless invite that
+    /// others redeem without the password.
+    #[test]
+    fn a_password_protected_invite_cannot_be_downgraded_to_a_passwordless_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let protected = minted(&mesh, None, Some(&pw("secret")));
+        let root = mesh.invite_key().expect("an invite-only mesh has a root");
+        let downgraded = InviteTicket {
+            password: false,
+            root_field: root.as_bytes().to_vec(),
+            ..protected
+        };
+        assert!(
+            downgraded.redeem(None).is_err(),
+            "the creator signature of a protected invite carried a passwordless one"
+        );
+    }
+
+    /// A flags byte with a bit that no flag owns is refused: the ticket would decode to a value that
+    /// encodes to other bytes.
+    #[test]
+    fn a_ticket_with_an_unknown_flag_bit_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let mut framed = base58check::decode(&minted(&mesh, None, None).encode(), "invite ticket")
+            .expect("a minted ticket decodes");
+        framed[2 + 8] |= 0b0000_0010;
+        let forged = base58check::encode(&framed);
+        assert!(
+            InviteTicket::decode(&forged).is_err(),
+            "a flag bit that no flag owns was accepted"
+        );
+    }
+
     /// A fresh invite-only mesh on the creator (holds the issuer key + root).
     fn creator() -> Mesh {
         let mut mesh = Mesh::try_new(
@@ -367,42 +446,6 @@ mod tests {
                 .expect("the fixture mesh is invite-only, so minting a ticket succeeds"),
         )
         .expect("decode")
-    }
-
-    /// A ticket with fixed fields: the signature and root are bytes, not the
-    /// output of a mint, so the encoding needs no key and no clock.
-    fn fixed_ticket() -> InviteTicket {
-        InviteTicket {
-            mesh_hash: "fixed-mesh-hash".to_owned(),
-            expiry: UnixSecs::from(1_700_000_000),
-            password: true,
-            signature: [5u8; 64],
-            root_field: vec![6u8; 32],
-        }
-    }
-
-    /// The encoding of `fixed_ticket()`, a ticket built by hand from fixed fields, not minted.
-    /// A change here is a wire change: tokens of this shape exist outside the code.
-    const GOLDEN: &str = "CwX3aUAD9kjLm3ckGQZRSWa7jgHDTkggEgknyFUdHA9jDSm9M2YETdX3eachwWSHUkki6oZu2rStxtuJy3ZQM51fCh8Le1a7Suh3cuhtAYt67jN72d11tJPQ72hSp1mvLAwaSUkKQpL8eYxewU9y6ANjDBqTn6gHv7XwMWcJSSgM6s";
-
-    #[test]
-    fn encode_matches_the_golden_string() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            fixed_ticket().encode(),
-            GOLDEN,
-            "the invite encodes to the golden string"
-        );
-    }
-
-    #[test]
-    fn decode_of_the_golden_string_gives_the_same_fields() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            InviteTicket::decode(GOLDEN).expect("decode"),
-            fixed_ticket(),
-            "the golden string decodes to the same fields"
-        );
     }
 
     // ── happy path ────────────────────────────────────────────────────────
@@ -567,7 +610,7 @@ mod tests {
         let expiry = UnixSecs::now() + Duration::from_hours(1);
         let attacker = SecretKey::from_bytes(&[9u8; 32]);
         let signature = attacker
-            .sign(&signing_bytes(&hash, &root, expiry))
+            .sign(&signing_bytes(&hash, &root, expiry, false))
             .to_bytes();
         let forged: InviteTicket = InviteTicket {
             mesh_hash: hash,
@@ -626,7 +669,9 @@ mod tests {
             .issuer_secret()
             .expect("the fixture mesh is invite-only, so it has an issuer secret")
             .clone();
-        let signature = issuer.sign(&signing_bytes(&hash, &root, past)).to_bytes();
+        let signature = issuer
+            .sign(&signing_bytes(&hash, &root, past, false))
+            .to_bytes();
         let expired: InviteTicket = InviteTicket {
             mesh_hash: hash,
             expiry: past,
@@ -673,10 +718,13 @@ mod tests {
     fn a_plain_invite_rejects_a_stray_password() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();
+        let plain = minted(&mesh, Some(Duration::from_hours(1)), None);
         assert!(
-            minted(&mesh, Some(Duration::from_hours(1)), None)
-                .redeem(Some(&pw("x")))
-                .is_err(),
+            !plain.requires_password(),
+            "a plain invite asks for no password"
+        );
+        assert!(
+            plain.redeem(Some(&pw("x"))).is_err(),
             "a plain invite refuses a stray password"
         );
     }

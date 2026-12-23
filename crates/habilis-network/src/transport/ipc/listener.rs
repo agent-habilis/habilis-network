@@ -62,8 +62,12 @@ pub(crate) fn bind(base: &path::Path, mesh: &MeshId, nickname: &Nickname) -> Res
     let _ = fs::remove_file(&path);
 
     let name = to_name(&path)?;
-    let listener = ListenerOptions::new()
+    // The drop of the listener does not remove the socket file: after a cleaner deleted the lock file of this
+    // daemon, a twin can bind its own socket at this path, and the drop would remove that one. The end of the run
+    // removes the file (`OwnedFiles`), and only when no twin holds the lock.
+    let listener: Listener = ListenerOptions::new()
         .name(name)
+        .reclaim_name(false)
         .create_tokio()
         .map_err(|error| anyhow::anyhow!("failed to bind IPC socket {path}: {error}"))?;
     // The socket is a full control plane — inject broadcasts, read and merge
@@ -155,7 +159,7 @@ where
             let error = json_reply::json_error("command too large");
             let _ = time::timeout(
                 io_deadline,
-                write_half.write_all(format!("{error}\n").as_bytes()),
+                write_half.write_all(json_reply::framed(&error).as_bytes()),
             )
             .await;
             return;
@@ -185,7 +189,7 @@ where
 
     let _ = time::timeout(
         io_deadline,
-        write_half.write_all(format!("{response}\n").as_bytes()),
+        write_half.write_all(json_reply::framed(&response).as_bytes()),
     )
     .await;
 }

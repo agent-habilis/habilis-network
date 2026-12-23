@@ -40,16 +40,16 @@ pub(crate) fn how_to_be_newest(relay_rung: Option<&RelayUrl>) -> Newest {
 
 /// What a holder does with an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContestAction {
+pub(crate) enum ContestAction<Peer = EndpointId> {
     /// Keep the beacon as it is.
     Stay,
     /// Bind a new beacon and close the old one in the same step.
     ClaimAgain,
     /// Let go of the beacon: the rival keeps the rendezvous.
-    YieldTo(EndpointId),
+    YieldTo(Peer),
 }
 
-impl ContestAction {
+impl<Peer> ContestAction<Peer> {
     /// The word of the action in the log line of the holder probe. A parser reads this word, not the
     /// `Debug` text; the words are pinned by a test.
     pub(crate) fn word(self) -> &'static str {
@@ -157,14 +157,24 @@ pub(crate) fn log_claim_missed(node: EndpointId, miss: Miss) {
 }
 
 /// What a holder remembers between two answers.
-#[derive(Debug, Default)]
-pub(crate) struct HolderContest {
+#[derive(Debug)]
+pub(crate) struct HolderContest<Peer = EndpointId> {
     unknown: u32,
     ours: u32,
-    claims: Option<(EndpointId, u32)>,
+    claims: Option<(Peer, u32)>,
 }
 
-impl HolderContest {
+impl<Peer> Default for HolderContest<Peer> {
+    fn default() -> Self {
+        Self {
+            unknown: 0,
+            ours: 0,
+            claims: None,
+        }
+    }
+}
+
+impl<Peer: Copy + Ord> HolderContest<Peer> {
     /// The action for `answer`, from the holder `own`.
     ///
     /// `Ours` clears the count of `Unknown`, and `OURS_BEFORE_PEACE` of them in a row clear the
@@ -175,7 +185,7 @@ impl HolderContest {
     /// `Reached` and `Unknown` say nothing about a rival: only `UNKNOWN_BEFORE_CLAIM` of them in a
     /// row make us claim again, which repairs a beacon that stopped answering and a claim that the
     /// relay lost.
-    pub(crate) fn on_answer(&mut self, own: EndpointId, answer: WhoAnswer) -> ContestAction {
+    pub(crate) fn on_answer(&mut self, own: Peer, answer: WhoAnswer<Peer>) -> ContestAction<Peer> {
         match answer {
             WhoAnswer::Ours => {
                 self.unknown = 0;
@@ -217,6 +227,9 @@ impl HolderContest {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use iroh::{EndpointId, SecretKey};
@@ -229,6 +242,50 @@ mod tests {
     use crate::daemon::{CoHostPolicy, rival_recheck_applies};
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::testing::LogCapture;
+
+    /// After the two holders have yielded, nobody holds the rendezvous and both start clean: the
+    /// higher id yields at once, the lower id claims again `CLAIMS_BEFORE_YIELD` times against a relay that
+    /// still serves the higher id's claim and then yields too, and each holder is at the start state, so
+    /// a holder that reads the beacon gone for `UNKNOWN_BEFORE_CLAIM` answers claims it, with no memory of the contest.
+    #[test]
+    fn after_both_holders_yield_each_starts_clean_and_the_contest_has_no_memory() {
+        let (low, high) = (1_u8, 2_u8);
+        let mut lower: HolderContest<u8> = HolderContest::default();
+        let mut higher: HolderContest<u8> = HolderContest::default();
+
+        assert_eq!(
+            higher.on_answer(high, WhoAnswer::Rival(low)),
+            ContestAction::YieldTo(low),
+            "the higher id yields at once"
+        );
+        for _ in 0..super::CLAIMS_BEFORE_YIELD {
+            assert_eq!(
+                lower.on_answer(low, WhoAnswer::Rival(high)),
+                ContestAction::ClaimAgain,
+                "the lower id claims again while the relay serves the higher id"
+            );
+        }
+        assert_eq!(
+            lower.on_answer(low, WhoAnswer::Rival(high)),
+            ContestAction::YieldTo(high),
+            "the lower id yields when its claims are not served"
+        );
+
+        for (own, state) in [(low, &mut lower), (high, &mut higher)] {
+            for _ in 0..super::UNKNOWN_BEFORE_CLAIM - 1 {
+                assert_eq!(
+                    state.on_answer(own, WhoAnswer::Unknown(Cause::NoFrame)),
+                    ContestAction::Stay,
+                    "a holder that yielded starts with no memory of the contest"
+                );
+            }
+            assert_eq!(
+                state.on_answer(own, WhoAnswer::Unknown(Cause::NoFrame)),
+                ContestAction::ClaimAgain,
+                "the next answer that reads the beacon gone makes the holder claim it"
+            );
+        }
+    }
 
     /// The rule by which a relay picks the claim of an id that it serves. The weak assumption of the
     /// design: it serves at most 1 claim, and it changes it only when a session registers or leaves.

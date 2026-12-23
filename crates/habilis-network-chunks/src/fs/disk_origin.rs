@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 use std::io::{Read as _, SeekFrom};
 use std::iter::Enumerate;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::{fs, future, slice};
+use std::sync::{Arc, Mutex};
+use std::{fs, future, io, slice};
 
 use super::disk_store::store;
 use crate::ChunkError;
+use crate::bind::Bind;
 
 use crate::{
     CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkHash, ChunkMap, ChunkMapBuilder, ChunkSource, Coverage,
@@ -16,6 +18,45 @@ use crate::{
 };
 
 use std::time;
+
+/// The leaf row of what `reader` gives, read once, one chunk at a time.
+///
+/// A chunk shorter than [`CHUNK_BYTES`] ends the read: it is the end of the file when it was
+/// read. A file that grows after that point gives more bytes to a next read, and a chunk after a
+/// short one would make `ChunkMapBuilder::push` panic. The row is then of the file as it was
+/// read: the caller compares its size with the size the file was described with, and a later
+/// serve refuses a file whose size changed.
+fn leaf_map(reader: &mut impl io::Read) -> Result<ChunkMap, ChunkError> {
+    let mut builder = ChunkMapBuilder::new();
+    let mut buffer = vec![0u8; CHUNK_BYTES_USIZE];
+    loop {
+        let mut filled = 0usize;
+        // `read` may return short without being at EOF, and a short read
+        // treated as a chunk boundary would produce addresses nobody else
+        // computes. Fill the buffer before hashing.
+        while filled < buffer.len() {
+            // An interrupted read is retried, as `read_exact` does: it is not an error of the file.
+            let read = match reader.read(&mut buffer[filled..]) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(store(|| "read a file for hashing")(error)),
+            };
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            break;
+        }
+        builder.push(&buffer[..filled]);
+        if filled < buffer.len() {
+            break;
+        }
+    }
+    Ok(builder.finish())
+}
+
 /// One file this origin serves, where it sits.
 #[derive(Debug, Clone)]
 struct Borrowed {
@@ -47,15 +88,16 @@ struct Borrowed {
 /// ```
 #[derive(Debug, Default)]
 pub struct DiskOrigin {
-    files: Mutex<HashMap<Root, Borrowed>>,
+    // a read takes the row of a file out of the table to use it without the lock, and the row holds the whole chunk map
+    files: Mutex<HashMap<Root, Arc<Borrowed>>>,
     /// The reverse index that lets a bare `hash` find bytes it does not own.
     ///
     /// Load-bearing, and the reason this is not an ordinary content-addressed
     /// store: a peer asks for a chunk by address alone, with no file and no
     /// offset, so the source must be able to get from an address back to a
     /// place on disk.
-    locations: Mutex<HashMap<ChunkHash, (Root, usize)>>,
-    binds: Mutex<HashMap<String, (u64, i64, Root)>>,
+    locations: Mutex<HashMap<ChunkHash, Vec<(Root, usize)>>>,
+    binds: Mutex<HashMap<String, Bind>>,
 }
 
 impl DiskOrigin {
@@ -78,31 +120,7 @@ impl DiskOrigin {
         let path = path.as_ref().to_path_buf();
         let mut handle =
             fs::File::open(&path).map_err(store(|| format!("opening {}", path.display())))?;
-        let mut builder = ChunkMapBuilder::new();
-        let mut buffer = vec![0u8; CHUNK_BYTES_USIZE];
-        loop {
-            let mut filled = 0usize;
-            // `read` may return short without being at EOF, and a short read
-            // treated as a chunk boundary would produce addresses nobody else
-            // computes. Fill the buffer before hashing.
-            while filled < buffer.len() {
-                let read = handle
-                    .read(&mut buffer[filled..])
-                    .map_err(store(|| "read a file for hashing"))?;
-                if read == 0 {
-                    break;
-                }
-                filled += read;
-            }
-            if filled == 0 {
-                break;
-            }
-            builder.push(&buffer[..filled]);
-            if filled < buffer.len() {
-                break;
-            }
-        }
-        let map = builder.finish();
+        let map = leaf_map(&mut handle)?;
         if map.size() != file.size {
             return Err(ChunkError::Malformed(format!(
                 "{} is {} bytes but was described as {}; it changed while being read",
@@ -120,10 +138,9 @@ impl DiskOrigin {
             let indexed_leaves: Enumerate<slice::Iter<'_, ChunkHash>> =
                 map.leaves().iter().enumerate();
             for (index, leaf) in indexed_leaves {
-                // First writer wins. Two files sharing a chunk both resolve to
-                // whichever was adopted first, and either answers correctly —
-                // the bytes are the same bytes, which is the whole point.
-                locations.entry(*leaf).or_insert((root, index));
+                // Two files that share a chunk both own it, in the order they were
+                // adopted: the chunk is served from the first that is still current.
+                add_owner(locations.entry(*leaf).or_default(), root, index);
             }
         }
         self.files
@@ -131,16 +148,17 @@ impl DiskOrigin {
             .map_err(|_| ChunkError::Poisoned("file"))?
             .insert(
                 root,
-                Borrowed {
+                // the table and each read in flight hold the row
+                Arc::new(Borrowed {
                     path,
                     file: file.clone(),
                     map,
-                },
+                }),
             );
         self.binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?
-            .insert(file.key.clone(), (file.size, file.mtime, root));
+            .insert(file.key.clone(), Bind::of(file, root));
         Ok(root)
     }
 
@@ -159,7 +177,10 @@ impl DiskOrigin {
         self.locations
             .lock()
             .map_err(|_| ChunkError::Poisoned("location"))?
-            .retain(|_, (owner, _)| *owner != root);
+            .retain(|_, owners| {
+                drop_owner(owners, &root);
+                !owners.is_empty()
+            });
         Ok(())
     }
 
@@ -183,58 +204,40 @@ impl DiskOrigin {
             && (borrowed.file.mtime == 0 || mtime == borrowed.file.mtime)
     }
 
-    fn borrowed(&self, root: Root) -> Result<Option<Borrowed>, ChunkError> {
+    // the row is shared with the table, so a read does not copy the chunk map
+    fn borrowed(&self, root: Root) -> Result<Option<Arc<Borrowed>>, ChunkError> {
         Ok(self
             .files
             .lock()
             .map_err(|_| ChunkError::Poisoned("file"))?
             .get(&root)
-            .cloned())
+            .map(Arc::clone))
     }
 }
 
 impl DiskOrigin {
     fn get_now(&self, hash: ChunkHash) -> Result<Option<Vec<u8>>, ChunkError> {
-        use std::io::Seek as _;
-        let located = {
+        let owners: Vec<(Root, usize)> = {
             let locations = self
                 .locations
                 .lock()
                 .map_err(|_| ChunkError::Poisoned("location"))?;
-            locations.get(&hash).copied()
+            locations.get(&hash).cloned().unwrap_or_default()
         };
-        let Some((root, index)) = located else {
-            return Ok(None);
-        };
-        let Some(borrowed) = self.borrowed(root)? else {
-            return Ok(None);
-        };
-        if !Self::still_current(&borrowed) {
-            // Unbound: the bytes this address named are gone. Refusing is the
-            // only honest answer; the caller will find the chunk elsewhere or
-            // re-fetch the row.
-            return Ok(None);
-        }
-        let range = borrowed.map.range_of(index);
-        let len = usize::try_from(range.end - range.start)
-            .map_err(|_| ChunkError::Malformed("a chunk fits in memory".to_owned()))?;
-        let mut handle =
-            fs::File::open(&borrowed.path).map_err(store(|| "open the file of a chunk"))?;
-        handle
-            .seek(SeekFrom::Start(range.start))
-            .map_err(store(|| "seek in the file of a chunk"))?;
-        let mut bytes = vec![0u8; len];
-        handle
-            .read_exact(&mut bytes)
-            .map_err(store(|| "read a chunk from its file"))?;
-        // Re-verify against the row before answering. Reading through to a file
-        // we do not own means the bytes can move under us between the `stat`
-        // and the read, and serving unverified bytes is how a peer becomes the
-        // thing everyone else has to defend against.
-        if chunk_hash(&bytes) != hash {
-            return Ok(None);
-        }
-        Ok(Some(bytes))
+        // The first owner whose file still holds the chunk. An owner that is forgotten, has changed, or
+        // gives other bytes is passed over, not the end of the search: a chunk that two files share is
+        // still held by the other.
+        first_current(&owners, |root, index| {
+            let Some(borrowed) = self.borrowed(*root)? else {
+                return Ok(None);
+            };
+            // Unbound: the bytes this address named are gone. The caller will find the chunk
+            // elsewhere or re-fetch the row.
+            if !Self::still_current(&borrowed) {
+                return Ok(None);
+            }
+            read_chunk(&borrowed.path, borrowed.map.range_of(index), hash)
+        })
     }
 
     fn has_now(&self, hash: ChunkHash) -> Result<bool, ChunkError> {
@@ -242,7 +245,7 @@ impl DiskOrigin {
     }
 
     fn map_now(&self, root: Root) -> Result<Option<ChunkMap>, ChunkError> {
-        Ok(self.borrowed(root)?.map(|borrowed| borrowed.map))
+        Ok(self.borrowed(root)?.map(|borrowed| borrowed.map.clone()))
     }
 
     fn coverage_now(&self, root: Root) -> Result<Coverage, ChunkError> {
@@ -264,13 +267,7 @@ impl DiskOrigin {
             .binds
             .lock()
             .map_err(|_| ChunkError::Poisoned("bind"))?;
-        let Some((size, mtime, root)) = binds.get(&file.key) else {
-            return Ok(None);
-        };
-        if *size != file.size || *mtime != file.mtime {
-            return Ok(None);
-        }
-        Ok(Some(*root))
+        Ok(binds.get(&file.key).and_then(|bind| bind.root_for(file)))
     }
 }
 
@@ -296,6 +293,71 @@ impl ChunkSource for DiskOrigin {
     }
 }
 
+/// Record that file `owner` holds a chunk at `index`, after the owners that hold it already. An owner
+/// is recorded once, at the first index that it holds the chunk at.
+fn add_owner<Owner: Copy + PartialEq>(
+    owners: &mut Vec<(Owner, usize)>,
+    owner: Owner,
+    index: usize,
+) {
+    if owners.iter().all(|(held, _)| *held != owner) {
+        owners.push((owner, index));
+    }
+}
+
+/// The bytes of the chunk `hash` at `range` of the file at `path`, re-hashed before they are given. `None` when
+/// the file no longer gives them: it went or shrank after its stat, or its bytes changed under a stable stat.
+fn read_chunk(
+    path: &Path,
+    range: Range<u64>,
+    hash: ChunkHash,
+) -> Result<Option<Vec<u8>>, ChunkError> {
+    use std::io::Seek as _;
+    let len = usize::try_from(range.end - range.start)
+        .map_err(|_| ChunkError::Malformed("a chunk fits in memory".to_owned()))?;
+    let mut handle = match fs::File::open(path) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(store(|| "open the file of a chunk")(error)),
+    };
+    handle
+        .seek(SeekFrom::Start(range.start))
+        .map_err(store(|| "seek in the file of a chunk"))?;
+    let mut bytes = vec![0u8; len];
+    match handle.read_exact(&mut bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(store(|| "read a chunk from its file")(error)),
+    }
+    // Re-verify against the row before answering. Reading through to a file
+    // we do not own means the bytes can move under us between the `stat`
+    // and the read, and serving unverified bytes is how a peer becomes the
+    // thing everyone else has to defend against.
+    Ok((chunk_hash(&bytes) == hash).then_some(bytes))
+}
+
+/// Take `gone` out of the owners of a chunk, leaving every other owner as it was.
+fn drop_owner<Owner: PartialEq>(owners: &mut Vec<(Owner, usize)>, gone: &Owner) {
+    owners.retain(|(held, _)| held != gone);
+}
+
+/// What `resolve` finds at the first owner of a chunk where it finds anything, trying the owners in the
+/// order they were recorded and passing over an owner that has nothing; an error stops the search.
+fn first_current<Owner, Found, Failure>(
+    owners: &[(Owner, usize)],
+    mut resolve: impl FnMut(&Owner, usize) -> Result<Option<Found>, Failure>,
+) -> Result<Option<Found>, Failure> {
+    for (owner, index) in owners {
+        if let Some(found) = resolve(owner, *index)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(kani)]
+mod proofs;
+
 /// The largest window a single read should ask an origin for.
 ///
 /// Exposed so a caller sizing its own buffers agrees with the chunking without
@@ -313,4 +375,120 @@ impl ChunkSource for DiskOrigin {
 #[must_use]
 pub fn max_read_window() -> u64 {
     CHUNK_BYTES
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::{env, fs, io, process};
+
+    use crate::{CHUNK_BYTES_USIZE, chunk_hash};
+
+    /// A reader that gives its parts one `read` at a time, and an empty part as an end of file:
+    /// a file that was read to its end and then grew.
+    struct Growing {
+        parts: VecDeque<Vec<u8>>,
+    }
+
+    impl io::Read for Growing {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let Some(mut part) = self.parts.pop_front() else {
+                return Ok(0);
+            };
+            let len = part.len().min(buffer.len());
+            buffer[..len].copy_from_slice(&part[..len]);
+            if len < part.len() {
+                self.parts.push_front(part.split_off(len));
+            }
+            Ok(len)
+        }
+    }
+
+    /// A reader that is interrupted once before each part it gives.
+    struct Interrupted {
+        inner: Growing,
+        interrupt: bool,
+    }
+
+    impl io::Read for Interrupted {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.inner.read(buffer)
+        }
+    }
+
+    /// An interrupted read is retried, not an error of the file: the row is the same as with no
+    /// interruption.
+    #[test]
+    fn an_interrupted_read_is_retried() {
+        let bytes = vec![4u8; 100];
+        let mut reader = Interrupted {
+            inner: Growing {
+                parts: VecDeque::from([bytes, Vec::new()]),
+            },
+            interrupt: false,
+        };
+
+        let map = super::leaf_map(&mut reader).expect("the row of the file");
+
+        assert_eq!(
+            map.size(),
+            100,
+            "the row holds the bytes read after each interruption"
+        );
+    }
+
+    /// A file that grows after a short chunk was read to its end gives a row of what it held at
+    /// that end. The read stops at the short chunk, and the bytes that came after are not read:
+    /// a chunk after a short one would panic the builder.
+    #[test]
+    fn a_file_that_grows_after_its_short_last_chunk_is_read_up_to_that_chunk() {
+        let first = vec![1u8; CHUNK_BYTES_USIZE];
+        let short = vec![2u8; 100];
+        let grown = vec![3u8; 100];
+        let mut reader = Growing {
+            parts: VecDeque::from([first, short, Vec::new(), grown]),
+        };
+
+        let map = super::leaf_map(&mut reader).expect("the row of the file");
+
+        assert_eq!(
+            map.size(),
+            u64::try_from(CHUNK_BYTES_USIZE + 100).expect("a small size"),
+            "the row ends at the short chunk"
+        );
+        assert_eq!(map.leaves().len(), 2, "one full chunk and the short one");
+    }
+
+    /// A file that shrank or went after its stat gives no chunk, and that is a refusal, not a
+    /// failure of the store: the caller finds the chunk elsewhere.
+    #[test]
+    fn a_file_that_shrank_or_went_after_its_stat_gives_no_chunk() {
+        let folder = env::temp_dir().join(format!("habilis-network-chunks-read-{}", process::id()));
+        fs::create_dir_all(&folder).expect("a temp folder");
+        let short = folder.join("short.bin");
+        fs::write(&short, [7u8; 10]).expect("write a short file");
+        let hash = chunk_hash(&[7u8; 20]);
+
+        let shrank = super::read_chunk(&short, 0..20, hash);
+        let went = super::read_chunk(&folder.join("gone.bin"), 0..20, hash);
+        let _ = fs::remove_dir_all(&folder);
+
+        assert_eq!(
+            shrank.expect("a refusal, not an error"),
+            None,
+            "a shrunk file has no chunk at the range"
+        );
+        assert_eq!(
+            went.expect("a refusal, not an error"),
+            None,
+            "a file that went has no chunk"
+        );
+    }
 }

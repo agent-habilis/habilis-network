@@ -27,6 +27,8 @@ pub enum HashError {
     UnknownVersion(u8),
     /// The hash sets flags this build does not know.
     UnknownFlags(u8),
+    /// The flags leave out both `udp` and `webrtc`: the stream has no direct path to open on.
+    NoDirectPath,
     /// The payload ends before one of its fields.
     Truncated(&'static str),
     /// A field of the hash does not decode.
@@ -54,6 +56,8 @@ impl fmt::Display for HashError {
             Self::UnknownVersion(version) => {
                 write!(formatter, "unsupported stream hash version: {version}")
             }
+            Self::NoDirectPath => formatter
+                .write_str("stream hash names no direct path: it needs `udp`, `webrtc`, or both"),
             Self::UnknownFlags(flags) => write!(
                 formatter,
                 "unsupported stream hash flags {flags:#04x}: upgrade to a newer build"
@@ -71,7 +75,37 @@ impl Error for HashError {
             Self::WrongKind
             | Self::UnknownVersion(_)
             | Self::UnknownFlags(_)
+            | Self::NoDirectPath
             | Self::Truncated(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::io;
+
+    use super::HashError;
+
+    #[test]
+    fn only_a_field_error_has_a_source_and_it_is_the_error_of_the_lower_layer() {
+        let field = HashError::field("decode the address")(io::Error::other("lower layer"));
+
+        let source = field.source().expect("a field error names its source");
+        assert_eq!(
+            source.to_string(),
+            "lower layer",
+            "the source is the error that the field raised"
+        );
+        for plain in [
+            HashError::WrongKind,
+            HashError::UnknownVersion(9),
+            HashError::UnknownFlags(0x80),
+            HashError::NoDirectPath,
+            HashError::Truncated("short"),
+        ] {
+            assert!(plain.source().is_none(), "{plain} has no source");
         }
     }
 }

@@ -1,3 +1,4 @@
+use super::blob_ledger::{BlobLedger, StoreBudget};
 use super::{BlobEntry, ContentMeta, NewSecret, Registered};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -5,9 +6,28 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::util::consts::{MAX_BLOB_OWNERS, MAX_BLOB_STORE_BYTES, MAX_BLOB_STORE_ENTRIES};
+use crate::util::consts::{
+    MAX_BLOB_BYTES, MAX_BLOB_OWNERS, MAX_BLOB_STORE_BYTES, MAX_BLOB_STORE_ENTRIES,
+};
 
 use crate::blob::{BlobDigest, ContentId};
+
+/// What the store holds, at most.
+const STORE_BUDGET: StoreBudget = StoreBudget {
+    bytes: MAX_BLOB_STORE_BYTES,
+    entries: MAX_BLOB_STORE_ENTRIES,
+};
+
+/// A blob that fits the byte budget alone is never the one that its own registration evicts.
+const _: () = assert!(
+    MAX_BLOB_BYTES <= MAX_BLOB_STORE_BYTES,
+    "one blob fits the store"
+);
+
+/// Unlinks the spool file of a blob that left the store.
+fn unlink(entry: &BlobEntry) {
+    let _ = fs::remove_file(&entry.path);
+}
 
 /// One store per peer (per daemon). Holds the blobs this peer offloaded — its
 /// outbound inputs and produced outputs — content-addressed, never replicated.
@@ -15,9 +35,7 @@ use crate::blob::{BlobDigest, ContentId};
 #[must_use]
 pub(crate) struct BlobStore {
     pub(super) spool_dir: PathBuf,
-    pub(super) map: HashMap<BlobDigest, BlobEntry>,
-    pub(super) total_bytes: u64,
-    pub(super) next_seq: u64,
+    pub(super) ledger: BlobLedger<HashMap<BlobDigest, BlobEntry>>,
     /// Blobs the budget removed while a ticket still held them: each such ticket dangles.
     pub(crate) held_evicted: u64,
 }
@@ -33,9 +51,7 @@ impl BlobStore {
         })?;
         Ok(Self {
             spool_dir,
-            map: HashMap::new(),
-            total_bytes: 0,
-            next_seq: 0,
+            ledger: BlobLedger::new(HashMap::new()),
             held_evicted: 0,
         })
     }
@@ -67,32 +83,43 @@ impl BlobStore {
         }
         let dest = self.spool_dir.join(sha256.to_string());
         super::snapshot_file(src, &dest)?;
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.total_bytes += size;
-        self.map.insert(
-            sha256,
-            BlobEntry {
-                path: dest,
-                size,
-                secret: secret.compare_secret.clone(),
-                ticket_secret: secret.ticket_secret.clone(),
-                password: secret.password,
-                owners: HashSet::from([content_id]),
-                overflowed: false,
-                seq,
-            },
-        );
-        self.evict_to_budget();
+        let entry = BlobEntry {
+            path: dest,
+            size,
+            secret: secret.compare_secret.clone(),
+            ticket_secret: secret.ticket_secret.clone(),
+            password: secret.password,
+            owners: HashSet::from([content_id]),
+            overflowed: false,
+            seq: 0,
+        };
+        for evicted in self.ledger.register(sha256, entry, STORE_BUDGET) {
+            self.held_evicted += 1;
+            tracing::warn!(
+                target: "habilis_network::blob",
+                held_evicted_total = self.held_evicted,
+                "held blob evicted: a ticket for it now dangles"
+            );
+            unlink(&evicted);
+        }
         Ok(Registered {
             ticket_secret: secret.ticket_secret.clone(),
             password: secret.password,
         })
     }
 
+    /// The spool file of each blob that the ledger names.
+    pub(crate) fn spool_files(&self) -> Vec<PathBuf> {
+        self.ledger
+            .entries
+            .values()
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
     /// The entry for `hash`, if spooled.
     pub(crate) fn get(&self, hash: &BlobDigest) -> Option<&BlobEntry> {
-        self.map.get(hash)
+        self.ledger.entries.get(hash)
     }
 
     /// For an already-spooled blob (a content-addressed dedup hit), add
@@ -109,14 +136,12 @@ impl BlobStore {
         hash: &BlobDigest,
         content_id: &ContentId,
     ) -> Option<Registered> {
-        let entry = self.map.get_mut(hash)?;
+        let entry = self.ledger.touch(hash)?;
         if entry.owners.len() < MAX_BLOB_OWNERS {
             entry.owners.insert(content_id.clone());
         } else if !entry.owners.contains(content_id) {
             entry.overflowed = true;
         }
-        entry.seq = self.next_seq;
-        self.next_seq += 1;
         Some(Registered {
             ticket_secret: entry.ticket_secret.clone(),
             password: entry.password,
@@ -128,7 +153,8 @@ impl BlobStore {
     /// overflowed: then the store budget removes it.
     pub(crate) fn evict_content(&mut self, content_id: &ContentId) {
         let doomed: Vec<BlobDigest> = self
-            .map
+            .ledger
+            .entries
             .iter_mut()
             .filter_map(|(hash, entry)| {
                 (entry.owners.remove(content_id) && entry.owners.is_empty() && !entry.overflowed)
@@ -136,45 +162,9 @@ impl BlobStore {
             })
             .collect();
         for hash in doomed {
-            self.remove(&hash);
-        }
-    }
-
-    /// Unlink the least recently registered or claimed blob first, until the
-    /// store is within `MAX_BLOB_STORE_BYTES` and `MAX_BLOB_STORE_ENTRIES`.
-    fn evict_to_budget(&mut self) {
-        while self.total_bytes > MAX_BLOB_STORE_BYTES || self.map.len() > MAX_BLOB_STORE_ENTRIES {
-            let Some(oldest) = self
-                .map
-                .iter()
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(hash, _)| *hash)
-            else {
-                break;
-            };
-            // An entry that overflowed its owners is kept when the recorded owners are released,
-            // because an owner past the cap was never recorded and can still hold a ticket: its
-            // eviction dangles a ticket as much as the eviction of an entry with an owner.
-            let held = self
-                .map
-                .get(&oldest)
-                .is_some_and(|entry| !entry.owners.is_empty() || entry.overflowed);
-            if held {
-                self.held_evicted += 1;
-                tracing::warn!(
-                    target: "habilis_network::blob",
-                    held_evicted_total = self.held_evicted,
-                    "held blob evicted: a ticket for it now dangles"
-                );
+            if let Some(entry) = self.ledger.remove(&hash) {
+                unlink(&entry);
             }
-            self.remove(&oldest);
-        }
-    }
-
-    fn remove(&mut self, hash: &BlobDigest) {
-        if let Some(entry) = self.map.remove(hash) {
-            self.total_bytes = self.total_bytes.saturating_sub(entry.size);
-            let _ = fs::remove_file(&entry.path);
         }
     }
 }

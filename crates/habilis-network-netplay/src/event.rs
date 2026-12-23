@@ -1,5 +1,7 @@
 //! What a session reports to the application.
 
+use habilis_network::protocol::js_number::JsUint;
+
 use crate::frame::Frame;
 
 /// Something the application should know about.
@@ -36,8 +38,8 @@ pub enum Event<Peer> {
         /// The frame that disagreed.
         frame: Frame,
         /// Our checksum.
-        local: u128,
+        local: JsUint,
         /// Theirs.
-        remote: u128,
+        remote: JsUint,
     },
 }

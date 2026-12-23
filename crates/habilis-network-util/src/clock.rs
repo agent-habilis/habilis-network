@@ -72,6 +72,9 @@ pub fn unix_millis() -> u64 {
     since_epoch.map_or(0, millis_saturating)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod millis_saturating_tests {
     use std::time::Duration;
@@ -112,6 +115,25 @@ mod millis_saturating_tests {
             super::millis_saturating(Duration::MAX),
             u64::MAX,
             "the largest duration saturates to u64 max"
+        );
+    }
+}
+
+#[cfg(test)]
+mod unix_nanos_tests {
+    /// The clock reads a time after the year 2020, and a later read is not earlier.
+    #[test]
+    fn the_nanoseconds_since_the_epoch_are_a_real_time() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let first = super::unix_nanos();
+        let second = super::unix_nanos();
+        assert!(
+            first > 1_600_000_000_000_000_000,
+            "a clock before 2020: {first}"
+        );
+        assert!(
+            second >= first,
+            "the clock went back: {first} then {second}"
         );
     }
 }

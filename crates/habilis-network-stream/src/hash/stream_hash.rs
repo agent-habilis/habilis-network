@@ -14,6 +14,50 @@ use habilis_network::protocol::base58check::{self, take_array};
 use habilis_network::protocol::{LookupOpts, Transport, TransportPolicy, ct_eq};
 use zeroize::Zeroizing;
 
+/// The transports that the flags byte of a stream hash names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StreamFlags {
+    /// A direct UDP path.
+    pub(super) udp: bool,
+    /// A `WebRTC` data channel.
+    pub(super) webrtc: bool,
+    /// The relay may carry the bytes.
+    pub(super) relay_transport: bool,
+}
+
+/// The flags byte of a stream hash. The two direct paths are written as absent bits, so the default
+/// `udp,webrtc` sets neither.
+pub(super) fn flags_byte(flags: StreamFlags) -> u8 {
+    let mut byte = 0;
+    if flags.relay_transport {
+        byte |= RELAY_TRANSPORT_BIT;
+    }
+    if !flags.udp {
+        byte |= NO_UDP_BIT;
+    }
+    if !flags.webrtc {
+        byte |= NO_WEBRTC_BIT;
+    }
+    byte
+}
+
+/// The transports of a flags byte. A bit that this build does not know is refused, and so is a byte
+/// that leaves out both direct paths: such a hash would open on no path at all.
+pub(super) fn parse_flags(flags: u8) -> Result<StreamFlags, HashError> {
+    if flags & !KNOWN_FLAGS != 0 {
+        return Err(HashError::UnknownFlags(flags));
+    }
+    let parsed = StreamFlags {
+        udp: flags & NO_UDP_BIT == 0,
+        webrtc: flags & NO_WEBRTC_BIT == 0,
+        relay_transport: flags & RELAY_TRANSPORT_BIT != 0,
+    };
+    if !parsed.udp && !parsed.webrtc {
+        return Err(HashError::NoDirectPath);
+    }
+    Ok(parsed)
+}
+
 /// A decoded stream hash.
 ///
 /// The id and the secret have the same kind of bytes and different types, so a
@@ -72,17 +116,11 @@ impl StreamHash {
     #[must_use]
     pub fn encode(&self) -> String {
         let mut framed = vec![VERSION, KIND];
-        let mut flags = 0;
-        if self.transport.allows(Transport::Relay) {
-            flags |= RELAY_TRANSPORT_BIT;
-        }
-        if !self.transport.allows(Transport::Udp) {
-            flags |= NO_UDP_BIT;
-        }
-        if !self.transport.allows(Transport::WebRtc) {
-            flags |= NO_WEBRTC_BIT;
-        }
-        framed.push(flags);
+        framed.push(flags_byte(StreamFlags {
+            udp: self.transport.allows(Transport::Udp),
+            webrtc: self.transport.allows(Transport::WebRtc),
+            relay_transport: self.transport.allows(Transport::Relay),
+        }));
         framed.extend_from_slice(self.id.as_bytes());
         framed.extend_from_slice(self.secret.as_bytes());
         self.lookups.encode_into(&mut framed);
@@ -131,9 +169,11 @@ impl StreamHash {
         let flags = *payload
             .first()
             .ok_or(HashError::Truncated("stream hash missing flags"))?;
-        if flags & !KNOWN_FLAGS != 0 {
-            return Err(HashError::UnknownFlags(flags));
-        }
+        let StreamFlags {
+            udp,
+            webrtc,
+            relay_transport,
+        } = parse_flags(flags)?;
         let mut position = 1;
         let id_bytes: [u8; ID_LEN] = take_array(payload, &mut position)
             .ok_or(HashError::Truncated("stream hash missing id"))?;
@@ -150,13 +190,17 @@ impl StreamHash {
             .map_err(HashError::field("invalid stream hash address"))?;
         let (_id, address) = endpoint_addr_from_json(&value)
             .map_err(HashError::field("invalid stream hash address"))?;
-        let policy = TransportPolicy::default()
-            .udp(flags & NO_UDP_BIT == 0)
-            .webrtc(flags & NO_WEBRTC_BIT == 0);
+        // One hash has one text: an address that is spaced out, or that holds a key the reader ignores, is not what `encode` writes.
+        let canonical = serde_json::to_vec(&endpoint_addr_to_json(&address))
+            .map_err(HashError::field("invalid stream hash address"))?;
+        if canonical != addr_json {
+            return Err(HashError::field("check the address")(
+                "the stream hash address is not in its canonical form",
+            ));
+        }
+        let policy = TransportPolicy::default().udp(udp).webrtc(webrtc);
         // A stream is one direct lane: its node has no multi-hop.
-        let transport = policy
-            .multihop(false)
-            .relay_transport(flags & RELAY_TRANSPORT_BIT != 0);
+        let transport = policy.multihop(false).relay_transport(relay_transport);
         Ok(Self {
             address,
             lookups,
@@ -178,5 +222,73 @@ impl FromStr for StreamHash {
 
     fn from_str(hash: &str) -> Result<Self, HashError> {
         Self::decode(hash)
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
+
+/// One hash has one text.
+#[cfg(test)]
+mod one_text {
+    use std::fs;
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::path::Path;
+
+    use super::StreamHash;
+    use habilis_network::protocol::base58check;
+
+    /// The address is read as free JSON. The golden hash with its address pretty-printed must be refused.
+    #[test]
+    fn an_address_that_is_not_the_canonical_json_is_not_a_second_text_of_the_hash() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let framed = base58check::decode(text.trim_end(), "fixture").expect("a fixture is a hash");
+        let json_at = framed
+            .iter()
+            .position(|&byte| byte == b'{')
+            .expect("the address JSON starts with a brace");
+        let value: serde_json::Value =
+            serde_json::from_slice(&framed[json_at..]).expect("the address parses");
+        let spaced = serde_json::to_string_pretty(&value).expect("a value serializes");
+        let mut variant = framed[..json_at].to_vec();
+        variant.extend_from_slice(spaced.as_bytes());
+
+        let other = base58check::encode(&variant);
+
+        assert!(
+            StreamHash::decode(&other).is_err(),
+            "a spaced address is a second text of the hash"
+        );
+        assert!(
+            StreamHash::decode(text.trim_end()).is_ok(),
+            "the canonical address still decodes"
+        );
+    }
+
+    /// A hash that this code writes reads back, also when its address holds two sockets that differ only in the `IPv6` flow label, which the
+    /// text of a socket does not carry.
+    #[test]
+    fn a_hash_whose_sockets_differ_only_in_the_flow_label_reads_back() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let mut hash = StreamHash::decode(text.trim_end()).expect("the fixture decodes");
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        hash.address = hash
+            .address
+            .clone()
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 0, 1)))
+            .with_ip_addr(SocketAddr::V6(SocketAddrV6::new(ip, 4433, 1, 0)));
+
+        let written = hash.encode();
+
+        let read = StreamHash::decode(&written).expect("a written hash reads back");
+        assert_eq!(
+            read.encode(),
+            written,
+            "read then write gives the same text"
+        );
     }
 }

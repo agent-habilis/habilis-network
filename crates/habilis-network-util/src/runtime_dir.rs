@@ -15,6 +15,10 @@ use std::path;
 use rustix::process::geteuid;
 
 #[cfg(all(unix, feature = "host"))]
+use crate::base_verdict::{
+    BaseVerdict, CLIENT_FORBIDDEN_MODE, Caller, DAEMON_FORBIDDEN_MODE, Inode, base_verdict,
+};
+#[cfg(all(unix, feature = "host"))]
 use crate::runtime_base_check::RuntimeBaseCheck;
 /// The per-mesh folder name — the first 16 characters of the mesh
 /// identifier. The stem of every per-mesh file (socket / log / state), so it
@@ -220,18 +224,24 @@ pub fn ensure_runtime_base(base: &path::Path) -> io::Result<()> {
     // `symlink_metadata` does not follow a link, so a base swapped for a symlink
     // into a world-readable dir is rejected rather than trusted.
     let meta = fs::symlink_metadata(base)?;
-    if !meta.file_type().is_dir() {
-        return Err(not_a_directory(base));
-    }
-    if meta.uid() != current_uid() {
+    let mode = meta.permissions().mode();
+    let inode = Inode {
+        is_dir: meta.file_type().is_dir(),
+        owner: meta.uid(),
+        mode,
+    };
+    let daemon = Caller {
+        uid: current_uid(),
+        forbidden: DAEMON_FORBIDDEN_MODE,
+    };
+    match base_verdict(inode, daemon) {
+        BaseVerdict::NotADirectory => Err(not_a_directory(base)),
         // A local user squatted our predictable /tmp path. We refuse to write
         // secrets into a dir we do not own; the operator must clear it.
-        return Err(squatted(base));
+        BaseVerdict::Squatted => Err(squatted(base)),
+        BaseVerdict::BadMode => fs::set_permissions(base, fs::Permissions::from_mode(0o700)),
+        BaseVerdict::Private => Ok(()),
     }
-    if meta.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 /// The refusal of a base that is not a directory, a link included. One text for
@@ -322,23 +332,30 @@ fn check_runtime_base_owned_by(base: &path::Path, uid: u32) -> io::Result<Runtim
         }
         Err(error) => return Err(error),
     };
-    if !meta.file_type().is_dir() {
-        return Ok(RuntimeBaseCheck::Refused(not_a_directory(base)));
-    }
-    if meta.uid() != uid {
-        return Ok(RuntimeBaseCheck::Refused(squatted(base)));
-    }
-    if meta.permissions().mode() & 0o022 != 0 {
-        return Ok(RuntimeBaseCheck::Refused(io::Error::new(
+    let mode = meta.permissions().mode();
+    let inode = Inode {
+        is_dir: meta.file_type().is_dir(),
+        owner: meta.uid(),
+        mode,
+    };
+    let client = Caller {
+        uid,
+        forbidden: CLIENT_FORBIDDEN_MODE,
+    };
+    let verdict = base_verdict(inode, client);
+    Ok(match verdict {
+        BaseVerdict::NotADirectory => RuntimeBaseCheck::Refused(not_a_directory(base)),
+        BaseVerdict::Squatted => RuntimeBaseCheck::Refused(squatted(base)),
+        BaseVerdict::BadMode => RuntimeBaseCheck::Refused(io::Error::new(
             ErrorKind::PermissionDenied,
             format!(
                 "runtime dir {} can be written by other users (mode {:o}) — run `chmod go-w`, or remove it",
                 base.display(),
-                meta.permissions().mode() & 0o777
+                mode & 0o777
             ),
-        )));
-    }
-    Ok(RuntimeBaseCheck::Private)
+        )),
+        BaseVerdict::Private => RuntimeBaseCheck::Private,
+    })
 }
 
 /// Whether `path` is inside `base`. A `--state-file` / `--log-dir` override can
@@ -358,6 +375,63 @@ fn check_runtime_base_owned_by(base: &path::Path, uid: u32) -> io::Result<Runtim
 #[cfg(feature = "host")]
 pub fn is_under_runtime_base(base: &path::Path, path: &path::Path) -> bool {
     path.starts_with(base)
+}
+
+/// The flags of an open that follows no link at the last part of its path: a link that took the path of a file of
+/// the run makes the open fail, and the file that the link points to is not opened.
+///
+/// ```no_run
+/// use std::fs::OpenOptions;
+/// use std::os::unix::fs::OpenOptionsExt as _;
+///
+/// use habilis_network_util::no_link_flags;
+///
+/// # fn demo() -> std::io::Result<()> {
+/// let log = OpenOptions::new().append(true).custom_flags(no_link_flags()).open("node.log")?;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(all(unix, feature = "host"))]
+#[must_use]
+pub fn no_link_flags() -> i32 {
+    use rustix::fs::OFlags;
+    i32::try_from(OFlags::NOFOLLOW.bits()).unwrap_or(0)
+}
+
+/// Opens `path` with `options` as a regular file: the open follows no link at the last part of the path
+/// ([`no_link_flags`]) and does not wait. A FIFO with no reader fails the open, in place of a wait for a reader, and
+/// any file that is not a regular file (a FIFO with a reader, a device, a socket) is refused. The file then waits
+/// on a write again, as a regular file does.
+///
+/// ```no_run
+/// use std::fs::OpenOptions;
+///
+/// use habilis_network_util::open_regular_file;
+///
+/// # fn demo() -> std::io::Result<()> {
+/// let log = open_regular_file(OpenOptions::new().create(true).append(true), "node.log".as_ref())?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+/// The open fails, or `path` names a file that is not a regular file.
+#[cfg(all(unix, feature = "host"))]
+pub fn open_regular_file(options: &mut fs::OpenOptions, path: &path::Path) -> io::Result<fs::File> {
+    use rustix::fs::{self as unix_fs, OFlags};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0);
+    let file = options.custom_flags(flags).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "the path names a file that is not a regular file",
+        ));
+    }
+    let open_flags: OFlags = unix_fs::fcntl_getfl(&file)?;
+    unix_fs::fcntl_setfl(&file, open_flags - OFlags::NONBLOCK)?;
+    Ok(file)
 }
 
 /// Prepare the parent directory of a file about to be written at `path`, with
@@ -473,8 +547,24 @@ mod tests {
 
     use super::{
         RuntimeBaseCheck, check_runtime_base, check_runtime_base_owned_by, current_uid,
-        ensure_runtime_base, runtime_base_with,
+        ensure_runtime_base, open_regular_file, runtime_base_with,
     };
+
+    // A regular file that the open took without a wait waits on a write again, as any regular file does.
+    #[test]
+    fn a_regular_file_opened_without_a_wait_waits_on_a_write_again() {
+        use rustix::fs::{self as rustix_fs, OFlags};
+
+        let root = TempRoot::new("regular-open");
+        let path = root.0.join("node.log");
+        let file = open_regular_file(fs::OpenOptions::new().create(true).write(true), &path)
+            .expect("a regular file opens");
+        let flags: OFlags = rustix_fs::fcntl_getfl(&file).expect("the flags of the file");
+        assert!(
+            !flags.contains(OFlags::NONBLOCK),
+            "the open left O_NONBLOCK on the regular file: {flags:?}"
+        );
+    }
 
     /// A test folder under the temp dir, removed also when an assertion fails.
     struct TempRoot(PathBuf);

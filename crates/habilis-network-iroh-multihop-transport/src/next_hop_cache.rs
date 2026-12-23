@@ -1,6 +1,9 @@
 //! The next hop of each destination, kept while the tables that it came from do not change.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
+
+use habilis_network_util::table::Table;
 
 use crate::app_id::AppId;
 use crate::hop_budget::HopBudget;
@@ -21,32 +24,78 @@ const MAX_ENTRIES: usize = 4_096;
 /// One map from destination and hop budget to the next hop, valid for one [`CacheKey`]. A different key clears
 /// the map, so no entry of an older table is ever read. The budget is part of the entry: a cell with fewer links
 /// left can need a shorter, dearer way than a cell that starts here.
-#[derive(Debug, Default)]
-pub(crate) struct NextHopCache {
+///
+/// The map is a parameter (`Hops`, a [`Table`]) so that a proof runs the cache on an array, with a small cap.
+#[derive(Debug)]
+pub(crate) struct NextHopCache<
+    Dst = AppId,
+    Budget = HopBudget,
+    Hop = NextHop,
+    Hops = HashMap<(Dst, Budget), Hop>,
+> {
     key: CacheKey,
-    hops: HashMap<(AppId, HopBudget), NextHop>,
+    cap: usize,
+    hops: Hops,
+    entries: PhantomData<(Dst, Budget, Hop)>,
 }
 
-impl NextHopCache {
+impl<Dst, Budget, Hop, Hops> Default for NextHopCache<Dst, Budget, Hop, Hops>
+where
+    Hops: Default,
+{
+    fn default() -> Self {
+        Self::with_cap(MAX_ENTRIES)
+    }
+}
+
+impl<Dst, Budget, Hop, Hops: Default> NextHopCache<Dst, Budget, Hop, Hops> {
+    /// A cache that holds `cap` entries at most.
+    pub(crate) fn with_cap(cap: usize) -> Self {
+        Self {
+            key: CacheKey::default(),
+            cap,
+            hops: Hops::default(),
+            entries: PhantomData,
+        }
+    }
+}
+
+impl<Dst, Budget, Hop, Hops> NextHopCache<Dst, Budget, Hop, Hops>
+where
+    Dst: Copy,
+    Budget: Copy,
+    Hop: Copy,
+    Hops: Table<(Dst, Budget), Hop>,
+{
     /// The next hop of `dst` within `budget` for `key`: the cached one, or the one that `compute` gives, which is
-    /// then kept.
+    /// then kept. The map starts again when `key` is not the one it holds, and when it holds the cap and the entry
+    /// that comes is not one of them. A hit costs one lookup, and a miss below the cap one more.
     pub(crate) fn get_or_compute(
         &mut self,
         key: CacheKey,
-        dst: AppId,
-        budget: HopBudget,
-        compute: impl FnOnce() -> NextHop,
-    ) -> NextHop {
+        dst: Dst,
+        budget: Budget,
+        compute: impl FnOnce() -> Hop,
+    ) -> Hop {
         if self.key != key {
             self.hops.clear();
             self.key = key;
         }
-        if self.hops.len() >= MAX_ENTRIES && !self.hops.contains_key(&(dst, budget)) {
+        let entry = (dst, budget);
+        if let Some(&hop) = self.hops.get(&entry) {
+            return hop;
+        }
+        if self.hops.len() >= self.cap {
             self.hops.clear();
         }
-        *self.hops.entry((dst, budget)).or_insert_with(compute)
+        let hop = compute();
+        self.hops.insert(entry, hop);
+        hop
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -153,6 +202,45 @@ mod tests {
         assert_eq!(calls.get(), 2, "the value was computed again");
     }
 
+    /// Below its cap the cache keeps every entry: a destination asked again is a hit, and only the entry that finds the map full
+    /// starts it again.
+    #[test]
+    fn a_cache_below_its_cap_keeps_what_it_holds_and_a_full_one_starts_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let key = CacheKey {
+            topology: 1,
+            gate: 1,
+        };
+        let mut cache: NextHopCache = NextHopCache::with_cap(3);
+        let calls = Cell::new(0);
+        for seed in 1..=3 {
+            ask(&mut cache, key, id(seed), NextHop::Unreachable, &calls);
+        }
+        assert_eq!(calls.get(), 3, "three destinations, three computations");
+
+        for seed in 1..=3 {
+            ask(&mut cache, key, id(seed), NextHop::Unreachable, &calls);
+        }
+        assert_eq!(
+            calls.get(),
+            3,
+            "a cache at its cap still answers the entries it holds"
+        );
+
+        ask(&mut cache, key, id(4), NextHop::Unreachable, &calls);
+        assert_eq!(
+            cache.hops.len(),
+            1,
+            "a new entry at the cap starts the map again"
+        );
+        ask(&mut cache, key, id(1), NextHop::Unreachable, &calls);
+        assert_eq!(
+            calls.get(),
+            5,
+            "an entry dropped by the restart is computed again"
+        );
+    }
+
     /// A flood of destinations that do not exist cannot grow the cache past its cap: past it the map starts again,
     /// and a destination asked again is computed again.
     #[test]
@@ -162,7 +250,7 @@ mod tests {
             topology: 1,
             gate: 1,
         };
-        let mut cache = NextHopCache::default();
+        let mut cache: NextHopCache = NextHopCache::default();
         for index in 0..=super::MAX_ENTRIES {
             let mut bytes = [7_u8; 32];
             bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());

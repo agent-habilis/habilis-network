@@ -54,6 +54,7 @@ use habilis_network::net;
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::topology::{PathLabel, TopologySnapshot};
+use habilis_network::util::js_number::JsUint;
 use habilis_network::util::tuning::{self, MIN_MAX_CONNECTIONS, ROUTER_SHUTDOWN_LOADED, Tuning};
 use habilis_network_iroh_multihop_transport::MultihopCounters;
 use habilis_network_iroh_webrtc_transport::Rung;
@@ -464,18 +465,22 @@ fn assert_far_is_pinned_through_a_neighbor(snapshot: &TopologySnapshot, far: &st
     );
     let hop = first_hop_nick(snapshot, far)
         .unwrap_or_else(|| panic!("the first hop to dave is a neighbor of alice: {snapshot:?}"));
+    let cap = JsUint::saturating_usize(CAP);
     assert_eq!(
         (
             snapshot.max_connections,
             snapshot.direct_units,
             snapshot.over_ceiling
         ),
-        (CAP, CAP, 0),
+        (cap, cap, JsUint::from(0)),
         "alice is at its cap and not over it: {snapshot:?}"
     );
     assert_eq!(
         (snapshot.connected_peers, snapshot.connected_cap),
-        (CAP + 1, 2 * CAP),
+        (
+            JsUint::saturating_usize(CAP + 1),
+            JsUint::saturating_usize(2 * CAP)
+        ),
         "the pinned connection counts toward 2N: {snapshot:?}"
     );
     hop.to_owned()
@@ -507,8 +512,8 @@ async fn far_member(
         let snapshot = alice.snapshot().await;
         let names: Vec<&str> = neighbor_nicks(&snapshot);
         let neighbors: Vec<String> = names.iter().map(|nick| (*nick).to_owned()).collect();
-        let settled = snapshot.direct_units == CAP
-            && snapshot.over_ceiling == 0
+        let settled = snapshot.direct_units == JsUint::saturating_usize(CAP)
+            && snapshot.over_ceiling == JsUint::from(0)
             && neighbors.len() == CAP
             && neighbors == previous;
         stable = if settled { stable + 1 } else { 0 };
@@ -524,8 +529,9 @@ async fn far_member(
             // Only a view that is short of the cap with no unit over the ceiling and no more than
             // the cap in units is the stuck formation. A view at the cap that keeps changing, or a
             // unit over the ceiling, is the fault that this test guards, and it fails.
-            let stuck_short =
-                neighbors.len() < CAP && snapshot.over_ceiling == 0 && snapshot.direct_units <= CAP;
+            let stuck_short = neighbors.len() < CAP
+                && snapshot.over_ceiling == JsUint::from(0)
+                && snapshot.direct_units <= JsUint::saturating_usize(CAP);
             assert!(
                 stuck_short,
                 "alice never settled with {CAP} neighbors ({neighbors:?}), units {} over {}. \
@@ -871,15 +877,6 @@ fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobod
         // The ten members of a try leave together, and on a loaded host the close of an endpoint
         // outlasts the 8 s of a leave (6 of 48 runs, 12 at once): see `ROUTER_SHUTDOWN_LOADED`.
         tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
-        // The relay can report that another endpoint connected with the same endpoint id. Read
-        // cause, in 1 of 19 runs: the members leave one by one, and 2 members read the rendezvous
-        // free in the same window after its holder left, and claim it 11 ms apart (no
-        // `claim_again` line in that run). The WARN is the trace of that overlap, which the rival
-        // check then resolves. The 4 sibling tests allow it for the same reason.
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Another endpoint connected with the same endpoint id",
-        );
         let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
         let mut voids: Vec<String> = Vec::new();
         for attempt in 1..=TRIES {

@@ -16,11 +16,11 @@ use crate::config::Config;
 use crate::frame::{Frame, InputStatus};
 
 use std::fmt;
-/// Ring-buffer capacity, in frames.
+/// Ring-buffer capacity, in frames, unless a queue is given another `LEN`.
 ///
 /// Bounds how far back a late input can still be filed. Must comfortably
 /// exceed any sane `max_prediction`; GGPO uses the same 128.
-const QUEUE_LEN: usize = 128;
+pub(crate) const QUEUE_LEN: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Slot<I> {
@@ -39,7 +39,7 @@ impl<I: Default> Default for Slot<I> {
 
 /// One player's input history, with prediction for the frames not yet known.
 #[derive(Clone)]
-pub(crate) struct InputQueue<T: Config> {
+pub(crate) struct InputQueue<T: Config, const LEN: usize = QUEUE_LEN> {
     /// Frame-indexed ring. A slot is live iff its frame is within
     /// `[tail_frame, last_added_frame]`.
     inputs: Vec<Slot<T::Input>>,
@@ -75,7 +75,7 @@ pub(crate) struct InputQueue<T: Config> {
     prediction: Slot<T::Input>,
 }
 
-impl<T: Config> fmt::Debug for InputQueue<T> {
+impl<T: Config, const LEN: usize> fmt::Debug for InputQueue<T, LEN> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("InputQueue");
         debug
@@ -88,10 +88,10 @@ impl<T: Config> fmt::Debug for InputQueue<T> {
     }
 }
 
-impl<T: Config> InputQueue<T> {
+impl<T: Config, const LEN: usize> InputQueue<T, LEN> {
     pub(crate) fn new() -> Self {
         Self {
-            inputs: vec![Slot::default(); QUEUE_LEN],
+            inputs: vec![Slot::default(); LEN],
             head: 0,
             tail: 0,
             length: 0,
@@ -147,7 +147,9 @@ impl<T: Config> InputQueue<T> {
             self.first_incorrect_frame == Frame::NULL,
             "asked for an input while a misprediction is outstanding; roll back first"
         );
-        self.last_requested_frame = frame;
+        // The highest frame asked for since the last reset: a prediction has caught up with reality only when it
+        // has reached every frame that was handed a guess, so a lower ask does not forget a higher one.
+        self.last_requested_frame = self.last_requested_frame.max(frame);
 
         if self.prediction.frame == Frame::NULL {
             if let Some(input) = self.confirmed(frame) {
@@ -194,7 +196,7 @@ impl<T: Config> InputQueue<T> {
         if offset >= self.length {
             return None;
         }
-        let slot = self.inputs[(self.tail + offset) % QUEUE_LEN];
+        let slot = self.inputs[(self.tail + offset) % LEN];
         debug_assert_eq!(
             slot.frame, frame,
             "the input slot holds the frame that was asked for"
@@ -203,19 +205,20 @@ impl<T: Config> InputQueue<T> {
     }
 
     fn prev_head(&self) -> usize {
-        (self.head + QUEUE_LEN - 1) % QUEUE_LEN
+        (self.head + LEN - 1) % LEN
     }
 
     /// Record a real input for `frame`, applying this queue's frame delay.
     ///
     /// Returns the frame it was actually filed under, or [`Frame::NULL`] if it
     /// was dropped (which happens when the delay shrinks and the input lands
-    /// behind what we already have).
+    /// behind what we already have, or when `frame` does not follow the last
+    /// frame offered: the queue is left as it was).
     pub(crate) fn add_input(&mut self, frame: Frame, input: T::Input) -> Frame {
-        debug_assert!(
-            self.last_user_added_frame == Frame::NULL || frame == self.last_user_added_frame + 1,
-            "inputs must be added in consecutive frame order"
-        );
+        if self.last_user_added_frame != Frame::NULL && frame != self.last_user_added_frame + 1 {
+            return Frame::NULL;
+        }
+        // The order is that of the frames offered, so a frame that is dropped below counts too.
         self.last_user_added_frame = frame;
         let target = self.advance_queue_head(frame);
         if target == Frame::NULL {
@@ -235,6 +238,13 @@ impl<T: Config> InputQueue<T> {
         };
         let delayed = frame + i32::try_from(self.frame_delay).unwrap_or(0);
 
+        // A gap wider than the ring would overwrite all of it, one filler at a time: a peer whose
+        // first input is frame 2 000 000 000 would hold this loop for that many turns. No honest
+        // delay is that wide, so the input is dropped.
+        let gap = i64::from(delayed - expected);
+        if gap > i64::try_from(LEN).unwrap_or(i64::MAX) {
+            return Frame::NULL;
+        }
         if expected > delayed {
             // The delay shrank and this input belongs in the past. Drop it;
             // the frame it would have occupied already has an input.
@@ -257,13 +267,13 @@ impl<T: Config> InputQueue<T> {
     /// Append a slot, ageing out the oldest frame once the ring is full.
     ///
     /// Self-trimming is why there is no explicit "discard confirmed frames"
-    /// step: [`QUEUE_LEN`] frames of history is far more than any rollback
+    /// step: `LEN` frames of history is far more than any rollback
     /// can reach, so anything that falls off the back was unreachable anyway.
     fn push(&mut self, slot: Slot<T::Input>) {
         self.inputs[self.head] = slot;
-        self.head = (self.head + 1) % QUEUE_LEN;
-        if self.length == QUEUE_LEN {
-            self.tail = (self.tail + 1) % QUEUE_LEN;
+        self.head = (self.head + 1) % LEN;
+        if self.length == LEN {
+            self.tail = (self.tail + 1) % LEN;
         } else {
             self.length += 1;
         }
@@ -298,6 +308,9 @@ impl<T: Config> InputQueue<T> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::InputQueue;
@@ -306,6 +319,46 @@ mod tests {
 
     fn queue() -> InputQueue<TestGame> {
         InputQueue::new()
+    }
+
+    #[test]
+    fn an_input_that_skips_a_frame_is_refused_and_leaves_the_queue_as_it_was() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut queue = queue();
+        queue.add_input(Frame::new(0), TestInput(7));
+
+        let skipped = queue.add_input(Frame::new(2), TestInput(9));
+        let repeated = queue.add_input(Frame::new(0), TestInput(9));
+        let next = queue.add_input(Frame::new(1), TestInput(8));
+
+        assert_eq!(skipped, Frame::NULL, "a frame past the next is refused");
+        assert_eq!(repeated, Frame::NULL, "a frame already filed is refused");
+        assert_eq!(next, Frame::new(1), "the frame that follows is filed");
+        assert_eq!(
+            queue.input(Frame::new(1)),
+            (TestInput(8), InputStatus::Confirmed),
+            "and holds its own input"
+        );
+    }
+
+    /// The kani counterexample of the prediction machine: a frame is asked for and guessed, then a lower frame is asked for, and the
+    /// reality that fills the lower frame must not end the prediction that the higher frame still stands on.
+    #[test]
+    fn asking_for_a_lower_frame_does_not_forget_a_guess_handed_out_for_a_higher_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut queue = queue();
+        let (guess, status) = queue.input(Frame::new(1));
+        assert_eq!(status, InputStatus::Predicted, "nothing is known yet");
+        let _ = queue.input(Frame::new(0));
+
+        queue.add_input(Frame::new(0), guess);
+        queue.add_input(Frame::new(1), TestInput(guess.0 + 1));
+
+        assert_eq!(
+            queue.first_incorrect_frame(),
+            Frame::new(1),
+            "the real input of frame 1 differs from the guess that frame 1 was simulated with"
+        );
     }
 
     #[test]
@@ -457,6 +510,56 @@ mod tests {
         );
     }
 
+    /// The oldest frame that the ring still holds moves with the head, whatever number of frames went past the ring: three
+    /// frames over the length drop exactly three, and the rest read back their own inputs.
+    #[test]
+    fn a_ring_that_wrapped_by_a_few_frames_drops_exactly_those_frames() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut queue = queue();
+        let length = i32::try_from(super::QUEUE_LEN).expect("the ring length fits an i32");
+        let span = length + 3;
+        for number in 0..span {
+            queue.add_input(Frame::new(number), TestInput(number));
+        }
+
+        assert!(
+            queue.confirmed(Frame::new(2)).is_none(),
+            "the third frame from the start is aged out"
+        );
+        assert_eq!(
+            queue.confirmed(Frame::new(3)),
+            Some(TestInput(3)),
+            "the oldest frame that is kept reads back its input"
+        );
+        assert_eq!(
+            queue.confirmed(Frame::new(span - 1)),
+            Some(TestInput(span - 1)),
+            "the newest frame reads back its input"
+        );
+    }
+
+    /// A delay that opens a gap as wide as the ring is filled, and one frame wider is refused.
+    #[test]
+    fn a_delay_as_wide_as_the_ring_is_filled_and_a_wider_one_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let length = i32::try_from(super::QUEUE_LEN).expect("the ring length fits an i32");
+        let mut as_wide = queue();
+        as_wide.set_frame_delay(super::QUEUE_LEN);
+        let mut wider = queue();
+        wider.set_frame_delay(super::QUEUE_LEN + 1);
+
+        assert_eq!(
+            as_wide.add_input(Frame::new(0), TestInput(5)),
+            Frame::new(length),
+            "a gap as wide as the ring is bridged"
+        );
+        assert_eq!(
+            wider.add_input(Frame::new(0), TestInput(5)),
+            Frame::NULL,
+            "a gap wider than the ring is refused"
+        );
+    }
+
     #[test]
     fn the_ring_ages_out_old_frames_instead_of_corrupting() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -482,6 +585,20 @@ mod tests {
         assert!(
             queue.confirmed(Frame::ZERO).is_none(),
             "the oldest frame is no longer confirmed"
+        );
+    }
+
+    #[test]
+    fn a_first_input_far_past_the_ring_is_refused_not_filled_in_one_frame_at_a_time() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut queue = queue();
+
+        let filed = queue.add_input(Frame::new(1_000_000), TestInput(1));
+
+        assert_eq!(
+            filed,
+            Frame::NULL,
+            "a gap wider than the ring would overwrite all of it, so the input is dropped"
         );
     }
 }

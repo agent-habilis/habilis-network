@@ -30,13 +30,21 @@ use tokio::sync::mpsc;
 use crate::app_id::{AppId, UnderlayId};
 use crate::cell::{Cell, write_cell};
 use crate::link_estimate::{LinkEstimate, PathReading};
+use gate_reading::Reading;
+use hop_state::HopState;
+use open_path::OpenPath;
+use turn::Turn;
 
 use n0_future::time as n0future_time;
-use std::mem;
 use tokio::sync;
+mod byte_budget;
 mod delivered;
 mod forward_acceptor;
 mod forwarder;
+mod gate_reading;
+mod hop_state;
+mod open_path;
+mod turn;
 
 pub(crate) use delivered::Delivered;
 pub(crate) use forward_acceptor::ForwardAcceptor;
@@ -86,9 +94,17 @@ fn paths_of(connection: &Connection) -> Vec<(TransportAddr, bool)> {
 /// Nothing selected is not trusted: the engine's own rule for payload
 /// (`payload_allowed_on`) refuses until a path is selected.
 fn direct_for_writer<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>) -> bool {
-    paths
-        .into_iter()
-        .any(|(address, selected)| *selected && !matches!(address, TransportAddr::Relay(_)))
+    OpenPath::any_direct_for_writer(open_paths(paths))
+}
+
+/// The paths as the gate rule reads them: relay or not, selected or not.
+fn open_paths<'a>(
+    paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>,
+) -> impl Iterator<Item = OpenPath> {
+    paths.into_iter().map(|(address, selected)| OpenPath {
+        relay: matches!(address, TransportAddr::Relay(_)),
+        selected: *selected,
+    })
 }
 
 /// Whether a connection that we accepted has an open path that is not the relay.
@@ -100,9 +116,7 @@ fn direct_for_writer<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, boo
 /// came over the relay is admitted while an IP path is also open. The dialler's
 /// writer gate refuses relay cells, and iroh shows no path per datagram.
 fn direct_for_inbound<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>) -> bool {
-    paths
-        .into_iter()
-        .any(|(address, _)| !matches!(address, TransportAddr::Relay(_)))
+    OpenPath::any_direct_for_inbound(open_paths(paths))
 }
 
 /// The paths that a test has not taken from this node: `blocked` names the ones it took.
@@ -205,14 +219,13 @@ impl RelayGate {
     /// `admits`, with the paths of the connection read by `read_paths`, which runs only when
     /// the last reading is old.
     fn admits_paths(&mut self, read_paths: impl FnOnce() -> Vec<(TransportAddr, bool)>) -> bool {
-        if self.allow_relay {
-            return true;
-        }
         let now = Instant::now();
-        let fresh =
-            matches!(&self.reading, Some((at, _)) if now.duration_since(*at) < PATH_RECHECK);
-        if !fresh {
-            self.reading = Some((now, read_paths()));
+        let age = self.reading.as_ref().map(|(at, _)| now.duration_since(*at));
+        let step = Reading::of(self.allow_relay, age, PATH_RECHECK);
+        match step {
+            Reading::NotNeeded => return true,
+            Reading::Reuse => {}
+            Reading::Reread => self.reading = Some((now, read_paths())),
         }
         let paths = self
             .reading
@@ -225,9 +238,9 @@ impl RelayGate {
         };
         // The cell path allocates nothing: the text of the paths is built only when the
         // reading is new or the verdict changed.
-        let changed = !fresh || self.last_admitted != Some(admitted);
+        let logs = step.logs(self.last_admitted, admitted);
         self.last_admitted = Some(admitted);
-        if !admitted && changed {
+        if logs {
             let paths = path_list(paths.iter().cloned());
             if self.last_refused_paths.as_deref() != Some(paths.as_str()) {
                 match self.role {
@@ -242,30 +255,6 @@ impl RelayGate {
             }
         }
         admitted
-    }
-}
-
-/// How the gate of this node sees the connection to one next hop.
-///
-/// The hop is in one of three states, and only the third leaves the candidates of a cell:
-///
-/// - `Admit`: a selected path that is not the relay, and the gate may read it. Cells go out.
-/// - `Wait`: no such path now, whatever the history of the connection: a path came and was lost, or none
-///   came yet. The hop stays a candidate, behind every hop that admits. Its cells wait in the bounded queue of
-///   its writer, and the wait ends when a path is selected, when the connection closes, or at the deadline.
-/// - `Stuck`: the wait lasted the deadline. The hop is no candidate and is not advertised as a link, and the
-///   cells that waited are dropped and counted.
-#[derive(Debug, Clone, Copy)]
-enum HopState {
-    Admit,
-    Wait { since: Instant },
-    Stuck,
-}
-
-impl HopState {
-    /// Whether two states are the same state, the time of a wait aside.
-    fn same_kind(self, other: Self) -> bool {
-        mem::discriminant(&self) == mem::discriminant(&other)
     }
 }
 
@@ -349,12 +338,12 @@ impl WriterPool {
     /// Charge `cell` to the byte budget. `None` when the budget is spent: the bytes are given back.
     fn charge(pool: &Arc<Self>, cell: Cell) -> Option<Charged> {
         let cost = cell.packet.len();
-        let total = pool.queued_bytes.fetch_add(cost, Ordering::Relaxed) + cost;
+        let queued = pool.queued_bytes.fetch_add(cost, Ordering::Relaxed);
         let charged = Charged {
             cell,
             pool: Arc::clone(pool),
         };
-        (total <= FORWARD_QUEUE_BYTES).then_some(charged)
+        byte_budget::fits(queued, cost, FORWARD_QUEUE_BYTES).then_some(charged)
     }
 
     /// The number of changes of state that the hops have had.
@@ -374,7 +363,7 @@ impl WriterPool {
                 state: HopState::Admit,
             },
         );
-        if replaced.is_some_and(|hop| !hop.state.same_kind(HopState::Admit)) {
+        if replaced.is_some_and(|hop| hop.state.is_off_the_gate()) {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -385,7 +374,7 @@ impl WriterPool {
             .lock()
             .expect("health mutex poisoned")
             .remove(&underlay);
-        if removed.is_some_and(|hop| !hop.state.same_kind(HopState::Admit)) {
+        if removed.is_some_and(|hop| hop.state.is_off_the_gate()) {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(feature = "test-hooks")]
@@ -404,27 +393,23 @@ impl WriterPool {
             // only when its entry was forgotten under it, which `retire` prevents.
             return HopState::Stuck;
         };
-        match hop.state {
-            HopState::Admit => {
-                hop.state = HopState::Wait {
-                    since: Instant::now(),
-                };
-                self.gate_generation.fetch_add(1, Ordering::Relaxed);
-                self.route_wake.notify_one();
-            }
-            HopState::Wait { since } if since.elapsed() >= stuck_after => {
-                hop.state = HopState::Stuck;
-                self.gate_generation.fetch_add(1, Ordering::Relaxed);
-                // A stuck hop leaves the link vector: the node advertises its links again now, not at the
-                // next link-state tick.
-                self.route_wake.notify_one();
+        let now = Instant::now();
+        let step = hop.state.not_admitted(now, |since| {
+            now.saturating_duration_since(since) >= stuck_after
+        });
+        hop.state = step.next;
+        if step.moved {
+            self.gate_generation.fetch_add(1, Ordering::Relaxed);
+            // A hop that went into wait, or into stuck, changes the candidates: the node advertises its links
+            // again now, not at the next link-state tick.
+            self.route_wake.notify_one();
+            if matches!(step.next, HopState::Stuck) {
                 tracing::warn!(
                     hop = %underlay.fmt_short(),
                     app_id = %hop.app_id.fmt_short(),
                     "multihop underlay stays on the relay: this hop is not advertised as a link"
                 );
             }
-            HopState::Wait { .. } | HopState::Stuck => {}
         }
         hop.state
     }
@@ -435,8 +420,10 @@ impl WriterPool {
         let Some(hop) = health.get_mut(&underlay) else {
             return;
         };
-        let before = mem::replace(&mut hop.state, HopState::Admit);
-        if !before.same_kind(HopState::Admit) {
+        let before = hop.state;
+        let step = before.admitted();
+        hop.state = step.next;
+        if step.moved {
             self.gate_generation.fetch_add(1, Ordering::Relaxed);
             self.route_wake.notify_one();
         }
@@ -655,8 +642,10 @@ async fn drain_to_hop(
     let mut state = settle(&mut gate, &connection, pool, key, rule);
     let mut next_reading = Instant::now();
     loop {
-        // While the hop waits, the queue is not read: the cells stay in its bounded channel.
-        let reading = !matches!(state, HopState::Wait { .. });
+        // While the hop waits, the queue is not read: the cells stay in its bounded channel, and none is held
+        // when the queue is read.
+        let reading = Turn::of(&state).reads_queue();
+        let mut took: Option<Charged> = None;
         tokio::select! {
             // A connection that ended under us ends the writer. Without this arm a
             // dead connection with no cell in flight is read by the tick below as
@@ -667,18 +656,8 @@ async fn drain_to_hop(
             }
             next = rx.recv(), if reading => {
                 let Some(cell) = next else { break };
+                took = Some(cell);
                 state = settle(&mut gate, &connection, pool, key, rule);
-                match state {
-                    HopState::Admit => {
-                        write_cell(&mut send, &cell.cell)
-                            .await
-                            .context("underlay write failed")?;
-                    }
-                    HopState::Wait { .. } => held = Some(cell),
-                    // Dropped like any other loss: QUIC above retransmits, and a direct path takes over
-                    // once one opens.
-                    HopState::Stuck => drop_cell(pool, cell),
-                }
             }
             event = path_events.next(), if events_open && !rule.allow_relay => {
                 events_open = event.is_some();
@@ -693,27 +672,29 @@ async fn drain_to_hop(
                 }
             }
         }
-        match state {
-            HopState::Admit => {
-                if let Some(cell) = held.take() {
-                    write_cell(&mut send, &cell.cell)
-                        .await
-                        .context("underlay write failed")?;
-                }
+        // The cell that waited goes before the one just taken, and both meet the turn of the state that the
+        // arm settled.
+        let turn = Turn::of(&state);
+        for slot in [held.take(), took] {
+            let Some(cell) = slot else { continue };
+            match turn {
+                Turn::Write => write_cell(&mut send, &cell.cell)
+                    .await
+                    .context("underlay write failed")?,
+                Turn::Wait => held = Some(cell),
+                // Dropped like any other loss: QUIC above retransmits, and a direct path takes over once one
+                // opens.
+                Turn::Discard => drop_cell(pool, cell),
             }
-            HopState::Wait { .. } => {}
-            HopState::Stuck => {
-                if let Some(cell) = held.take() {
-                    drop_cell(pool, cell);
-                }
-                while let Ok(cell) = rx.try_recv() {
-                    drop_cell(pool, cell);
-                }
+        }
+        if turn == Turn::Discard {
+            while let Ok(cell) = rx.try_recv() {
+                drop_cell(pool, cell);
             }
         }
         // A turn with no reading (no direct path selected yet, or nothing back on it) leaves the
         // next turn free to read.
-        if matches!(state, HopState::Admit)
+        if turn == Turn::Write
             && Instant::now() >= next_reading
             && let Some(measure) = reading_of(&connection)
         {
@@ -741,6 +722,8 @@ async fn dial_with_retry(underlay: &Endpoint, dst: &EndpointAddr) -> Option<Conn
 
 #[cfg(test)]
 mod tests {
+    use habilis_network_util::js_number::JsUint;
+
     use super::{Arc, Delivered, Duration, Forwarder, MAX_WRITERS, Ordering, TransportAddr};
     use crate::app_id::{AppId, UnderlayId};
     use crate::cell::{Cell, MAX_CELL_HOPS};
@@ -829,6 +812,44 @@ mod tests {
         learn_vector_at(forwarder, node, topology::wall_clock_ms(), address, links);
     }
 
+    /// A node of a mesh of a test: its seed, its underlay address, and the links that it names.
+    type Member = (u8, EndpointAddr, Vec<(AppId, u32)>);
+
+    /// Feed the topology with a mesh whose members name each other. `members` are `(seed, address, links)`; a link
+    /// that one member names and the other does not gets its other end at the same cost, because a link is an edge
+    /// only when both ends name it. A link to a node that has no vector here stays one-way, and is no edge.
+    fn learn_mesh(forwarder: &Forwarder, members: &[Member]) {
+        learn_mesh_at(forwarder, topology::wall_clock_ms(), members);
+    }
+
+    /// [`learn_mesh`] with the `seq` of the vectors: a newer one replaces the older.
+    fn learn_mesh_at(forwarder: &Forwarder, seq: u64, members: &[Member]) {
+        let ids: Vec<AppId> = members
+            .iter()
+            .map(|member| stranger(member.0).app_id)
+            .collect();
+        let mut links: Vec<Vec<(AppId, u32)>> =
+            members.iter().map(|member| member.2.clone()).collect();
+        let mut claims: Vec<(usize, AppId, u32)> = Vec::new();
+        let outs = links.iter().enumerate();
+        for (from, out) in outs {
+            for (to, cost) in out {
+                claims.push((from, *to, *cost));
+            }
+        }
+        for (from, to, cost) in claims {
+            if let Some(at) = ids.iter().position(|id| *id == to)
+                && !links[at].iter().any(|(named, _)| *named == ids[from])
+            {
+                links[at].push((ids[from], cost));
+            }
+        }
+        let paired = members.iter().zip(&links);
+        for ((seed, address, _), out) in paired {
+            learn_vector_at(forwarder, *seed, seq, address, out);
+        }
+    }
+
     /// [`learn_vector`] with the `seq` of the vector: a newer one replaces the older.
     fn learn_vector_at(
         forwarder: &Forwarder,
@@ -838,7 +859,12 @@ mod tests {
         links: &[(AppId, u32)],
     ) {
         let app = SecretKey::from_bytes(&[node; 32]);
-        let vector = LinkVector::signed(&app, seq, address.clone(), links.to_vec());
+        let vector = LinkVector::signed(
+            &app,
+            JsUint::saturating(seq),
+            address.clone(),
+            links.to_vec(),
+        );
         let mut table = forwarder.topology.write().expect("topology lock poisoned");
         table.ingest(vector);
     }
@@ -990,20 +1016,14 @@ mod tests {
                 UnderlayId::new(underlay_of(3).id),
             );
             let now = topology::wall_clock_ms();
-            learn_vector_at(
+            learn_mesh_at(
                 &forwarder,
-                99,
                 now,
-                &forwarder.underlay.addr(),
-                &[(destination.app_id, 1)],
-            );
-            learn_vector_at(&forwarder, 2, now, &underlay_of(2), &[]);
-            learn_vector_at(
-                &forwarder,
-                3,
-                now,
-                &underlay_of(3),
-                &[(destination.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(destination.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
 
             forwarder.handle_cell(
@@ -1018,13 +1038,14 @@ mod tests {
                 assert!(!has_writer(&forwarder, helper_key), "and not to H");
             }
 
-            // The node drops D from its own links. H still holds D.
-            learn_vector_at(
+            // The node drops D from its own links. H still holds D, and names the node back.
+            learn_mesh_at(
                 &forwarder,
-                99,
                 now + 1,
-                &forwarder.underlay.addr(),
-                &[(helper.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(helper.app_id, 1)]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
             forwarder.handle_cell(
                 cell(destination.app_id, source.app_id, MAX_CELL_HOPS),
@@ -1049,14 +1070,18 @@ mod tests {
                 UnderlayId::new(underlay_of(2).id),
                 UnderlayId::new(underlay_of(3).id),
             );
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(destination.app_id, 1), (helper.app_id, 5)],
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(destination.app_id, 1), (helper.app_id, 5)],
+                    ),
+                    (2, underlay_of(2), vec![]),
+                    (3, underlay_of(3), vec![(destination.app_id, 1)]),
+                ],
             );
-            learn_vector(&forwarder, 2, &underlay_of(2), &[]);
-            learn_vector(&forwarder, 3, &underlay_of(3), &[(destination.app_id, 1)]);
             forwarder.hold_hop_for_test(destination_key, destination.app_id);
 
             forwarder.handle_cell(
@@ -1093,15 +1118,22 @@ mod tests {
             for (node, next) in ring {
                 let own = LinkVector::signed(
                     &node.app_secret,
-                    topology::wall_clock_ms(),
+                    JsUint::saturating(topology::wall_clock_ms()),
                     node.underlay_addr.clone(),
                     vec![(next.hop.app_id, 1)],
                 );
+                // the next one names the link back, and the destination, which names the next one back
                 let theirs = LinkVector::signed(
                     &next.app_secret,
-                    topology::wall_clock_ms(),
+                    JsUint::saturating(topology::wall_clock_ms()),
                     next.underlay_addr.clone(),
-                    vec![(destination, 1)],
+                    vec![(destination, 1), (node.hop.app_id, 1)],
+                );
+                let beyond = LinkVector::signed(
+                    &SecretKey::from_bytes(&[50; 32]),
+                    JsUint::saturating(topology::wall_clock_ms()),
+                    underlay_of(50),
+                    vec![(next.hop.app_id, 1)],
                 );
                 let mut topology = node
                     .forwarder
@@ -1110,6 +1142,7 @@ mod tests {
                     .expect("topology lock poisoned");
                 topology.ingest(own);
                 topology.ingest(theirs);
+                topology.ingest(beyond);
             }
 
             assert_eq!(
@@ -1222,12 +1255,13 @@ mod tests {
             let (forwarder, app, mut received) = forwarder().await;
             let (upstream, destination) = (stranger(1), stranger(2));
             // This node links to its upstream, and the upstream alone reaches the destination.
-            learn_vector(&forwarder, 1, &underlay_of(1), &[(destination.app_id, 1)]);
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(upstream.app_id, 1)],
+                &[
+                    (1, underlay_of(1), vec![(destination.app_id, 1)]),
+                    (99, forwarder.underlay.addr(), vec![(upstream.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                ],
             );
             let _ = app;
             let table = forwarder.topology.read().expect("topology lock poisoned");
@@ -1255,13 +1289,13 @@ mod tests {
             let (forwarder, _app, mut received) = forwarder().await;
             let (source, next) = (stranger(1), stranger(5));
             // This node links to the next node, which has a vector, and the next node is the destination.
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(next.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(next.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
             let subject = cell(next.app_id, source.app_id, MAX_CELL_HOPS);
             forwarder.handle_cell(subject, source.underlay_id);
             assert!(received.try_recv().is_err(), "not ours to deliver");
@@ -1314,7 +1348,7 @@ mod tests {
         fn learns(&self, other: &RelayNode) {
             let vector = LinkVector::signed(
                 &other.app_secret,
-                topology::wall_clock_ms(),
+                JsUint::saturating(topology::wall_clock_ms()),
                 other.underlay_addr.clone(),
                 Vec::new(),
             );
@@ -1783,13 +1817,13 @@ mod tests {
             );
             let (forwarder, _app, _received) = forwarder().await;
             let neighbor = stranger(2);
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(neighbor.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(neighbor.app_id, 1)]),
+                    (2, underlay_of(2), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 2, &underlay_of(2), &[]);
             let key = UnderlayId::new(underlay_of(2).id);
 
             forwarder.hold_hop_for_test(key, neighbor.app_id);
@@ -1891,21 +1925,36 @@ mod tests {
             let (near, far, dst) = (stranger(5), stranger(6), stranger(8));
             // This node links to `near` (cost 1) and to `far` (cost 9). `near` is the destination itself and has no
             // vector. `far` has one, and reaches the destination.
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(near.app_id, 1), (far.app_id, 9)],
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(near.app_id, 1), (far.app_id, 9)],
+                    ),
+                    (6, underlay_of(6), vec![(near.app_id, 1)]),
+                ],
             );
-            learn_vector(&forwarder, 6, &underlay_of(6), &[(near.app_id, 1)]);
 
             assert_eq!(
                 forwarder.next_hop(near.app_id, None, HopBudget::ORIGIN),
-                NextHop::Forward(far.app_id),
-                "the near neighbor has no vector, so the way through the far one is taken"
+                NextHop::Unreachable,
+                "the near neighbor has no vector, so it names no link back: no edge reaches it, not even the far one's"
             );
 
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
+            learn_mesh(
+                &forwarder,
+                &[
+                    (
+                        99,
+                        forwarder.underlay.addr(),
+                        vec![(near.app_id, 1), (far.app_id, 9)],
+                    ),
+                    (6, underlay_of(6), vec![(near.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
+            );
             assert_eq!(
                 forwarder.next_hop(near.app_id, None, HopBudget::ORIGIN),
                 NextHop::Forward(near.app_id),
@@ -1940,13 +1989,13 @@ mod tests {
                 "a packet to ourselves needs no transport"
             );
 
-            learn_vector(
+            learn_mesh(
                 &forwarder,
-                99,
-                &forwarder.underlay.addr(),
-                &[(neighbor.app_id, 1)],
+                &[
+                    (99, forwarder.underlay.addr(), vec![(neighbor.app_id, 1)]),
+                    (5, underlay_of(5), vec![]),
+                ],
             );
-            learn_vector(&forwarder, 5, &underlay_of(5), &[]);
             assert_eq!(
                 forwarder.originate(neighbor.app_id, vec![1, 2]),
                 Ok(()),

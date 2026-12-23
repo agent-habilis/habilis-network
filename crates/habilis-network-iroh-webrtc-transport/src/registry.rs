@@ -37,25 +37,24 @@
 //! admission they are the same answer: someone already has this peer.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use iroh_base::EndpointId;
 use tokio::sync::Notify;
 
+use std::marker::PhantomData;
 use std::{mem, sync};
 /// One peer's slot: reserved while `value` is `None`, live once it is `Some`.
 #[derive(Debug, Clone, Copy)]
-struct Slot<T> {
-    generation: u64,
-    value: Option<T>,
+pub(crate) struct Slot<T> {
+    pub(crate) generation: u64,
+    pub(crate) value: Option<T>,
 }
 
 /// Session slots keyed by remote peer, with generation-scoped removal.
 #[derive(Debug)]
 pub(crate) struct Registry<T> {
-    slots: Mutex<HashMap<EndpointId, Slot<T>>>,
-    next_generation: AtomicU64,
+    slots: Mutex<SlotTable<T, HashMap<EndpointId, Slot<T>>>>,
     /// Woken each time a live session leaves the registry, whatever removed it: a detach, the
     /// close hook of the session, or a clear. A holder that builds on the set of live sessions
     /// reads it again then.
@@ -68,8 +67,7 @@ impl<T> Registry<T> {
     pub(crate) fn new() -> Arc<Self> {
         // the registry is shared by the transport and its sessions
         Arc::new(Self {
-            slots: Mutex::new(HashMap::new()),
-            next_generation: AtomicU64::new(0),
+            slots: Mutex::new(SlotTable::new(HashMap::new())),
             // the registry and each holder that waits for a session end share the wake
             ended: Arc::new(Notify::new()),
         })
@@ -91,19 +89,7 @@ impl<T> Registry<T> {
     /// Refuses against reserved *and* live slots: an in-flight attach owns the
     /// peer just as much as a finished one.
     pub(crate) fn reserve(self: &Arc<Self>, remote: EndpointId) -> Option<Reservation<T>> {
-        let mut slots = self.lock();
-        if slots.contains_key(&remote) {
-            return None;
-        }
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        slots.insert(
-            remote,
-            Slot {
-                generation,
-                value: None,
-            },
-        );
-        drop(slots);
+        let generation = self.lock().reserve(remote)?;
         Some(Reservation {
             registry: Arc::clone(self),
             remote,
@@ -111,23 +97,17 @@ impl<T> Registry<T> {
         })
     }
 
-    /// Whether a *usable* session for `remote` exists. A reservation is not one.
     pub(crate) fn is_live(&self, remote: &EndpointId) -> bool {
-        self.lock()
-            .get(remote)
-            .is_some_and(|slot| slot.value.is_some())
+        self.lock().is_live(remote)
     }
 
-    /// How many usable sessions this registry holds.
     pub(crate) fn live_len(&self) -> usize {
-        let slots = self.lock();
-        slots.values().filter(|slot| slot.value.is_some()).count()
+        self.lock().map.live_count()
     }
 
-    /// Endpoint ids of every *usable* session (reservations excluded).
     pub(crate) fn live_ids(&self) -> Vec<EndpointId> {
         let slots = self.lock();
-        let usable = slots.iter().filter(|(_, slot)| slot.value.is_some());
+        let usable = slots.map.iter().filter(|(_, slot)| slot.value.is_some());
         usable.map(|(id, _)| *id).collect()
     }
 
@@ -141,7 +121,7 @@ impl<T> Registry<T> {
         read: impl FnOnce(&T) -> R,
     ) -> Option<R> {
         let slots = self.lock();
-        let slot = slots.get(remote).and_then(|slot| slot.value.as_ref());
+        let slot = slots.map.get(remote).and_then(|slot| slot.value.as_ref());
         slot.map(read)
     }
 
@@ -151,58 +131,157 @@ impl<T> Registry<T> {
     /// This is the caller-initiated detach. It also takes a reservation, so a
     /// shutdown cannot leave one stranded.
     pub(crate) fn remove(&self, remote: &EndpointId) -> bool {
-        let live: bool = self
-            .lock()
-            .remove(remote)
-            .is_some_and(|slot| slot.value.is_some());
+        let live = self.lock().remove(remote);
         if live {
             self.ring_ended();
         }
         live
     }
 
-    /// Drop `remote`'s slot only if it is still the one stamped `generation`.
-    ///
-    /// The whole point of the generation. A session's own close hook, and an
-    /// uncommitted guard, both come here — and both are no-ops once a newer
-    /// session has taken the peer.
     pub(crate) fn remove_if_generation(&self, remote: &EndpointId, generation: u64) -> bool {
-        let mut slots = self.lock();
-        let Some(slot) = slots.get(remote) else {
-            return false;
-        };
-        if slot.generation != generation {
-            return false;
-        }
-        let live = slots
-            .remove(remote)
-            .is_some_and(|removed| removed.value.is_some());
-        drop(slots);
+        let live = self.lock().remove_if_generation(remote, generation);
         if live {
             self.ring_ended();
         }
         live
     }
 
-    /// Drop every slot. Returns how many of them were live.
     pub(crate) fn clear(&self) -> usize {
-        let mut slots = self.lock();
-        let filled = slots.values().filter(|slot| slot.value.is_some());
-        let live = filled.count();
-        slots.clear();
-        drop(slots);
+        let live = self.lock().clear();
         if live > 0 {
             self.ring_ended();
         }
         live
     }
 
-    fn lock(&self) -> sync::MutexGuard<'_, HashMap<EndpointId, Slot<T>>> {
+    fn lock(&self) -> sync::MutexGuard<'_, SlotTable<T, HashMap<EndpointId, Slot<T>>>> {
         self.slots.lock().expect("session registry poisoned")
     }
 }
 
 /// A claimed but unfilled slot. Dropping it releases the claim.
+/// What the table asks of the map that holds its slots, so a proof can give it an array in place of a
+/// hash map.
+pub(crate) trait SlotMap<Value> {
+    /// How a peer is named.
+    type Key: Copy;
+    fn get(&self, key: &Self::Key) -> Option<&Slot<Value>>;
+    fn get_mut(&mut self, key: &Self::Key) -> Option<&mut Slot<Value>>;
+    fn insert(&mut self, key: Self::Key, slot: Slot<Value>);
+    fn remove(&mut self, key: &Self::Key) -> Option<Slot<Value>>;
+    fn clear(&mut self);
+    fn live_count(&self) -> usize;
+}
+
+impl<Value> SlotMap<Value> for HashMap<EndpointId, Slot<Value>> {
+    type Key = EndpointId;
+
+    fn get(&self, key: &EndpointId) -> Option<&Slot<Value>> {
+        HashMap::get(self, key)
+    }
+
+    fn get_mut(&mut self, key: &EndpointId) -> Option<&mut Slot<Value>> {
+        HashMap::get_mut(self, key)
+    }
+
+    fn insert(&mut self, key: EndpointId, slot: Slot<Value>) {
+        HashMap::insert(self, key, slot);
+    }
+
+    fn remove(&mut self, key: &EndpointId) -> Option<Slot<Value>> {
+        HashMap::remove(self, key)
+    }
+
+    fn clear(&mut self) {
+        HashMap::clear(self);
+    }
+
+    fn live_count(&self) -> usize {
+        self.values().filter(|slot| slot.value.is_some()).count()
+    }
+}
+
+/// The rules of the registry, over any map of slots: a peer holds one slot, which is a reservation until
+/// a value fills it; a slot carries the generation it was reserved at; only the generation that made a
+/// slot can fill it or release it.
+#[derive(Debug)]
+pub(crate) struct SlotTable<Value, Map> {
+    map: Map,
+    next_generation: u64,
+    value: PhantomData<Value>,
+}
+
+impl<Value, Map: SlotMap<Value>> SlotTable<Value, Map> {
+    pub(crate) fn new(map: Map) -> Self {
+        Self {
+            map,
+            next_generation: 0,
+            value: PhantomData,
+        }
+    }
+
+    /// Hold a slot for `key` and return its generation, or `None` when the peer has one already.
+    pub(crate) fn reserve(&mut self, key: Map::Key) -> Option<u64> {
+        if self.map.get(&key).is_some() {
+            return None;
+        }
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.map.insert(
+            key,
+            Slot {
+                generation,
+                value: None,
+            },
+        );
+        Some(generation)
+    }
+
+    /// Fill the slot of `key` reserved at `generation`, or say that it cannot be filled: it is gone, it
+    /// belongs to a newer generation, or it is filled already.
+    pub(crate) fn fulfil(&mut self, key: &Map::Key, generation: u64, value: Value) -> bool {
+        let Some(slot) = self.map.get_mut(key) else {
+            return false;
+        };
+        if slot.generation != generation || slot.value.is_some() {
+            return false;
+        }
+        slot.value = Some(value);
+        true
+    }
+
+    /// Whether `key` holds a filled slot.
+    pub(crate) fn is_live(&self, key: &Map::Key) -> bool {
+        self.map.get(key).is_some_and(|slot| slot.value.is_some())
+    }
+
+    /// Release the slot of `key`, and say whether it was filled.
+    pub(crate) fn remove(&mut self, key: &Map::Key) -> bool {
+        self.map
+            .remove(key)
+            .is_some_and(|slot| slot.value.is_some())
+    }
+
+    /// Release the slot of `key` only if it is the one reserved at `generation`, and say whether it was
+    /// filled. A newer slot of the same peer is left alone.
+    pub(crate) fn remove_if_generation(&mut self, key: &Map::Key, generation: u64) -> bool {
+        let Some(slot) = self.map.get(key) else {
+            return false;
+        };
+        if slot.generation != generation {
+            return false;
+        }
+        self.remove(key)
+    }
+
+    /// Release every slot, and say how many were filled.
+    pub(crate) fn clear(&mut self) -> usize {
+        let live = self.map.live_count();
+        self.map.clear();
+        live
+    }
+}
+
 #[derive(Debug, Clone)]
 #[must_use = "dropping a reservation releases the peer's slot"]
 pub(crate) struct Reservation<T> {
@@ -234,13 +313,8 @@ impl<T> Reservation<T> {
         // release the very slot we are about to fill.
         mem::forget(self);
 
-        {
-            let mut sessions = registry.lock();
-            let slot = sessions.get_mut(&remote)?;
-            if slot.generation != generation || slot.value.is_some() {
-                return None;
-            }
-            slot.value = Some(value);
+        if !registry.lock().fulfil(&remote, generation, value) {
+            return None;
         }
         Some(SessionGuard {
             registry,
@@ -304,13 +378,18 @@ impl<T> Drop for SessionGuard<T> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use super::{EndpointId, Registry};
+    use std::collections::HashMap;
+
+    use super::{EndpointId, Registry, Slot, SlotTable};
     fn peer(byte: u8) -> EndpointId {
         iroh_base::SecretKey::from_bytes(&[byte; 32]).public()
     }
@@ -376,6 +455,62 @@ mod tests {
             assert!(rang(&ended).await, "a clear of a live session");
             assert!(!rang(&ended).await, "nothing more left");
         });
+    }
+
+    /// The ids of the live sessions are the ones that were filled: a reservation is not listed, and a detached session leaves the list.
+    #[test]
+    fn the_live_ids_are_the_filled_slots_only() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let registry = probe_registry();
+        let reservation = registry.reserve(peer(1)).expect("reserve");
+        let live = registry.reserve(peer(2)).expect("reserve");
+        live.fulfil(probe().0).expect("slot is ours").commit();
+
+        assert_eq!(
+            registry.live_ids(),
+            [peer(2)],
+            "only the filled slot is listed"
+        );
+
+        assert!(registry.remove(&peer(2)), "the live session is detached");
+        assert!(
+            registry.live_ids().is_empty(),
+            "a detached session is not listed"
+        );
+        drop(reservation);
+    }
+
+    /// A slot is filled by the generation that reserved it and only once: another generation does not fill it, whether it is empty or
+    /// not, and a second fill of the right generation is refused.
+    #[test]
+    fn a_slot_is_filled_only_by_its_generation_and_only_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut table: SlotTable<u8, HashMap<EndpointId, Slot<u8>>> =
+            SlotTable::new(HashMap::new());
+        let key = peer(1);
+        let generation = table.reserve(key).expect("reserve");
+
+        assert!(
+            !table.fulfil(&key, generation + 1, 9),
+            "another generation, empty slot"
+        );
+        assert!(!table.is_live(&key), "the refused fill left the slot empty");
+        assert!(
+            table.fulfil(&key, generation, 1),
+            "the generation that reserved it"
+        );
+        assert!(
+            !table.fulfil(&key, generation, 2),
+            "a second fill of the same generation"
+        );
+        assert!(
+            !table.fulfil(&key, generation + 1, 3),
+            "another generation, filled slot"
+        );
+        assert!(
+            !table.fulfil(&peer(2), generation, 4),
+            "a peer with no slot"
+        );
     }
 
     #[test]

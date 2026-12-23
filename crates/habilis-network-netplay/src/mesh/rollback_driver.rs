@@ -19,9 +19,9 @@ use crate::transport::Message;
 use habilis_network::ops;
 use std::fmt;
 /// App tag for rollback packets.
-pub const ROLLBACK_TAG: &str = "rb_input";
+pub const ROLLBACK_TAG: &str = "rb_input_2";
 /// App tag for lobby packets.
-pub const LOBBY_TAG: &str = "rb_lobby";
+pub const LOBBY_TAG: &str = "rb_lobby_2";
 
 /// The `NodeApp`/`NodeDriver` a rollback consumer hands to `Node::spawn`.
 ///
@@ -145,15 +145,23 @@ impl<T: Config> NodeApp for RollbackDriver<T> {
         match tag {
             ROLLBACK_TAG => {
                 let decoded: Option<Message<T::Input>> = decode(frame.message.body.as_str());
-                if let Some(message) = decoded
-                    && let Ok(mut inbound) = self.mailboxes.inbound.lock()
-                {
-                    inbound.push_back((pubkey, message));
+                let kept =
+                    decoded.is_none_or(|message| self.mailboxes.file_inbound(pubkey, message));
+                if !kept {
+                    tracing::debug!(
+                        target: "habilis_network::messages",
+                        "a rollback packet was dropped: the queue of its sender is full"
+                    );
                 }
             }
             LOBBY_TAG => {
-                if let Ok(mut lobby) = self.mailboxes.lobby.lock() {
-                    lobby.push((pubkey, frame.message.body.as_str().to_owned()));
+                let body = frame.message.body.as_str().to_owned();
+                let kept = self.mailboxes.file_lobby(pubkey, body);
+                if !kept {
+                    tracing::debug!(
+                        target: "habilis_network::messages",
+                        "the oldest lobby packet was dropped: the queue is full"
+                    );
                 }
             }
             _ => {}

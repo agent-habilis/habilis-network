@@ -44,6 +44,36 @@ pub(crate) struct RungReport {
     pub(crate) generation: u64,
 }
 
+/// What a report of generation `report` does to a rung, given the generation of the ask in flight for it, the floor
+/// under which the asks were made before the last clear, and the generation of the stored reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportStep {
+    /// Another ask is in flight than the one this answers: the report changes nothing.
+    Ignored,
+    /// The ask in flight is answered, and the answer is older than the floor or the stored reading, so it is
+    /// not kept.
+    AskEnded,
+    /// The ask in flight is answered, and the answer is kept.
+    Recorded,
+    /// No ask is in flight, and the answer is newer than the floor and the stored reading, so it is kept.
+    Unasked,
+}
+
+/// A report of an older ask never ends a newer one, and never overwrites a newer reading or one that
+/// came after the readings were cleared.
+fn report_step(asked: Option<u64>, floor: u64, stored: Option<u64>, report: u64) -> ReportStep {
+    if asked.is_some_and(|generation| generation != report) {
+        return ReportStep::Ignored;
+    }
+    let stale = report < floor || stored.is_some_and(|generation| report < generation);
+    match (asked.is_some(), stale) {
+        (true, true) => ReportStep::AskEnded,
+        (true, false) => ReportStep::Recorded,
+        (false, true) => ReportStep::Ignored,
+        (false, false) => ReportStep::Unasked,
+    }
+}
+
 /// How a walk reads a rung that is bound by somebody else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RungRead {
@@ -220,19 +250,23 @@ impl RungWatch {
     /// again since, when a newer ask has been noted, and when the readings were cleared after the
     /// ask: it would end the wait for the probe in flight and put an old answer in as fresh.
     pub(crate) fn note(&mut self, report: RungReport, now: Instant) {
-        match self.in_flight.get(&report.port) {
-            Some(probe) if probe.generation != report.generation => return,
-            Some(_) => {
+        let stored: Option<u64> = self
+            .readings
+            .get(&report.port)
+            .map(|reading| reading.generation);
+        let asked: Option<u64> = self
+            .in_flight
+            .get(&report.port)
+            .map(|probe| probe.generation);
+        let step = report_step(asked, self.generation_floor, stored, report.generation);
+        match step {
+            ReportStep::Ignored => return,
+            ReportStep::AskEnded | ReportStep::Recorded => {
                 self.in_flight.remove(&report.port);
             }
-            None => {}
+            ReportStep::Unasked => {}
         }
-        if report.generation < self.generation_floor
-            || self
-                .readings
-                .get(&report.port)
-                .is_some_and(|stored| report.generation < stored.generation)
-        {
+        if step == ReportStep::AskEnded {
             return;
         }
         let gap = heal_interval().saturating_mul(3);
@@ -519,3 +553,6 @@ impl RungWatch {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;

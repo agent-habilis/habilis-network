@@ -401,16 +401,6 @@ fn the_beacon_holder_leaving_is_replaced_though_every_other_member_let_go_of_it(
         let mut members = group_that_let_go(&relay).await;
         let before = count("beacon role active");
 
-        // The relay can report that another endpoint connected with the same endpoint id. Measured
-        // cause: 2 or more members re-claim the rendezvous within a few ms after its holder
-        // left, the rival check sheds all but the lowest id in 0.36 to 0.39 s (4 of 5 double
-        // claims, 16 members), and this WARN is the trace of that overlap. A claim race at
-        // formation (a holder that is bound and not serving yet answers the probe with a refusal)
-        // is by the code, and not seen in this test.
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Another endpoint connected with the same endpoint id",
-        );
         let holder = members.remove(0);
         let _ = holder.membership.node.leave().await;
         let replaced = eventually(Duration::from_secs(45), || {

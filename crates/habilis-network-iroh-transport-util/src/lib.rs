@@ -48,6 +48,9 @@ pub use rung::{block_ip_paths, block_ip_to, block_rung, block_rung_to, is_blocke
 pub use rung::{is_blocked, is_blocked_to};
 
 #[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
 mod tests {
     use super::{
         MULTIHOP_TRANSPORT_ID, Rung, WEBRTC_TRANSPORT_ID, custom_rung, expected_rung, remote_id_of,

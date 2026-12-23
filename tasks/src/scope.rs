@@ -26,7 +26,7 @@ pub(crate) struct Scope {
     ///
     /// The diff is the one against the merge base with `origin/main`, plus the staged, unstaged
     /// and untracked files. A change at the workspace root (`Cargo.toml`, `Cargo.lock`,
-    /// `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`) or under `tasks/` selects
+    /// `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`, `.github/workflows/ci.yml`) or under `tasks/` selects
     /// the whole workspace. A diff that touches no crate runs nothing.
     #[arg(long, conflicts_with = "packages")]
     changed: bool,
@@ -35,6 +35,11 @@ pub(crate) struct Scope {
 impl Scope {
     pub(crate) fn packages(&self) -> &[String] {
         &self.packages
+    }
+
+    /// Whether the scope asks for the diff (`--changed`), before `resolve` turns it into crates.
+    pub(crate) const fn is_changed(&self) -> bool {
+        self.changed
     }
 
     /// Package selection for a command that understands `--workspace`.
@@ -151,10 +156,8 @@ fn members(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
     Ok(names)
 }
 
-/// The paths that differ from the merge base with `origin/main`, relative to the repository root:
-/// the committed, staged and unstaged changes (a rename counts as the delete and the add), then
-/// the untracked files that git does not ignore.
-fn changed_files(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
+/// The merge base of `HEAD` with `origin/main`: the commit that `--changed` diffs against.
+pub(crate) fn merge_base(sh: &Shell) -> Result<String, Box<dyn error::Error>> {
     let base = cmd!(sh, "git merge-base HEAD origin/main")
         .quiet()
         .ignore_stderr()
@@ -162,7 +165,15 @@ fn changed_files(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
         .map_err(|error| {
             format!("cannot find the merge base with origin/main ({error}); fetch it first")
         })?;
-    let base = base.trim();
+    Ok(base.trim().to_owned())
+}
+
+/// The paths that differ from the merge base with `origin/main`, relative to the repository root:
+/// the committed, staged and unstaged changes (a rename counts as the delete and the add), then
+/// the untracked files that git does not ignore.
+fn changed_files(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
+    let base = merge_base(sh)?;
+    let base = base.as_str();
     let tracked = cmd!(sh, "git diff --name-only --no-renames -z {base}")
         .quiet()
         .read()?;

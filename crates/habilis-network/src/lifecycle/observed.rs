@@ -9,6 +9,8 @@ use crate::protocol::{
 };
 use uuid::Uuid;
 
+use super::name_step::{NameClaim, NameStep, name_step};
+use super::surfacing::{Entry, SurfaceInput, Surfacing, show_return, standing_of};
 use super::{heartbeat, membership_update};
 
 use crate::util::clock::Instant;
@@ -20,6 +22,10 @@ use crate::util::clock::Instant;
 #[derive(Debug, Clone)]
 pub(crate) struct Observed {
     pub surfaceable: bool,
+    /// The sender is shown to the operator: its frame is past the join horizon, or a run of its frames proves that it sends now.
+    pub shown: bool,
+    /// The frame proves that its sender is alive now.
+    pub proves: bool,
     pub update: membership_update::MembershipUpdate,
 }
 
@@ -29,11 +35,9 @@ impl Observed {
     pub(crate) fn refused() -> Self {
         Self {
             surfaceable: false,
-            update: membership_update::MembershipUpdate {
-                returned: false,
-                joined_new: false,
-                stale: true,
-            },
+            shown: false,
+            proves: false,
+            update: membership_update::MembershipUpdate::Stale,
         }
     }
 }
@@ -50,9 +54,10 @@ pub(crate) fn observe(
     let key = message.key();
     // The clock is read once for the frame: two reads on either side of a stamp bound could
     // disagree about it.
-    let proves = membership_update::proves_presence(&message.kind, message.timestamp);
+    let bounds = membership_update::FreshnessBounds::current();
+    let proves = bounds.proves_presence(&message.kind, message.timestamp);
     let update = membership_update::compute_observed_proving(message, proves, state);
-    if !update.stale {
+    if !update.stale() {
         // The roster is keyed by author key. The nickname is the label that the key uses now. A
         // goodbye is not a rename: it can name any nickname, and the departure reads the one that
         // the roster recorded.
@@ -62,18 +67,16 @@ pub(crate) fn observe(
                 subtype: PresenceSubtype::Left
             }
         );
-        // A frame that is not newer than the newest one that set the nickname is a stored copy (a
-        // relay, a backfill answer): it carries the nickname the key had then, and it must
-        // not give a nickname back that the key left. The watermark is the one of the nickname
-        // alone, since a frame that proves no presence moves no `peer_stamp`.
-        let unnamed = !state.names.contains_key(&key);
-        let newer_than_name = state
-            .clock_evidence
-            .name_stamp
-            .get(&key)
-            .is_none_or(|newest| message.timestamp > *newest);
-        let in_bounds = !membership_update::is_far_ahead(message.timestamp);
-        if !goodbye && in_bounds && (unnamed || newer_than_name) {
+        // The watermark of the nickname is its own, since a frame that proves no presence moves no `peer_stamp`.
+        let claim = if goodbye {
+            NameClaim::Goodbye
+        } else if bounds.is_far_ahead(message.timestamp) {
+            NameClaim::FarAhead
+        } else {
+            NameClaim::Ordinary
+        };
+        let held = state.clock_evidence.name_stamp.get(&key).copied();
+        if name_step(held, message.timestamp, claim) == NameStep::Take {
             state
                 .clock_evidence
                 .name_stamp
@@ -93,17 +96,7 @@ pub(crate) fn observe(
         // eviction. A peer that is new to us gets its first entry from any frame, or the sweep
         // could never evict it.
         let heard_now = Instant::now();
-        match state.last_seen.get_mut(&key) {
-            Some(seen) if proves || known_and_live => {
-                *seen = heard_now;
-                state.clock_evidence.heard.insert(key, heard_now);
-            }
-            Some(_) => {}
-            None => {
-                state.last_seen.insert(key, heard_now);
-                state.clock_evidence.heard.insert(key, heard_now);
-            }
-        }
+        state.heard.note(key, heard_now, proves || known_and_live);
         if proves {
             // The newest stamp of the key, on its own clock: the test of a return compares two
             // stamps of one clock, so a skew between that clock and ours cancels.
@@ -124,7 +117,7 @@ pub(crate) fn observe(
             }
         }
     }
-    if update.returned || update.joined_new {
+    if update.enters_roster() {
         backfill::owe(state, key, Instant::now());
         // A key that enters the roster under a nickname whose dial hint was made by a key that is
         // not live (quiet, lapsed or pruned) does not inherit the hint: a directed send would
@@ -137,7 +130,7 @@ pub(crate) fn observe(
             state.forget_peer_endpoint(message.author.as_str());
         }
     }
-    membership_update::apply(&update, key, state);
+    membership_update::apply(update, key, state);
 
     // Join horizon: the node still relays everything (the backfill
     // keeps the mesh's set uniform), but a message stamped before we
@@ -149,7 +142,7 @@ pub(crate) fn observe(
     // with a slow clock stamps its frames before our join, and it is shown once a second live
     // frame proves that it sends now. A message is still shown only when its own stamp is past
     // the join horizon (`surfaceable`).
-    let sends_now = !update.stale
+    let sends_now = !update.stale()
         && message.timestamp < state.joined_at
         && membership_update::note_live_run(message, proves, state);
     let shown_peer = surfaceable || sends_now;
@@ -157,71 +150,58 @@ pub(crate) fn observe(
     // A peer that returns with frames stamped before our join is back in the roster, and shown
     // when a run of its frames proves that it sends now. It is shown as returned: the operator
     // read "timed out" for it.
-    if update.returned && !shown_peer {
-        state.clock_evidence.returned_unshown.insert(key);
-    }
-    if update.returned && shown_peer {
-        state.clock_evidence.returned_unshown.remove(&key);
-        state.surfaced.insert(key);
-        state.write_peer_count();
-        context.sink.emit(NodeEvent::PeerReturn {
-            nickname: message.author.clone(),
-            key,
-        });
-        tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer returned");
-    }
-
-    // Make `joined` as reliable as membership. A peer's own `joined`
-    // presence is a one-shot broadcast that can be lost in the
-    // convergence window; `PeerInfo` is re-sent on every `NeighborUp`
-    // and flooded by receivers, so a peer first learned via *any*
-    // non-presence message reliably surfaces a `joined` here. The
-    // real `Presence::Joined` keeps its own emit + roster re-announce
-    // in `handle_presence`; gating on `!Presence` avoids a double.
     //
-    // Surfacing is gated on `surfaceable` + `surfaced`, NOT on
-    // `joined_new`: `joined_new` (the roster concept) is consumed by
-    // the *first* received message even when it is non-surfaceable
-    // pre-join backlog, so keying off it would swallow the legitimate
-    // arrival of a still-present peer whose first fresh message lands
-    // after some old relayed one. `!surfaced.contains` keeps
-    // this exactly-once instead.
-    // In the roster: a durable frame (state, meta) of a peer we have not seen does not put the
-    // peer there, and an arrival for it would be a peer that the rows and the count omit.
-    let in_roster = state.peers.contains(&key);
-    if shown_peer
-        && !update.returned
-        && !update.stale
-        && proves
-        && in_roster
-        && !state.surfaced.contains(&key)
-        // A real `joined` is surfaced by `handle_presence`, with its own id. Any other frame is
-        // not, an `alive` too: a peer whose `joined` was lost arrives on its first live frame.
-        && !matches!(
+    // Make `joined` as reliable as membership. A peer's own `joined` presence is a one-shot
+    // broadcast that can be lost in the convergence window; `PeerInfo` is re-sent on every
+    // `NeighborUp` and flooded by receivers, so a peer first learned via *any* non-presence message
+    // reliably surfaces a `joined` here. The real `Presence::Joined` keeps its own emit in
+    // `handle_presence`; skipping it here avoids a double.
+    //
+    // Surfacing is gated on `surfaceable` + `surfaced`, NOT on `enters_roster`: `enters_roster` (the
+    // roster concept) is consumed by the *first* received message even when it is non-surfaceable
+    // pre-join backlog, so keying off it would swallow the legitimate arrival of a still-present
+    // peer whose first fresh message lands after some old relayed one. `surfaced` keeps this
+    // exactly-once instead. A durable frame (state, meta) of a peer we have not seen does not put
+    // the peer in the roster, and an arrival for it would be a peer that the rows and the count
+    // omit.
+    let entry = Entry::of(update);
+    let step = Surfacing::of(SurfaceInput {
+        entry,
+        shown: shown_peer,
+        proves,
+        standing: standing_of(&key, state),
+    });
+    // A real `joined` is surfaced by `handle_presence`, with its own id. Any other frame is not,
+    // an `alive` too: a peer whose `joined` was lost arrives on its first live frame.
+    let announced_later = entry == Entry::Steady
+        && matches!(
             message.kind,
             MessageKind::Presence {
                 subtype: PresenceSubtype::Joined
             }
-        )
-    {
-        state.surfaced.insert(key);
-        state.write_peer_count();
-        if state.clock_evidence.returned_unshown.remove(&key) {
-            context.sink.emit(NodeEvent::PeerReturn {
-                nickname: message.author.clone(),
-                key,
-            });
-            tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer returned");
-        } else {
+        );
+    match step {
+        Surfacing::HoldBack => {
+            state.exposure.hold_back(key);
+        }
+        Surfacing::Return if !announced_later => {
+            show_return(key, &message.author, state, context);
+        }
+        Surfacing::Arrive if !announced_later => {
+            state.exposure.surface(key);
+            state.write_peer_count();
             context
                 .sink
                 .emit(synthetic_arrival(context.mesh, context.identity, message));
             tracing::info!(target: "habilis_network::lifecycle", nickname = %message.author, "peer joined");
         }
+        Surfacing::Nothing | Surfacing::Return | Surfacing::Arrive => {}
     }
 
     Observed {
         surfaceable,
+        shown: shown_peer,
+        proves,
         update,
     }
 }
@@ -269,6 +249,7 @@ fn arrival_id(key: AuthorKey, stamp: UnixSecs) -> MessageId {
 /// were red on f7cd9bbc for the reason in their names (see the PR).
 #[cfg(all(test, feature = "host"))]
 mod churn_red {
+    use crate::util::js_number::JsUint;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -277,7 +258,7 @@ mod churn_red {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
 
-    use super::{heartbeat, observe, synthetic_arrival};
+    use super::{Observed, heartbeat, observe, synthetic_arrival};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::setup::LiveCount;
     use crate::daemon::state::{EventLoopState, LiveRun};
@@ -502,7 +483,7 @@ mod churn_red {
             "the frame is new to the seen set"
         );
         assert!(
-            state.surfaced.contains(&state.key_named(who.as_str())),
+            state.exposure.is_surfaced(&state.key_named(who.as_str())),
             "the victim arrived"
         );
 
@@ -618,8 +599,7 @@ mod churn_red {
                     PresenceEvent {
                         message: &joined,
                         subtype: PresenceSubtype::Joined,
-                        update: &observed.update,
-                        surfaceable: observed.surfaceable,
+                        observed: &observed,
                     },
                     &mut state,
                     &mut app,
@@ -631,6 +611,99 @@ mod churn_red {
             assert_eq!(
                 arrivals, 1,
                 "four joined of one key are {arrivals} arrivals"
+            );
+            rig.endpoint.close().await;
+        });
+    }
+
+    /// A peer that returned with frames stamped before our join is in the roster and not shown: the
+    /// operator read "timed out" for it. The frame that shows it says that it returned, whether the frame
+    /// is an `alive` (observe) or a real `joined` (`handle_presence`): the two agree.
+    #[test]
+    fn a_joined_that_shows_a_returned_peer_reads_as_a_return() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let rig = Rig::new().await;
+            let context = rig.context();
+            let who = nick("swift-cedar");
+            let peer = Identity::generate();
+            let key = peer.author_key();
+            let mut state = fresh_state();
+            state.peers.insert(key);
+            state.names.insert(key, who.clone());
+            state.exposure.hold_back(key);
+            let mut app = Inert;
+            let mut joined = Message::new_joined(&rig.mesh, &who);
+            joined.timestamp = UnixSecs::now();
+            let joined = joined.sign(&peer);
+            assert!(
+                !state.mark_seen(&joined),
+                "the frame is new to the seen set"
+            );
+
+            let observed = observe(&joined, &mut state, &context);
+            handle_presence(
+                PresenceEvent {
+                    message: &joined,
+                    subtype: PresenceSubtype::Joined,
+                    observed: &observed,
+                },
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert_eq!(
+                rig.sink.lines(),
+                ["return swift-cedar".to_owned()],
+                "a peer that returned unshown was shown as a new arrival by its joined"
+            );
+            rig.endpoint.close().await;
+        });
+    }
+
+    /// A peer with a slow clock stamps its frames before our join, and it is shown once a run of its frames proves that it sends now.
+    /// The `joined` that completes the run shows it as a `joined` does: `handle_presence` reads the facts that `observe` read
+    /// (shown, proves), and not the join horizon of the frame alone, so the peer is not shown one frame late.
+    #[test]
+    fn a_joined_that_completes_the_run_of_a_slow_clock_shows_the_peer_at_once() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let rig = Rig::new().await;
+            let context = rig.context();
+            let who = nick("slow-clock");
+            let peer = Identity::generate();
+            let key = peer.author_key();
+            let mut state = fresh_state();
+            state.peers.insert(key);
+            state.names.insert(key, who.clone());
+            let mut app = Inert;
+            let mut joined = Message::new_joined(&rig.mesh, &who);
+            joined.timestamp = UnixSecs::now();
+            let joined = joined.sign(&peer);
+            // The frame is stamped before our join, and the run of the peer shows that it sends now.
+            let observed = Observed {
+                surfaceable: false,
+                shown: true,
+                proves: true,
+                update: membership_update::MembershipUpdate::Present,
+            };
+
+            handle_presence(
+                PresenceEvent {
+                    message: &joined,
+                    subtype: PresenceSubtype::Joined,
+                    observed: &observed,
+                },
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert_eq!(
+                arrival_ids(&rig, "slow-clock").len(),
+                1,
+                "a peer that sends now was not shown by the joined that proved it"
             );
             rig.endpoint.close().await;
         });
@@ -684,8 +757,7 @@ mod churn_red {
                     PresenceEvent {
                         message: &joined,
                         subtype: PresenceSubtype::Joined,
-                        update: &observed.update,
-                        surfaceable: observed.surfaceable,
+                        observed: &observed,
                     },
                     &mut state,
                     &mut app,
@@ -782,8 +854,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -824,8 +895,8 @@ mod churn_red {
                     "the frame is new to the seen set"
                 );
             }
-            let age =
-                Instant::now().duration_since(state.last_seen[&state.key_named(who.as_str())]);
+            let who_key = state.key_named(who.as_str());
+            let age = Instant::now().duration_since(state.heard.mark(&who_key));
             assert!(
                 age >= Duration::from_secs(59),
                 "a replay moved the last-heard mark to {age:?} ago"
@@ -869,8 +940,8 @@ mod churn_red {
                 receive(&info, &mut state, &context),
                 "the frame is new to the seen set"
             );
-            let age =
-                Instant::now().duration_since(state.last_seen[&state.key_named(who.as_str())]);
+            let who_key = state.key_named(who.as_str());
+            let age = Instant::now().duration_since(state.heard.mark(&who_key));
             assert!(
                 age < Duration::from_secs(5),
                 "a fresh peer info did not count as a sign of life: {age:?} ago"
@@ -1068,7 +1139,7 @@ mod churn_red {
             );
             let snapshot = state.roster_snapshot();
             assert_eq!(
-                snapshot.peers.len() + 1,
+                JsUint::saturating_usize(snapshot.peers.len() + 1),
                 snapshot.count,
                 "the rows of the roster and the count disagree: {:?}",
                 snapshot.peers
@@ -1082,7 +1153,7 @@ mod churn_red {
             let shown = state.roster_snapshot();
             assert!(listed(&state), "a shown peer is a row of the roster");
             assert_eq!(
-                shown.peers.len() + 1,
+                JsUint::saturating_usize(shown.peers.len() + 1),
                 shown.count,
                 "the rows of the roster and the count disagree: {:?}",
                 shown.peers
@@ -1129,8 +1200,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -1178,7 +1248,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             assert!(
-                state.surfaced.contains(&state.key_named(who.as_str())),
+                state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "the peer is shown"
             );
             let silent = Instant::now()
@@ -1196,8 +1266,8 @@ mod churn_red {
                 receive(&slow, &mut state, &context),
                 "the frame is new to the seen set"
             );
-            let age =
-                Instant::now().duration_since(state.last_seen[&state.key_named(who.as_str())]);
+            let who_key = state.key_named(who.as_str());
+            let age = Instant::now().duration_since(state.heard.mark(&who_key));
             assert!(
                 age < Duration::from_secs(5),
                 "a live frame of a shown peer did not refresh it: heard {age:?} ago"
@@ -1258,7 +1328,7 @@ mod churn_red {
 
                 let replay = membership_update::compute_for(&last, &state);
                 assert!(
-                    replay.stale && !replay.returned,
+                    replay.stale() && !replay.returned(),
                     "{name}: a copy of the last frame returned the peer: {replay:?}"
                 );
                 let next = alive(&rig.mesh, &who, &peer, on_its_clock(Duration::ZERO));
@@ -1423,7 +1493,7 @@ mod churn_red {
                 );
             }
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "a burst of old frames showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1462,7 +1532,7 @@ mod churn_red {
                 heard_ago(&mut state, &who, Duration::from_secs(5));
             }
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "frames 5 s apart showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1508,7 +1578,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "two keys under one nickname showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1553,7 +1623,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "two replayed frames 15 s apart showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1591,7 +1661,7 @@ mod churn_red {
                 heard_ago(&mut state, &who, Duration::from_secs(15));
             }
             assert!(
-                !state.surfaced.contains(&state.key_named(who.as_str())),
+                !state.exposure.is_surfaced(&state.key_named(who.as_str())),
                 "stamps that outrun our clock showed a ghost: {:?}",
                 rig.sink.lines()
             );
@@ -1999,8 +2069,8 @@ mod churn_red {
             state.clock_evidence.live_run.insert(kept_key, record);
             state.clock_evidence.live_run.insert(gone_key, record);
             for key in [kept_key, gone_key] {
-                state.clock_evidence.heard.insert(key, Instant::now());
-                state.clock_evidence.returned_unshown.insert(key);
+                state.heard.insert(key, Instant::now());
+                state.exposure.hold_back(key);
             }
 
             tick_sweep(&mut state, &rig.sink);
@@ -2011,10 +2081,10 @@ mod churn_red {
                 "the pre-join record does not follow the roster: {pre_join_keys:?}"
             );
             assert!(
-                state.clock_evidence.heard.contains_key(&kept_key)
-                    && !state.clock_evidence.heard.contains_key(&gone_key)
-                    && state.clock_evidence.returned_unshown.contains(&kept_key)
-                    && !state.clock_evidence.returned_unshown.contains(&gone_key),
+                state.heard.contains_key(&kept_key)
+                    && !state.heard.contains_key(&gone_key)
+                    && state.exposure.is_held_back(&kept_key)
+                    && !state.exposure.is_held_back(&gone_key),
                 "the heard marks and the unshown returns do not follow the roster"
             );
             rig.endpoint.close().await;
@@ -2059,7 +2129,7 @@ mod churn_red {
                 state.key_named(hidden.as_str()),
             );
             assert!(
-                state.surfaced.contains(&shown_key) && !state.surfaced.contains(&hidden_key),
+                state.exposure.is_surfaced(&shown_key) && !state.exposure.is_surfaced(&hidden_key),
                 "the setup needs one shown peer and one hidden peer"
             );
             let live = state.live_nicknames();
@@ -2160,7 +2230,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             let key = state.key_named(who.as_str());
-            assert!(state.surfaced.contains(&key), "the peer was not shown");
+            assert!(state.exposure.is_surfaced(&key), "the peer was not shown");
 
             let before_join = state.joined_at - Duration::from_hours(1);
             say_goodbye_at(&peer, &who, before_join, &rig, &mut state, &mut app).await;
@@ -2199,7 +2269,7 @@ mod churn_red {
                     receive(&durable, &mut state, &context),
                     "the frame is new to the seen set"
                 );
-                let shown = state.surfaced.contains(&state.key_named(who.as_str()));
+                let shown = state.exposure.is_surfaced(&state.key_named(who.as_str()));
                 let in_roster = state.peers.contains(&state.key_named(who.as_str()));
                 assert!(
                     !shown,
@@ -2220,7 +2290,7 @@ mod churn_red {
                 );
                 assert_eq!(
                     state.member_count(),
-                    1 + state.surfaced.len(),
+                    1 + state.exposure.surfaced_len(),
                     "{name}: a shown arrival is not counted"
                 );
 
@@ -2231,7 +2301,7 @@ mod churn_red {
                 );
                 let key = state.key_named(who.as_str());
                 assert!(
-                    state.surfaced.contains(&key) && state.peers.contains(&key),
+                    state.exposure.is_surfaced(&key) && state.peers.contains(&key),
                     "{name}: the live frame did not show the peer"
                 );
             }
@@ -2312,11 +2382,11 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             let key = peer.author_key();
-            assert!(state.surfaced.contains(&key), "the peer was not shown");
+            assert!(state.exposure.is_surfaced(&key), "the peer was not shown");
             let silent = Instant::now()
                 .checked_sub(alive_timeout() + Duration::from_secs(10))
                 .expect("the monotonic clock has run past the alive timeout since boot");
-            state.last_seen.insert(key, silent);
+            state.heard.insert(key, silent);
             tick_sweep(&mut state, &rig.sink);
 
             let back = alive(&rig.mesh, &who, &peer, UnixSecs::now());
@@ -2393,8 +2463,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &bye,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Inert,
@@ -2454,7 +2523,7 @@ mod churn_red {
             let heard = Instant::now()
                 .checked_sub(Duration::from_secs(60))
                 .expect("the monotonic clock has run past 60 s since boot");
-            state.last_seen.insert(live_run.author_key(), heard);
+            state.heard.insert(live_run.author_key(), heard);
 
             let relayed = alive(
                 &rig.mesh,
@@ -2467,7 +2536,7 @@ mod churn_red {
                 "the frame is new to the seen set"
             );
             assert_eq!(
-                state.last_seen.get(&live_run.author_key()),
+                state.heard.get(&live_run.author_key()),
                 Some(&heard),
                 "a replayed frame of the killed run moved the last-heard mark of the live run"
             );
@@ -2479,7 +2548,7 @@ mod churn_red {
             );
             assert!(
                 state
-                    .last_seen
+                    .heard
                     .get(&live_run.author_key())
                     .is_some_and(|seen| *seen > heard),
                 "a frame of the live run did not move its last-heard mark"
@@ -2515,7 +2584,7 @@ mod churn_red {
             );
             let known_key = state.key_named(who.as_str());
             assert!(
-                state.peers.contains(&known_key) && !state.surfaced.contains(&known_key),
+                state.peers.contains(&known_key) && !state.exposure.is_surfaced(&known_key),
                 "the setup needs a peer that is known and not shown"
             );
 
@@ -2531,8 +2600,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &joined,
                     subtype: PresenceSubtype::Joined,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut Inert,
@@ -2961,7 +3029,7 @@ mod churn_red {
             let silent = Instant::now()
                 .checked_sub(alive_timeout() + Duration::from_secs(10))
                 .expect("the monotonic clock has run past the alive timeout since boot");
-            state.last_seen.insert(old_run.author_key(), silent);
+            state.heard.insert(old_run.author_key(), silent);
             tick_sweep(&mut state, &rig.sink);
 
             assert_eq!(
@@ -3061,8 +3129,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -3074,7 +3141,7 @@ mod churn_red {
                 "the late left of the old run removed the new run from the roster"
             );
             assert!(
-                state.surfaced.contains(&new_run.author_key()),
+                state.exposure.is_surfaced(&new_run.author_key()),
                 "the late left of the old run un-surfaced the new run"
             );
             assert!(
@@ -3125,8 +3192,7 @@ mod churn_red {
                 PresenceEvent {
                     message: &left,
                     subtype: PresenceSubtype::Left,
-                    update: &observed.update,
-                    surfaceable: observed.surfaceable,
+                    observed: &observed,
                 },
                 &mut state,
                 &mut app,
@@ -3182,8 +3248,7 @@ mod churn_red {
             PresenceEvent {
                 message: &left,
                 subtype: PresenceSubtype::Left,
-                update: &observed.update,
-                surfaceable: observed.surfaceable,
+                observed: &observed,
             },
             state,
             app,
@@ -3255,7 +3320,7 @@ mod churn_red {
         let joined = joined.sign(&new_run);
         let update = membership_update::compute_for(&joined, &state);
         assert!(
-            !update.stale && update.joined_new,
+            !update.stale() && update.enters_roster(),
             "the first frame of a new key in the second of the old goodbye is stale: {update:?}"
         );
     }

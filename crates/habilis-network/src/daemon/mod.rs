@@ -26,12 +26,23 @@ pub(crate) mod config;
 #[cfg(feature = "host")]
 pub(crate) mod daemon_lock;
 pub(crate) mod handler_ctx;
+#[cfg(feature = "host")]
+pub(crate) mod keep_fresh;
+#[cfg(feature = "host")]
+pub(crate) mod kept_socket;
+/// The bytes of the member key file: the seed, the owner and the last run.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) mod key_file;
 /// The lock of the member key of a state file, which unlocks when it drops.
 pub(crate) mod key_lock;
+/// The lock of the locks folder, which keeps a start out of the check and the step of a run.
+#[cfg(feature = "host")]
+pub(crate) mod locks_folder;
 pub(crate) mod node;
 pub(crate) mod params;
 // A byte-budgeted buffer of its own for partial multipart bodies.
 pub(crate) use crate::reassembly;
+pub(crate) mod daemon_holder;
 pub(crate) mod setup;
 pub(crate) mod setup_error;
 pub(crate) mod state;
@@ -42,6 +53,7 @@ pub(crate) mod state;
 pub(crate) mod state_file;
 pub(crate) mod timers;
 
+mod claim_gate;
 /// Beacon policy: the co-host decision, split out of `event_loop`.
 mod cohost_arm;
 pub(crate) mod event_loop;
@@ -52,6 +64,7 @@ mod probe_backoff;
 pub(crate) mod registry;
 /// The graceful-exit path, split out of `event_loop`.
 mod shutdown;
+pub use daemon_holder::DaemonHolder;
 pub use setup_error::SetupError;
 #[cfg(feature = "host")]
 pub use shutdown::{OwnerPidError, validate_owner_pid};

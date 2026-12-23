@@ -1,6 +1,6 @@
 //! The plane a message takes: gossip or unicast.
 
-/// The lane a directed frame to `nick` would take right now — `Route`
+/// The lane a directed frame to a peer would take right now — `Route`
 /// stripped of its endpoint payload so the roster can serialize it. Sharing
 /// `directed_endpoint` keeps the surfaced column from ever drifting from the
 /// real send decision.
@@ -30,3 +30,35 @@ pub enum Lane {
     /// No path to the peer.
     Unreachable,
 }
+
+/// What the lane of a directed frame is read from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LaneFacts {
+    /// An endpoint is known for the peer.
+    pub(crate) endpoint_known: bool,
+    /// A probe proved that the only path to the peer is the relay, which carries no payload on this mesh.
+    pub(crate) relay_only: bool,
+    /// This node is meshed: the peer in the live gossip mesh is the signal that a direct unicast path is expected.
+    pub(crate) meshed: bool,
+}
+
+impl Lane {
+    /// The lane of a frame to a peer with these facts: no endpoint is no path, and a relay-only pair is not a
+    /// unicast one.
+    pub(crate) fn of(facts: LaneFacts) -> Self {
+        match facts {
+            LaneFacts {
+                endpoint_known: false,
+                ..
+            } => Self::Unreachable,
+            LaneFacts {
+                relay_only: true, ..
+            } => Self::RelayOnly,
+            LaneFacts { meshed: true, .. } => Self::Unicast,
+            LaneFacts { meshed: false, .. } => Self::Multihop,
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs;
