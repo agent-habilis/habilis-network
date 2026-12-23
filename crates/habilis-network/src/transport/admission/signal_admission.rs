@@ -464,7 +464,7 @@ impl SignalAdmission {
     }
 
     /// How many rounds the table admitted, offered and answered.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host", feature = "iroh-test-utils"))]
     pub(crate) fn rounds_begun(&self) -> usize {
         self.lock().rounds_begun
     }
