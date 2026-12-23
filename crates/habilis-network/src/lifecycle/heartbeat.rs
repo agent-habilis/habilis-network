@@ -265,6 +265,8 @@ fn prune_per_key_state(state: &mut EventLoopState) {
     let lapsed = &state.clock_evidence.lapsed_quiet;
     let in_roster = |key: &AuthorKey| is_peer(key) || is_quiet(key) || lapsed.contains(key);
     state.names.retain(|key, _| in_roster(key));
+    let unlisted = state.seal_keys.keys().filter(|key| !in_roster(key));
+    let left: Vec<AuthorKey> = unlisted.copied().collect();
     state
         .clock_evidence
         .name_stamp
@@ -278,6 +280,7 @@ fn prune_per_key_state(state: &mut EventLoopState) {
     for key in gone {
         state.release_refused_endpoint(&key);
     }
+    state.hold_seal_keys_of(&left, Instant::now());
 }
 
 /// Prune the dial hints and the state that is keyed by their endpoints.
@@ -781,6 +784,39 @@ mod tests {
         assert!(
             state.quiet.contains(&test_key("lost-heron")),
             "a peer quiet for a minute stays"
+        );
+    }
+
+    /// The seal keys follow the roster, as the names do. The seal key of a key that left it with no
+    /// goodbye (a peer that crashed, then lapsed, then fell off the lapsed set) leaves the map and
+    /// waits in the bounded queue, so it does not stay for the life of the process.
+    #[test]
+    fn a_key_that_left_the_roster_keeps_no_seal_key() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let (gone, stays) = (test_key("swift-cedar"), test_key("lost-heron"));
+        state.quiet_for_test("lost-heron");
+        state.quiet_since.insert(stays, Instant::now());
+        for key in [gone, stays] {
+            state
+                .seal_keys
+                .insert(key, x25519_dalek::PublicKey::from([1; 32]));
+        }
+
+        tick_sweep(&mut state, &SilentSink);
+
+        assert!(
+            !state.seal_keys.contains_key(&gone),
+            "a key that is not a peer, quiet or lapsed has no seal key in the map"
+        );
+        assert_eq!(
+            state.pending_seal_key_count(),
+            1,
+            "its seal key waits for the return of its signer"
+        );
+        assert!(
+            state.seal_keys.contains_key(&stays),
+            "a quiet key may return, so it keeps its seal key"
         );
     }
 

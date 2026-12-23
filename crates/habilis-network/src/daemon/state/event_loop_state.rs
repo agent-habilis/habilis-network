@@ -706,12 +706,14 @@ pub struct EventLoopState {
     pub(crate) refused_endpoints: HashMap<AuthorKey, EndpointAddr>,
     /// The x25519 key that each known key published in its signed `PeerInfo`. A directed body for
     /// the key is sealed to it. The map holds a key that is a peer, quiet or named, so the roster
-    /// bounds it, and the key leaves with `forget_key`.
+    /// bounds it. The key leaves with `forget_key`. When the sweep takes a key off the roster, its
+    /// seal key moves to `pending_seal_keys`.
     pub(crate) seal_keys: HashMap<AuthorKey, x25519_dalek::PublicKey>,
-    /// The seal key of a `PeerInfo` whose signer is not known yet, with the time that it came, oldest
-    /// first. A `PeerInfo` can come before the `joined` frame of its key, and the next one is a
-    /// refresh period away. The key waits here for the join of its signer, `PENDING_SEAL_KEYS_CAP`
-    /// at most, and a key older than `PENDING_SEAL_KEY_TTL` is dropped when a join looks for its key.
+    /// The seal key of a signer that is not in the roster, with the time that it came here, oldest
+    /// first: a `PeerInfo` came before the `joined` frame of its key, or the sweep took the key off
+    /// the roster. The next `PeerInfo` is a refresh period away. The key waits here for the join of
+    /// its signer, `PENDING_SEAL_KEYS_CAP` at most, and a key older than `PENDING_SEAL_KEY_TTL` is
+    /// dropped when a join looks for its key.
     /// With no join, a stale key stays until the cap pushes it out: the memory is bounded by the cap.
     pending_seal_keys: VecDeque<(AuthorKey, x25519_dalek::PublicKey, Instant)>,
     /// The keys of `refused_endpoints`, oldest first, at most the cap. A key that leaves the map leaves
@@ -2892,10 +2894,27 @@ impl EventLoopState {
             self.seal_keys.insert(key, seal);
             return;
         }
+        self.hold_seal_key(key, seal, now);
+    }
+
+    /// Put `seal` in the queue of the keys that wait for the join of their signer. The oldest one
+    /// leaves when the queue is full.
+    fn hold_seal_key(&mut self, key: AuthorKey, seal: x25519_dalek::PublicKey, now: Instant) {
         while self.pending_seal_keys.len() >= PENDING_SEAL_KEYS_CAP {
             self.pending_seal_keys.pop_front();
         }
         self.pending_seal_keys.push_back((key, seal, now));
+    }
+
+    /// The seal key of each key in `left`, which left the roster with no goodbye, waits from `now`
+    /// for the return of its signer. A signer can come back with a frame that carries no seal key,
+    /// and its next `PeerInfo` is a refresh period away.
+    pub(crate) fn hold_seal_keys_of(&mut self, left: &[AuthorKey], now: Instant) {
+        for key in left {
+            if let Some(seal) = self.seal_keys.remove(key) {
+                self.hold_seal_key(*key, seal, now);
+            }
+        }
     }
 
     /// Keep the seal key that waited for `key` to join, if it is still fresh at `now`. The admission

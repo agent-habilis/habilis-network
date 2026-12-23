@@ -5752,6 +5752,54 @@ mod first_contact_tests {
         });
     }
 
+    /// A `PeerInfo` with an old stamp names its signer and does not seat it, so the next sweep takes
+    /// the signer off the roster. The `alive` that seats it carries no seal key: the one of the
+    /// `PeerInfo` must be there, or each directed body for the signer fails until its next `PeerInfo`.
+    #[test]
+    fn a_signer_that_a_sweep_removed_has_its_seal_key_when_it_is_alive_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::messages::MessageBody;
+            use iroh_gossip::api::Message as GossipMessage;
+
+            let node = Node::spawn().await;
+            let context = node.context();
+            let bob = Identity::generate();
+            let bob_key = bob.author_key();
+            let mut json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(62)));
+            json["seal"] =
+                serde_json::Value::String(bs58::encode(bob.seal_public().as_bytes()).into_string());
+            let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+            let mut info = Message::new_peer_info(&node.mesh, &nick("bob"), body);
+            info.timestamp = UnixSecs::now() - Duration::from_secs(600);
+            let wire_bytes = |signed: Verified| -> Vec<u8> {
+                let line = signed.serialize().expect("serialize");
+                line.into_bytes().to_vec()
+            };
+            let deliver = |bytes: Vec<u8>| {
+                Event::Received(GossipMessage {
+                    content: bytes.into(),
+                    scope: proto::DeliveryScope::Neighbors,
+                    delivered_from: endpoint_id(9),
+                })
+            };
+
+            let mut state = fresh_state();
+            let old = wire_bytes(info.sign(&bob));
+            feed(deliver(old), &mut state, &context).await;
+
+            heartbeat::tick_sweep(&mut state, &node.sink);
+
+            let alive = Message::new_alive(&node.mesh, &nick("bob")).sign(&bob);
+            let alive = wire_bytes(alive);
+            feed(deliver(alive), &mut state, &context).await;
+            assert!(
+                state.seal_key_of(&bob_key).is_some(),
+                "a member that is alive now has its seal key"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// **A `PeerInfo` that comes before the `joined` frame of its signer keeps its seal key for the
     /// join.** The next `PeerInfo` of the signer is a refresh period away, so the key that is
     /// dropped on arrival leaves the first directed sealed send without a key. The key waits, and
