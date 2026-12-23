@@ -36,7 +36,7 @@ impl RefusalBackoff {
     /// `event` happened to the rounds with `peer`. The entries of the peers that were quiet for long go first, so
     /// that the map stays bounded by the peers of late.
     fn apply(&mut self, peer: EndpointId, event: RoundEvent, now: Instant) -> Option<LastRound> {
-        self.keep_after(RoundEvent::TimePassed, now);
+        self.apply_to_all(RoundEvent::TimePassed, now);
         let next = LastRound::next(self.by_peer.get(&peer).copied(), event, now);
         match next {
             Some(last) => self.by_peer.insert(peer, last),
@@ -45,10 +45,15 @@ impl RefusalBackoff {
         next
     }
 
-    /// `event` happened to every peer, and it only ends what a round said: drop the entries that it ends.
-    fn keep_after(&mut self, event: RoundEvent, now: Instant) {
-        self.by_peer
-            .retain(|_, last| LastRound::next(Some(*last), event, now).is_some());
+    /// `event` happened to every peer: the entries that it ends go.
+    fn apply_to_all(&mut self, event: RoundEvent, now: Instant) {
+        self.by_peer.retain(|_, last| {
+            let next = LastRound::next(Some(*last), event, now);
+            if let Some(next) = next {
+                *last = next;
+            }
+            next.is_some()
+        });
     }
 
     /// `peer` refused our offer at its cap.
@@ -87,12 +92,12 @@ impl RefusalBackoff {
     /// Our link vector went out, to every peer: it is what those that turned us away lacked.
     #[cfg(any(feature = "multihop", test))]
     pub(crate) fn forget_strangers(&mut self, now: Instant) {
-        self.keep_after(RoundEvent::VectorSent, now);
+        self.apply_to_all(RoundEvent::VectorSent, now);
     }
 
     /// The network of this node changed: see [`RoundEvent::NetworkChanged`].
     pub(crate) fn network_changed(&mut self, now: Instant) {
-        self.keep_after(RoundEvent::NetworkChanged, now);
+        self.apply_to_all(RoundEvent::NetworkChanged, now);
     }
 
     /// `peer` names another address: see [`RoundEvent::PeerMoved`]. Whether that ended its rest.

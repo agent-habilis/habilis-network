@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use crate::transport::UdpTransport;
 use crate::transport::probe::PathKind;
+use crate::transport::{SignalAdmission, UdpTransport};
 
 use iroh::EndpointId;
 
@@ -92,6 +92,17 @@ pub(crate) fn plan<Peer: Ord + Copy>(
     let unkept = held.iter().copied();
     let detach: Vec<Peer> = unkept.filter(|peer| !kept.contains(peer)).collect();
     Plan { dial, detach }
+}
+
+/// The members of `wanted` that a round can start with now. A member whose last round failed rests first, and the end
+/// of its rest makes the next tick. A member that is left out takes no place of the room.
+pub(super) fn ready_underlays(
+    admission: &SignalAdmission,
+    wanted: &[EndpointId],
+) -> Vec<EndpointId> {
+    let each = wanted.iter().copied();
+    each.filter(|peer| admission.can_offer(*peer) && !admission.is_resting(peer))
+        .collect()
 }
 
 /// The neighbors that need a session on the underlay: those that [`UnderlayWant::of`] says to dial. `neighbors`

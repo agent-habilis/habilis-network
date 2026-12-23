@@ -3,6 +3,7 @@
 use super::plan;
 use super::plan::Plan;
 use super::underlay_web_rtc::UnderlayWebRtc;
+use crate::transport::admission::AdmissionGuard;
 use crate::transport::webrtc;
 
 use iroh::EndpointId;
@@ -43,7 +44,19 @@ fn neighbors_of(
     plan::undenied(neighbors, |member| state.webrtc_admission.is_denied(member))
 }
 
-/// One alive tick: offer a session to each neighbor that needs one, and drop the
+/// Note what an underlay offer that ended with `error` says about the peer. Whether the round keeps its slot for
+/// [`plan::REFUSAL_RETRY`]: a peer that turned us away once in a row is offered again soon. After each other error
+/// the peer waits or rests, because the end of the round rings the table.
+pub(super) fn note_error(guard: &AdmissionGuard, error: &EndpointError) -> bool {
+    match error {
+        EndpointError::CapRefused { .. } => guard.note_refused(),
+        EndpointError::NotANeighbor { .. } => return guard.note_not_a_neighbor(),
+        EndpointError::Internal(_) => guard.note_failed(),
+    }
+    false
+}
+
+/// One tick: offer a session to each neighbor that needs one and that a round can start with, and drop the
 /// sessions that no neighbor needs. A neighbor needs one when its application
 /// path is `WebRTC`; see the module note.
 pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
@@ -63,9 +76,10 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         state.pair_path_kind(member)
     });
     let held: Vec<_> = underlay.handle.live_peer_ids().collect();
+    let ready = plan::ready_underlays(&underlay.admission, &wanted);
     let Plan { dial, detach } = plan(
         underlay.endpoint.id(),
-        &wanted,
+        &ready,
         &kept,
         &held,
         underlay.admission.room(),
@@ -84,6 +98,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
     let linked = state.linked_endpoints.len();
     let members = neighbors.len();
     let wanted_count = wanted.len();
+    let ready_count = ready.len();
     let kept_count = kept.len();
     let held_count = held.len();
     let dial_count = dial.len();
@@ -95,6 +110,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         members,
         kinds = ?kinds,
         wanted = wanted_count,
+        ready = ready_count,
         kept = kept_count,
         held = held_count,
         dial = dial_count,
@@ -102,7 +118,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         "underlay tick"
     );
 
-    for peer in &wanted {
+    for peer in &ready {
         if !held.contains(peer) && !dial.contains(peer) {
             tracing::debug!(target: LOG_TARGET, %peer, "wanted, but the neighbor is the one that offers");
         }
@@ -148,16 +164,11 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
                     webrtc::nudge_acceptor::nudge_session(&endpoint, peer).await;
                 }
                 Err(error) => {
-                    if matches!(error, EndpointError::CapRefused { .. }) {
-                        guard.note_refused();
-                    }
                     tracing::debug!(target: LOG_TARGET, %peer, %error, "underlay webrtc offer failed");
                     // The guard of the round is held for the delay: its end rings the table, and
                     // the loop ticks and offers again (see `event_loop`). A second turn-away in
                     // a row is noted as a refusal: the peer waits, and the round ends at once.
-                    if matches!(error, EndpointError::NotANeighbor { .. })
-                        && guard.note_not_a_neighbor()
-                    {
+                    if note_error(&guard, &error) {
                         time::sleep(plan::REFUSAL_RETRY).await;
                     }
                 }

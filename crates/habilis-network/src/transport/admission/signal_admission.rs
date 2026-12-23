@@ -101,6 +101,8 @@ impl SignalAdmission {
                 relay_refused_sink: None,
                 path_sink: None,
                 local: None,
+                #[cfg(test)]
+                rounds_begun: 0,
             })),
             cap,
             // the flag is shared by the table and the gossip watch
@@ -263,6 +265,10 @@ impl SignalAdmission {
             inner.hub = Some(Arc::new(handle.clone()));
         }
         let epoch = inner.slot(peer).begin(side);
+        #[cfg(test)]
+        {
+            inner.rounds_begun += 1;
+        }
         drop(inner);
         Ok(AdmissionGuard {
             admission: self.clone(),
@@ -455,6 +461,12 @@ impl SignalAdmission {
     /// that no round was tried with for [`tuning::CAP_REFUSAL_COOLDOWN_MAX`] counts as untried.
     pub(crate) fn has_failed_round(&self, peer: &EndpointId) -> bool {
         self.lock().refused.has_failed(peer, Instant::now())
+    }
+
+    /// How many rounds the table admitted, offered and answered.
+    #[cfg(test)]
+    pub(crate) fn rounds_begun(&self) -> usize {
+        self.lock().rounds_begun
     }
 
     /// How many peers have an entry that says how their ended rounds went.

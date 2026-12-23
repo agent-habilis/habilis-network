@@ -43,9 +43,11 @@ mod tests {
 
     use crate::lookup::EndpointError;
     use crate::transport::webrtc;
+    use crate::util::tuning;
     use crate::{lookup, testing};
     use iroh::endpoint;
     use std::time::{Duration, Duration as std_Duration};
+    use std::{error, io};
     use tokio::{time, time as tokio_time};
     fn id(seed: u8) -> EndpointId {
         SecretKey::from_bytes(&[seed; 32]).public()
@@ -345,6 +347,118 @@ mod tests {
         );
     }
 
+    /// What each offer to the peer of a test ends with.
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Failed,
+        TurnedAway,
+        AtCap,
+    }
+
+    impl End {
+        fn error(self, remote: EndpointId) -> EndpointError {
+            let source: Box<dyn error::Error + Send + Sync> =
+                io::Error::other("the exchange ended").into();
+            match self {
+                Self::Failed => EndpointError::Internal(source),
+                Self::TurnedAway => EndpointError::NotANeighbor { remote, source },
+                Self::AtCap => EndpointError::CapRefused { remote, source },
+            }
+        }
+    }
+
+    /// How many offers a node makes in 10 minutes to a peer that ends each one after 10 ms with the next error of
+    /// `ends`, on a paused clock. The node ticks at each ring of its table, as the event loop does, and at the alive
+    /// tick.
+    async fn offers_in_10_minutes(ends: &[End]) -> usize {
+        let admission = SignalAdmission::new_route_table(8);
+        let remote = id(1);
+        let hub = lookup::build_webrtc_handle(id(2));
+        let freed = admission.slot_freed();
+        let end = time::Instant::now() + Duration::from_mins(10);
+        let mut offers = 0;
+        let mut row = ends.iter().cycle();
+        while time::Instant::now() < end {
+            let ready = plan::ready_underlays(&admission, &[remote]);
+            let peer = ready.first().copied();
+            let Some(round) = peer.and_then(|peer| admission.try_admit_offer(peer, &hub).ok())
+            else {
+                let _ = time::timeout(tuning::ALIVE_INTERVAL, freed.notified()).await;
+                continue;
+            };
+            let next = row.next().expect("a row with no end");
+            offers += 1;
+            time::sleep(Duration::from_millis(10)).await;
+            if tick::note_error(&round, &next.error(remote)) {
+                time::sleep(plan::REFUSAL_RETRY).await;
+            }
+        }
+        offers
+    }
+
+    /// **Whatever a peer answers, it gets few offers.** The end of a round rings the table, so each end that is no
+    /// session starts a rest or a wait, and a turn-away leaves the row of the failures as it is.
+    #[test]
+    fn a_peer_that_ends_each_offer_gets_few_of_them() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            for (ends, most) in [
+                (&[End::Failed][..], 50),
+                (&[End::Failed, End::TurnedAway], 90),
+            ] {
+                let offers = offers_in_10_minutes(ends).await;
+                assert!(
+                    (2..=most).contains(&offers),
+                    "{ends:?}: {offers} offers, and {most} at most"
+                );
+            }
+        });
+    }
+
+    /// **A peer that refuses for a reason that lasts waits.** The wait reads the real clock and is at least 30 s, so the
+    /// peer is not offered right after the refusal.
+    #[test]
+    fn a_peer_that_refuses_for_long_is_left_out_of_the_next_tick() {
+        let _logs = ::habilis_network_test_tracing::init();
+        let remote = id(1);
+        let hub = lookup::build_webrtc_handle(id(2));
+        for ends in [&[End::AtCap][..], &[End::TurnedAway, End::TurnedAway]] {
+            let admission = SignalAdmission::new_route_table(8);
+            for end in ends {
+                let ready = plan::ready_underlays(&admission, &[remote]);
+                assert_eq!(ready, [remote], "before the last answer of {ends:?}");
+                let round = admission.try_admit_offer(remote, &hub).expect("a round");
+                tick::note_error(&round, &end.error(remote));
+            }
+            assert_eq!(plan::ready_underlays(&admission, &[remote]), [], "{ends:?}");
+        }
+    }
+
+    /// **A member that no round can start with now takes no place of the room.** The lowest ids go first, so a low id
+    /// that rests or waits kept each other member out.
+    #[test]
+    fn a_member_that_rests_or_waits_leaves_its_place_to_the_others() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut ids: Vec<EndpointId> = (1..=4).map(id).collect();
+            ids.sort_unstable();
+            let (local, wanted) = (ids[0], &ids[1..]);
+            let admission = SignalAdmission::new_route_table(8);
+            admission.note_round_failed(wanted[0]);
+            admission.note_refused(wanted[1]);
+
+            let ready = plan::ready_underlays(&admission, wanted);
+            let planned = plan::plan(local, &ready, wanted, &[], 1);
+
+            assert_eq!(
+                planned.dial,
+                wanted[2..],
+                "the one that a round can start with"
+            );
+        });
+    }
+
     /// A session is named by the underlay id of its member, and the edge by the member id.
     #[test]
     fn a_member_whose_underlay_holds_a_session_is_listed_by_its_member_id() {
@@ -522,6 +636,89 @@ mod tests {
             }
             router.shutdown().await.expect("the router stops");
             client.close().await;
+        });
+    }
+}
+
+// 2 real nodes on a local relay, each with its event loop: the tick of the underlay, its table and its answerer.
+#[cfg(all(test, feature = "host", feature = "iroh-test-utils"))]
+mod node_tests {
+    use std::time::Duration;
+
+    use n0_future::time::{self, Instant};
+    use tokio::sync::mpsc;
+
+    use super::UnderlayWebRtc;
+    use crate::daemon::config::EventLoopConfig;
+    use crate::daemon::node::{Node, SignalHandling};
+    use crate::daemon::setup::{SetupParams, setup_mesh};
+    use crate::embed::SilentSink;
+    use crate::lookup::{Bind, TransportOpts, test_relay};
+    use crate::membership::{self, JoinOptions, MembershipApp};
+    use crate::protocol::meshes::{Lookup, Transport};
+
+    /// A node with no IP socket: its underlay reaches each member through a session only.
+    async fn set_up(options: JoinOptions) -> (EventLoopConfig, UnderlayWebRtc) {
+        let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+        let transports = TransportOpts::default().bind(Bind::Loopback).udp(false);
+        let params = SetupParams::new(author, SilentSink)
+            .max_connections(8)
+            .transports(transports);
+        let config = setup_mesh(kind, params).await.expect("a mesh sets up");
+        let leg = config.transports.underlay_webrtc.clone();
+        (config, leg.expect("the underlay has a WebRTC leg"))
+    }
+
+    fn spawn(config: EventLoopConfig) -> Node<MembershipApp> {
+        let (inbound, _) = mpsc::channel(1);
+        let app = MembershipApp::new(inbound);
+        Node::spawn(config, app, None, SignalHandling::Leave)
+    }
+
+    /// **A peer that refuses the underlay offers rests between them.** The answerer holds a round of the pair, so it
+    /// refuses each offer of the test.
+    #[test]
+    fn a_peer_that_refuses_each_underlay_offer_is_left_to_rest() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            // On a slow host the hop is on the relay for long enough to become stuck.
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network_iroh_multihop_transport::underlay",
+                "multihop underlay stays on the relay",
+            );
+            let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
+            let options: JoinOptions = JoinOptions::default()
+                .lookup(vec![Lookup::Relay])
+                .transport(vec![Transport::WebRtc, Transport::Multihop])
+                .relay_urls(vec![relay.to_string()]);
+            let (alice_config, alice_leg) = set_up(options).await;
+            let alice = spawn(alice_config);
+            let mesh = alice.mesh_id().to_string();
+            let (bob_config, bob_leg) = set_up(JoinOptions::default().mesh(Some(mesh))).await;
+            // The lower underlay id offers.
+            let (offerer, answerer) = if alice_leg.endpoint.id() < bob_leg.endpoint.id() {
+                (&alice_leg, &bob_leg)
+            } else {
+                (&bob_leg, &alice_leg)
+            };
+            let older_round = answerer
+                .admission
+                .try_admit(offerer.endpoint.id(), &answerer.handle);
+            let _held = older_round.expect("no round of the pair runs yet");
+            let bob = spawn(bob_config);
+
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while offerer.admission.rounds_begun() == 0 {
+                assert!(Instant::now() < deadline, "no underlay offer was made");
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            time::sleep(Duration::from_secs(5)).await;
+            let offers = offerer.admission.rounds_begun();
+            bob.leave().await.expect("the node leaves");
+            alice.leave().await.expect("the node leaves");
+            assert!(
+                offers <= 10,
+                "{offers} offers in 5 s, and each one was refused"
+            );
         });
     }
 }

@@ -27,6 +27,9 @@ pub(crate) enum LastRound {
     TurnedAway {
         /// When it was.
         at: Instant,
+        /// How long the rest of the failure before it was, if the round before it failed. The next failure is one
+        /// more in that row.
+        after: Option<Duration>,
     },
     /// The peer refused our offer for a reason that lasts, and our next one waits.
     Refused {
@@ -136,21 +139,30 @@ impl LastRound {
                     },
                 ) => Self::refused(last, RefusedFor::NotANeighbor, now),
                 Some(waiting @ Self::Refused { until, .. }) if now < until => waiting,
-                None | Some(Self::Failed { .. } | Self::Refused { .. }) => {
-                    Self::TurnedAway { at: now }
-                }
+                Some(Self::Failed { window, .. }) => Self::TurnedAway {
+                    at: now,
+                    after: Some(window),
+                },
+                None | Some(Self::Refused { .. }) => Self::TurnedAway {
+                    at: now,
+                    after: None,
+                },
             }),
-            RoundEvent::VectorSent => last.filter(|last| match last {
-                Self::TurnedAway { .. }
-                | Self::Refused {
+            RoundEvent::VectorSent => last.and_then(|last| match last {
+                Self::TurnedAway { at, after } => after.map(|window| Self::Failed {
+                    since: at,
+                    window,
+                    rest: Rest::Over,
+                }),
+                Self::Refused {
                     by: RefusedFor::NotANeighbor,
                     ..
-                } => false,
+                } => None,
                 Self::Failed { .. }
                 | Self::Refused {
                     by: RefusedFor::Cap,
                     ..
-                } => true,
+                } => Some(last),
             }),
             RoundEvent::RestEnded { since: ended } => last.map(|last| match last {
                 Self::Failed { since, window, .. } if since == ended => Self::Failed {
@@ -160,14 +172,22 @@ impl LastRound {
                 },
                 Self::Failed { .. } | Self::TurnedAway { .. } | Self::Refused { .. } => last,
             }),
-            RoundEvent::NetworkChanged => last.filter(|last| match last {
-                Self::Failed { .. } => false,
-                Self::TurnedAway { .. } | Self::Refused { .. } => true,
+            RoundEvent::NetworkChanged => last.and_then(|last| last.without_failures(|_| true)),
+            RoundEvent::PeerMoved => last.and_then(|last| {
+                last.without_failures(|window| window >= tuning::FAILED_ROUND_RETRY_MAX)
             }),
-            RoundEvent::PeerMoved => last.filter(|last| match last {
-                Self::Failed { window, .. } => *window < tuning::FAILED_ROUND_RETRY_MAX,
-                Self::TurnedAway { .. } | Self::Refused { .. } => true,
-            }),
+        }
+    }
+
+    /// This without its failures, if their last rest has a window that `ends` says to end.
+    fn without_failures(self, ends: impl Fn(Duration) -> bool) -> Option<Self> {
+        match self {
+            Self::Failed { window, .. } if ends(window) => None,
+            Self::TurnedAway {
+                at,
+                after: Some(window),
+            } if ends(window) => Some(Self::TurnedAway { at, after: None }),
+            Self::Failed { .. } | Self::TurnedAway { .. } | Self::Refused { .. } => Some(self),
         }
     }
 
@@ -175,10 +195,14 @@ impl LastRound {
     /// further one in a row rests twice as long, up to [`tuning::FAILED_ROUND_RETRY_MAX`].
     fn failed(last: Option<Self>, now: Instant) -> Self {
         let window = match last {
-            Some(Self::Failed { window, .. }) => {
-                Ladder::new(tuning::FAILED_ROUND_RETRY_MAX).doubled(window)
-            }
-            None | Some(Self::TurnedAway { .. } | Self::Refused { .. }) => {
+            Some(
+                Self::Failed { window, .. }
+                | Self::TurnedAway {
+                    after: Some(window),
+                    ..
+                },
+            ) => Ladder::new(tuning::FAILED_ROUND_RETRY_MAX).doubled(window),
+            None | Some(Self::TurnedAway { after: None, .. } | Self::Refused { .. }) => {
                 tuning::FAILED_ROUND_RETRY
             }
         };
@@ -227,7 +251,7 @@ impl LastRound {
     fn is_forgotten(&self, now: Instant) -> bool {
         let quiet_since = match self {
             Self::Failed { since, .. } => *since,
-            Self::TurnedAway { at } => *at,
+            Self::TurnedAway { at, .. } => *at,
             Self::Refused { until, .. } => *until,
         };
         Ladder::new(tuning::CAP_REFUSAL_COOLDOWN_MAX)
@@ -249,6 +273,10 @@ mod tests {
             window,
             rest,
         }
+    }
+
+    fn turned_away(at: Instant, after: Option<Duration>) -> LastRound {
+        LastRound::TurnedAway { at, after }
     }
 
     /// A state, and what each event makes of it: cap refusal, failure, turn-away, vector, its rest ended, the rest of
@@ -292,11 +320,15 @@ mod tests {
         let over = |window| Some(failed(since, window, Rest::Over));
         let fails = |window| Some(failed(now, window, Rest::Resting));
         let (rest_1, over_1, rest_max, over_max) = (rest(first), over(first), rest(max), over(max));
-        let turned = Some(LastRound::TurnedAway { at: since });
+        let turned = Some(turned_away(since, None));
+        let turned_after = |window| Some(turned_away(since, Some(window)));
+        let (turned_1, turned_max) = (turned_after(first), turned_after(max));
 
         let none = None;
         let (fail_1, fail_2, fail_max) = (fails(first), fails(first * 2), fails(max));
-        let away = Some(LastRound::TurnedAway { at: now });
+        let away = Some(turned_away(now, None));
+        let away_after = |window| Some(turned_away(now, Some(window)));
+        let (away_1, away_max) = (away_after(first), away_after(max));
         let window = tuning::CAP_REFUSAL_COOLDOWN;
         let until = now + window;
         let refused = |by| Some(LastRound::Refused { until, window, by });
@@ -310,31 +342,45 @@ mod tests {
             (
                 "resting",
                 rest_1,
-                [cap, rest_1, away, rest_1, over_1, rest_1, none, rest_1],
+                [cap, rest_1, away_1, rest_1, over_1, rest_1, none, rest_1],
             ),
             (
                 "rest over",
                 over_1,
-                [cap, fail_2, away, over_1, over_1, over_1, none, over_1],
+                [cap, fail_2, away_1, over_1, over_1, over_1, none, over_1],
             ),
             (
                 "longest rest",
                 rest_max,
                 [
-                    cap, rest_max, away, rest_max, over_max, rest_max, none, none,
+                    cap, rest_max, away_max, rest_max, over_max, rest_max, none, none,
                 ],
             ),
             (
                 "longest rest over",
                 over_max,
                 [
-                    cap, fail_max, away, over_max, over_max, over_max, none, none,
+                    cap, fail_max, away_max, over_max, over_max, over_max, none, none,
                 ],
             ),
             (
                 "turned away",
                 turned,
                 [cap, fail_1, away_2, none, turned, turned, turned, turned],
+            ),
+            (
+                "turned away after a failure",
+                turned_1,
+                [
+                    cap, fail_2, away_2, over_1, turned_1, turned_1, turned, turned_1,
+                ],
+            ),
+            (
+                "turned away after the longest rest",
+                turned_max,
+                [
+                    cap, fail_max, away_2, over_max, turned_max, turned_max, turned, turned,
+                ],
             ),
         ];
         assert_table(&table, since, now);
@@ -358,7 +404,7 @@ mod tests {
 
         let none = None;
         let fail_1 = Some(failed(now, tuning::FAILED_ROUND_RETRY, Rest::Resting));
-        let away = Some(LastRound::TurnedAway { at: now });
+        let away = Some(turned_away(now, None));
         let next = |by| refused(now + first * 2, first * 2, by);
         let (cap_2, away_2) = (next(cap), next(neighbor));
         let table = [
@@ -409,7 +455,8 @@ mod tests {
         let states = [
             failed(start, tuning::FAILED_ROUND_RETRY, Rest::Resting),
             failed(start, tuning::FAILED_ROUND_RETRY, Rest::Over),
-            LastRound::TurnedAway { at: start },
+            turned_away(start, None),
+            turned_away(start, Some(tuning::FAILED_ROUND_RETRY)),
             refused(RefusedFor::Cap),
             refused(RefusedFor::NotANeighbor),
         ];

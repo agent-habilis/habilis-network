@@ -47,6 +47,9 @@ pub(crate) struct Inner {
     /// The endpoint that this table serves, so that the pin of a peer reaches the path selector of
     /// that endpoint. Set once by the pool.
     pub(crate) local: Option<EndpointId>,
+    /// How many rounds the table admitted.
+    #[cfg(test)]
+    pub(crate) rounds_begun: usize,
 }
 
 impl fmt::Debug for Inner {

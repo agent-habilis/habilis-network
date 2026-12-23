@@ -1722,9 +1722,18 @@ impl EventLoopState {
     pub(crate) fn note_own_address(&self, current: &EndpointAddr) -> bool {
         let due = self.address_flood_due(current);
         if due {
-            self.webrtc_admission.note_network_changed();
+            self.note_network_changed();
         }
         due
+    }
+
+    /// The network of this node changed: no wait after a failed round holds, of a lane or of the underlay.
+    fn note_network_changed(&self) {
+        self.webrtc_admission.note_network_changed();
+        #[cfg(feature = "multihop")]
+        if let Some(underlay) = self.underlay_webrtc.as_ref() {
+            underlay.admission.note_network_changed();
+        }
     }
 
     /// Whether our `PeerInfo` is due for a refresh at `now`. It is due for a meshed node that has
@@ -2632,7 +2641,7 @@ impl EventLoopState {
         self.note_degraded();
         self.relink.clear();
         self.graft_backoff.clear();
-        self.webrtc_admission.note_network_changed();
+        self.note_network_changed();
         self.direct
             .retain(|_, verdict| *verdict == DirectState::RelayOnly);
     }
