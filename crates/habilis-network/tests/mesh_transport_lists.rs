@@ -195,6 +195,11 @@ impl Member {
 /// Stand up `alice` on `transport`, let her claim the beacon, join `bob`, and
 /// wait until each has the other on a direct `unicast` lane.
 async fn linked_pair(relay: &RelayUrl, transport: Vec<Transport>) -> (Member, Member) {
+    // The waits below read the log, so a line of an earlier pair would end them at once.
+    assert!(
+        !logs().contains("beacon role active"),
+        "the log still holds the beacon of an earlier pair"
+    );
     let mut alice = Member::create("alice", relay, transport).await;
     assert!(
         eventually(Duration::from_mins(1), || logs()
@@ -240,7 +245,7 @@ async fn linked_pair_ordered(
         }
         let _ = alice.membership.node.leave().await;
         let _ = bob.membership.node.leave().await;
-        habilis_network_test_tracing::captured_logs().clear();
+        habilis_network_test_tracing::clear_captured_logs();
     }
     panic!("no draw of ids gave bob the order (higher: {bob_is_higher}) in 20 tries");
 }
