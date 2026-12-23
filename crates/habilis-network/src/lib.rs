@@ -153,7 +153,8 @@ pub use util::version::VERSION;
 /// copy of the list — two constants that must agree, with nothing to make them.
 /// A share and the mesh derived from it should home on one relay, not two.
 pub use lookup::{
-    ClientIdentity, DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, set_client_identity,
+    ClientIdentity, DefaultRung, InvalidClientIdentity, RENDEZVOUS_RELAY_LADDER, RungPath,
+    set_client_identity,
 };
 
 // The `NodeApp` / `NodeDriver` seams are `#[async_trait]`, so any consumer

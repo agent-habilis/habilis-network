@@ -13,7 +13,8 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
-mod client_identity;
+#[cfg(test)]
+mod client_identity_tests;
 mod default_rung;
 mod return_watch;
 mod rung_decision;
@@ -31,18 +32,21 @@ use std::time::Duration;
 use futures_util::future as future_util;
 use futures_util::stream::FuturesUnordered;
 use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
-use iroh::endpoint::RelayStatus;
+use iroh::endpoint::{RelayStatus, presets};
 use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
-pub(crate) use client_identity::endpoint_builder;
-pub use client_identity::{ClientIdentity, set_client_identity};
 pub use default_rung::DefaultRung;
+pub use habilis_network_iroh_webrtc_transport::{
+    ClientIdentity, InvalidClientIdentity, set_client_identity,
+};
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
 pub use rung_path::RungPath;
 pub(crate) use rung_refresh::RungRefresh;
 pub(crate) use stoppable_task::StoppableTask;
+
+use habilis_network_iroh_webrtc_transport as webrtc_transport;
 
 use crate::protocol::meshes::RelayChoice;
 use crate::util::tuning::{
@@ -175,15 +179,18 @@ pub fn relay_ladder(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
 /// ladder is URLs only, on the wire and in the API, so a custom rung that the default ladder does
 /// not name takes the rule of its scheme. An `https://` rung asks for QUIC address discovery on
 /// the default port. An `http://` rung has no TLS, and QUIC needs TLS, so it asks for none.
+///
+/// Every relay config of the engine comes from here, so each rung of ours carries the identity of the
+/// process. The parsed ladder holds none, because the app can set it later.
 fn rung_config(url: &RelayUrl) -> RelayConfig {
     if let Some(config) = RENDEZVOUS_RELAY_LADDER_CONFIGS
         .iter()
         .find(|config| config.url == *url)
     {
-        return config.clone();
+        return webrtc_transport::with_client_identity(config.clone());
     }
     let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
-    config_with_qad(url.clone(), qad_port)
+    webrtc_transport::with_client_identity(config_with_qad(url.clone(), qad_port))
 }
 
 /// The relay config of `url`, with QUIC address discovery on `qad_port`, or none. The QUIC config
@@ -918,7 +925,7 @@ async fn relay_rung_reachable(
     if stop.as_ref().is_some_and(is_stopped) {
         return false;
     }
-    let Ok(endpoint) = endpoint_builder()
+    let Ok(endpoint) = Endpoint::builder(presets::Minimal)
         .relay_mode(probe_relay_mode(rung))
         .bind()
         .await
