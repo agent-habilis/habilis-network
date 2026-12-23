@@ -79,7 +79,7 @@ fn holds_of(
         (Hold::Pending, pending),
         (Hold::Cooldown, state.relink_on_cooldown(address.id, now)),
         (Hold::Blocked, state.graft_blocked(address.id, now)),
-        (Hold::NotDirect, direct != Some(&DirectState::Direct)),
+        (Hold::Unproven, transport::send::unproven(address.id, state)),
     ])
 }
 
@@ -152,8 +152,8 @@ pub(crate) fn isolated_tick(
     isolated_candidate(state, max_connections, rendezvous_id, now, pick)
 }
 
-/// The member that the starved `Join` of a node with no link goes to: a member that reads `Direct`
-/// and is not linked. The `Join` is paced by `STARVED`, so the relink cooldown of the member does
+/// The member that the starved `Join` of a node with no link goes to: a member that the payload
+/// can reach and that is not linked. The `Join` is paced by `STARVED`, so the relink cooldown of the member does
 /// not hold it.
 fn join_pick(
     state: &EventLoopState,
@@ -290,9 +290,9 @@ mod tests {
     use crate::protocol::identity::Identity;
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{endpoint_id, fresh_state, nick, test_key};
-    use crate::transport::MeshSender;
     use crate::transport::probe::candidacy::Pass;
     use crate::transport::probe::graft_request::{GraftRequest, GraftTarget, graft_request};
+    use crate::transport::{MeshSender, PayloadPath};
     use crate::util::clock::Instant;
     use crate::util::tuning::{GRAFT_REFUSED_AFTER, RELINK_COOLDOWN, STARVED};
 
@@ -616,7 +616,13 @@ mod tests {
             for pick in 0..3 {
                 for reclaim_phase in [0, 100, 200, 300] {
                     for &heal_phase in &heal_phases {
-                        let run = join_delay(reclaim_phase, heal_phase, relay_only, pick);
+                        let run = join_delay(
+                            PayloadPath::DirectOnly,
+                            reclaim_phase,
+                            heal_phase,
+                            relay_only,
+                            pick,
+                        );
                         let case = format!(
                             "{relay_only} relay-only, pick {pick}, reclaim phase {reclaim_phase} ms, heal phase {heal_phase} ms"
                         );
@@ -669,13 +675,43 @@ mod tests {
         }
     }
 
+    /// When the relay carries the payload, a member that no probe reached can take the `Join` too. The `Join`
+    /// goes out one reclaim tick after the refusal is due, however many of the 3 members read `RelayOnly`.
+    #[test]
+    fn the_join_of_a_node_on_the_relay_needs_no_direct_proof() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let tick = Duration::from_millis(RECLAIM_MILLIS);
+        for relay_only in 0..=3_usize {
+            let mut longest = Duration::ZERO;
+            for pick in 0..3 {
+                for heal_phase in (0..38).map(|step| step * RECLAIM_MILLIS) {
+                    let run =
+                        join_delay(PayloadPath::RelayAllowed, 0, heal_phase, relay_only, pick);
+                    longest = longest.max(run.delay.unwrap_or(Duration::MAX));
+                }
+            }
+            eprintln!("Join delay on the relay with {relay_only} relay-only of 3: max {longest:?}");
+            assert!(
+                longest <= GRAFT_REFUSED_AFTER + tick,
+                "the Join waits for the heal tick ({relay_only} relay-only): max {longest:?}"
+            );
+        }
+    }
+
     /// One run of 60 s of a node with 3 known members and no link, of which the last `relay_only`
     /// read `RelayOnly` and the others `Direct`. The reclaim tick picks with `pick`, and the
     /// reclaim tick and the heal tick run at the given phases, as the event loop runs them.
-    fn join_delay(reclaim_phase: u64, heal_phase: u64, relay_only: usize, pick: usize) -> JoinRun {
+    fn join_delay(
+        relay: PayloadPath,
+        reclaim_phase: u64,
+        heal_phase: u64,
+        relay_only: usize,
+        pick: usize,
+    ) -> JoinRun {
         const WINDOW: u64 = 60_000;
         let start = Instant::now();
         let mut state = fresh_state();
+        state.relay_transport = relay;
         let members = [(0, "one", 2), (1, "two", 3), (2, "three", 4)];
         for (index, name, seed) in members {
             state.names.insert(test_key(name), nick(name));
@@ -701,11 +737,11 @@ mod tests {
         let mut join_target: Option<EndpointId> = None;
         let mut asks_after_join = 0;
         // What `graft_one` does with a member: it starts the relink cooldown, and asks only a
-        // member that reads `Direct` (`ensure_direct`).
+        // member that reads `Direct`, or any member when the relay carries the payload (`ensure_direct`).
         let mut graft = |node: &mut EventLoopState, peer: EndpointId, now: Instant| {
             node.note_relink(peer, now);
             picks += 1;
-            if node.direct.get(&peer) != Some(&DirectState::Direct) {
+            if !relay.relay_allowed() && node.direct.get(&peer) != Some(&DirectState::Direct) {
                 return;
             }
             let target = GraftTarget {
@@ -739,9 +775,15 @@ mod tests {
             if millis >= heal_phase && (millis - heal_phase).is_multiple_of(15_000) {
                 state.note_link_count(MAX_CONNECTIONS, now);
                 state.settle_graft_backoff(now);
-                let candidates =
-                    retry_candidates_at(&state, rendezvous(), MAX_CONNECTIONS, false, now);
-                if let Some(address) = candidates.first() {
+                // The two branches of `retry_direct`.
+                let asked = if relay.relay_allowed() {
+                    next_fill(&state, MAX_CONNECTIONS, rendezvous(), now, pick)
+                } else {
+                    retry_candidates_at(&state, rendezvous(), MAX_CONNECTIONS, false, now)
+                        .into_iter()
+                        .next()
+                };
+                if let Some(address) = asked {
                     graft(&mut state, address.id, now);
                 }
             }

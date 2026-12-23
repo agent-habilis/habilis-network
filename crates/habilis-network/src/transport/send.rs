@@ -13,9 +13,9 @@ mod route;
 pub(crate) use deliver::resolve;
 pub(crate) use deliver::{ask_lane, can_unicast, lane_for, send_best_effort, send_dialing_back};
 pub use deliver::{deliver, deliver_in_background, deliver_to, deliver_to_in_background};
-pub(crate) use route::directed_endpoint;
 #[cfg(test)]
 use route::{Route, route};
+pub(crate) use route::{directed_endpoint, unproven};
 mod lane;
 pub use lane::Lane;
 pub(crate) use lane::LaneFacts;

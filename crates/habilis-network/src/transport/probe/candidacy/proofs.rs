@@ -10,7 +10,7 @@ fn any_holds() -> Holds {
         (Hold::Pending, kani::any()),
         (Hold::Cooldown, kani::any()),
         (Hold::Blocked, kani::any()),
-        (Hold::NotDirect, kani::any()),
+        (Hold::Unproven, kani::any()),
     ])
 }
 
