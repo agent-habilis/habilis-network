@@ -184,7 +184,7 @@ mod tests {
         let theirs = [
             "https://evil-agent-habilis.com/",
             "https://agent-habilis.com.evil.com/",
-            "https://relay.habilis.network/",
+            "https://relay.example.net/",
             "https://example.com/",
             "http://127.0.0.1:3340/",
             "http://nyc-relay1.agent-habilis.com/",
