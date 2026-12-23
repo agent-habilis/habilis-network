@@ -40,6 +40,7 @@ fn public_beacon_handles(
         webrtc: Some(webrtc.clone()),
         admission: Some(admission.clone()),
         role: beacon_role(configured),
+        mesh_relays: Some(configured.relay_lookup.clone()),
         ..TransportHandles::default()
     }
 }

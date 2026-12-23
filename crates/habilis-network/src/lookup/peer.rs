@@ -221,6 +221,7 @@ pub(crate) async fn build_peer_webrtc_with(
             admission: admission.cloned(),
             role: super::EndpointRole::Peer,
             options,
+            mesh_relays: None,
         },
     )
     .await?;
@@ -421,6 +422,7 @@ pub(crate) async fn build_peer_multihop_with(
             admission: admission.cloned(),
             role: super::EndpointRole::Peer,
             options,
+            mesh_relays: None,
         },
     )
     .await?;

@@ -5536,6 +5536,7 @@ mod tests {
                 admission: None,
                 role: lookup::EndpointRole::Peer,
                 options: lookup::TransportOpts::default(),
+                mesh_relays: None,
             },
             tuning::MAX_CONNECTIONS,
         )
@@ -5562,6 +5563,7 @@ mod tests {
                         admission: None,
                         role: lookup::EndpointRole::Peer,
                         options: lookup::TransportOpts::default(),
+                        mesh_relays: None,
                     },
                     tuning::MAX_CONNECTIONS,
                 )

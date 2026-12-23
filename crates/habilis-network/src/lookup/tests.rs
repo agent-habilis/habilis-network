@@ -753,6 +753,65 @@ fn the_application_endpoint_of_a_node_that_asks_for_a_loopback_bind_listens_on_t
     });
 }
 
+/// **An address of a member names only a relay of the mesh.** A node with no IP socket, as a browser
+/// is, reaches a member over a rung of a custom ladder. A relay that the ladder does not hold gets
+/// no request.
+#[test]
+#[cfg(all(feature = "host", feature = "iroh-test-utils"))]
+fn an_address_names_only_a_relay_of_the_mesh() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::{TransportHandles, build_endpoint, test_relay};
+
+        const ALPN: &[u8] = b"habilis-network/test-named-relay";
+        let (rung, _relay) = test_relay::spawn_plain().await.expect("a local relay");
+        let other = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a listener");
+        other.set_nonblocking(true).expect("a listener to poll");
+        let named = format!("http://{}/", other.local_addr().expect("its address"));
+        let named: iroh::RelayUrl = named.parse().expect("the URL of the listener");
+        let lookups = LookupOpts::new(RelayChoice::Custom(vec![rung.clone()]));
+        let options = TransportOpts {
+            udp: false,
+            ..TransportOpts::default()
+        };
+        let bind = async || {
+            let handles = TransportHandles {
+                options,
+                ..TransportHandles::default()
+            };
+            let endpoint = build_endpoint(&lookups, None, None, vec![ALPN.to_vec()], handles);
+            let endpoint = endpoint.await.expect("an endpoint");
+            endpoint.online().await;
+            endpoint
+        };
+        let (member, node) = (bind().await, bind().await);
+        let accepting = member.clone();
+        let accept = task::spawn(async move { accepting.accept().await?.await.ok() });
+
+        let address = iroh::EndpointAddr::new(member.id())
+            .with_relay_url(rung)
+            .with_relay_url(named);
+        let dial = node.connect(address, ALPN);
+        let dialed = time::timeout(std_Duration::from_secs(10), dial).await;
+        let refused = node.metrics().socket.remote_relays_refused.get();
+        // The dial of a relay starts with the connection, so a request is there by now.
+        time::sleep(std_Duration::from_secs(1)).await;
+        let request = other.accept();
+
+        node.close().await;
+        member.close().await;
+        accept.abort();
+        assert!(
+            matches!(dialed, Ok(Ok(_))),
+            "no connection over a rung of the ladder: {dialed:?}"
+        );
+        assert!(refused > 0, "no relay was refused");
+        assert!(
+            request.is_err(),
+            "a relay that is not in the ladder got a request"
+        );
+    });
+}
+
 /// **The endpoints that a node builds beside its own take its bind and no other option.** The
 /// rendezvous endpoint and the prober of a beacon have no transport choice of their own, so a node
 /// with `udp` off must not hand that choice to them.

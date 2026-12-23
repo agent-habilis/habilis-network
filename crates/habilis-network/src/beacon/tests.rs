@@ -2739,6 +2739,69 @@ fn a_joiner_whose_rung_is_not_the_home_of_the_beacon_still_dials_the_beacon() {
     });
 }
 
+/// **The endpoints of a beacon reach a member whose home is another rung.** Each of them homes on 1
+/// rung of the ladder, and the address of a member names the rung of the member.
+#[test]
+fn the_endpoints_of_a_beacon_reach_a_member_on_another_rung() {
+    use super::rendezvous_bind;
+    use crate::lookup::{TransportHandles, build_endpoint, test_relay};
+    use iroh::EndpointAddr;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        const ALPN: &[u8] = b"habilis-network/test-other-rung";
+        let (relay_a, _server_a) = test_relay::spawn_plain().await.expect("relay A");
+        let (relay_b, _server_b) = test_relay::spawn_plain().await.expect("relay B");
+        let options = TransportOpts {
+            udp: false,
+            ..TransportOpts::default()
+        };
+        let handles = TransportHandles {
+            options,
+            ..TransportHandles::default()
+        };
+        let home_on_b = LookupOpts::new(RelayChoice::Custom(vec![relay_b.clone()]));
+        let member = build_endpoint(&home_on_b, None, None, vec![ALPN.to_vec()], handles)
+            .await
+            .expect("bind the member");
+        member.online().await;
+        let accepting = member.clone();
+        let accept = n0future_task::spawn(async move {
+            while let Some(incoming) = accepting.accept().await {
+                if let Ok(connection) = incoming.await {
+                    connection.closed().await;
+                }
+            }
+        });
+        let mut params = public_params();
+        let ladder = vec![relay_a.clone(), relay_b.clone()];
+        params.lookups = LookupOpts::new(RelayChoice::Custom(ladder));
+        params.bootstrap_relay = Some(relay_a);
+        params.bind_options = options;
+
+        let node = SecretKey::generate().public();
+        let beacon = rendezvous_bind::build_public_rendezvous_endpoint(&params, node).await;
+        let (beacon, _lane) = beacon.expect("bind the beacon");
+        let of_holder = super::build_prober(&params, ProbePurpose::OfHolder).await;
+        let before_claim = super::build_prober(&params, ProbePurpose::BeforeClaim).await;
+        let address = EndpointAddr::new(member.id()).with_relay_url(relay_b);
+        for (name, endpoint) in [
+            ("the beacon", beacon),
+            ("the prober of a holder", of_holder.expect("bind")),
+            ("the prober before a claim", before_claim.expect("bind")),
+        ] {
+            let dial = endpoint.connect(address.clone(), ALPN);
+            let dialed = n0future_time::timeout(std_Duration::from_secs(10), dial).await;
+            endpoint.close().await;
+            assert!(
+                matches!(dialed, Ok(Ok(_))),
+                "{name} does not reach a member on another rung: {dialed:?}"
+            );
+        }
+        member.close().await;
+        accept.abort();
+    });
+}
+
 /// **A rival probe from another rung finds the beacon, so the two beacons yield.**
 ///
 /// The probe dials the same address as the registration. With one rung, a member whose walk read

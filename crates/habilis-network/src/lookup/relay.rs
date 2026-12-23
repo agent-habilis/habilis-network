@@ -74,6 +74,11 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// `defaults::prod` off these hosts. `pinned_ladder_matches_iroh_prod` is
 /// the tripwire: it fails on such a move so we review the n0 rungs before
 /// the bump ships.
+///
+/// A member leaves out a relay that is not on its own ladder, so an older
+/// release does not reach a member that homes on a rung it does not know. Add
+/// a new rung at the end of the ladder first, and move it up in a later
+/// release.
 pub const RENDEZVOUS_RELAY_LADDER: &[DefaultRung] = &[
     // No trailing-dot FQDN on any rung. Safari rejects the certificate of a
     // dotted host, so a browser member could reach none of them. Our tunnel
@@ -1201,7 +1206,9 @@ mod tests {
             .collect();
         assert_eq!(
             actual, expected,
-            "each default rung, in order, with its QUIC address discovery port"
+            "each default rung, in order, with its QUIC address discovery port. An older release \
+             leaves out a rung that it does not know: add a new rung at the end of the ladder \
+             first, and move it up in a later release"
         );
     }
 

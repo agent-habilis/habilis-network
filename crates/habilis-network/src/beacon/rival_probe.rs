@@ -14,7 +14,7 @@ use crate::lookup::{
     EndpointError, EndpointRole, ProbeAnswer, TransportHandles, TransportOpts, await_close,
     build_endpoint, probe_answer,
 };
-use crate::protocol::meshes::LookupOpts;
+use crate::protocol::meshes::{LookupOpts, RelayChoice};
 use crate::util::clock::Instant;
 use crate::util::tuning::{DHT_HOLDER_PROBE, HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
 
@@ -447,6 +447,7 @@ struct ProberSpec {
     lookups: LookupOpts,
     options: TransportOpts,
     role: EndpointRole,
+    mesh_relays: RelayChoice,
 }
 
 impl ProberSpec {
@@ -462,6 +463,7 @@ impl ProberSpec {
             lookups: beacon_lookups(params),
             options,
             role: prober_role(purpose),
+            mesh_relays: params.lookups.relay_lookup.clone(),
         }
     }
 
@@ -469,6 +471,7 @@ impl ProberSpec {
         let handles = TransportHandles {
             options: self.options,
             role: self.role,
+            mesh_relays: Some(self.mesh_relays.clone()),
             ..TransportHandles::default()
         };
         build_endpoint(&self.lookups, None, None, Vec::new(), handles).await

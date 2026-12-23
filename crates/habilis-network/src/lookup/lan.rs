@@ -126,6 +126,10 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         homing = followed;
         Endpoint::builder(presets::Minimal).relay_mode(mode)
     };
+    // The mesh id sets the ladder, so the address of a member names no other relay.
+    let mesh_relays = transports.mesh_relays.as_ref();
+    let mesh_relays = mesh_relays.unwrap_or(&lookups.relay_lookup);
+    builder = builder.remote_relays(super::relay::relay_ladder(mesh_relays));
 
     #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
     let underlay_id = secret_key.as_ref().map(SecretKey::public);
