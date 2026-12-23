@@ -57,32 +57,22 @@ fn leaf_map(reader: &mut impl io::Read) -> Result<ChunkMap, ChunkError> {
     Ok(builder.finish())
 }
 
-/// What a write to a file changes in its stat: its size and modification time, and on unix its
-/// change time, which a writer that restores the modification time still moves.
+/// What a write to a file changes in its stat: its size and its modification time.
+///
+/// Not the change time: a rename over the path during the read unlinks the file that is read,
+/// which moves its change time though its bytes stay the same.
 #[derive(Debug, PartialEq, Eq)]
 struct Version {
     len: u64,
     modified: Option<time::SystemTime>,
-    #[cfg(unix)]
-    changed: (i64, i64),
 }
 
 impl Version {
     fn of(meta: &fs::Metadata) -> Self {
-        let modified = meta.modified().ok();
         Self {
             len: meta.len(),
-            modified,
-            #[cfg(unix)]
-            changed: Self::changed(meta),
+            modified: meta.modified().ok(),
         }
-    }
-
-    /// The change time of the file, in seconds and nanoseconds.
-    #[cfg(unix)]
-    fn changed(meta: &fs::Metadata) -> (i64, i64) {
-        use std::os::unix::fs::MetadataExt as _;
-        (meta.ctime(), meta.ctime_nsec())
     }
 }
 
@@ -571,6 +561,58 @@ mod tests {
             self.given += read;
             Ok(read)
         }
+    }
+
+    /// A file that a writer replaces by a rename over its path, once its first chunk was read.
+    struct RenamedOverMidRead {
+        file: fs::File,
+        path: PathBuf,
+        given: usize,
+        replacement: Option<Vec<u8>>,
+    }
+
+    impl io::Read for RenamedOverMidRead {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.given >= CHUNK_BYTES_USIZE
+                && let Some(bytes) = self.replacement.take()
+            {
+                let staged = self.path.with_extension("staged");
+                fs::write(&staged, &bytes)?;
+                fs::rename(&staged, &self.path)?;
+            }
+            let read = self.file.read(buffer)?;
+            self.given += read;
+            Ok(read)
+        }
+    }
+
+    /// A rename over the path during the read is not a change of the file that is read: the open
+    /// handle keeps the old file, which is read whole, so its row is kept.
+    #[test]
+    fn a_rename_over_the_path_during_the_read_keeps_the_row_of_the_old_file() {
+        let folder =
+            env::temp_dir().join(format!("habilis-network-chunks-renamed-{}", process::id()));
+        fs::create_dir_all(&folder).expect("a temp folder");
+        let path = folder.join("renamed.bin");
+        let first = vec![1u8; CHUNK_BYTES_USIZE * 2];
+        fs::write(&path, &first).expect("write the first version");
+        let mut reader = RenamedOverMidRead {
+            file: fs::File::open(&path).expect("open the file"),
+            path: path.clone(),
+            given: 0,
+            replacement: Some(vec![2u8; CHUNK_BYTES_USIZE * 2]),
+        };
+
+        let map =
+            super::leaf_map_of_one_version(&mut reader, |reader| reader.file.metadata(), &path);
+        let _ = fs::remove_dir_all(&folder);
+
+        let leaves = map.expect("the row of the old file").leaves().to_vec();
+        assert_eq!(
+            leaves,
+            vec![chunk_hash(&first[..CHUNK_BYTES_USIZE]); 2],
+            "both chunks are of the old file"
+        );
     }
 
     /// A rewrite of the same size during the read is refused: the row would mix the two versions,
