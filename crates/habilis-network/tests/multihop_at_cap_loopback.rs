@@ -55,7 +55,7 @@ use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::topology::{PathLabel, TopologySnapshot};
 use habilis_network::util::js_number::JsUint;
-use habilis_network::util::tuning::{self, MIN_MAX_CONNECTIONS, ROUTER_SHUTDOWN_LOADED, Tuning};
+use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
 use habilis_network_iroh_multihop_transport::MultihopCounters;
 use habilis_network_iroh_webrtc_transport::Rung;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -887,22 +887,6 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
     Ok(())
 }
 
-/// The closes that ended past the 8 s production bound, from the lifecycle INFO line of
-/// `OwnedEndpoints::close`: printed at the end of the test, so a close that has slowed from 8 s to
-/// 60 s shows in the output of a failing run or of a run with `--nocapture`, even though the longer
-/// bound of the test lets it pass.
-fn report_slow_closes() {
-    let logs = habilis_network_test_tracing::captured_logs();
-    let slow: Vec<&str> = logs
-        .lines()
-        .filter(|line| line.contains("past the production bound"))
-        .collect();
-    println!("closes past the production bound: {}", slow.len());
-    for line in slow {
-        println!("{line}");
-    }
-}
-
 /// **A first hop is right when it leads to the far member, over 1 member or over 2.**
 ///
 /// Here alice > erin > judy > ivan costs the same as alice > carol > ivan, and the router takes the
@@ -929,20 +913,14 @@ fn a_first_hop_can_be_two_links_from_the_far_member() {
 
 #[test]
 fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobody() {
-    let guard = habilis_network_test_tracing::init_capturing(
-        "habilis_network::transport=info,habilis_network::lifecycle=info",
-    );
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network::transport=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        // The ten members of a try leave together, and on a loaded host the close of an endpoint
-        // outlasts the 8 s of a leave (6 of 48 runs, 12 at once): see `ROUTER_SHUTDOWN_LOADED`.
-        tuning::init(Tuning::default().router_shutdown(ROUTER_SHUTDOWN_LOADED));
         let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
         let mut voids: Vec<String> = Vec::new();
         for attempt in 1..=TRIES {
             match run_try(&relay).await {
                 Ok(()) => {
                     println!("TRIES this run needed: {attempt}");
-                    report_slow_closes();
                     return;
                 }
                 Err(views) => {
@@ -951,7 +929,6 @@ fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobod
                 }
             }
         }
-        report_slow_closes();
         panic!("premise void in {TRIES} tries: {voids:?}");
     });
 }

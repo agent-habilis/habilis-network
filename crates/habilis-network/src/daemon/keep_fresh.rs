@@ -1189,9 +1189,9 @@ mod tests {
         let mut fresh = KeepFresh::new(Some(lock), None, None, None);
         let (release_tx, holder) = hold_locks_folder_in_a_thread(&path);
         let other_steps = tuning::LEFT_PROPAGATION
-            .saturating_add(tuning::router_shutdown())
+            .saturating_add(tuning::ROUTER_SHUTDOWN)
             .saturating_add(tuning::RENDEZVOUS_CLOSE.saturating_mul(3));
-        let left_to_the_end = tuning::node_leave().saturating_sub(other_steps);
+        let left_to_the_end = tuning::NODE_LEAVE.saturating_sub(other_steps);
 
         let waited: Duration = on_runtime(true, async {
             let started = time::Instant::now();
