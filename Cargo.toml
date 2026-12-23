@@ -25,7 +25,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.9.4"
+version = "0.9.5"
 
 # Deps shared by the crates here, pinned once so versions stay in lockstep.
 #
@@ -144,6 +144,8 @@ iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/ir
 # Named directly by both custom transports: `RecvMeta` appears in the
 # `CustomEndpoint::poll_recv` signature. This is the quinn fork iroh runs on,
 # and it resolves to the same crates.io release iroh itself depends on.
+# 1.4.1 is the first release whose receive loop on macOS ends after a datagram
+# that is larger than the buffer; later releases keep that fix.
 noq-udp = "=1.7.0"
 # The portable clock. Off wasm32 this is `pub use std::time::*` and pulls in
 # nothing, so on a host these *are* the std types; only a browser gets the

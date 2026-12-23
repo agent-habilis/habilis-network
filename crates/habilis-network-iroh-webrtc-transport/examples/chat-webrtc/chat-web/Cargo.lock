@@ -930,14 +930,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "futures",
