@@ -216,6 +216,7 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
     prune_per_key_state(state);
     prune_dial_hints(state);
     prune_known_endpoints(state);
+    prune_ended_rounds(state);
     #[cfg(feature = "multihop")]
     state.parked_link_states.expire(now);
 }
@@ -242,6 +243,15 @@ fn prune_known_endpoints(state: &mut EventLoopState) {
     for endpoint in gone {
         state.known_endpoints.remove(&endpoint);
     }
+}
+
+/// What the `WebRTC` rounds with a member left goes with the member. The rendezvous is no member, and its rounds count.
+fn prune_ended_rounds(state: &EventLoopState) {
+    let addresses = state.member_addresses().into_iter();
+    let members: HashSet<EndpointId> = addresses.map(|address| address.id).collect();
+    state.webrtc_admission.retain_rounds(|endpoint| {
+        members.contains(endpoint) || state.rendezvous_id == Some(*endpoint)
+    });
 }
 
 /// The per-key state follows the roster: a key that is neither a peer nor quiet drops it.

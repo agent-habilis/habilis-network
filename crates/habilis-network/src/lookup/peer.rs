@@ -401,6 +401,7 @@ pub(crate) async fn build_peer_multihop_with(
             endpoint: underlay.clone(),
             book,
             allowed,
+            named: underlay_webrtc::NamedUnderlays::default(),
         });
     }
     let handle = habilis_network_iroh_multihop_transport::MultihopHandle::with_protocols(

@@ -1101,6 +1101,30 @@ mod tests {
         );
     }
 
+    /// **What the rounds said does not count for ever.** A node that holds all its links offers to nobody, so the row
+    /// of refusals of a peer can be hours old when the node offers to it again. The next refusal is the first one.
+    #[test]
+    fn a_refusal_after_a_long_quiet_time_waits_from_the_first_step() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut backoff = RefusalBackoff::default();
+        let bob = peer(1);
+        let first = tuning::CAP_REFUSAL_COOLDOWN;
+        let mut now = Instant::now();
+        for _ in 0..8 {
+            backoff.note(bob, now);
+            now += tuning::CAP_REFUSAL_COOLDOWN_MAX;
+        }
+        now += Duration::from_hours(1);
+
+        backoff.note(bob, now);
+
+        assert!(backoff.on_cooldown(&bob, now), "the refusal makes us wait");
+        assert!(
+            !backoff.on_cooldown(&bob, now + first),
+            "the first refusal after 1 h waits as long as the ones of before"
+        );
+    }
+
     /// The end of a round that holds its slot counts: the guard is the way of the 3 notes to the table.
     #[test]
     fn a_round_that_holds_its_slot_says_how_it_ended() {

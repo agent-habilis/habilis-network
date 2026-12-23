@@ -1,8 +1,9 @@
 //! The plan of which underlay a peer is reached over, and the denials that shape it.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use crate::transport::probe::PathKind;
+use crate::transport::probe::{self, PathKind};
 use crate::transport::{SignalAdmission, UdpTransport};
 
 use iroh::EndpointId;
@@ -64,9 +65,9 @@ impl UnderlayWant {
 }
 
 /// Decide the sessions of the underlay. `room` is how many new offers the table of sessions admits
-/// now (see `SignalAdmission::room`): the lowest ids that are wanted go first, and the others wait for
+/// now (see `SignalAdmission::room`): the first ones that are wanted go now, and the others wait for
 /// a later tick. `wanted` are the underlay ids of the
-/// neighbors that need a session (see [`wanted_underlays`]), and `kept` those whose session
+/// neighbors that need a session, in the order of [`ready_underlays`], and `kept` those whose session
 /// stays, that is every neighbor that is not on IP; `held` are the ids with a live
 /// session, and `local` is our own underlay id. The lower id dials, so exactly one
 /// offer crosses per pair. A session goes only when its neighbor is no longer one
@@ -80,29 +81,34 @@ pub(crate) fn plan<Peer: Ord + Copy>(
     held: &[Peer],
     room: usize,
 ) -> Plan<Peer> {
+    // A neighbor listed twice does not take two places of the room.
+    let mut seen = BTreeSet::new();
     let fresh = wanted.iter().copied();
-    let mut dial: Vec<Peer> = fresh
-        .filter(|peer| local < *peer && !held.contains(peer))
-        .collect();
-    // Sorted, so that a cap that bites picks the same peers on each run, and without a repeat, so that a
-    // neighbor listed twice does not take two places of the room.
-    dial.sort_unstable();
-    dial.dedup();
-    dial.truncate(room);
+    let ours = fresh.filter(|peer| local < *peer && !held.contains(peer) && seen.insert(*peer));
+    let dial: Vec<Peer> = ours.take(room).collect();
     let unkept = held.iter().copied();
     let detach: Vec<Peer> = unkept.filter(|peer| !kept.contains(peer)).collect();
     Plan { dial, detach }
 }
 
-/// The members of `wanted` that a round can start with now. A member whose last round failed rests first, and the end
-/// of its rest makes the next tick. A member that is left out takes no place of the room.
+/// The members of `wanted` that a round can start with now, in the order to offer. A member whose last round failed
+/// rests first, and the end of its rest makes the next tick. The order is the one of the lanes, see
+/// [`plan_lane_offers`](probe::plan_lane_offers): the member whose last round ended first goes first.
 pub(super) fn ready_underlays(
     admission: &SignalAdmission,
     wanted: &[EndpointId],
 ) -> Vec<EndpointId> {
     let each = wanted.iter().copied();
-    each.filter(|peer| admission.can_offer(*peer) && !admission.is_resting(peer))
-        .collect()
+    let ready: Vec<EndpointId> = each
+        .filter(|peer| admission.can_offer(*peer) && !admission.is_resting(peer))
+        .collect();
+    probe::order_offers(
+        ready,
+        |peer| admission.last_round_end(peer),
+        |peer| *peer,
+        usize::MAX,
+        probe::lane_pick(),
+    )
 }
 
 /// The neighbors that need a session on the underlay: those that [`UnderlayWant::of`] says to dial. `neighbors`

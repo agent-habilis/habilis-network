@@ -15,6 +15,8 @@
 
 mod allowed;
 pub(crate) use allowed::Allowed;
+mod named_underlays;
+pub(crate) use named_underlays::NamedUnderlays;
 mod plan;
 pub(crate) use plan::plan;
 mod tick;
@@ -35,7 +37,7 @@ mod tests {
     use iroh::{Endpoint, EndpointAddr, RelayMode};
 
     use super::plan::{self, Plan};
-    use super::{Allowed, UnderlaySignalGate, tick};
+    use super::{Allowed, NamedUnderlays, UnderlaySignalGate, UnderlayWebRtc, tick};
     use crate::transport::probe::PathKind;
     use crate::transport::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, SignalAdmission, WebRtcSignalAcceptor,
@@ -45,7 +47,9 @@ mod tests {
     use crate::transport::webrtc;
     use crate::util::tuning;
     use crate::{lookup, testing};
+    use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint;
+    use std::collections::{BTreeSet, HashSet};
     use std::time::{Duration, Duration as std_Duration};
     use std::{error, io};
     use tokio::{time, time as tokio_time};
@@ -435,8 +439,8 @@ mod tests {
         }
     }
 
-    /// **A member that no round can start with now takes no place of the room.** The lowest ids go first, so a low id
-    /// that rests or waits kept each other member out.
+    /// **A member that no round can start with now takes no place of the room.** The room goes to the members
+    /// that a round can start with.
     #[test]
     fn a_member_that_rests_or_waits_leaves_its_place_to_the_others() {
         // The end of a rest is a task of the runtime.
@@ -457,6 +461,134 @@ mod tests {
                 "the one that a round can start with"
             );
         });
+    }
+
+    /// **Each member gets 1 round in each turn.** The order is the end of the last round, and not the id.
+    #[test]
+    fn a_member_waits_for_1_turn_of_the_others_at_most() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let mut ids: Vec<EndpointId> = (1..=10).map(id).collect();
+            ids.sort_unstable();
+            let (local, wanted) = (ids[0], &ids[1..]);
+            let admission = SignalAdmission::new_route_table(8);
+            let mut offered = Vec::new();
+            while offered.len() < wanted.len() * 4 {
+                let ready = plan::ready_underlays(&admission, wanted);
+                let planned = plan::plan(local, &ready, wanted, &[], 4);
+                for member in planned.dial {
+                    admission.note_round_failed(member);
+                    offered.push(member);
+                }
+                time::sleep(tuning::FAILED_ROUND_RETRY_MAX * 2).await;
+            }
+            for (number, turn) in offered.chunks_exact(wanted.len()).enumerate() {
+                let served: BTreeSet<&EndpointId> = turn.iter().collect();
+                assert_eq!(
+                    served.len(),
+                    wanted.len(),
+                    "members with a round in turn {number}"
+                );
+            }
+        });
+    }
+
+    async fn multihop_handle(config: HandleConfig) -> MultihopHandle {
+        let secret = SecretKey::generate();
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(underlay_secret(&secret))
+            .relay_mode(RelayMode::Disabled);
+        let underlay = builder.bind().await.expect("bind an underlay");
+        MultihopHandle::new(&secret, underlay, config).expect("a handle")
+    }
+
+    /// **The rounds with a member live as long as the member, and not as long as its link vector.** A vector that
+    /// expires ends neither the place of its member in the order nor its wait.
+    #[test]
+    fn a_member_with_no_link_vector_for_a_time_keeps_its_rounds() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let max_age = Duration::from_millis(400);
+            let ours = multihop_handle(HandleConfig::default().vector_max_age(max_age)).await;
+            let alice = multihop_handle(HandleConfig::default()).await;
+            let bob = multihop_handle(HandleConfig::default()).await;
+            let endpoint = loopback_endpoint().await;
+            let leg = UnderlayWebRtc {
+                handle: lookup::build_webrtc_handle(endpoint.id()),
+                admission: SignalAdmission::new_route_table(8),
+                book: lookup::address_book(&endpoint),
+                endpoint,
+                allowed: Allowed::default(),
+                named: NamedUnderlays::default(),
+            };
+            let mut state = testing::fresh_state();
+            for (name, member) in [("alice", &alice), ("bob", &bob)] {
+                let key = testing::test_key(name);
+                state.names.insert(key, testing::nick(name));
+                state.peers.insert(key);
+                let address = EndpointAddr::new(member.app_id().get());
+                state.bind_peer_endpoint(key, testing::nick(name), address);
+            }
+            state.multihop = Some(ours.clone());
+            state.underlay_webrtc = Some(leg.clone());
+            let underlays = [&alice, &bob].map(|member| member.underlay_addr().id);
+            let vectors_arrive = || {
+                for member in [&alice, &bob] {
+                    let vector = member.link_vector(vec![(ours.app_id(), 1)]);
+                    assert!(ours.feed_topology(vector), "the vector is new to us");
+                }
+                tick::tick_now(&state);
+            };
+            let rounds = || {
+                let table = &leg.admission;
+                underlays.map(|peer| (table.last_round_end(&peer), table.has_failed_round(&peer)))
+            };
+            vectors_arrive();
+            for peer in underlays {
+                leg.admission.note_round_failed(peer);
+            }
+            let before = rounds();
+            assert!(before[0].0.is_some() && before[0] < before[1], "{before:?}");
+
+            time::sleep(max_age * 2).await;
+            assert_eq!(ours.expire_stale(), 2, "the vectors expire");
+            tick::tick_now(&state);
+            let allowed = underlays.map(|peer| leg.allowed.contains(&peer));
+            assert_eq!(allowed, [false, false], "no vector names them now");
+            vectors_arrive();
+
+            assert_eq!(
+                rounds(),
+                before,
+                "alice and bob, in the order of their turns"
+            );
+            for handle in [ours, alice, bob] {
+                handle.close().await;
+            }
+            leg.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn an_underlay_goes_when_its_member_goes_or_names_another_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let named = NamedUnderlays::default();
+        let (alice, bob) = (id(61), id(62));
+        let both: HashSet<EndpointId> = [alice, bob].into_iter().collect();
+        let first = [(alice, relay_only(id(71))), (bob, relay_only(id(72)))];
+        named.refresh(&first, &both);
+
+        let renamed = named.refresh(&[(alice, relay_only(id(73)))], &both);
+        let left = named.refresh(&[], &[bob].into_iter().collect());
+
+        let ids = |seeds: &[u8]| seeds.iter().map(|seed| id(*seed)).collect();
+        assert_eq!(
+            renamed,
+            ids(&[73, 72]),
+            "the new id of alice, and no old one"
+        );
+        assert_eq!(left, ids(&[72]), "bob stays, and alice left");
     }
 
     /// A session is named by the underlay id of its member, and the edge by the member id.
@@ -656,6 +788,7 @@ mod node_tests {
     use crate::lookup::{Bind, TransportOpts, test_relay};
     use crate::membership::{self, JoinOptions, MembershipApp};
     use crate::protocol::meshes::{Lookup, Transport};
+    use crate::util::tuning;
 
     /// A node with no IP socket: its underlay reaches each member through a session only.
     async fn set_up(options: JoinOptions) -> (EventLoopConfig, UnderlayWebRtc) {
@@ -713,12 +846,25 @@ mod node_tests {
             }
             time::sleep(Duration::from_secs(5)).await;
             let offers = offerer.admission.rounds_begun();
-            bob.leave().await.expect("the node leaves");
-            alice.leave().await.expect("the node leaves");
+            let (leaves_first, stays) = if offerer.endpoint.id() == alice_leg.endpoint.id() {
+                (bob, alice)
+            } else {
+                (alice, bob)
+            };
+            leaves_first.leave().await.expect("the node leaves");
+            let left = Instant::now();
+            while offerer.admission.remembered_rounds() > 0
+                && left.elapsed() < tuning::ALIVE_INTERVAL * 2
+            {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            let remembered = offerer.admission.remembered_rounds();
+            stays.leave().await.expect("the node leaves");
             assert!(
                 offers <= 10,
                 "{offers} offers in 5 s, and each one was refused"
             );
+            assert_eq!(remembered, 0, "entries of the member that left");
         });
     }
 }

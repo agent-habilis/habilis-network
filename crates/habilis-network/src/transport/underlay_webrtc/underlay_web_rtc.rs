@@ -1,6 +1,7 @@
 //! The `WebRTC` underlay of a multihop node.
 
 use super::allowed::Allowed;
+use super::named_underlays::NamedUnderlays;
 use crate::transport::SignalAdmission;
 use iroh::Endpoint;
 
@@ -15,4 +16,5 @@ pub(crate) struct UnderlayWebRtc {
     /// The address book of `endpoint`: the sessions of the underlay are named in it.
     pub(crate) book: memory::MemoryLookup,
     pub(crate) allowed: Allowed,
+    pub(crate) named: NamedUnderlays,
 }

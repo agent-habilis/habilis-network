@@ -391,7 +391,7 @@ impl SignalAdmission {
     /// its wait starts over.
     pub(crate) fn note_success(&self, peer: EndpointId) {
         let mut inner = self.lock();
-        inner.refused.forget(&peer);
+        inner.refused.note_session(peer, Instant::now());
         let evictions = inner.ceiling.register_session(peer, Instant::now());
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);
@@ -461,6 +461,18 @@ impl SignalAdmission {
     /// that no round was tried with for [`tuning::CAP_REFUSAL_COOLDOWN_MAX`] counts as untried.
     pub(crate) fn has_failed_round(&self, peer: &EndpointId) -> bool {
         self.lock().refused.has_failed(peer, Instant::now())
+    }
+
+    /// When the last round with `peer` ended, whatever its end: the order of the offers. `None` for a peer that no
+    /// round was tried with, and it comes first.
+    pub(crate) fn last_round_end(&self, peer: &EndpointId) -> Option<Instant> {
+        self.lock().refused.last_end(peer)
+    }
+
+    /// Drop what the ended rounds left of each peer that `is_member` does not name. The release of an endpoint drops
+    /// it too (see [`Self::forget_refusal`]), but a round that runs then notes its end after the release.
+    pub(crate) fn retain_rounds(&self, is_member: impl Fn(&EndpointId) -> bool) {
+        self.lock().refused.retain(is_member);
     }
 
     /// How many rounds the table admitted, offered and answered.

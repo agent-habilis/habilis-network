@@ -10,7 +10,8 @@ use crate::util::tuning;
 /// since the last time that it started over.
 ///
 /// [`next`](Self::next) is the one place that changes it. A peer starts over when it has a session, when another
-/// node holds its identity, or when its endpoint is released: then the value goes, whatever it is.
+/// node holds its identity, or when its endpoint is released: then the value goes, whatever it is. When the last round
+/// ended is another fact, and it is not here: it stays for as long as the peer is a member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LastRound {
     /// The round failed for no reason that lasts: ICE, signaling, or timeout.

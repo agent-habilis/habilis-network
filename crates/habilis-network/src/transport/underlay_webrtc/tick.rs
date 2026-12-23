@@ -1,5 +1,7 @@
 //! The tick of the `WebRTC` underlay: one pass that dials, keeps and reports underlays.
 
+use std::collections::HashSet;
+
 use super::plan;
 use super::plan::Plan;
 use super::underlay_web_rtc::UnderlayWebRtc;
@@ -64,9 +66,14 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         return;
     };
     let neighbors = neighbors_of(state, multihop);
+    let reachable = neighbors.iter().map(|(_, address)| address.id);
+    underlay.allowed.replace(reachable.collect());
+    let roster = state.member_addresses().into_iter();
+    let member_ids: HashSet<EndpointId> = roster.map(|address| address.id).collect();
+    let named = underlay.named.refresh(&neighbors, &member_ids);
     underlay
-        .allowed
-        .replace(neighbors.iter().map(|(_, address)| address.id).collect());
+        .admission
+        .retain_rounds(|peer| named.contains(peer));
 
     let wanted_addrs = plan::wanted_underlays(&neighbors, state.local_udp_transport, |member| {
         state.pair_path_kind(member)

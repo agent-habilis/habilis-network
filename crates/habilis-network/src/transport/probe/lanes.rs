@@ -13,10 +13,11 @@ use crate::transport::{SignalAdmission, webrtc};
 /// The members of `lane` that a pass offers a session to: at most
 /// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the rounds in flight of
 /// `admission`. A member that this node cannot offer to now takes no place, see [`SignalAdmission::can_offer`].
-/// A member whose last round failed comes after each other member: a member that is gone fails again, after up to
-/// 45 s, and it must not hold a place that a member with no failed round can take. In each half the natives come
-/// before the browsers, and each group is ordered by id, as in `next_fill`, from a random start, so that the members
-/// of a mesh do not all offer to the same few. The others are left as they are: no want.
+/// The member whose last round ended first goes first, and a member that no round was tried with goes before each other
+/// one, natives and browsers alike. So a member waits for 1 turn of the others at most, and a rule
+/// that puts a group of members first gives no such bound. The members with no round are ordered by id, as in
+/// `next_fill`, from a random start, so that the members of a mesh do not all offer to the same few. The others are
+/// left as they are: no want.
 pub(crate) fn plan_lane_offers(
     admission: &SignalAdmission,
     mut lane: Vec<iroh::EndpointAddr>,
@@ -24,10 +25,7 @@ pub(crate) fn plan_lane_offers(
     lane.retain(|address| admission.can_offer(address.id));
     order_offers(
         lane,
-        |address| {
-            let failed = admission.has_failed_round(&address.id);
-            (failed, webrtc::lane_needs::needs_webrtc_lane(address))
-        },
+        |address| admission.last_round_end(&address.id),
         |address| address.id,
         tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(admission.in_flight()),
         lane_pick(),
@@ -53,7 +51,7 @@ pub(super) fn order_retries(
 
 /// The first `budget` members of `lane` in the order of an offer: the groups in the order of `group_of`, and each
 /// group ordered by `id_of` and rotated by `pick`.
-fn order_offers<Member, Group: Ord, Rank: Ord>(
+pub(crate) fn order_offers<Member, Group: Ord, Rank: Ord>(
     lane: Vec<Member>,
     group_of: impl Fn(&Member) -> Group,
     id_of: impl Fn(&Member) -> Rank,
@@ -77,7 +75,7 @@ fn order_offers<Member, Group: Ord, Rank: Ord>(
 }
 
 /// The random start of a pass over the lane members.
-fn lane_pick() -> usize {
+pub(crate) fn lane_pick() -> usize {
     let start: u32 = rand::random();
     usize::try_from(start).unwrap_or_default()
 }
@@ -116,8 +114,7 @@ pub(crate) async fn retry_one(
 /// [`SignalAdmission::slot_freed`](crate::transport::admission::SignalAdmission::slot_freed)), so that the
 /// next members do not wait for the alive tick. A member whose round failed rests
 /// first, from [`FAILED_ROUND_RETRY`](crate::util::tuning::FAILED_ROUND_RETRY) and twice as long after each
-/// further failure in a row, and the end of the rest calls this again. The members are not served in a fair
-/// order: the random start spreads the load, and nothing more is promised.
+/// further failure in a row, and the end of the rest calls this again.
 pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     if state.relay_transport.relay_allowed() || state.webrtc.is_none() {
         return;
@@ -137,14 +134,18 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashSet, VecDeque};
+    use std::net;
     use std::time::Duration;
 
     use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
     use tokio::time;
 
     use super as lanes;
+    use crate::daemon::state::EventLoopState;
     use crate::testing;
     use crate::transport::SignalAdmission;
+    use crate::transport::admission::AdmissionGuard;
     use crate::util::tuning::{self, LANE_OFFERS_IN_FLIGHT};
 
     /// **A member whose last round failed takes no place that another member can take.** A round with a member that
@@ -176,6 +177,79 @@ mod tests {
                     LANE_OFFERS_IN_FLIGHT,
                     "run {run}: a place that is left goes to a member whose round failed"
                 );
+            }
+        });
+    }
+
+    /// **Each member gets 1 round in each turn.** 32 natives and 1 browser, and no round makes a session: the browser has
+    /// its turn as each native has.
+    #[test]
+    fn a_member_waits_for_1_turn_of_the_others_at_most() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+            let member = |seed: u8| {
+                let id = testing::endpoint_id(seed);
+                iroh::EndpointAddr::new(id).with_relay_url(relay.clone())
+            };
+            let native = |seed: u8| {
+                let ip = net::SocketAddr::from(([192, 0, 2, seed], 4000));
+                member(seed).with_ip_addr(ip)
+            };
+            let mut lane: Vec<iroh::EndpointAddr> = (1..=32).map(native).collect();
+            lane.push(member(40));
+            let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(0)));
+            let admission = SignalAdmission::new(64);
+            let mut running = VecDeque::new();
+            let mut offered = Vec::new();
+            while offered.len() < lane.len() * 4 {
+                if let Some(round) = running.pop_front() {
+                    AdmissionGuard::note_failed(&round);
+                }
+                for address in lanes::plan_lane_offers(&admission, lane.clone()) {
+                    let round = admission.try_admit_offer(address.id, &hub);
+                    running.push_back(round.expect("a round starts"));
+                    offered.push(address.id);
+                }
+            }
+            for (number, turn) in offered.chunks_exact(lane.len()).enumerate() {
+                let served: HashSet<&iroh::EndpointId> = turn.iter().collect();
+                assert_eq!(
+                    served.len(),
+                    lane.len(),
+                    "members with a round in turn {number}"
+                );
+            }
+        });
+    }
+
+    /// What happens to the node.
+    type Event = fn(&mut EventLoopState);
+
+    /// **An event that ends the waits gives no member another place.** An outage and another address of the node end
+    /// what the rounds said. They are no round, so the order stays.
+    #[test]
+    fn an_outage_and_another_address_leave_the_order_as_it_is() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut state = testing::fresh_state();
+            let failed = [7, 3, 5].map(testing::endpoint_id);
+            for member in failed {
+                state.webrtc_admission.note_round_failed(member);
+            }
+            let events: [(&str, Event); 3] = [
+                ("no event", |_| {}),
+                ("another address", |node| {
+                    node.webrtc_admission.note_network_changed();
+                }),
+                ("an outage", EventLoopState::note_outage),
+            ];
+            for (what, event) in events {
+                event(&mut state);
+                let lane = failed.map(iroh::EndpointAddr::new).to_vec();
+                let offers = lanes::plan_lane_offers(&state.webrtc_admission, lane);
+                let order: Vec<iroh::EndpointId> = offers.iter().map(|offer| offer.id).collect();
+                assert_eq!(order, failed, "the order after {what}");
             }
         });
     }
@@ -287,7 +361,7 @@ mod tests {
         }
     }
 
-    /// A member of a test lane: its id and whether it is a browser.
+    /// A member of a test lane: its id and whether it is in the last group.
     type Member = (u8, bool);
 
     fn order(lane: &[Member], budget: usize, pick: usize) -> Vec<Member> {
@@ -300,24 +374,25 @@ mod tests {
         )
     }
 
-    /// No offer goes to a browser while a native is left out, and the offers are no more than the budget.
+    /// No member of the last group is offered while one of the first is left out, and the offers are no more than the
+    /// budget.
     #[test]
-    fn the_natives_come_first_and_the_budget_cuts_the_browsers() {
+    fn the_first_group_comes_first_and_the_budget_cuts_the_last() {
         let lane = [(5, true), (1, false), (4, true), (2, false), (3, true)];
         for budget in 0..=lane.len() + 1 {
             for pick in 0..7 {
                 let offered = order(&lane, budget, pick);
                 assert!(offered.len() <= budget, "no more offers than the budget");
-                let natives_in_lane = lane.iter().filter(|member| !member.1).count();
-                let natives_offered = offered.iter().filter(|member| !member.1).count();
+                let first_in_lane = lane.iter().filter(|member| !member.1).count();
+                let first_offered = offered.iter().filter(|member| !member.1).count();
                 assert_eq!(
-                    natives_offered,
-                    natives_in_lane.min(budget),
-                    "a browser is offered only when every native is"
+                    first_offered,
+                    first_in_lane.min(budget),
+                    "the last group is offered only when all of the first is"
                 );
                 assert!(
                     offered.windows(2).all(|pair| !pair[0].1 || pair[1].1),
-                    "a browser is never followed by a native"
+                    "the last group is never followed by the first"
                 );
             }
         }

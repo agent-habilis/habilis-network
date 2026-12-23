@@ -3994,6 +3994,41 @@ mod tests {
         );
     }
 
+    /// A round that runs when its endpoint is released notes its end after the release. The sweep drops what it left. A
+    /// member and the rendezvous keep theirs: it is their place in the order of the offers.
+    #[test]
+    fn a_sweep_keeps_the_ended_rounds_of_the_members_only() {
+        use crate::embed::SilentSink;
+        use crate::lifecycle::heartbeat;
+
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut state = fresh_state();
+            let [member, released, rendezvous] = [2, 3, 4].map(endpoint_id);
+            state.names.insert(test_key("alice"), nick("alice"));
+            state.peers.insert(test_key("alice"));
+            state.bind_peer_endpoint(
+                test_key("alice"),
+                nick("alice"),
+                iroh::EndpointAddr::new(member),
+            );
+            state.rendezvous_id = Some(rendezvous);
+            state.forget_endpoint_state(released);
+            for endpoint in [member, released, rendezvous] {
+                state.webrtc_admission.note_round_failed(endpoint);
+            }
+
+            heartbeat::tick_sweep(&mut state, &SilentSink);
+
+            let kept = |endpoint| state.webrtc_admission.last_round_end(&endpoint).is_some();
+            assert_eq!(
+                [member, released, rendezvous].map(kept),
+                [true, false, true],
+                "an entry for the member, the released endpoint and the rendezvous"
+            );
+        });
+    }
+
     // After a failover the rendezvous keeps its id, but a refusal from the old
     // holder says nothing about the new one: the wait starts over.
     #[test]

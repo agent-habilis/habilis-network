@@ -20,52 +20,88 @@ use crate::util::clock::Instant;
 /// refused round small.
 ///
 /// A round that failed for no reason that lasts makes the peer rest only, see [`LastRound`].
+///
+/// An entry lives as long as its peer is a member: [`Self::retain`] and [`Self::forget`] are the 2 ends of it.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RefusalBackoff {
-    by_peer: HashMap<EndpointId, LastRound>,
+    by_peer: HashMap<EndpointId, EndedRounds>,
+}
+
+/// What the ended rounds with one peer left: 2 facts, and each one ends for reasons of its own.
+#[derive(Debug, Clone, Copy)]
+struct EndedRounds {
+    /// When the last one ended, whatever its end. It is the place of the peer in the order of our offers, so nothing
+    /// takes it back: a peer that looked untried again would come before the peers that wait for their turn.
+    last_end: Instant,
+    /// What they said, as long as that counts.
+    said: Option<LastRound>,
 }
 
 impl RefusalBackoff {
-    /// What the last round with `peer` says at `now`. Every read goes through it, so that no read sees an entry that
-    /// a transition at the same time does not see.
+    /// What the last round with `peer` says at `now`. Every read goes through it, so that no read sees a word that a
+    /// transition at the same time does not see.
     fn last(&self, peer: &EndpointId, now: Instant) -> Option<LastRound> {
-        let stored = self.by_peer.get(peer).copied();
-        LastRound::next(stored, RoundEvent::TimePassed, now)
+        let said = self.by_peer.get(peer).and_then(|rounds| rounds.said);
+        LastRound::next(said, RoundEvent::TimePassed, now)
     }
 
-    /// `event` happened to the rounds with `peer`. The entries of the peers that were quiet for long go first, so
-    /// that the map stays bounded by the peers of late.
-    fn apply(&mut self, peer: EndpointId, event: RoundEvent, now: Instant) -> Option<LastRound> {
-        self.apply_to_all(RoundEvent::TimePassed, now);
-        let next = LastRound::next(self.by_peer.get(&peer).copied(), event, now);
-        match next {
-            Some(last) => self.by_peer.insert(peer, last),
-            None => self.by_peer.remove(&peer),
-        };
-        next
+    /// A round with `peer` ended at `now`, and `said` is what counts from now on. The one writer of the end.
+    fn end_round(&mut self, peer: EndpointId, said: Option<LastRound>, now: Instant) {
+        let last_end = now;
+        self.by_peer.insert(peer, EndedRounds { last_end, said });
     }
 
-    /// `event` happened to every peer: the entries that it ends go.
+    /// A round with `peer` ended at `now` with no session, as `event` says.
+    fn round_failed(
+        &mut self,
+        peer: EndpointId,
+        event: RoundEvent,
+        now: Instant,
+    ) -> Option<LastRound> {
+        let said = LastRound::next(self.last(&peer, now), event, now);
+        self.end_round(peer, said, now);
+        said
+    }
+
+    /// `event` happened to `peer`, and it is no end of a round.
+    fn apply(&mut self, peer: EndpointId, event: RoundEvent, now: Instant) {
+        if let Some(rounds) = self.by_peer.get_mut(&peer) {
+            rounds.said = LastRound::next(rounds.said, event, now);
+        }
+    }
+
+    /// `event` happened to every peer, and it is no end of a round.
     fn apply_to_all(&mut self, event: RoundEvent, now: Instant) {
-        self.by_peer.retain(|_, last| {
-            let next = LastRound::next(Some(*last), event, now);
-            if let Some(next) = next {
-                *last = next;
-            }
-            next.is_some()
-        });
+        for rounds in self.by_peer.values_mut() {
+            rounds.said = LastRound::next(rounds.said, event, now);
+        }
+    }
+
+    /// When the last round with `peer` ended, whatever its end. `None` for a peer that no round was tried with.
+    pub(crate) fn last_end(&self, peer: &EndpointId) -> Option<Instant> {
+        self.by_peer.get(peer).map(|rounds| rounds.last_end)
+    }
+
+    /// Keep the entries of the peers that `is_member` names.
+    pub(crate) fn retain(&mut self, is_member: impl Fn(&EndpointId) -> bool) {
+        self.by_peer.retain(|peer, _| is_member(peer));
+    }
+
+    /// A round with `peer` ended in a session: what the rounds before it said counts no more.
+    pub(crate) fn note_session(&mut self, peer: EndpointId, now: Instant) {
+        self.end_round(peer, None, now);
     }
 
     /// `peer` refused our offer at its cap.
     pub(crate) fn note(&mut self, peer: EndpointId, now: Instant) {
-        self.apply(peer, RoundEvent::CapRefused, now);
+        self.round_failed(peer, RoundEvent::CapRefused, now);
     }
 
     /// A round with `peer` failed for no reason that lasts. Gives the rest when one starts now: the caller ends it
     /// with [`Self::end_rest`].
     pub(crate) fn note_failed(&mut self, peer: EndpointId, now: Instant) -> Option<NewRest> {
         let rested = self.rests(&peer, now);
-        match self.apply(peer, RoundEvent::Failed, now) {
+        match self.round_failed(peer, RoundEvent::Failed, now) {
             Some(last @ LastRound::Failed { since, window, .. }) if last.rests() && !rested => {
                 Some(NewRest { since, window })
             }
@@ -85,7 +121,7 @@ impl RefusalBackoff {
     /// yet. Whether the offer is tried again soon: only the first time in a row.
     #[cfg(any(feature = "multihop", test))]
     pub(crate) fn note_stranger(&mut self, peer: EndpointId, now: Instant) -> bool {
-        self.apply(peer, RoundEvent::TurnedAway, now)
+        self.round_failed(peer, RoundEvent::TurnedAway, now)
             .is_some_and(|last| !last.waits(now))
     }
 
@@ -107,7 +143,7 @@ impl RefusalBackoff {
         rested && !self.rests(&peer, now)
     }
 
-    /// `peer` starts over, see [`LastRound`].
+    /// Another node holds the identity of `peer`, or its endpoint is released: no round was tried with it.
     pub(crate) fn forget(&mut self, peer: &EndpointId) {
         self.by_peer.remove(peer);
     }
@@ -159,6 +195,7 @@ mod tests {
         NetworkChanged,
         PeerMoved,
         StartedOver,
+        Session,
     }
 
     /// A peer, what happens to it, and how many seconds after the step before.
@@ -172,6 +209,7 @@ mod tests {
             Just(Step::NetworkChanged),
             Just(Step::PeerMoved),
             Just(Step::StartedOver),
+            Just(Step::Session),
         ];
         (0_u8..6, step, prop_oneof![0_u64..3, 0_u64..400])
     }
@@ -219,15 +257,16 @@ mod tests {
         #![proptest_config(proptest_support::config())]
 
         /// Whatever the order of the events: a peer that started over has no entry, a failed round never ends or
-        /// shortens a wait, and the map holds only the peers with an event since the longest wait and quiet.
+        /// shortens a wait, and the place of each peer in the order of the offers is the end of its last round. An
+        /// event between 2 rounds, a session, or time gives no peer another place.
         #[test]
-        fn prop_any_row_of_events_keeps_the_map_bounded_and_the_waits_whole(
+        fn prop_any_row_of_events_keeps_the_place_of_each_peer_and_the_waits_whole(
             steps in collection::vec(arb_step(), 1..60),
         ) {
             let _guard = ::habilis_network_test_tracing::init();
             let mut backoff = RefusalBackoff::default();
             let mut rests: HashMap<u8, Instant> = HashMap::new();
-            let mut last_event: HashMap<u8, Instant> = HashMap::new();
+            let mut last_end: HashMap<u8, Instant> = HashMap::new();
             let mut now = Instant::now();
             for (number, step, after) in steps {
                 now += Duration::from_secs(after);
@@ -281,19 +320,23 @@ mod tests {
                         );
                         prop_assert_eq!(left, (false, false, false), "nothing is left");
                     }
+                    Step::Session => {
+                        backoff.note_session(peer, now);
+                        prop_assert!(!backoff.has_failed(&peer, now), "a session ends what the rounds said");
+                    }
                 }
                 match step {
-                    Step::CapRefused | Step::Failed | Step::TurnedAway => {
-                        last_event.insert(number, now);
-                        let longest = tuning::CAP_REFUSAL_COOLDOWN_MAX * 2;
-                        let of_late = last_event.values().filter(|at| now.duration_since(**at) <= longest);
-                        prop_assert!(backoff.len() <= of_late.count(), "an entry of a peer that was quiet for long");
+                    Step::CapRefused | Step::Failed | Step::TurnedAway | Step::Session => {
+                        last_end.insert(number, now);
                     }
-                    Step::VectorSent
-                    | Step::RestEnded
-                    | Step::NetworkChanged
-                    | Step::PeerMoved
-                    | Step::StartedOver => {}
+                    Step::StartedOver => {
+                        last_end.remove(&number);
+                    }
+                    Step::VectorSent | Step::RestEnded | Step::NetworkChanged | Step::PeerMoved => {}
+                }
+                for other in 0..6 {
+                    let place = backoff.last_end(&testing::endpoint_id(other));
+                    prop_assert_eq!(place, last_end.get(&other).copied(), "the place of peer {}", other);
                 }
             }
         }
