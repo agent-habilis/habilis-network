@@ -17,7 +17,7 @@ use super::kept_socket::KeptSocket;
 use super::key_lock::KeyLock;
 use super::locks_folder::LocksFolder;
 use super::setup::{self, LockTry};
-use super::shutdown::OwnedFiles;
+use super::shutdown::{OwnedFiles, Owner};
 use crate::util::folder_walk::{self, FolderWalk};
 use crate::util::tuning::LOCKS_FOLDER_END_WAIT;
 
@@ -95,6 +95,18 @@ struct KeptKeyLock {
     lock: Arc<KeyLock>,
     path: PathBuf,
     streak: Streak,
+    /// The process that the run lives for, which the lock names.
+    owner: Option<Owner>,
+}
+
+impl KeptKeyLock {
+    fn write_owner(&self) {
+        if let Some(owner) = self.owner
+            && let Err(error) = setup::say_holder_owner(self.lock.file(), owner)
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read the owner of this run");
+        }
+    }
 }
 
 /// A file of the member key, and the file that this run opened at its path. The open file keeps the bytes of a file
@@ -131,6 +143,7 @@ impl KeepFresh {
                 lock,
                 path: setup::key_lock_path(state),
                 streak: Streak::Clear,
+                owner: None,
             }),
             key: HeldCopy::open(setup::key_path(state)),
             run: HeldCopy::open(setup::run_path(state)),
@@ -158,6 +171,19 @@ impl KeepFresh {
             && let Err(error) = setup::say_holder_ends(kept.lock.file())
         {
             tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read that this run ends");
+        }
+    }
+
+    /// Names in the key lock the process that this run lives for, also in each lock file that the refresh makes
+    /// again.
+    pub(in crate::daemon) fn say_owner(&mut self, owner: Owner) {
+        let kept = self
+            .member
+            .as_mut()
+            .and_then(|member| member.key_lock.as_mut());
+        if let Some(kept) = kept {
+            kept.owner = Some(owner);
+            kept.write_owner();
         }
     }
 
@@ -364,6 +390,7 @@ impl MemberFiles {
                 // shared as the run shares the lock that it replaces
                 kept.lock = Arc::new(KeyLock::new(file));
                 kept.streak = Streak::Clear;
+                kept.write_owner();
                 true
             }
             Ok(LockTry::Held { .. }) => {

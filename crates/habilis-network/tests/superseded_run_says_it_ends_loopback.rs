@@ -1,10 +1,13 @@
-//! A run that a newer run of its member supersedes stays until its app quits, and a start beside it is refused at
-//! once. When the app quits, the run ends and says so in its key lock, so that a new start on its state file waits
-//! for it. Its end does not take the graceful shutdown, so this test pins the line on that path.
+//! A run that a newer run of its member supersedes stays until its app quits. It keeps a state file that names the
+//! newer run, so that its app still finds it. A start beside it is refused at once, unless its owner is gone. When
+//! the app quits, the run ends and says so in its key lock, so that a new start on its state file waits for it. Its
+//! end does not take the graceful shutdown, so these tests pin the line and the file on that path.
 
 #![cfg(all(unix, feature = "host", feature = "iroh-test-utils"))]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use std::{fs, process};
 
@@ -13,19 +16,32 @@ use habilis_network::embed::{
 };
 use habilis_network::membership;
 use habilis_network::net::Bind;
-use habilis_network::protocol::Nickname;
-use habilis_network::protocol::messages::Authored;
-use habilis_network::runtime::{Node, SetupKind, SetupParams, SignalHandling, setup_mesh};
-use tokio::sync::mpsc;
+use habilis_network::protocol::messages::{Authored, MessageBody};
+use habilis_network::protocol::{AppFrameParams, AppTag, Message, Nickname};
+use habilis_network::runtime::{
+    EventLoopConfig, Node, SetupError, SetupKind, SetupParams, SignalHandling, setup_mesh,
+};
+use habilis_network::util::tuning::{self, Tuning};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
 /// How long the two runs may take to meet. It only bounds a test that hangs.
 const MEET_BOUND: Duration = Duration::from_mins(1);
+/// The period of the application tick in the test that counts the ticks. The stall detector reads the wall clock in
+/// whole seconds, so it takes a shorter period for a suspended process. The other tests of this file get it too.
+const TICK: Duration = Duration::from_secs(1);
 
-struct NoApp;
+/// The count of the ticks of 1 run. The app of the run adds to it, and the test reads it.
+type TickCount = Arc<AtomicUsize>;
+
+#[derive(Default)]
+struct TestApp {
+    /// How many times the engine called the periodic work of the application.
+    ticks: TickCount,
+}
 
 #[habilis_network::async_trait]
-impl NodeApp for NoApp {
+impl NodeApp for TestApp {
     fn classify(&self, _message: &Authored) -> AppClass {
         AppClass::NONE
     }
@@ -41,30 +57,60 @@ impl NodeApp for NoApp {
 }
 
 #[habilis_network::async_trait]
-impl NodeDriver for NoApp {
-    type Session = ();
+impl NodeDriver for TestApp {
+    type Session = RawBroadcast;
     type Http = ();
     type Ipc = ();
 
+    async fn on_tick(&mut self, _state: &mut EventLoopState, _context: &HandlerCtx<'_>) {
+        self.ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
     async fn handle_session(
         &mut self,
-        _request: Self::Session,
+        reply: Self::Session,
         _state: &mut EventLoopState,
-        _context: &HandlerCtx<'_>,
+        context: &HandlerCtx<'_>,
     ) -> bool {
+        let params = AppFrameParams::new(
+            AppTag::try_new("app_msg").expect("a tag"),
+            None,
+            None,
+            MessageBody::from("raw"),
+        );
+        let frame = Message::new_app(context.mesh, context.author, params).sign(context.identity);
+        let bytes = frame.serialize().expect("serialize");
+        let sent = context.sender.broadcast(bytes).await;
+        // The test stopped listening: it has what it waited for.
+        let _ = reply.send(sent.map_err(|error| error.to_string()));
         true
     }
 }
 
-/// Reports the `Superseded` event of a run.
-struct Superseded(mpsc::UnboundedSender<()>);
+/// Asks a run to broadcast one frame on the raw sender of the engine, and takes its answer.
+type RawBroadcast = oneshot::Sender<Result<(), String>>;
 
-impl NodeSink for Superseded {
+/// What a test waits for from a run or from a start.
+#[derive(Debug)]
+enum Heard {
+    Superseded,
+    Waits,
+}
+
+/// Reports what a run or a start says.
+struct Listener(mpsc::UnboundedSender<Heard>);
+
+impl NodeSink for Listener {
     fn emit(&self, event: NodeEvent) {
-        if matches!(event, NodeEvent::Superseded { .. }) {
-            // The test stopped listening: it has what it waited for.
-            let _ = self.0.send(());
-        }
+        let heard = if matches!(event, NodeEvent::Superseded { .. }) {
+            Heard::Superseded
+        } else if matches!(event, NodeEvent::WaitsForEarlierRun { .. }) {
+            Heard::Waits
+        } else {
+            return;
+        };
+        // The test stopped listening: it has what it waited for.
+        let _ = self.0.send(heard);
     }
 }
 
@@ -84,22 +130,103 @@ fn private_dir(dir: &Path) {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("a private temp dir");
 }
 
-/// One run of the member `member` whose state file is `<dir>/member.json`.
-async fn start(
+/// The setup of one run of the member `member` whose state file is `<dir>/member.json`.
+async fn setup(
     kind: SetupKind,
-    dir: &Path,
-    superseded: mpsc::UnboundedSender<()>,
-) -> (Node<NoApp>, String) {
+    dir: PathBuf,
+    heard: mpsc::UnboundedSender<Heard>,
+) -> Result<EventLoopConfig, SetupError> {
     let base = dir.join("run");
     private_dir(&base);
     let nickname = Nickname::try_new("member").expect("a nickname");
-    let params: SetupParams = SetupParams::new(nickname, Superseded(superseded))
+    let params: SetupParams = SetupParams::new(nickname, Listener(heard))
         .runtime_base(base)
         .state_file(dir.join("member.json"));
-    let config = setup_mesh(kind, params).await.expect("the setup of a run");
-    let node = Node::spawn(config, NoApp, None, SignalHandling::Leave);
-    let mesh = node.mesh_id().to_string();
-    (node, mesh)
+    setup_mesh(kind, params).await
+}
+
+fn spawn(config: EventLoopConfig) -> Node<TestApp> {
+    Node::spawn(config, TestApp::default(), None, SignalHandling::Leave)
+}
+
+/// [`spawn`] with the count of the periodic work that the run does.
+fn spawn_counted(config: EventLoopConfig) -> (Node<TestApp>, TickCount) {
+    let app = TestApp::default();
+    let ticks = Arc::clone(&app.ticks);
+    (Node::spawn(config, app, None, SignalHandling::Leave), ticks)
+}
+
+/// The start of another run on the mesh `mesh`.
+fn join_of(mesh: &str) -> SetupKind {
+    let loopback = membership::JoinOptions::default().bind(Bind::Loopback);
+    let same_mesh = loopback.mesh(Some(mesh.to_string()));
+    let (join, _) = membership::resolve_kind(&same_mesh, None).expect("the mesh id");
+    join
+}
+
+/// A run that a copy of its member superseded, and the run of that copy.
+struct Pair {
+    old: PathBuf,
+    new: PathBuf,
+    mesh: String,
+    old_run: Node<TestApp>,
+    new_run: Node<TestApp>,
+    old_ticks: TickCount,
+    new_ticks: TickCount,
+    // last, so that the folder goes after the runs
+    _folder: TestFolder,
+}
+
+/// Start a run, with `owner` as its owner, and then a run of a copy of its member.
+async fn superseded_pair(name: &str, owner: Option<u32>) -> Pair {
+    // A short base, as a unix socket path is capped at 104 bytes on macOS.
+    let folder =
+        TestFolder(PathBuf::from("/tmp").join(format!("habilis-{name}-{}", process::id())));
+    drop(fs::remove_dir_all(&folder.0));
+    let (old, new) = (folder.0.join("old"), folder.0.join("new"));
+    private_dir(&old);
+    private_dir(&new);
+
+    let loopback = membership::JoinOptions::default().bind(Bind::Loopback);
+    let (create, _) = membership::resolve_kind(&loopback, None).expect("a new mesh");
+    let (heard_tx, mut heard) = mpsc::unbounded_channel();
+    let mut config = setup(create, old.clone(), heard_tx)
+        .await
+        .expect("the setup of the first run");
+    if let Some(owner) = owner {
+        config = config.set_owner_pid(owner).expect("a live owner");
+    }
+    let (old_run, old_ticks) = spawn_counted(config);
+    let mesh = old_run.mesh_id().to_string();
+
+    // The same member: a copy of the key and of the run counter of the first run.
+    for file in ["member.key", "member.run"] {
+        fs::copy(old.join(file), new.join(file)).expect("a copy of the first run's file");
+    }
+    let (new_tx, _new_heard) = mpsc::unbounded_channel();
+    let joined = setup(join_of(&mesh), new.clone(), new_tx)
+        .await
+        .expect("the setup of the newer run");
+    let (new_run, new_ticks) = spawn_counted(joined);
+
+    let told = time::timeout(MEET_BOUND, heard.recv())
+        .await
+        .expect("the first run is superseded")
+        .expect("the sink of the first run lives");
+    assert!(
+        matches!(told, Heard::Superseded),
+        "the first run said something else: {told:?}"
+    );
+    Pair {
+        old,
+        new,
+        mesh,
+        old_run,
+        new_run,
+        old_ticks,
+        new_ticks,
+        _folder: folder,
+    }
 }
 
 fn says_it_ends(dir: &Path) -> bool {
@@ -116,41 +243,180 @@ fn a_superseded_run_says_at_its_end_that_it_ends() {
         "a newer run of our member is active",
     );
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
-        // A short base, as a unix socket path is capped at 104 bytes on macOS.
-        let folder =
-            TestFolder(PathBuf::from("/tmp").join(format!("habilis-superseded-{}", process::id())));
-        drop(fs::remove_dir_all(&folder.0));
-        let (old, new) = (folder.0.join("old"), folder.0.join("new"));
-        private_dir(&old);
-        private_dir(&new);
-
-        let loopback = membership::JoinOptions::default().bind(Bind::Loopback);
-        let (create, _) = membership::resolve_kind(&loopback, None).expect("a new mesh");
-        let (superseded_tx, mut superseded_rx) = mpsc::unbounded_channel();
-        let (old_run, mesh) = start(create, &old, superseded_tx).await;
-
-        // The same member: a copy of the key and of the run counter of the first run.
-        for file in ["member.key", "member.run"] {
-            fs::copy(old.join(file), new.join(file)).expect("a copy of the first run's file");
-        }
-        let same_mesh = loopback.mesh(Some(mesh));
-        let (join, _) = membership::resolve_kind(&same_mesh, None).expect("the mesh id");
-        let (new_tx, _new_rx) = mpsc::unbounded_channel();
-        let (new_run, _) = start(join, &new, new_tx).await;
-
-        time::timeout(MEET_BOUND, superseded_rx.recv())
-            .await
-            .expect("the first run is superseded")
-            .expect("the sink of the first run lives");
-        let said_while_it_stayed = says_it_ends(&old);
-        old_run.leave().await.expect("the superseded run ends");
-        let said_at_its_end = says_it_ends(&old);
-        new_run.leave().await.expect("the newer run ends");
+        let pair = superseded_pair("superseded", None).await;
+        let said_while_it_stayed = says_it_ends(&pair.old);
+        pair.old_run.leave().await.expect("the superseded run ends");
+        let said_at_its_end = says_it_ends(&pair.old);
+        pair.new_run.leave().await.expect("the newer run ends");
 
         assert!(
             !said_while_it_stayed,
             "a superseded run that stays said that it ends"
         );
         assert!(said_at_its_end, "a superseded run ended and did not say so");
+    });
+}
+
+fn document_of(dir: &Path) -> Option<serde_json::Value> {
+    let bytes = fs::read(dir.join("member.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Wait until the superseded run stopped as its member. It reports the event before that: then its state file no
+/// longer shows it as a member.
+async fn wait_until_no_member(dir: &Path) {
+    time::timeout(MEET_BOUND, async {
+        while document_of(dir).is_some_and(|document| document.get("superseded_by").is_none()) {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the superseded run stops as its member");
+}
+
+#[test]
+fn a_superseded_run_keeps_a_state_file_that_names_the_newer_run() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let pair = superseded_pair("superseded-file", None).await;
+        wait_until_no_member(&pair.old).await;
+        let written = document_of(&pair.old);
+        let counter = fs::read(pair.new.join("member.run")).expect("the counter of the newer run");
+        let newer = u64::from_le_bytes(counter.try_into().expect("a counter of 8 bytes"));
+        let newer_lock =
+            fs::read(pair.new.join("member.key.lock")).expect("the lock of the newer run");
+        pair.old_run.leave().await.expect("the superseded run ends");
+        let left = document_of(&pair.old);
+        let kept = ["member.key", "member.run"].map(|file| pair.old.join(file).exists());
+        let newer_lock_after = fs::read(pair.new.join("member.key.lock"));
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        let document = written.expect("the superseded run has no state file");
+        assert_eq!(
+            document["superseded_by"], newer,
+            "another run than the newer one"
+        );
+        assert_eq!(document["peer_count"], 0, "it is no member of the mesh");
+        let left = left.expect("the end of the replaced run removed its state file");
+        assert_eq!(left["superseded_by"], newer, "after its end");
+        assert_eq!(
+            kept,
+            [true, true],
+            "the key and the run counter of the member"
+        );
+        assert_eq!(
+            newer_lock_after.expect("the lock of the newer run is there"),
+            newer_lock,
+            "the replaced run wrote in the lock of the newer run"
+        );
+    });
+}
+
+/// An application tries a send again on its next tick when it did not start. A superseded run does no tick, so no
+/// such send is tried for ever.
+#[test]
+fn a_superseded_run_does_no_periodic_work_of_its_application() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    tuning::init(Tuning::default().sweep_interval(TICK));
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let pair = superseded_pair("superseded-tick", None).await;
+        wait_until_no_member(&pair.old).await;
+        let before = (
+            pair.old_ticks.load(Ordering::Relaxed),
+            pair.new_ticks.load(Ordering::Relaxed),
+        );
+        time::sleep(TICK * 4).await;
+        let after = (
+            pair.old_ticks.load(Ordering::Relaxed),
+            pair.new_ticks.load(Ordering::Relaxed),
+        );
+        pair.old_run.leave().await.expect("the superseded run ends");
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        assert!(
+            after.1 > before.1,
+            "the live run did no tick, so the test shows nothing"
+        );
+        assert_eq!(after.0, before.0, "the superseded run did a tick");
+    });
+}
+
+/// The raw sender has no state to refuse by. The run left the topic, so the sender fails and does not take a frame
+/// that reaches nobody.
+#[test]
+fn the_raw_sender_of_a_superseded_run_fails() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let pair = superseded_pair("superseded-raw", None).await;
+        wait_until_no_member(&pair.old).await;
+        let (reply, answer) = oneshot::channel();
+        pair.old_run
+            .send(reply)
+            .await
+            .expect("the run takes the request");
+        let answer = time::timeout(MEET_BOUND, answer)
+            .await
+            .expect("the run answers")
+            .expect("the run keeps the reply");
+        pair.old_run.leave().await.expect("the superseded run ends");
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        assert!(answer.is_err(), "the raw sender took a frame: {answer:?}");
+    });
+}
+
+/// The owner of a daemon that a newer run superseded goes, and an agent starts again at once: the old daemon ends
+/// now, so the start waits for it.
+#[test]
+fn a_start_waits_for_a_superseded_run_whose_owner_is_gone() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "waits for the earlier daemon on this state file to end",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let mut owner = process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("a sleep process stands in for an agent");
+        let pair = superseded_pair("superseded-owner", Some(owner.id())).await;
+        owner.kill().expect("the owner is stopped");
+        owner.wait().expect("the owner ended");
+        wait_until_no_member(&pair.old).await;
+
+        let (heard_tx, mut heard) = mpsc::unbounded_channel();
+        let mut start = tokio::spawn(setup(join_of(&pair.mesh), pair.old.clone(), heard_tx));
+        let waits = tokio::select! {
+            Some(Heard::Waits) = heard.recv() => true,
+            _ = &mut start => false,
+        };
+        // A run with no signal handling does not watch its owner, so the test ends it.
+        pair.old_run.leave().await.expect("the superseded run ends");
+        if waits {
+            let config = start
+                .await
+                .expect("the start runs to its end")
+                .expect("the start takes the state file after the run ends");
+            spawn(config).leave().await.expect("the next run ends");
+        }
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        assert!(waits, "the start did not wait for a run that ends");
     });
 }

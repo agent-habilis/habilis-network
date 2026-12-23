@@ -26,11 +26,20 @@ impl Owner {
         })
     }
 
+    /// The owner that the line of a key lock names.
+    pub(crate) fn recorded(pid: u32, start: u64) -> Self {
+        Self { pid, start }
+    }
+
     pub(crate) fn pid(self) -> u32 {
         self.pid
     }
 
-    pub(super) fn lost(self) -> bool {
+    pub(crate) fn start(self) -> u64 {
+        self.start
+    }
+
+    pub(crate) fn lost(self) -> bool {
         self.lost_given(&process::start_of(self.pid))
     }
 

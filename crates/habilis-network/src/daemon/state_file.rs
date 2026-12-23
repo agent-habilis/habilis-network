@@ -87,6 +87,8 @@ pub struct StateFile {
     pubkey: String,
     topic: Option<String>,
     owner_pid: Option<u32>,
+    /// The newer run of this member that replaced this run, see [`Self::mark_superseded`].
+    superseded_by: Option<u64>,
     /// Extra fields the application publishes for its local clients to discover
     /// (see [`Self::set_discovery`]). Opaque to the engine, and the reason every
     /// write is 0o600: an app may put a bearer token in here.
@@ -105,7 +107,7 @@ pub struct StateFile {
 
 /// The keys of the state file that the daemon owns. A discovery field of the application never
 /// replaces one of them.
-const ENGINE_KEYS: [&str; 10] = [
+const ENGINE_KEYS: [&str; 11] = [
     "gossip",
     "name",
     "nickname",
@@ -115,6 +117,7 @@ const ENGINE_KEYS: [&str; 10] = [
     "owner_pid",
     "ready",
     "peer_count",
+    "superseded_by",
     "last_updated",
 ];
 
@@ -154,6 +157,7 @@ impl StateFile {
             pubkey: pubkey.to_string(),
             topic: None,
             owner_pid: None,
+            superseded_by: None,
             key_lock: None,
             keeps_identity: false,
             discovery: sync::Mutex::new(serde_json::Map::new()),
@@ -183,6 +187,12 @@ impl StateFile {
         self
     }
 
+    /// Say in every later write that the run `newer` of this member replaced this run: the run is no member of
+    /// the mesh now, and its peer count is 0. The app of the run still finds it by this file.
+    pub(crate) fn mark_superseded(&mut self, newer: u64) {
+        self.superseded_by = Some(newer);
+    }
+
     /// Merge application-owned fields into the document every subsequent write
     /// publishes — how an app advertises a locally-reachable binding to its own
     /// clients.
@@ -191,7 +201,8 @@ impl StateFile {
     /// writes its own port/token keys here, only that whatever an app puts in
     /// may be secret, which is why the file is born 0o600. Keys are merged, not
     /// replaced, so repeated calls accumulate. The keys of the daemon itself (`gossip`, `name`,
-    /// `nickname`, `pubkey`, `topic`, `pid`, `owner_pid`, `ready`, `peer_count`, `last_updated`)
+    /// `nickname`, `pubkey`, `topic`, `pid`, `owner_pid`, `ready`, `peer_count`, `superseded_by`,
+    /// `last_updated`)
     /// cannot be replaced: the daemon writes its own value after the fields of the application,
     /// and drops a field of the application under a key that it does not write.
     ///
@@ -269,6 +280,11 @@ impl StateFile {
             obj.insert("owner_pid".into(), owner_pid.into());
         }
         obj.insert("ready".into(), ready.into());
+        // A replaced run is no member, whatever its roster still holds.
+        let peer_count = self.superseded_by.map_or(peer_count, |_| 0);
+        if let Some(newer) = self.superseded_by {
+            obj.insert("superseded_by".into(), newer.into());
+        }
         // A count that a status line reads as a JSON number: above the largest exact integer it reads as that integer.
         obj.insert(
             "peer_count".into(),
@@ -325,7 +341,13 @@ impl StateFile {
     /// same member, and only the state file and the temp file of the counter go. A run that does not
     /// keep it takes its identity with it, so the next process with the same pid, which names the same
     /// state file, starts as a new member. Safe to call on a path that does not exist.
+    ///
+    /// A run that a newer run of its member replaced removes nothing: the member lives on in that run. The state
+    /// file says so to the app, and the next start on the path takes the member back.
     pub(crate) fn remove(&self) {
+        if self.superseded_by.is_some() {
+            return;
+        }
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(self.path.with_extension("run.tmp"));
         if self.keeps_identity {
@@ -1107,6 +1129,39 @@ mod tests {
         for kept in ["key", "run", "key.lock"] {
             let _ = fs::remove_file(path.with_extension(kept));
         }
+    }
+
+    #[test]
+    fn a_superseded_run_removes_no_file_of_its_path() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = unique_path("superseded-keeps");
+        fs::write(path.with_extension("key"), b"key").expect("a member key file");
+        fs::write(path.with_extension("run"), b"7").expect("a run counter file");
+        let mut state_file = StateFile::new(
+            path.clone(),
+            &MeshId::from("test"),
+            &Nickname::from("n"),
+            &name("cool-team"),
+            &author(),
+        )
+        .keeps_identity(false);
+        state_file.write(0, true);
+        state_file.mark_superseded(8);
+
+        drop(state_file);
+
+        assert!(
+            path.exists(),
+            "the state file stays: it says that the run was replaced"
+        );
+        for kept in ["key", "run"] {
+            assert!(
+                path.with_extension(kept).exists(),
+                "the {kept} file stays: the member lives on in the newer run"
+            );
+            let _ = fs::remove_file(path.with_extension(kept));
+        }
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

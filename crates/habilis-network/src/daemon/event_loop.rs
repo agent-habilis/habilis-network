@@ -690,12 +690,16 @@ fn keep_fresh(
         .runtime_base
         .as_deref()
         .map(|base| setup::default_chunks_path(base, &mesh.mesh, &mesh.author));
-    KeepFresh::new(
+    let mut kept = KeepFresh::new(
         daemon_lock,
         mesh.keys.key_lock.clone(),
         mesh.keys.keys_state.as_deref(),
         chunk_folder,
-    )
+    );
+    if let Some(owner) = runtime.owner {
+        kept.say_owner(owner);
+    }
+    kept
 }
 
 /// The state file a daemon seeds its state with: a host daemon has one, and a browser keeps its path.
@@ -1335,10 +1339,14 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         {
             tracing::warn!(target: "habilis_network::lifecycle", %error, "the newer run could not be recorded");
         }
-        // This run is no member now, so no reader may show it as one. The drop removes the state file, and no
-        // later count of peers writes it again.
+        // This run is no member now, so no reader may show it as one. Its app still finds it by the state file.
         #[cfg(feature = "host")]
-        drop(self.state.state_file.take());
+        if let Some(newer) = self.state.superseded_by()
+            && let Some(file) = self.state.state_file.as_mut()
+        {
+            file.mark_superseded(newer);
+        }
+        self.state.write_peer_count();
         say_goodbye(&mut self.state, &context).await;
         time::sleep(LEFT_PROPAGATION).await;
         self.leave_network().await;
@@ -2370,6 +2378,8 @@ async fn run_superseded<Driver: NodeDriver>(lp: &mut Loop<'_, Driver>) -> bool {
         tokio::select! {
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            // The run can stay for days, and a cleaner deletes a file that nobody touches.
+            _ = lp.intervals.state_refresh.tick() => { timers::keep_files(&mut lp.state); },
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
                 Some(message) => { lp.ipc(message).await; },

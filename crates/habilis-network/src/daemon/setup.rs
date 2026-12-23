@@ -33,6 +33,8 @@ use super::key_lock::KeyLock;
 use super::locks_folder::{LOCKS_FOLDER_CAP, LocksFolder};
 use super::setup_error::SetupError;
 use super::shutdown::OwnedEndpoints;
+#[cfg(all(unix, feature = "host"))]
+use super::shutdown::Owner;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
 use tokio::sync::{mpsc, oneshot};
@@ -780,22 +782,15 @@ async fn earlier_run_that_ends(
         .then_some(HeldByEarlierRun::Nickname)
 }
 
-/// Whether the run that the key lock of `state` names ends: it says so there, or its state file shows an owner that
-/// does not run. A run that says nothing stays, so a start beside it is refused at once. The lock can be free again
-/// when this reads it: a run lets go of the key lock and of the daemon lock one after the other.
+/// Whether the run that the key lock of `state` names ends: it said so there, or the owner that the line names does
+/// not run. A run that says nothing stays, so a start beside it is refused at once. The lock can be free again when
+/// this reads it: a run lets go of the key lock and of the daemon lock one after the other.
 #[cfg(all(unix, feature = "host"))]
 fn holder_ends(state: &Path) -> bool {
-    use super::{registry, state_file};
-    use crate::util::process;
-    use crate::util::process_start::ProcessStart;
+    use super::registry;
     let lock = registry::open_existing(&key_lock_path(state)).ok();
-    let Some(holder) = lock.and_then(|lock| key_line(&lock)) else {
-        return false;
-    };
-    let gone = |pid| matches!(process::start_of(pid), ProcessStart::Gone);
-    holder.ends
-        || state_file::read_session_entry(state)
-            .is_some_and(|entry| entry.pid == Some(holder.pid) && entry.owner_pid.is_some_and(gone))
+    lock.and_then(|lock| key_line(&lock))
+        .is_some_and(|holder| holder.ends || holder.owner.is_some_and(Owner::lost))
 }
 
 /// The holder that the record of the lock file at `lock_path` names, while the lock is held.
@@ -1117,14 +1112,10 @@ fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
 /// empty, and the refusal then says `unknown`.
 #[cfg(all(unix, feature = "host"))]
 fn record_key_holder(lock: &mut File) -> Result<()> {
-    use crate::util::process;
-    use crate::util::process_start::ProcessStart;
     use std::io::Write as _;
-    use std::process as std_process;
     lock.set_len(0)?;
-    let pid = std_process::id();
-    if let ProcessStart::Live(start) = process::start_of(pid) {
-        lock.write_all(format!("{pid} {start}\n").as_bytes())?;
+    if let Some(line) = own_line() {
+        lock.write_all(line.text().as_bytes())?;
     }
     Ok(())
 }
@@ -1135,36 +1126,121 @@ fn key_holder(lock: &File) -> Option<u32> {
     key_line(lock).map(|holder| holder.pid)
 }
 
-/// What the line of a key lock says of its holder.
+/// What the line of a key lock says of its holder. It is the 1 record of the holder that a start reads.
 #[cfg(all(unix, feature = "host"))]
 #[derive(Debug, Clone, Copy)]
 struct KeyLine {
     pid: u32,
+    start: u64,
+    /// The process that the run lives for, see [`say_holder_owner`].
+    owner: Option<Owner>,
     /// The run said that it ends, see [`say_holder_ends`].
     ends: bool,
 }
 
-/// The third word of the line of a holder that ends.
+/// The word before the pid and the start of the owner of a holder.
+#[cfg(all(unix, feature = "host"))]
+const HOLDER_OWNER: &str = "owner";
+
+/// The word of the line of a holder that ends.
 #[cfg(all(unix, feature = "host"))]
 const HOLDER_ENDS: &str = "ends";
 
+#[cfg(all(unix, feature = "host"))]
+impl KeyLine {
+    /// The line `<pid> <start>[ owner <pid> <start>][ ends]`. An older release writes and reads the first 2 words
+    /// only, so a word that this reader does not know says nothing.
+    fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        let pid: u32 = words.next()?.parse().ok()?;
+        let start: u64 = words.next()?.parse().ok()?;
+        let mut line = Self {
+            pid,
+            start,
+            owner: None,
+            ends: false,
+        };
+        while let Some(word) = words.next() {
+            match word {
+                HOLDER_OWNER => {
+                    let owner_pid: u32 = words.next()?.parse().ok()?;
+                    let owner_start: u64 = words.next()?.parse().ok()?;
+                    line.owner = Some(Owner::recorded(owner_pid, owner_start));
+                }
+                HOLDER_ENDS => line.ends = true,
+                _ => {}
+            }
+        }
+        Some(line)
+    }
+
+    fn text(self) -> String {
+        let Self {
+            pid,
+            start,
+            owner,
+            ends,
+        } = self;
+        let owner = owner.map_or_else(String::new, |owner| {
+            format!(" {HOLDER_OWNER} {} {}", owner.pid(), owner.start())
+        });
+        let ends = if ends {
+            format!(" {HOLDER_ENDS}")
+        } else {
+            String::new()
+        };
+        format!("{pid} {start}{owner}{ends}\n")
+    }
+}
+
+/// The line of this process with nothing said yet, or none where the system cannot read its own start.
+#[cfg(all(unix, feature = "host"))]
+fn own_line() -> Option<KeyLine> {
+    use crate::util::process;
+    use crate::util::process_start::ProcessStart;
+    use std::process as std_process;
+    let pid = std_process::id();
+    match process::start_of(pid) {
+        ProcessStart::Live(start) => Some(KeyLine {
+            pid,
+            start,
+            owner: None,
+            ends: false,
+        }),
+        ProcessStart::Gone | ProcessStart::Unknown(_) => None,
+    }
+}
+
+/// Add to the line of the key lock `lock`, which this process holds. The new line only adds to the old one and no
+/// cut comes first, so a reader never finds the file empty.
+#[cfg(all(unix, feature = "host"))]
+fn say_of_holder(lock: &File, say: impl FnOnce(&mut KeyLine)) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    let Some(mut line) = key_line(lock).or_else(own_line) else {
+        return Ok(());
+    };
+    say(&mut line);
+    lock.write_all_at(line.text().as_bytes(), 0)
+}
+
 /// Say in the key lock `lock`, which this process holds, that its run ends, so that a start that meets the run waits
-/// for it and is not refused. The new line only adds to the old one and no cut comes first, so a reader never finds
-/// the file empty.
+/// for it and is not refused.
 ///
 /// # Errors
 /// The line cannot be written.
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn say_holder_ends(lock: &File) -> io::Result<()> {
-    use crate::util::process;
-    use crate::util::process_start::ProcessStart;
-    use std::os::unix::fs::FileExt as _;
-    use std::process as std_process;
-    let pid = std_process::id();
-    let ProcessStart::Live(start) = process::start_of(pid) else {
-        return Ok(());
-    };
-    lock.write_all_at(format!("{pid} {start} {HOLDER_ENDS}\n").as_bytes(), 0)
+    say_of_holder(lock, |line| line.ends = true)
+}
+
+/// Name in the key lock `lock`, which this process holds, the process that its run lives for, so that a start that
+/// meets the run after that process went waits for it.
+///
+/// # Errors
+/// The line cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn say_holder_owner(lock: &File, owner: Owner) -> io::Result<()> {
+    say_of_holder(lock, |line| line.owner = Some(owner))
 }
 
 /// The line of the key lock `lock`. It is read from the checked handle of the lock file, so no second open goes
@@ -1175,19 +1251,12 @@ fn key_line(lock: &File) -> Option<KeyLine> {
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
     use std::os::unix::fs::FileExt as _;
-    let mut line = [0u8; 64];
-    let count = lock.read_at(&mut line, 0).unwrap_or(0);
-    let bytes: &[u8] = line.get(..count).unwrap_or_default();
-    let text: &str = str::from_utf8(bytes).unwrap_or_default();
-    let mut fields = text.split_whitespace();
-    let recorded_pid: Option<u32> = fields.next().and_then(|field| field.parse().ok());
-    let recorded_start: Option<u64> = fields.next().and_then(|field| field.parse().ok());
-    let (Some(holder), Some(start)) = (recorded_pid, recorded_start) else {
-        return None;
-    };
-    let ends = fields.next() == Some(HOLDER_ENDS);
-    match process::start_of(holder) {
-        ProcessStart::Live(running) if running == start => Some(KeyLine { pid: holder, ends }),
+    let mut bytes = [0u8; 128];
+    let count = lock.read_at(&mut bytes, 0).unwrap_or(0);
+    let read: &[u8] = bytes.get(..count).unwrap_or_default();
+    let line = KeyLine::parse(str::from_utf8(read).unwrap_or_default())?;
+    match process::start_of(line.pid) {
+        ProcessStart::Live(running) if running == line.start => Some(line),
         ProcessStart::Live(_) | ProcessStart::Gone | ProcessStart::Unknown(_) => None,
     }
 }
@@ -4570,11 +4639,11 @@ mod tests {
         });
     }
 
-    /// Writes the state file of a daemon of this process, with `owner` as its owner.
+    /// Names `owner`, a live process, in the key lock of an earlier run.
     #[cfg(all(unix, feature = "host"))]
-    fn state_file_with_owner(state: &Path, owner: u32) {
-        let written = serde_json::json!({ "pid": process::id(), "owner_pid": owner });
-        fs::write(state, written.to_string()).expect("the state file");
+    fn name_owner(earlier: &fs::File, owner: &Sleeper) {
+        let owner = super::Owner::try_new(owner.0.id()).expect("a live owner");
+        super::say_holder_owner(earlier, owner).expect("the line of the holder");
     }
 
     /// A second start beside a daemon that stays is a twin: it gets its refusal at once, with no wait.
@@ -4584,9 +4653,9 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let dir = TempDir::new("habilis-wait-live-owner");
             let state = dir.path().join("session.json");
-            let _earlier = earlier_run_of(&state);
+            let earlier = earlier_run_of(&state);
             let owner = Sleeper::spawn();
-            state_file_with_owner(&state, owner.0.id());
+            name_owner(&earlier, &owner);
             let options = membership::JoinOptions::default();
             let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
             let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
@@ -4609,12 +4678,11 @@ mod tests {
         ::habilis_network_test_tracing::run(guard, async {
             let dir = TempDir::new("habilis-wait-gone-owner");
             let state = dir.path().join("session.json");
-            let _earlier = earlier_run_of(&state);
-            let mut owner = process::Command::new("true")
-                .spawn()
-                .expect("a process that ends");
-            owner.wait().expect("the process ended");
-            state_file_with_owner(&state, owner.id());
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            // the drop ends the owner and reaps it
+            drop(owner);
             let options = membership::JoinOptions::default();
             let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
             let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
@@ -4665,9 +4733,9 @@ mod tests {
             let dir = TempDir::new("habilis-wait-ends-live");
             let state = dir.path().join("session.json");
             let earlier = earlier_run_of(&state);
-            super::say_holder_ends(&earlier).expect("the line of the holder");
             let owner = Sleeper::spawn();
-            state_file_with_owner(&state, owner.0.id());
+            name_owner(&earlier, &owner);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
             let (waited, _) = wait_of_a_start_on(state).await;
             assert_eq!(
                 waited,
@@ -4677,6 +4745,7 @@ mod tests {
         });
     }
 
+    /// The end of an agent: its daemon sees the owner go and says that it ends.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_start_waits_for_a_run_that_says_it_ends_and_whose_owner_is_gone() {
@@ -4686,12 +4755,10 @@ mod tests {
             let dir = TempDir::new("habilis-wait-ends-gone");
             let state = dir.path().join("session.json");
             let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            drop(owner);
             super::say_holder_ends(&earlier).expect("the line of the holder");
-            let mut owner = process::Command::new("true")
-                .spawn()
-                .expect("a process that ends");
-            owner.wait().expect("the process ended");
-            state_file_with_owner(&state, owner.id());
             let (waited, _) = wait_of_a_start_on(state).await;
             assert_eq!(
                 waited,
@@ -4701,8 +4768,7 @@ mod tests {
         });
     }
 
-    /// A run that says nothing and shows no state file stays: it can be a run that writes none, or one that is
-    /// still in its setup.
+    /// A run that says nothing and names no owner stays: it can be a run with no owner, or one of an older release.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn a_start_beside_a_run_that_says_nothing_does_not_wait() {
@@ -4713,6 +4779,35 @@ mod tests {
             let (waited, slept) = wait_of_a_start_on(state).await;
             assert_eq!(waited, None, "the start waited for a run that stays");
             assert_eq!(slept, Duration::ZERO, "the start slept");
+        });
+    }
+
+    /// The line grows by words, so a later word keeps an earlier one. An older release reads the first 2 words only.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_line_of_a_holder_keeps_its_owner_when_it_says_that_it_ends() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-line");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+
+            let line = super::key_line(&earlier).expect("the line of this process");
+            assert!(line.ends, "the line does not say that the run ends");
+            assert_eq!(
+                line.owner.map(super::Owner::pid),
+                Some(owner.0.id()),
+                "the line lost the owner"
+            );
+            let text = fs::read_to_string(super::key_lock_path(&state)).expect("the lock file");
+            let first: Vec<&str> = text.split_whitespace().take(2).collect();
+            assert_eq!(
+                first,
+                [process::id().to_string(), line.start.to_string()],
+                "an older release does not find the holder: {text:?}"
+            );
         });
     }
 

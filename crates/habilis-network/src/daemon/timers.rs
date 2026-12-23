@@ -43,6 +43,19 @@ pub(crate) fn tick_prune(state: &mut EventLoopState, sink: &dyn NodeSink) {
     }
 }
 
+/// Writes the state file, and makes each file of the run again when it is gone and sets its access time: a
+/// cleaner of the temporary folder deletes a file that nobody touches.
+pub(crate) fn keep_files(state: &mut EventLoopState) {
+    state.write_peer_count();
+    #[cfg(feature = "host")]
+    if let Some(folder) = state.keep_fresh.refresh(SystemTime::now()) {
+        // A walk reads the folder and touches each file: blocking calls, kept off the runtime.
+        drop(task::spawn_blocking(move || {
+            folder_walk::touch_files_under(&folder);
+        }));
+    }
+}
+
 /// Re-asserts `peer_count` + `last_updated` into the state
 /// file so external readers can treat a fresh `last_updated` as
 /// liveness. No-op without `--state-file`.
@@ -62,14 +75,7 @@ pub(crate) async fn tick_state_refresh(
     endpoint: &Endpoint,
     gossip: &Gossip,
 ) {
-    state.write_peer_count();
-    #[cfg(feature = "host")]
-    if let Some(folder) = state.keep_fresh.refresh(SystemTime::now()) {
-        // A walk reads the folder and touches each file: blocking calls, kept off the runtime.
-        drop(task::spawn_blocking(move || {
-            folder_walk::touch_files_under(&folder);
-        }));
-    }
+    keep_files(state);
     let roster_len = state.peers.len();
     let link_len = state.linked_endpoints.len();
 

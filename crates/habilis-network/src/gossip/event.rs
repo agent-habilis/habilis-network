@@ -51,7 +51,7 @@ pub enum NodeEvent {
     /// A newer run of this member is active elsewhere, for example a copy of its state file on another
     /// computer. This run stops as the member: it says the goodbye of its own session, leaves the network and
     /// sends nothing more. It answers the requests of its app about what it has, until a quit or the end of its
-    /// session.
+    /// session, and its state file then has `superseded_by`.
     Superseded {
         /// The nickname of this member.
         nickname: Nickname,
