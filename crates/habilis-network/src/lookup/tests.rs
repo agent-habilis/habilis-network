@@ -25,7 +25,7 @@ use n0_future::{task, time};
 use std::io;
 use std::net;
 use std::time::Duration as std_Duration;
-#[cfg(all(feature = "host", feature = "mdns"))]
+#[cfg(feature = "host")]
 use tokio::sync::mpsc;
 #[cfg(feature = "host")]
 use tokio::time as tokio_time;
@@ -940,6 +940,104 @@ fn a_refusal_from_a_listener_of_our_identity_is_not_a_foreign_mesh() {
             "a listener that refused is not another mesh: it proved no identity"
         );
         assert_ne!(answer, ProbeAnswer::Ours, "a refused dial did not open");
+    });
+}
+
+/// The router of a peer serves each protocol that another peer dials. A dial with a protocol that the router does not
+/// serve fails in the handshake, and a member that sends takes the relay or tries again: nothing else tells that a
+/// protocol is gone. The chunk protocol is added by the caller of `build_mesh`, and `chunked_state_loopback` covers it.
+#[test]
+fn the_router_of_a_peer_serves_each_protocol_that_a_peer_dials() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
+        use iroh_gossip::net::GOSSIP_ALPN;
+
+        use super::{TransportHandles, build_endpoint, build_mesh};
+        use crate::transport::{self, IceProfile, SignalAdmission, UnicastAcceptor};
+
+        let bind = |protocols: Vec<Vec<u8>>| async {
+            let handles = TransportHandles::default();
+            build_endpoint(&LookupOpts::loopback(), None, None, protocols, handles)
+                .await
+                .expect("a loopback endpoint")
+        };
+        let node = bind(vec![GOSSIP_ALPN.to_vec()]).await;
+        let address = node.addr();
+        let handle = WebRtcHandle::new(WebRtcTransport::new(node.id()));
+        let (frames_tx, _frames) = mpsc::channel(1);
+        let (_gossip, router, _book) = build_mesh(
+            node,
+            5,
+            Some(UnicastAcceptor::for_test(
+                frames_tx,
+                PayloadPath::RelayAllowed,
+            )),
+            Some((
+                handle,
+                SignalAdmission::new(4),
+                IceProfile { host_only: true },
+            )),
+            PathGate::SelectedOnly,
+            habilis_network_iroh_transport_util::ProtocolSet::default(),
+            GatePolicy {
+                relay_transport: true,
+                needs_session: false,
+            },
+        );
+        let dialer = bind(Vec::new()).await;
+
+        let mut refused = Vec::new();
+        for protocol in [
+            GOSSIP_ALPN,
+            webrtc::NUDGE_ALPN,
+            transport::UNICAST_ALPN,
+            transport::MESH_WEBRTC_SIGNAL_ALPN,
+        ] {
+            if let Err(error) = dialer.connect(address.clone(), protocol).await {
+                refused.push((String::from_utf8_lossy(protocol), error.to_string()));
+            }
+        }
+
+        dialer.close().await;
+        let _ = router.shutdown().await;
+        assert!(refused.is_empty(), "protocols not served: {refused:?}");
+    });
+}
+
+/// A process that is not a node of the test can dial a port of the test. An example is a member of another mesh of the
+/// host, which looks for its rendezvous at a port that the holder left. The router of the node logs a WARN for that dial,
+/// and the guard of the test does not count it.
+#[test]
+fn a_dial_of_a_stranger_with_an_unknown_protocol_fails_no_test() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use iroh::protocol::Router;
+
+        use super::{TransportHandles, build_endpoint};
+
+        let bind = || async {
+            let handles = TransportHandles::default();
+            build_endpoint(&LookupOpts::loopback(), None, None, Vec::new(), handles)
+                .await
+                .expect("a loopback endpoint")
+        };
+        let node = bind().await;
+        let router = Router::builder(node.clone())
+            .accept(webrtc::NUDGE_ALPN, webrtc::NudgeAcceptor)
+            .spawn();
+        let stranger = bind().await;
+
+        let dialed = stranger.connect(node.addr(), b"stranger/1").await;
+
+        assert!(dialed.is_err(), "the node serves no protocol of a stranger");
+        let logged = time::timeout(std_Duration::from_secs(5), async {
+            while !::habilis_network_test_tracing::saw_warn("iroh::protocol", "error 120") {
+                time::sleep(std_Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stranger.close().await;
+        let _ = router.shutdown().await;
+        assert!(logged.is_ok(), "the router did not log the dial");
     });
 }
 
