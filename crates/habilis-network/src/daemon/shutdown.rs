@@ -72,6 +72,9 @@ pub(super) async fn shutdown<Driver: NodeDriver>(
     context: &HandlerCtx<'_>,
     quit: &QuitParams<'_>,
 ) {
+    // First, so that a start of the same member that comes during this shutdown waits for it.
+    #[cfg(feature = "host")]
+    state.keep_fresh.say_ends();
     // Release app-owned resources (fail parked app waiters, close the
     // blob-serving endpoint whose store spool is dropped with it).
     app.on_shutdown(state, context).await;

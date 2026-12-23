@@ -1351,6 +1351,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
     /// run asked for it. An error ends the run as it returns.
     async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+        // A superseded run and a run that ends by an error come here with no `shutdown()` before them.
+        #[cfg(feature = "host")]
+        self.state.keep_fresh.say_ends();
         self.leave_network().await;
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.

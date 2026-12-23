@@ -327,6 +327,34 @@ fn node_leave_for(router: Duration) -> Duration {
         .saturating_add(router.max(ROUTER_SHUTDOWN))
 }
 
+/// The margin of [`earlier_run_wait`] over the parts of an end that it sums.
+#[cfg(all(unix, feature = "host"))]
+const EARLIER_RUN_MARGIN: Duration = Duration::from_secs(1);
+
+/// The live value of how long a start waits for an earlier run of its member that ends: the owner watch sees the
+/// exit of the owner, the goodbye leaves, then 1 close budget and the bound of the router, and a margin. A usual end
+/// takes 1 to 5 s, and the wait ends with the run. [`NODE_LEAVE`] is longer: it counts the 3 close budgets of the
+/// worst leave.
+///
+/// # Examples
+///
+/// It is longer than the watch of the owner and a goodbye.
+///
+/// ```
+/// use habilis_network_util::tuning::{LEFT_PROPAGATION, earlier_run_wait, ppid_watch_interval};
+///
+/// assert!(earlier_run_wait() > ppid_watch_interval() + LEFT_PROPAGATION);
+/// ```
+#[cfg(all(unix, feature = "host"))]
+#[must_use]
+pub fn earlier_run_wait() -> Duration {
+    ppid_watch_interval()
+        .saturating_add(LEFT_PROPAGATION)
+        .saturating_add(RENDEZVOUS_CLOSE)
+        .saturating_add(router_shutdown())
+        .saturating_add(EARLIER_RUN_MARGIN)
+}
+
 /// The live value of the longest wait between two probe rounds that found no lower rung, after any override in the process tuning.
 ///
 /// # Examples

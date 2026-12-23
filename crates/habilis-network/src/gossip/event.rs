@@ -1,3 +1,4 @@
+use crate::gossip::held_by_earlier_run::HeldByEarlierRun;
 use crate::protocol::meshes::MeshName;
 use crate::protocol::messages::Authored;
 use crate::protocol::{AuthorKey, Channel, MeshId, Nickname};
@@ -41,6 +42,12 @@ pub enum NodeEvent {
     Info(String),
     /// An error line.
     Error(String),
+    /// An earlier run of this member ends and is still there. The start waits for it, and then it goes on. A
+    /// start says this 1 time at the most.
+    WaitsForEarlierRun {
+        /// What the earlier run still holds.
+        held: HeldByEarlierRun,
+    },
     /// A newer run of this member is active elsewhere, for example a copy of its state file on another
     /// computer. This run stops as the member: it says the goodbye of its own session, leaves the network and
     /// sends nothing more. It answers the requests of its app about what it has, until a quit or the end of its

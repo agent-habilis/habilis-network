@@ -148,6 +148,19 @@ impl KeepFresh {
         }
     }
 
+    /// Says in the key lock that this run ends, so that a start that meets it waits for it and is not refused.
+    pub(in crate::daemon) fn say_ends(&self) {
+        let kept = self
+            .member
+            .as_ref()
+            .and_then(|member| member.key_lock.as_ref());
+        if let Some(kept) = kept
+            && let Err(error) = setup::say_holder_ends(kept.lock.file())
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read that this run ends");
+        }
+    }
+
     /// Keeps the control socket that the run bound: the refresh binds it again when its file is gone.
     pub(crate) fn keep_socket(&mut self, socket: Option<KeptSocket>) {
         self.socket = socket;

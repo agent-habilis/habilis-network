@@ -2,6 +2,9 @@
 //! removes the file. A handler that is not in yet leaves the default action: the process ends and
 //! the file of a dead process stays, a ghost pill on the statusline. The node runs in a child
 //! process, because the default action, and the quit of a CLI daemon, end the process.
+//!
+//! A new start of the same member waits for a run that says in its key lock that it ends, so the
+//! line is pinned here too, at the goodbye, while the lock is still held.
 
 #![cfg(all(unix, feature = "host"))]
 
@@ -11,7 +14,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io, process, thread};
 
 use habilis_network::embed::{
-    AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, SilentSink,
+    AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, NodeEvent, NodeSink,
 };
 use habilis_network::protocol::messages::Authored;
 use habilis_network::protocol::{MeshConfig, MeshName, Nickname};
@@ -23,6 +26,30 @@ use habilis_network::runtime::{SetupKind, SetupParams, run, setup_mesh};
 const CHILD: &str = "HABILIS_TEST_SIGNAL_AT_STATE_FILE_CHILD";
 
 const NAME: &str = "a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown";
+
+/// What the child saw when it said its goodbye, the first network step of its shutdown.
+const AT_GOODBYE: &str = "at-goodbye";
+
+/// Writes down, at the goodbye, whether the key lock says that the run ends and whether it is held.
+struct AtGoodbye {
+    dir: PathBuf,
+}
+
+impl NodeSink for AtGoodbye {
+    fn emit(&self, event: NodeEvent) {
+        if !matches!(event, NodeEvent::Info(line) if line.starts_with("left ")) {
+            return;
+        }
+        let path = self.dir.join("member.key.lock");
+        let says_ends = fs::read_to_string(&path)
+            .expect("the key lock file")
+            .ends_with(" ends\n");
+        let lock = fs::File::open(&path).expect("the key lock file");
+        let lock_held = matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock));
+        let saw = format!("says that it ends: {says_ends}, lock held: {lock_held}");
+        fs::write(self.dir.join(AT_GOODBYE), saw).expect("the report of the child");
+    }
+}
 
 /// Sends its own process a signal from the hook that seeds the state file.
 struct SignalAtStateFile;
@@ -94,7 +121,10 @@ fn run_child(dir: &Path) {
                 invite_only: false,
             };
             let nickname = Nickname::try_new("member").expect("a nickname");
-            let params: SetupParams = SetupParams::new(nickname, SilentSink::default())
+            let sink = AtGoodbye {
+                dir: dir.to_path_buf(),
+            };
+            let params: SetupParams = SetupParams::new(nickname, sink)
                 .runtime_base(base)
                 .state_file(dir.join("member.json"));
             let config = setup_mesh(kind, params)
@@ -112,14 +142,17 @@ fn run_child(dir: &Path) {
     );
 }
 
-#[test]
-fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
+/// How a daemon that its signal ended left its folder.
+struct Ended {
+    dir: PathBuf,
+    status: ExitStatus,
+    stdout: String,
+}
+
+/// Runs the child of this file to its end. The caller removes the folder.
+fn end_a_daemon() -> Ended {
     // For `read_to_string` on the pipe of the child.
     use std::io::Read as _;
-    if let Some(dir) = env::var_os(CHILD) {
-        run_child(&PathBuf::from(dir));
-        return;
-    }
     // A short base: the IPC socket of the child lives under this directory, and a unix socket path is capped at 104 bytes
     // (`sun_path`) on macOS. Under `env::temp_dir()` (`/var/folders/..../T/`) with the long name that was 118 bytes: the bind failed
     // and the child exited with 101.
@@ -165,6 +198,24 @@ fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
         pipe.read_to_string(&mut stdout)
             .expect("the output of the child can be read");
     }
+    Ended {
+        dir,
+        status,
+        stdout,
+    }
+}
+
+#[test]
+fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
+    if let Some(dir) = env::var_os(CHILD) {
+        run_child(&PathBuf::from(dir));
+        return;
+    }
+    let Ended {
+        dir,
+        status,
+        stdout,
+    } = end_a_daemon();
     let left = dir.join("member.json").exists();
     fs::remove_dir_all(&dir).ok();
     assert_eq!(
@@ -177,4 +228,16 @@ fn a_signal_when_the_state_file_is_made_takes_the_graceful_shutdown() {
         "the daemon reached no state file, so no signal was sent: {stdout}"
     );
     assert!(!left, "the graceful shutdown removes the state file");
+}
+
+#[test]
+fn the_key_lock_says_that_the_run_ends_and_stays_held_at_the_goodbye() {
+    let Ended { dir, stdout, .. } = end_a_daemon();
+    let saw = fs::read_to_string(dir.join(AT_GOODBYE));
+    fs::remove_dir_all(&dir).ok();
+    assert_eq!(
+        saw.ok().as_deref(),
+        Some("says that it ends: true, lock held: true"),
+        "a new start would be refused during this shutdown: {stdout}"
+    );
 }

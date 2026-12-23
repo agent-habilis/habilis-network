@@ -171,7 +171,9 @@ fn classify(event: NodeEvent) -> Option<MembershipEvent> {
         }),
         NodeEvent::Info(text) => Some(MembershipEvent::Info { text }),
         NodeEvent::Error(text) => Some(MembershipEvent::Error { text }),
-        NodeEvent::PingReport { .. } | NodeEvent::Superseded { .. } => None,
+        NodeEvent::PingReport { .. }
+        | NodeEvent::Superseded { .. }
+        | NodeEvent::WaitsForEarlierRun { .. } => None,
     }
 }
 

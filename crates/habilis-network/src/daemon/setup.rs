@@ -6,11 +6,14 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{mem, sync};
+use std::time::Duration;
 #[cfg(all(unix, feature = "host"))]
-use std::{time::Duration, time::Instant};
+use std::time::Instant;
+use std::{mem, sync};
 #[cfg(feature = "host")]
 use tokio::task;
+#[cfg(all(unix, feature = "host"))]
+use tokio::time;
 mod injected_endpoint;
 mod setup_kind;
 mod setup_params;
@@ -37,6 +40,8 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::gossip::event::{NodeEvent, NodeSink};
+#[cfg(all(unix, feature = "host"))]
+use crate::gossip::held_by_earlier_run::HeldByEarlierRun;
 use crate::lookup;
 use crate::protocol::crypto::Password;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport};
@@ -685,14 +690,122 @@ pub async fn setup_mesh(
     params: SetupParams,
 ) -> Result<EventLoopConfig, SetupError> {
     check_max_connections(params.max_connections)?;
-    #[cfg(feature = "host")]
-    refuse_twin(&kind, params.runtime_base.as_deref(), &params.author).await?;
-    // `Box::pin` keeps the assembly future off the frame of every caller that awaits it, so those
-    // callers stay under clippy's `large_futures` threshold. The size depends on the target, so
-    // boxing the one await is more robust than shaving fields.
-    Box::pin(setup_mesh_inner(kind, params))
+    #[cfg(all(unix, feature = "host"))]
+    let waited = wait_for_earlier_run(&kind, &params)
         .await
-        .map_err(SetupError::of_setup)
+        .map_err(SetupError::of_setup)?;
+    #[cfg(not(all(unix, feature = "host")))]
+    let waited: Option<Duration> = None;
+    let set_up = async move {
+        #[cfg(feature = "host")]
+        refuse_twin(&kind, params.runtime_base.as_deref(), &params.author).await?;
+        // `Box::pin` keeps the assembly future off the frame of every caller that awaits it, so those
+        // callers stay under clippy's `large_futures` threshold. The size depends on the target, so
+        // boxing the one await is more robust than shaving fields.
+        Box::pin(setup_mesh_inner(kind, params))
+            .await
+            .map_err(SetupError::of_setup)
+    };
+    set_up.await.map_err(|refusal| match waited {
+        Some(waited) => refusal.after_wait(waited),
+        None => refusal,
+    })
+}
+
+/// The log line of a start that waits for an earlier run of its member.
+#[cfg(all(unix, feature = "host"))]
+const EARLIER_RUN_WAIT: &str = "waits for the earlier daemon on this state file to end";
+
+/// The pause between 2 looks for an earlier run.
+#[cfg(all(unix, feature = "host"))]
+const EARLIER_RUN_CHECK: Duration = Duration::from_millis(100);
+
+/// Waits while an earlier run of this member ends, [`tuning::earlier_run_wait`] at the most: an agent that exits
+/// and starts again at once meets the daemon of its old run while that daemon ends. The wait refuses nothing: the
+/// step that meets a run that is still there refuses it.
+#[cfg(all(unix, feature = "host"))]
+async fn wait_for_earlier_run(kind: &SetupKind, params: &SetupParams) -> Result<Option<Duration>> {
+    let mesh = known_mesh_id(kind);
+    let state = early_keys_state_path(
+        kind,
+        params.state_file.as_deref(),
+        params.runtime_base.as_deref(),
+        params.keys_in_default_state,
+        &params.author,
+    )?;
+    let base = params.runtime_base.as_deref();
+    let gone = async {
+        let mut said = false;
+        while let Some(held) =
+            earlier_run_that_ends(base, mesh.as_ref(), &params.author, state.as_deref()).await
+        {
+            if !said {
+                said = true;
+                tracing::warn!(target: "habilis_network::lifecycle", ?held, "{EARLIER_RUN_WAIT}");
+                params.sink.emit(NodeEvent::WaitsForEarlierRun { held });
+            }
+            time::sleep(EARLIER_RUN_CHECK).await;
+        }
+    };
+    let bound = tuning::earlier_run_wait();
+    let stays = time::timeout(bound, gone).await.is_err();
+    Ok(stays.then_some(bound))
+}
+
+/// What an earlier run of the member holds, when that run ends (see [`holder_ends`]). Each other run stays, and the
+/// setup refuses a twin of it at once.
+#[cfg(all(unix, feature = "host"))]
+async fn earlier_run_that_ends(
+    base: Option<&Path>,
+    mesh: Option<&MeshId>,
+    author: &Nickname,
+    state: Option<&Path>,
+) -> Option<HeldByEarlierRun> {
+    use super::registry;
+    use crate::transport::ipc;
+    if let Some(state) = state
+        && held_by(&key_lock_path(state), key_holder).is_some()
+    {
+        return holder_ends(state).then_some(HeldByEarlierRun::StateFile);
+    }
+    let (base, mesh) = base.zip(mesh)?;
+    let record = held_by(&registry::daemon_lock_path(base, mesh, author), live_record);
+    if record.is_none() && !ipc::daemon_answers(base, mesh, author).await {
+        return None;
+    }
+    let of_holder = record.map(|record| record.state_file);
+    let state = of_holder.as_deref().or(state);
+    state
+        .is_some_and(holder_ends)
+        .then_some(HeldByEarlierRun::Nickname)
+}
+
+/// Whether the run that the key lock of `state` names ends: it says so there, or its state file shows an owner that
+/// does not run. A run that says nothing stays, so a start beside it is refused at once. The lock can be free again
+/// when this reads it: a run lets go of the key lock and of the daemon lock one after the other.
+#[cfg(all(unix, feature = "host"))]
+fn holder_ends(state: &Path) -> bool {
+    use super::{registry, state_file};
+    use crate::util::process;
+    use crate::util::process_start::ProcessStart;
+    let lock = registry::open_existing(&key_lock_path(state)).ok();
+    let Some(holder) = lock.and_then(|lock| key_line(&lock)) else {
+        return false;
+    };
+    let gone = |pid| matches!(process::start_of(pid), ProcessStart::Gone);
+    holder.ends
+        || state_file::read_session_entry(state)
+            .is_some_and(|entry| entry.pid == Some(holder.pid) && entry.owner_pid.is_some_and(gone))
+}
+
+/// The holder that the record of the lock file at `lock_path` names, while the lock is held.
+#[cfg(all(unix, feature = "host"))]
+fn held_by<Holder>(lock_path: &Path, holder: fn(&File) -> Option<Holder>) -> Option<Holder> {
+    use super::registry;
+    use std::fs::TryLockError;
+    let file = registry::open_existing(lock_path).ok()?;
+    let holder = holder(&file)?;
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock)).then_some(holder)
 }
 
 /// Refuses a start of a nickname on a mesh while a daemon of that pair answers on its control socket in the runtime
@@ -1016,12 +1129,49 @@ fn record_key_holder(lock: &mut File) -> Result<()> {
     Ok(())
 }
 
-/// The pid of the live process that holds the key lock `lock`, if the lock file names one. It is read from the checked handle of
-/// the lock file, so no second open goes round the checks of [`open_lock`]. The file keeps the line of an
-/// earlier holder until the next holder writes its own, so the pid counts only when a process with that pid
-/// runs with the recorded start.
+/// The pid of the live process that holds the key lock `lock`, if the lock file names one.
 #[cfg(all(unix, feature = "host"))]
 fn key_holder(lock: &File) -> Option<u32> {
+    key_line(lock).map(|holder| holder.pid)
+}
+
+/// What the line of a key lock says of its holder.
+#[cfg(all(unix, feature = "host"))]
+#[derive(Debug, Clone, Copy)]
+struct KeyLine {
+    pid: u32,
+    /// The run said that it ends, see [`say_holder_ends`].
+    ends: bool,
+}
+
+/// The third word of the line of a holder that ends.
+#[cfg(all(unix, feature = "host"))]
+const HOLDER_ENDS: &str = "ends";
+
+/// Say in the key lock `lock`, which this process holds, that its run ends, so that a start that meets the run waits
+/// for it and is not refused. The new line only adds to the old one and no cut comes first, so a reader never finds
+/// the file empty.
+///
+/// # Errors
+/// The line cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn say_holder_ends(lock: &File) -> io::Result<()> {
+    use crate::util::process;
+    use crate::util::process_start::ProcessStart;
+    use std::os::unix::fs::FileExt as _;
+    use std::process as std_process;
+    let pid = std_process::id();
+    let ProcessStart::Live(start) = process::start_of(pid) else {
+        return Ok(());
+    };
+    lock.write_all_at(format!("{pid} {start} {HOLDER_ENDS}\n").as_bytes(), 0)
+}
+
+/// The line of the key lock `lock`. It is read from the checked handle of the lock file, so no second open goes
+/// round the checks of [`open_lock`]. The file keeps the line of an earlier holder until the next holder writes its
+/// own, so the line counts only when a process with its pid runs with the recorded start.
+#[cfg(all(unix, feature = "host"))]
+fn key_line(lock: &File) -> Option<KeyLine> {
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
     use std::os::unix::fs::FileExt as _;
@@ -1035,8 +1185,9 @@ fn key_holder(lock: &File) -> Option<u32> {
     let (Some(holder), Some(start)) = (recorded_pid, recorded_start) else {
         return None;
     };
+    let ends = fields.next() == Some(HOLDER_ENDS);
     match process::start_of(holder) {
-        ProcessStart::Live(running) if running == start => Some(holder),
+        ProcessStart::Live(running) if running == start => Some(KeyLine { pid: holder, ends }),
         ProcessStart::Live(_) | ProcessStart::Gone | ProcessStart::Unknown(_) => None,
     }
 }
@@ -1233,6 +1384,7 @@ async fn refuse_answering_socket(
             mesh: mesh.clone(),
             nickname: author.clone(),
             holder: DaemonHolder::Socket,
+            waited: None,
         });
     }
     Ok(())
@@ -1305,6 +1457,7 @@ fn lock_of_start(
     match take_daemon_lock_in(&claim, held)? {
         LockTry::Taken(file) => Ok(Some(DaemonLock::new(file, claim))),
         LockTry::Held { holder } => Err(anyhow::Error::from(SetupError::DaemonRuns {
+            waited: None,
             mesh: mesh.clone(),
             nickname: author.clone(),
             holder: holder.map_or(DaemonHolder::Lock(claim.lock_path), DaemonHolder::Process),
@@ -1356,17 +1509,21 @@ fn daemon_claim(
     }))
 }
 
+/// The record of the daemon lock, when it names a process that runs.
+#[cfg(all(unix, feature = "host"))]
+fn live_record(lock: &File) -> Option<super::registry::DaemonRecord> {
+    use super::registry::{self, DaemonRecord};
+    let written: Option<DaemonRecord> = registry::record_in(lock).ok().flatten();
+    written.filter(|line| matches!(line.state(), registry::DaemonState::Live))
+}
+
 /// The pid of the live daemon that the record in the held lock file `lock` names, read from the handle that was
 /// checked, with no second open of the path. The first start takes the lock
 /// before it writes its record, so for a moment the file holds the record of an earlier daemon: a pid that does not
 /// run now with the recorded start is not the holder, and the system may have given it to another process.
 #[cfg(all(unix, feature = "host"))]
 fn daemon_holder(lock: &File) -> Option<u32> {
-    use super::registry::{self, DaemonRecord};
-    let written: Option<DaemonRecord> = registry::record_in(lock).ok().flatten();
-    let holder: Option<DaemonRecord> =
-        written.filter(|line| matches!(line.state(), registry::DaemonState::Live));
-    holder.map(|line| line.pid)
+    live_record(lock).map(|line| line.pid)
 }
 
 /// Why a run whose lock file is no longer at its path does not start: the daemon that holds the file at the path, or
@@ -1385,6 +1542,7 @@ fn lost_lock(mesh: &MeshId, author: &Nickname, lock_path: &Path) -> SetupError {
     };
     match file.try_lock() {
         Err(TryLockError::WouldBlock) => SetupError::DaemonRuns {
+            waited: None,
             mesh: mesh.clone(),
             nickname: author.clone(),
             holder: daemon_holder(&file).map_or_else(
@@ -1512,12 +1670,11 @@ compile_error!(
 /// The error of a start that finds the member key held.
 #[cfg(all(unix, feature = "host"))]
 fn key_held_error(state: &Path, holder: Option<u32>) -> anyhow::Error {
-    let holder_pid: String = holder.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
-    anyhow::anyhow!(
-        "another daemon still runs on this state file and holds the member key {} (pid {}): wait for it to exit and retry, or use another --state-file",
-        key_path(state).display(),
-        holder_pid
-    )
+    anyhow::Error::from(SetupError::KeyHeld {
+        key_file: key_path(state),
+        holder,
+        waited: None,
+    })
 }
 
 /// The longest that a start waits for the run lock in all, whatever the counter does: a holder that keeps
@@ -4366,6 +4523,327 @@ mod tests {
         }
     }
 
+    /// The key lock of an earlier run of `state`, held by this process.
+    #[cfg(all(unix, feature = "host"))]
+    fn earlier_run_of(state: &Path) -> fs::File {
+        let taken = super::take_key_lock(&super::key_lock_path(state)).expect("the lock file");
+        let super::LockTry::Taken(lock) = taken else {
+            panic!("the lock of a new folder is free");
+        };
+        lock
+    }
+
+    /// An agent that restarts at once meets the key lock of its old run while that run ends: the start waits
+    /// for it, and it is not refused.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_an_earlier_run_that_ends() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-served");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let ending = tokio::spawn(async move {
+                time::sleep(Duration::from_millis(700)).await;
+                drop(earlier);
+            });
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .state_file(state);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("the start waits for the earlier run");
+            ending.await.expect("the earlier run ends");
+            config
+                .endpoints
+                .router
+                .shutdown()
+                .await
+                .expect("the router stops");
+            if let Some(handle) = config.transports.multihop.as_ref() {
+                handle.close().await;
+            }
+        });
+    }
+
+    /// Writes the state file of a daemon of this process, with `owner` as its owner.
+    #[cfg(all(unix, feature = "host"))]
+    fn state_file_with_owner(state: &Path, owner: u32) {
+        let written = serde_json::json!({ "pid": process::id(), "owner_pid": owner });
+        fs::write(state, written.to_string()).expect("the state file");
+    }
+
+    /// A second start beside a daemon that stays is a twin: it gets its refusal at once, with no wait.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_beside_a_run_with_a_live_owner_does_not_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-live-owner");
+            let state = dir.path().join("session.json");
+            let _earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            state_file_with_owner(&state, owner.0.id());
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+            time::pause();
+            let began = time::Instant::now();
+            let stayed = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            assert_eq!(stayed, None, "the start waited for a run that stays");
+            assert_eq!(began.elapsed(), Duration::ZERO, "the start slept");
+        });
+    }
+
+    /// A daemon whose owner is gone ends, so a start waits for it.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_a_run_whose_owner_is_gone() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-gone-owner");
+            let state = dir.path().join("session.json");
+            let _earlier = earlier_run_of(&state);
+            let mut owner = process::Command::new("true")
+                .spawn()
+                .expect("a process that ends");
+            owner.wait().expect("the process ended");
+            state_file_with_owner(&state, owner.id());
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+            time::pause();
+            let stayed = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            assert_eq!(
+                stayed,
+                Some(tuning::earlier_run_wait()),
+                "the start did not wait for a run that ends"
+            );
+        });
+    }
+
+    /// A mesh that a start can join, and its id.
+    #[cfg(all(unix, feature = "host"))]
+    fn loopback_mesh() -> (Mesh, MeshId) {
+        use crate::protocol::{MeshConfig, MeshName, Seed};
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([7u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        (mesh, id)
+    }
+
+    /// What a new start on `state` waits for on a paused clock, and how long it slept.
+    #[cfg(all(unix, feature = "host"))]
+    async fn wait_of_a_start_on(state: PathBuf) -> (Option<Duration>, Duration) {
+        let options = membership::JoinOptions::default();
+        let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+        let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+        time::pause();
+        let began = time::Instant::now();
+        let waited = super::wait_for_earlier_run(&kind, &params)
+            .await
+            .expect("the wait refuses nothing");
+        (waited, began.elapsed())
+    }
+
+    /// A signal ends a daemon and not its owner, so the word of the run counts beside an owner that runs.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_a_run_that_says_it_ends_beside_a_live_owner() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-ends-live");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let owner = Sleeper::spawn();
+            state_file_with_owner(&state, owner.0.id());
+            let (waited, _) = wait_of_a_start_on(state).await;
+            assert_eq!(
+                waited,
+                Some(tuning::earlier_run_wait()),
+                "the run says that it ends, so its key lock is free soon"
+            );
+        });
+    }
+
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_a_run_that_says_it_ends_and_whose_owner_is_gone() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-ends-gone");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let mut owner = process::Command::new("true")
+                .spawn()
+                .expect("a process that ends");
+            owner.wait().expect("the process ended");
+            state_file_with_owner(&state, owner.id());
+            let (waited, _) = wait_of_a_start_on(state).await;
+            assert_eq!(
+                waited,
+                Some(tuning::earlier_run_wait()),
+                "the run says that it ends, and its owner is gone too"
+            );
+        });
+    }
+
+    /// A run that says nothing and shows no state file stays: it can be a run that writes none, or one that is
+    /// still in its setup.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_beside_a_run_that_says_nothing_does_not_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-silent");
+            let state = dir.path().join("session.json");
+            let _earlier = earlier_run_of(&state);
+            let (waited, slept) = wait_of_a_start_on(state).await;
+            assert_eq!(waited, None, "the start waited for a run that stays");
+            assert_eq!(slept, Duration::ZERO, "the start slept");
+        });
+    }
+
+    /// A member in this process with a runtime base and no state file holds the daemon lock, and its record names a
+    /// state file that no run writes. A twin of it is refused at once.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_beside_a_run_that_writes_no_state_file_does_not_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-no-file");
+            let base = dir.path();
+            let (mesh, mesh_id) = loopback_mesh();
+            let author = Nickname::try_new("twin").expect("a nickname");
+            let _earlier = super::hold_daemon_lock_now(Some(base), &mesh_id, &author, None)
+                .expect("the daemon lock of the first member")
+                .expect("a runtime base has a daemon lock");
+            let params =
+                super::SetupParams::new(author, embed::SilentSink).runtime_base(base.to_path_buf());
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+            time::pause();
+            let began = time::Instant::now();
+            let waited = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            let slept = began.elapsed();
+            assert_eq!(waited, None, "the start waited for a run that stays");
+            assert_eq!(slept, Duration::ZERO, "the start slept");
+        });
+    }
+
+    /// A start with another state file meets the daemon lock of the run. The record names the state file of that run,
+    /// and the run says in its key lock that it ends, also after it gave that lock back.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_the_daemon_lock_of_a_run_that_says_it_ends() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-record");
+            let base = dir.path();
+            let state = base.join("old.json");
+            let (mesh, mesh_id) = loopback_mesh();
+            let author = Nickname::try_new("twin").expect("a nickname");
+            let _daemon = super::hold_daemon_lock_now(Some(base), &mesh_id, &author, Some(&state))
+                .expect("the daemon lock of the first run")
+                .expect("a runtime base has a daemon lock");
+            let key_lock = earlier_run_of(&state);
+            super::say_holder_ends(&key_lock).expect("the line of the holder");
+            key_lock.unlock().expect("the run gives the key lock back");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .runtime_base(base.to_path_buf())
+                .state_file(base.join("new.json"));
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+            time::pause();
+            let waited = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            assert_eq!(
+                waited,
+                Some(tuning::earlier_run_wait()),
+                "the run that ends still holds the daemon lock of the member"
+            );
+        });
+    }
+
+    /// A run that says that it ends and does not end holds a start for the bound only: the step that meets it
+    /// refuses it then.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_wait_for_an_earlier_run_ends_at_its_bound() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-bound");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+            time::pause();
+            let began = time::Instant::now();
+            let stayed = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            let (waited, bound) = (began.elapsed(), tuning::earlier_run_wait());
+            assert_eq!(stayed, Some(bound), "the run is still there at the bound");
+            assert!(waited >= bound, "waited {waited:?}, the bound is {bound:?}");
+            assert!(
+                waited < bound + Duration::from_secs(1),
+                "waited {waited:?}, the bound is {bound:?}"
+            );
+        });
+    }
+
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_waited_for_a_run_that_stays_is_refused_and_says_so() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-refused");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+            time::pause();
+            let Err(refused) = super::setup_mesh(kind, params).await else {
+                panic!("the run that stays holds the member key");
+            };
+            let bound = tuning::earlier_run_wait();
+            assert!(
+                matches!(&refused, super::SetupError::KeyHeld { waited: Some(waited), .. } if *waited == bound),
+                "{refused:?}"
+            );
+            let text = refused.to_string();
+            assert!(
+                text.starts_with("an earlier daemon did not end in 15 s: "),
+                "{text}"
+            );
+        });
+    }
+
     /// The member of a state file does not depend on the process that owns the daemon: an agent that restarts
     /// is a new owner, and its peers must see the same member, 1 run later.
     #[cfg(all(unix, feature = "host"))]
@@ -5371,6 +5849,7 @@ mod tests {
                     mesh: refused_mesh,
                     nickname,
                     holder: super::DaemonHolder::Process(pid),
+                    waited: None,
                 })) if *refused_mesh == id && nickname.as_str() == "twin" && *pid == process::id()
             );
             if let Ok(Ok(set_up)) = started {
