@@ -53,6 +53,7 @@ interface Fake {
   sent: { to: string | undefined; text: string }[]
   sentToKey: { key: string; text: string }[]
   closes: number
+  goodbyes: number
   rosterJson: string
 }
 
@@ -65,6 +66,7 @@ function fake(): Fake {
     sent: [],
     sentToKey: [],
     closes: 0,
+    goodbyes: 0,
     rosterJson: roster(),
     module: undefined as unknown as HabilisNetworkWasmModule,
   }
@@ -90,6 +92,9 @@ function fake(): Fake {
     close: () => {
       handle.closes += 1
       return Promise.resolve()
+    },
+    goodbye: () => {
+      handle.goodbyes += 1
     },
   }
   handle.module = {
@@ -215,6 +220,26 @@ describe('openWasm', () => {
     wasm.msgs.put(undefined)
     await settle()
     expect(wasm.closes).toBe(1)
+    expect(closes).toEqual([])
+  })
+
+  test('goodbye reaches the engine in the same stack, with no close and no closed report', async () => {
+    const wasm = fake()
+    const closes: string[] = []
+    const opened = await openWasm(wasm.module, '{}')({
+      msg: () => {},
+      roster: () => {},
+      state: () => {},
+      presence: () => {},
+      failed: () => {},
+      closed: (reason) => closes.push(reason),
+    })
+    opened.backend.goodbye()
+    expect(wasm.goodbyes).toBe(1)
+    wasm.events.put(undefined)
+    wasm.msgs.put(undefined)
+    await settle()
+    expect(wasm.closes).toBe(0)
     expect(closes).toEqual([])
   })
 

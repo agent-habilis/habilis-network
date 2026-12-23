@@ -13,11 +13,11 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
-mod default_rung;
+#[cfg(test)]
+mod client_identity_tests;
 mod return_watch;
 mod rung_decision;
 mod rung_follower;
-mod rung_path;
 mod rung_refresh;
 mod stoppable_task;
 
@@ -29,15 +29,17 @@ use std::time::Duration;
 
 use futures_util::future as future_util;
 use futures_util::stream::FuturesUnordered;
-use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
 use iroh::endpoint::{RelayStatus, presets};
-use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
+use iroh::{Endpoint, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
-pub use default_rung::DefaultRung;
+pub use habilis_network_iroh_webrtc_transport::{
+    ClientIdentity, DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, endpoint_builder,
+    set_client_identity, with_client_identity,
+};
+use habilis_network_iroh_webrtc_transport::{ladder_relay_configs, relay_config};
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
-pub use rung_path::RungPath;
 pub(crate) use rung_refresh::RungRefresh;
 pub(crate) use stoppable_task::StoppableTask;
 
@@ -49,88 +51,9 @@ use crate::util::tuning::{
 use n0_future::time::Instant;
 use n0_future::{task as n0future_task, time as n0future_time};
 
-/// The default relay **ladder** — n0's prod relay set, in fixed
-/// preference order. The beacon homes on the first reachable rung
-/// (`select_bootstrap_rung`) and the joiner pre-registers
-/// `rendezvous_id` at that same rung — `EndpointAddr::new(rendezvous_id)
-/// .with_relay_url(rung)` — for a **zero-address-lookup** relay-direct
-/// dial: a creator-independent bootstrap that needs no address lookup to
-/// reach the rendezvous.
-///
-/// Rungs 0..3 are our relays, 1 URL for each relay host and path. That must
-/// stay so: iroh opens one relay session per URL, a dial to a peer homed on
-/// another rung opens a session on that rung too, and a relay drops the older
-/// session of an endpoint id, so 2 URLs of one relay process make an endpoint
-/// drop its own session. Rung 0 is direct: it answers QUIC address discovery,
-/// so a member homed on it learns its public address. Rungs 1 and 2 are
-/// tunnels, and a tunnel host has no direct name: the tunnel carries no UDP,
-/// so they answer no QUIC address discovery, and an endpoint that asked them
-/// for it would wait 3 s for its first net report. Rungs 3..7 are iroh
-/// `defaults::prod`, which are direct.
-///
-/// Hardcoded, **not** `defaults::prod::default_relay_map()`, so members on
-/// different iroh versions still agree on the *same* ladder. Relay infra is
-/// versioned and not cross-compatible (sendme #121): an iroh bump can move
-/// `defaults::prod` off these hosts. `pinned_ladder_matches_iroh_prod` is
-/// the tripwire: it fails on such a move so we review the n0 rungs before
-/// the bump ships.
-pub const RENDEZVOUS_RELAY_LADDER: &[DefaultRung] = &[
-    // No trailing-dot FQDN on any rung. Safari rejects the certificate of a
-    // dotted host, so a browser member could reach none of them. Our tunnel
-    // rungs have a second reason: the tunnel routes by exact Host header and
-    // 404s the dotted form (including the /relay websocket upgrade).
-    DefaultRung {
-        url: "https://nyc-relay1.agent-habilis.com/",
-        path: DIRECT,
-    },
-    DefaultRung {
-        url: "https://nyc-relay2.habilis.network/",
-        path: RungPath::Tunnel,
-    },
-    DefaultRung {
-        url: "https://slz-relay1.habilis.network/",
-        path: RungPath::Tunnel,
-    },
-    DefaultRung {
-        url: "https://use1-1.relay.n0.iroh.link/",
-        path: DIRECT,
-    },
-    DefaultRung {
-        url: "https://usw1-1.relay.n0.iroh.link/",
-        path: DIRECT,
-    },
-    DefaultRung {
-        url: "https://euc1-1.relay.n0.iroh.link/",
-        path: DIRECT,
-    },
-    DefaultRung {
-        url: "https://aps1-1.relay.n0.iroh.link/",
-        path: DIRECT,
-    },
-];
-
-/// The path of a direct rung of the default ladder: QUIC address discovery on the default port.
-const DIRECT: RungPath = RungPath::Direct {
-    qad_port: DEFAULT_RELAY_QUIC_PORT,
-};
-
-/// The relay config of each rung of the default ladder, parsed once.
-static RENDEZVOUS_RELAY_LADDER_CONFIGS: LazyLock<Vec<RelayConfig>> = LazyLock::new(|| {
-    RENDEZVOUS_RELAY_LADDER
-        .iter()
-        .map(|rung| {
-            let url: RelayUrl = rung
-                .url()
-                .parse()
-                .expect("RENDEZVOUS_RELAY_LADDER entries are valid relay URL constants");
-            config_with_qad(url, rung.path().qad_port())
-        })
-        .collect()
-});
-
 /// The URLs of the default ladder, in order. `RelayUrl` clones are `Arc`-backed (cheap).
 static RENDEZVOUS_RELAY_LADDER_URLS: LazyLock<Vec<RelayUrl>> = LazyLock::new(|| {
-    RENDEZVOUS_RELAY_LADDER_CONFIGS
+    ladder_relay_configs()
         .iter()
         .map(|config| config.url.clone())
         .collect()
@@ -163,41 +86,6 @@ pub fn relay_ladder(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
     rungs.into_iter()
 }
 
-/// The relay config of one rung, with the QUIC address discovery that the relay answers. An
-/// endpoint that asks a relay for QUIC address discovery that it does not answer holds its first
-/// net report until the 3 s probe timeout of iroh, and has no home relay until then.
-///
-/// The setting belongs to the relay, so it follows the URL: a rung of the default ladder takes its
-/// [`RungPath`] wherever a ladder names it, a one-rung custom ladder of the beacon too. A custom
-/// ladder is URLs only, on the wire and in the API, so a custom rung that the default ladder does
-/// not name takes the rule of its scheme. An `https://` rung asks for QUIC address discovery on
-/// the default port. An `http://` rung has no TLS, and QUIC needs TLS, so it asks for none.
-fn rung_config(url: &RelayUrl) -> RelayConfig {
-    if let Some(config) = RENDEZVOUS_RELAY_LADDER_CONFIGS
-        .iter()
-        .find(|config| config.url == *url)
-    {
-        return config.clone();
-    }
-    let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
-    config_with_qad(url.clone(), qad_port)
-}
-
-/// The relay config of `url`, with QUIC address discovery on `qad_port`, or none. The QUIC config
-/// of iroh has no public constructor here, so the port is set on the one that `RelayConfig::from`
-/// makes.
-fn config_with_qad(url: RelayUrl, qad_port: Option<u16>) -> RelayConfig {
-    let mut config = RelayConfig::from(url);
-    let template = config.quic.take();
-    config.quic = qad_port.and_then(|port| {
-        template.map(|mut quic| {
-            quic.port = port;
-            quic
-        })
-    });
-    config
-}
-
 /// The relay mode of an endpoint homed on `rung` alone, or with no relay. An endpoint never holds 2
 /// rungs in its map: iroh homes on the relay with the lowest latency, not on the first one.
 fn one_rung_mode(rung: Option<&RelayUrl>) -> RelayMode {
@@ -206,7 +94,7 @@ fn one_rung_mode(rung: Option<&RelayUrl>) -> RelayMode {
         return RelayMode::Disabled;
     };
     tracing::debug!(relay = %rung, "endpoint homed on one relay rung");
-    RelayMode::Custom([rung_config(rung)].into_iter().collect())
+    RelayMode::Custom([relay_config(rung)].into_iter().collect())
 }
 
 /// The relay mode of a peer endpoint, and the ladder it must follow when its rung does not connect.
@@ -401,8 +289,29 @@ async fn follow_rung(
                     settling_until = None;
                 }
                 let settling = settling_until.is_some_and(|until| Instant::now() < until);
-                let alive = (connected && probes_answer(endpoint)) || settling;
-                follower.read(alive, Instant::now());
+                // iroh can report no preferred relay for a healthy one without QUIC address
+                // discovery, so a probe of our own decides that read, and needs no second one.
+                if settling || (connected && probes_answer(endpoint)) {
+                    follower.read(true, Instant::now());
+                } else if !connected {
+                    follower.read(false, Instant::now());
+                } else {
+                    let probed = follower.rung().clone();
+                    let answered = walk_until_ended(endpoint, stop, |probe_stopped| async move {
+                        relay_rung_reachable(&probed, times.probe, Some(probe_stopped))
+                            .await
+                            .then_some(probed)
+                    })
+                    .await;
+                    if is_ended(endpoint, stop) {
+                        return;
+                    }
+                    if answered.is_some() {
+                        follower.read(true, Instant::now());
+                    } else {
+                        follower.probe_failed(Instant::now());
+                    }
+                }
             }
             Wake::Round(answered, ended_at) => {
                 if let Some(lower) = follower.round_ended(&answered, ended_at, Instant::now()) {
@@ -513,7 +422,7 @@ impl Mover<'_> {
 /// home moves, so a dial by either rung finds the endpoint all the time.
 async fn move_relay_in_place(endpoint: &Endpoint, rung: &RelayUrl, next: &RelayUrl) {
     // The relay actor of iroh shares the config of a relay.
-    let config = Arc::new(rung_config(next));
+    let config = Arc::new(relay_config(next));
     endpoint.insert_relay(next.clone(), config).await;
     endpoint.remove_relay(rung).await;
 }
@@ -899,7 +808,7 @@ pub async fn probe_ladder(
 /// proxy, or blocked), the first net report waits for the 3 s probe timeout of iroh, and
 /// `online()` with it: 4 s for each probe, against 0.4 s without the discovery.
 fn probe_relay_mode(rung: &RelayUrl) -> RelayMode {
-    let mut config = rung_config(rung);
+    let mut config = relay_config(rung);
     config.quic = None;
     RelayMode::Custom([config].into_iter().collect())
 }
@@ -915,7 +824,7 @@ async fn relay_rung_reachable(
     if stop.as_ref().is_some_and(is_stopped) {
         return false;
     }
-    let Ok(endpoint) = Endpoint::builder(presets::Minimal)
+    let Ok(endpoint) = endpoint_builder(presets::Minimal)
         .relay_mode(probe_relay_mode(rung))
         .bind()
         .await
@@ -1100,7 +1009,7 @@ mod tests {
     use crate::util::tuning;
     use crate::{daemon, testing};
     use iroh::endpoint::{Builder, presets};
-    use iroh_gossip::proto::TopicId;
+    use iroh_gossip::TopicId;
     use std::time::Duration as std_Duration;
     use std::{cell, future};
     use tokio::time;
@@ -1164,7 +1073,7 @@ mod tests {
 
     /// The QUIC address discovery port of the relay config of a rung, if any.
     fn qad_port(url: &RelayUrl) -> Option<u16> {
-        super::rung_config(url).quic.map(|quic| quic.port)
+        super::relay_config(url).quic.map(|quic| quic.port)
     }
 
     /// **The default ladder, in order, with the QUIC address discovery of each rung.**
@@ -1178,8 +1087,8 @@ mod tests {
         let direct = Some(DEFAULT_RELAY_QUIC_PORT);
         let expected = [
             ("https://nyc-relay1.agent-habilis.com/", direct),
-            ("https://nyc-relay2.habilis.network/", None),
-            ("https://slz-relay1.habilis.network/", None),
+            ("https://nyc-relay2.agent-habilis.com/", None),
+            ("https://slz-relay1.agent-habilis.com/", None),
             ("https://use1-1.relay.n0.iroh.link/", direct),
             ("https://usw1-1.relay.n0.iroh.link/", direct),
             ("https://euc1-1.relay.n0.iroh.link/", direct),
@@ -1217,7 +1126,7 @@ mod tests {
             "a beacon on a direct rung asks for QUIC address discovery"
         );
         assert_eq!(
-            beacon_qad("https://nyc-relay2.habilis.network/"),
+            beacon_qad("https://nyc-relay2.agent-habilis.com/"),
             None,
             "a beacon on a tunnel rung asks for no QUIC address discovery"
         );
@@ -1988,10 +1897,6 @@ mod tests {
     /// periodic report, every 20 to 26 s, has no preferred relay for one period. A liveness read
     /// that takes that as a dead rung evicts a healthy rung and walks the ladder.
     ///
-    /// A walk probes rung 0 first, at once, with an endpoint of its own, and that endpoint is a new
-    /// client key of the relay. The endpoint under test is the only other client of rung 0, so a
-    /// count of 1 says that no walk started. The count of rung 1 cannot say it: a healthy rung 0
-    /// answers inside the stagger, the walk stops there, and rung 1 sees nothing.
     #[test]
     #[ignore = "60 s: waits for 2 periods of the net report of iroh"]
     fn a_peer_on_a_healthy_rung_without_qad_is_not_evicted() {
@@ -2009,14 +1914,16 @@ mod tests {
                 homing.follow_with(endpoint.clone(), return_times(std_Duration::from_hours(1)));
             assert_eq!(home_of(&endpoint).await, vec![first], "the home relay");
 
+            let walks_before = walks_ended();
             time::sleep(std_Duration::from_secs(60)).await;
-            let clients = relay_clients(&first_server);
+            let walks = walks_ended() - walks_before;
+            drop(first_server);
             endpoint.close().await;
             drop(follower.await);
 
             assert_eq!(
-                clients, 1,
-                "the endpoint judged its healthy rung dead and walked the ladder: a probe endpoint of the walk joined rung 0"
+                walks, 0,
+                "the endpoint judged its healthy rung dead and walked the ladder"
             );
         });
     }
@@ -2652,12 +2559,6 @@ mod tests {
             }
             time::sleep(std_Duration::from_millis(500)).await;
         }
-    }
-
-    /// How many distinct endpoints connected to a relay as clients. A probe endpoint of a walk is
-    /// a new one each time.
-    fn relay_clients(server: &Server) -> u64 {
-        server.metrics().server.unique_client_keys.get()
     }
 
     /// How many HTTP connections a relay accepted. An endpoint that holds a relay in its map

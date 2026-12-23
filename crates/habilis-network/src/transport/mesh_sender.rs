@@ -1,12 +1,18 @@
-#[cfg(test)]
-use std::sync::Mutex;
-use std::sync::{Arc, RwLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
+use bytes::Bytes;
 use iroh::EndpointId;
-use iroh_gossip::api::{ApiError, GossipSender};
+use iroh_gossip::{Error as ApiError, GossipSender};
 
 use crate::daemon::state::WireOutTally;
 use crate::protocol::messages::WireFrame;
+use crate::util::clock::Instant;
+
+/// How many broadcasts, and for how long, a new neighbor is still sent.
+const RECENT_MAX: usize = 32;
+const RECENT_AGE: Duration = Duration::from_secs(10);
 
 /// The mesh's outbound broadcast plane: a thin wrapper over the gossip sender
 /// that survives a topic resubscribe (`gossip::heal`) via `MeshSender::replace_gossip`,
@@ -34,6 +40,9 @@ pub struct MeshSender {
     /// Where the sent frames are counted: the tally of the loop that owns this sender. A sender
     /// that no loop owns counts into a tally that nobody reads.
     tally: WireOutTally,
+    /// Gossip sends a broadcast only to the neighbors of that moment, so the last ones are kept
+    /// for a neighbor that comes up later.
+    recent: Arc<Mutex<VecDeque<(Instant, Bytes)>>>,
     /// The bytes of every broadcast frame, in order, so a test can count what a node puts on the
     /// wire.
     #[cfg(test)]
@@ -46,6 +55,7 @@ impl MeshSender {
             // the sender is shared by the mesh handles, which swap the gossip under it
             gossip: Arc::new(RwLock::new(gossip)),
             tally: WireOutTally::default(),
+            recent: Arc::default(),
             #[cfg(test)]
             tap: Arc::default(),
         }
@@ -80,6 +90,12 @@ impl MeshSender {
         let recorded = bytes.to_vec();
         self.current().broadcast(bytes.clone()).await?;
         self.tally.note(&bytes);
+        if let Ok(mut recent) = self.recent.lock() {
+            recent.push_back((Instant::now(), bytes));
+            if recent.len() > RECENT_MAX {
+                recent.pop_front();
+            }
+        }
         // The tap holds only the frames that were sent, or a test counts bytes that never left.
         #[cfg(test)]
         if let Ok(mut tap) = self.tap.lock() {
@@ -88,13 +104,35 @@ impl MeshSender {
         Ok(())
     }
 
+    /// Send the recent broadcasts again, for a neighbor that just came up. A node that holds one
+    /// already drops it by its message id.
+    pub(crate) async fn resend_recent(&self) {
+        let frames: Vec<Bytes> = self.recent.lock().map_or_else(
+            |_| Vec::new(),
+            |recent| {
+                let fresh = recent.iter().filter(|(at, _)| at.elapsed() < RECENT_AGE);
+                fresh.map(|(_, bytes)| bytes.clone()).collect()
+            },
+        );
+        for bytes in frames {
+            match self.current().broadcast(bytes.clone()).await {
+                Ok(()) => self.tally.note(&bytes),
+                Err(error) => {
+                    tracing::debug!(%error, "a recent broadcast could not be sent again");
+                }
+            }
+        }
+    }
+
     pub(crate) async fn join_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
+        tracing::info!(target: "habilis_network::gossip", count = peers.len(), "storm: join sent");
         self.current().join_peers(peers).await
     }
 
     /// Ask `peers` for a link with low priority: a peer with a full view refuses
     /// and keeps its neighbors, where a [`Self::join_peers`] evicts one.
     pub(crate) async fn neighbor_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
+        tracing::info!(target: "habilis_network::gossip", count = peers.len(), "storm: neighbor sent");
         self.current().neighbor_peers(peers).await
     }
 
@@ -113,8 +151,8 @@ impl MeshSender {
 #[cfg(test)]
 mod tests {
     use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
 
     use super::MeshSender;
     use crate::daemon::state::{WireOutTally, app_frame_with_tag};

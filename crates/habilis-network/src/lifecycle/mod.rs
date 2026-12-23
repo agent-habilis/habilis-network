@@ -79,7 +79,7 @@ mod tests {
 /// hold by then, and a stale frame of a departed key must not refresh that nickname's liveness.
 #[cfg(all(test, feature = "host"))]
 mod departed_tests {
-    use iroh_gossip::net::Gossip;
+    use iroh_gossip::Gossip;
 
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::EventLoopState;
@@ -98,7 +98,7 @@ mod departed_tests {
     use super::{PresenceEvent, handle_presence, membership_update, observe, tests};
 
     use crate::protocol;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
     struct Inert;
 
     #[async_trait::async_trait]

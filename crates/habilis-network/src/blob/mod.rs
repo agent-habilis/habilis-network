@@ -40,6 +40,7 @@ mod wire;
 mod wire_vectors;
 
 pub use blob_digest::BlobDigest;
+pub use close_on_drop::finish_closes;
 pub(crate) use consts::{
     BLOB_ALPN, DONE, DONE_REASON, REFUSED, REFUSED_REASON, RELAY_REFUSED_CODE, TOO_SLOW,
     TOO_SLOW_REASON,
@@ -74,7 +75,8 @@ mod tests {
     use std::{env, thread};
     use tokio::net::UdpSocket;
     use tokio::runtime::Builder;
-    use tokio::time;
+    use tokio::sync::mpsc;
+    use tokio::{task, time};
     /// A secret that is already in a wiped buffer (the blob salt, the token read off
     /// the wire) moves into its type whole, through the constructor that takes the
     /// buffer, with no plain `[u8; 32]` copy on the way. This does not compile
@@ -984,7 +986,10 @@ mod tests {
     /// A UDP relay on loopback between a consumer and `upstream`. With `drop_first_socket` it drops
     /// every datagram of the first socket that talks to it, both ways, and forwards every later
     /// socket: a path where the handshake of one consumer endpoint never completes while a new
-    /// endpoint gets through. `delay` holds each datagram for that long in each direction.
+    /// endpoint gets through. `delay` holds each datagram for that long in each direction, and a
+    /// direction keeps the order of its datagrams: a path that swaps two datagrams of a handshake
+    /// flight makes a peer drop the one that comes before its keys, and the handshake then waits
+    /// for a resend.
     async fn lossy_proxy(
         upstream: SocketAddr,
         drop_first_socket: bool,
@@ -997,7 +1002,8 @@ mod tests {
         tokio::spawn(async move {
             let mut dropped = None;
             // One socket per client, shared by its reply task and the loop.
-            let mut routes: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+            let mut routes: HashMap<SocketAddr, mpsc::UnboundedSender<(time::Instant, Vec<u8>)>> =
+                HashMap::new();
             let mut buffer = vec![0u8; 2048];
             loop {
                 let Ok((read, client)) = front.recv_from(&mut buffer).await else {
@@ -1006,36 +1012,62 @@ mod tests {
                 if drop_first_socket && *dropped.get_or_insert(client) == client {
                     continue;
                 }
-                let route = if let Some(route) = routes.get(&client) {
-                    Arc::clone(route)
+                let forward = if let Some(forward) = routes.get(&client) {
+                    forward.clone()
                 } else {
                     let route = UdpSocket::bind("127.0.0.1:0").await.expect("bind route");
                     route.connect(upstream).await.expect("connect route");
-                    // One socket per client, read by a task and written by this loop.
+                    // One socket per client, read by a task and written by a queue.
                     let route = Arc::new(route);
                     let (reply, front) = (Arc::clone(&route), Arc::clone(&front));
+                    let reply_queue = ordered_delay(move |datagram| {
+                        let front = Arc::clone(&front);
+                        async move {
+                            let _ = front.send_to(&datagram, client).await;
+                        }
+                    });
                     tokio::spawn(async move {
                         let mut reply_buffer = vec![0u8; 2048];
                         while let Ok(replied) = reply.recv(&mut reply_buffer).await {
-                            let datagram = reply_buffer[..replied].to_vec();
-                            let front = Arc::clone(&front);
-                            tokio::spawn(async move {
-                                time::sleep(delay).await;
-                                let _ = front.send_to(&datagram, client).await;
-                            });
+                            let _ = reply_queue.send((
+                                time::Instant::now() + delay,
+                                reply_buffer[..replied].to_vec(),
+                            ));
                         }
                     });
-                    routes.insert(client, Arc::clone(&route));
-                    route
+                    let forward = ordered_delay(move |datagram| {
+                        let route = Arc::clone(&route);
+                        async move {
+                            let _ = route.send(&datagram).await;
+                        }
+                    });
+                    routes.insert(client, forward.clone());
+                    forward
                 };
-                let datagram = buffer[..read].to_vec();
-                tokio::spawn(async move {
-                    time::sleep(delay).await;
-                    let _ = route.send(&datagram).await;
-                });
+                let _ = forward.send((time::Instant::now() + delay, buffer[..read].to_vec()));
             }
         });
         address
+    }
+
+    /// A datagram and the time to send it.
+    type Held = (time::Instant, Vec<u8>);
+
+    /// A queue that sends each datagram at its time, in the order the datagrams came in.
+    fn ordered_delay<Deliver, Delivering>(deliver: Deliver) -> mpsc::UnboundedSender<Held>
+    where
+        Deliver: Fn(Vec<u8>) -> Delivering + Send + 'static,
+        Delivering: Future<Output = ()> + Send,
+    {
+        let (queue, mut held): (mpsc::UnboundedSender<Held>, mpsc::UnboundedReceiver<Held>) =
+            mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some((send_at, datagram)) = held.recv().await {
+                time::sleep_until(send_at).await;
+                deliver(datagram).await;
+            }
+        });
+        queue
     }
 
     /// A UDP relay on loopback that passes every datagram of the consumer at once and paces the
@@ -1127,6 +1159,7 @@ mod tests {
                     out, b"bytes behind a stalled path",
                     "the fetch returns the registered bytes"
                 );
+                super::finish_closes(Duration::from_secs(10)).await;
                 fs::remove_file(&src).ok();
                 server.shutdown().await;
             },
@@ -1252,6 +1285,7 @@ mod tests {
                     out, b"bytes behind a slow path",
                     "the fetch returns the registered bytes"
                 );
+                super::finish_closes(Duration::from_secs(10)).await;
                 fs::remove_file(&src).ok();
                 server.shutdown().await;
             },
@@ -1898,6 +1932,249 @@ mod tests {
                 );
                 fs::remove_file(&src).ok();
                 server.shutdown().await;
+            },
+        );
+    }
+
+    /// **A fetch that the hedge won does not wait for the close of the first endpoint.**
+    ///
+    /// The first socket gets no reply, and the hedge socket gets through a path with a round trip
+    /// of 1.2 s. The first endpoint holds a handshake that no peer answers, and `Endpoint::close`
+    /// waits for the closing state of that handshake, about 3 s. The data is already in `out`, so
+    /// the fetch returns while that close runs. The endpoint still closes afterwards.
+    #[test]
+    fn a_fetch_that_the_hedge_won_does_not_wait_for_the_close_of_the_first_endpoint() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let server = BlobServer::start(
+                    LookupOpts::loopback(),
+                    temp_spool(),
+                    None,
+                    PayloadPath::DirectOnly,
+                )
+                .await
+                .expect("start producer");
+                let src = temp_file(b"bytes behind a slow first socket");
+                let mut ticket = server
+                    .register(&src, ContentId::new("blob-test-hedge-wins-no-close-wait"))
+                    .await
+                    .expect("register");
+                let upstream = only_ip_address(&ticket.address);
+                let delay = Duration::from_millis(600);
+                let proxy = lossy_proxy(upstream, true, delay).await;
+                ticket.address = iroh::EndpointAddr::new(ticket.address.id).with_ip_addr(proxy);
+                let bound = Bound::default();
+                let build = || bound.build_anyhow();
+                let mut out = Vec::new();
+                let started = time::Instant::now();
+                let fetched = time::timeout(
+                    Duration::from_secs(30),
+                    super::consume::fetch_building(
+                        &ticket,
+                        &mut out,
+                        &ticket.secret,
+                        &[Duration::from_secs(20); 3],
+                        Some(Duration::from_millis(300)),
+                        build,
+                    ),
+                )
+                .await;
+                let returned_after = started.elapsed();
+                assert!(
+                    matches!(fetched, Ok(Ok(()))),
+                    "the fetch completes within 30 s: {fetched:?}"
+                );
+                assert!(
+                    !bound.first().is_closed(),
+                    "the fetch returned after the close of the first endpoint: the data was in out, \
+                     so the return did not need that close"
+                );
+                // The hedge starts after its delay. Its handshake, the request with the reply, and
+                // the close of the winner take 1 round trip each. The fourth round trip is the
+                // margin. The close of the first endpoint adds 3 s or more to a return that waits
+                // for it.
+                let round_trip = 2 * delay;
+                let limit = Duration::from_millis(300) + 4 * round_trip;
+                assert!(
+                    returned_after < limit,
+                    "the fetch returned after {returned_after:?}, over {limit:?}"
+                );
+                assert_eq!(
+                    out, b"bytes behind a slow first socket",
+                    "the fetch returns the registered bytes"
+                );
+                assert_eq!(
+                    bound.count(),
+                    2,
+                    "the first socket gets no reply, so the hedge binds an endpoint"
+                );
+                assert!(
+                    bound.all_closed().await,
+                    "both endpoints are closed within 6 s after the return"
+                );
+                fs::remove_file(&src).ok();
+                server.shutdown().await;
+            },
+        );
+    }
+
+    /// **A retry does not wait for the close of the endpoint that stalled.**
+    ///
+    /// The first socket gets no reply and the first attempt stalls at its cap of 1 s. The retry
+    /// binds a new endpoint at once, and does not wait the 3 s that `Endpoint::close` takes for a
+    /// handshake with no reply.
+    #[test]
+    fn a_retry_does_not_wait_for_the_close_of_the_endpoint_that_stalled() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let server = BlobServer::start(
+                    LookupOpts::loopback(),
+                    temp_spool(),
+                    None,
+                    PayloadPath::DirectOnly,
+                )
+                .await
+                .expect("start producer");
+                let src = temp_file(b"bytes behind a stalled first socket");
+                let mut ticket = server
+                    .register(&src, ContentId::new("blob-test-retry-no-close-wait"))
+                    .await
+                    .expect("register");
+                let upstream = only_ip_address(&ticket.address);
+                let proxy = lossy_proxy(upstream, true, Duration::ZERO).await;
+                ticket.address = iroh::EndpointAddr::new(ticket.address.id).with_ip_addr(proxy);
+                let bound = Bound::default();
+                // the build closure and the assert read the same record of build times
+                let built_at: Arc<Mutex<Vec<time::Instant>>> = Arc::default();
+                let build = || {
+                    let (bound, built_at) = (bound.clone(), Arc::clone(&built_at));
+                    async move {
+                        let endpoint = bound.build_anyhow().await;
+                        built_at.lock().expect("lock").push(time::Instant::now());
+                        endpoint
+                    }
+                };
+                let mut out = Vec::new();
+                let fetched = time::timeout(
+                    Duration::from_secs(30),
+                    super::consume::fetch_building(
+                        &ticket,
+                        &mut out,
+                        &ticket.secret,
+                        &[
+                            Duration::from_secs(1),
+                            Duration::from_secs(20),
+                            Duration::from_secs(20),
+                        ],
+                        None,
+                        build,
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(fetched, Ok(Ok(()))),
+                    "the fetch completes through a new endpoint within 30 s: {fetched:?}"
+                );
+                let build_times = built_at.lock().expect("lock").clone();
+                assert_eq!(
+                    build_times.len(),
+                    2,
+                    "the stalled attempt is retried on one new endpoint"
+                );
+                let gap = build_times[1].duration_since(build_times[0]);
+                assert!(
+                    gap < Duration::from_secs(2),
+                    "the retry started {gap:?} after the first endpoint: the 1 s cap and no wait \
+                     for the close of the first endpoint"
+                );
+                super::finish_closes(Duration::from_secs(10)).await;
+                fs::remove_file(&src).ok();
+                server.shutdown().await;
+            },
+        );
+    }
+
+    /// **A clean exit waits for the close of an endpoint that a fetch gave up.**
+    ///
+    /// The endpoint holds a dial that no peer answers, so its close takes about 3 s. The endpoint
+    /// is dropped, and `finish_closes` returns after the close ended.
+    #[test]
+    fn finish_closes_waits_for_the_close_of_a_dropped_endpoint() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let silent = UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind a silent peer");
+                let silent_address = silent.local_addr().expect("silent peer address");
+                let target = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+                    .with_ip_addr(silent_address);
+                let endpoint = lookup::build_peer_endpoint(&LookupOpts::loopback())
+                    .await
+                    .expect("bind endpoint");
+                let dialing = endpoint.clone();
+                tokio::spawn(async move { dialing.connect(target, super::BLOB_ALPN).await });
+                // The handshake has started: the close has a connection to drain.
+                time::sleep(Duration::from_millis(300)).await;
+                drop(super::close_on_drop::CloseOnDrop::new(endpoint.clone()));
+                assert!(
+                    !endpoint.is_closed(),
+                    "the close takes seconds, so the endpoint is open at once"
+                );
+                super::finish_closes(Duration::from_secs(10)).await;
+                assert!(
+                    endpoint.is_closed(),
+                    "finish_closes returned after the close of the dropped endpoint ended"
+                );
+            },
+        );
+    }
+
+    /// **`finish_closes` of one runtime does not cancel the closes of another runtime.**
+    ///
+    /// A close runs on the runtime of its fetch. A second runtime (another test of the same
+    /// process, or another embedder) calls `finish_closes` while the close of the first runtime
+    /// is still running. The close of the first runtime must survive and end.
+    #[test]
+    fn finish_closes_leaves_the_closes_of_another_runtime_alone() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let silent = UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind a silent peer");
+                let silent_address = silent.local_addr().expect("silent peer address");
+                let target = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+                    .with_ip_addr(silent_address);
+                let endpoint = lookup::build_peer_endpoint(&LookupOpts::loopback())
+                    .await
+                    .expect("bind endpoint");
+                let dialing = endpoint.clone();
+                tokio::spawn(async move { dialing.connect(target, super::BLOB_ALPN).await });
+                time::sleep(Duration::from_millis(300)).await;
+                drop(super::close_on_drop::CloseOnDrop::new(endpoint.clone()));
+
+                let other = thread::spawn(|| {
+                    let mut builder = Builder::new_current_thread();
+                    builder.enable_all();
+                    let runtime = builder.build().expect("build the second runtime");
+                    runtime.block_on(super::finish_closes(Duration::from_secs(1)));
+                });
+                task::spawn_blocking(move || other.join().expect("second runtime"))
+                    .await
+                    .expect("join the second runtime");
+
+                super::finish_closes(Duration::from_secs(10)).await;
+                assert!(
+                    endpoint.is_closed(),
+                    "the second runtime cancelled the close of this runtime"
+                );
             },
         );
     }

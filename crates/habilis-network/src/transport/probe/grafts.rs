@@ -14,7 +14,7 @@ use crate::transport::webrtc;
 use crate::util::clock::Instant;
 
 use crate::transport;
-use iroh_gossip::api;
+use iroh_gossip as api;
 use n0_future::task;
 /// Pure: may a peer be grafted, from what is known right now? A `WebRTC`
 /// pair needs its session attached; an IP pair needs a proven direct path.
@@ -225,7 +225,7 @@ pub(crate) async fn request_graft(
     context: &HandlerCtx<'_>,
     peer: EndpointId,
     paced: bool,
-) -> Result<(), api::ApiError> {
+) -> Result<(), api::Error> {
     let request = graft_request(
         state,
         GraftTarget {
@@ -302,7 +302,7 @@ pub(crate) async fn retry_direct(
     state.note_link_count(context.max_connections, now);
     state.settle_graft_backoff(now);
     if state.relay_transport.relay_allowed() {
-        regraft::fill_active_view(state, context).await;
+        // TODO(pure): no fill tick. A full peer evicts a neighbor for each join.
         return;
     }
     // The lane offers are paced: a browser pays an ICE gathering budget per round. The members

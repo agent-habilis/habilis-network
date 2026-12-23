@@ -61,7 +61,7 @@ pub(crate) use event_loop_state::{PENDING_SEAL_KEY_TTL, PENDING_SEAL_KEYS_CAP};
 
 pub(crate) use collection_sizes::CollectionSizes;
 pub(crate) use exposure::Exposure;
-pub(crate) use gossip_msgs::{GossipMsgs, by_variant, gossip_msgs_delta};
+pub(crate) use gossip_msgs::{GossipMsgs, gossip_msgs_delta};
 pub(crate) use heard_book::HeardBook;
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use idle_counters::note_ppid_wake;

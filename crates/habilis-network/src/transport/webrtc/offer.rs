@@ -67,11 +67,16 @@ pub(crate) fn spawn_offer_round(
         let _guard = guard;
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
-        if let Err(error) = Box::pin(dial_signal(&endpoint, &book, address, &handle, ice)).await {
+        if let Err(error) = Box::pin(dial_signal::offer_session(
+            &endpoint, &book, address, &handle, ice,
+        ))
+        .await
+        {
             if matches!(error, EndpointError::CapRefused { .. }) {
                 admission.note_refused(peer);
             }
             admission.note_round_failed(peer);
+            admission.wake_when_due(peer);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }
@@ -100,6 +105,11 @@ pub(crate) fn spawn_offer_round(
         admission.note_success(peer);
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
+        } else {
+            // iroh opens the session's path on a connection only from its client side, when a
+            // dial names the address. Spawned: the graft must not wait for this dial.
+            let nudging = endpoint.clone();
+            task::spawn(async move { nudge_acceptor::nudge_session(&nudging, peer).await });
         }
         if offer == Offer::RendezvousLinked {
             tracing::info!(target: LOG_TARGET, %peer, "webrtc session attached to the linked rendezvous");

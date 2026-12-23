@@ -392,6 +392,28 @@ pub fn ping_window() -> Duration {
 /// target and cannot name a field that disappears off a host.
 pub const PPID_WATCH_INTERVAL: Duration = Duration::from_millis(1500);
 
+/// How long a daemon with a lost owner can still run before its process ends, for a daemon that
+/// asked for that end. It is longer than a leave takes.
+pub const OWNER_EXIT_GRACE: Duration = Duration::from_mins(1);
+
+/// The live value, after any override of [`OWNER_EXIT_GRACE`].
+///
+/// # Examples
+///
+/// The grace is always positive.
+///
+/// ```
+/// use habilis_network_util::tuning::owner_exit_grace;
+/// use std::time::Duration;
+///
+/// assert!(owner_exit_grace() > Duration::ZERO);
+/// ```
+#[cfg(all(unix, feature = "host"))]
+#[must_use]
+pub fn owner_exit_grace() -> Duration {
+    current().owner_exit_grace
+}
+
 /// The live value, after any CLI override of [`PPID_WATCH_INTERVAL`].
 ///
 /// Gated with its only caller (`daemon::event_loop::spawn_orphan_watch`): the
@@ -479,9 +501,25 @@ pub struct Tuning {
     /// How long `Router::shutdown` may run before the leave closes the endpoint by itself. For tests
     /// on a loaded host; production keeps [`ROUTER_SHUTDOWN`] (8 s).
     pub router_shutdown: Duration,
+    /// How long a daemon with a lost owner can still run before its process ends.
+    pub owner_exit_grace: Duration,
 }
 
 impl Tuning {
+    /// Set how often the daemon checks that its parent or owner is alive.
+    #[must_use]
+    pub fn ppid_watch_interval(mut self, ppid_watch_interval: Duration) -> Self {
+        self.ppid_watch_interval = ppid_watch_interval;
+        self
+    }
+
+    /// Set how long a daemon with a lost owner can still run.
+    #[must_use]
+    pub fn owner_exit_grace(mut self, owner_exit_grace: Duration) -> Self {
+        self.owner_exit_grace = owner_exit_grace;
+        self
+    }
+
     /// Set how often the backfill tick runs.
     #[must_use]
     pub fn backfill_interval(mut self, backfill_interval: Duration) -> Self {
@@ -600,6 +638,7 @@ impl Tuning {
         relay_reprobe_backoff_max: RELAY_REPROBE_BACKOFF_MAX,
         relay_home_settle: RELAY_HOME_SETTLE,
         router_shutdown: ROUTER_SHUTDOWN,
+        owner_exit_grace: OWNER_EXIT_GRACE,
     };
 }
 

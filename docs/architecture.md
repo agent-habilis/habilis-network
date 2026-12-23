@@ -253,7 +253,7 @@ A lost `PeerInfo` is back within one period, that is within 7.5 minutes for a me
 
 ### 5.3 The relay ladder
 
-`RENDEZVOUS_RELAY_LADDER` is an 8-rung list of `DefaultRung` values: 4 rungs of the project relay fleet, then the 4 n0 rungs.
+`RENDEZVOUS_RELAY_LADDER` is a 7-rung list of `DefaultRung` values: 3 rungs of the project relays (`nyc-relay1`, `nyc-relay2`, and `slz-relay1`, all on `agent-habilis.com`), then the 4 n0 rungs.
 Each URL reaches its own relay process.
 A relay drops the older session of an endpoint id, so 2 URLs of one process make an endpoint drop its own session.
 

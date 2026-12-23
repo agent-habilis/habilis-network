@@ -267,12 +267,12 @@ pub(crate) const STEPS: &[Step] = &[
         args: &["--features", "native"],
     },
     // Not covered by the workspace row: the runner's page helpers, and their
-    // tests, are behind the `mesh` and `bench` features, and `bench` is the
-    // lighter of the two.
+    // tests, are behind the `mesh` and `bench` features. Both are on, so the
+    // tests of the mesh sweep run too, such as the tally of the goodbyes.
     Step {
         kind: Kind::Test,
         scope: Scope::Crate("tasks"),
-        args: &["--features", "bench"],
+        args: &["--features", "bench,mesh"],
     },
     // The workspace row already runs the relay-policy proofs
     // (`tests/relay_lookup_only_*.rs`, `tests/mesh_transport_lists.rs`):

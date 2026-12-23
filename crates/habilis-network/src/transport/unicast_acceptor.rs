@@ -16,8 +16,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
+use n0_future::future::poll_once;
+use n0_future::task::JoinSet;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 
 use crate::transport::ceiling::EXTRA_IDLE;
 use crate::util::consts::MAX_MESSAGE_SIZE;
@@ -236,7 +237,7 @@ impl ProtocolHandler for UnicastAcceptor {
         // a frame before the next keeps its order.
         let mut streams: JoinSet<()> = JoinSet::new();
         loop {
-            while streams.try_join_next().is_some() {}
+            while poll_once(streams.join_next()).await.flatten().is_some() {}
             let idle = self.idle_for(connection.remote_id());
             if streams.len() >= MAX_HELD_FRAMES {
                 if n0future_time::timeout(idle, streams.join_next())
@@ -523,10 +524,14 @@ mod tests {
                 let connection = connection.clone();
                 task::spawn(async move { send_by_hand(&connection, b"frame").await })
             };
-            // Real I/O carries the frame to the acceptor: yield until it lands.
-            while frames.try_recv().is_err() {
-                task::yield_now().await;
-            }
+            // Real I/O carries the frame to the acceptor, on QUIC timers that a paused clock
+            // does not fire while a task is busy: wait for the frame in real time.
+            tokio_time::resume();
+            tokio_time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("the frame did not arrive")
+                .expect("the acceptor is gone");
+            tokio_time::pause();
 
             advance_secs(5).await;
             assert!(

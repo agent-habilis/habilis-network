@@ -52,8 +52,8 @@ mod tests {
     use crate::{lookup, transport};
     use iroh::endpoint::{Connection, presets};
     use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
     use iroh_relay::server::Server;
     use std::net::{SocketAddr, UdpSocket, UdpSocket as std_UdpSocket};
     use std::time::{Duration as std_Duration, Instant as std_Instant};

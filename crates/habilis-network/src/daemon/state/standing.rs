@@ -5,6 +5,8 @@ pub(crate) enum Standing {
     /// Goes off when the receiver stream terminally ends; IPC keeps working for `msg` / `poll`
     /// after that.
     GossipOpen,
+    /// The gossip stream dropped events: the next heal tick subscribes again.
+    Lagged,
     /// Set once we've broadcast our arrival (`joined` + `PeerInfo`). The announce is deferred to
     /// the first `NeighborUp` so it isn't lost into an unconnected overlay; subsequent neighbors
     /// only get a (log-invisible) `PeerInfo` re-send.

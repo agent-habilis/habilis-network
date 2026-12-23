@@ -4,6 +4,8 @@
 
 mod budget_plan;
 mod byte_ledger;
+mod chunks;
+pub use chunks::Chunks;
 mod group_rules;
 mod reassembly_store;
 pub use reassembly_store::{ReassemblyStore, slot_charge, synthesize_from};
@@ -13,7 +15,9 @@ mod shard_cache;
 pub use shard_cache::ShardCache;
 mod shard_ingest;
 mod slot_map;
+mod split;
 pub use shard_ingest::ShardIngest;
+pub use split::{escaped_char_len, probe_shard, shard_body_budget, split_body};
 
 #[cfg(test)]
 mod tests;

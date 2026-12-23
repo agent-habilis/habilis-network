@@ -314,7 +314,7 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use iroh::address_lookup::memory::MemoryLookup;
     #[cfg(feature = "iroh-test-utils")]
-    use iroh_gossip::proto::TopicId;
+    use iroh_gossip::TopicId;
     #[cfg(feature = "iroh-test-utils")]
     use tokio::sync::mpsc;
 

@@ -1,5 +1,7 @@
 use crate::{beacon, transport};
-use iroh_gossip::{api, net, proto};
+use iroh_gossip as api;
+use iroh_gossip as net;
+use iroh_gossip as proto;
 #[cfg(all(unix, feature = "host"))]
 use std::fs::{File, OpenOptions};
 #[cfg(all(unix, feature = "host"))]
@@ -601,7 +603,7 @@ struct Assembled {
     endpoint: Endpoint,
     router: iroh_Router,
     gossip: net::Gossip,
-    topic: api::GossipTopic,
+    topic: (api::GossipSender, api::GossipReceiver),
     rdv: RendezvousParams,
     cohost: CoHostPolicy,
     /// The raw mesh password (passworded mesh) — retained so the daemon can
@@ -2150,6 +2152,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             driver: DriverMode::Cli,
             #[cfg(feature = "host")]
             owner: None,
+            #[cfg(feature = "host")]
+            exit_when_owner_lost: false,
             #[cfg(feature = "host")]
             daemon_lock,
         },
@@ -4061,7 +4065,9 @@ mod tests {
             // The child says that it runs: before its exec it still holds a copy of every descriptor of this
             // process, the lock file too, and a holder that is dropped in that gap leaves the lock held for it.
             let mut child: process::Child = process::Command::new("sh")
-                .args(["-c", "echo ready; sleep 30"])
+                // `exec`: the shell becomes the sleep, so the kill below stops the child itself. A sleep that stays
+                // as a grandchild keeps the output pipes of the test open, and nextest reports the test as leaky.
+                .args(["-c", "echo ready; exec sleep 30"])
                 .stdout(process::Stdio::piped())
                 .spawn()
                 .expect("a child that outlives the holder");

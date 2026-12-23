@@ -235,20 +235,23 @@ async fn delivered(from: &Member, to: &mut Member, to_nick: &str, text: &str) ->
     }
 }
 
-/// The nicknames of the gossip neighbors in the snapshot, sorted.
-fn neighbor_nicks(snapshot: &TopologySnapshot) -> Vec<&str> {
-    let neighbors = snapshot.peers.iter().filter(|link| link.neighbor);
-    let mut nicks: Vec<&str> = neighbors
-        .filter_map(|link| link.nickname.as_deref())
-        .collect();
+/// The members that alice holds a unit of her ceiling for: every listed peer that is neither pinned
+/// on a route nor held over as extra. A unit goes to a connection, a gossip neighbor or not, and the
+/// gossip view may hold fewer than the cap.
+fn unit_nicks(snapshot: &TopologySnapshot) -> Vec<&str> {
+    let held = snapshot
+        .peers
+        .iter()
+        .filter(|link| !link.pinned && !link.extra);
+    let mut nicks: Vec<&str> = held.filter_map(|link| link.nickname.as_deref()).collect();
     nicks.sort_unstable();
     nicks
 }
 
 /// The member that is no gossip neighbor of alice in `snapshot`, when there is exactly one.
 fn the_third_member(snapshot: &TopologySnapshot) -> Option<&'static str> {
-    let neighbors = neighbor_nicks(snapshot);
-    let others = JOINERS.into_iter().filter(|nick| !neighbors.contains(nick));
+    let held = unit_nicks(snapshot);
+    let others = JOINERS.into_iter().filter(|nick| !held.contains(nick));
     let others: Vec<&'static str> = others.collect();
     match others[..] {
         [only] => Some(only),
@@ -409,7 +412,7 @@ fn a_node_at_its_cap_dials_nobody_for_a_new_member_and_pins_the_first_send() {
         habilis_network_test_tracing::allow_relay_cell_refusal();
 
         // The state to wait for is the one in which alice has done all that she does for the new
-        // member: her gossip view holds 8 of the 9 others, and her topology holds a route to the
+        // member: she holds a unit for 8 of the 9 others, and her topology holds a route to the
         // ninth. The ledger is read at each step of the wait, so a dial that takes a unit fails the run when
         // it happens and not only at the end.
         let waiting_since = Instant::now();
@@ -425,7 +428,7 @@ fn a_node_at_its_cap_dials_nobody_for_a_new_member_and_pins_the_first_send() {
             }
             assert!(
                 waiting_since.elapsed() < STEP_DEADLINE,
-                "alice never held a view of {CAP} neighbors and a route to the ninth: {}",
+                "alice never held {CAP} units and a route to the ninth: {}",
                 counters_of(&[("alice", &alice)]).await
             );
             time::sleep(Duration::from_millis(500)).await;

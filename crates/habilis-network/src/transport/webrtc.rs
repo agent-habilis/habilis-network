@@ -39,6 +39,7 @@ pub(crate) mod ice_profile;
 pub(crate) mod lane_needs;
 pub(crate) mod negotiate_session;
 pub(crate) mod nudge_acceptor;
+pub(crate) mod nudge_gate;
 pub(crate) mod offer;
 pub(crate) mod rendezvous;
 pub(crate) mod retry;
@@ -97,7 +98,7 @@ mod tests {
     use crate::util::tuning::MAX_CONNECTIONS;
     use habilis_network_iroh_webrtc_transport::{MAX_ENVELOPE_BYTES, WebRtcHandle};
     use iroh::address_lookup::memory::MemoryLookup;
-    use iroh::endpoint::Connection;
+    use iroh::endpoint::{BeforeConnectOutcome, Connection, EndpointHooks};
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh::{Endpoint, EndpointAddr, EndpointId};
 
@@ -108,16 +109,17 @@ mod tests {
     use crate::transport::{PayloadPath, probe};
     use crate::util::{clock, tuning};
     use crate::{lookup, testing, transport};
-    use iroh_gossip::api::Event;
-    use iroh_gossip::net::Gossip as irohgossip_Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::{Event, Gossip as irohgossip_Gossip};
     use n0_future::time::Instant as n0future_Instant;
     use std::future;
     #[cfg(feature = "iroh-test-utils")]
     use std::mem;
     use std::net::{Ipv4Addr, Ipv4Addr as std_Ipv4Addr, SocketAddr, UdpSocket};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant as std_Instant;
-    use tokio::sync::mpsc;
+    use tokio::sync::{Semaphore, mpsc};
     use tokio::time;
     fn relay_addr() -> iroh::TransportAddr {
         iroh::TransportAddr::Relay("https://relay.example".parse().expect("a relay url"))
@@ -495,6 +497,114 @@ mod tests {
         );
     }
 
+    /// A refusal is about our offers only. A peer that refused us at its cap and offers now has
+    /// room, and its offer is answered: a refusal with no cap close code is offered again at once.
+    #[test]
+    fn the_offer_of_a_peer_that_refused_us_is_answered() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (server, server_hub) = endpoint().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let router = serve(&server, &server_hub, &admission);
+                let (client, client_hub) = endpoint().await;
+                admission.note_refused(client.id());
+
+                let book = lookup::address_book(&client);
+                dial_signal(
+                    &client,
+                    &book,
+                    server.addr(),
+                    &client_hub,
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("the offer is answered");
+
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// The longest wait is as long as the alive tick, so a tick can come just before the end. A
+    /// timer at the end of the wait asks again, and no whole tick is lost.
+    #[test]
+    fn the_end_of_the_wait_wakes_the_offerers() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (client, client_hub) = endpoint().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let peer = SecretKey::generate().public();
+                let woken = admission.retry_due();
+                drop(admission.try_admit_offer(peer, &client_hub).expect("first"));
+                admission.wake_when_due(peer);
+
+                time::timeout(Duration::from_secs(30), woken.notified())
+                    .await
+                    .expect("a wake at the end of the wait");
+                admission
+                    .try_admit_offer(peer, &client_hub)
+                    .map(drop)
+                    .expect("the wait is over at the wake");
+                client.close().await;
+            },
+        );
+    }
+
+    /// An answerer of the release before closes an offer that it will not take as a failed round,
+    /// with no word of a wait. This side must space its offers on its own.
+    #[test]
+    fn offers_to_an_answerer_that_names_no_wait_are_spaced() {
+        #[derive(Debug)]
+        struct NoWaitNamed;
+        impl ProtocolHandler for NoWaitNamed {
+            fn accept(
+                &self,
+                connection: Connection,
+            ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+                use crate::transport::webrtc::close_code::SIGNAL_FAILED;
+                connection.close(SIGNAL_FAILED.into(), b"already negotiating");
+                future::ready(Ok(()))
+            }
+        }
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::util::clock::Instant;
+                let (server, _server_hub) = endpoint().await;
+                let router = Router::builder(server.clone())
+                    .accept(MESH_WEBRTC_SIGNAL_ALPN, NoWaitNamed)
+                    .spawn();
+                let (client, client_hub) = endpoint().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let book = lookup::address_book(&client);
+
+                let started = Instant::now();
+                let mut offers = 0;
+                while started.elapsed() < Duration::from_millis(2500) {
+                    if let Ok(guard) = admission.try_admit_offer(server.id(), &client_hub) {
+                        offers += 1;
+                        let ice = IceProfile { host_only: true };
+                        let _ = dial_signal(&client, &book, server.addr(), &client_hub, ice)
+                            .await
+                            .expect_err("the answerer takes no offer");
+                        drop(guard);
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(offers <= 2, "{offers} offers in 2.5 s");
+
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
     /// One peer, many connections, one task.
     ///
     /// Admission is keyed by the TLS-proven remote id and happens *before* the
@@ -801,7 +911,7 @@ mod tests {
             2,
             async {
                 use futures_util::StreamExt as _;
-                use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+                use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip};
 
                 let (server, server_hub) = endpoint_with_lookup().await;
                 let admission = SignalAdmission::new(MAX_CONNECTIONS);
@@ -903,7 +1013,7 @@ mod tests {
             2,
             async {
                 use futures_util::StreamExt as _;
-                use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+                use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip};
 
                 let _ = tracing_subscriber::fmt()
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1146,6 +1256,48 @@ mod tests {
         );
     }
 
+    /// The nudge of `dial_signal` runs in the background and holds the endpoint. A close that
+    /// comes at once must not wait for it, and the log guard rejects a warning from it.
+    #[test]
+    fn a_close_right_after_dial_signal_does_not_wait_for_the_nudge() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for peer_is_lost in [false, true] {
+                    let (server, server_hub) = endpoint_with_lookup().await;
+                    let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                    let router = serve(&server, &server_hub, &admission);
+                    let (client, client_hub) = endpoint_with_lookup().await;
+                    Box::pin(dial_signal(
+                        &client,
+                        &lookup::address_book(&client),
+                        server.addr(),
+                        &client_hub,
+                        IceProfile { host_only: true },
+                    ))
+                    .await
+                    .expect("the signal round must attach a session");
+                    if peer_is_lost {
+                        router.shutdown().await.expect("shutdown");
+                        server.close().await;
+                    }
+
+                    let start = time::Instant::now();
+                    client.close().await;
+                    let taken = start.elapsed();
+                    eprintln!("close after dial_signal, peer lost: {peer_is_lost}: {taken:?}");
+                    assert!(taken < Duration::from_secs(2), "close took {taken:?}");
+
+                    if !peer_is_lost {
+                        router.shutdown().await.expect("shutdown");
+                        server.close().await;
+                    }
+                }
+            },
+        );
+    }
+
     /// A relayed connection still open when the session attaches, which is
     /// what the beacon's accept gate does to a graft for up to its deadline:
     /// iroh then holds a selected relay path to the remote and consults no
@@ -1214,16 +1366,20 @@ mod tests {
                     .connect(relay_addr.clone(), HOLD_ALPN)
                     .await
                     .expect("a relayed connection before any session");
-                dial_signal::dial_signal_with(
+                // The public function: the caller dials no nudge of its own.
+                Box::pin(dial_signal(
                     &client,
                     &lookup::address_book(&client),
                     relay_addr,
                     &client_hub,
-                    quick(),
                     IceProfile { host_only: true },
-                )
+                ))
                 .await
                 .expect("the signal round must attach a session");
+                assert!(
+                    super::super::payload_path::wait_direct(&held, Duration::from_secs(10)).await,
+                    "the connection that was open before the session stays on the relay"
+                );
 
                 let connection: Connection = time::timeout(
                     Duration::from_secs(10),
@@ -1275,6 +1431,185 @@ mod tests {
         builder.bind().await.expect("bind endpoint with relay")
     }
 
+    /// A hub that holds no session: the stand-in that lets a test open an offer round on a node
+    /// whose real hub already holds a session of the peer, the state of a crossed pair.
+    #[derive(Clone)]
+    struct NoSessions;
+
+    impl transport::admission::Sessions for NoSessions {
+        fn has_session(&self, _peer: &EndpointId) -> bool {
+            false
+        }
+        fn live_peers(&self) -> Vec<EndpointId> {
+            Vec::new()
+        }
+        fn detach(&self, _peer: &EndpointId) -> bool {
+            false
+        }
+    }
+
+    /// What the server shows after the second offer of the client.
+    struct SecondOffer {
+        /// The first session survived the second offer: no end rang, and the hub of the server holds it.
+        kept_while_crossing: bool,
+        /// The first session ended, or the hub of the server no longer holds it, after the last offer.
+        old_session_ended: bool,
+        /// A connection opened after the second offer rides the session path.
+        new_session_carries: bool,
+    }
+
+    /// The server holds a session of the client, and a second offer of the client arrives.
+    /// `own_round` opens an offer round of the server to the client first. `offer_after_round`
+    /// ends that round after the second offer and makes a third one. The wake of the hub that
+    /// rings when a live session ends tells whether the first session ended.
+    async fn second_offer_with_a_session(own_round: bool, offer_after_round: bool) -> SecondOffer {
+        let (server, server_hub) = endpoint_with_lookup().await;
+        let admission = SignalAdmission::new(MAX_CONNECTIONS);
+        let router = serve(&server, &server_hub, &admission);
+        let (client, client_hub) = endpoint_with_lookup().await;
+        let book = lookup::address_book(&client);
+        let dial = || async {
+            dial_signal::dial_signal_with(
+                &client,
+                &book,
+                server.addr(),
+                &client_hub,
+                quick(),
+                IceProfile { host_only: true },
+            )
+            .await
+            .is_ok()
+        };
+        assert!(dial().await, "the first round must attach a session");
+        assert!(
+            until(|| server_hub.has_session(&client.id())).await,
+            "the first round must leave a session on the server"
+        );
+        web_rtc_signal_acceptor::register_session_addr(&book, server.id());
+        let connect = || async {
+            let server_address = EndpointAddr::new(server.id());
+            time::timeout(
+                Duration::from_secs(10),
+                client.connect(server_address, NUDGE_ALPN),
+            )
+            .await
+            .expect("a bare-id dial must not hang")
+            .expect("a bare-id dial rides the session")
+        };
+        let session_ended = server_hub.session_ended();
+        let mut ended = std::pin::pin!(session_ended.notified());
+        ended.as_mut().enable();
+        let client_id = client.id();
+        let round = own_round.then(|| {
+            admission
+                .try_admit_offer(client_id, &NoSessions)
+                .expect("an offer round of the server to the client")
+        });
+        let mut dial_ok = dial().await;
+        // A detached session rings the wake: give that a few seconds to show.
+        let rang = time::timeout(Duration::from_secs(5), ended.as_mut())
+            .await
+            .is_ok();
+        let mut old_session_ended = rang || !server_hub.has_session(&client.id());
+        let kept_while_crossing = !old_session_ended;
+        drop(round);
+        if offer_after_round && kept_while_crossing {
+            ended.set(session_ended.notified());
+            ended.as_mut().enable();
+            dial_ok = dial().await;
+            let rang_again = time::timeout(Duration::from_secs(5), ended.as_mut())
+                .await
+                .is_ok();
+            old_session_ended = rang_again || !server_hub.has_session(&client.id());
+        }
+        let mut new_session_carries = false;
+        if dial_ok {
+            let fresh: Connection = connect().await;
+            new_session_carries = super::super::payload_path::selected_is_direct(&fresh);
+            fresh.close(0u32.into(), b"done");
+        }
+        router.shutdown().await.expect("shutdown");
+        server.close().await;
+        client.close().await;
+        SecondOffer {
+            kept_while_crossing,
+            old_session_ended,
+            new_session_carries,
+        }
+    }
+
+    /// A fresh offer of a peer that holds a session is proof that its half is gone, unless our own
+    /// offer to it is in flight: then the two offers cross, both halves are alive, and the glare
+    /// rule decides. Detaching first would kill the live session of the other side.
+    ///
+    /// The state of this test, a held session and an open offer round of ours to the same peer,
+    /// has one source in production: `offer::spawn_offer_round`. The round holds its admission
+    /// guard until its task ends. The task ends after the session is attached, and after the
+    /// `nudge_session` dial that it awaits for the offers `UdpRace`, `AfterLoss` and
+    /// `RendezvousLinked`. A fresh offer of the peer in that time finds a session and an open
+    /// round. The admission of a new offer refuses a peer that holds a session (`HaveSession`), so
+    /// no other path makes the pair. The test builds the pair with a hub that holds no session,
+    /// because the real admission refuses to open the round on it.
+    ///
+    /// Evidence for this sequence is the code, not a log line: the browser runs of agent-share
+    /// show "detached a half-dead session" with no round of ours open (the second test below).
+    ///
+    /// Not covered: an offer that reaches `accept` just after the guard of our round dropped
+    /// finds a live session and no round, and detaches it. The session comes back with the next
+    /// round of the peer, so this costs one round and does not stay.
+    #[test]
+    fn a_crossing_offer_does_not_detach_the_session_of_its_peer() {
+        let guard = habilis_network_test_tracing::init();
+        habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let shown = second_offer_with_a_session(true, false).await;
+            assert!(
+                !shown.old_session_ended,
+                "the first session must stay: a crossing offer is a glare, not a dead half"
+            );
+        });
+    }
+
+    /// The other branch stays: with no round of ours in flight a fresh offer of a peer that holds a
+    /// session means that its half is gone. The old session is detached and the new one attaches.
+    #[test]
+    fn a_fresh_offer_with_no_round_of_ours_replaces_a_half_dead_session() {
+        let guard = habilis_network_test_tracing::init();
+        habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let shown = second_offer_with_a_session(false, false).await;
+            assert!(
+                shown.old_session_ended,
+                "the old session must end: its half is gone"
+            );
+            assert!(
+                shown.new_session_carries,
+                "the new session carries a connection"
+            );
+        });
+    }
+
+    /// A restarted peer offers while our round to it is open: the offer is refused and the session
+    /// stays. When our round ends, its next offer is proof that its half is gone: the old session
+    /// is detached and the new one attaches, so a stale session does not outlive our round.
+    #[test]
+    fn a_fresh_offer_after_our_round_ended_replaces_a_half_dead_session() {
+        let guard = habilis_network_test_tracing::init();
+        habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let shown = second_offer_with_a_session(true, true).await;
+            assert!(
+                shown.kept_while_crossing,
+                "the offer that crosses our round must leave the session"
+            );
+            assert!(
+                shown.old_session_ended,
+                "the old session must end: its half is gone"
+            );
+            assert!(
+                shown.new_session_carries,
+                "the new session carries a connection"
+            );
+        });
+    }
+
     /// The real join order: the graft is attempted *before* any session
     /// exists — the gate holds the relayed connection for its deadline and
     /// closes it — and only then does the session attach. The re-graft after
@@ -1288,7 +1623,7 @@ mod tests {
             2,
             async {
                 use futures_util::StreamExt as _;
-                use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+                use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip};
 
                 let _ = tracing_subscriber::fmt()
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -2188,6 +2523,274 @@ mod tests {
     /// pair needs the lane and nothing is sent, no frame is held. The graft of a member is the
     /// reason for its session: without it the pair stays `Pending` for ever and no member links
     /// to another member.
+    /// The side that offers dials the peer when the session attaches: iroh opens the path of
+    /// the session on a connection only from its client side, when a dial names the address.
+    #[test]
+    fn the_side_that_offers_dials_the_peer_at_the_attach() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                Box::pin(dials_at_the_attach(super::offer::Offer::Rendezvous)).await;
+                Box::pin(dials_at_the_attach(super::offer::Offer::Lane)).await;
+            },
+        );
+    }
+
+    /// The offer pass runs for each `PeerInfo` of a peer, and a pair whose path does not open
+    /// reads as the relay each time. 1 dial runs for it, not 1 for each pass. A session that
+    /// attaches meanwhile still gets its own dial.
+    #[test]
+    fn the_offer_pass_runs_1_nudge_dial_to_a_peer_at_a_time() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async { Box::pin(one_nudge_dial_at_a_time()).await },
+        );
+    }
+
+    /// Counts the nudge dials of its endpoint, and holds them while `held` is set.
+    #[derive(Debug, Clone)]
+    struct HoldNudges {
+        // The test reads the count that the endpoint hook writes.
+        dials: Arc<AtomicUsize>,
+        // The test sets the flag that the endpoint hook reads.
+        held: Arc<AtomicBool>,
+        // The test frees the dials that the endpoint hook holds.
+        release: Arc<Semaphore>,
+    }
+
+    impl EndpointHooks for HoldNudges {
+        async fn before_connect(
+            &self,
+            _remote_addr: &EndpointAddr,
+            alpn: &[u8],
+        ) -> BeforeConnectOutcome {
+            if alpn == NUDGE_ALPN {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                if self.held.load(Ordering::SeqCst) {
+                    drop(self.release.acquire().await.expect("never closed"));
+                }
+            }
+            BeforeConnectOutcome::Accept
+        }
+    }
+
+    async fn one_nudge_dial_at_a_time() {
+        use crate::daemon::state::DirectState;
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let (server, server_hub) = endpoint_with_lookup().await;
+        let signal = WebRtcSignalAcceptor::new(
+            server_hub.clone(),
+            server.clone(),
+            lookup::address_book(&server),
+            server.id(),
+            SignalAdmission::new(MAX_CONNECTIONS),
+            IceProfile { host_only: true },
+        );
+        let nudge_builder = Router::builder(server.clone()).accept(NUDGE_ALPN, NudgeAcceptor);
+        let router = nudge_builder
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
+            .spawn();
+
+        let hook = HoldNudges {
+            // The test reads the count that the endpoint hook writes.
+            dials: Arc::new(AtomicUsize::new(0)),
+            // The test sets the flag that the endpoint hook reads.
+            held: Arc::new(AtomicBool::new(false)),
+            // The test frees the dials that the endpoint hook holds.
+            release: Arc::new(Semaphore::new(0)),
+        };
+        let key = SecretKey::generate();
+        let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
+        let transport = handle.transport();
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::Disabled)
+            .add_custom_transport(transport);
+        let endpoint: Endpoint = builder
+            .hooks(hook.clone())
+            .bind()
+            .await
+            .expect("bind loopback endpoint");
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey: identity.author_key(),
+            max_connections: 16,
+            rendezvous_id: testing::endpoint_id(9),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle.clone());
+        state.local_udp_transport = UdpTransport::Present;
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        state
+            .peer_endpoints
+            .insert(testing::nick("bob"), server.addr());
+        let bob = server.id();
+
+        state.want_lane_session(bob, clock::Instant::now());
+        state.direct.insert(bob, DirectState::RelayOnly);
+        state.path_kinds.insert(bob, PathKind::Relay);
+        state.unicast_pool.note_dial_failure(bob).await;
+        retry::retry_sessions(&mut state, &context);
+        assert!(
+            until(|| handle.has_session(&bob) && hook.dials.load(Ordering::SeqCst) == 1).await,
+            "the session attaches and the side that offered dials"
+        );
+
+        // The session is up, and a connection still reads as the relay.
+        state.direct.insert(bob, DirectState::Direct);
+        state.path_kinds.insert(bob, PathKind::Relay);
+        hook.held.store(true, Ordering::SeqCst);
+        for _ in 0..5 {
+            negotiate_session::negotiate_session(&mut state, &context, bob, server.addr());
+        }
+        // A fixed wait can only be too short for a 2nd dial to show: it never fails wrongly.
+        time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            hook.dials.load(Ordering::SeqCst),
+            2,
+            "5 passes start 1 dial"
+        );
+
+        // A new session while that dial still runs.
+        assert!(handle.detach(&bob), "the offerer lets go");
+        assert!(server_hub.detach(&endpoint.id()), "the answerer lets go");
+        state.webrtc_admission.forget_pace(bob);
+        state.direct.insert(bob, DirectState::RelayOnly);
+        assert!(
+            until(|| {
+                negotiate_session::negotiate_session(&mut state, &context, bob, server.addr());
+                hook.dials.load(Ordering::SeqCst) == 3
+            })
+            .await,
+            "the attach of the new session dials, whatever still runs"
+        );
+
+        // The held dial ends, and the next pass dials again.
+        hook.held.store(false, Ordering::SeqCst);
+        hook.release.add_permits(16);
+        assert!(
+            until(|| {
+                state.direct.insert(bob, DirectState::Direct);
+                negotiate_session::negotiate_session(&mut state, &context, bob, server.addr());
+                hook.dials.load(Ordering::SeqCst) > 3
+            })
+            .await,
+            "the peer is free after its dial"
+        );
+
+        router.shutdown().await.expect("shutdown");
+        server.close().await;
+        endpoint.close().await;
+    }
+
+    async fn dials_at_the_attach(offer: super::offer::Offer) {
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+        use iroh::endpoint::Connection;
+        use iroh::protocol::{AcceptError, ProtocolHandler};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Clone)]
+        // The test reads the count that the router handler writes.
+        struct CountNudges(Arc<AtomicUsize>);
+        impl ProtocolHandler for CountNudges {
+            async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                connection.closed().await;
+                Ok(())
+            }
+        }
+
+        let (server, server_hub) = endpoint_with_lookup().await;
+        // The test reads the count that the router handler writes.
+        let nudges = Arc::new(AtomicUsize::new(0));
+        let signal = WebRtcSignalAcceptor::new(
+            server_hub.clone(),
+            server.clone(),
+            lookup::address_book(&server),
+            server.id(),
+            SignalAdmission::new(MAX_CONNECTIONS),
+            IceProfile { host_only: true },
+        );
+        let nudge_builder =
+            Router::builder(server.clone()).accept(NUDGE_ALPN, CountNudges(Arc::clone(&nudges)));
+        let router = nudge_builder
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
+            .spawn();
+
+        let (endpoint, handle) = endpoint_with_lookup().await;
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey: identity.author_key(),
+            max_connections: 16,
+            rendezvous_id: server.id(),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle.clone());
+        state.webrtc_ice = IceProfile { host_only: true };
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        let guard = state
+            .webrtc_admission
+            .try_admit(server.id(), &handle)
+            .expect("room");
+        super::offer::spawn_offer_round(
+            &mut state,
+            &context,
+            server.id(),
+            server.addr(),
+            handle.clone(),
+            guard,
+            offer,
+        );
+
+        assert!(
+            until(|| nudges.load(Ordering::SeqCst) > 0).await,
+            "{offer:?}: the side that offered dials the peer"
+        );
+        router.shutdown().await.expect("shutdown");
+        endpoint.close().await;
+    }
+
     #[test]
     fn a_graft_of_a_cold_lane_peer_opens_its_session() {
         ::habilis_network_test_tracing::run_multi_thread(
@@ -3053,6 +3656,72 @@ mod tests {
         );
     }
 
+    /// A round that failed frees its slot, and the top-up must not spend it on the same peer: an
+    /// offer that fails at once is then made again at once, without end. The alive tick retries.
+    #[test]
+    fn the_top_up_does_not_offer_again_to_the_peer_whose_round_failed() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::daemon::state::DirectState;
+                use crate::protocol::MeshId;
+                use crate::protocol::identity::Identity;
+
+                let (endpoint, handle) = endpoint().await;
+                let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = transport::MeshSender::new(gossip_sender);
+                let mesh = MeshId::from("test");
+                let identity = Identity::generate();
+                let our_pubkey = identity.author_key();
+                let author = testing::nick("alice");
+                let sink = event::SilentSink;
+                let context = handler_ctx::HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey,
+                    max_connections: 16,
+                    rendezvous_id: testing::endpoint_id(99),
+                    external_msg_tx: None,
+                    sink: &sink,
+                };
+                let mut state = testing::fresh_state();
+                state.webrtc = Some(handle);
+                state.local_udp_transport = UdpTransport::Present;
+                state.relay_transport = PayloadPath::DirectOnly;
+                state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+                let bob = testing::endpoint_id(1);
+                let address = EndpointAddr::new(bob)
+                    .with_relay_url("https://relay.invalid".parse().expect("relay url"));
+                state.peer_endpoints.insert(testing::nick("bob"), address);
+                state.direct.insert(bob, DirectState::RelayOnly);
+
+                probe::retry_direct(&mut state, &context, false).await;
+                assert_eq!(state.webrtc_admission.in_flight(), 1, "the first offer");
+
+                state.webrtc_admission.note_round_failed(bob);
+                assert!(state.webrtc_admission.preempt_offer(bob), "a round to end");
+                probe::top_up_lane_offers(&mut state, &context).await;
+                assert_eq!(state.webrtc_admission.in_flight(), 0, "no offer at once");
+
+                time::sleep(Duration::from_millis(1100)).await;
+                probe::retry_direct(&mut state, &context, false).await;
+                assert_eq!(state.webrtc_admission.in_flight(), 1, "the wait ends");
+
+                state.webrtc_admission.close();
+                endpoint.close().await;
+            },
+        );
+    }
+
     /// **Glare.** Both nodes of a pair offer at once. The lower id wins: the higher id gives its
     /// offer up when the offer of the lower id arrives, and answers it. The pair ends with exactly
     /// one session, and the offer that was given up is cancelled.
@@ -3062,6 +3731,12 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             4,
             async {
+                // TODO(pure): the loser of the crossed pair closes during the handshake.
+                ::habilis_network_test_tracing::allow_warn(
+                    "iroh::protocol",
+                    "Accepting incoming connection ended with error: aborted by peer: the application or \
+             application protocol caused the connection to be closed during the handshake",
+                );
                 let (first, first_hub) = endpoint().await;
                 let (second, second_hub) = endpoint().await;
                 let ((lower, lower_hub), (higher, higher_hub)) = if first.id() < second.id() {

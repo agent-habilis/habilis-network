@@ -8,7 +8,7 @@ use iroh::{Endpoint, RelayMode, SecretKey};
 use super::transport_opts;
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
-use iroh_gossip::proto;
+use iroh_gossip as proto;
 /// The LAN members of our mesh, as the event loop reads them. `None` where the endpoint has no
 /// mDNS handle: that is the off switch of the LAN arm.
 ///
@@ -23,9 +23,11 @@ pub(crate) async fn lan_contacts(
     if let Some(handle) = mdns {
         // The tag first, so that the record we announce already says that we are a member.
         tag_as_member(endpoint, topic)?;
-        return Ok(Some(
-            super::mdns::spawn_lan_contacts(&handle, lan_member_tag(topic), endpoint.id()).await,
-        ));
+        return Ok(Some(super::mdns::spawn_lan_contacts(
+            &handle,
+            lan_member_tag(topic),
+            endpoint.id(),
+        )));
     }
     #[cfg(not(all(feature = "host", feature = "mdns")))]
     let _ = (endpoint, mdns, topic);
@@ -108,7 +110,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // `bind_port` is the deterministic rendezvous port when
         // co-hosting the beacon, else 0 (ephemeral).
         {
-            let builder = Endpoint::builder(presets::Minimal);
+            let builder = super::relay::endpoint_builder(presets::Minimal);
             #[cfg(feature = "host")]
             let builder =
                 habilis_network_iroh_transport_util::loopback(builder, bind_port.unwrap_or(0))
@@ -124,7 +126,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // companion crates and need the bound endpoint's id.
         let (mode, followed) = super::relay::peer_relay_mode(&lookups.relay_lookup);
         homing = followed;
-        Endpoint::builder(presets::Minimal).relay_mode(mode)
+        super::relay::endpoint_builder(presets::Minimal).relay_mode(mode)
     };
 
     #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
@@ -231,7 +233,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     let wires_lookups = options.udp && role != super::EndpointRole::Dialer;
     #[cfg(all(feature = "host", feature = "mdns"))]
     let mdns_handle = if lookups.mdns && wires_lookups {
-        Some(super::mdns::wire(&endpoint)?)
+        Some(super::mdns::wire(&endpoint).await?)
     } else {
         None
     };

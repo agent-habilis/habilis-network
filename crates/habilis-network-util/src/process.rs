@@ -7,8 +7,26 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 #[cfg(target_os = "linux")]
 use std::fs;
-#[cfg(target_os = "macos")]
-use std::mem;
+#[cfg(unix)]
+use std::{mem, ptr};
+/// Whether this process ignores the signal `number`, as one that `nohup` or a shell script in the
+/// background started does. It reads the action and changes nothing.
+#[cfg(unix)]
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "libc::sigaction FFI; neither std nor rustix reads a signal action"
+)]
+pub fn ignores_signal(number: i32) -> bool {
+    // SAFETY: `sigaction` is a plain C struct of integers and a signal set, so all-zero bytes are
+    // a valid value.
+    let mut action: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: a null new action changes nothing, and `action` is a live, unique local of the type
+    // that the call writes. The call checks `number`.
+    let read = unsafe { libc::sigaction(number, ptr::null(), &raw mut action) };
+    read == 0 && action.sa_sigaction == libc::SIG_IGN
+}
+
 /// Bound on the parent-walk in [`ancestry_contains`]: real process trees are
 /// far shallower, and the bound keeps a pathological ppid cycle (pid reuse
 /// mid-walk) from looping forever.

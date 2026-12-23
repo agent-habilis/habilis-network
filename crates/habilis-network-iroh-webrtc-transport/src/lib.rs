@@ -45,6 +45,8 @@
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
 mod address;
+#[cfg(any(feature = "native", feature = "web"))]
+mod client_identity;
 mod consts;
 mod drop_policy;
 mod ice_uri;
@@ -70,6 +72,7 @@ mod ice_uri;
     expect(dead_code, reason = "the browser-only methods; its tests still run")
 )]
 mod registry;
+mod relay_ladder;
 // Same shape as `registry`: DOM-free so its tests run on the host, reached
 // only from the browser backend.
 #[cfg_attr(
@@ -111,12 +114,24 @@ mod signal_error;
 mod wire_vectors;
 
 pub use address::{WEBRTC_TRANSPORT_ID, custom_addr, parse_custom_addr};
+#[cfg(all(
+    any(test, feature = "test-hooks"),
+    any(feature = "native", feature = "web")
+))]
+pub use client_identity::test_override;
+#[cfg(any(feature = "native", feature = "web"))]
+pub use client_identity::{
+    ClientIdentity, endpoint_builder, set_client_identity, with_client_identity,
+};
 pub use consts::{DATA_CHANNEL_LABEL, DEFAULT_STUN_HOSTS};
 #[cfg(any(feature = "native", feature = "web"))]
 pub(crate) use consts::{IN_QUEUE, OUT_QUEUE};
 #[cfg(any(feature = "native", feature = "web"))]
 pub(crate) use drop_policy::{drops_are_sustained, should_log_drop};
 pub use ice_uri::accept_ice_uri;
+pub use relay_ladder::{DEFAULT_QAD_PORT, DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath};
+#[cfg(any(feature = "native", feature = "web"))]
+pub use relay_ladder::{default_relay_mode, ladder_relay_configs, relay_config};
 pub use session_counts::SessionCounts;
 pub use signal_envelope::{MAX_ENVELOPE_BYTES, SIGNAL_VERSION, SignalEnvelope};
 pub use signal_error::SignalError;

@@ -98,6 +98,12 @@ where
         self.fails = if alive { 0 } else { self.fails + 1 };
     }
 
+    /// Note a failed probe of the rung at `now`: enough on its own for a walk.
+    pub(super) fn probe_failed(&mut self, now: Time) {
+        self.next_read = now + self.times.interval;
+        self.fails = super::RELAY_LIVENESS_FAILS_TO_EVICT;
+    }
+
     /// The rungs of a return round to start at `now`: on a later rung whose last read was alive,
     /// with no round in flight, once the wait of the round ends.
     pub(super) fn round_due(&mut self, now: Time) -> Option<Vec<Rung>> {

@@ -1,4 +1,4 @@
-use iroh_gossip::api::GossipReceiver;
+use iroh_gossip::GossipReceiver;
 
 use crate::gossip::split::MeshReceiver;
 use crate::transport::MeshSender;

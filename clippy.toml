@@ -36,6 +36,8 @@ disallowed-methods = [
     { path = "tokio::time::Instant::now", reason = "panics in a browser: use n0_future::time::Instant" },
     { path = "tokio::spawn", reason = "panics in a browser: use n0_future::task::spawn" },
     { path = "tokio::task::spawn_blocking", reason = "panics in a browser: there is no blocking pool" },
+    { path = "tokio::task::JoinSet::spawn", reason = "panics in a browser: use n0_future::task::JoinSet" },
+    { path = "tokio::task::JoinSet::spawn_local", reason = "panics in a browser: use n0_future::task::JoinSet" },
     { path = "tokio::time::sleep", reason = "panics in a browser: use n0_future::time::sleep" },
     { path = "tokio::time::sleep_until", reason = "panics in a browser: use n0_future::time::sleep" },
     { path = "tokio::time::timeout", reason = "panics in a browser: use n0_future::time::timeout" },
@@ -51,34 +53,25 @@ allow-unwrap-in-tests = false
 # Duplicate crate versions the owner accepted (PR 30). The lint is on, so any new duplicate fails
 # CI; each name below is one this repo cannot unify today. Each group names what forces it.
 allowed-duplicate-crates = [
-    # dimpl 0.7 via str0m 0.21 (habilis-network-iroh-webrtc-transport); str0m 0.24.1 pins the same
-    # dimpl 0.7 line, so no newer str0m clears these.
-    "base16ct",
-    "const-oid",
-    "der",
+    # Build time only (proc macros): upstream iroh-gossip requires serde 1.0.229 or newer, whose
+    # serde_derive is on syn 3; the rest of the tree is on syn 2.
+    "syn",
+    # iroh-relay: tokio-rustls-acme takes pem 4 with base64 0.23; rcgen, reqwest and ureq stay on 0.22.
+    "base64",
+    # upstream iroh 1.7.0: n0-dns-resolver 0.1.2 is on lru 0.18, iroh-relay on lru 0.19.
+    "lru",
+    # dimpl 0.9 (under str0m) is on nom 8; asn1-rs 0.7 (x509-parser, through iroh) is on nom 7.
     "nom",
-    "pem-rfc7468",
-    "pkcs8",
+    # rand 0.9 is ours and sctp-proto's (under str0m); iroh, hickory-net and dimpl are on rand 0.10.
     "rand",
-    "signature",
-    "spki",
-    # hickory-net (through iroh) pulls the rand 0.10 line, so rand_core and chacha20 keep two lines.
-    "chacha20",
     "rand_core",
-    # the iroh fork's noq-proto pins aes-gcm 0.10 (aead 0.5, crypto-common 0.1, aes 0.8 with cpufeatures 0.2,
-    # rand_core 0.6, getrandom 0.2); our chacha20poly1305 0.10 keeps chacha20 0.9 until that moves.
-    "crypto-common",
-    "cpufeatures",
+    # getrandom 0.2 comes from ring, 0.3 from rand_core 0.9, 0.4 from iroh. r-efi is the UEFI target of
+    # getrandom.
     "getrandom",
-    # cpufeatures 0.3 comes from argon2 0.6 (ours) and crypto-common 0.2 from sha2 0.11 (ours); the
-    # noq fork keeps the 0.2 and 0.1 lines alongside them.
-    # rand_core 0.9 and getrandom 0.3 come from rand 0.9 (dimpl); r-efi is the UEFI target of getrandom.
     "r-efi",
-    # iroh's TLS and DNS stack: ring 0.17 and aws-lc-rs 1.17 pin untrusted 0.9 and 0.7; system-configuration
-    # 0.7 (hickory-resolver) and rustls-platform-verifier 0.7 pin core-foundation 0.9 and 0.10; dashmap
+    # iroh's TLS and DNS stack: ring 0.17 and aws-lc-rs pin untrusted 0.9 and 0.7; dashmap
     # 6.2.1 (iroh-relay) and indexmap 2.14 pin hashbrown 0.14 and 0.17. The windows-* crates follow from
     # ring 0.17 (windows-sys 0.52) and the Windows-only netdev, if-addrs and anstyle-query chains.
-    "core-foundation",
     "hashbrown",
     "untrusted",
     "windows-sys",
@@ -96,8 +89,6 @@ allowed-duplicate-crates = [
     "thiserror",
     "thiserror-impl",
     # asn1-rs 0.7 (x509-parser 0.18.1, pulled through iroh) pins nom 7 and thiserror 2.
-    # futures-buffered 0.2 (n0-future, iroh) pins spin 0.10; heapless 0.7 (postcard, dev) pins spin 0.9.
-    "spin",
     # embedded-io: the lock keeps two lines and the lint counts both; no graph we build reaches them.
     "embedded-io",
     # async-trait 0.1.90+ (the first that stops `double_must_use` firing on its expansion under the

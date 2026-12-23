@@ -1,4 +1,4 @@
-use super::RungPath;
+use super::rung_path::RungPath;
 
 /// One rung of the default relay ladder: the URL of the relay, and how the rung reaches it.
 ///
@@ -7,7 +7,7 @@ use super::RungPath;
 /// Rung 0 of the default ladder is a direct rung.
 ///
 /// ```
-/// use habilis_network::{RENDEZVOUS_RELAY_LADDER, RungPath};
+/// use habilis_network_iroh_webrtc_transport::{RENDEZVOUS_RELAY_LADDER, RungPath};
 ///
 /// let rung_zero = RENDEZVOUS_RELAY_LADDER[0];
 /// assert!(matches!(rung_zero.path(), RungPath::Direct { .. }));

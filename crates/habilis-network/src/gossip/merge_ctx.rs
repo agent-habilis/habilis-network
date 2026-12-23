@@ -606,7 +606,7 @@ pub(crate) async fn sign_and_commit(
 }
 
 /// Commits a local draft, then sends its signed frame. A frame that announces a departure also goes to each live
-/// peer by unicast before gossip takes it. With no gossip path yet, the frame waits in the outbound buffer.
+/// peer by unicast, after gossip has taken it. With no gossip path yet, the frame waits in the outbound buffer.
 pub(crate) async fn commit_and_send(
     state: &mut EventLoopState,
     context: &MergeCtx<'_>,
@@ -617,12 +617,6 @@ pub(crate) async fn commit_and_send(
 ) -> Result<(), transport::SendError> {
     let (signed, bytes) =
         sign_and_commit(state, (context.mesh, context.author), channel, draft).await?;
-
-    // A departure is mirrored before gossip takes the frame: once gossip has it, the frame is
-    // no longer ours to copy, and a leaver can exit before the overlay carries it.
-    if farewell == Farewell::UnicastMirror {
-        unicast_farewell(state, &bytes);
-    }
 
     // Surface our own change, and gossip it (or buffer while no gossip path exists — the change is kept in the
     // local slice, and its frame is sent once a path exists).
@@ -643,13 +637,22 @@ pub(crate) async fn commit_and_send(
     // The write is committed, so the call is `Ok` whatever becomes of the frame: a retry is a merge
     // that changes nothing and sends nothing. A frame that gossip refuses waits for the next flush,
     // like a frame that finds no gossip path yet.
+    let mut gossiped = false;
     if state.overlay_reachable() {
         match context.sender.broadcast(bytes.clone()).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => gossiped = true,
             Err(error) => {
                 tracing::debug!(target: "habilis_network::gossip", %error, "gossip refused the frame of a committed write; buffered for the next flush");
             }
         }
+    }
+    // A departure is mirrored after gossip has the frame, so that the first packet of a leaver that
+    // exits at once is the gossip frame and not a dial. The leaver still holds the frame here.
+    if farewell == Farewell::UnicastMirror {
+        unicast_farewell(state, &bytes);
+    }
+    if gossiped {
+        return Ok(());
     }
     // Buffered until we mesh. The frame is also the slice of this node, so a newcomer that meets us
     // gets it from the backfill, and the digest round carries it to a peer that missed it.
@@ -659,9 +662,9 @@ pub(crate) async fn commit_and_send(
     Ok(())
 }
 
-/// Sends the tombstone of this node on each channel, the farewell of a leaving member. Each one goes by unicast to
-/// each live peer and by gossip, so a peer that misses the `Left` still drops this node's slice. The order of the
-/// sends is for time, not correctness: a receiver ends in the same state in either order.
+/// Sends the tombstone of this node on each channel, the farewell of a leaving member. Each one goes by gossip and
+/// then by unicast to each live peer, so a peer that misses the `Left` still drops this node's slice. It goes after the
+/// `Left`, which is the first frame of a departure.
 pub(crate) async fn send_tombstones(state: &mut EventLoopState, context: &MergeCtx<'_>) {
     let own = state.identity.author_key();
     for channel in [Channel::State, Channel::Meta] {
@@ -1001,7 +1004,8 @@ mod tests {
 
                 use iroh::endpoint::presets;
                 use iroh::protocol::Router;
-                use iroh_gossip::{net, proto};
+                use iroh_gossip as net;
+                use iroh_gossip as proto;
                 use tokio::sync::mpsc;
                 use tokio::time;
 
@@ -1131,7 +1135,8 @@ mod tests {
 
                 use iroh::endpoint::presets;
                 use iroh::protocol::Router;
-                use iroh_gossip::{net, proto};
+                use iroh_gossip as net;
+                use iroh_gossip as proto;
                 use tokio::sync::mpsc;
                 use tokio::time;
 
@@ -1213,7 +1218,8 @@ mod tests {
     fn a_broadcast_that_gossip_refuses_after_the_commit_leaves_the_frame_buffered() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use iroh::endpoint::presets;
-            use iroh_gossip::{net, proto};
+            use iroh_gossip as net;
+            use iroh_gossip as proto;
 
             use crate::gossip::event::SilentSink;
             use crate::gossip::{MergeCtx, StateMergeParams, broadcast_state_merge};

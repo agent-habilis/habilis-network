@@ -42,9 +42,7 @@
 //   ihave, graft, prune) and data (the `gossip` message, which carries our frames), with the 4 bytes of
 //   length prefix of each. A broadcast is counted once per neighbor it is written to. gm_of_udp_in /
 //   gm_of_udp_out: the gossip layer over the socket bytes of the same direction. gm_ctrl_share_*:
-//   the control share of the gossip bytes. gm_bin / gm_bout / gm_nin / gm_nout: `variant:value` sums
-//   by variant (join, forward_join, shuffle, shuffle_reply, neighbor, disconnect, gossip, ihave, graft,
-//   prune): bytes in, bytes out, messages in, messages out.
+//   the control share of the gossip bytes.
 // - frames_of_udp_in / frames_of_udp_out: wire_in and wire_out over the socket bytes of the same
 //   direction. The rest is below our frames: gossip messages, QUIC framing, acknowledgements, keep-alives.
 //   Out counts a broadcast once, so it understates the frames by the fan-out.
@@ -175,10 +173,6 @@ function summarize(run: string): string {
     out: new Map<string, number>(),
     tagsIn: new Map<string, number>(),
     tagsOut: new Map<string, number>(),
-    gmBytesOut: new Map<string, number>(),
-    gmBytesIn: new Map<string, number>(),
-    gmCountOut: new Map<string, number>(),
-    gmCountIn: new Map<string, number>(),
   };
   const ahead: number[] = [];
   for (const file of readdirSync(run).filter((f) => /^n.*\.err$/.test(f))) {
@@ -209,10 +203,6 @@ function summarize(run: string): string {
     addPairs(text, "idle_bout", kinds.out);
     addPairs(text, "idle_bin_tags", kinds.tagsIn);
     addPairs(text, "idle_bout_tags", kinds.tagsOut);
-    addPairs(text, "idle_gm_bout", kinds.gmBytesOut);
-    addPairs(text, "idle_gm_bin", kinds.gmBytesIn);
-    addPairs(text, "idle_gm_nout", kinds.gmCountOut);
-    addPairs(text, "idle_gm_nin", kinds.gmCountIn);
     ahead.push(...numbers(text, /\bidle_ahead_peers=(\d+)/));
   }
 
@@ -258,9 +248,7 @@ function summarize(run: string): string {
   const gmOut = (totals.get("gm_ctrl_out") ?? 0) + (totals.get("gm_data_out") ?? 0);
   const gossipText =
     `gm_of_udp_in=${percent(gmIn, netIn)} gm_of_udp_out=${percent(gmOut, netOut)} ` +
-    `gm_ctrl_share_in=${percent(totals.get("gm_ctrl_in") ?? 0, gmIn)} gm_ctrl_share_out=${percent(totals.get("gm_ctrl_out") ?? 0, gmOut)} ` +
-    `gm_bin=${pairsText(kinds.gmBytesIn)} gm_bout=${pairsText(kinds.gmBytesOut)} ` +
-    `gm_nin=${pairsText(kinds.gmCountIn)} gm_nout=${pairsText(kinds.gmCountOut)}`;
+    `gm_ctrl_share_in=${percent(totals.get("gm_ctrl_in") ?? 0, gmIn)} gm_ctrl_share_out=${percent(totals.get("gm_ctrl_out") ?? 0, gmOut)}`;
   const wireText =
     `frames_of_udp_in=${percent(wireIn, netIn)} frames_of_udp_out=${percent(wireOut, netOut)} ` +
     `dup_share=${percent(total(kinds.dup), received)} ` +

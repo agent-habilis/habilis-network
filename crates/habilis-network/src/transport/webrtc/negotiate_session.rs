@@ -12,7 +12,6 @@ use crate::daemon::state;
 use crate::daemon::state::DirectState;
 use crate::util::clock;
 
-use n0_future::task;
 pub(crate) fn negotiate_session(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
@@ -100,8 +99,9 @@ pub(crate) fn negotiate_session(
     // the relay until a path event moves it), so the connection that reads as relay is nudged onto the
     // session, and the proof stands.
     if nudge {
-        let endpoint = context.endpoint.clone();
-        task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, peer).await });
+        state
+            .nudges
+            .nudge(context.endpoint, nudge_acceptor::session_address(peer));
     }
     if demote {
         state.direct.insert(peer, DirectState::RelayOnly);

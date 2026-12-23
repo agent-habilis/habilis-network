@@ -9,7 +9,7 @@
 //! directly — it calls into `lifecycle::observe` and dispatches by kind.
 
 use habilis_network_util::consts;
-use iroh_gossip::proto;
+use iroh_gossip as proto;
 pub(crate) mod app;
 pub(crate) mod backfill;
 mod body_seal;
@@ -62,6 +62,6 @@ pub(crate) use merge_ctx::{
 pub(crate) use path_summary::PathSummary;
 
 pub(crate) use recv::{
-    drain_dead_receiver, drain_queued, flush_pending, handle_gossip_event, ingest_from,
-    surface_view,
+    drain_dead_receiver, drain_queued, drop_unconfirmed_links, flush_pending, handle_gossip_event,
+    ingest_from, surface_view,
 };

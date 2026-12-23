@@ -18,6 +18,7 @@
 use std::{env, fs, io, mem};
 use tokio::time;
 mod bun_server;
+mod goodbye_tally;
 mod native;
 
 use std::fmt;
@@ -41,11 +42,14 @@ use tokio::runtime::Builder;
 use tokio::time::{Instant, Instant as tokio_Instant};
 
 pub(super) use bun_server::BunServer;
+use goodbye_tally::GoodbyeTally;
 pub(super) use native::Native;
 /// A linked pair has to survive the beacon claim (~8 s), a `WebRTC`
 /// negotiation or a hole punch, and one alive-tick retry.
 pub(super) const LINK_TIMEOUT: Duration = Duration::from_mins(4);
 pub(super) const PAYLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long after a reload the native side may take to hear the goodbye of the old tab.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
@@ -231,36 +235,84 @@ pub(super) async fn native_send_with_retry(
     }
 }
 
-async fn check_payload_lanes(page: &Page, native: &mut Native) -> Result<(), CellFailure> {
+pub(super) async fn native_send_to_key_with_retry(
+    native: &Native,
+    key: &str,
+    text: &str,
+) -> Result<(), String> {
+    let deadline = tokio_Instant::now() + PAYLOAD_TIMEOUT;
+    loop {
+        let Err(error) = native.send_to_key(key, text).await else {
+            return Ok(());
+        };
+        if tokio_Instant::now() >= deadline {
+            return Err(error);
+        }
+        time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// `round` marks the texts and state keys, so a second check cannot pass on what the first one
+/// delivered.
+/// Who the native side addresses in the directed check. After a reload the old tab is still
+/// rostered until the alive timeout, so two live members use one nickname and only a key names
+/// the new tab.
+#[derive(Clone, Copy)]
+enum Addressee<'key> {
+    Nickname,
+    Key(&'key str),
+}
+
+async fn check_payload_lanes(
+    page: &Page,
+    native: &mut Native,
+    round: &str,
+    addressee: Addressee<'_>,
+) -> Result<(), CellFailure> {
     let fail = |message: String| CellFailure(message);
     let messages_text =
         || page.evaluate("(document.getElementById('messages')||{}).textContent||''");
 
     // ── broadcast both ways ─────────────────────────────────────────
-    native_send_with_retry(native, None, "native-broadcast")
+    native_send_with_retry(native, None, &format!("{round}native-broadcast"))
         .await
         .map_err(|error| fail(format!("native broadcast refused: {error}")))?;
-    call_page(page, "harness", "send(null, 'browser-broadcast')").map_err(&fail)?;
+    call_page(
+        page,
+        "harness",
+        &format!("send(null, '{round}browser-broadcast')"),
+    )
+    .map_err(&fail)?;
     let broadcast_both = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
-        (messages_text().contains("native-broadcast") && native.saw_msg("browser-broadcast", false))
-            .then_some(())
+        (messages_text().contains(&format!("{round}native-broadcast"))
+            && native.saw_msg(&format!("{round}browser-broadcast"), false))
+        .then_some(())
     });
     if broadcast_both.is_none() {
         return Err(fail(format!(
             "a broadcast did not arrive on both sides (browser got native's: {}, native got browser's: {})",
-            messages_text().contains("native-broadcast"),
-            native.saw_msg("browser-broadcast", false),
+            messages_text().contains(&format!("{round}native-broadcast")),
+            native.saw_msg(&format!("{round}browser-broadcast"), false),
         )));
     }
 
     // ── directed both ways ──────────────────────────────────────────
-    native_send_with_retry(native, Some("browser"), "native-directed")
-        .await
-        .map_err(|error| fail(format!("native directed send refused: {error}")))?;
-    call_page(page, "harness", "send('native', 'browser-directed')").map_err(&fail)?;
+    let directed = format!("{round}native-directed");
+    match addressee {
+        Addressee::Nickname => native_send_with_retry(native, Some("browser"), &directed).await,
+        Addressee::Key(key) => native_send_to_key_with_retry(native, key, &directed).await,
+    }
+    .map_err(|error| fail(format!("native directed send refused: {error}")))?;
+    call_page(
+        page,
+        "harness",
+        &format!("send('native', '{round}browser-directed')"),
+    )
+    .map_err(&fail)?;
     let directed_both = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
-        (messages_text().contains("native-directed") && native.saw_msg("browser-directed", true))
-            .then_some(())
+        (messages_text().contains(&format!("{round}native-directed"))
+            && native.saw_msg(&format!("{round}browser-directed"), true))
+        .then_some(())
     });
     if directed_both.is_none() {
         return Err(fail(
@@ -270,14 +322,20 @@ async fn check_payload_lanes(page: &Page, native: &mut Native) -> Result<(), Cel
 
     // ── state merge both ways ───────────────────────────────────────
     native
-        .state_merge(serde_json::json!({ "fromNative": 1 }))
+        .state_merge(serde_json::json!({ format!("{round}fromNative"): 1 }))
         .await
         .map_err(|error| fail(format!("native state merge refused: {error}")))?;
-    call_page(page, "harness", "stateMerge('{\"fromBrowser\":2}')").map_err(&fail)?;
+    call_page(
+        page,
+        "harness",
+        &format!("stateMerge('{{\"{round}fromBrowser\":2}}')"),
+    )
+    .map_err(&fail)?;
     let converged = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
         let browser_state = page.evaluate("(document.getElementById('state')||{}).textContent||''");
-        (browser_state.contains("fromNative") && browser_state.contains("fromBrowser"))
-            .then_some(())
+        (browser_state.contains(&format!("{round}fromNative"))
+            && browser_state.contains(&format!("{round}fromBrowser")))
+        .then_some(())
     });
     if converged.is_none() {
         return Err(fail("the state documents never converged".to_owned()));
@@ -285,7 +343,9 @@ async fn check_payload_lanes(page: &Page, native: &mut Native) -> Result<(), Cel
     let deadline = tokio_Instant::now() + PAYLOAD_TIMEOUT;
     loop {
         let state = native.state_json().await;
-        if state.contains("fromNative") && state.contains("fromBrowser") {
+        if state.contains(&format!("{round}fromNative"))
+            && state.contains(&format!("{round}fromBrowser"))
+        {
             return Ok(());
         }
         if tokio_Instant::now() >= deadline {
@@ -308,6 +368,57 @@ struct CellFailure(String);
 impl fmt::Display for CellFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
+    }
+}
+
+/// Waits for the `left` of the old tab, which its `pagehide` handler sent with `mesh.goodbye()`.
+/// `None` when it did not come in time: the page can end before the first packet leaves.
+fn wait_for_goodbye(native: &mut Native, old_key: &str) -> Option<Duration> {
+    let started = Instant::now();
+    wait_for(GOODBYE_TIMEOUT, Duration::from_millis(50), || {
+        native.saw_left_key(old_key).then_some(())
+    })
+    .map(|()| started.elapsed())
+}
+
+/// Counts the `left` of one reload and says how it went. A miss is a line, not a failure of the
+/// cell: see `GoodbyeTally`.
+fn report_goodbye(cell: &Cell, waited: Option<Duration>, goodbyes: &mut GoodbyeTally) {
+    goodbyes.record(waited.is_some());
+    match waited {
+        Some(waited) => output::detail(&format!(
+            "goodbye: left seen after {} ms",
+            waited.as_millis()
+        )),
+        None => output::caution(
+            "goodbye",
+            &format!(
+                "{}  MISSED: no `left` of the old tab within {GOODBYE_TIMEOUT:?}",
+                cell.label()
+            ),
+        ),
+    }
+}
+
+/// The key of the reloaded tab: the first roster key under the nickname `browser` that is not one
+/// of `old_keys`.
+async fn wait_for_new_key(native: &Native, old_keys: &[String]) -> Result<String, CellFailure> {
+    let deadline = tokio_Instant::now() + LINK_TIMEOUT;
+    loop {
+        let fresh = native
+            .keys_of("browser")
+            .await
+            .into_iter()
+            .find(|key| !old_keys.contains(key));
+        if let Some(key) = fresh {
+            return Ok(key);
+        }
+        if tokio_Instant::now() >= deadline {
+            return Err(CellFailure(
+                "the reloaded tab never joined the native roster under a new key".to_owned(),
+            ));
+        }
+        time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -380,6 +491,7 @@ async fn run_cell(
     relay_url: &str,
     harness: &BunServer,
     page: &Page,
+    goodbyes: &mut GoodbyeTally,
 ) -> Result<String, CellFailure> {
     let fail = |message: String| CellFailure(message);
     let topic = format!("mesh-matrix-{}", rand_token());
@@ -484,16 +596,46 @@ async fn run_cell(
         time::sleep(Duration::from_secs(1)).await;
     }
 
-    check_payload_lanes(page, &mut native).await?;
+    check_payload_lanes(page, &mut native, "", Addressee::Nickname).await?;
+
+    // ── reload: the old tab says goodbye in `pagehide`, and the new tab comes back ──
+    // The page calls `mesh.goodbye()` in `pagehide`, so the native side hears `left` of the old
+    // key at once. The reloaded tab has a new key.
+    let old_keys = native.keys_of("browser").await;
+    let old_key = old_keys
+        .first()
+        .ok_or_else(|| fail("the native roster has no browser key before the reload".to_owned()))?;
+    page.navigate(&page_url(&harness.url, cell, relay_url, &selector));
+    report_goodbye(cell, wait_for_goodbye(&mut native, old_key), goodbyes);
+    wait_ready(page, Duration::from_secs(30), Duration::from_millis(500))
+        .ok_or_else(|| fail("the reloaded page never became ready".to_owned()))?
+        .map_err(|error| {
+            fail(format!(
+                "the reloaded page failed to open the mesh: {error}"
+            ))
+        })?;
+    if wait_for(LINK_TIMEOUT, Duration::from_secs(1), || {
+        browser_sees_native().then_some(())
+    })
+    .is_none()
+    {
+        return Err(fail(
+            "the reloaded tab never saw the native peer".to_owned(),
+        ));
+    }
+    let new_key = wait_for_new_key(&native, &old_keys).await?;
+    check_payload_lanes(page, &mut native, "reload-", Addressee::Key(&new_key))
+        .await
+        .map_err(|failure| fail(format!("after a reload: {failure}")))?;
 
     // ── leave: the browser departs, the native side hears it ────────
     call_page(page, "harness", "close()").map_err(&fail)?;
     let left = wait_for(PAYLOAD_TIMEOUT, Duration::from_secs(1), || {
-        native.saw_event("left", "browser").then_some(())
+        native.saw_left_key(&new_key).then_some(())
     });
     if left.is_none() {
         return Err(fail(
-            "the browser left but the native side never surfaced it".to_owned(),
+            "the reloaded tab left but the native side never surfaced it".to_owned(),
         ));
     }
 
@@ -545,6 +687,8 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
     // for iterating on one failing cell without paying for the rest.
     let cell_filter = env::var("MESH_CELL").ok();
     let mut failures = 0usize;
+    let mut passed = 0usize;
+    let mut goodbyes = GoodbyeTally::default();
     for cell in &cells {
         if let Some(filter) = &cell_filter
             && !cell.label().contains(filter.as_str())
@@ -561,9 +705,18 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
                 continue;
             }
         };
-        let outcome = runtime.block_on(run_cell(cell, relay_url.as_str(), &harness, &page));
+        let outcome = runtime.block_on(run_cell(
+            cell,
+            relay_url.as_str(),
+            &harness,
+            &page,
+            &mut goodbyes,
+        ));
         match outcome {
-            Ok(detail) => output::status("ok", &format!("{}  {detail}", cell.label())),
+            Ok(detail) => {
+                passed += 1;
+                output::status("ok", &format!("{}  {detail}", cell.label()));
+            }
             Err(CellFailure(reason)) => {
                 failures += 1;
                 output::failure("FAILED", &format!("{}  {reason}", cell.label()));
@@ -606,8 +759,22 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
         output::detail(&page.version());
     }
 
+    output::status("Goodbye", &goodbyes.to_string());
     if failures > 0 {
         return Err(format!("{failures} mesh cell(s) failed").into());
+    }
+    if goodbyes.too_many_missed() {
+        return Err(format!("{goodbyes}: 2 in 5 or more missed").into());
+    }
+    // A skipped cell must not leave the run green. `MESH_CELL` narrows the run on purpose, but
+    // a filter that matches nothing is still an empty run.
+    let expected = if cell_filter.is_some() {
+        1
+    } else {
+        cells.len()
+    };
+    if passed < expected {
+        return Err(format!("{passed} mesh cell(s) passed, {expected} expected").into());
     }
     Ok(())
 }
@@ -638,4 +805,14 @@ pub(super) fn launch_page(only: &str) -> Result<Page, Skip> {
         };
     }
     Err(Skip(format!("no browser matches --only {only}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cells;
+
+    #[test]
+    fn the_full_sweep_has_18_cells() {
+        assert_eq!(cells(false).len(), 18);
+    }
 }

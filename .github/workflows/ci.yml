@@ -589,10 +589,10 @@ jobs:
         run: cargo test -p habilis-network-iroh-webrtc-transport --features native
 
       # Not covered by the `--workspace` run of the `test-shard` job: the runner's page helpers, and
-      # their tests, are behind the `mesh` and `bench` features, and `bench`
-      # is the lighter of the two.
-      - name: Test (tasks, bench)
-        run: cargo test -p tasks --features bench
+      # their tests, are behind the `mesh` and `bench` features. Both are on, so the tests of the
+      # mesh sweep run too, such as the tally of the goodbyes.
+      - name: Test (tasks, bench, mesh)
+        run: cargo test -p tasks --features bench,mesh
 
       # The `test-shard` job already runs the relay-policy proofs
       # (`tests/relay_lookup_only_*.rs`, `tests/mesh_transport_lists.rs`):
@@ -841,3 +841,10 @@ jobs:
         env:
           WASM_BINDGEN_USE_BROWSER: "1"
         run: cargo test --target wasm32-unknown-unknown -p habilis-network-chunks --test idb_browser
+
+      # The wasm runtime guard of the engine: the primitives that compile on wasm32 and then panic
+      # (`std::time::Instant`, `tokio::time`, `tokio::spawn`). `Wasm` only compiles it. It needs no
+      # browser: the runner of `.cargo/config.toml` runs it under node, so this step leaves
+      # `WASM_BINDGEN_USE_BROWSER` unset.
+      - name: wasm runtime guard in node
+        run: cargo test --target wasm32-unknown-unknown -p habilis-network --no-default-features --test wasm_runtime

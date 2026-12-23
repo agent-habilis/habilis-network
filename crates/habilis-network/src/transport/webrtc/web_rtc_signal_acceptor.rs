@@ -213,7 +213,10 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // observed as ~2 minutes of "InFlight"/refused re-offers to a
         // browser-held rendezvous. The identity is TLS-proven, so only the
         // peer itself can trigger the detach.
-        if self.handle.has_session(&remote) && self.handle.detach(&remote) {
+        // Not when our own offer to the peer is in flight: the two offers cross, both halves are
+        // alive, and the glare rule below decides which offer is answered.
+        let crossing = self.admission.is_offering_to(remote);
+        if !crossing && self.handle.has_session(&remote) && self.handle.detach(&remote) {
             tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session on a fresh offer");
         }
 
@@ -234,6 +237,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         if remote < self.local && self.admission.preempt_offer(remote) {
             tracing::debug!(target: LOG_TARGET, %remote, "gave up our offer for the offer of the lower id");
         }
+        self.admission.note_offer_of(remote);
         let guard = match self.admission.try_admit(remote, &self.handle) {
             Ok(guard) => guard,
             Err(reason) => {
@@ -374,5 +378,5 @@ pub(crate) async fn answer_one(
         .await
         .context("send signal answer")?;
     send.finish().context("finish signal stream")?;
-    answer.complete(remote, handle).await
+    Box::pin(answer.complete(remote, handle)).await
 }

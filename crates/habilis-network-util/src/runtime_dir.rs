@@ -503,6 +503,12 @@ pub fn mesh_runtime_dir(base: &path::Path, mesh_id: &str) -> path::PathBuf {
     base.join(mesh_prefix(mesh_id))
 }
 
+/// The bytes of `sun_path` on this target, the closing NUL included: 104 on macOS, 108 on Linux.
+/// A socket path can use at most one byte less.
+#[cfg(all(unix, feature = "host"))]
+pub const SOCKET_PATH_CAPACITY: usize =
+    size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+
 /// Validate the private base (fail closed on a squat/symlink), then create the
 /// per-mesh subdir. The choke point for writers whose target is *always* under
 /// the base — the socket bind, the blob spool, the `.recv` dir. (The state file

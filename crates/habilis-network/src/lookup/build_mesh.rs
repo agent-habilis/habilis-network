@@ -6,8 +6,7 @@ use crate::transport::webrtc;
 use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::Router;
-use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
-use iroh_gossip::proto::HyparviewConfig;
+use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip, MembershipConfig as HyparviewConfig};
 
 use crate::transport::PayloadPath;
 
@@ -16,6 +15,7 @@ use crate::transport;
 /// puts about four topic frames per peer into the burst: presence, the proof, and the two slices. So 1024
 /// covers a wave of about 250 peers. The digest round sends its roots to neighbours, not on the topic, so the
 /// roots do not grow this count. The default of 256 overflowed on a loaded host (the reader got `Lagged`).
+#[expect(dead_code, reason = "TODO(pure): no upstream setting for it")]
 const TOPIC_EVENT_CAPACITY: usize = 1024;
 
 /// Build an iroh-gossip instance and a Router that accepts incoming gossip connections.
@@ -50,14 +50,11 @@ pub(crate) fn build_mesh(
     // with nothing to shuffle — no membership churn, hence none of the
     // churn-driven per-connection leak. Set it small to reproduce the churn. The
     // passive (healing/shuffle) pool is kept at 2× the active view.
-    let membership = HyparviewConfig {
-        active_view_capacity: active_view_capacity.max(1),
-        passive_view_capacity: (active_view_capacity * 2).max(1),
-        ..Default::default()
-    };
-    let gossip_builder = Gossip::builder()
-        .membership_config(membership)
-        .topic_event_capacity(TOPIC_EVENT_CAPACITY);
+    let mut membership = HyparviewConfig::default();
+    membership.active_view_capacity = active_view_capacity.max(1);
+    membership.passive_view_capacity = (active_view_capacity * 2).max(1);
+    // TODO(pure): upstream fixes the topic event queue at 256. It was TOPIC_EVENT_CAPACITY.
+    let gossip_builder = Gossip::builder().membership_config(membership);
     let gossip = gossip_builder.spawn(endpoint.clone());
     let local = endpoint.id();
     // The address book of the endpoint, made where the endpoint is wrapped. The caller keeps it,

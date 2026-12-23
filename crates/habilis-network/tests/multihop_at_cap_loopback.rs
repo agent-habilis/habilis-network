@@ -494,11 +494,24 @@ fn assert_far_is_pinned_through_a_neighbor(snapshot: &TopologySnapshot, far: &st
 /// the next try forms a new mesh.
 const SETTLE_DEADLINE: Duration = Duration::from_mins(1);
 
+/// The members that alice holds a unit of her ceiling for: every listed peer that is neither pinned
+/// on a route nor held over as extra. A unit goes to a connection, a gossip neighbor or not, and the
+/// gossip view may hold fewer than the cap.
+fn unit_nicks(snapshot: &TopologySnapshot) -> Vec<&str> {
+    let held = snapshot
+        .peers
+        .iter()
+        .filter(|link| !link.pinned && !link.extra);
+    let mut nicks: Vec<&str> = held.filter_map(|link| link.nickname.as_deref()).collect();
+    nicks.sort_unstable();
+    nicks
+}
+
 /// Alice holds a full ceiling: `CAP` gossip neighbors for `CAP` units. The gossip view is random, so
 /// the test waits until the same neighbors stay for three reads, and the member of `nicks` that is
 /// not one of them is the far one. A view that stays short of the cap for [`SETTLE_DEADLINE`], with
 /// no unit over the ceiling and no more units than the cap, is the text of a void try; any other
-/// view that does not settle fails the test. The far member comes with the settled neighbors of
+/// view that does not settle fails the test. The far member comes with the settled unit holders of
 /// alice, who are insiders of the eviction assert at the end.
 async fn far_member(
     alice: &Member,
@@ -510,7 +523,7 @@ async fn far_member(
     let mut stable = 0_u32;
     loop {
         let snapshot = alice.snapshot().await;
-        let names: Vec<&str> = neighbor_nicks(&snapshot);
+        let names: Vec<&str> = unit_nicks(&snapshot);
         let neighbors: Vec<String> = names.iter().map(|nick| (*nick).to_owned()).collect();
         let settled = snapshot.direct_units == JsUint::saturating_usize(CAP)
             && snapshot.over_ceiling == JsUint::from(0)
@@ -519,7 +532,7 @@ async fn far_member(
         stable = if settled { stable + 1 } else { 0 };
         if stable >= 3 {
             let far = nicks.iter().find(|nick| !names.contains(nick));
-            let far = far.expect("nine joiners and eight neighbors leave one far");
+            let far = far.expect("nine joiners and eight unit holders leave one far");
             return Ok(((*far).to_owned(), neighbors));
         }
         if started.elapsed() >= SETTLE_DEADLINE {
@@ -534,12 +547,12 @@ async fn far_member(
                 && snapshot.direct_units <= JsUint::saturating_usize(CAP);
             assert!(
                 stuck_short,
-                "alice never settled with {CAP} neighbors ({neighbors:?}), units {} over {}. \
+                "alice never settled with {CAP} unit holders ({neighbors:?}), units {} over {}. \
                  all members: {all_views}",
                 snapshot.direct_units, snapshot.over_ceiling
             );
             return Err(format!(
-                "premise void at the formation: alice never settled with {CAP} neighbors \
+                "premise void at the formation: alice never settled with {CAP} unit holders \
                  ({neighbors:?}). all members: {all_views}"
             ));
         }

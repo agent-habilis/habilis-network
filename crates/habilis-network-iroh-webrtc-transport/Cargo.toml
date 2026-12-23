@@ -102,9 +102,9 @@ noq-udp = { workspace = true, optional = true }
 n0-watcher = { workspace = true, optional = true }
 
 # ── native backend ───────────────────────────────────────────────────────
-str0m = { version = "0.21", optional = true }
+str0m = { version = "0.26", optional = true }
 # DTLS crypto provider for str0m (sans-io WebRTC has no built-in default).
-str0m-aws-lc-rs = { version = "0.5", optional = true }
+str0m-aws-lc-rs = { version = "0.7", optional = true }
 # Advertise a non-loopback host candidate when the ephemeral UDP socket binds
 # 0.0.0.0 (vanilla ICE: candidates ride inside the SDP).
 if-addrs = { version = "0.13", optional = true }
@@ -148,6 +148,8 @@ tokio = { workspace = true, features = ["io-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-std"] }
 serde_json.workspace = true
 habilis-network-util = { path = "../habilis-network-util" }
+# The relay of `tests/client_identity_public_api.rs`, which records the `User-Agent` of each connect.
+iroh-relay = { workspace = true, features = ["server"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
@@ -173,6 +175,16 @@ web-sys = { workspace = true, features = [
 [[test]]
 name = "loopback"
 required-features = ["native"]
+
+# Same reason: it drives a native transport, and a build of every test target with
+# default features (cargo-mutants builds so) cannot resolve its imports.
+[[test]]
+name = "session_end"
+required-features = ["native"]
+
+[[test]]
+name = "client_identity_public_api"
+required-features = ["native", "test-hooks"]
 
 # Its browser twin, and the only coverage browser↔browser has. Same reason for
 # being declared: `--all-targets` off wasm32 must not try to build it.

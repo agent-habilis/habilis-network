@@ -194,7 +194,7 @@ iroh = { workspace = true, features = [
 iroh-gossip.workspace = true
 # The interface table, for one bind address per subnet (`lookup::subnet_binds`). The version of
 # the copy that `iroh` already pulls in through `netwatch`, so the graph has no second one.
-netdev = "0.45.0"
+netdev = "0.48.1"
 # Only for `iroh-test-utils` (see the feature); pinned to `iroh`'s rev so it is
 # the copy already in the graph, not a second one.
 iroh-relay = { workspace = true, optional = true }
@@ -216,11 +216,13 @@ habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 # The unit tests of the daemon setup bind on a relay of this machine (`test_relay::spawn_plain`)
 # with no `iroh-test-utils`: a test must not reach the real relay and its DNS.
 iroh-relay = { workspace = true, features = ["server"] }
+# The seam that lets a test make the loopback relay one of ours (`test_override`), with no `iroh-test-utils`.
+habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native", "test-hooks"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # The local DHT that the test of the DHT lookup publishes to and resolves from, in place of the mainline network.
 # The same version as the one that `iroh-mainline-address-lookup` uses, so the graph holds one copy.
-n0-mainline = "=0.5.0"
+n0-mainline = "=0.8.1"
 # The `mesh_peer` example installs its own subscriber. The engine takes
 # tracing-subscriber only through `habilis-network-logging`, and only under `host`.
 tracing-subscriber.workspace = true

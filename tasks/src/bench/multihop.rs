@@ -197,7 +197,11 @@ mod tests {
 
     fn small_args() -> Args {
         Args {
-            only: None,
+            only: Vec::new(),
+            skip: Vec::new(),
+            shuffle: false,
+            seed: None,
+            max_load: None,
             bytes: 64 * 1024,
             rounds: 2,
             direction: Direction::Down,

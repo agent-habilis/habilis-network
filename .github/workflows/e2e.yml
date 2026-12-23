@@ -53,3 +53,56 @@ jobs:
 
       - name: Stream suite
         run: cargo task e2e --suite stream --only cft
+
+      # The log holds the console of the tab and the log of the CLI. It is kept
+      # whatever the outcome, so a red run shows its cause.
+      - name: Keep the log of the stream run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-e2e-log
+          path: target/stream-e2e.log
+          if-no-files-found: warn
+
+  # The mesh matrix: a real tab and a native peer, 18 cells. It is the only run in which a tab
+  # accepts a direct message. No retry: a retry would hide a fault.
+  mesh:
+    name: e2e (mesh)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      # The same rule as light-cycles (web) in ci.yml: the CLI's version is
+      # read out of Cargo.lock, so the glue and the wasm cannot disagree. The
+      # CLI also brings `wasm-bindgen-test-runner`, which the runner checks for.
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=$(cargo pkgid wasm-bindgen | sed 's/.*[@#]//')
+          echo "wasm-bindgen resolved to $version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - uses: oven-sh/setup-bun@v2
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      # The step limit is under the job limit: a run that hangs fails the step, and the
+      # next step still keeps the logs. A job that hits its own limit is cancelled, and no
+      # step of it keeps anything.
+      - name: Mesh suite
+        run: cargo task e2e --suite mesh --only cft
+        timeout-minutes: 33
+
+      # A failed cell writes the console of the tab and the log of the native peer.
+      - name: Keep the logs of the failed cells
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesh-cell-logs
+          path: target/**/mesh-cell-*.log
+          if-no-files-found: warn

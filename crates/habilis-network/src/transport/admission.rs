@@ -61,7 +61,9 @@ mod busy_guard;
 mod connection_hook;
 mod inner;
 mod ledger_view;
+mod offer_pace;
 mod refusal;
+use offer_pace::OfferPace;
 mod refusal_backoff;
 mod round;
 mod round_epoch;
@@ -117,7 +119,7 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use iroh::protocol;
     #[cfg(feature = "iroh-test-utils")]
-    use iroh_gossip::net;
+    use iroh_gossip as net;
     use n0_future::task as n0future_task;
     #[cfg(feature = "iroh-test-utils")]
     use std::any;
@@ -680,6 +682,83 @@ mod tests {
         );
     }
 
+    /// An admission table whose row of offers to `peer(1)` is at its longest wait, from 31 s to
+    /// 61 s after the returned time, with a session of that last offer attached.
+    fn a_long_row_with_a_session() -> (SignalAdmission, FakeHub, Instant) {
+        let admission = SignalAdmission::new(4);
+        let hub = FakeHub::default();
+        let started = Instant::now();
+        for seconds in [0, 1, 3, 7, 15, 31] {
+            let at = started + Duration::from_secs(seconds);
+            drop(
+                admission
+                    .try_admit_offer_at(peer(1), &hub, at)
+                    .expect("the row"),
+            );
+        }
+        hub.attach(peer(1));
+        admission.note_success(peer(1));
+        (admission, hub, started)
+    }
+
+    fn offers_at(
+        admission: &SignalAdmission,
+        hub: &FakeHub,
+        started: Instant,
+        seconds: u64,
+    ) -> bool {
+        let at = started + Duration::from_secs(seconds);
+        admission.try_admit_offer_at(peer(1), hub, at).is_ok()
+    }
+
+    #[test]
+    fn a_session_lost_after_1_s_keeps_the_row_of_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub, started) = a_long_row_with_a_session();
+        hub.detach(&peer(1));
+
+        assert!(!offers_at(&admission, &hub, started, 1), "the loss");
+        assert!(!offers_at(&admission, &hub, started, 21), "the wait holds");
+        assert!(offers_at(&admission, &hub, started, 61), "the wait is over");
+        assert!(!offers_at(&admission, &hub, started, 63), "no new row");
+    }
+
+    #[test]
+    fn a_session_lost_after_19_s_keeps_the_row_of_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub, started) = a_long_row_with_a_session();
+        hub.detach(&peer(1));
+
+        assert!(!offers_at(&admission, &hub, started, 19), "the loss");
+        assert!(!offers_at(&admission, &hub, started, 21), "the wait holds");
+    }
+
+    #[test]
+    fn a_session_lost_after_20_s_ends_the_row_of_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub, started) = a_long_row_with_a_session();
+        hub.detach(&peer(1));
+
+        assert!(
+            offers_at(&admission, &hub, started, 21),
+            "the offer goes out"
+        );
+        assert!(
+            offers_at(&admission, &hub, started, 22),
+            "the row starts at 1 s"
+        );
+    }
+
+    #[test]
+    fn a_loss_that_the_sample_sees_ends_the_life_of_the_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub, started) = a_long_row_with_a_session();
+        hub.detach(&peer(1));
+        admission.lock().sample();
+
+        assert!(!offers_at(&admission, &hub, started, 21), "the wait holds");
+    }
+
     #[test]
     fn a_slot_nothing_holds_is_dropped() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -1108,7 +1187,7 @@ mod tests {
                 let hub = FakeHub::default();
                 let server = bind(None).await;
                 let router = Router::builder(server.clone())
-                    .accept(net::GOSSIP_ALPN, Hold)
+                    .accept(net::ALPN, Hold)
                     .spawn();
                 let client = bind(Some(admission.connection_hook())).await;
                 let neighbor = server.id();
@@ -1117,7 +1196,7 @@ mod tests {
                 admission.note_success(neighbor);
                 let relayed = iroh::EndpointAddr::new(neighbor).with_relay_url(relay_url.clone());
                 let connection = client
-                    .connect(relayed, net::GOSSIP_ALPN)
+                    .connect(relayed, net::ALPN)
                     .await
                     .expect("dial over the relay");
                 let window = tuning::DIRECT_IDLE_BACKSTOP;
@@ -1188,13 +1267,13 @@ mod tests {
                 admission.watch_dialed_gossip(true);
                 let server = bind(None).await;
                 let router = Router::builder(server.clone())
-                    .accept(net::GOSSIP_ALPN, Hold)
+                    .accept(net::ALPN, Hold)
                     .spawn();
                 let client = bind(Some(admission.connection_hook())).await;
                 let relayed =
                     iroh::EndpointAddr::new(server.id()).with_relay_url(relay_url.clone());
                 let connection = client
-                    .connect(relayed, net::GOSSIP_ALPN)
+                    .connect(relayed, net::ALPN)
                     .await
                     .expect("dial over the relay");
 

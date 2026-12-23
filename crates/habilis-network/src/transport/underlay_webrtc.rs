@@ -35,11 +35,12 @@ mod tests {
     use iroh::{Endpoint, EndpointAddr, RelayMode};
 
     use super::plan::{self, Plan};
-    use super::{Allowed, UnderlaySignalGate, tick};
+    use super::{Allowed, UnderlaySignalGate, UnderlayWebRtc, tick};
     use crate::transport::probe::PathKind;
     use crate::transport::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, SignalAdmission, WebRtcSignalAcceptor,
     };
+    use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
 
     use crate::lookup::EndpointError;
     use crate::transport::webrtc;
@@ -385,6 +386,71 @@ mod tests {
             .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
             .expect("valid bind addr");
         builder.bind().await.expect("bind a loopback endpoint")
+    }
+
+    /// A failed offer frees its slot, and the end of a round wakes the tick: the tick must not
+    /// offer to the same neighbor again at once.
+    #[test]
+    fn a_tick_after_a_failed_offer_does_not_offer_again_at_once() {
+        let guard = ::habilis_network_test_tracing::init();
+        // The member does not speak the signal protocol: that is how the offer fails.
+        guard.allow_warn("iroh::protocol", "Ignoring connection");
+        ::habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let endpoint = loopback_endpoint().await;
+            let underlay = UnderlayWebRtc {
+                handle: lookup::build_webrtc_handle(endpoint.id()),
+                admission: SignalAdmission::new(4),
+                book: lookup::address_book(&endpoint),
+                allowed: Allowed::default(),
+                endpoint: endpoint.clone(),
+            };
+            let multihop = || async {
+                let secret = SecretKey::generate();
+                let builder = Endpoint::builder(presets::Minimal)
+                    .secret_key(underlay_secret(&secret))
+                    .relay_mode(RelayMode::Disabled);
+                let under = builder.bind().await.expect("bind an underlay");
+                let handle = MultihopHandle::new(&secret, under.clone(), HandleConfig::default());
+                (handle.expect("a handle"), under)
+            };
+            let (me, my_underlay) = multihop().await;
+            // We offer only to a higher underlay id. This member does not speak the signal
+            // protocol, so the offer fails at once.
+            let (member, member_underlay) = loop {
+                let (member, under) = multihop().await;
+                if under.id() > endpoint.id() {
+                    break (member, under);
+                }
+                under.close().await;
+            };
+            assert!(
+                me.feed_topology(member.link_vector(vec![(me.app_id(), 1)])),
+                "the vector is new to us"
+            );
+            let mut state = testing::fresh_state();
+            state.multihop = Some(me);
+            state.local_udp_transport = UdpTransport::Absent;
+            state.peer_endpoints.insert(
+                testing::nick("bob"),
+                EndpointAddr::new(member.app_id().get()),
+            );
+
+            tick(&state, &underlay);
+            assert_eq!(underlay.admission.in_flight(), 1, "the first offer");
+            for _ in 0..80 {
+                if underlay.admission.in_flight() == 0 {
+                    break;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(underlay.admission.in_flight(), 0, "the offer failed");
+
+            tick(&state, &underlay);
+            assert_eq!(underlay.admission.in_flight(), 0, "no offer at once");
+            my_underlay.close().await;
+            member_underlay.close().await;
+            endpoint.close().await;
+        });
     }
 
     /// The code that the gate closes a connection with when the dialer is not a

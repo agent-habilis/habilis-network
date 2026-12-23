@@ -115,12 +115,14 @@ pub mod util {
     };
     // What the IPC client reads of the runtime base before it connects.
     #[cfg(all(unix, feature = "host"))]
-    pub use habilis_network_util::{RuntimeBaseCheck, check_runtime_base};
+    pub use habilis_network_util::{RuntimeBaseCheck, SOCKET_PATH_CAPACITY, check_runtime_base};
     // `line_read` is gated on `habilis-network-util`'s `async-io`, which this crate
     // turns on unconditionally in its manifest — so it is always here, and a
     // `#[cfg(feature = "async-io")]` would be checking a feature *this* crate
     // does not have and silently never fire. `process` is gated on `host`,
     // which both crates do have, and this one forwards.
+    #[cfg(all(unix, feature = "host"))]
+    pub use habilis_network_util::end_signals;
     pub use habilis_network_util::line_read;
     #[cfg(feature = "host")]
     pub use habilis_network_util::process;
@@ -152,7 +154,10 @@ pub use util::version::VERSION;
 /// `lookup` is `pub(crate)`, so without this agent-share had to keep its own
 /// copy of the list — two constants that must agree, with nothing to make them.
 /// A share and the mesh derived from it should home on one relay, not two.
-pub use lookup::{DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath};
+pub use lookup::{
+    ClientIdentity, DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, endpoint_builder,
+    set_client_identity, with_client_identity,
+};
 
 // The `NodeApp` / `NodeDriver` seams are `#[async_trait]`, so any consumer
 // implementing them needs the same macro. Re-export it so a downstream crate
