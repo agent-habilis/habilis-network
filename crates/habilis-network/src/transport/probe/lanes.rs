@@ -1,5 +1,7 @@
 //! The lane offers of the probe.
 
+use std::collections::BTreeMap;
+
 use super::{grafts, regraft};
 use crate::util::tuning;
 
@@ -10,9 +12,10 @@ use crate::transport::{SignalAdmission, webrtc};
 /// The members of `lane` that a pass offers a session to: at most
 /// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the rounds in flight of
 /// `admission`. A member that this node cannot offer to now takes no place, see [`SignalAdmission::can_offer`].
-/// The natives come before every browser and each group is ordered by id, as in `next_fill`, from a random start,
-/// so that the members of a mesh do not all offer to the same few. The others are left as they are: no mark, no
-/// want.
+/// A member whose last round failed comes after each other member: a member that is gone fails again, after up to
+/// 45 s, and it must not hold a place that a member with no failed round can take. In each half the natives come
+/// before the browsers, and each group is ordered by id, as in `next_fill`, from a random start, so that the members
+/// of a mesh do not all offer to the same few. The others are left as they are: no mark, no want.
 pub(crate) fn plan_lane_offers(
     admission: &SignalAdmission,
     mut lane: Vec<iroh::EndpointAddr>,
@@ -20,30 +23,36 @@ pub(crate) fn plan_lane_offers(
     lane.retain(|address| admission.can_offer(address.id));
     order_offers(
         lane,
-        webrtc::lane_needs::needs_webrtc_lane,
+        |address| {
+            let failed = admission.has_failed_round(&address.id);
+            (failed, webrtc::lane_needs::needs_webrtc_lane(address))
+        },
         |address| address.id,
         tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(admission.in_flight()),
         lane_pick(),
     )
 }
 
-/// The first `budget` members of `lane` in the order of an offer: the members that are not `is_browser` first, then
-/// the browsers, each group ordered by `id_of` and rotated by `pick`.
-fn order_offers<Member, Rank: Ord>(
+/// The first `budget` members of `lane` in the order of an offer: the groups in the order of `group_of`, and each
+/// group ordered by `id_of` and rotated by `pick`.
+fn order_offers<Member, Group: Ord, Rank: Ord>(
     lane: Vec<Member>,
-    is_browser: impl Fn(&Member) -> bool,
+    group_of: impl Fn(&Member) -> Group,
     id_of: impl Fn(&Member) -> Rank,
     budget: usize,
     pick: usize,
 ) -> Vec<Member> {
-    let (mut browsers, mut natives): (Vec<_>, Vec<_>) = lane.into_iter().partition(is_browser);
+    let mut groups: BTreeMap<Group, Vec<Member>> = BTreeMap::new();
+    for member in lane {
+        groups.entry(group_of(&member)).or_default().push(member);
+    }
     let mut ordered = Vec::new();
-    for group in [&mut natives, &mut browsers] {
+    for mut group in groups.into_values() {
         group.sort_unstable_by_key(|member| id_of(member));
         if let Some(start) = pick.checked_rem(group.len()) {
             group.rotate_left(start);
         }
-        ordered.append(group);
+        ordered.append(&mut group);
     }
     ordered.truncate(budget);
     ordered
@@ -111,6 +120,42 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
 #[cfg(test)]
 mod tests {
     use super as lanes;
+    use crate::testing;
+    use crate::transport::SignalAdmission;
+    use crate::util::tuning::LANE_OFFERS_IN_FLIGHT;
+
+    /// **A member whose last round failed takes no place that another member can take.** A round with a member that
+    /// is gone lasts up to 45 s. When the failed members and the others drew lots, the members that are gone took the
+    /// places again and again.
+    #[test]
+    fn a_member_whose_last_round_failed_is_offered_after_the_others() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+            let member = |seed: u8| {
+                let id = testing::endpoint_id(seed);
+                iroh::EndpointAddr::new(id).with_relay_url(relay.clone())
+            };
+            let admission = SignalAdmission::new(64);
+            let fresh = LANE_OFFERS_IN_FLIGHT - 1;
+            let gone: Vec<iroh::EndpointAddr> = (1..=20).map(member).collect();
+            let others: Vec<iroh::EndpointAddr> = (30..40).map(member).take(fresh).collect();
+            for address in &gone {
+                admission.note_round_failed(address.id);
+            }
+            for run in 0..20 {
+                let lane: Vec<iroh::EndpointAddr> = gone.iter().chain(&others).cloned().collect();
+                let offered = lanes::plan_lane_offers(&admission, lane);
+                let served = others.iter().filter(|other| offered.contains(other));
+                assert_eq!(served.count(), fresh, "run {run}: {offered:?}");
+                assert_eq!(
+                    offered.len(),
+                    LANE_OFFERS_IN_FLIGHT,
+                    "run {run}: a place that is left goes to a member whose round failed"
+                );
+            }
+        });
+    }
 
     /// A member of a test lane: its id and whether it is a browser.
     type Member = (u8, bool);
