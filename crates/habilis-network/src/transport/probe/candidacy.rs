@@ -109,6 +109,9 @@ pub(crate) enum Pass {
         /// The links are not trusted: a linked member is retried.
         distrust_links: bool,
     },
+    /// The offers of `WebRTC` sessions after a round ended. The cooldown limits how often a member is asked for a link.
+    /// A session is no link, and the wait after a failed round limits how often it is offered.
+    Offer,
 }
 
 impl Pass {
@@ -130,6 +133,12 @@ impl Pass {
                 (Hold::Linked, !distrust_links),
                 (Hold::Pending, true),
                 (Hold::Cooldown, true),
+                (Hold::Blocked, true),
+            ]),
+            Self::Offer => Holds::holding([
+                (Hold::Rendezvous, true),
+                (Hold::Linked, true),
+                (Hold::Pending, true),
                 (Hold::Blocked, true),
             ]),
         }

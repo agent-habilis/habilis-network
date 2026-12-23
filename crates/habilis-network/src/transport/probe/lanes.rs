@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::{grafts, regraft};
+use crate::util::clock::Instant;
 use crate::util::tuning;
 
 use crate::daemon::handler_ctx::HandlerCtx;
@@ -124,11 +125,11 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
     let offerable = |address: &iroh::EndpointAddr| {
         is_lane_offer(state, context, address) && !state.webrtc_admission.is_resting(&address.id)
     };
-    let lane: Vec<_> =
-        regraft::retry_candidates(state, context.rendezvous_id, context.max_connections, false)
-            .into_iter()
-            .filter(offerable)
-            .collect();
+    let (rendezvous, now) = (context.rendezvous_id, Instant::now());
+    let lane: Vec<_> = regraft::offer_candidates(state, rendezvous, context.max_connections, now)
+        .into_iter()
+        .filter(offerable)
+        .collect();
     for address in plan_lane_offers(&state.webrtc_admission, lane) {
         retry_one(state, context, address, false).await;
     }

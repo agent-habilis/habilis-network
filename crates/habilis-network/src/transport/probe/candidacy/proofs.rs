@@ -17,15 +17,16 @@ fn any_holds() -> Holds {
 /// A symbolic pass.
 fn any_pass() -> Pass {
     let pick: u8 = kani::any();
-    match pick % 4 {
+    match pick % 5 {
         0 => Pass::Fill,
         1 => Pass::Join,
         2 => Pass::Retry {
             distrust_links: false,
         },
-        _ => Pass::Retry {
+        3 => Pass::Retry {
             distrust_links: true,
         },
+        _ => Pass::Offer,
     }
 }
 

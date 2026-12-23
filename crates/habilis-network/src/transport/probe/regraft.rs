@@ -267,6 +267,21 @@ pub(crate) fn retry_candidates_at(
     peers
 }
 
+/// The members that the pass at the end of a round can offer a session to, at `now`. None at G, as in
+/// [`retry_candidates_at`]. A member on its relink cooldown is one of them: a first contact starts the cooldown, and a
+/// round that fails during it has no other pass before the alive tick, up to 30 s later.
+pub(crate) fn offer_candidates(
+    state: &EventLoopState,
+    rendezvous_id: EndpointId,
+    max_connections: usize,
+    now: Instant,
+) -> Vec<iroh::EndpointAddr> {
+    if state.linked_endpoints.len() >= max_connections {
+        return Vec::new();
+    }
+    candidates_of(state, rendezvous_id, now, Pass::Offer)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -277,7 +292,9 @@ mod tests {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto::TopicId;
 
-    use super::{graft_one, isolated_tick, join_pick, next_fill, retry_candidates_at};
+    use super::{
+        graft_one, isolated_tick, join_pick, next_fill, offer_candidates, retry_candidates_at,
+    };
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState, JoinAsk};
     use crate::gossip::event::CountingSink;
@@ -428,6 +445,25 @@ mod tests {
             "G - 1 peers leave a slot: the member is asked"
         );
         assert!(none.is_empty(), "G peers fill the view: nobody is asked");
+    }
+
+    /// **A member on its relink cooldown is offered a session.** The first contact with a member starts the cooldown.
+    /// When the round of that contact failed, the pass at the end of the wait dropped the member, and the next offer
+    /// came with the alive tick, up to 30 s later. The retry of the tick asks for a link, so it still leaves the member
+    /// out, and neither pass asks one at G peers.
+    #[test]
+    fn a_member_on_its_cooldown_is_offered_a_session_and_not_asked_for_a_link() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        let asked = |peers: u8| {
+            let mut state = state_with_a_member_to_fill(peers);
+            state.note_relink(endpoint_id(2), now);
+            let offered = offer_candidates(&state, rendezvous(), MAX_CONNECTIONS, now);
+            let retried = retry_candidates_at(&state, rendezvous(), MAX_CONNECTIONS, false, now);
+            (offered.len(), retried.len())
+        };
+        assert_eq!(asked(3), (1, 0), "(offered, retried) with a free slot");
+        assert_eq!(asked(4), (0, 0), "(offered, retried) at G peers");
     }
 
     /// A starved node whose fallback is due asks a peer that refused it, which the backoff leaves
