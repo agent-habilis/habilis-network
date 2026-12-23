@@ -632,12 +632,13 @@ impl SignalAdmission {
 
     /// Whether a dial that no send asked for may take a unit for `peer` now (see
     /// [`ceiling::Ceiling::has_room`]). It reserves nothing.
+    #[cfg(test)]
     pub(crate) fn has_room(&self, peer: EndpointId) -> bool {
         self.lock().ceiling.has_room(peer)
     }
 
-    /// Whether a new session with `peer` fits without an eviction: [`Self::has_room`], with the
-    /// rounds in flight counted as units. A round holds no unit until its session registers, so
+    /// Whether a new session with `peer` fits without an eviction: [`ceiling::Ceiling::has_room`], with
+    /// the rounds in flight counted as units. A round holds no unit until its session registers, so
     /// `has_room` alone lets every peer of a pass through, and the sessions then evict each other.
     /// A pass that offers to many peers asks this again after each offer, and stops at the free
     /// units.
@@ -650,6 +651,14 @@ impl SignalAdmission {
     /// [`ceiling::Ceiling::reserve_proactive`]).
     pub(crate) fn reserve_proactive(&self, peer: EndpointId) -> bool {
         self.lock().ceiling.reserve_proactive(peer)
+    }
+
+    /// [`Self::reserve_proactive`] for a probe. A peer that evicted our connection lately gets no probe, unless it
+    /// holds a unit of this node now.
+    pub(crate) fn reserve_probe(&self, peer: EndpointId) -> bool {
+        let mut inner = self.lock();
+        let evicted = inner.evicted_by.holds(&peer, Instant::now());
+        (!evicted || inner.ceiling.holds(peer)) && inner.ceiling.reserve_proactive(peer)
     }
 
     /// The dial of `peer` that [`Self::plan_dial`] planned ended without a connection.

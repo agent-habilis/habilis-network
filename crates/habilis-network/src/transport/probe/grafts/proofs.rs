@@ -1,25 +1,21 @@
 //! Kani proofs of what `ensure_direct` does with a peer.
 
-use std::cell::Cell;
-
 use crate::daemon::state::DirectState;
 use crate::transport::probe::grafts::{self, DirectPlan, LaneSession, PeerFacts};
 
 /// The plan of `ensure_direct` for every reading of a peer. The relay carries payload: graft, no record.
 /// A pair that needs the lane is grafted when its session is attached and waits otherwise; any other pair is
 /// grafted when it is proven direct, waits when a probe is in flight, and is probed only when it is
-/// unknown or relay-only and the node has a place. A late reading never demotes a proven peer: no plan writes
-/// `RelayOnly`, and a proven pair that needs no lane is never made to wait or to probe. The question of a place
-/// is asked only when the plan reaches it.
+/// unknown or relay-only. A late reading never demotes a proven peer: no plan writes `RelayOnly`, and a proven
+/// pair that needs no lane is never made to wait or to probe.
 #[kani::proof]
-fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_only_with_room() {
+fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_only_an_unproven_one()
+{
     let known: Option<DirectState> = kani::any();
     let relay_allowed: bool = kani::any();
     let needs_webrtc: bool = kani::any();
     let session: LaneSession = kani::any();
     let has_session = session == LaneSession::Attached;
-    let has_room: bool = kani::any();
-    let asked = Cell::new(false);
     let facts = PeerFacts {
         known,
         relay_allowed,
@@ -27,10 +23,7 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
         session,
     };
 
-    let plan = grafts::direct_plan(facts, || {
-        asked.set(true);
-        has_room
-    });
+    let plan = grafts::direct_plan(facts);
 
     if relay_allowed {
         assert_eq!(
@@ -71,20 +64,14 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
         assert!(
             !needs_webrtc
                 && !matches!(known, Some(DirectState::Pending(_)))
-                && known != Some(DirectState::Direct)
-                && has_room,
-            "a probe runs only for an unknown or relay-only IP pair with a place"
+                && known != Some(DirectState::Direct),
+            "a probe runs only for an unknown or relay-only IP pair"
         );
     }
     assert_eq!(
         plan == DirectPlan::NoLane,
         !relay_allowed && needs_webrtc && session == LaneSession::NoHandle,
         "a lane pair that no handle can serve keeps no record"
-    );
-    assert_eq!(
-        asked.get(),
-        matches!(plan, DirectPlan::Probe | DirectPlan::NoRoom),
-        "the question of a place is asked only when the plan reaches it"
     );
     kani::cover!(
         plan == DirectPlan::GraftProven && needs_webrtc,
@@ -99,10 +86,6 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
         "a lane pair with no handle is reachable"
     );
     kani::cover!(plan == DirectPlan::Probe, "a probe is reachable");
-    kani::cover!(
-        plan == DirectPlan::NoRoom,
-        "a peer at the ceiling is reachable"
-    );
     kani::cover!(
         matches!(
             plan,

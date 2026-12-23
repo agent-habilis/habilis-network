@@ -8,7 +8,7 @@ mod committed;
 mod hold;
 mod in_flight_dial;
 mod outgoing_frame;
-mod plan_release;
+mod probe_place;
 mod registration;
 mod send_fault;
 mod uncommitted_stream;
@@ -674,6 +674,61 @@ mod tests {
         });
     }
 
+    /// **A place always goes back.** A place whose task never ran gives its unit and its registration back, and a place
+    /// whose peer has an open connection gives its unit back.
+    #[test]
+    fn a_place_that_starts_no_dial_gives_its_unit_back() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            pool.warm_or_dial(server).await.expect("dial");
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let other = testing::endpoint_id(8);
+
+            let unused = pool.probe_place(server).expect("a free unit");
+            assert!(!admission.has_room(other), "the place holds the unit");
+            assert!(pool.probe_place(other).is_none(), "one unit, one place");
+            drop(unused);
+            assert!(admission.has_room(other), "the place that was dropped");
+            assert!(!pool.is_dialing(server), "no later send waits for it");
+
+            let place = pool.probe_place(server).expect("a free unit");
+            pool.probe_from(place).await.expect("an open connection");
+            assert!(admission.has_room(other), "no dial took the unit");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// **The end of a place takes no unit from an open connection.** The ledger keeps the place and the connection of a
+    /// peer as 2 records, and the end of the place removes its own.
+    #[test]
+    fn a_place_for_a_connected_peer_leaves_the_unit_of_its_connection() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let other = testing::endpoint_id(8);
+            let connection = pool.warm_or_dial(server).await.expect("dial");
+            admission.note_connection(&connection);
+            assert!(!admission.has_room(other), "the connection holds the unit");
+
+            drop(pool.probe_place(server).expect("the peer holds a unit"));
+            assert!(!admission.has_room(other), "a place with no probe ended");
+            let place = pool.probe_place(server).expect("the peer holds a unit");
+            pool.probe_from(place).await.expect("an open connection");
+            assert!(!admission.has_room(other), "a place with a probe ended");
+
+            connection.close(0_u32.into(), b"the test closes it");
+            assert_eq!(admission.room(), 1, "the ledger reads that it closed");
+            assert!(admission.has_room(other), "no place left a reservation");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
     /// The route of a pinned connection is gone, but the peer became a gossip neighbor: it is a
     /// direct peer now, and its connection is not closed for the route.
     #[test]
@@ -710,8 +765,8 @@ mod tests {
             admission.note_success(testing::endpoint_id(7));
             pool.set_admission(admission.clone());
             assert!(
-                !pool.has_room_for_unprompted_dial(server),
-                "a ceiling of 1 with 1 unit has no room"
+                pool.probe_place(server).is_none(),
+                "a ceiling of 1 with 1 unit has no place"
             );
 
             let probe = pool.probe_connection(server).await;

@@ -37,9 +37,7 @@ pub(crate) enum DirectPlan {
     Wait { want_session: bool },
     /// The pair needs the lane and the node has no `WebRTC` handle: nothing can move it, so it keeps no record.
     NoLane,
-    /// The node is at its ceiling and probes nobody: no record, no graft.
-    NoRoom,
-    /// Record `Pending` and run a probe.
+    /// Record `Pending` and run a probe, if the node has a place for one. With no place: no record, no graft.
     Probe,
 }
 
@@ -68,9 +66,8 @@ pub(crate) struct PeerFacts {
     pub(crate) session: LaneSession,
 }
 
-/// The decision of [`ensure_direct`] from the facts of a peer. `room` says whether the node has a place
-/// for a probe, and is read only when the plan reaches that question.
-pub(crate) fn direct_plan(facts: PeerFacts, room: impl FnOnce() -> bool) -> DirectPlan {
+/// The decision of [`ensure_direct`] from the facts of a peer.
+pub(crate) fn direct_plan(facts: PeerFacts) -> DirectPlan {
     let PeerFacts {
         known,
         relay_allowed,
@@ -95,11 +92,7 @@ pub(crate) fn direct_plan(facts: PeerFacts, room: impl FnOnce() -> bool) -> Dire
             want_session: needs_webrtc,
         };
     }
-    if room() {
-        DirectPlan::Probe
-    } else {
-        DirectPlan::NoRoom
-    }
+    DirectPlan::Probe
 }
 
 /// Whether `peer` may be grafted right now. `false` means a probe is in
@@ -120,16 +113,13 @@ pub(crate) fn ensure_direct(
         Some(_) => LaneSession::Absent,
     };
     let known = state.direct.get(&peer).copied();
-    // At its ceiling the node probes nobody: a probe evicts nobody, and a verdict that it did not
-    // run is none. The alive tick asks again when a unit is free.
-    let room = || state.unicast_pool.has_room_for_unprompted_dial(peer);
     let facts = PeerFacts {
         known,
         relay_allowed,
         needs_webrtc,
         session,
     };
-    match direct_plan(facts, room) {
+    match direct_plan(facts) {
         DirectPlan::GraftOnRelay => return true,
         DirectPlan::GraftProven => {
             state.direct.insert(peer, DirectState::Direct);
@@ -161,23 +151,25 @@ pub(crate) fn ensure_direct(
             );
             return false;
         }
-        DirectPlan::NoRoom => {
-            tracing::debug!(
-                target: transport::LOG_TARGET,
-                local = %context.endpoint.id().fmt_short(),
-                %peer,
-                holders = %state.unicast_pool.unit_holders(),
-                "no probe at the ceiling"
-            );
-            return false;
-        }
         DirectPlan::Probe => {}
     }
+    // With no place the node probes nobody: a probe evicts nobody, and a verdict that it did not
+    // run is none. The alive tick asks again when a unit is free.
+    let Some(place) = state.unicast_pool.probe_place(peer) else {
+        tracing::debug!(
+            target: transport::LOG_TARGET,
+            local = %context.endpoint.id().fmt_short(),
+            %peer,
+            holders = %state.unicast_pool.unit_holders(),
+            "no place for a probe"
+        );
+        return false;
+    };
     let probe = state.start_probe(peer);
     let pool = state.unicast_pool.clone();
     let tx = state.direct_proven.clone();
     task::spawn(async move {
-        let direct = match pool.probe_connection(peer).await {
+        let direct = match pool.probe_from(place).await {
             Ok(connection) => wait_direct_in(&connection, PROBE_DEADLINE, &pool.gate()).await,
             Err(error) => {
                 tracing::debug!(target: transport::LOG_TARGET, %peer, %error, "direct-path probe could not connect");
@@ -318,7 +310,7 @@ pub(crate) async fn retry_direct(
             "retry with no link"
         );
     }
-    let (lane, rest): (Vec<_>, Vec<_>) = regraft::retry_candidates(
+    let (lane, others): (Vec<_>, Vec<_>) = regraft::retry_candidates(
         state,
         context.rendezvous_id,
         context.max_connections,
@@ -326,7 +318,7 @@ pub(crate) async fn retry_direct(
     )
     .into_iter()
     .partition(|address| lanes::is_lane_offer(state, context, address));
-    for address in rest {
+    for address in lanes::order_retries(state, others) {
         lanes::retry_one(state, context, address, distrust_links).await;
     }
     for address in lanes::plan_lane_offers(&state.webrtc_admission, lane) {
@@ -340,6 +332,14 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::{DirectPlan, LaneSession, PeerFacts, direct_plan};
+    #[cfg(feature = "host")]
+    use crate::testing;
+    #[cfg(feature = "host")]
+    use crate::transport::SignalAdmission;
+    #[cfg(feature = "host")]
+    use iroh::{EndpointAddr, EndpointId};
+    #[cfg(feature = "host")]
+    use tokio::{sync::mpsc, time};
 
     #[test]
     fn a_lane_pair_with_no_webrtc_handle_is_not_made_to_wait_for_a_session_that_cannot_come() {
@@ -349,12 +349,67 @@ mod tests {
             needs_webrtc: true,
             session: LaneSession::NoHandle,
         };
-        let plan = direct_plan(facts, || true);
+        let plan = direct_plan(facts);
 
         assert_eq!(
             plan,
             DirectPlan::NoLane,
             "no handle moves a Pending pair, so it must not be marked"
         );
+    }
+
+    /// **A probe that did not dial gives no verdict, and each member gets its probe.** A pass marked every member and
+    /// started a task for each, then the ceiling refused the dials above its free units, and each refused probe
+    /// marked its member `RelayOnly`. The next pass went in the order of the ids again, so members that are gone took
+    /// every unit in each pass.
+    #[cfg(feature = "host")]
+    #[test]
+    fn members_that_are_gone_do_not_keep_the_units_from_the_others() {
+        const UNITS: usize = 16;
+        const PASSES: usize = 4;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = testing::LaneNode::start().await;
+            let context = node.context();
+            let (tx, mut ended) = mpsc::unbounded_channel();
+            let mut state = node.state();
+            state.webrtc = None;
+            state.direct_proven = tx;
+            state.webrtc_admission = SignalAdmission::new(UNITS);
+            state
+                .unicast_pool
+                .set_admission(state.webrtc_admission.clone());
+            let members: Vec<EndpointId> = (100..164).map(testing::endpoint_id).collect();
+            assert_eq!(members.len(), UNITS * PASSES, "a unit for each, in turn");
+            for id in &members {
+                let gone = EndpointAddr::new(*id).with_ip_addr(([127, 0, 0, 1], 9).into());
+                let nickname = testing::nick(&format!("member-{}", id.fmt_short()));
+                state.peer_endpoints.insert(nickname, gone);
+                state.known_endpoints.insert(*id);
+            }
+            time::pause();
+
+            for pass in 1..=PASSES {
+                super::retry_direct(&mut state, &context, false).await;
+                let started = state.direct_counts().pending;
+                assert_eq!(started, UNITS, "pass {pass}: the probes that started");
+                for _ in 0..started {
+                    let outcome = ended.recv().await.expect("a probe always ends");
+                    super::on_outcome(outcome, &mut state, &context).await;
+                }
+                for id in &members {
+                    let measured = state.unicast_pool.dials_to(*id) > 0;
+                    let verdict = state.direct.get(id);
+                    assert_eq!(verdict.is_some(), measured, "pass {pass}: {verdict:?}");
+                }
+            }
+            for id in &members {
+                let dials = state.unicast_pool.dials_to(*id);
+                assert_eq!(dials, 1, "one probe for each member in {PASSES} passes");
+            }
+            time::resume();
+            node.stop_gossip().await;
+            node.endpoint.close().await;
+        });
     }
 }

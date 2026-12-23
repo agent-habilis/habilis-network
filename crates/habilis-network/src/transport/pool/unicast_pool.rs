@@ -2,11 +2,11 @@
 
 use super::in_flight_dial::InFlightDial;
 use super::outgoing_frame::OutgoingFrame;
-use super::plan_release::PlanRelease;
+use super::probe_place::ProbePlace;
 use super::registration::Registration;
 use super::send_fault::{AfterCause, BeforeCommit, SendCause, SendFault};
 use super::timeouts::{
-    AT_CEILING, COOLDOWN_REFUSED, DIAL_FAILURE_COOLDOWN, DIAL_TIMEOUT, PATH_SELECT_TIMEOUT,
+    COOLDOWN_REFUSED, DIAL_FAILURE_COOLDOWN, DIAL_TIMEOUT, NO_PROBE_PLACE, PATH_SELECT_TIMEOUT,
     PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
 };
 use super::warm_send::WarmSend;
@@ -844,7 +844,7 @@ impl UnicastPool {
     ///
     /// A waiter that reads [`DialEnd::DialerLeft`] takes the place of the dialer, and that is safe for
     /// the callers that exist: the only dialers that are dropped while the node runs are the probes of
-    /// the offer round (`udp_won`), a probe registers only when a unit is free, and only a dialer plans
+    /// the offer round (`udp_won`), a probe dials only when a unit is free, and only a dialer plans
     /// a dial, which is what pins a peer. So a pinned peer never has a dropped dialer; if one had, the
     /// waiter would get [`PINNED_REDIAL`], a refusal that the next send mends. A new caller that can be
     /// dropped must keep that true.
@@ -1026,52 +1026,39 @@ impl UnicastPool {
         self.connection_through(registration, eid, Hold::Used).await
     }
 
+    /// The place of a direct-path probe of `eid`, or `None` when the node may not dial it now: the peer evicted our
+    /// connection lately, or no unit of the ceiling is free. A probe evicts nobody. While another caller dials the
+    /// peer, the probe waits for that dial, and that dial holds the unit.
+    pub(crate) fn probe_place(&self, eid: EndpointId) -> Option<ProbePlace> {
+        let registration = self.register_dial(eid);
+        let dials = matches!(registration, Registration::Dialer(_));
+        (!dials || self.reserve_probe(eid)).then(|| ProbePlace { eid, registration })
+    }
+
     /// The pooled connection that a direct-path probe uses: the one a send
     /// already opened, left as it is, or else one dialed for the probe, which
     /// does not count as a send. See [`Self::probe_done`].
     ///
     /// # Errors
-    /// See [`Self::dial_and_send`].
+    /// See [`Self::probe_from`], and a probe that gets no place.
     pub(crate) async fn probe_connection(&self, eid: EndpointId) -> Result<Connection> {
-        if self.inner.endpoint.is_none() {
-            bail!("unicast pool has no endpoint");
-        }
-        let existing: Option<Connection> = {
-            let conns = self.inner.conns.lock().await;
-            let pooled = conns.get(&eid).map(|pooled| &pooled.connection);
-            pooled
-                .filter(|connection| connection.close_reason().is_none())
-                .cloned()
-        };
-        if let Some(connection) = existing {
+        if let Some(connection) = self.open_pooled(eid, Hold::Probing).await {
             return Ok(connection);
         }
-        if self
-            .inner
-            .admission
-            .get()
-            .is_some_and(|table| table.evicted_recently(eid))
-        {
-            bail!("unicast probe waits: the peer evicted our connection lately");
-        }
-        if !self.reserve_unprompted_dial(eid) {
-            bail!("{AT_CEILING}");
-        }
-        // A probe that dials owns the unit that it reserved, and gives it back when it fails. A probe
-        // that waits for the dial of another caller owns nothing: the dialer holds the reservation of
-        // the peer, and a send that waits behind a probe uses the unit that the probe reserved.
-        let registration = self.register_dial(eid);
-        let release =
-            matches!(registration, Registration::Dialer(_)).then(|| PlanRelease::new(self, eid));
-        let result = self
-            .connection_through(registration, eid, Hold::Probing)
-            .await;
-        if result.is_ok()
-            && let Some(release) = release
-        {
-            release.disarm();
-        }
-        result
+        let Some(place) = self.probe_place(eid) else {
+            bail!("{NO_PROBE_PLACE}");
+        };
+        self.probe_from(place).await
+    }
+
+    /// [`Self::probe_connection`] for a probe that has its place already.
+    ///
+    /// # Errors
+    /// See [`Self::dial_and_send`].
+    pub(crate) async fn probe_from(&self, place: ProbePlace) -> Result<Connection> {
+        let ProbePlace { eid, registration } = place;
+        self.connection_through(registration, eid, Hold::Probing)
+            .await
     }
 
     /// The probe on `eid` has ended, whatever its verdict. A connection that only
@@ -1182,22 +1169,20 @@ impl UnicastPool {
         }
     }
 
-    /// Whether a dial that no send asked for (a probe, a courtesy reply) may take a unit for `eid`
-    /// now. Without a table it always may. It reserves nothing: a caller that dials takes the
-    /// unit with [`Self::reserve_unprompted_dial`].
-    pub(crate) fn has_room_for_unprompted_dial(&self, eid: EndpointId) -> bool {
-        self.inner
-            .admission
-            .get()
-            .is_none_or(|admission| admission.has_room(eid))
-    }
-
     /// The peers that hold a unit now, for a debug line.
     pub(crate) fn unit_holders(&self) -> String {
         self.inner
             .admission
             .get()
             .map_or_else(String::new, SignalAdmission::holders)
+    }
+
+    /// [`Self::reserve_unprompted_dial`] for a probe: a peer that evicted our connection lately gets none.
+    fn reserve_probe(&self, eid: EndpointId) -> bool {
+        self.inner
+            .admission
+            .get()
+            .is_none_or(|admission| admission.reserve_probe(eid))
     }
 
     /// Take a unit for a dial that no send asked for, or refuse it when the node is at its

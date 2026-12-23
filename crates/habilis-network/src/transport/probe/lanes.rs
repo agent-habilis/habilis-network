@@ -6,7 +6,7 @@ use super::{grafts, regraft};
 use crate::util::tuning;
 
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::daemon::state::EventLoopState;
+use crate::daemon::state::{DirectState, EventLoopState};
 use crate::transport::{SignalAdmission, webrtc};
 
 /// The members of `lane` that a pass offers a session to: at most
@@ -29,6 +29,23 @@ pub(crate) fn plan_lane_offers(
         },
         |address| address.id,
         tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(admission.in_flight()),
+        lane_pick(),
+    )
+}
+
+/// The members that need no offered session, in the order of a retry pass. A probe takes a unit of the ceiling, and a
+/// pass can have fewer units than members. So a member whose last probe saw no direct path comes after each other
+/// member, and the pass starts at a random member: in the order of the ids, members that are gone took every unit in
+/// each pass, and the nodes of a mesh all dialed the same few.
+pub(super) fn order_retries(
+    state: &EventLoopState,
+    members: Vec<iroh::EndpointAddr>,
+) -> Vec<iroh::EndpointAddr> {
+    order_offers(
+        members,
+        |address| state.direct.get(&address.id) == Some(&DirectState::RelayOnly),
+        |address| address.id,
+        usize::MAX,
         lane_pick(),
     )
 }
