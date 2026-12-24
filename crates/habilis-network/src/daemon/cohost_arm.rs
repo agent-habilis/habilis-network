@@ -3316,13 +3316,18 @@ mod tests {
         endpoint
     }
 
-    /// Make the ask on the relay after the first one of `list` the one that waits for its answer.
-    fn ask_the_second_relay(state: &mut state::EventLoopState, list: &[iroh::RelayUrl]) {
-        let start = clock::Instant::now();
-        let due = start + tuning::LATER_RUNG_ASK_INTERVAL;
-        let early = state.later_rungs.take_due(list, list.first(), start);
-        let asked = state.later_rungs.take_due(list, list.first(), due);
-        assert_eq!(early, None, "the first ask comes one interval later");
+    /// Make an ask on the relay after the first one of `list` the one that waits for its answer. Each
+    /// call is one interval later than the one before it, by `now`.
+    fn ask_the_second_relay(
+        state: &mut state::EventLoopState,
+        list: &[iroh::RelayUrl],
+        now: &mut clock::Instant,
+    ) {
+        // The first call of a state arms the first ask; a later one is not due at the same time.
+        let early = state.later_rungs.take_due(list, list.first(), *now);
+        *now += tuning::LATER_RUNG_ASK_INTERVAL;
+        let asked = state.later_rungs.take_due(list, list.first(), *now);
+        assert_eq!(early, None, "no ask is due before its interval");
         assert_eq!(asked.as_ref(), list.get(1), "the second relay is asked");
     }
 
@@ -3332,16 +3337,29 @@ mod tests {
     /// itself is connected to the third relay only.
     #[test]
     fn a_holder_that_is_not_on_the_relay_of_its_beacon_is_reached() {
+        reaches_a_holder_on(2);
+    }
+
+    /// **A holder on the first relay of the list is reached**, though its beacon is on the second.
+    #[test]
+    fn a_holder_on_the_first_relay_is_reached() {
+        reaches_a_holder_on(0);
+    }
+
+    /// Answer for a holder that is connected to the relay `home` of 3 and to no other, asked on the
+    /// second, and dial it.
+    fn reaches_a_holder_on(home: usize) {
         use crate::lookup::test_relay;
 
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             2,
-            async {
+            async move {
                 let (first, _first) = test_relay::spawn_plain().await.expect("a local relay");
                 let (second, _second) = test_relay::spawn_plain().await.expect("a local relay");
                 let (third, _third) = test_relay::spawn_plain().await.expect("a local relay");
-                let holder = relay_endpoint(&third).await;
+                let list = [first, second, third];
+                let holder = relay_endpoint(list.get(home).expect("a relay of the list")).await;
                 let accepting = holder.clone();
                 let _accepts = task::spawn(async move {
                     while let Some(incoming) = accepting.accept().await {
@@ -3351,11 +3369,12 @@ mod tests {
                     }
                 });
                 let params = public_params();
-                let asker = relay_endpoint(&first).await;
+                let asker = relay_endpoint(list.first().expect("a relay of the list")).await;
                 let book = lookup::address_book(&asker);
                 let mut member = Member::with_endpoint(&params, asker).await;
                 member.state.address_book = book;
-                ask_the_second_relay(&mut member.state, &[first, second, third]);
+                let mut now = clock::Instant::now();
+                ask_the_second_relay(&mut member.state, &list, &mut now);
 
                 let answer = beacon::WhoAnswer::Rival(holder.id());
                 member.apply_later(&params, answer).await;
@@ -3396,7 +3415,8 @@ mod tests {
                 let holder = iroh::SecretKey::generate().public();
                 let answer = beacon::WhoAnswer::Rival(holder);
 
-                ask_the_second_relay(&mut member.state, &list);
+                let mut now = clock::Instant::now();
+                ask_the_second_relay(&mut member.state, &list, &mut now);
                 member.apply_later(&params, answer).await;
                 assert!(
                     !member
@@ -3410,8 +3430,7 @@ mod tests {
                     member.state.demote_unproven(holder),
                     "the probe was pending"
                 );
-                member.state.later_rungs = beacon::LaterRungs::default();
-                ask_the_second_relay(&mut member.state, &list);
+                ask_the_second_relay(&mut member.state, &list, &mut now);
                 member.apply_later(&params, answer).await;
                 assert!(
                     member
@@ -3431,6 +3450,191 @@ mod tests {
                     "the link that waited for its path is still asked with a Join"
                 );
                 member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    /// The state of a member on a lookup-only mesh with a `WebRTC` handle and UDP.
+    fn lookup_only_with_webrtc(member: &mut Member) {
+        use crate::transport::{UdpTransport, UnicastPool};
+        use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
+
+        let id = member.endpoint.id();
+        member.state.webrtc = Some(WebRtcHandle::new(WebRtcTransport::new(id)));
+        member.state.local_udp_transport = UdpTransport::Present;
+        member.state.relay_transport = PayloadPath::DirectOnly;
+        member.state.unicast_pool = UnicastPool::new(member.endpoint.clone(), false);
+    }
+
+    /// 2 relays that nothing serves, for the tests that dial nobody.
+    fn unserved_list() -> [iroh::RelayUrl; 2] {
+        let relay =
+            |raw: &str| -> iroh::RelayUrl { raw.parse().expect("a literal https URL parses") };
+        [relay("https://a.invalid/"), relay("https://b.invalid/")]
+    }
+
+    /// The request that a graft of `holder` makes now.
+    fn graft_of(
+        member: &mut Member,
+        holder: iroh::EndpointId,
+        rendezvous: iroh::EndpointId,
+    ) -> GraftRequest {
+        let target = GraftTarget {
+            peer: holder,
+            rendezvous,
+        };
+        graft_request(&mut member.state, target, 16, clock::Instant::now(), false)
+    }
+
+    /// A member with no address of its own and no `WebRTC` handle: no lane can serve its pairs.
+    async fn member_with_no_lane(
+        params: &beacon::RendezvousParams,
+        relay: &iroh::RelayUrl,
+    ) -> Member {
+        use iroh::RelayMode;
+        use iroh::endpoint::{Builder, presets};
+
+        let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::custom([relay.clone()]))
+            .clear_ip_transports();
+        let endpoint: iroh::Endpoint = builder.bind().await.expect("an endpoint on a local relay");
+        let closer = endpoint.clone();
+        habilis_network_test_tracing::at_end(async move { closer.close().await });
+        time::timeout(Duration::from_secs(5), endpoint.online())
+            .await
+            .expect("the endpoint reaches its relay");
+        let mut member = Member::with_endpoint(params, endpoint).await;
+        member.state.relay_transport = PayloadPath::DirectOnly;
+        member
+    }
+
+    /// **A holder whose session round failed is probed or offered a session again.**
+    ///
+    /// A round that fails leaves no verdict, so the holder stays `Pending`, and a later answer must
+    /// not wait for it for ever.
+    #[test]
+    fn a_failed_session_round_does_not_end_the_asks() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let list = unserved_list();
+                let params = public_params();
+                let mut member = Member::new(&params).await;
+                lookup_only_with_webrtc(&mut member);
+                let (proven, mut verdicts) = mpsc::unbounded_channel();
+                member.state.direct_proven = proven;
+                let holder = iroh::SecretKey::generate().public();
+                let answer = beacon::WhoAnswer::Rival(holder);
+                let mut now = clock::Instant::now();
+
+                ask_the_second_relay(&mut member.state, &list, &mut now);
+                member.apply_later(&params, answer).await;
+                let first = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
+                assert!(first.is_ok(), "the first answer probes");
+                assert!(
+                    member.state.demote_unproven(holder),
+                    "the probe was pending"
+                );
+                ask_the_second_relay(&mut member.state, &list, &mut now);
+                member.apply_later(&params, answer).await;
+                // The round of the second answer fails.
+                assert!(
+                    member.state.webrtc_admission.cancel_round(holder),
+                    "the second answer offers a session"
+                );
+                member.state.webrtc_admission.note_round_failed(holder);
+
+                for ask in ["third", "fourth"] {
+                    ask_the_second_relay(&mut member.state, &list, &mut now);
+                    member.apply_later(&params, answer).await;
+                    if member.state.webrtc_admission.cancel_round(holder) {
+                        member.state.webrtc_admission.note_round_failed(holder);
+                        continue;
+                    }
+                    let verdict = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
+                    assert!(
+                        verdict.is_ok(),
+                        "the {ask} answer neither probes nor offers"
+                    );
+                    member.state.demote_unproven(holder);
+                }
+                member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    /// **The `Join` of a holder ends with its wait**: with the link, however it came, with the
+    /// `Join` that was sent at once, and when the node holds nothing. A graft of the peer after
+    /// that only fills a view, so it evicts nobody.
+    #[test]
+    fn a_later_graft_of_a_holder_is_a_neighbor_request() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let list = unserved_list();
+                let params = public_params();
+                let holder = iroh::SecretKey::generate().public();
+                let answer = beacon::WhoAnswer::Rival(holder);
+                let mut now = clock::Instant::now();
+
+                let mut linked = Member::new(&params).await;
+                lookup_only_with_webrtc(&mut linked);
+                ask_the_second_relay(&mut linked.state, &list, &mut now);
+                linked.apply_later(&params, answer).await;
+                linked.state.link(holder);
+                assert_eq!(
+                    graft_of(&mut linked, holder, params.id),
+                    GraftRequest::Neighbor,
+                    "the holder linked by another way"
+                );
+
+                let mut sent = Member::new(&params).await;
+                lookup_only_with_webrtc(&mut sent);
+                ask_the_second_relay(&mut sent.state, &list, &mut now);
+                sent.apply_later(&params, answer).await;
+                sent.state.relay_transport = PayloadPath::RelayAllowed;
+                ask_the_second_relay(&mut sent.state, &list, &mut now);
+                sent.apply_later(&params, answer).await;
+                assert_eq!(
+                    graft_of(&mut sent, holder, params.id),
+                    GraftRequest::Neighbor,
+                    "the Join went out at once"
+                );
+
+                let mut shed = Member::new(&params).await;
+                lookup_only_with_webrtc(&mut shed);
+                ask_the_second_relay(&mut shed.state, &list, &mut now);
+                shed.apply_later(&params, answer).await;
+                let arm = super::CohostArm {
+                    policy: CoHostPolicy::EagerProbed,
+                    params: &params,
+                    started: clock::Instant::now(),
+                };
+                let node = shed.endpoint.id();
+                super::start_later_rung_probe_if_due(&mut shed.state, &arm, false, &mut None, node)
+                    .await;
+                assert_eq!(
+                    graft_of(&mut shed, holder, params.id),
+                    GraftRequest::Neighbor,
+                    "the node holds nothing"
+                );
+
+                let (relay, _server) = lookup::test_relay::spawn_plain()
+                    .await
+                    .expect("a local relay");
+                let mut laneless = member_with_no_lane(&params, &relay).await;
+                ask_the_second_relay(&mut laneless.state, &list, &mut now);
+                laneless.apply_later(&params, answer).await;
+                assert_eq!(
+                    graft_of(&mut laneless, holder, params.id),
+                    GraftRequest::Neighbor,
+                    "nothing waits for a holder that no lane can serve"
+                );
+                linked.state.webrtc_admission.close();
+                sent.state.webrtc_admission.close();
+                shed.state.webrtc_admission.close();
             },
         );
     }
