@@ -128,6 +128,22 @@ fn the_forwarder_passes_news_only() {
     );
 }
 
+/// Name an mDNS service that no other process on the LAN takes part in, for each endpoint of this process.
+#[cfg(all(feature = "host", feature = "mdns"))]
+fn name_an_own_mdns_service() {
+    use crate::util::tuning::{Tuning, init, mdns_service_for_test};
+
+    let mut tuning = Tuning::DEFAULTS;
+    let run: u64 = rand::random();
+    tuning.mdns_service = Some(format!("hn-test-{run:x}").leak());
+    init(tuning);
+    assert_eq!(
+        mdns_service_for_test(),
+        tuning.mdns_service,
+        "another test of this process set the tuning first"
+    );
+}
+
 /// R3: two members of one mesh and a stranger of another, all on the LAN with mDNS and no
 /// beacon at all. The members hear each other through the mDNS stream, graft each other, and
 /// become gossip neighbors; the stranger is never reported. The test runs on a host that sends
@@ -200,6 +216,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                 }
             }
 
+            name_an_own_mdns_service();
             let topic = proto::TopicId::from_bytes([3u8; 32]);
             let other_topic = proto::TopicId::from_bytes([4u8; 32]);
             let started = Instant::now();

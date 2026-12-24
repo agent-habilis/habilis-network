@@ -13,6 +13,7 @@ use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use tokio::sync::mpsc;
 
 use super::LanEvent;
+use crate::util::tuning;
 
 use iroh::endpoint_info;
 use n0_future::task;
@@ -21,7 +22,11 @@ use std::future;
 /// provider is a companion crate built from the endpoint id and added to the
 /// endpoint's address-lookup services.
 pub(super) fn wire(endpoint: &Endpoint) -> Result<MdnsAddressLookup> {
-    let lookup = MdnsAddressLookup::builder()
+    let mut builder = MdnsAddressLookup::builder();
+    if let Some(service) = tuning::mdns_service_for_test() {
+        builder = builder.service_name(service);
+    }
+    let lookup = builder
         .build(endpoint.id())
         .context("building mDNS address-lookup")?;
     let services = endpoint

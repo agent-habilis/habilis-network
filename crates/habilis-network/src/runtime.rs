@@ -60,6 +60,7 @@ pub mod ipc {
 pub mod tuning {
     pub use crate::util::tuning::{
         NODE_INBOUND_CAP, POLL_LONG_MIN_CYCLE, READY_FRESH, READY_MAX, READY_POLL_INTERVAL, Tuning,
-        advertise_interval, directory_expiry, directory_private_for_test, init, ping_window,
+        advertise_interval, directory_expiry, directory_private_for_test, init,
+        mdns_service_for_test, ping_window,
     };
 }

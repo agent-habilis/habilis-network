@@ -30,7 +30,7 @@ use habilis_network::embed::{
     AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, NodeEvent, NodeSink,
 };
 use habilis_network::protocol::{LookupOpts, MessageKind, Nickname, PresenceSubtype, RelayChoice};
-use habilis_network::runtime::tuning::{Tuning, init};
+use habilis_network::runtime::tuning::{Tuning, init, mdns_service_for_test};
 use habilis_network::runtime::{
     Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
 };
@@ -108,8 +108,15 @@ fn round_log_path(topic: &str) -> path::PathBuf {
 fn init_process() -> habilis_network_test_tracing::Guard {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let tuning = Tuning::DEFAULTS.heal_interval(Duration::from_secs(5));
+        let mut tuning = Tuning::DEFAULTS.heal_interval(Duration::from_secs(5));
+        let run: u64 = rand::random();
+        tuning.mdns_service = Some(format!("hn-test-{run:x}").leak());
         init(tuning);
+        assert_eq!(
+            mdns_service_for_test(),
+            tuning.mdns_service,
+            "another test of this process set the tuning first"
+        );
     });
     habilis_network_test_tracing::init_with_writer(
         "habilis_network=info,habilis_network::beacon=info",

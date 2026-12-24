@@ -448,6 +448,8 @@ pub struct Tuning {
     pub rendezvous_periodic_return: Duration,
     /// Whether a topic mesh looks up peers over mDNS only.
     pub topic_mdns_only: bool,
+    /// The mDNS service that a node announces itself in and reads. `None` is the service that every iroh node shares.
+    pub mdns_service: Option<&'static str>,
     /// The least time between two refreshes of the `PeerInfo` of a node.
     pub peerinfo_refresh_min: Duration,
     /// How much a live member adds to the refresh period.
@@ -567,6 +569,7 @@ impl Tuning {
         directory_private: false,
         rendezvous_periodic_return: RENDEZVOUS_PERIODIC_RETURN,
         topic_mdns_only: false,
+        mdns_service: None,
         peerinfo_refresh_min: PEERINFO_REFRESH_MIN,
         peerinfo_refresh_per_peer: PEERINFO_REFRESH_PER_PEER,
         relay_liveness_interval: RELAY_LIVENESS_INTERVAL,
@@ -988,6 +991,24 @@ pub fn directory_expiry() -> Duration {
 #[must_use]
 pub fn topic_mdns_only_for_test() -> bool {
     current().topic_mdns_only
+}
+
+/// The mDNS service of this process, or `None` for the service that every iroh node shares.
+/// **Test-only**: a node of another process on the LAN takes part in the shared service, so a test that
+/// needs mDNS names a service of its own.
+///
+/// # Examples
+///
+/// The test hook is off by default.
+///
+/// ```
+/// use habilis_network_util::tuning::mdns_service_for_test;
+///
+/// assert_eq!(mdns_service_for_test(), None);
+/// ```
+#[must_use]
+pub fn mdns_service_for_test() -> Option<&'static str> {
+    current().mdns_service
 }
 
 /// Directories are public by default; the `--directory-private` flag flips
@@ -1529,6 +1550,11 @@ mod getter_tests {
         assert!(
             !super::directory_private_for_test(),
             "the private directory switch is on"
+        );
+        assert_eq!(
+            super::mdns_service_for_test(),
+            None,
+            "a node uses the shared mDNS service"
         );
     }
 

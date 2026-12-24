@@ -57,8 +57,8 @@ pub(crate) fn lan_member_tag(topic: &proto::TopicId) -> String {
 
 /// Mark the endpoint as a member of the mesh with this topic, in the mDNS record it announces.
 /// The tag is set after the endpoint is built, because the member endpoint exists before the mesh
-/// is known, and an injected endpoint is built by the caller. iroh announces the new record at
-/// once.
+/// is known, and an injected endpoint is built by the caller. The lookup announces the new record in
+/// its next answer to a query, not at once.
 /// # Errors
 /// Returns an error if the tag does not fit the user data of an endpoint.
 #[cfg(all(feature = "host", feature = "mdns"))]
