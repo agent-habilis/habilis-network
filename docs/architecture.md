@@ -300,10 +300,12 @@ If no relay answers, the member stays where it is.
 A measurement after a failure that moves nothing doubles the wait to the next one, from 20 s up to 5 minutes, and a live read of the home resets it.
 A member has no return rounds and does not walk the list.
 
-This has 3 limits.
+This has 2 limits.
 The age of a result is read from a clock that stops while a macOS machine sleeps, so a result can count as fresh for up to 5 minutes of awake time after a sleep.
 A member that no relay accepts has no relay, so it has mDNS and the DHT only.
-A probe stops 1 s after the first answer, so a live home that is more than 1 s slower than the fastest relay counts as silent, and the member stays on it until it fails.
+The first measurement and the one after a failure stop 1 s after the first answer (`RELAY_SPEED_GRACE`), so that the move does not wait.
+The periodic one waits for each relay up to the whole probe, so a slow home has a time and is left for a clearly faster relay.
+A failure of the home does not wait for a running periodic measurement: the next one starts beside it.
 
 The beacon homes on the first reachable rung, and the joiner pre-registers at the same rung.
 These two choices must agree, or the bootstrap dial finds nothing.

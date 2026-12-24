@@ -5,6 +5,7 @@ use iroh::RelayUrl;
 use n0_future::time::Instant;
 
 use super::rung_speed::{RungSpeed, next_home};
+use super::speed_book::Window;
 use super::{HomingTimes, should_evict_rung};
 use crate::util::jitter::Spread;
 use crate::util::moment::Moment;
@@ -74,7 +75,7 @@ enum Cause<Time> {
 #[derive(Debug, Clone, Copy)]
 enum Measuring<Time> {
     Due { at: Time, cause: Cause<Time> },
-    Running { started: Time, cause: Cause<Time> },
+    Running { cause: Cause<Time> },
 }
 
 /// Which kept result of the speed book is good enough for a measurement.
@@ -87,6 +88,17 @@ pub(super) enum Freshness<Time> {
     Recent { after: Time, max_age: Duration },
     /// One that started at this time or later.
     Since(Time),
+}
+
+impl<Time> Freshness<Time> {
+    /// How long the measurement waits for the relays.
+    pub(super) fn window(&self) -> Window {
+        match self {
+            // The home is live and the reads go on, so a slow relay gets the time to answer.
+            Self::Recent { .. } => Window::Full,
+            Self::MaxAge(_) | Self::Since(_) => Window::Short,
+        }
+    }
 }
 
 /// What the end of a measurement says.
@@ -203,10 +215,15 @@ where
             Health::Alive | Health::Settling { .. } => (now, 1),
         };
         self.health = Health::Failing { since, reads };
+        // A running measurement of a live home says nothing of the failure, and it can take its
+        // whole window: the next one starts beside it.
         if should_evict_rung(reads)
             && let Measuring::Due {
                 cause: Cause::Start | Cause::Period { .. },
                 ..
+            }
+            | Measuring::Running {
+                cause: Cause::Start | Cause::Period { .. },
             } = self.measuring
         {
             self.measuring = self.after_failure(since, now, spread);
@@ -221,10 +238,7 @@ where
         if at.since(now) > Duration::ZERO {
             return None;
         }
-        self.measuring = Measuring::Running {
-            started: now,
-            cause,
-        };
+        self.measuring = Measuring::Running { cause };
         Some(match cause {
             Cause::Start => Freshness::MaxAge(self.times.remeasure),
             Cause::Period { scheduled } => Freshness::Recent {
@@ -235,16 +249,15 @@ where
         })
     }
 
-    /// Note the end of the measurement at `now`, with its speeds, or `None` when it gave none. A
-    /// measurement that started before the failure of the home says nothing of it, so another one
-    /// is due at once.
+    /// Note the end of the measurement at `now`, with its speeds, or `None` when it gave none.
+    /// One that a failure of the home overtook says nothing.
     pub(super) fn measured(
         &mut self,
         speeds: Option<&[RungSpeed<Rung>]>,
         now: Time,
         spread: Spread,
     ) -> Verdict<Rung> {
-        let Measuring::Running { started, cause } = self.measuring else {
+        let Measuring::Running { cause } = self.measuring else {
             return Verdict {
                 after_failure: false,
                 next: None,
@@ -255,16 +268,6 @@ where
             Health::Alive | Health::Settling { .. } | Health::Failing { .. } => None,
         };
         let after_failure = matches!(cause, Cause::Failure { .. });
-        if let Some(since) = failed_since
-            && !after_failure
-            && since.since(started) > Duration::ZERO
-        {
-            self.measuring = self.after_failure(since, now, spread);
-            return Verdict {
-                after_failure,
-                next: None,
-            };
-        }
         let next = speeds.and_then(|speeds| next_home(speeds, &self.rung, failed_since.is_none()));
         if let Some(rung) = &next {
             self.rung = rung.clone();
@@ -320,7 +323,7 @@ mod tests {
 
     use n0_future::time::Instant;
 
-    use super::{Freshness, Jitter, PeerFollower, Verdict};
+    use super::{Freshness, Jitter, PeerFollower, Verdict, Window};
     use crate::lookup::relay::HomingTimes;
     use crate::lookup::relay::rung_speed::RungSpeed;
     use crate::util::jitter::Spread;
@@ -485,6 +488,38 @@ mod tests {
         let failed = fail(&mut follower, now);
         follower.read(true, true, failed, Spread::ZERO);
         assert_eq!(follower.measure(failed), None, "the home is back");
+    }
+
+    #[test]
+    fn only_the_periodic_measurement_waits_the_full_window() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        let recent = Freshness::Recent {
+            after: now,
+            max_age: TIMES.remeasure,
+        };
+        assert_eq!(recent.window(), Window::Full, "a live home, nothing urgent");
+        let first = Freshness::<Instant>::MaxAge(TIMES.remeasure);
+        assert_eq!(first.window(), Window::Short, "the first move");
+        assert_eq!(
+            Freshness::Since(now).window(),
+            Window::Short,
+            "after a failure"
+        );
+    }
+
+    #[test]
+    fn a_failure_does_not_wait_for_a_running_periodic_measurement() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        let due = now + TIMES.remeasure;
+        follower.measure(due);
+        let failed = fail(&mut follower, due);
+        assert_eq!(
+            follower.measure(failed),
+            Some(Freshness::Since(due)),
+            "it starts beside the running one"
+        );
     }
 
     #[test]

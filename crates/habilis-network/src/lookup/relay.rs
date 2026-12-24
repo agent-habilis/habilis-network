@@ -54,6 +54,7 @@ pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
 pub(crate) use rung_refresh::RungRefresh;
 use rung_speed::RungSpeed;
+use speed_book::Window;
 #[cfg(feature = "iroh-test-utils")]
 pub(super) use speed_book::forget as forget_speeds;
 pub(crate) use stoppable_task::StoppableTask;
@@ -301,6 +302,7 @@ fn measurement(
     list: &[RelayUrl],
     probe: Duration,
     not_before: Option<Instant>,
+    window: Window,
     endpoint: &Endpoint,
 ) -> Measurement {
     let list = list.to_vec();
@@ -309,7 +311,7 @@ fn measurement(
         let ended = async {
             let _closed = endpoint.closed().await;
         };
-        speed_book::speeds(&list, probe, not_before, ended).await
+        speed_book::speeds(&list, probe, not_before, window, ended).await
     })
 }
 
@@ -344,7 +346,8 @@ async fn follow_peer(endpoint: &Endpoint, list: &[RelayUrl], rung: RelayUrl, tim
                 }
                 Freshness::Since(time) => Some(time),
             };
-            measuring = Some(measurement(list, times.probe, not_before, endpoint));
+            let window = freshness.window();
+            measuring = Some(measurement(list, times.probe, not_before, window, endpoint));
         }
         let until_wake = follower.wake_at().saturating_duration_since(Instant::now());
         tokio::select! {
@@ -713,12 +716,14 @@ where
     }
 }
 
-/// Time a relay connection to each rung of `list` at once, in the order of the list. It waits
-/// [`RELAY_SPEED_GRACE`] after the first answer and no longer: a later rung is not the fastest. It
+/// Time a relay connection to each rung of `list` at once, in the order of the list. With
+/// [`Window::Short`] it waits [`RELAY_SPEED_GRACE`] after the first answer and no longer: a later
+/// rung is not the fastest. With [`Window::Full`] it waits for each rung up to `probe`. It
 /// ends early once `stop`'s sender is dropped. Every probe closes its endpoint before this returns.
 async fn rung_speeds(
     list: &[RelayUrl],
     probe: Duration,
+    window: Window,
     stop: &watch::Receiver<()>,
 ) -> Vec<RungSpeed<RelayUrl>> {
     use futures_util::StreamExt as _;
@@ -763,7 +768,7 @@ async fn rung_speeds(
                 if let Some(speed) = speeds.get_mut(index) {
                     speed.took = took;
                 }
-                if took.is_some() && grace.is_none() {
+                if window == Window::Short && took.is_some() && grace.is_none() {
                     grace = Some(Instant::now() + RELAY_SPEED_GRACE);
                 }
             }
@@ -3018,6 +3023,36 @@ mod tests {
 
             assert_eq!(after, vec![home], "the member left its live home");
             assert_eq!(walks, 0, "the home counted as failed");
+        });
+    }
+
+    /// **A periodic measurement leaves a live home that is slow.** The home answers 2 s after the
+    /// other relay, past the window of the first measurement.
+    #[test]
+    fn a_peer_endpoint_leaves_a_live_home_that_is_slow_at_a_periodic_measurement() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let home = spawn_slow_relay(&behind, std_Duration::from_secs(2)).await;
+            let (near, _near_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
+                .relay_mode(super::one_rung_mode(Some(&home)));
+            let endpoint = builder.bind().await.expect("bind the endpoint");
+            home_of(&endpoint).await;
+            let homing = super::Homing {
+                list: vec![home, near.clone()],
+                rung: home_of(&endpoint).await.remove(0),
+            };
+            let times = super::HomingTimes {
+                probe: std_Duration::from_secs(8),
+                ..measure_times(std_Duration::from_secs(1))
+            };
+            let follower = homing.follow_with(endpoint.clone(), times);
+
+            let moved =
+                time::timeout(std_Duration::from_secs(25), home_becomes(&endpoint, &near)).await;
+            endpoint.close().await;
+            drop(follower.await);
+            assert!(moved.is_ok(), "the member stayed on its slow home");
         });
     }
 

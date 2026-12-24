@@ -16,6 +16,16 @@ use crate::util::tuning::RELAY_SPEED_MAX_AGE;
 /// What one measurement read, rung by rung in the order of its list.
 type Speeds = Vec<RungSpeed<RelayUrl>>;
 
+/// How long a measurement waits for the relays of its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Window {
+    /// [`RELAY_SPEED_GRACE`](crate::util::tuning::RELAY_SPEED_GRACE) after the first answer: a
+    /// member that waits for a home takes the first one soon.
+    Short,
+    /// The whole probe for each relay, so that a slow one has a time too.
+    Full,
+}
+
 /// The book of the process.
 static SPEED_BOOK: LazyLock<SpeedBook> = LazyLock::new(|| SpeedBook::new(RELAY_SPEED_MAX_AGE));
 
@@ -41,6 +51,7 @@ struct Page {
 #[derive(Debug)]
 struct Running {
     started: Instant,
+    window: Window,
     /// Held by each waiter. The task stops, and closes its probes, once the last one drops it.
     interest: Weak<watch::Sender<()>>,
     done: watch::Receiver<Option<Speeds>>,
@@ -60,11 +71,15 @@ pub(super) async fn speeds(
     list: &[RelayUrl],
     probe: Duration,
     not_before: Option<Instant>,
+    window: Window,
     ended: impl Future<Output = ()>,
 ) -> Option<Speeds> {
-    let measure =
-        move |urls: Vec<RelayUrl>, stop| async move { rung_speeds(&urls, probe, &stop).await };
-    SPEED_BOOK.speeds(list, not_before, ended, measure).await
+    let measure = move |urls: Vec<RelayUrl>, stop| async move {
+        rung_speeds(&urls, probe, window, &stop).await
+    };
+    SPEED_BOOK
+        .speeds(list, not_before, window, ended, measure)
+        .await
 }
 
 /// Drop every kept and running measurement of the process.
@@ -91,13 +106,14 @@ impl SpeedBook {
 
     /// The speeds of `list` from a measurement that started at `not_before` or later (`None`: from
     /// any kept one). A kept result or a running measurement serves; else `measure` starts one, in
-    /// a task of its own. It must end soon after the sender of its receiver is dropped. `None`
+    /// a task of its own. A [`Window::Short`] caller does not join a running full one. It must end soon after the sender of its receiver is dropped. `None`
     /// once `ended` resolves: the measurement goes on while another caller waits for it, and else
     /// it has ended when this returns.
     async fn speeds<Measure, Measuring>(
         &'static self,
         list: &[RelayUrl],
         not_before: Option<Instant>,
+        window: Window,
         ended: impl Future<Output = ()>,
         measure: Measure,
     ) -> Option<Speeds>
@@ -105,7 +121,7 @@ impl SpeedBook {
         Measure: FnOnce(Vec<RelayUrl>, watch::Receiver<()>) -> Measuring,
         Measuring: Future<Output = Speeds> + Send + 'static,
     {
-        let (interest, mut done) = match self.look_up(list, not_before, measure) {
+        let (interest, mut done) = match self.look_up(list, not_before, window, measure) {
             Lookup::Kept(speeds) => return Some(speeds),
             Lookup::Wait { interest, done } => (interest, done),
         };
@@ -125,6 +141,7 @@ impl SpeedBook {
         &'static self,
         list: &[RelayUrl],
         not_before: Option<Instant>,
+        window: Window,
         measure: Measure,
     ) -> Lookup
     where
@@ -141,6 +158,8 @@ impl SpeedBook {
         }
         if let Some(running) = &page.running
             && Some(running.started) >= not_before
+            // A caller that waits for a home does not wait out a full window: it starts its own.
+            && (window == Window::Full || running.window == Window::Short)
             && running.done.has_changed().is_ok()
             && let Some(interest) = running.interest.upgrade()
         {
@@ -155,6 +174,7 @@ impl SpeedBook {
         let started = Instant::now();
         page.running = Some(Running {
             started,
+            window,
             interest: Arc::downgrade(&interest),
             done: done.clone(),
         });
@@ -208,7 +228,7 @@ mod tests {
     use tokio::sync::{oneshot, watch};
     use tokio::time;
 
-    use super::{SpeedBook, Speeds};
+    use super::{SpeedBook, Speeds, Window};
     use crate::lookup::relay;
     use crate::lookup::relay::rung_speed::RungSpeed;
 
@@ -243,8 +263,14 @@ mod tests {
             starts.fetch_add(1, Ordering::SeqCst);
             future::ready(answer(millis))
         };
-        book.speeds(&list(), not_before, future::pending(), measure)
-            .await
+        book.speeds(
+            &list(),
+            not_before,
+            Window::Short,
+            future::pending(),
+            measure,
+        )
+        .await
     }
 
     /// A measurement that ends when `release` says so, or when it is stopped. A stopped one sets
@@ -273,12 +299,20 @@ mod tests {
         let of_measure = Arc::clone(&closed);
         let list = list();
         let (end, ended): (oneshot::Sender<()>, _) = oneshot::channel();
-        let first = book.speeds(&list, None, async { drop(ended.await) }, |_list, stop| {
-            held(released, stop, of_measure)
-        });
-        let second = book.speeds(&list, None, future::pending(), |_list, _stop| async {
-            panic!("a second measurement started")
-        });
+        let first = book.speeds(
+            &list,
+            None,
+            Window::Short,
+            async { drop(ended.await) },
+            |_list, stop| held(released, stop, of_measure),
+        );
+        let second = book.speeds(
+            &list,
+            None,
+            Window::Short,
+            future::pending(),
+            |_list, _stop| async { panic!("a second measurement started") },
+        );
         let ends = async {
             time::sleep(Duration::from_millis(50)).await;
             drop(end);
@@ -308,6 +342,7 @@ mod tests {
             .speeds(
                 &list(),
                 None,
+                Window::Short,
                 time::sleep(Duration::from_millis(50)),
                 |_list, stop| held(released, stop, of_measure),
             )
@@ -327,9 +362,13 @@ mod tests {
         let (_release, released) = oneshot::channel();
         let closed = Arc::new(AtomicBool::new(false)); // Shared with the measurement.
         let list = list();
-        let dropped = book.speeds(&list, None, future::pending(), |_list, stop| {
-            held(released, stop, closed)
-        });
+        let dropped = book.speeds(
+            &list,
+            None,
+            Window::Short,
+            future::pending(),
+            |_list, stop| held(released, stop, closed),
+        );
         assert!(
             time::timeout(Duration::from_millis(50), dropped)
                 .await
@@ -392,6 +431,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_short_measurement_does_not_wait_for_a_running_full_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+        let (_release, released) = oneshot::channel();
+        let closed = Arc::new(AtomicBool::new(false)); // Shared with the measurement.
+        let list = list();
+        let full = book.speeds(
+            &list,
+            None,
+            Window::Full,
+            future::pending(),
+            |_list, stop| held(released, stop, closed),
+        );
+        let starts = AtomicUsize::new(0);
+        let short = async {
+            time::sleep(Duration::from_millis(20)).await;
+            ask(book, None, Some(20), &starts).await
+        };
+        let got = tokio::select! {
+            got = short => got,
+            _ = full => panic!("the full measurement never ends"),
+            () = time::sleep(Duration::from_secs(5)) => panic!("it waited for the full one"),
+        };
+
+        assert_eq!(got, Some(answer(Some(20))), "its own result");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "its own measurement");
+    }
+
+    #[tokio::test]
     async fn the_page_of_an_old_result_goes() {
         let _guard = ::habilis_network_test_tracing::init();
         let book = book(Duration::from_millis(20));
@@ -399,9 +467,13 @@ mod tests {
         time::sleep(Duration::from_millis(50)).await;
         let other = vec!["https://b.example/".parse().expect("a relay URL")];
 
-        book.speeds(&other, None, future::pending(), |_list, _stop| {
-            future::ready(answer(None))
-        })
+        book.speeds(
+            &other,
+            None,
+            Window::Short,
+            future::pending(),
+            |_list, _stop| future::ready(answer(None)),
+        )
         .await;
 
         assert!(
