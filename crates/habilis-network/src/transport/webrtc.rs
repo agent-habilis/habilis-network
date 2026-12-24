@@ -1608,7 +1608,7 @@ mod tests {
             use crate::protocol::MeshId;
             use crate::protocol::identity::Identity;
 
-            let endpoint = Endpoint::builder(presets::Minimal)
+            let endpoint: Endpoint = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Custom(RelayMap::empty()))
                 .clear_ip_transports()
                 .bind()
