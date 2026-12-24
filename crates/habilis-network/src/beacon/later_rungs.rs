@@ -6,7 +6,9 @@
 //! own, one for each ask. The rungs below its own need no ask: a member on a later rung returns to a
 //! lower one by itself (`RELAY_RETURN_PROBE_INTERVAL`).
 
-use iroh::RelayUrl;
+use std::collections::HashSet;
+
+use iroh::{EndpointId, RelayUrl};
 
 use crate::util::clock::Instant;
 use crate::util::tuning::LATER_RUNG_ASK_INTERVAL;
@@ -19,6 +21,8 @@ pub(crate) struct LaterRungs {
     round: usize,
     asked: Option<RelayUrl>,
     ladder: Vec<RelayUrl>,
+    /// The holders whose last answer left a session to wait for, and not a probe.
+    pub(crate) session_wanted: HashSet<EndpointId>,
 }
 
 impl LaterRungs {

@@ -724,6 +724,17 @@ pub(super) async fn apply_later_rung_answer(
     // one says nothing about the holder. So the holder is first one of unknown transports, which is
     // probed over UDP. When that found no direct path, the holder can be a browser, so the next
     // answer hands over the relays, and the plan offers a session.
+    //
+    // A round of that session that fails leaves no verdict, so the holder still reads `Pending`, and
+    // the plan would wait for it for ever. A probe always reports, so only the `Pending` of a session
+    // with no round in flight is taken back.
+    let waited_for_session = state.later_rungs.session_wanted.remove(&holder);
+    if waited_for_session
+        && state.direct.get(&holder) == Some(&DirectState::Pending)
+        && !state.webrtc_admission.negotiating(holder)
+    {
+        state.direct.remove(&holder);
+    }
     let probed_in_vain = state.direct.get(&holder) == Some(&DirectState::RelayOnly);
     if probed_in_vain {
         state.direct.remove(&holder);
@@ -733,7 +744,15 @@ pub(super) async fn apply_later_rung_answer(
     } else {
         EndpointAddr::new(holder)
     };
-    if !probe::ensure_direct(state, context, holder, &known) {
+    let needs_lane = webrtc::lane_needs::needs_webrtc_lane(&known)
+        || webrtc::lane_needs::needs_webrtc_lane(&context.endpoint.addr());
+    let joins = probe::ensure_direct(state, context, holder, &known);
+    if state.direct.get(&holder) == Some(&DirectState::Pending)
+        && (needs_lane || state.webrtc_admission.negotiating(holder))
+    {
+        state.later_rungs.session_wanted.insert(holder);
+    }
+    if !joins {
         state.join_wanted.insert(holder);
         return;
     }
