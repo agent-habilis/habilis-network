@@ -21,8 +21,10 @@ use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::topology::TopologySnapshot;
 use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time;
 
 /// How long the mesh has to form on the first relay.
@@ -33,6 +35,10 @@ const MESH_DEADLINE: Duration = Duration::from_mins(3);
 
 /// The quiet moment before the nodes leave: the gossip of the join is done by then.
 const QUIET: Duration = Duration::from_secs(3);
+
+/// What the slow relay adds to each chunk, in each direction: more than any local relay takes to
+/// answer.
+const SLOW_RELAY_DELAY: Duration = Duration::from_millis(200);
 
 /// The access rule of a relay that can be full: then it refuses each new client, and the clients
 /// that it has stay.
@@ -74,6 +80,53 @@ async fn spawn_relay_that_fills() -> (RelayUrl, Server, Arc<AtomicBool>) {
     (url, server, full)
 }
 
+/// Copy `from` to `to`, each chunk [`SLOW_RELAY_DELAY`] after it came, in order.
+async fn copy_late(mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
+    let (queue, mut due) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some((at, chunk)) = due.recv().await {
+            time::sleep_until(at).await;
+            let chunk: Vec<u8> = chunk;
+            if to.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut buffer = [0_u8; 4096];
+    while let Ok(read @ 1..) = from.read(&mut buffer).await {
+        let Some(chunk) = buffer.get(..read) else {
+            return;
+        };
+        let at = time::Instant::now() + SLOW_RELAY_DELAY;
+        if queue.send((at, chunk.to_vec())).is_err() {
+            return;
+        }
+    }
+}
+
+/// A slow way to the relay at `relay`: a member that homes on its fastest relay takes another one.
+async fn slow_front(relay: &RelayUrl) -> RelayUrl {
+    let port = relay.port().expect("a local relay has a port");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a free loopback port");
+    let address = listener.local_addr().expect("the bound address");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .expect("the relay accepts");
+            let (client_read, client_write) = client.into_split();
+            let (server_read, server_write) = server.into_split();
+            tokio::spawn(copy_late(client_read, server_write));
+            tokio::spawn(copy_late(server_read, client_write));
+        }
+    });
+    format!("http://{address}/")
+        .parse()
+        .expect("a literal http URL parses")
+}
+
 /// What the relays of the mesh carry.
 #[derive(Debug, Clone, Copy)]
 enum Payload {
@@ -81,6 +134,8 @@ enum Payload {
     OnRelay,
     /// The relays are for lookup only: a link needs a direct path.
     DirectOnly,
+    /// The relays are for lookup only, and the members have UDP and no other path.
+    UdpOnly,
 }
 
 /// The relays after the first one, in order.
@@ -90,6 +145,9 @@ enum Later {
     Live,
     /// A relay that is down, and then one that takes every client.
     DownThenLive,
+    /// A slow relay, and then a fast one. The joiner claims the rendezvous on the slow one, the
+    /// first that answers. A member that homes on its fastest relay is on the fast one.
+    SlowThenLive,
 }
 
 /// What the member that holds the rendezvous does when its relay is full.
@@ -125,7 +183,10 @@ impl Member {
             .bind(Bind::Loopback)
             .nick(Some(nick.to_owned()))
             .lookup(vec![Lookup::Relay]);
-        let mut transports = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop];
+        let mut transports = vec![Transport::Udp];
+        if !matches!(payload, Payload::UdpOnly) {
+            transports.extend([Transport::WebRtc, Transport::Multihop]);
+        }
         if matches!(payload, Payload::OnRelay) {
             transports.push(Transport::Relay);
         }
@@ -211,10 +272,12 @@ async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload, h
     habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
     let (first, _first_server, full) = spawn_relay_that_fills().await;
     let (second, _second_server) = test_relay::spawn_plain().await.expect("local relay");
+    let (third, _third_server) = test_relay::spawn_plain().await.expect("local relay");
 
     let ladder = match later {
         Later::Live => vec![first, second],
         Later::DownThenLive => vec![first, url_of_a_relay_that_is_down().await, second],
+        Later::SlowThenLive => vec![first, slow_front(&second).await, third],
     };
     let creator = Member::create("creator", &ladder, payload).await;
     let mesh = creator.membership.node.mesh_id().to_string();
@@ -318,4 +381,19 @@ fn a_joiner_refused_by_a_full_relay_meshes_over_a_direct_path() {
 #[ignore = "timed; enable after 10 local runs, see PR body"]
 fn a_joiner_meshes_with_the_member_that_the_holder_left_on_a_full_relay() {
     run(Later::Live, Payload::OnRelay, Holder::Leaves);
+}
+
+/// **The holder finds a member whose own home is not the relay of its beacon.** The joiner holds the
+/// rendezvous on the slow relay, and homes on the fast one if it takes the fastest relay.
+#[test]
+#[ignore = "timed; enable after 10 local runs, see PR body"]
+fn a_joiner_whose_home_is_not_the_relay_of_its_beacon_meshes() {
+    run(Later::SlowThenLive, Payload::OnRelay, Holder::Stays);
+}
+
+/// **Two members with UDP and no other path merge on a mesh whose relays are for lookup only.**
+#[test]
+#[ignore = "timed; enable after 10 local runs, see PR body"]
+fn members_with_udp_only_mesh_over_a_direct_path() {
+    run(Later::Live, Payload::UdpOnly, Holder::Stays);
 }
