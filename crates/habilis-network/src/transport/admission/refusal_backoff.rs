@@ -25,6 +25,8 @@ use crate::util::clock::Instant;
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RefusalBackoff {
     by_peer: HashMap<EndpointId, EndedRounds>,
+    /// This node makes no offer from this table, so nothing reads how a round ended, and no entry is kept.
+    answers_only: bool,
 }
 
 /// What the ended rounds with one peer left: 2 facts, and each one ends for reasons of its own.
@@ -38,6 +40,14 @@ struct EndedRounds {
 }
 
 impl RefusalBackoff {
+    /// The table of a node that answers offers and makes none.
+    pub(crate) fn of_an_answerer() -> Self {
+        Self {
+            answers_only: true,
+            ..Self::default()
+        }
+    }
+
     /// What the last round with `peer` says at `now`. Every read goes through it, so that no read sees a word that a
     /// transition at the same time does not see.
     fn last(&self, peer: &EndpointId, now: Instant) -> Option<LastRound> {
@@ -45,10 +55,20 @@ impl RefusalBackoff {
         LastRound::next(said, RoundEvent::TimePassed, now)
     }
 
-    /// A round with `peer` ended at `now`, and `said` is what counts from now on. The one writer of the end.
-    fn end_round(&mut self, peer: EndpointId, said: Option<LastRound>, now: Instant) {
+    /// A round with `peer` ended at `now`, and `said` is what counts from now on. Gives what counts. The one writer
+    /// of the end.
+    fn end_round(
+        &mut self,
+        peer: EndpointId,
+        said: Option<LastRound>,
+        now: Instant,
+    ) -> Option<LastRound> {
+        if self.answers_only {
+            return None;
+        }
         let last_end = now;
         self.by_peer.insert(peer, EndedRounds { last_end, said });
+        said
     }
 
     /// A round with `peer` ended at `now` with no session, as `event` says.
@@ -59,8 +79,7 @@ impl RefusalBackoff {
         now: Instant,
     ) -> Option<LastRound> {
         let said = LastRound::next(self.last(&peer, now), event, now);
-        self.end_round(peer, said, now);
-        said
+        self.end_round(peer, said, now)
     }
 
     /// `event` happened to `peer`, and it is no end of a round.

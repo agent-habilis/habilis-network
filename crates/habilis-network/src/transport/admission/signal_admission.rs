@@ -63,6 +63,14 @@ impl SignalAdmission {
         table
     }
 
+    /// The table of the beacon of a public rendezvous: it answers offers and makes none.
+    #[must_use]
+    pub(crate) fn of_the_beacon() -> Self {
+        let table = Self::new(tuning::MAX_CONNECTIONS);
+        table.lock().refused = RefusalBackoff::of_an_answerer();
+        table
+    }
+
     /// Whether a table that refuses at its ceiling refuses `peer` now: it holds no unit, and the units
     /// and the rounds in flight fill the cap.
     fn refuses_at_cap(&self, inner: &Inner, peer: EndpointId) -> bool {
