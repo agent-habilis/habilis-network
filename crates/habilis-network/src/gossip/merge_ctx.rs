@@ -733,7 +733,7 @@ fn farewell_targets(state: &EventLoopState) -> Vec<iroh::EndpointId> {
 /// The body of our `PeerInfo`: our address, the proof that we own it, the x25519 key that a peer
 /// seals a directed body to (`seal`, Base58), the number of the frame in this session (`number`, from 1),
 /// and, while we hold the rendezvous, a flag that lets another holder in the same overlay order itself
-/// against us. The `seal` is required: a receiver refuses a body that has none.
+/// against us. The `seal` and the `number` are required: a receiver refuses a body that has not both.
 pub(crate) fn peer_info_json(
     address: &iroh::EndpointAddr,
     proof: String,

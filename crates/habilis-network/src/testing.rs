@@ -144,7 +144,7 @@ pub(crate) fn endpoint_key(seed: u8) -> SecretKey {
 }
 
 /// The JSON body of the `PeerInfo` that `signer` signs for its endpoint at `address`: with the proof of
-/// `endpoint_key` and a seal key. A receiver refuses a body that has not both.
+/// `endpoint_key`, a seal key and the number 1. A receiver refuses a body that has not all of them.
 pub(crate) fn peer_info_json(
     mesh: &MeshId,
     endpoint_key: &SecretKey,
@@ -157,11 +157,12 @@ pub(crate) fn peer_info_json(
     json
 }
 
-/// The JSON body of a `PeerInfo` for `address`, with a seal key and no proof.
+/// The JSON body of a `PeerInfo` for `address`, with a seal key, the number 1 and no proof.
 pub(crate) fn address_json_with_seal(address: &EndpointAddr) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     let seal = x25519_dalek::PublicKey::from([9u8; 32]);
     json["seal"] = serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+    json["number"] = serde_json::Value::from(1);
     json
 }
 

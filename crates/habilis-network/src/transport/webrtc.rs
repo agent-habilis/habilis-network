@@ -755,7 +755,7 @@ mod tests {
                 let tells = |node: &mut state::EventLoopState, port: u16| {
                     let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
                     let address = EndpointAddr::new(server.id()).with_ip_addr(at);
-                    let number = Some(u32::from(port));
+                    let number = u32::from(port);
                     node.note_card_address(testing::test_key("bob"), number, address.clone());
                     node.register_addresses(server.id());
                     address

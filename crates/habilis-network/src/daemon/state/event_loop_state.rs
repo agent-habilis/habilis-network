@@ -1934,7 +1934,7 @@ impl EventLoopState {
     pub(crate) fn note_card_address(
         &mut self,
         signer: AuthorKey,
-        number: Option<u32>,
+        number: u32,
         address: EndpointAddr,
     ) {
         let endpoint = address.id;
@@ -1952,7 +1952,7 @@ impl EventLoopState {
         &self,
         signer: AuthorKey,
         endpoint: EndpointId,
-        number: Option<u32>,
+        number: u32,
     ) -> bool {
         let cards = self.card_addresses.get(&endpoint);
         cards.is_some_and(|cards| cards.is_late(signer, number))

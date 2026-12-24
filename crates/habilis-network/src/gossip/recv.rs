@@ -1839,13 +1839,13 @@ fn retain_refused_peer_info_address(message: &Verified, state: &mut EventLoopSta
     let Ok(parsed) = decoded else {
         return;
     };
-    let Some(peer_addr) = proven_address(message, &parsed, state, mesh) else {
+    let Some((number, peer_addr)) = proven_address(message, &parsed, state, mesh) else {
         return;
     };
     let signer = message.key();
     if !state.key_said_goodbye(signer) {
         state.retain_refused_endpoint(signer, peer_addr.clone());
-        state.note_card_address(signer, peer_info_number(&parsed), peer_addr);
+        state.note_card_address(signer, number, peer_addr);
     }
 }
 
@@ -1883,18 +1883,27 @@ async fn restore_lost_proof(
     }
 }
 
-/// The address in the body of the `PeerInfo` `message`. An address counts as the word of an endpoint only with
-/// a proof of the key of that endpoint. A frame with no valid proof gives no address and binds nothing, and so
-/// does a frame that its session sent before the last one that came. A `PeerInfo` arrives many times, so a pair
-/// that the roster trusts is not checked again. A pair that only the table holds is checked, so the trust
-/// follows the roster.
+/// The number and the address in the body of the `PeerInfo` `message`. An address counts as the word of an
+/// endpoint only with a proof of the key of that endpoint. A frame with no number or with no valid proof gives
+/// no address and binds nothing, and so does a frame that its session sent before the last one that came. A
+/// `PeerInfo` arrives many times, so a pair that the roster trusts is not checked again. A pair that only the
+/// table holds is checked, so the trust follows the roster.
 fn proven_address(
     message: &Verified,
     body: &serde_json::Value,
     state: &EventLoopState,
     mesh: &MeshId,
-) -> Option<iroh::EndpointAddr> {
+) -> Option<(u32, iroh::EndpointAddr)> {
     let (endpoint, address) = peer_addr_error::endpoint_addr_from_json(body).ok()?;
+    let Some(number) = peer_info_number(body) else {
+        tracing::debug!(
+            target: "habilis_network::gossip",
+            author = %message.author,
+            endpoint = %endpoint.fmt_short(),
+            "a PeerInfo with no number is dropped"
+        );
+        return None;
+    };
     let signer = message.key();
     let verifies = |proof: &str| proven_endpoints::verifies(endpoint, mesh, &signer, proof);
     if state.proven_endpoints.trusted(&signer) != Some(endpoint)
@@ -1908,7 +1917,6 @@ fn proven_address(
         );
         return None;
     }
-    let number = peer_info_number(body);
     if state.peer_info_is_late(signer, endpoint, number) {
         tracing::debug!(
             target: "habilis_network::gossip",
@@ -1919,7 +1927,7 @@ fn proven_address(
         );
         return None;
     }
-    Some(card_addresses::joined(endpoint, [&address]))
+    Some((number, card_addresses::joined(endpoint, [&address])))
 }
 
 async fn handle_peer_info(
@@ -1932,7 +1940,7 @@ async fn handle_peer_info(
     let Ok(parsed) = decoded else {
         return;
     };
-    let Some(peer_addr) = proven_address(message, &parsed, state, context.mesh) else {
+    let Some((number, peer_addr)) = proven_address(message, &parsed, state, context.mesh) else {
         return;
     };
     let peer_id = peer_addr.id;
@@ -1972,7 +1980,7 @@ async fn handle_peer_info(
     }
     // It does not depend on the dial hint: a rival key binds none, but its address is still a path
     // to its node.
-    state.note_card_address(signer, peer_info_number(&parsed), peer_addr.clone());
+    state.note_card_address(signer, number, peer_addr.clone());
     let changed = !state.address_is_registered(peer_id);
     // A holder of the rendezvous says so in its `PeerInfo`; only the session that holds its
     // endpoint in the table is believed.
@@ -6261,29 +6269,25 @@ mod first_contact_tests {
         });
     }
 
-    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 18.0 is not released,
-    /// so the seal key is part of the body. The literal below is the body before the seal key: an
-    /// address and a proof. The frame is signed and its address is good, and the receiver still
-    /// refuses it: no endpoint, no proof, no key.
+    /// **A `PeerInfo` with no seal key binds nothing.** The body below has all the rest: an
+    /// address, a good proof and a number. The receiver still refuses it: no endpoint, no proof, no key.
     #[test]
     fn a_peer_info_with_no_seal_key_binds_nothing() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use crate::protocol::messages::MessageBody;
-            use crate::protocol::{AuthorKey, identity, peer_addr_error};
+            use crate::protocol::{AuthorKey, identity};
 
             let node = Node::spawn().await;
             let context = node.context();
             let bob = Identity::generate();
             let bob_key = AuthorKey::decode_hex(&identity::encode_pubkey(&bob.public()))
                 .expect("a 32-byte key");
-            let mut old =
-                peer_addr_error::endpoint_addr_to_json(&iroh::EndpointAddr::new(endpoint_id(63)));
-            old["proof"] = serde_json::Value::String("proof".to_owned());
-            assert!(
-                old.get("seal").is_none(),
-                "the premise: the body has no seal"
-            );
-            let body = MessageBody::try_new(&old.to_string()).expect("an address body");
+            let address = iroh::EndpointAddr::new(endpoint_id(63));
+            let mut json = peer_info_json(&node.mesh, &endpoint_key(63), &address, &bob);
+            let keys = json.as_object_mut().expect("the body is an object");
+            let seal = keys.remove("seal");
+            assert!(seal.is_some(), "the premise: only the seal key is gone");
+            let body = MessageBody::try_new(&json.to_string()).expect("an address body");
             let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
 
             let mut state = fresh_state();
@@ -6305,6 +6309,71 @@ mod first_contact_tests {
                 state.known_endpoints.is_empty() && state.peer_endpoints.is_empty(),
                 "a body with no seal bound an endpoint"
             );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// **A `PeerInfo` with no number binds nothing**, as one with no seal key: nothing says where it stands
+    /// among the frames of its session. A session that the roster gate refused gets no address from it either.
+    #[test]
+    fn a_peer_info_with_no_number_binds_nothing() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::messages::MessageBody;
+
+            let node = Node::spawn().await;
+            let context = node.context();
+            let bob = Identity::generate();
+            let address = iroh::EndpointAddr::new(endpoint_id(63)).with_ip_addr(local(4001));
+            let above_u32 = u64::from(u32::MAX) + 1;
+            // The first body has no `number` key, as an earlier release sends it.
+            let numbers = [
+                None,
+                Some(serde_json::Value::Null),
+                Some(serde_json::json!("1")),
+                Some(serde_json::json!(-1)),
+                Some(serde_json::json!(above_u32)),
+            ];
+            for number in numbers {
+                let mut json = peer_info_json(&node.mesh, &endpoint_key(63), &address, &bob);
+                let keys = json.as_object_mut().expect("the body is an object");
+                let sent = keys.remove("number");
+                assert!(sent.is_some(), "the premise: the body had a number");
+                if let Some(number) = &number {
+                    keys.insert("number".to_owned(), number.clone());
+                }
+                let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+                let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
+
+                let mut refusing = fresh_state();
+                super::retain_refused_peer_info_address(&info, &mut refusing, &node.mesh);
+                let retained = [
+                    refusing.refused_endpoints.len(),
+                    refusing.card_addresses.len(),
+                ];
+                assert_eq!(
+                    retained, [0; 2],
+                    "[retained, addresses] after a refused PeerInfo with the number {number:?}"
+                );
+
+                let mut state = fresh_state();
+                state.peers.insert(bob.author_key());
+                state.names.insert(bob.author_key(), nick("bob"));
+                super::handle_peer_info(&info, &mut state, &context).await;
+                let kept = [
+                    state.card_addresses.len(),
+                    state.peer_endpoints.len(),
+                    state.known_endpoints.len(),
+                ];
+                assert_eq!(
+                    kept, [0; 3],
+                    "[addresses, hints, known] after a PeerInfo with the number {number:?}"
+                );
+                assert_eq!(
+                    state.seal_key_of(&bob.author_key()),
+                    None,
+                    "a PeerInfo with the number {number:?} kept a seal key"
+                );
+            }
             node.endpoint.close().await;
         });
     }
@@ -7068,7 +7137,7 @@ mod first_contact_tests {
             state.peers.insert(bob.author_key());
 
             for (number, port) in (1..).zip(4001..=4040) {
-                let info = numbered_peer_info(&node, (&key, &bob), Some(number), port);
+                let info = numbered_peer_info(&node, (&key, &bob), number, port);
                 super::handle_peer_info(&info, &mut state, &context).await;
 
                 assert_eq!(
@@ -7118,23 +7187,20 @@ mod first_contact_tests {
     fn numbered_peer_info(
         node: &Node,
         (key, by): (&iroh::SecretKey, &Identity),
-        number: Option<u32>,
+        number: u32,
         port: u16,
     ) -> Verified {
         use crate::protocol::messages::MessageBody;
 
         let address = iroh::EndpointAddr::new(key.public()).with_ip_addr(local(port));
         let mut json = peer_info_json(&node.mesh, key, &address, by);
-        if let Some(number) = number {
-            json["number"] = serde_json::Value::from(number);
-        }
+        json["number"] = serde_json::Value::from(number);
         let body = MessageBody::try_new(&json.to_string()).expect("an address body");
         Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(by)
     }
 
     /// A session counts its `PeerInfo` frames. The mesh can bring them in another order, or bring one again,
-    /// and the address of the last one that the session sent stays. A frame with no number has no place in
-    /// that order, so its address goes beside the one that is kept.
+    /// and the address of the last one that the session sent stays.
     #[test]
     fn a_late_peer_info_does_not_bring_back_an_address_that_the_session_left() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -7145,26 +7211,23 @@ mod first_contact_tests {
             state.names.insert(bob.author_key(), nick("bob"));
             state.peers.insert(bob.author_key());
 
-            // The number of a frame, the port that it names, and the ports of the dials after it.
-            let rows: [(Option<u32>, u16, &[u16]); 8] = [
-                (Some(1), 4001, &[4001]),
-                (Some(3), 4003, &[4003]),
-                (Some(2), 4002, &[4003]),
-                (Some(3), 4003, &[4003]),
-                (Some(1), 4001, &[4003]),
-                (Some(4), 4004, &[4004]),
-                (None, 4005, &[4004, 4005]),
-                (None, 4004, &[4004, 4005]),
+            // The number of a frame, the port that it names, and the port of the dials after it.
+            let rows = [
+                (1, 4001, 4001),
+                (3, 4003, 4003),
+                (2, 4002, 4003),
+                (3, 4003, 4003),
+                (1, 4001, 4003),
+                (4, 4004, 4004),
             ];
             for (index, (number, port, dialed)) in (0..).zip(rows) {
                 let info = numbered_peer_info(&node, (&key, &bob), number, port);
                 super::handle_peer_info(&info, &mut state, &context).await;
 
-                let dialed: Vec<net::SocketAddr> = dialed.iter().copied().map(local).collect();
                 assert_eq!(
                     dialed_ips(&state, key.public()),
-                    [dialed.clone(), dialed],
-                    "[the book, the pool] after row {index}, the PeerInfo {number:?} that names port {port}"
+                    [vec![local(dialed)], vec![local(dialed)]],
+                    "[the book, the pool] after row {index}, the PeerInfo {number} that names port {port}"
                 );
             }
             node.endpoint.close().await;
@@ -7180,7 +7243,7 @@ mod first_contact_tests {
             let mut state = fresh_state();
             let (key, bob) = (iroh::SecretKey::generate(), Identity::generate());
             for (number, port) in [(2, 4002), (1, 4001)] {
-                let info = numbered_peer_info(&node, (&key, &bob), Some(number), port);
+                let info = numbered_peer_info(&node, (&key, &bob), number, port);
                 super::retain_refused_peer_info_address(&info, &mut state, &node.mesh);
             }
 

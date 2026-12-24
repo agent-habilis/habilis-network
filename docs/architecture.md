@@ -216,7 +216,7 @@ The proof is required: a node takes no address and no binding from a `PeerInfo` 
 So a session gives an address for its own endpoint only.
 A session counts its `PeerInfo` frames from 1, and the body carries the count as `number`.
 The mesh can bring the frames in another order, so a node drops a `PeerInfo` with a lower number than the last one of that session.
-A `PeerInfo` with no number has no place in that order, so its address goes beside the last one of its session.
+The number is required: a node takes no address and no binding from a `PeerInfo` with no number.
 A node keeps the last address of the session that holds the endpoint, and the last address of 1 other session of it.
 A new address of a session replaces its last one, in the address book and in the pool.
 The number of addresses of each kind of an endpoint has a max.

@@ -23,7 +23,7 @@ const fn max_of_kind(address: &TransportAddr) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Card {
     signer: AuthorKey,
-    number: Option<u32>,
+    number: u32,
     address: EndpointAddr,
 }
 
@@ -43,32 +43,24 @@ pub(crate) struct CardAddresses {
 
 impl CardAddresses {
     /// Whether the session `signer` sent the `PeerInfo` with this `number` before the one that is kept. The
-    /// same frame again is not late, and neither is a frame with no number.
-    pub(crate) fn is_late(&self, signer: AuthorKey, number: Option<u32>) -> bool {
+    /// same frame again is not late.
+    pub(crate) fn is_late(&self, signer: AuthorKey, number: u32) -> bool {
         let mut kept = self.holder.iter().chain(&self.other);
-        let kept = kept.find(|card| card.signer == signer);
-        let kept = kept.and_then(|card| card.number);
-        kept.zip(number).is_some_and(|(last, next)| next < last)
+        kept.any(|card| card.signer == signer && number < card.number)
     }
 
     /// Keep the `address` of the session `signer`, from its `PeerInfo` with this `number`, in place of its
-    /// last one. A frame with no number does not say that it is the last one, so its address goes beside the
-    /// one that is kept. `holds` says whether the session holds the endpoint.
+    /// last one. `holds` says whether the session holds the endpoint.
     pub(crate) fn note(
         &mut self,
         signer: AuthorKey,
         holds: bool,
-        number: Option<u32>,
+        number: u32,
         address: EndpointAddr,
     ) {
-        let of_signer = |card: &mut Card| card.signer == signer;
-        let kept = self.holder.take_if(of_signer);
-        let kept = kept.or_else(|| self.other.take_if(of_signer));
-        // A node of a release up to 0.9.5 sends no number. This match goes with the next message version.
-        let address = match kept {
-            Some(last) if number.is_none() => joined(address.id, [&address, &last.address]),
-            Some(_) | None => address,
-        };
+        for slot in [&mut self.holder, &mut self.other] {
+            slot.take_if(|card| card.signer == signer);
+        }
         let slot = if holds {
             &mut self.holder
         } else {
@@ -155,7 +147,7 @@ mod tests {
         ];
         for (index, row) in (0..).zip(rows) {
             let (signer, holds, number, kept) = row;
-            cards.note(signer, holds, Some(1), address(number));
+            cards.note(signer, holds, 1, address(number));
             let kept: Vec<EndpointAddr> = kept.iter().copied().map(address).collect();
             assert!(
                 cards.in_order().eq(&kept),
@@ -164,83 +156,28 @@ mod tests {
         }
     }
 
-    /// A frame is late against the last one of its own session only. A frame with no number is never late,
-    /// and nothing is late after it.
+    /// A frame is late against the last one of its own session only.
     #[test]
     fn a_frame_is_late_when_its_session_sent_a_later_one() {
         let _guard = ::habilis_network_test_tracing::init();
         let (holder, other, stranger) = (test_key("holder"), test_key("other"), test_key("new"));
         let mut cards = CardAddresses::default();
-        cards.note(holder, true, Some(3), address(1));
-        cards.note(other, false, Some(7), address(2));
+        cards.note(holder, true, 3, address(1));
+        cards.note(other, false, 7, address(2));
         let rows = [
-            (holder, Some(2), true),
-            (holder, Some(3), false),
-            (holder, Some(4), false),
-            (holder, None, false),
-            (other, Some(6), true),
-            (other, Some(7), false),
-            (stranger, Some(1), false),
+            (holder, 2, true),
+            (holder, 3, false),
+            (holder, 4, false),
+            (other, 6, true),
+            (other, 7, false),
+            (stranger, 1, false),
         ];
         for (signer, number, late) in rows {
             assert_eq!(
                 cards.is_late(signer, number),
                 late,
-                "number {number:?} of {signer:?} against {cards:?}"
+                "number {number} of {signer:?} against {cards:?}"
             );
-        }
-
-        cards.note(holder, true, None, address(1));
-
-        assert!(
-            !cards.is_late(holder, Some(1)),
-            "a frame is late against a frame with no number: {cards:?}"
-        );
-    }
-
-    /// The order of 2 frames with no number is not known, so the addresses of both are kept. A frame with a
-    /// number takes their place.
-    #[test]
-    fn a_frame_with_no_number_does_not_replace_the_address_of_its_session() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let (session, other) = (test_key("session"), test_key("other"));
-        let mut cards = CardAddresses::default();
-        cards.note(other, false, None, address(9));
-        let rows: [(Option<u32>, u16, &[u16]); 4] = [
-            (None, 1, &[1]),
-            (None, 2, &[1, 2]),
-            (Some(1), 3, &[3]),
-            (None, 4, &[3, 4]),
-        ];
-        for (number, told, kept) in rows {
-            cards.note(session, true, number, address(told));
-            let kept: Vec<EndpointAddr> = kept.iter().copied().map(address).collect();
-            let kept = joined(endpoint_id(1), &kept);
-            assert!(
-                cards.in_order().eq([&kept, &address(9)]),
-                "{cards:?} does not hold {kept:?} for the session after the frame {number:?}"
-            );
-        }
-    }
-
-    /// At the max of a kind the newest address goes in, and an older one stays out.
-    #[test]
-    fn the_newest_address_is_kept_among_frames_with_no_number() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let mut cards = CardAddresses::default();
-        for told in 1..=40 {
-            cards.note(test_key("session"), true, None, address(told));
-
-            let entry = joined(endpoint_id(1), cards.in_order());
-            assert!(
-                address(told).addrs.is_subset(&entry.addrs),
-                "the address of frame {told} is not in {entry:?}"
-            );
-            let ips = entry.ip_addrs().count();
-            let relays = entry.relay_urls().count();
-            let frames = usize::from(told);
-            let max = [frames.min(32), frames.min(8)];
-            assert_eq!([ips, relays], max, "[IP, relay] after frame {told}");
         }
     }
 

@@ -1267,7 +1267,7 @@ mod tests {
             let mut state = fresh_state_with_book(book.clone());
             state.note_peer_endpoint(nick("bob"), of_each_kind(1000..1100));
             if card {
-                state.note_card_address(test_key("bob"), None, of_each_kind(2000..2100));
+                state.note_card_address(test_key("bob"), 1, of_each_kind(2000..2100));
             }
             let on_lan = of_each_kind(3000..3100);
             assert!(
@@ -1309,7 +1309,7 @@ mod tests {
 
         for (signer, port) in [(old, 4001), (new, 4002), (old, 4001)] {
             let address = iroh::EndpointAddr::new(bob).with_ip_addr(at(port));
-            state.note_card_address(signer, None, address);
+            state.note_card_address(signer, 1, address);
         }
         state.register_addresses(bob);
 
@@ -1358,7 +1358,7 @@ mod tests {
             iroh::EndpointAddr::new(endpoint).with_ip_addr(at)
         };
         for endpoint in [rendezvous, member] {
-            state.note_card_address(test_key("bob"), Some(1), told(endpoint));
+            state.note_card_address(test_key("bob"), 1, told(endpoint));
         }
 
         assert_eq!(
