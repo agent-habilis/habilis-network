@@ -42,9 +42,18 @@ pub(super) struct SpeedBook {
 /// What the book holds for one list.
 #[derive(Debug, Default)]
 struct Page {
-    /// The last measurement in which a relay answered, and when it started.
-    kept: Option<(Instant, Speeds)>,
+    /// The last measurement in which a relay answered.
+    kept: Option<Kept>,
     running: Option<Running>,
+}
+
+/// A measurement that the book keeps.
+#[derive(Debug)]
+struct Kept {
+    started: Instant,
+    /// A short one has no time for a slow relay, so it does not serve a full caller.
+    window: Window,
+    speeds: Speeds,
 }
 
 /// A measurement in a task of its own, so that no waiter ends it for the others.
@@ -111,7 +120,8 @@ impl SpeedBook {
 
     /// The speeds of `list` from a measurement that started at `not_before` or later (`None`: from
     /// any kept one). A kept result or a running measurement serves; else `measure` starts one, in
-    /// a task of its own. A [`Window::Short`] caller does not join a running full one. It must end soon after the sender of its receiver is dropped. `None`
+    /// a task of its own. A [`Window::Full`] caller is served by full
+    /// measurements only, and a [`Window::Short`] caller does not join a running full one. It must end soon after the sender of its receiver is dropped. `None`
     /// once `ended` resolves: the measurement goes on while another caller waits for it, and else
     /// it has ended when this returns.
     async fn speeds<Measure, Measuring>(
@@ -156,15 +166,19 @@ impl SpeedBook {
         let mut lists = self.lists.lock();
         lists.retain(|_, page| page.is_of_use(self.max_age));
         let page = lists.entry(list.to_vec()).or_default();
-        if let Some((started, speeds)) = &page.kept
-            && Some(*started) >= not_before
+        // A full caller asks for the time of each relay, which only a full measurement has.
+        let enough = |made: Window| window == Window::Short || made == Window::Full;
+        if let Some(kept) = &page.kept
+            && Some(kept.started) >= not_before
+            && enough(kept.window)
         {
-            return Lookup::Kept(speeds.clone());
+            return Lookup::Kept(kept.speeds.clone());
         }
         if let Some(running) = &page.running
             && Some(running.started) >= not_before
-            // A caller that waits for a home does not wait out a full window: it starts its own.
-            && (window == Window::Full || running.window == Window::Short)
+            // A caller that waits for a home does not wait out a full window, and a full caller
+            // has no use for a short one: each starts its own.
+            && running.window == window
             && running.done.has_changed().is_ok()
             && let Some(interest) = running.interest.upgrade()
         {
@@ -190,7 +204,7 @@ impl SpeedBook {
             // A stopped measurement is cut short, and one with no answer says nothing of the
             // relays: neither is kept.
             if !is_stopped(&stop) && speeds.iter().any(|speed| speed.took.is_some()) {
-                self.keep(list, started, speeds.clone());
+                self.keep(list, started, window, speeds.clone());
             }
             result.send_replace(Some(speeds));
         }));
@@ -198,11 +212,15 @@ impl SpeedBook {
     }
 
     /// Keep `speeds`, unless a measurement that started later is kept.
-    fn keep(&self, list: Vec<RelayUrl>, started: Instant, speeds: Speeds) {
+    fn keep(&self, list: Vec<RelayUrl>, started: Instant, window: Window, speeds: Speeds) {
         let mut lists = self.lists.lock();
         let page = lists.entry(list).or_default();
-        if page.kept.as_ref().is_none_or(|(kept, _)| *kept < started) {
-            page.kept = Some((started, speeds));
+        if page.kept.as_ref().is_none_or(|kept| kept.started < started) {
+            page.kept = Some(Kept {
+                started,
+                window,
+                speeds,
+            });
         }
     }
 }
@@ -216,7 +234,7 @@ impl Page {
         let fresh = self
             .kept
             .as_ref()
-            .is_some_and(|(started, _)| started.elapsed() <= max_age);
+            .is_some_and(|kept| kept.started.elapsed() <= max_age);
         runs || fresh
     }
 }
@@ -414,8 +432,8 @@ mod tests {
         let book = book(Duration::from_hours(1));
         let older = Instant::now();
         time::sleep(Duration::from_millis(5)).await;
-        book.keep(list(), Instant::now(), answer(Some(10)));
-        book.keep(list(), older, answer(Some(20)));
+        book.keep(list(), Instant::now(), Window::Short, answer(Some(10)));
+        book.keep(list(), older, Window::Short, answer(Some(20)));
         let starts = AtomicUsize::new(0);
 
         let got = ask(book, None, Some(30), &starts).await;
@@ -564,10 +582,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_kept_short_result_serves_a_short_caller_only() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+        let starts = AtomicUsize::new(0);
+        ask(book, None, Some(10), &starts).await;
+
+        let short = ask(book, None, Some(20), &starts).await;
+        let full = book
+            .speeds(
+                &list(),
+                None,
+                Window::Full,
+                future::pending(),
+                |_list, _stop| future::ready(answer(Some(30))),
+            )
+            .await;
+        let after = ask(book, None, Some(40), &starts).await;
+
+        assert_eq!(short, Some(answer(Some(10))), "a short caller takes it");
+        assert_eq!(full, Some(answer(Some(30))), "a full caller measures");
+        assert_eq!(
+            after,
+            Some(answer(Some(30))),
+            "a short one takes a full one"
+        );
+    }
+
+    #[tokio::test]
     async fn the_page_of_an_old_result_goes() {
         let _guard = ::habilis_network_test_tracing::init();
         let book = book(Duration::from_millis(20));
-        book.keep(list(), Instant::now(), answer(Some(10)));
+        book.keep(list(), Instant::now(), Window::Short, answer(Some(10)));
         time::sleep(Duration::from_millis(50)).await;
         let other = vec!["https://b.example/".parse().expect("a relay URL")];
 

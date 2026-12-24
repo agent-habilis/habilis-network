@@ -278,7 +278,10 @@ The list has two uses, and they pick a rung in different ways:
 After the bind, a member times a relay connection to every rung at once.
 One process measures a list once: the member, the blob endpoint and the endpoint of each blob fetch share the result for 5 minutes (`RELAY_SPEED_MAX_AGE`), and they wait for a measurement that is running.
 A result in which no relay answered is not kept.
-It waits 1 s after the first answer (`RELAY_SPEED_GRACE`), and no longer.
+The first measurement and the one after a failure stop 1 s after the first answer (`RELAY_SPEED_GRACE`), so that the move does not wait.
+The periodic one waits for each relay up to the whole probe, so a slow home has a time and is left for a clearly faster relay.
+A periodic measurement is served by another full one only, kept or running: a short one has no time for a slow relay.
+The other two take either kept result, and they do not wait for a running full one.
 Then it orders its own list: the direct rungs that answered, the tunnel rungs that answered, and the rest, with the fastest first in each group.
 A tunnel rung comes later because it answers no QAD.
 The member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
@@ -305,8 +308,6 @@ A member has no return rounds and does not walk the list.
 This has 2 limits.
 The age of a result is read from a clock that stops while a macOS machine sleeps, so a result can count as fresh for up to 5 minutes of awake time after a sleep.
 A member that no relay accepts has no relay, so it has mDNS and the DHT only.
-The first measurement and the one after a failure stop 1 s after the first answer (`RELAY_SPEED_GRACE`), so that the move does not wait.
-The periodic one waits for each relay up to the whole probe, so a slow home has a time and is left for a clearly faster relay.
 A failure of the home does not wait for a running periodic measurement: the next one starts beside it.
 A measurement that is not done after 3 probe windows (`RELAY_MEASUREMENT_WINDOWS`) ends with no speeds, so that a probe that hangs does not keep the member on a failed home.
 
