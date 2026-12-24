@@ -384,6 +384,7 @@ fn a_superseded_run_keeps_a_state_file_that_names_the_newer_run() {
         assert_eq!(document["peer_count"], 0, "it is no member of the mesh");
         let left = left.expect("the end of the replaced run removed its state file");
         assert_eq!(left["superseded_by"], newer, "after its end");
+        assert_eq!(left["ready"], false, "no daemon serves it after its end");
         assert_eq!(
             kept,
             [true, true],

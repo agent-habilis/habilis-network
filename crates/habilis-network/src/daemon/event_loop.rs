@@ -1379,6 +1379,14 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // A superseded run and a run that ends by an error come here with no `shutdown()` before them.
         #[cfg(feature = "host")]
         self.state.keep_fresh.say_ends();
+        // A replaced run keeps its state file, and no reader may take it for a daemon that serves. Before the
+        // exit below, which skips every destructor.
+        #[cfg(feature = "host")]
+        if self.state.superseded_by().is_some()
+            && let Some(state_file) = self.state.state_file.as_ref()
+        {
+            state_file.write(0, false);
+        }
         self.leave_network().await;
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
