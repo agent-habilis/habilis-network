@@ -71,9 +71,9 @@ use crate::lookup::HomePolicy;
 use crate::protocol::meshes::RelayChoice;
 use crate::util::jitter::Spread;
 use crate::util::tuning::{
-    self, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_MEASUREMENT_WINDOWS, RELAY_REPROBE_BACKOFF_MAX,
-    RELAY_REPROBE_BACKOFF_MIN, RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER, RELAY_SPEED_GRACE,
-    RELAY_SPEED_MAX_AGE,
+    self, RELAY_FIRST_HOME_WAIT, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_MEASUREMENT_WINDOWS,
+    RELAY_REPROBE_BACKOFF_MAX, RELAY_REPROBE_BACKOFF_MIN, RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER,
+    RELAY_SPEED_GRACE, RELAY_SPEED_MAX_AGE,
 };
 use n0_future::time::Instant;
 use n0_future::{task as n0future_task, time as n0future_time};
@@ -307,11 +307,9 @@ impl Homing {
         times: HomingTimes,
     ) -> n0future_task::JoinHandle<()> {
         n0future_task::spawn(async move {
-            let Some(rung) = choose_home(&endpoint, &self.list, times).await else {
+            let Some(rung) = first_connected_home(&endpoint, &self.list, times).await else {
                 return;
             };
-            let config = Arc::new(rung_config(&rung)); // The relay actor of iroh shares it.
-            endpoint.insert_relay(rung.clone(), config).await;
             follow_peer(&endpoint, &self.list, rung, policy, times).await;
         })
     }
@@ -328,17 +326,45 @@ fn first_home(speeds: Option<&[RungSpeed<RelayUrl>]>, first: &RelayUrl) -> Relay
     order.into_iter().next().unwrap_or_else(|| first.clone())
 }
 
-/// The first home of an endpoint: the fastest rung of `list` that accepted a relay connection, by
-/// [`by_speed`] from the first one, or the first one when none did. A kept result of the process
-/// serves at once. `None` once the endpoint closes.
-async fn choose_home(
+/// Put the first home in the relay map of `endpoint`, and return it. A choice that does not
+/// connect within [`RELAY_FIRST_HOME_WAIT`] proves its measurement wrong, as a kept one can be
+/// minutes old: the result serves nobody else, and the endpoint takes the choice of a new one.
+/// `None` once the endpoint closes.
+async fn first_connected_home(
     endpoint: &Endpoint,
     list: &[RelayUrl],
     times: HomingTimes,
 ) -> Option<RelayUrl> {
+    let kept_since = Instant::now().checked_sub(times.remeasure);
+    let rung = choose_home(endpoint, list, kept_since, times.probe).await?;
+    let config = Arc::new(rung_config(&rung)); // The relay actor of iroh shares it.
+    let tried = Instant::now();
+    endpoint.insert_relay(rung.clone(), config).await;
+    let mut status = endpoint.home_relay_status();
+    let soon = times.probe.min(RELAY_FIRST_HOME_WAIT);
+    if connected_within(endpoint, &mut status, &rung, soon, None).await? {
+        return Some(rung);
+    }
+    speed_book::distrust(list, tried);
+    // A measurement that another endpoint started since then serves as well.
+    let next = choose_home(endpoint, list, Some(tried), times.probe).await?;
+    if next != rung {
+        move_peer(endpoint, &rung, &next, "first").await;
+    }
+    Some(next)
+}
+
+/// The fastest rung of `list` that accepted a relay connection, by [`by_speed`] from the first
+/// one, or the first one when none did. A result of the process that started at `not_before` or
+/// later serves at once. `None` once the endpoint closes.
+async fn choose_home(
+    endpoint: &Endpoint,
+    list: &[RelayUrl],
+    not_before: Option<Instant>,
+    probe: Duration,
+) -> Option<RelayUrl> {
     let first = list.first()?;
-    let not_before = Instant::now().checked_sub(times.remeasure);
-    let speeds = measurement(list, times.probe, not_before, Window::Short, endpoint).await;
+    let speeds = measurement(list, probe, not_before, Window::Short, endpoint).await;
     if endpoint.is_closed() {
         return None;
     }
@@ -2954,15 +2980,20 @@ mod tests {
     /// The blob server, whose ticket hands out the address of its endpoint.
     #[cfg(feature = "blob")]
     mod blob_tickets {
+        use std::sync::atomic::Ordering;
         use std::time::Duration as std_Duration;
         use std::{env, fs};
 
         use iroh::RelayUrl;
+        use n0_future::time::Instant;
         use tokio::time;
 
-        use super::{allow_refused_rung_warnings, lookups_on, refused_rung, spawn_slow_relay};
+        use super::{
+            allow_refused_rung_warnings, home_of, lookups_on, refused_rung, spawn_filling_relay,
+            spawn_slow_relay,
+        };
         use crate::blob::{BlobServer, ContentId};
-        use crate::lookup::test_relay;
+        use crate::lookup::{build_peer_endpoint, test_relay};
         use crate::transport::PayloadPath;
 
         /// The relays of a blob ticket that a server mints right after its bind, and of one that it
@@ -3025,6 +3056,51 @@ mod tests {
                 assert_eq!(cold, cold_later, "cold, right after the bind");
                 assert_eq!(warm_later, vec![fast], "warm, after the measurement");
                 assert_eq!(warm, warm_later, "warm, right after the bind");
+            });
+        }
+
+        /// **A kept result whose relay is full by now does not keep a ticket without a relay.**
+        /// The result serves the next endpoint at once, and that relay refuses it.
+        #[test]
+        fn a_blob_ticket_names_a_relay_that_accepts_when_the_kept_one_is_full() {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                allow_refused_rung_warnings();
+                ::habilis_network_test_tracing::allow_warn(
+                    "iroh_relay::server::http_server",
+                    "error accepting upgraded connection",
+                );
+                let (behind, _near_server) = test_relay::spawn_plain().await.expect("a relay");
+                let (near, full, _refused) = spawn_filling_relay(&behind).await;
+                let (far, _far_server) = test_relay::spawn_plain().await.expect("a relay");
+                let far = spawn_slow_relay(&far, std_Duration::from_millis(400)).await;
+                let list = [far.clone(), near.clone()];
+                let warm = build_peer_endpoint(&lookups_on(list.to_vec()))
+                    .await
+                    .expect("an endpoint");
+                assert_eq!(home_of(&warm).await, vec![near], "the kept choice");
+                time::sleep(std_Duration::from_secs(2)).await;
+                warm.close().await;
+
+                full.store(true, Ordering::SeqCst);
+                let (early, _later) = ticket_relays(&list).await;
+                let at = Instant::now();
+                let next = build_peer_endpoint(&lookups_on(list.to_vec()))
+                    .await
+                    .expect("an endpoint");
+                let home = home_of(&next).await;
+                let took = at.elapsed();
+                next.close().await;
+
+                assert_eq!(
+                    early,
+                    vec![far.clone()],
+                    "the ticket names a relay that accepts"
+                );
+                assert_eq!(home, vec![far], "the next endpoint takes it too");
+                assert!(
+                    took < std_Duration::from_secs(2),
+                    "the wrong result served again: {took:?}"
+                );
             });
         }
 

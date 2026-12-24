@@ -91,6 +91,11 @@ pub(super) async fn speeds(
         .await
 }
 
+/// Drop the kept result of `list` in the book of the process, if it started before `before`.
+pub(super) fn distrust(list: &[RelayUrl], before: Instant) {
+    SPEED_BOOK.distrust(list, before);
+}
+
 /// Drop every kept and running measurement of the process.
 #[cfg(feature = "iroh-test-utils")]
 pub(in crate::lookup) fn forget() {
@@ -116,6 +121,12 @@ impl SpeedBook {
     #[cfg(any(test, feature = "iroh-test-utils"))]
     fn forget(&self) {
         self.lists.lock().clear();
+    }
+
+    fn distrust(&self, list: &[RelayUrl], before: Instant) {
+        if let Some(page) = self.lists.lock().get_mut(list) {
+            page.kept = page.kept.take().filter(|kept| kept.started >= before);
+        }
     }
 
     /// The speeds of `list` from a measurement that started at `not_before` or later (`None`: from
@@ -311,6 +322,30 @@ mod tests {
                 answer(None)
             }
         }
+    }
+
+    /// A result that proved wrong serves nobody, also when the measurement after it has no answer
+    /// to take its place. One that started later stays.
+    #[tokio::test]
+    async fn a_distrusted_result_serves_nobody() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_mins(5));
+        let starts = AtomicUsize::new(0);
+        ask(book, None, Some(10), &starts).await;
+
+        book.distrust(&list(), Instant::now() - Duration::from_secs(60));
+        ask(book, None, Some(10), &starts).await;
+        let kept_served = starts.load(Ordering::SeqCst);
+        book.distrust(&list(), Instant::now());
+        ask(book, None, None, &starts).await;
+        ask(book, None, None, &starts).await;
+
+        assert_eq!(kept_served, 1, "a result that started later stays");
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            3,
+            "the distrusted one is gone"
+        );
     }
 
     #[tokio::test]

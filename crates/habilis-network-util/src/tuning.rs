@@ -1048,6 +1048,10 @@ pub const RELAY_RUNG_STAGGER: Duration = Duration::from_secs(1);
 /// more than this.
 pub const RELAY_SPEED_GRACE: Duration = Duration::from_secs(1);
 
+/// How long the first home of an endpoint has to connect before the endpoint measures again. The
+/// choice can come from a result of some minutes ago, and a caller waits 5 s for the home.
+pub const RELAY_FIRST_HOME_WAIT: Duration = Duration::from_secs(2);
+
 /// The most that a measurement of a relay list may take, in probe windows ([`RELAY_RUNG_PROBE`]).
 /// A probe ends within 1 window, and it takes some more to bind and close its endpoint.
 pub const RELAY_MEASUREMENT_WINDOWS: u32 = 3;

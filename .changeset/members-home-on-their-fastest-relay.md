@@ -6,7 +6,7 @@ default: minor
 
 A member timed no relay: it took the first one of the list that answered, so nearly every member was on one relay. It now times a relay connection to each relay of the list before it connects to one, and takes the fastest one that accepts it. A full relay refuses the connection, so a member does not pick it. A direct relay comes before one behind a tunnel, and another relay than the first one is taken only when it is clearly faster.
 
-An endpoint gets its relay at the same time as before when the process already measured the list, and about 1 s later when it did not. With the first relay down, it no longer waits 10 s on it.
+An endpoint gets its relay at the same time as before when the process already measured the list, and about 1 s later when it did not. With the first relay down, it no longer waits 10 s on it, and a relay that does not connect within 2 s is not waited for either: the process measures again.
 
 An endpoint leaves its relay for a faster one only if it is a member of a mesh, whose peers learn the new address. Every other endpoint keeps its relay until that relay fails, so that a ticket or a stream hash stays true: `build_peer_endpoint`, `build_peer_webrtc`, stream nodes, blob servers and injected endpoints. `TransportHandles` has a new field, `home: HomePolicy`, and an injected endpoint that serves a mesh member can set it to `FollowFastest`.
 
