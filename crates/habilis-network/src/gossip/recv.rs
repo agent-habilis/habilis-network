@@ -1083,8 +1083,11 @@ async fn roster_gate(
         }
     );
     // Read before the proof is held: whether this frame leaves its sender in the roster. A proof that binds a
-    // nickname ends the sessions of other members under it only for a sender that is there.
-    let claimant_enters = joined && membership_update::leaves_sender_in_roster(verified, state);
+    // nickname ends the sessions of other members under it only for a sender that is there, and that is
+    // heard live: else the proof stays pending.
+    let claimant_enters = joined
+        && membership_update::leaves_sender_in_roster(verified, state)
+        && membership_update::heard_live(verified, state);
     if joined && state.note_joined_proof(verified, context.mesh, context.author, claimant_enters) {
         report_nickname_held(context);
     }
@@ -1097,6 +1100,7 @@ async fn roster_gate(
         // of our member too: the report reads the active proof.
         if state.proofs.has_pending(&verified.key())
             && membership_update::leaves_sender_in_roster(verified, state)
+            && membership_update::heard_live(verified, state)
         {
             state.activate_pending_proof(verified, context.mesh);
             end_displaced_sessions(verified, state, app, context).await;
@@ -1115,7 +1119,10 @@ async fn roster_gate(
         // The check before `observe` is pure. A quiet peer whose clock stepped back returns when `observe` completes
         // its run of rising frames, and that check read the last frame of the run as stale: the peer is in the
         // roster now with its proof still pending, so it is activated here (one frame late).
-        if state.proofs.has_pending(&verified.key()) && state.peers.contains(&verified.key()) {
+        if state.proofs.has_pending(&verified.key())
+            && state.peers.contains(&verified.key())
+            && membership_update::heard_live(verified, state)
+        {
             state.activate_pending_proof(verified, context.mesh);
             end_displaced_sessions(verified, state, app, context).await;
         }
@@ -1866,7 +1873,7 @@ async fn restore_lost_proof(
     if state.proofs.proof_of(&key).is_some() || state.proofs.has_pending(&key) {
         return;
     }
-    let live = state.peers.contains(&key);
+    let live = state.peers.contains(&key) && membership_update::heard_live(verified, state);
     // The first proof that shows our own nickname bound to another member is the held error: the copy that reads it
     // first raises it, as the first arrival does, or the signal (`tell_once`) is spent with no line.
     if state.note_joined_proof(verified, context.mesh, context.author, live) {
@@ -3841,6 +3848,120 @@ mod first_contact_tests {
             assert_eq!(
                 held, 1,
                 "the answer of the claimant did not raise the held event once"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A node that joins just after a peer died gets the old `joined` of that peer from a neighbor that still caches
+    /// it. The frame is from before this node joined, so it is no evidence that its sender is there: it must not
+    /// take the nickname from the run that is live now.
+    #[test]
+    fn a_joined_from_before_our_join_does_not_take_the_nickname_from_a_live_session() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let name = nick("bob");
+            let mesh_text: &str = node.mesh.as_ref();
+            let (dead, live) = (Identity::generate(), Identity::generate());
+            let (dead_member, live_member) = (Identity::generate(), Identity::generate());
+
+            let alive: Verified = Message::new_alive(&node.mesh, &name).sign(&live);
+            ingest(
+                alive.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+            assert!(
+                state.peers.contains(&live.author_key()),
+                "the live session did not enter the roster"
+            );
+
+            let dead_proof =
+                dead_member.prove(&dead.author_key(), "bob", mesh_text, JsUint::from(1));
+            let mut old = Message::new_joined_with_proof(&node.mesh, &name, &dead_proof);
+            old.timestamp = UnixSecs::from(state.joined_at.as_secs() - 30);
+            let old: Verified = old.sign(&dead);
+            ingest(
+                old.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            let live_proof =
+                live_member.prove(&live.author_key(), "bob", mesh_text, JsUint::from(1));
+            let joined: Verified =
+                Message::new_joined_with_proof(&node.mesh, &name, &live_proof).sign(&live);
+            ingest(
+                joined.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert!(
+                state.peers.contains(&live.author_key()),
+                "a replayed joined of a dead session removed the live session"
+            );
+            assert!(
+                state.admits_session(&joined, context.author),
+                "the frames of the live session are refused"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The same neighbor can replay more than the `joined`: an `alive` of the dead session is history too, and must
+    /// not count as the live frame that makes its proof bind.
+    #[test]
+    fn a_joined_from_before_our_join_does_not_take_the_nickname_with_its_replayed_alive() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let name = nick("bob");
+            let mesh_text: &str = node.mesh.as_ref();
+            let (dead, live) = (Identity::generate(), Identity::generate());
+            let (dead_member, live_member) = (Identity::generate(), Identity::generate());
+            let before = UnixSecs::from(state.joined_at.as_secs() - 30);
+
+            let dead_proof =
+                dead_member.prove(&dead.author_key(), "bob", mesh_text, JsUint::from(1));
+            let mut old = Message::new_joined_with_proof(&node.mesh, &name, &dead_proof);
+            old.timestamp = before;
+            let old: Verified = old.sign(&dead);
+            let mut old_alive = Message::new_alive(&node.mesh, &name);
+            old_alive.timestamp = before;
+            let old_alive: Verified = old_alive.sign(&dead);
+            let live_proof =
+                live_member.prove(&live.author_key(), "bob", mesh_text, JsUint::from(1));
+            let joined: Verified =
+                Message::new_joined_with_proof(&node.mesh, &name, &live_proof).sign(&live);
+            for frame in [&old, &old_alive, &joined] {
+                ingest(
+                    frame.serialize().expect("serialize").into_bytes(),
+                    &mut state,
+                    &mut app,
+                    &context,
+                )
+                .await;
+            }
+
+            assert!(
+                state.peers.contains(&live.author_key()),
+                "the live session is not in the roster after the replay of a dead one"
+            );
+            assert!(
+                state.admits_session(&joined, context.author),
+                "the frames of the live session are refused"
             );
             node.endpoint.close().await;
         });
@@ -10456,6 +10577,70 @@ mod dedup_counter_tests {
         assert!(
             state.proofs.proof_of(&key).is_some(),
             "the peer is back in the roster and its proof is still pending: the nickname is not bound"
+        );
+    }
+
+    /// A member signs its answer to a proof request once for each run, so for a node that joins later the
+    /// frame is old. The session was heard since that join, so its proof binds at once.
+    #[test]
+    fn an_old_proof_answer_of_a_session_heard_since_our_join_binds_at_once() {
+        let (member, session) = (Identity::generate(), Identity::generate());
+        let reader = reader_with(
+            fresh_state(),
+            vec![
+                alive_of(&session, "alice"),
+                old_joined_run_of(&session, &member, 1, 3_600),
+            ],
+        );
+
+        assert!(
+            reader.proofs.proof_of(&session.author_key()).is_some(),
+            "a live member waits for its next frame to bind its nickname"
+        );
+    }
+
+    /// The price of the rule for a sender whose clock is behind ours: its frames are older than our join, so
+    /// it binds only when a run of them arrives at the pace of our clock.
+    #[test]
+    fn a_sender_whose_clock_is_behind_binds_after_a_run_of_paced_frames() {
+        use crate::lifecycle::membership_update::STEP_BACK_FRAMES;
+        use crate::protocol::UnixSecs;
+        use crate::util::clock::Instant;
+        use std::time::Duration;
+        let (member, session) = (Identity::generate(), Identity::generate());
+        let key = session.author_key();
+        let mut state = reader_with(
+            fresh_state(),
+            vec![old_joined_run_of(&session, &member, 1, 60)],
+        );
+        assert!(
+            state.proofs.proof_of(&key).is_none(),
+            "1 frame from before our join binds nothing"
+        );
+
+        // the `joined` above is frame 1 of the run: each `alive` comes 1 alive interval later, on our clock
+        // and on the clock of the sender
+        for index in 1..STEP_BACK_FRAMES {
+            assert!(
+                state.proofs.proof_of(&key).is_none(),
+                "a run of {index} frames binds the nickname"
+            );
+            if let Some(run) = state.clock_evidence.live_run.get_mut(&key) {
+                run.at = Instant::now()
+                    .checked_sub(Duration::from_secs(20))
+                    .expect("the monotonic clock has run past 20 s since boot");
+            }
+            let mut alive = Message::new_alive(&MeshId::from("test"), &nick("alice"));
+            alive.timestamp = UnixSecs::now() - Duration::from_secs(60)
+                + Duration::from_secs(u64::from(index) * 20);
+            let signed: Verified = alive.sign(&session);
+            let frame = signed.serialize().expect("serialize").into_bytes();
+            state = reader_with(state, vec![frame]);
+        }
+
+        assert!(
+            state.proofs.proof_of(&key).is_some(),
+            "a live sender with a slow clock never binds its nickname"
         );
     }
 

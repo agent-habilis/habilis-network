@@ -372,6 +372,20 @@ pub(crate) fn note_live_run(message: &Verified, proves: bool, state: &mut EventL
     )
 }
 
+/// Whether the session of `message` is heard live: the only state in which its proof can bind a nickname.
+/// A session gets there with a frame stamped at or after our join, this one or an earlier one, or with a run
+/// of live frames at the pace of our clock (a sender whose clock is behind ours). Before that, its frames can
+/// be the replay of a session that is gone.
+pub(crate) fn heard_live(message: &Verified, state: &EventLoopState) -> bool {
+    let key = message.key();
+    let since_join = |stamp: UnixSecs| state.is_surfaceable(stamp);
+    let stamped_since = state.peer_stamp.get(&key).copied().is_some_and(since_join);
+    let run = state.clock_evidence.live_run.get(&key);
+    since_join(message.timestamp)
+        || stamped_since
+        || run.is_some_and(|run| run.count >= STEP_BACK_FRAMES)
+}
+
 /// Count the live frame of `key` stamped `timestamp` in `runs`, and say whether the run has
 /// [`STEP_BACK_FRAMES`] frames at the pace of our clock.
 fn advance_run(
