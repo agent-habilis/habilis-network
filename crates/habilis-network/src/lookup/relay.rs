@@ -66,14 +66,12 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// stay so: iroh opens one relay session per URL, a dial to a peer homed on
 /// another rung opens a session on that rung too, and a relay drops the older
 /// session of an endpoint id, so 2 URLs of one relay process make an endpoint
-/// drop its own session. Rung 0 is direct: it answers QUIC address discovery,
-/// so a member homed on it learns its public address. A rung behind a tunnel
-/// answers none, because the tunnel carries no UDP: give it
-/// [`RelayPath::Tunnel`], or an endpoint that asks it waits 3 s for its first
-/// net report.
+/// drop its own session.
 ///
-/// With 1 rung, a member has no other relay to move to, and no speed to
-/// compare. A mesh with a custom list of 2 or more rungs does both.
+/// Every rung is direct: it answers QUIC address discovery, so a member homed on
+/// it learns its public address. A rung behind a tunnel answers none, because the
+/// tunnel carries no UDP: give it [`RelayPath::Tunnel`], or an endpoint that asks
+/// it waits 3 s for its first net report.
 ///
 /// The public relays of n0 are not here: they are for development and tests,
 /// and their limits are not ours to set. The list is hardcoded, so members on
@@ -81,10 +79,17 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// across releases: a joiner looks for the rendezvous there first.
 pub const DEFAULT_RELAY_LIST: &[DefaultRelay] = &[
     // No trailing-dot FQDN on any rung. Safari rejects the certificate of a
-    // dotted host, so a browser member could reach none of them. A tunnel
-    // routes by exact Host header, and it answers the dotted form with 404.
+    // dotted host, so a browser member could reach none of them.
     DefaultRelay {
         url: "https://nyc-relay1.agent-habilis.com/",
+        path: DIRECT,
+    },
+    DefaultRelay {
+        url: "https://ams-relay1.agent-habilis.com/",
+        path: DIRECT,
+    },
+    DefaultRelay {
+        url: "https://sfo-relay1.agent-habilis.com/",
         path: DIRECT,
     },
 ];
@@ -1281,7 +1286,11 @@ mod tests {
     fn the_default_list_is_typed_rung_by_rung() {
         let _guard = ::habilis_network_test_tracing::init();
         let direct = Some(DEFAULT_RELAY_QUIC_PORT);
-        let expected = [("https://nyc-relay1.agent-habilis.com/", direct)];
+        let expected = [
+            ("https://nyc-relay1.agent-habilis.com/", direct),
+            ("https://ams-relay1.agent-habilis.com/", direct),
+            ("https://sfo-relay1.agent-habilis.com/", direct),
+        ];
         let actual: Vec<(&str, Option<u16>)> = DEFAULT_RELAY_LIST_URLS
             .iter()
             .map(|url| (url.as_str(), qad_port(url)))
@@ -1419,14 +1428,22 @@ mod tests {
         assert_eq!(homing.list, list, "the endpoint follows the whole list");
     }
 
-    /// The default list has 1 rung, so a default peer has no other rung to follow.
+    /// A default peer starts on rung 0 alone, and follows the whole default list.
     #[test]
-    fn a_default_peer_holds_the_one_default_rung() {
+    fn a_default_peer_starts_on_rung_0_and_follows_the_default_list() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mode, homing) = super::peer_relay_mode(&RelayChoice::Pinned);
         let held: Vec<RelayUrl> = mode.relay_map().urls();
-        assert_eq!(held, *DEFAULT_RELAY_LIST_URLS, "the default rung");
-        assert!(homing.is_none(), "1 rung leaves no choice to make");
+        assert_eq!(
+            held,
+            DEFAULT_RELAY_LIST_URLS[..1],
+            "the relay map holds rung 0 alone"
+        );
+        let homing = homing.expect("the default list has a choice to make");
+        assert_eq!(
+            homing.list, *DEFAULT_RELAY_LIST_URLS,
+            "the endpoint follows the whole default list"
+        );
     }
 
     #[test]
@@ -2902,13 +2919,13 @@ mod tests {
         lookups
     }
 
-    /// **A default peer endpoint homes on rung 0 and learns its public address.**
+    /// **A default peer endpoint homes on a default rung and learns its public address.**
     ///
-    /// Rung 0 is a direct rung: it answers QUIC address discovery, so the net report has a public
-    /// address and `udp_v4`. This test needs the internet.
+    /// Every default rung is direct: it answers QUIC address discovery, so the net report has a
+    /// public address and `udp_v4`. This test needs the internet.
     #[test]
-    #[ignore = "needs the internet, and the direct relay of rung 0 deployed: it builds a peer endpoint on the default list"]
-    fn a_default_peer_endpoint_homes_on_rung_0_and_has_a_public_address() {
+    #[ignore = "needs the internet, and the relays of the default list deployed: it builds a peer endpoint on the default list"]
+    fn a_default_peer_endpoint_homes_on_a_default_rung_and_has_a_public_address() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let endpoint = build_peer_endpoint(&LookupOpts::new(RelayChoice::Pinned))
                 .await
@@ -2923,10 +2940,9 @@ mod tests {
             let udp_v4 = report.udp_v4;
             endpoint.close().await;
 
-            assert_eq!(
-                home,
-                vec![DEFAULT_RELAY_LIST_URLS[0].clone()],
-                "the home relay is not rung 0"
+            assert!(
+                matches!(&home[..], [rung] if DEFAULT_RELAY_LIST_URLS.contains(rung)),
+                "the home relay is not one default rung: {home:?}"
             );
             assert!(udp_v4, "the net report has no udp_v4");
             assert!(global_v4.is_some(), "the net report has no public address");
