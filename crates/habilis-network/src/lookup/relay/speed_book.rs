@@ -85,7 +85,7 @@ pub(super) async fn speeds(
 /// Drop every kept and running measurement of the process.
 #[cfg(feature = "iroh-test-utils")]
 pub(in crate::lookup) fn forget() {
-    SPEED_BOOK.lists.lock().clear();
+    SPEED_BOOK.forget();
 }
 
 /// The result of a measurement, once it ends. `None` when its task was dropped with its runtime.
@@ -102,6 +102,11 @@ impl SpeedBook {
             lists: Mutex::default(),
             max_age,
         }
+    }
+
+    #[cfg(any(test, feature = "iroh-test-utils"))]
+    fn forget(&self) {
+        self.lists.lock().clear();
     }
 
     /// The speeds of `list` from a measurement that started at `not_before` or later (`None`: from
@@ -486,6 +491,76 @@ mod tests {
             Duration::from_secs(30),
             "3 probe windows"
         );
+    }
+
+    #[tokio::test]
+    async fn a_running_measurement_keeps_its_page_and_takes_a_second_caller() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_millis(1));
+        let (release, released) = oneshot::channel();
+        let closed = Arc::new(AtomicBool::new(false)); // Shared with the measurement.
+        let list = list();
+        let first = book.speeds(
+            &list,
+            None,
+            Window::Short,
+            future::pending(),
+            |_list, stop| held(released, stop, closed),
+        );
+        let other = vec!["https://b.example/".parse().expect("a relay URL")];
+        let starts = AtomicUsize::new(0);
+        let rest = async {
+            time::sleep(Duration::from_millis(20)).await;
+            book.speeds(
+                &other,
+                None,
+                Window::Short,
+                future::pending(),
+                |_list, _stop| future::ready(answer(None)),
+            )
+            .await;
+            assert!(
+                book.lists.lock().contains_key(&list),
+                "a look-up of another list dropped the running page"
+            );
+            let second = ask(book, None, Some(20), &starts);
+            let ends = async {
+                time::sleep(Duration::from_millis(20)).await;
+                release.send(()).expect("the measurement waits");
+            };
+            tokio::join!(second, ends).0
+        };
+
+        let (first, second) = tokio::join!(first, rest);
+
+        assert_eq!(first, Some(answer(Some(10))), "the result");
+        assert_eq!(second, Some(answer(Some(10))), "the same result");
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "no second measurement");
+    }
+
+    #[tokio::test]
+    async fn a_waiter_gets_its_result_after_the_book_forgot() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+        let (release, released) = oneshot::channel();
+        let closed = Arc::new(AtomicBool::new(false)); // Shared with the measurement.
+        let list = list();
+        let waits = book.speeds(
+            &list,
+            None,
+            Window::Short,
+            future::pending(),
+            |_list, stop| held(released, stop, closed),
+        );
+        let forgets = async {
+            time::sleep(Duration::from_millis(20)).await;
+            book.forget();
+            release.send(()).expect("the measurement waits");
+        };
+
+        let (got, ()) = tokio::join!(waits, forgets);
+
+        assert_eq!(got, Some(answer(Some(10))), "the result");
     }
 
     #[tokio::test]
