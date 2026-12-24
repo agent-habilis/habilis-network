@@ -722,9 +722,11 @@ pub(super) async fn apply_later_rung_answer(
     } else {
         EndpointAddr::new(holder)
     };
-    if probe::ensure_direct(state, context, holder, &known)
-        && let Err(error) = context.sender.join_peers(vec![holder]).await
-    {
+    if !probe::ensure_direct(state, context, holder, &known) {
+        state.join_wanted.insert(holder);
+        return;
+    }
+    if let Err(error) = context.sender.join_peers(vec![holder]).await {
         tracing::warn!(
             target: "habilis_network::beacon",
             %error,

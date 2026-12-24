@@ -25,7 +25,8 @@ pub(crate) struct GraftTarget {
     pub(crate) rendezvous: EndpointId,
 }
 
-/// The request that grafts `peer`. The rendezvous gets a `Join`, because a low
+/// The request that grafts `peer`. A peer in `join_wanted` gets a `Join`, once: its link was asked
+/// for as a `Join` and waited for a direct path. The rendezvous gets a `Join`, because a low
 /// priority request to a peer that holds a tombstone for us is refused for ever.
 /// Every other graft only fills a view, and must not make a full one drop a neighbor.
 ///
@@ -72,6 +73,10 @@ pub(crate) fn graft_request(
     } = target;
     if peer == rendezvous_id {
         tracing::debug!(target: transport::LOG_TARGET, %peer, "graft: a Join to the rendezvous");
+        return GraftRequest::Join;
+    }
+    if state.join_wanted.remove(&peer) {
+        tracing::debug!(target: transport::LOG_TARGET, %peer, "graft: the Join that waited for a path");
         return GraftRequest::Join;
     }
     state.note_link_count(max_connections, now);
