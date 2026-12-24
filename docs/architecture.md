@@ -298,7 +298,8 @@ A custom list works the same way.
 When an endpoint leaves its home depends on who learns its address (`HomePolicy`, in `TransportHandles::home`).
 By default an endpoint keeps its home until it fails (`KeepUntilFailed`): `build_peer_endpoint`, stream nodes, blob servers and blob fetches.
 Its address is handed out once, as in a ticket, and nobody tells the holder that the home moved.
-The endpoint of a mesh member and its multihop underlay also move to a clearly faster relay (`FollowFastest`), because their peers learn the new address.
+The endpoint of a mesh member also moves to a clearly faster relay (`FollowFastest`), because its peers learn the new address.
+Its multihop underlay does not: peers hold the underlay address of the last link vector, and an open forwarder never learns another one.
 
 An endpoint measures again when its relay failed, and a kept result serves then only if it is newer than the failure.
 A `FollowFastest` one also measures every 5 minutes, plus or minus a fifth (`RELAY_SPEED_JITTER`), new for each period, so that members that start together do not measure together.
@@ -919,7 +920,7 @@ Without the custom selector, the connection settles on the relay for its whole l
 
 `habilis-network-iroh-multihop-transport` reaches peers through relaying peers when no direct path exists.
 Each node broadcasts a link vector, and every node folds the freshest vectors into one metric-weighted graph.
-A node sends its vector every link-state tick (`LINKSTATE_INTERVAL`, 15 s), and at once when its links change: a gossip link that comes up or goes, an underlay session that attaches or ends, and a hop that becomes stuck or is admitted again.
+A node sends its vector every link-state tick (`LINKSTATE_INTERVAL`, 15 s), and at once when the relay of its underlay is another than in the last vector, or when its links change: a gossip link that comes up or goes, an underlay session that attaches or ends, and a hop that becomes stuck or is admitted again.
 An early vector goes out only when the set of links is another one than the last vector had, and at most one goes out per `EARLY_VECTOR_GAP` (1 s): a change inside the gap goes out at its end with the set as it stands, so a link that came and went inside it sends nothing.
 Only a node with a multihop handle sends vectors, so on any other node the tick does not run and no early vector is ever due.
 Measured on loopback (`habilis-network/tests/link_loss_advertised_loopback.rs`): a hop that became stuck left the graph of a third member 0 to 126 ms after, against 6.9 to 10.1 s when the node waited for its next tick.

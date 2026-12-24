@@ -323,6 +323,26 @@ pub(crate) async fn build_peer_multihop(
     Ok((endpoint, handle, webrtc))
 }
 
+/// The transports of the underlay endpoint.
+#[cfg(feature = "multihop")]
+fn underlay_handles(
+    options: super::TransportOpts,
+    webrtc: Option<habilis_network_iroh_webrtc_transport::WebRtcHandle>,
+    admission: Option<transport::SignalAdmission>,
+) -> super::TransportHandles {
+    super::TransportHandles {
+        role: super::EndpointRole::Underlay,
+        // Nobody tells the peers of this node that the relay moved.
+        home: super::HomePolicy::KeepUntilFailed,
+        webrtc,
+        admission,
+        // The underlay has IP sockets only when the node does: a node run without `udp`
+        // has no IP on any of its endpoints, and its underlay rides WebRTC and the relay.
+        options: underlay_options(options),
+        ..super::TransportHandles::default()
+    }
+}
+
 /// `build_peer_multihop`, and with `underlay_cap` set the underlay also gets a
 /// `WebRTC` leg: its own `WebRtcHandle`, an admission table with that cap (G),
 /// and the signal protocol on its router, answered for gossip neighbors only.
@@ -365,16 +385,7 @@ pub(crate) async fn build_peer_multihop_with(
         Some(underlay_secret),
         None,
         Vec::new(),
-        super::TransportHandles {
-            role: super::EndpointRole::Underlay,
-            home,
-            webrtc: webrtc_leg,
-            admission: admission_leg,
-            // The underlay has IP sockets only when the node does: a node run without `udp`
-            // has no IP on any of its endpoints, and its underlay rides WebRTC and the relay.
-            options: underlay_options(options),
-            ..super::TransportHandles::default()
-        },
+        underlay_handles(options, webrtc_leg, admission_leg),
     )
     .await?;
     let mut protocols = habilis_network_iroh_transport_util::ProtocolSet::default();
@@ -433,4 +444,23 @@ pub(crate) async fn build_peer_multihop_with(
     )
     .await?;
     Ok((endpoint, handle, webrtc, underlay_webrtc, mdns))
+}
+
+#[cfg(all(test, feature = "multihop"))]
+mod underlay_tests {
+    use crate::lookup::{HomePolicy, TransportOpts, peer};
+
+    /// Nobody tells the peers of a node that the relay of its underlay moved, so the underlay
+    /// keeps its home, although the endpoint of the member moves to a faster one.
+    #[test]
+    fn the_underlay_keeps_its_home_until_it_fails() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let handles = peer::underlay_handles(TransportOpts::default(), None, None);
+
+        assert_eq!(
+            handles.home,
+            HomePolicy::KeepUntilFailed,
+            "the underlay's policy"
+        );
+    }
 }
