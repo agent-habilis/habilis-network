@@ -1048,6 +1048,10 @@ pub const RELAY_RUNG_STAGGER: Duration = Duration::from_secs(1);
 /// more than this.
 pub const RELAY_SPEED_GRACE: Duration = Duration::from_secs(1);
 
+/// The most that a measurement of a relay list may take, in probe windows ([`RELAY_RUNG_PROBE`]).
+/// A probe ends within 1 window, and it takes some more to bind and close its endpoint.
+pub const RELAY_MEASUREMENT_WINDOWS: u32 = 3;
+
 /// How long the speeds of a relay list stay good: a peer endpoint that is built within it of a
 /// measurement opens no probe, and a peer endpoint measures again each time that it ends.
 pub const RELAY_SPEED_MAX_AGE: Duration = Duration::from_mins(5);

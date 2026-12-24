@@ -62,8 +62,9 @@ pub(crate) use stoppable_task::StoppableTask;
 use crate::protocol::meshes::RelayChoice;
 use crate::util::jitter::Spread;
 use crate::util::tuning::{
-    self, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_REPROBE_BACKOFF_MAX, RELAY_REPROBE_BACKOFF_MIN,
-    RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER, RELAY_SPEED_GRACE, RELAY_SPEED_MAX_AGE,
+    self, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_MEASUREMENT_WINDOWS, RELAY_REPROBE_BACKOFF_MAX,
+    RELAY_REPROBE_BACKOFF_MIN, RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER, RELAY_SPEED_GRACE,
+    RELAY_SPEED_MAX_AGE,
 };
 use n0_future::time::Instant;
 use n0_future::{task as n0future_task, time as n0future_time};
@@ -311,8 +312,17 @@ fn measurement(
         let ended = async {
             let _closed = endpoint.closed().await;
         };
-        speed_book::speeds(&list, probe, not_before, window, ended).await
+        // A probe whose `bind` or `close` hangs would leave the follower running for ever, and a
+        // failed home would never be left.
+        let speeds = speed_book::speeds(&list, probe, not_before, window, ended);
+        bounded(probe, speeds).await
     })
+}
+
+/// The result of `speeds`, or no speeds when it takes too long with probes of `probe`.
+async fn bounded(probe: Duration, speeds: impl Future<Output = Speeds>) -> Speeds {
+    let most = probe.saturating_mul(RELAY_MEASUREMENT_WINDOWS);
+    n0future_time::timeout(most, speeds).await.ok().flatten()
 }
 
 /// The result of the measurement in flight, once it ends. Never resolves without one.

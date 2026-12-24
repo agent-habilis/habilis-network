@@ -459,6 +459,35 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 1, "its own measurement");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_measurement_that_never_ends_gives_no_speeds_after_3_probe_windows() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+        let list = list();
+        let hangs = book.speeds(
+            &list,
+            None,
+            Window::Short,
+            future::pending(),
+            |_list, _stop| future::pending(),
+        );
+        let started = Instant::now();
+
+        let got = time::timeout(
+            Duration::from_hours(1),
+            relay::bounded(Duration::from_secs(10), hangs),
+        )
+        .await
+        .expect("it ends");
+
+        assert_eq!(got, None, "no speeds");
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(30),
+            "3 probe windows"
+        );
+    }
+
     #[tokio::test]
     async fn the_page_of_an_old_result_goes() {
         let _guard = ::habilis_network_test_tracing::init();
