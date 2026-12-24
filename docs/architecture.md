@@ -286,16 +286,24 @@ A full relay refuses the connection, so it counts as a rung that did not answer.
 The home choice of iroh is not used: it reads the latency probe only, and it stays on a full relay with no connection.
 A custom list works the same way.
 
-A member measures again in 2 cases, and moves by the same rule.
+A member measures again in 2 cases.
 The first is that its relay failed. A kept result serves then only if it is newer than the failure.
-The second is every 5 minutes.
-A home that did not answer has no claim to stay.
-If no relay answers, the member stays where it is, and tries again with the next failed reads.
+The second is every 5 minutes, plus or minus a fifth (`RELAY_SPEED_JITTER`), new for each period, so that members that start together do not measure together.
+The first measurement after a failure waits a random 0 to 2 s (`RELAY_FAILURE_JITTER`), so that the members that lose one relay together do not either.
+The reads of the home go on while a measurement runs.
+
+A live home, one whose reads have not failed, is not left for a silent probe.
+The probe is a new client, so a relay that is almost full refuses it and still holds the member.
+A member leaves a live home only for a relay that is clearly faster than the time that the home took.
+A failed home has no claim: the member takes the first answer of its order.
+If no relay answers, the member stays where it is.
+A measurement after a failure that moves nothing doubles the wait to the next one, from 20 s up to 5 minutes, and a live read of the home resets it.
 A member has no return rounds and does not walk the list.
 
-This has 2 limits.
+This has 3 limits.
 The age of a result is read from a clock that stops while a macOS machine sleeps, so a result can count as fresh for up to 5 minutes of awake time after a sleep.
 A member that no relay accepts has no relay, so it has mDNS and the DHT only.
+A probe stops 1 s after the first answer, so a live home that is more than 1 s slower than the fastest relay counts as silent, and the member stays on it until it fails.
 
 The beacon homes on the first reachable rung, and the joiner pre-registers at the same rung.
 These two choices must agree, or the bootstrap dial finds nothing.
@@ -314,7 +322,7 @@ Each probe closes its endpoint before the walk returns.
 
 The peer endpoint and the beacon watch their rung with one loop.
 A rung is alive when the relay status says that the relay connection is up, and the net report has a preferred relay.
-After 2 failed reads in a row, the member measures the list again, and the beacon walks it.
+After 2 failed reads in a row, a member measures the list again, and the beacon walks it.
 A walk that finds no rung keeps the beacon on its rung, and the next failed reads walk again.
 A walk that stays on the rung starts the waits of the lower rungs over, because the rung failed.
 After a move, the failed reads of the old rung do not count, and the next read comes one read interval after the move.
