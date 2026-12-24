@@ -19,7 +19,7 @@ use habilis_network_util::tuning;
 use std::{error, str};
 /// The connectivity relay. `Disabled` ⇒ no relay at all
 /// (`RelayMode::Disabled`); `Pinned` ⇒ the lookup-layer pinned default
-/// *ladder* (the n0 prod set); `Custom` ⇒ an operator-supplied **ordered
+/// *ladder* (the relays of the project); `Custom` ⇒ an operator-supplied **ordered
 /// ladder** (`--relay a,b,c`). Relay is an allowlist member like
 /// mdns/dht, not an always-on URL — the lookup layer turns
 /// `Pinned`/`Custom` into an ordered relay ladder, and the beacon homes

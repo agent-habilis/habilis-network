@@ -253,7 +253,8 @@ A lost `PeerInfo` is back within one period, that is within 7.5 minutes for a me
 
 ### 5.3 The relay ladder
 
-`RENDEZVOUS_RELAY_LADDER` is an 8-rung list of `DefaultRung` values: 4 rungs of the project relay fleet, then the 4 n0 rungs.
+`RENDEZVOUS_RELAY_LADDER` is a list of `DefaultRung` values. Each one is a relay of the project: 1 direct rung, then 2 tunnel rungs.
+The public relays of n0 are not on it.
 Each URL reaches its own relay process.
 A relay drops the older session of an endpoint id, so 2 URLs of one process make an endpoint drop its own session.
 
@@ -261,7 +262,7 @@ Each rung has a `RungPath`: direct or tunnel.
 A direct rung faces the internet and answers QUIC address discovery (QAD) on a UDP port.
 A member homed on a direct rung learns its public address.
 A tunnel rung is behind an HTTP tunnel, which carries no UDP, so it answers no QAD.
-Rung 0 is direct, rungs 1 and 2 are tunnels, and the n0 rungs are direct.
+Rung 0 is direct, and rungs 1 and 2 are tunnels.
 A tunnel host has no direct name: each relay host and path has 1 URL on the ladder.
 The relay config of a rung asks for QAD only on a direct rung.
 An endpoint that asks a tunnel rung for QAD waits 3 s for its first net report, and has no home relay until then.

@@ -1,5 +1,5 @@
-//! The relay leg of the lookup layer: the default **relay ladder** (n0
-//! prod), how a [`RelayChoice`] maps to an iroh [`RelayMode`] of one rung, and the
+//! The relay leg of the lookup layer: the default **relay ladder** (our
+//! own relays), how a [`RelayChoice`] maps to an iroh [`RelayMode`] of one rung, and the
 //! deterministic "home on the first reachable rung" bootstrap selection
 //! plus its steady-state failover decision.
 //!
@@ -51,7 +51,7 @@ use crate::util::tuning::{
 use n0_future::time::Instant;
 use n0_future::{task as n0future_task, time as n0future_time};
 
-/// The default relay **ladder** — n0's prod relay set, in fixed
+/// The default relay **ladder** — the relays of the project, in fixed
 /// preference order. The beacon homes on the first reachable rung
 /// (`select_bootstrap_rung`) and the joiner pre-registers
 /// `rendezvous_id` at that same rung — `EndpointAddr::new(rendezvous_id)
@@ -59,7 +59,7 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// dial: a creator-independent bootstrap that needs no address lookup to
 /// reach the rendezvous.
 ///
-/// Rungs 0..3 are our relays, 1 URL for each relay host and path. That must
+/// Every rung is a relay of ours, 1 URL for each relay host and path. That must
 /// stay so: iroh opens one relay session per URL, a dial to a peer homed on
 /// another rung opens a session on that rung too, and a relay drops the older
 /// session of an endpoint id, so 2 URLs of one relay process make an endpoint
@@ -67,15 +67,12 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// so a member homed on it learns its public address. Rungs 1 and 2 are
 /// tunnels, and a tunnel host has no direct name: the tunnel carries no UDP,
 /// so they answer no QUIC address discovery, and an endpoint that asked them
-/// for it would wait 3 s for its first net report. Rungs 3..7 are iroh
-/// `defaults::prod`, which are direct.
+/// for it would wait 3 s for its first net report.
 ///
-/// Hardcoded, **not** `defaults::prod::default_relay_map()`, so members on
-/// different iroh versions still agree on the *same* ladder. Relay infra is
-/// versioned and not cross-compatible (sendme #121): an iroh bump can move
-/// `defaults::prod` off these hosts. `pinned_ladder_matches_iroh_prod` is
-/// the tripwire: it fails on such a move so we review the n0 rungs before
-/// the bump ships.
+/// The public relays of n0 are not here: they are for development and tests,
+/// and their limits are not ours to set. The ladder is hardcoded, so members on
+/// different iroh versions still agree on the *same* one. Keep rung 0 the same
+/// across releases: a joiner looks for the rendezvous there first.
 pub const RENDEZVOUS_RELAY_LADDER: &[DefaultRung] = &[
     // No trailing-dot FQDN on any rung. Safari rejects the certificate of a
     // dotted host, so a browser member could reach none of them. Our tunnel
@@ -92,22 +89,6 @@ pub const RENDEZVOUS_RELAY_LADDER: &[DefaultRung] = &[
     DefaultRung {
         url: "https://slz-relay1.habilis.network/",
         path: RungPath::Tunnel,
-    },
-    DefaultRung {
-        url: "https://use1-1.relay.n0.iroh.link/",
-        path: DIRECT,
-    },
-    DefaultRung {
-        url: "https://usw1-1.relay.n0.iroh.link/",
-        path: DIRECT,
-    },
-    DefaultRung {
-        url: "https://euc1-1.relay.n0.iroh.link/",
-        path: DIRECT,
-    },
-    DefaultRung {
-        url: "https://aps1-1.relay.n0.iroh.link/",
-        path: DIRECT,
     },
 ];
 
@@ -140,7 +121,7 @@ static RENDEZVOUS_RELAY_LADDER_URLS: LazyLock<Vec<RelayUrl>> = LazyLock::new(|| 
 
 /// Resolve a [`RelayChoice`] into the ordered relay **ladder**:
 /// `Disabled` ⇒ empty (no relay), `Pinned` ⇒ the default ladder
-/// ([`RENDEZVOUS_RELAY_LADDER`]: our fleet, then the n0 prod rungs), `Custom` ⇒ the operator ladder (`--relay a,b,c`, order
+/// ([`RENDEZVOUS_RELAY_LADDER`]: our own relays), `Custom` ⇒ the operator ladder (`--relay a,b,c`, order
 /// preserved). The beacon homes on, and the joiner pre-registers at, the
 /// first reachable rung (`select_bootstrap_rung`) — the beacon leg of
 /// `peer_relay_mode` and `daemon::setup::register_rendezvous` must agree or
@@ -1209,43 +1190,17 @@ mod tests {
     use std::time::Duration as std_Duration;
     use std::{cell, future};
     use tokio::time;
-    /// Tripwire: the last rungs of our pinned rendezvous ladder must stay
-    /// equal to iroh's `defaults::prod` relay hosts, **in order** (NA-east
-    /// first). The rungs before them are our own fleet and are excluded here.
-    /// Relay infra is versioned and not cross-compatible (sendme #121); if an
-    /// iroh bump moves a prod relay off these hosts, the relay-direct bootstrap
-    /// silently breaks for members on a different iroh version. Failing here
-    /// forces a manual review (are these hosts still served?) before the bump
-    /// ships.
+    /// The default ladder names only relays of the project.
     #[test]
-    fn pinned_ladder_matches_iroh_prod() {
-        use iroh::defaults::prod;
+    fn the_default_ladder_has_only_our_own_relays() {
         let _guard = ::habilis_network_test_tracing::init();
-        let expected = [
-            prod::NA_EAST_RELAY_HOSTNAME,
-            prod::NA_WEST_RELAY_HOSTNAME,
-            prod::EU_RELAY_HOSTNAME,
-            prod::AP_RELAY_HOSTNAME,
-        ];
-        let fleet_rungs = RENDEZVOUS_RELAY_LADDER_URLS.len() - expected.len();
-        let ours: Vec<&str> = RENDEZVOUS_RELAY_LADDER_URLS
-            .iter()
-            .skip(fleet_rungs)
-            .map(|url| {
-                url.host_str()
-                    .expect("ladder relay URL has a host")
-                    .trim_end_matches('.')
-            })
-            .collect();
-        let theirs: Vec<&str> = expected
-            .iter()
-            .map(|host| host.trim_end_matches('.'))
-            .collect();
-        assert_eq!(
-            ours, theirs,
-            "RENDEZVOUS_RELAY_LADDER drifted from iroh's prod relay set \
-             (sendme #121): review the RENDEZVOUS_RELAY_LADDER doc comment before bumping iroh"
-        );
+        for url in RENDEZVOUS_RELAY_LADDER_URLS.iter() {
+            let host = url.host_str().expect("a ladder relay URL has a host");
+            assert!(
+                host.ends_with(".agent-habilis.com") || host.ends_with(".habilis.network"),
+                "{host} is not a relay of the project"
+            );
+        }
     }
 
     /// Every member homes on the first reachable rung, so rung 0 carries the
@@ -1285,10 +1240,6 @@ mod tests {
             ("https://nyc-relay1.agent-habilis.com/", direct),
             ("https://nyc-relay2.habilis.network/", None),
             ("https://slz-relay1.habilis.network/", None),
-            ("https://use1-1.relay.n0.iroh.link/", direct),
-            ("https://usw1-1.relay.n0.iroh.link/", direct),
-            ("https://euc1-1.relay.n0.iroh.link/", direct),
-            ("https://aps1-1.relay.n0.iroh.link/", direct),
         ];
         let actual: Vec<(&str, Option<u16>)> = RENDEZVOUS_RELAY_LADDER_URLS
             .iter()
@@ -1417,9 +1368,8 @@ mod tests {
 
     // --- the home rung of a peer endpoint -----------------------------
     //
-    // A WAN test showed a mesh endpoint homed on `use1-1.relay.n0.iroh.link`: iroh picks its home
-    // relay by latency and ignores the order of the map, so a peer can home on a rung that is
-    // not the first one. A peer endpoint homes on the first reachable rung of its ladder.
+    // iroh picks its home relay by latency and stays on a full one, so the map of a peer endpoint
+    // holds 1 rung and the engine picks it: the fastest rung that accepts a connection.
 
     /// **A peer on the default choice starts on rung 0 alone, and follows the whole ladder.**
     ///
@@ -1435,7 +1385,7 @@ mod tests {
             vec![RENDEZVOUS_RELAY_LADDER_URLS[0].clone()],
             "the relay map of a default peer holds rung 0 alone"
         );
-        let homing = homing.expect("a ladder of 7 rungs has a choice to make");
+        let homing = homing.expect("a ladder of more than 1 rung has a choice to make");
         assert_eq!(
             homing.ladder, *RENDEZVOUS_RELAY_LADDER_URLS,
             "the endpoint follows the whole default ladder"

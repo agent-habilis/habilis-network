@@ -175,10 +175,12 @@ impl Member {
 /// How many times a member moved its home from `from` to `to`.
 fn moves(from: &RelayUrl, to: &RelayUrl) -> usize {
     let (from, to) = (format!("from={from} "), format!("to={to} "));
-    habilis_network_test_tracing::captured_logs()
+    let logs = habilis_network_test_tracing::captured_logs();
+    let moved = logs
         .lines()
-        .filter(|line| line.contains("peer endpoint moves") && line.contains(&from))
-        .filter(|line| line.contains(&to))
+        .filter(|line| line.contains("peer endpoint moves"));
+    moved
+        .filter(|line| line.contains(&from) && line.contains(&to))
         .count()
 }
 

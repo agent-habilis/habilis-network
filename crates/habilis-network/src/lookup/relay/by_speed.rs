@@ -80,7 +80,11 @@ mod tests {
             direct("europe", Some(700)),
             direct("asia", Some(200)),
         ]);
-        assert_eq!(order, ["asia", "europe", "new-york", "tunnel"]);
+        assert_eq!(
+            order,
+            ["asia", "europe", "new-york", "tunnel"],
+            "direct rungs by speed, then the tunnel"
+        );
     }
 
     #[test]
@@ -92,25 +96,45 @@ mod tests {
             direct("down", None),
             direct("far", Some(900)),
         ]);
-        assert_eq!(order, ["far", "tunnel", "full", "down"]);
+        assert_eq!(
+            order,
+            ["far", "tunnel", "full", "down"],
+            "the silent rungs come last, in ladder order"
+        );
     }
 
     #[test]
     fn the_home_stays_when_no_rung_is_clearly_faster() {
         let _guard = ::habilis_network_test_tracing::init();
         let by_a_quarter = [direct("home", Some(400)), direct("other", Some(300))];
-        assert_eq!(by_speed(&by_a_quarter), ["home", "other"]);
+        assert_eq!(
+            by_speed(&by_a_quarter),
+            ["home", "other"],
+            "a quarter less time is not enough"
+        );
         let by_little_time = [direct("home", Some(40)), direct("other", Some(10))];
-        assert_eq!(by_speed(&by_little_time), ["home", "other"]);
+        assert_eq!(
+            by_speed(&by_little_time),
+            ["home", "other"],
+            "30 ms less can be noise"
+        );
         let by_a_third = [direct("home", Some(300)), direct("other", Some(200))];
-        assert_eq!(by_speed(&by_a_third), ["other", "home"]);
+        assert_eq!(
+            by_speed(&by_a_third),
+            ["other", "home"],
+            "a third less time is enough"
+        );
     }
 
     #[test]
     fn a_tunnel_home_gives_way_to_a_direct_rung() {
         let _guard = ::habilis_network_test_tracing::init();
         let order = by_speed(&[tunnel("tunnel", Some(100)), direct("direct", Some(150))]);
-        assert_eq!(order, ["direct", "tunnel"]);
+        assert_eq!(
+            order,
+            ["direct", "tunnel"],
+            "a direct rung comes before a faster tunnel"
+        );
     }
 
     #[test]
@@ -121,6 +145,6 @@ mod tests {
             tunnel("two", None),
             direct("three", None),
         ]);
-        assert_eq!(order, ["one", "two", "three"]);
+        assert_eq!(order, ["one", "two", "three"], "the order of the ladder");
     }
 }
