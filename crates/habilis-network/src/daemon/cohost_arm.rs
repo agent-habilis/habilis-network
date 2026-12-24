@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 
 use std::time::Duration;
 
-use iroh::EndpointId;
+use iroh::{EndpointAddr, EndpointId, RelayUrl};
 
 use super::config::CoHostPolicy;
 use super::handler_ctx::HandlerCtx;
@@ -24,7 +24,7 @@ use crate::util::clock::Instant;
 
 use crate::gossip::heal;
 use crate::lookup;
-use crate::transport::webrtc;
+use crate::transport::{probe, webrtc};
 use crate::util::tuning;
 /// Close the co-hosted rendezvous endpoint before this loop's stack unwinds.
 ///
@@ -653,6 +653,69 @@ pub(super) async fn start_holder_probe_if_due(
         *probe =
             beacon::spawn_holder_probe_with(arm.params, node, own, services.clone(), Some(slot))
                 .await;
+    }
+}
+
+/// Start the ask of the holder on a later rung of the relay ladder when it is due
+/// ([`beacon::LaterRungs`]). It waits while another probe runs.
+pub(super) async fn start_later_rung_probe_if_due(
+    state: &mut EventLoopState,
+    arm: &CohostArm<'_>,
+    holds: bool,
+    probe: &mut Option<beacon::RivalProbe>,
+    node: EndpointId,
+) {
+    if !holds {
+        state.later_rungs = beacon::LaterRungs::default();
+        return;
+    }
+    if probe.is_some() || !rival_recheck_applies(arm.policy, arm.params.bind_ports.is_empty()) {
+        return;
+    }
+    let ladder: Vec<RelayUrl> = lookup::relay_ladder(&arm.params.lookups.relay_lookup).collect();
+    let own = arm.params.bootstrap_relay.as_ref();
+    if let Some(rung) = state.later_rungs.take_due(&ladder, own, Instant::now()) {
+        *probe = beacon::spawn_later_rung_probe(arm.params, node, rung).await;
+    }
+}
+
+/// The answer of the ask on a later rung. A holder there that is not in our mesh has a group of its
+/// own, so we link to it over that rung, and the two groups are one mesh. Both holders stay: a joiner
+/// that our relay refuses needs the one on the later rung. The link is a `Join`, which a member with
+/// a full view accepts too. On a mesh whose relay carries no payload, the graft waits for a direct
+/// path (`probe::ensure_direct`).
+pub(super) async fn apply_later_rung_answer(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    answer: beacon::WhoAnswer,
+) {
+    let Some(rung) = state.later_rungs.take_asked() else {
+        return;
+    };
+    let beacon::WhoAnswer::Rival(holder) = answer else {
+        return;
+    };
+    if state.holder_is_in_mesh(holder) {
+        return;
+    }
+    tracing::info!(
+        target: "habilis_network::beacon",
+        node = %context.endpoint.id().fmt_short(),
+        holder = %holder.fmt_short(),
+        rung = %rung,
+        "a holder on a later relay rung is outside our mesh: linking to it"
+    );
+    let address = EndpointAddr::new(holder).with_relay_url(rung);
+    lookup::add_peer_addr(&state.address_book, address.clone());
+    if probe::ensure_direct(state, context, holder, &address)
+        && let Err(error) = context.sender.join_peers(vec![holder]).await
+    {
+        tracing::warn!(
+            target: "habilis_network::beacon",
+            %error,
+            holder = %holder.fmt_short(),
+            "the link to the holder on a later rung was not asked for"
+        );
     }
 }
 

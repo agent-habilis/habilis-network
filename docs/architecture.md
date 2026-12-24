@@ -334,6 +334,18 @@ Three answers of `Reached` or `Unknown` in a row also make it claim again.
 Two answers of `Ours` in a row end a contest.
 The model in `beacon/holder_contest.rs` ends a contest of k holders within k + 2 asks, on each rule that a relay can use to pick the claim that it serves.
 A flag from a proven holder with a lower id brings the next ask to now.
+
+**A holder also looks at the later rungs of the relay ladder.**
+A relay that is full keeps its clients and refuses new ones.
+The members of a mesh stay on it, and the beacon too.
+A joiner that it refuses walks to the next rung that takes it, finds nobody there, and claims the rendezvous on that rung.
+The joiner cannot reach the first relay, so only the holder on that relay can find the joiner.
+Each minute, a holder asks one later rung which member serves the id there (`beacon/later_rungs.rs`).
+The rung after its own gets every other ask, and the rungs after that one take turns on the asks between.
+A holder never asks a lower rung, because a member on a later rung returns to a lower one by itself (section 5.3).
+When the answer is a member outside the mesh, the holder links to it over that rung, and the two groups are one mesh.
+This is no contest: both holders stay, because the next joiner that the full relay refuses needs the one on the later rung.
+When the full relay has room again, the member on the later rung returns, its beacon moves with it, and the contest leaves one holder.
 A sign of a second group brings the next ask to now too.
 Two things are a sign: a member that links to the beacon and that the holder does not know, and a LAN member that the holder is not linked to.
 Flags and signs share one limit: the ask moves once per heal interval, so a burst of arrivals does not ask again and again.

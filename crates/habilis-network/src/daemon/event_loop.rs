@@ -65,9 +65,10 @@ use super::app::NodeDriver;
 use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::cohost_arm::{
     CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
-    arm_holder_probe, claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
-    offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
-    start_holder_probe_if_due, verdict_after_known_holders,
+    apply_later_rung_answer, arm_holder_probe, claims_at_startup, maybe_cohost_with_bind,
+    maybe_reclaim, note_rival_holds, offer_to_the_new_holder, probes_before_claim,
+    reads_ladder_while_unmeshed, release_rendezvous, start_holder_probe_if_due,
+    start_later_rung_probe_if_due, verdict_after_known_holders,
 };
 use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RendezvousConfig, RuntimeConfig,
@@ -1742,6 +1743,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             beacon::ProbePurpose::BeforeClaim => {
                 self.probe_verdict(beacon::holder_is_there(answer)).await;
             }
+            beacon::ProbePurpose::OfLaterRung => {
+                let context = self.parts.handler_ctx(&self.sender);
+                apply_later_rung_answer(&mut self.state, &context, answer).await;
+            }
             beacon::ProbePurpose::OfHolder => {
                 self.state.idle.ext.holder_ask += 1;
                 if answer == beacon::WhoAnswer::Ours {
@@ -1954,6 +1959,14 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.rival_probe,
                 &mut self.holder_prober,
                 &mut self.prober_closes,
+                context.endpoint.id(),
+            )
+            .await;
+            start_later_rung_probe_if_due(
+                &mut self.state,
+                &arm,
+                self.rendezvous.is_some(),
+                &mut self.rival_probe,
                 context.endpoint.id(),
             )
             .await;

@@ -8,6 +8,7 @@
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
+use std::future;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,7 @@ use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::topology::TopologySnapshot;
 use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time;
 
@@ -36,17 +38,19 @@ const QUIET: Duration = Duration::from_secs(3);
 /// that it has stay.
 #[derive(Debug)]
 struct Gate {
+    /// The test sets it and the relay reads it, so both own it.
     full: Arc<AtomicBool>,
 }
 
 impl AccessControl for Gate {
-    async fn on_connect(&self, _request: &ClientRequest) -> Access {
-        if self.full.load(Ordering::SeqCst) {
-            return Access::Deny {
+    fn on_connect(&self, _request: &ClientRequest) -> impl Future<Output = Access> + Send {
+        future::ready(if self.full.load(Ordering::SeqCst) {
+            Access::Deny {
                 reason: Some("relay full".to_owned()),
-            };
-        }
-        Access::Allow
+            }
+        } else {
+            Access::Allow
+        })
     }
 }
 
@@ -55,6 +59,7 @@ async fn spawn_relay_that_fills() -> (RelayUrl, Server, Arc<AtomicBool>) {
     // The relay reads the flag that the test sets.
     let full = Arc::new(AtomicBool::new(false));
     let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+    // The relay config takes a shared access rule.
     relay.access = Arc::new(Gate {
         full: Arc::clone(&full),
     });
@@ -67,6 +72,24 @@ async fn spawn_relay_that_fills() -> (RelayUrl, Server, Arc<AtomicBool>) {
         .parse()
         .expect("a literal http URL parses");
     (url, server, full)
+}
+
+/// What the relays of the mesh carry.
+#[derive(Debug, Clone, Copy)]
+enum Payload {
+    /// The relays carry the messages of the mesh too.
+    OnRelay,
+    /// The relays are for lookup only: a link needs a direct path.
+    DirectOnly,
+}
+
+/// The relays after the first one, in order.
+#[derive(Debug, Clone, Copy)]
+enum Later {
+    /// One relay that takes every client.
+    Live,
+    /// A relay that is down, and then one that takes every client.
+    DownThenLive,
 }
 
 struct Member {
@@ -87,18 +110,17 @@ impl Member {
     }
 
     /// The creator of a mesh whose relay ladder is `ladder`: the policy `Eager`.
-    async fn create(nick: &str, ladder: &[RelayUrl]) -> Self {
+    async fn create(nick: &str, ladder: &[RelayUrl], payload: Payload) -> Self {
         let urls: Vec<String> = ladder.iter().map(ToString::to_string).collect();
         let options: membership::JoinOptions = membership::JoinOptions::default()
             .bind(Bind::Loopback)
             .nick(Some(nick.to_owned()))
             .lookup(vec![Lookup::Relay]);
-        let options: membership::JoinOptions = options.transport(vec![
-            Transport::Udp,
-            Transport::WebRtc,
-            Transport::Multihop,
-            Transport::Relay,
-        ]);
+        let mut transports = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop];
+        if matches!(payload, Payload::OnRelay) {
+            transports.push(Transport::Relay);
+        }
+        let options: membership::JoinOptions = options.transport(transports);
         let options: membership::JoinOptions = options
             .relay_urls(urls)
             .max_connections(MIN_MAX_CONNECTIONS);
@@ -155,7 +177,18 @@ async fn wait_for_line(node: &str, needle: &str, deadline: Duration) -> bool {
     }
 }
 
-async fn a_joiner_that_the_first_relay_refuses() {
+/// The URL of a port that nothing listens on.
+async fn url_of_a_relay_that_is_down() -> RelayUrl {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a free loopback port");
+    let port = listener.local_addr().expect("the bound address").port();
+    format!("http://127.0.0.1:{port}/")
+        .parse()
+        .expect("a literal http URL parses")
+}
+
+async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload) {
     habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
     habilis_network_test_tracing::allow_warn(
         "iroh::socket::transports::relay::actor",
@@ -165,10 +198,16 @@ async fn a_joiner_that_the_first_relay_refuses() {
         "iroh::socket::transports::relay::actor",
         "Dropped datagram(s): ActiveRelayActor closed",
     );
+    // The proof that the first relay refused the joiner.
+    habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
     let (first, _first_server, full) = spawn_relay_that_fills().await;
     let (second, _second_server) = test_relay::spawn_plain().await.expect("local relay");
 
-    let creator = Member::create("creator", &[first, second]).await;
+    let ladder = match later {
+        Later::Live => vec![first, second],
+        Later::DownThenLive => vec![first, url_of_a_relay_that_is_down().await, second],
+    };
+    let creator = Member::create("creator", &ladder, payload).await;
     let mesh = creator.membership.node.mesh_id().to_string();
     let creator_id = creator.short_id();
     let holds = wait_for_line(&creator_id, "beacon assumed", FORM_DEADLINE).await;
@@ -216,17 +255,36 @@ async fn wait_for_neighbor(
     None
 }
 
-/// **A joiner that a full relay refuses meets the mesh that is on that relay.** The joiner is on the
-/// next relay of the ladder, and a holder on the full relay finds it there.
-#[test]
-#[ignore = "timed; enable after 10 local runs, see PR body"]
-fn a_joiner_refused_by_a_full_relay_meshes_with_the_members_on_it() {
+fn run(later: Later, payload: Payload) {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::beacon=debug",
     );
     habilis_network_test_tracing::run_multi_thread(
         guard,
         4,
-        a_joiner_that_the_first_relay_refuses(),
+        a_joiner_that_the_first_relay_refuses(later, payload),
     );
+}
+
+/// **A joiner that a full relay refuses meets the mesh that is on that relay.** The joiner is on the
+/// next relay of the ladder, and the holder on the full relay finds it there.
+#[test]
+#[ignore = "timed; enable after 10 local runs, see PR body"]
+fn a_joiner_refused_by_a_full_relay_meshes_with_the_members_on_it() {
+    run(Later::Live, Payload::OnRelay);
+}
+
+/// **The holder asks the relays after the next one too.** The next relay is down, so the joiner is on
+/// the third.
+#[test]
+#[ignore = "timed; enable after 10 local runs, see PR body"]
+fn a_joiner_on_the_third_relay_meshes_with_the_members_on_the_full_one() {
+    run(Later::DownThenLive, Payload::OnRelay);
+}
+
+/// **A mesh whose relays are for lookup only merges too.** The link waits for a direct path.
+#[test]
+#[ignore = "timed; enable after 10 local runs, see PR body"]
+fn a_joiner_refused_by_a_full_relay_meshes_over_a_direct_path() {
+    run(Later::Live, Payload::DirectOnly);
 }

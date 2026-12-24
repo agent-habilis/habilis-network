@@ -904,6 +904,8 @@ pub struct EventLoopState {
     pub(crate) next_holder_probe: Option<Instant>,
     /// What the holder remembers between two answers of that probe.
     pub(crate) holder_contest: beacon::HolderContest,
+    /// The asks of the holder on the later rungs of the relay ladder.
+    pub(crate) later_rungs: beacon::LaterRungs,
     /// When a flag or a sign last brought the next ask forward ([`Self::bring_ask_to_now`]).
     pub(crate) ask_hurried_at: Option<Instant>,
     /// When the member last said that every rung of its ladder is held by another process.
@@ -1208,6 +1210,7 @@ impl EventLoopState {
             reclaim_until: None,
             next_holder_probe: None,
             holder_contest: beacon::HolderContest::default(),
+            later_rungs: beacon::LaterRungs::default(),
             ask_hurried_at: None,
             no_rung_noted_at: None,
             beacon_closing: None,
@@ -2334,6 +2337,16 @@ impl EventLoopState {
     /// Whether some member is known to hold the rendezvous.
     pub(crate) fn rival_holder_known(&self) -> bool {
         !self.rival_holders.is_empty()
+    }
+
+    /// Whether `endpoint` is in our mesh, as a neighbor or as a member that says that it holds the
+    /// rendezvous.
+    pub(crate) fn holder_is_in_mesh(&self, endpoint: EndpointId) -> bool {
+        self.linked_endpoints.contains(&endpoint)
+            || self
+                .rival_holders
+                .values()
+                .any(|holder| *holder == endpoint)
     }
 
     /// Open the fast `beacon::ensure` burst; the only writer of
