@@ -499,7 +499,7 @@ mod tests {
             max_age: TIMES.remeasure,
         };
         assert_eq!(recent.window(), Window::Full, "a live home, nothing urgent");
-        let first = Freshness::<Instant>::MaxAge(TIMES.remeasure);
+        let first: Freshness<Instant> = Freshness::MaxAge(TIMES.remeasure);
         assert_eq!(first.window(), Window::Short, "the first move");
         assert_eq!(
             Freshness::Since(now).window(),
