@@ -297,7 +297,9 @@ The probe is a new client, so a relay that is almost full refuses it and still h
 A member leaves a live home only for a relay that is clearly faster than the time that the home took.
 A failed home has no claim: the member takes the first answer of its order.
 If no relay answers, the member stays where it is.
-A measurement after a failure that moves nothing doubles the wait to the next one, from 20 s up to 5 minutes, and a live read of the home resets it.
+A measurement after a failure that moves nothing doubles the wait to the next one, from 20 s up to 2 minutes (`RELAY_FAILURE_BACKOFF_MAX`), and a live read of the home resets it.
+Each of these waits varies by a fifth too, so that the members that lost every relay together spread out.
+The cap is well under the 5 minutes of a period, because a member with a dead home has no relay, and another relay can come back.
 A member has no return rounds and does not walk the list.
 
 This has 2 limits.
@@ -306,6 +308,7 @@ A member that no relay accepts has no relay, so it has mDNS and the DHT only.
 The first measurement and the one after a failure stop 1 s after the first answer (`RELAY_SPEED_GRACE`), so that the move does not wait.
 The periodic one waits for each relay up to the whole probe, so a slow home has a time and is left for a clearly faster relay.
 A failure of the home does not wait for a running periodic measurement: the next one starts beside it.
+A measurement that is not done after 3 probe windows (`RELAY_MEASUREMENT_WINDOWS`) ends with no speeds, so that a probe that hangs does not keep the member on a failed home.
 
 The beacon homes on the first reachable rung, and the joiner pre-registers at the same rung.
 These two choices must agree, or the bootstrap dial finds nothing.
