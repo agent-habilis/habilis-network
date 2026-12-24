@@ -2764,13 +2764,15 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&home)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             home_of(&endpoint).await;
-            let mut times = measure_times(std_Duration::from_secs(1));
+            let mut times = measure_times(std_Duration::from_secs(5));
             times.probe = std_Duration::from_secs(30);
             let follower = follow_from(endpoint.clone(), vec![home.clone(), silent], home, times);
             // The measurement of the start gives up on the silent relay 1 s after the home
-            // answers. The next connection to it is of a periodic measurement.
+            // answers, and the periodic one starts 5 s after that.
+            time::sleep(std_Duration::from_secs(3)).await;
+            let of_the_start = listener.load(Ordering::SeqCst);
             let periodic = async {
-                while listener.load(Ordering::SeqCst) < 2 {
+                while listener.load(Ordering::SeqCst) == of_the_start {
                     time::sleep(std_Duration::from_millis(50)).await;
                 }
             };
