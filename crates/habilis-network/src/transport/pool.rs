@@ -4,6 +4,7 @@
 //! and with a short dial budget so a send to an unreachable peer fails fast
 //! rather than stalling the event loop.
 
+mod asker;
 mod committed;
 mod hold;
 mod in_flight_dial;
@@ -1114,6 +1115,35 @@ mod tests {
                 );
             },
         );
+    }
+
+    /// **A courtesy reply that waited for a dial evicts nobody.** The dialer is dropped, and the courtesy reply takes
+    /// its place. At the ceiling with no route it has no dial, as a courtesy reply that asks first.
+    #[test]
+    fn a_courtesy_reply_in_the_place_of_a_dropped_dialer_dials_nobody_at_the_ceiling() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            let admission = SignalAdmission::new(1);
+            admission.note_success(testing::endpoint_id(7));
+            pool.set_admission(admission);
+            let dialer = pool.register_dial(server);
+            let reply = bytes::Bytes::from_static(b"hi");
+            assert!(
+                pool.dial_and_send_in_background(server, reply, || None)
+                    .await,
+                "the reply waits for the dial"
+            );
+            wait_until(|| pool.waiting_callers() == 1).await;
+
+            drop(dialer);
+            wait_until(|| pool.waiting_callers() == 0).await;
+            wait_until(|| !pool.is_dialing(server)).await;
+
+            assert_eq!(pool.dials_to(server), 0, "dials of the courtesy reply");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
     }
 
     /// **A probe that waits behind the dial of a send leaves the connection held as used.** The

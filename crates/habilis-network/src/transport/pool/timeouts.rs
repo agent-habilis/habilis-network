@@ -22,6 +22,10 @@ pub(super) const DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 pub(crate) const NO_PROBE_PLACE: &str =
     "unicast probe skipped: the node is at its ceiling, or the peer evicted our connection lately";
 
+/// The refusal of a courtesy send that gets no place: a frame that answers no request evicts nobody.
+pub(super) const NO_COURTESY_PLACE: &str =
+    "no courtesy dial: the node is at its ceiling and has no route";
+
 /// The error of a cold send to a peer on the dial-failure cooldown.
 pub(crate) const COOLDOWN_REFUSED: &str = "unicast dial on cooldown after a recent failure";
 

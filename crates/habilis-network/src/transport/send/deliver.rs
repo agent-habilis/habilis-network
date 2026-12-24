@@ -443,7 +443,7 @@ async fn send_courtesy(
     }
     match state
         .unicast_pool
-        .send_if_warm(eid, bytes.clone().into_bytes())
+        .courtesy_if_warm(eid, bytes.clone().into_bytes())
         .await
     {
         WarmSend::Sent(_) => true,
