@@ -724,7 +724,8 @@ pub(super) async fn apply_later_rung_answer(
     // An address with relays and no IP address reads as a browser (`needs_webrtc_lane`), and this
     // one says nothing about the holder. So the holder is first one of unknown transports, which is
     // probed over UDP. When that found no direct path, the holder can be a browser, so the next
-    // answer hands over the relays, and the plan offers a session.
+    // answer hands over the relays, and the plan offers a session. With no `WebRTC` handle there is
+    // no session to offer, so the next answer probes again.
     //
     // A round of that session that fails leaves no verdict, so the holder still reads `Pending`, and
     // the plan would wait for it for ever. A probe always reports, so only the `Pending` of a session

@@ -348,10 +348,12 @@ The answer names that member and no address.
 Its beacon is on the rung that was asked, and the member itself can be on another relay, so the holder dials it with every relay of the ladder, which the members of a mesh share: iroh sends the first packets of a connection to each of them.
 The link is a `Join`, which a member with a full view accepts too.
 On a mesh whose relay carries no payload, the link waits for a direct path.
-The holder probes the member over UDP first, and when that finds no direct path, the member can be a browser, so the next answer from its rung offers a `WebRTC` session.
-With no `WebRTC` on the holder, the next answer probes again.
+The holder probes the member over UDP first, and when that finds no direct path, the member can be a browser, so the next answer about it offers a `WebRTC` session.
+An offer that fails is followed by a probe again at the answer after it, so probes and offers take turns.
+With no `WebRTC` on the holder, every answer probes.
+The first ask comes 60 s after the holder claimed, and the next ask of the same relay comes 2 minutes later for the relay after its own, and later for the others, so a first probe that misses costs about 2 minutes more.
 The probe has 3 s to connect, and it can fail on a path that works: in the tests, the sends of a member that a full relay refuses were held while it dialled that relay, and the dial over the second relay took 13 s.
-So on such a mesh the link can take more than one answer, and no time is promised.
+So on such a mesh no time is promised for the link.
 This is no contest: both holders stay, because the next joiner that the full relay refuses needs the one on the later rung.
 When the full relay has room again, the member on the later rung returns, its beacon moves with it, and the contest leaves one holder.
 A sign of a second group brings the next ask to now too.
