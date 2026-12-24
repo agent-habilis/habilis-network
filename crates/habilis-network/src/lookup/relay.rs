@@ -13,13 +13,13 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
-mod by_speed;
 mod default_relay;
 mod relay_path;
 mod return_watch;
 mod rung_decision;
 mod rung_follower;
 mod rung_refresh;
+mod rung_speed;
 mod speed_book;
 mod stoppable_task;
 
@@ -36,12 +36,12 @@ use iroh::endpoint::{RelayStatus, presets};
 use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
-use by_speed::{RungSpeed, by_speed};
 pub use default_relay::DefaultRelay;
 pub use relay_path::RelayPath;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
 pub(crate) use rung_refresh::RungRefresh;
+use rung_speed::{RungSpeed, by_speed};
 #[cfg(any(test, feature = "iroh-test-utils"))]
 pub(super) use speed_book::forget as forget_speeds;
 pub(crate) use stoppable_task::StoppableTask;
@@ -375,11 +375,11 @@ async fn follow_rung(
         () = ended(endpoint, stop) => return,
     };
     // The follower walks and returns by these rungs. A peer endpoint does neither: it measures.
-    let ladder = match mover {
+    let rungs = match mover {
         Mover::InPlace => &[],
         Mover::Publish(..) => list,
     };
-    let mut follower = RungFollower::new(ladder, rung, times, connected_at_start, Instant::now());
+    let mut follower = RungFollower::new(rungs, rung, times, connected_at_start, Instant::now());
     // The first failed read of the run of failures that the rung is in.
     let mut failed_since = (!connected_at_start).then(Instant::now);
     let mut measure_at = Instant::now() + times.remeasure;

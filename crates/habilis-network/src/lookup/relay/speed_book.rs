@@ -9,7 +9,7 @@ use n0_future::time::Instant;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
-use super::by_speed::RungSpeed;
+use super::rung_speed::RungSpeed;
 use super::{is_stopped, rung_speeds};
 
 /// What one measurement read, rung by rung in the order of its list.
