@@ -349,7 +349,9 @@ Its beacon is on the rung that was asked, and the member itself can be on anothe
 The link is a `Join`, which a member with a full view accepts too.
 On a mesh whose relay carries no payload, the link waits for a direct path.
 The holder probes the member over UDP first, and when that finds no direct path, the member can be a browser, so the next answer from its rung offers a `WebRTC` session.
-On such a mesh a browser that holds the later rung is linked one round of asks later, about 2 minutes on the next rung.
+With no `WebRTC` on the holder, the next answer probes again.
+The probe has 3 s to connect, and it can fail on a path that works: in the tests, the sends of a member that a full relay refuses were held while it dialled that relay, and the dial over the second relay took 13 s.
+So on such a mesh the link can take more than one answer, and no time is promised.
 This is no contest: both holders stay, because the next joiner that the full relay refuses needs the one on the later rung.
 When the full relay has room again, the member on the later rung returns, its beacon moves with it, and the contest leaves one holder.
 A sign of a second group brings the next ask to now too.
