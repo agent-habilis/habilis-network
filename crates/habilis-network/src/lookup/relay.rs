@@ -13,6 +13,7 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
+mod by_speed;
 mod default_rung;
 mod return_watch;
 mod rung_decision;
@@ -34,6 +35,7 @@ use iroh::endpoint::{RelayStatus, presets};
 use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
+use by_speed::{RungSpeed, by_speed};
 pub use default_rung::DefaultRung;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
@@ -44,7 +46,7 @@ pub(crate) use stoppable_task::StoppableTask;
 use crate::protocol::meshes::RelayChoice;
 use crate::util::tuning::{
     self, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_REPROBE_BACKOFF_MAX, RELAY_REPROBE_BACKOFF_MIN,
-    RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER,
+    RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER, RELAY_SPEED_GRACE,
 };
 use n0_future::time::Instant;
 use n0_future::{task as n0future_task, time as n0future_time};
@@ -212,10 +214,11 @@ fn one_rung_mode(rung: Option<&RelayUrl>) -> RelayMode {
 /// The relay mode of a peer endpoint, and the ladder it must follow when its rung does not connect.
 ///
 /// iroh homes on the relay with the lowest latency and ignores the order of the map, so a map
-/// that holds the whole ladder does not make rung 0 the home. A peer homes the way the beacon
-/// does: on one rung, alone in its map. The bind does not wait for a probe: the endpoint starts on
-/// rung 0, and [`Homing::follow`] moves it to the first reachable rung when rung 0 does not
-/// connect. A one-rung ladder has no choice to make, and an empty one has no relay: neither gets a
+/// that holds the whole ladder does not make rung 0 the home. It also keeps a full relay as the
+/// home, with no connection, because a full relay still answers the latency probe. So a peer homes
+/// on one rung, alone in its map, and the engine picks it. The bind does not wait for a probe: the
+/// endpoint starts on rung 0, and [`Homing::follow`] moves it to the fastest rung that accepts a
+/// connection. A one-rung ladder has no choice to make, and an empty one has no relay: neither gets a
 /// [`Homing`]. The beacon homes on its rung through a one-rung ladder.
 pub(super) fn peer_relay_mode(choice: &RelayChoice) -> (RelayMode, Option<Homing>) {
     let ladder: Vec<RelayUrl> = relay_ladder(choice).collect();
@@ -266,10 +269,32 @@ impl HomingTimes {
 }
 
 impl Homing {
-    /// Follow the ladder until the endpoint closes ([`follow_rung`]). The endpoint swaps its own
-    /// relay map in place, because a peer endpoint cannot be rebuilt under its owner.
+    /// Order the ladder by speed, move to its first rung, and follow it until the endpoint closes
+    /// ([`follow_rung`]). The endpoint swaps its own relay map in place, because a peer endpoint
+    /// cannot be rebuilt under its owner.
     pub(super) fn follow(self, endpoint: Endpoint) {
-        drop(self.follow_with(endpoint, HomingTimes::live()));
+        drop(n0future_task::spawn(async move {
+            let times = HomingTimes::live();
+            let homing = self.fastest_first(&endpoint, times.probe).await;
+            if !endpoint.is_closed() {
+                drop(homing.follow_with(endpoint, times));
+            }
+        }));
+    }
+
+    /// The same ladder with the fastest rung first, and the endpoint homed on it. Only the home of
+    /// this member changes: the beacon keeps the order of the ladder, because a joiner that knows
+    /// only the mesh id looks for it there. The address of a member names its home, so members on
+    /// different rungs reach each other.
+    async fn fastest_first(self, endpoint: &Endpoint, probe: Duration) -> Self {
+        let speeds = rung_speeds(&self.ladder, probe, endpoint).await;
+        let ladder = by_speed(&speeds);
+        let rung = ladder.first().unwrap_or(&self.rung).clone();
+        if rung != self.rung && !endpoint.is_closed() {
+            tracing::info!(target: "habilis_network::lookup", from = %self.rung, to = %rung, kind = "fastest", "peer endpoint moves to another relay rung");
+            move_relay_in_place(endpoint, &self.rung, &rung).await;
+        }
+        Self { ladder, rung }
     }
 
     /// [`Self::follow`] with its times as parameters. It returns the task, which ends when the
@@ -610,6 +635,74 @@ where
     }
 }
 
+/// Time a relay connection to each rung of `ladder` at once, in the order of the ladder. It waits
+/// [`RELAY_SPEED_GRACE`] after the first answer and no longer: a later rung is not the fastest. It
+/// ends early when `endpoint` closes. Every probe closes its endpoint before this returns.
+async fn rung_speeds(
+    ladder: &[RelayUrl],
+    probe: Duration,
+    endpoint: &Endpoint,
+) -> Vec<RungSpeed<RelayUrl>> {
+    use futures_util::StreamExt as _;
+
+    let (stop, stopped) = watch::channel(());
+    let mut stop = Some(stop);
+    let mut probes: FuturesUnordered<_> = ladder
+        .iter()
+        .enumerate()
+        .map(|(index, rung)| {
+            let stopped = stopped.clone();
+            async move {
+                let started = Instant::now();
+                let reachable = relay_rung_reachable_at(rung, probe, Some(stopped)).await;
+                (index, reachable.map(|at| at.duration_since(started)))
+            }
+        })
+        .collect();
+    let mut speeds: Vec<RungSpeed<RelayUrl>> = ladder
+        .iter()
+        .map(|rung| RungSpeed {
+            rung: rung.clone(),
+            tunnel: is_tunnel(rung),
+            took: None,
+        })
+        .collect();
+    let mut grace: Option<Instant> = None;
+    loop {
+        let grace_ends = async {
+            match grace {
+                Some(until) => {
+                    n0future_time::sleep(until.saturating_duration_since(Instant::now())).await;
+                }
+                None => future::pending().await,
+            }
+        };
+        tokio::select! {
+            answer = probes.next() => {
+                let Some((index, took)) = answer else {
+                    return speeds;
+                };
+                if let Some(speed) = speeds.get_mut(index) {
+                    speed.took = took;
+                }
+                if took.is_some() && grace.is_none() {
+                    grace = Some(Instant::now() + RELAY_SPEED_GRACE);
+                }
+            }
+            () = grace_ends, if stop.is_some() => stop = None,
+            _closed = endpoint.closed(), if stop.is_some() => stop = None,
+        }
+    }
+}
+
+/// Whether `url` is a tunnel rung of the default ladder.
+fn is_tunnel(url: &RelayUrl) -> bool {
+    RENDEZVOUS_RELAY_LADDER_URLS
+        .iter()
+        .zip(RENDEZVOUS_RELAY_LADDER)
+        .any(|(rung, default)| rung == url && default.path == RungPath::Tunnel)
+}
+
 /// Probe each of `rungs` at once, and return the rungs that answered, in their order. Each rung
 /// that answers counts, not only the lowest one, so that a rung that flaps does not hold back a
 /// steady rung above it ([`return_watch::ReturnWatch`]). Once `stop`'s sender is dropped, every probe ends and
@@ -912,19 +1005,31 @@ async fn relay_rung_reachable(
     timeout: Duration,
     stop: Option<watch::Receiver<()>>,
 ) -> bool {
+    relay_rung_reachable_at(rung, timeout, stop).await.is_some()
+}
+
+/// [`relay_rung_reachable`] with the time at which the probe came online, before its endpoint
+/// closed. `None` when the rung is not reachable.
+async fn relay_rung_reachable_at(
+    rung: &RelayUrl,
+    timeout: Duration,
+    stop: Option<watch::Receiver<()>>,
+) -> Option<Instant> {
     if stop.as_ref().is_some_and(is_stopped) {
-        return false;
+        return None;
     }
     let Ok(endpoint) = Endpoint::builder(presets::Minimal)
         .relay_mode(probe_relay_mode(rung))
         .bind()
         .await
     else {
-        return false;
+        return None;
     };
     let reachable = tokio::select! {
-        online = n0future_time::timeout(timeout, endpoint.online()) => online.is_ok(),
-        () = stopped(stop) => false,
+        online = n0future_time::timeout(timeout, endpoint.online()) => {
+            online.ok().map(|()| Instant::now())
+        }
+        () = stopped(stop) => None,
     };
     endpoint.close().await;
     reachable
@@ -2689,6 +2794,48 @@ mod tests {
         (url, accepted)
     }
 
+    /// **A peer endpoint homes on the fastest relay that accepts it.** The relay of rung 1 is as
+    /// near, but it is full: it answers a plain request and refuses the relay connection.
+    #[test]
+    fn a_peer_endpoint_homes_on_the_fastest_relay_that_is_not_full() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
+            );
+            let (far, _far_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let far = spawn_slow_relay(&far, std_Duration::from_millis(400)).await;
+            let (behind, _full_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let (full, refuses) = spawn_switchable_relay(&behind).await;
+            refuses.store(true, Ordering::SeqCst);
+            let (near, _near_server) = test_relay::spawn_plain().await.expect("a local relay");
+
+            let endpoint = build_peer_endpoint(&lookups_on(vec![far, full, near.clone()]))
+                .await
+                .expect("a peer endpoint");
+
+            let moved =
+                time::timeout(std_Duration::from_secs(15), home_becomes(&endpoint, &near)).await;
+            endpoint.close().await;
+            assert!(moved.is_ok(), "the endpoint is not on the fastest relay");
+        });
+    }
+
+    /// Wait until the speed probes of `endpoints` peer endpoints reached a later relay and ended, so
+    /// that each endpoint had the choice to move there.
+    async fn wait_for_speed_probes(server: &Server, endpoints: u64) {
+        let metrics = &server.metrics().server;
+        let ended = async {
+            while metrics.disconnects.get() < endpoints {
+                time::sleep(std_Duration::from_millis(20)).await;
+            }
+        };
+        time::timeout(std_Duration::from_secs(15), ended)
+            .await
+            .expect("each endpoint probes the later relay within 15 s");
+        time::sleep(std_Duration::from_millis(500)).await;
+    }
+
     /// A relay URL on a local port that refuses connections.
     fn refused_rung() -> RelayUrl {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free loopback port");
@@ -2745,12 +2892,8 @@ mod tests {
                 .await
                 .expect("a peer endpoint");
 
+            wait_for_speed_probes(&second_server, 1).await;
             assert_eq!(home_of(&endpoint).await, vec![first], "the home relay");
-            assert_eq!(
-                http_connections(&second_server),
-                0,
-                "a later rung never sees the endpoint"
-            );
             endpoint.close().await;
         });
     }
@@ -2842,12 +2985,8 @@ mod tests {
                 vec![first.clone()],
                 "the blob endpoint"
             );
+            wait_for_speed_probes(&second_server, 2).await;
             assert_eq!(home_of(&member).await, vec![first], "the member endpoint");
-            assert_eq!(
-                http_connections(&second_server),
-                0,
-                "a later rung sees neither endpoint"
-            );
             blob.close().await;
             member.close().await;
         });

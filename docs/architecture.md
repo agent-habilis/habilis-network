@@ -270,6 +270,21 @@ Thus a beacon that homes on a default rung through a one-rung custom ladder gets
 A custom ladder is URLs only, on the wire and in the API.
 A custom `https` rung asks for QAD on port 7842, and a custom `http` rung asks for none.
 
+The ladder has two uses, and they pick a rung in different ways:
+
+- **The rendezvous** is on the first reachable rung of the shared order, so that a joiner that knows only the mesh id finds it.
+- **The home of a member** is the fastest rung for that member. Its address names its home, so members on different rungs reach each other.
+
+After the bind, a member times a relay connection to every rung at once.
+It waits 1 s after the first answer (`RELAY_SPEED_GRACE`), and no longer.
+Then it orders its own ladder: the direct rungs that answered, the tunnel rungs that answered, and the rest, with the fastest first in each group.
+A tunnel rung comes later because it answers no QAD.
+The member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
+A full relay refuses the connection, so it counts as a rung that did not answer.
+The home choice of iroh is not used: it reads the latency probe only, and it stays on a full relay with no connection.
+The order is read once for each endpoint, and the member then follows it with the rules below.
+A custom ladder works the same way.
+
 The beacon homes on the first reachable rung, and the joiner pre-registers at the same rung.
 These two choices must agree, or the bootstrap dial finds nothing.
 Setup picks rung 0 without a probe, so readiness never blocks on the network.

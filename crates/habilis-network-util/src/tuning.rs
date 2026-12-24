@@ -1043,6 +1043,11 @@ pub const RELAY_RUNG_PROBE: Duration = Duration::from_secs(10);
 /// silent rungs below a live one add 7 s to the walk, beside a probe window of 10 s.
 pub const RELAY_RUNG_STAGGER: Duration = Duration::from_secs(1);
 
+/// How long a member that orders its relay rungs by speed waits for the other rungs after the first
+/// one answers. A healthy rung on another continent answers within it, and a silent rung costs no
+/// more than this.
+pub const RELAY_SPEED_GRACE: Duration = Duration::from_secs(1);
+
 /// How often the beacon polls whether its current relay rung is still
 /// connected (`timeout(RELAY_RUNG_PROBE, online())` on its own
 /// endpoint). Off the event loop, inside the beacon co-host task.

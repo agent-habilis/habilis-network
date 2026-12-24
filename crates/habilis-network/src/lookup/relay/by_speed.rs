@@ -1,0 +1,126 @@
+use std::time::Duration;
+
+/// How much less time a probe must take on another rung than on the current one, at least. A probe
+/// is some round trips and some local work, so a smaller gain can be noise.
+const MIN_GAIN: Duration = Duration::from_millis(50);
+
+/// What the speed probe of one rung read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RungSpeed<Rung> {
+    /// The rung.
+    pub(super) rung: Rung,
+    /// Whether the relay is behind an HTTP tunnel, so that it tells no member its public address.
+    pub(super) tunnel: bool,
+    /// How long the relay took to accept a relay connection, or `None` when it did not. A full
+    /// relay refuses the connection, so it has no time.
+    pub(super) took: Option<Duration>,
+}
+
+/// The rungs of a ladder in the order that one member prefers them for its own home. `speeds` is in
+/// the order of the ladder, and its first rung is the current home.
+///
+/// - A rung that answered comes before one that did not.
+/// - A direct rung comes before a tunnel rung.
+/// - Then the fastest comes first.
+/// - The current home stays first when it is direct and the fastest rung is not clearly faster: by
+///   a third, as iroh asks, and by [`MIN_GAIN`].
+///
+/// The rungs that did not answer keep the order of the ladder. If none answered, the order is the
+/// ladder.
+pub(super) fn by_speed<Rung: Clone + PartialEq>(speeds: &[RungSpeed<Rung>]) -> Vec<Rung> {
+    let mut order: Vec<&RungSpeed<Rung>> = speeds.iter().collect();
+    // The sort is stable, so equal rungs keep the order of the ladder.
+    order.sort_by_key(|speed| {
+        let silent = speed.took.is_none();
+        (silent, !silent && speed.tunnel, speed.took)
+    });
+    if let (Some(home), Some(best)) = (speeds.first(), order.first().copied())
+        && home.tunnel == best.tunnel
+        && let (Some(now), Some(then)) = (home.took, best.took)
+        && !clearly_faster(then, now)
+    {
+        order.retain(|speed| speed.rung != home.rung);
+        order.insert(0, home);
+    }
+    order.into_iter().map(|speed| speed.rung.clone()).collect()
+}
+
+/// Whether a probe that took `then` is worth a move from a rung whose probe took `now`.
+fn clearly_faster(then: Duration, now: Duration) -> bool {
+    then * 3 <= now * 2 && then + MIN_GAIN <= now
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{RungSpeed, by_speed};
+
+    fn direct(rung: &'static str, millis: Option<u64>) -> RungSpeed<&'static str> {
+        RungSpeed {
+            rung,
+            tunnel: false,
+            took: millis.map(Duration::from_millis),
+        }
+    }
+
+    fn tunnel(rung: &'static str, millis: Option<u64>) -> RungSpeed<&'static str> {
+        RungSpeed {
+            tunnel: true,
+            ..direct(rung, millis)
+        }
+    }
+
+    #[test]
+    fn the_fastest_direct_rung_comes_first_and_the_tunnels_after_the_direct_ones() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let order = by_speed(&[
+            direct("new-york", Some(900)),
+            tunnel("tunnel", Some(100)),
+            direct("europe", Some(700)),
+            direct("asia", Some(200)),
+        ]);
+        assert_eq!(order, ["asia", "europe", "new-york", "tunnel"]);
+    }
+
+    #[test]
+    fn a_rung_that_did_not_answer_comes_last() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let order = by_speed(&[
+            direct("full", None),
+            tunnel("tunnel", Some(300)),
+            direct("down", None),
+            direct("far", Some(900)),
+        ]);
+        assert_eq!(order, ["far", "tunnel", "full", "down"]);
+    }
+
+    #[test]
+    fn the_home_stays_when_no_rung_is_clearly_faster() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let by_a_quarter = [direct("home", Some(400)), direct("other", Some(300))];
+        assert_eq!(by_speed(&by_a_quarter), ["home", "other"]);
+        let by_little_time = [direct("home", Some(40)), direct("other", Some(10))];
+        assert_eq!(by_speed(&by_little_time), ["home", "other"]);
+        let by_a_third = [direct("home", Some(300)), direct("other", Some(200))];
+        assert_eq!(by_speed(&by_a_third), ["other", "home"]);
+    }
+
+    #[test]
+    fn a_tunnel_home_gives_way_to_a_direct_rung() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let order = by_speed(&[tunnel("tunnel", Some(100)), direct("direct", Some(150))]);
+        assert_eq!(order, ["direct", "tunnel"]);
+    }
+
+    #[test]
+    fn a_ladder_with_no_answer_keeps_its_order() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let order = by_speed(&[
+            direct("one", None),
+            tunnel("two", None),
+            direct("three", None),
+        ]);
+        assert_eq!(order, ["one", "two", "three"]);
+    }
+}
