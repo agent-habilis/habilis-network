@@ -243,7 +243,7 @@ mod tests {
         );
         state.local_udp_transport = UdpTransport::Present;
         state.direct.insert(bob, DirectState::RelayOnly);
-        state.path_kinds.insert(bob, PathKind::Relay);
+        state.path_watches.assume_kind(bob, PathKind::Relay);
 
         assert!(
             resolve(
@@ -1390,7 +1390,7 @@ mod tests {
         let (mut state, bob) = state_knowing_bob();
         state.relay_transport = PayloadPath::DirectOnly;
         state.direct.insert(bob, DirectState::RelayOnly);
-        state.path_kinds.insert(bob, PathKind::Multihop);
+        state.path_watches.assume_kind(bob, PathKind::Multihop);
         let frame = directed_msg();
         assert_eq!(
             route(&frame, &state),
@@ -1426,8 +1426,8 @@ mod tests {
         let (mut state, bob) = state_knowing_bob();
         state.relay_transport = PayloadPath::DirectOnly;
         state.direct.insert(bob, DirectState::RelayOnly);
-        state.path_kinds.insert(bob, PathKind::Multihop);
-        state.path_watchers.insert(bob, None);
+        state.path_watches.assume_kind(bob, PathKind::Multihop);
+        state.path_watches.assume_watch(bob);
         let frame = directed_msg();
 
         assert_eq!(

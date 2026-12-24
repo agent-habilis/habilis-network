@@ -1148,14 +1148,13 @@ mod tests {
             nick("gone-fern"),
             iroh::EndpointAddr::new(endpoint),
         );
-        state.path_kinds.insert(endpoint, PathKind::WebRtc);
-        state.path_watchers.insert(endpoint, None);
+        state.path_watches.assume_kind(endpoint, PathKind::WebRtc);
+        state.path_watches.assume_watch(endpoint);
 
         tick_sweep(&mut state, &SilentSink);
 
         assert!(
-            !state.path_kinds.contains_key(&endpoint)
-                && !state.path_watchers.contains_key(&endpoint),
+            state.path_watches.kind(endpoint).is_none() && !state.path_watches.is_watched(endpoint),
             "the path state of a pruned endpoint stays"
         );
     }
@@ -1209,8 +1208,8 @@ mod tests {
             iroh::EndpointAddr::new(old),
         );
         state.direct.insert(old, DirectState::Direct);
-        state.path_kinds.insert(old, PathKind::WebRtc);
-        state.path_watchers.insert(old, None);
+        state.path_watches.assume_kind(old, PathKind::WebRtc);
+        state.path_watches.assume_watch(old);
         let asked = Instant::now();
         state.graft_backoff.asked(old, asked);
         let settled = asked + Duration::from_secs(600);
@@ -1222,10 +1221,11 @@ mod tests {
             iroh::EndpointAddr::new(new),
         );
 
+        let watch_gone =
+            state.path_watches.kind(old).is_none() && !state.path_watches.is_watched(old);
         assert!(
             !state.direct.contains_key(&old)
-                && !state.path_kinds.contains_key(&old)
-                && !state.path_watchers.contains_key(&old)
+                && watch_gone
                 && !state.graft_backoff.is_blocked(&old, settled),
             "the state of the endpoint that the nickname left stays"
         );
@@ -1252,7 +1252,7 @@ mod tests {
         for endpoint in [shared, linked] {
             state.direct.insert(endpoint, DirectState::Direct);
         }
-        state.path_kinds.insert(linked, PathKind::WebRtc);
+        state.path_watches.assume_kind(linked, PathKind::WebRtc);
 
         for who in ["mover-fern", "linked-fern"] {
             state.bind_peer_endpoint(test_key(who), nick(who), iroh::EndpointAddr::new(new));
@@ -1263,7 +1263,7 @@ mod tests {
             "an endpoint in use lost its direct state"
         );
         assert!(
-            !state.path_kinds.contains_key(&linked),
+            state.path_watches.kind(linked).is_none(),
             "a linked endpoint that no name binds keeps its path kind"
         );
     }
@@ -1287,8 +1287,8 @@ mod tests {
         );
         state.peer_for_test("kept-fern");
         state.heard.insert(test_key("kept-fern"), Instant::now());
-        state.path_kinds.insert(endpoint, PathKind::WebRtc);
-        state.path_watchers.insert(endpoint, None);
+        state.path_watches.assume_kind(endpoint, PathKind::WebRtc);
+        state.path_watches.assume_watch(endpoint);
         state.direct.insert(endpoint, DirectState::Direct);
 
         tick_sweep(&mut state, &SilentSink);
@@ -1299,8 +1299,8 @@ mod tests {
             "only the old name is pruned"
         );
         assert!(
-            state.path_kinds.contains_key(&endpoint)
-                && state.path_watchers.contains_key(&endpoint)
+            state.path_watches.kind(endpoint).is_some()
+                && state.path_watches.is_watched(endpoint)
                 && state.direct.contains_key(&endpoint),
             "the state of an endpoint that a kept nickname binds went with the pruned one"
         );
@@ -1348,8 +1348,8 @@ mod tests {
             iroh::EndpointAddr::new(endpoint),
         );
         state.linked_endpoints.insert(endpoint);
-        state.path_kinds.insert(endpoint, PathKind::WebRtc);
-        state.path_watchers.insert(endpoint, None);
+        state.path_watches.assume_kind(endpoint, PathKind::WebRtc);
+        state.path_watches.assume_watch(endpoint);
         state.direct.insert(endpoint, DirectState::Direct);
 
         tick_sweep(&mut state, &SilentSink);
@@ -1359,8 +1359,7 @@ mod tests {
             "the direct path of a linked endpoint went with the pruned dial hint"
         );
         assert!(
-            !state.path_kinds.contains_key(&endpoint)
-                && !state.path_watchers.contains_key(&endpoint),
+            state.path_watches.kind(endpoint).is_none() && !state.path_watches.is_watched(endpoint),
             "the path watch of a pruned linked endpoint stays and nudges it on each tick"
         );
     }

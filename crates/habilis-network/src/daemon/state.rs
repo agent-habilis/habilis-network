@@ -2150,7 +2150,7 @@ mod tests {
             node.names.insert(test_key("bob"), nick("bob"));
             node.bind_peer_endpoint(test_key("bob"), nick("bob"), address.clone());
             node.direct.extend(direct.map(|verdict| (bob, verdict)));
-            node.path_kinds.insert(bob, kind);
+            node.path_watches.assume_kind(bob, kind);
             node
         };
 
@@ -2281,7 +2281,7 @@ mod tests {
         let lost = |kind: PathKind| {
             let mut node = fresh_state();
             node.direct.insert(bob, DirectState::Direct);
-            node.path_kinds.insert(bob, kind);
+            node.path_watches.assume_kind(bob, kind);
             node
         };
 
@@ -4187,15 +4187,15 @@ mod tests {
         let mut state = fresh_state();
         let bob = endpoint_id(1);
         state.bind_peer_endpoint(test_key("bob"), nick("bob"), iroh::EndpointAddr::new(bob));
-        state.path_watchers.insert(bob, Some(7));
-        state.path_kinds.insert(bob, PathKind::WebRtc);
+        state.path_watches.assume_watch(bob);
+        state.path_watches.assume_kind(bob, PathKind::WebRtc);
         state.forget_peer_endpoint("bob");
         assert!(
-            state.path_watchers.is_empty(),
+            !state.path_watches.is_watched(bob),
             "forgetting a peer endpoint drops its path watchers"
         );
         assert!(
-            state.path_kinds.is_empty(),
+            state.path_watches.kind(bob).is_none(),
             "forgetting a peer endpoint drops its path kinds"
         );
     }
@@ -4903,7 +4903,7 @@ mod tests {
         let peer = endpoint_id(7);
         let mut state = fresh_state();
         state.note_path_known(peer);
-        state.path_kinds.insert(peer, PathKind::Ip);
+        state.path_watches.assume_kind(peer, PathKind::Ip);
         state.on_link_loss(peer, now, Spread::new(0.0));
         assert!(state.regraft_planned(peer), "a lost link plans a re-graft");
         state.want_lane_session(peer, now);

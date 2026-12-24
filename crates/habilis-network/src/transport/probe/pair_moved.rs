@@ -156,9 +156,15 @@ mod tests {
     use crate::daemon::state::{DirectState, ProbeId};
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
+    #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
+    use crate::transport::UNICAST_ALPN;
     use crate::transport::UdpTransport;
     use crate::transport::pool::PATH_SELECT_TIMEOUT;
+    #[cfg(feature = "host")]
+    use crate::transport::probe::PathChange;
     use crate::transport::probe::PathKind;
+    #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
+    use crate::transport::probe::watchers;
     #[cfg(feature = "host")]
     use crate::transport::webrtc::session_policy::Role;
     use crate::{lookup, testing};
@@ -232,7 +238,7 @@ mod tests {
         state.linked_endpoints.insert(peer);
         state.direct.insert(peer, DirectState::Direct);
         let mut report = |kind| {
-            state.path_kinds.insert(peer, kind);
+            state.path_watches.assume_kind(peer, kind);
             take_step(peer, Some(kind), &mut state, &context);
             (
                 state.webrtc_admission.rounds_begun(),
@@ -312,7 +318,7 @@ mod tests {
                 let direct = time::timeout(Duration::from_secs(10), direct).await;
                 direct.expect("the link is direct");
 
-                state.path_kinds.insert(peer, PathKind::Relay);
+                state.path_watches.assume_kind(peer, PathKind::Relay);
                 on_pair_moved(PairMoved { peer }, &mut state, &context);
                 assert_eq!(
                     (
@@ -323,8 +329,170 @@ mod tests {
                     "the link of the pair is still direct"
                 );
 
+                let watched = node.endpoint.connect(server.addr(), ALPN).await;
+                let watched = watched.expect("connect");
+                state.path_watches.follow(peer, &watched);
+                let report = PathChange {
+                    peer,
+                    kind: PathKind::Relay,
+                    conn_id: watched.stable_id(),
+                };
+                assert!(
+                    state.path_watches.record(report),
+                    "the watched connection is open"
+                );
+                assert_eq!(
+                    state.pair_path_kind(peer),
+                    Some(PathKind::Relay),
+                    "the word of the watcher counts"
+                );
+                assert!(
+                    state.path_watches.is_watched(peer),
+                    "the watcher follows an open connection"
+                );
+                watched.close(0u32.into(), b"unused");
+                assert!(
+                    !state.path_watches.is_watched(peer),
+                    "the close ends the watch: a route can prove the pair again"
+                );
+                assert_eq!(
+                    state.pair_path_kind(peer),
+                    Some(PathKind::Ip),
+                    "a pair whose watch ended reads as a pair with no watcher: the link answers"
+                );
+
+                let next = node.endpoint.connect(server.addr(), ALPN).await;
+                let next = next.expect("connect");
+                state.path_watches.follow(peer, &next);
+                assert_eq!(
+                    state.pair_path_kind(peer),
+                    Some(PathKind::Ip),
+                    "the watcher of the next connection said nothing yet: the link answers"
+                );
+                next.close(0u32.into(), b"done");
+
                 link.close(0u32.into(), b"done");
                 router.shutdown().await.expect("shutdown");
+                node.stop_gossip().await;
+                node.endpoint.close().await;
+            },
+        );
+    }
+
+    /// A watcher follows the connection that a send opened, and the pool closes that connection when no send
+    /// uses it. What the watcher said last is then no fact of the pair, whose gossip link can be on the relay.
+    #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
+    #[test]
+    fn a_loss_after_the_end_of_the_watched_connection_is_offered_a_session() {
+        #[derive(Debug, Clone)]
+        struct Hold;
+        impl ProtocolHandler for Hold {
+            async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+                connection.closed().await;
+                Ok(())
+            }
+        }
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let node = testing::LaneNode::start().await;
+                let local = node.endpoint.id();
+                // Only the lower id of a pair has a watcher.
+                let mut keys = iter::repeat_with(iroh::SecretKey::generate);
+                let key = keys.find(|key| key.public() > local);
+                let key = key.expect("an id above ours");
+                let peer = key.public();
+                let limit = Duration::from_secs(10);
+
+                // 2 endpoints have the id of the peer: a send reaches the direct one, and the gossip link
+                // is with the one on the relay. So each connection keeps the path that the row needs.
+                let direct = iroh::Endpoint::builder(presets::Minimal)
+                    .secret_key(key.clone())
+                    .relay_mode(iroh::RelayMode::Disabled);
+                let direct = direct.bind().await.expect("bind a loopback endpoint");
+                let direct_router = Router::builder(direct.clone())
+                    .accept(UNICAST_ALPN, Hold)
+                    .spawn();
+                let (relay_url, _relay_server) =
+                    test_relay::spawn_plain().await.expect("local relay");
+                let on_relay = || {
+                    let relay_mode = iroh::RelayMode::custom([relay_url.clone()]);
+                    iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(relay_mode)
+                        .clear_ip_transports()
+                };
+                let relayed = on_relay().secret_key(key).bind().await;
+                let relayed = relayed.expect("bind the peer on the relay");
+                let relayed_router = Router::builder(relayed.clone())
+                    .accept(UNICAST_ALPN, Hold)
+                    .spawn();
+                let dialer = on_relay().bind().await.expect("bind on the relay");
+                let address = iroh::EndpointAddr::new(peer).with_relay_url(relay_url.clone());
+                let link = dialer.connect(address, UNICAST_ALPN).await;
+                let link = link.expect("connect over the relay");
+
+                let context = node.context();
+                let mut state = node.state();
+                state.webrtc_admission.note_connection(&link);
+                let on_the_relay = async {
+                    while state.webrtc_admission.selected_kind(peer) != Some(PathKind::Relay) {
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                let on_the_relay = time::timeout(limit, on_the_relay).await;
+                on_the_relay.expect("the link is on the relay");
+                let (sink, mut changes) = mpsc::unbounded_channel();
+                state.path_changes = sink;
+                state.local_udp_transport = UdpTransport::Present;
+                state.bind_peer_endpoint(
+                    testing::test_key("bob"),
+                    testing::nick("bob"),
+                    direct.addr(),
+                );
+                state.linked_endpoints.insert(peer);
+                state.unicast_pool.note_addr(&direct.addr());
+                let used = state.unicast_pool.warm_or_dial(peer).await.expect("dial");
+                watchers::ensure_watchers(&mut state, local, context.rendezvous_id);
+                while state.pair_path_kind(peer) != Some(PathKind::Ip) {
+                    let change = time::timeout(limit, changes.recv()).await;
+                    let change = change.expect("a report").expect("the watcher lives");
+                    watchers::on_path_change(change, &mut state, &context).await;
+                }
+                let rounds = state.webrtc_admission.rounds_begun();
+                assert_eq!(
+                    state.direct.get(&peer),
+                    Some(&DirectState::Direct),
+                    "the used connection is direct"
+                );
+
+                used.close(0u32.into(), b"unused");
+                on_pair_moved(PairMoved { peer }, &mut state, &context);
+                assert_eq!(
+                    (
+                        state.webrtc_admission.rounds_begun() - rounds,
+                        state.direct.get(&peer).copied()
+                    ),
+                    (1, Some(DirectState::RelayOnly)),
+                    "the pair has its link on the relay and nothing else"
+                );
+
+                let late = PathChange {
+                    peer,
+                    kind: PathKind::Ip,
+                    conn_id: used.stable_id(),
+                };
+                watchers::on_path_change(late, &mut state, &context).await;
+                assert_eq!(
+                    state.direct.get(&peer),
+                    Some(&DirectState::RelayOnly),
+                    "a report of a closed connection proves no pair"
+                );
+
+                link.close(0u32.into(), b"done");
+                direct_router.shutdown().await.expect("shutdown");
+                relayed_router.shutdown().await.expect("shutdown");
+                dialer.close().await;
                 node.stop_gossip().await;
                 node.endpoint.close().await;
             },

@@ -617,13 +617,9 @@ pub struct EventLoopState {
     /// How many messages of directed sends the loop has handled. A test reads it to show that the
     /// channel is wired in a real node and that the select arm calls the function.
     pub(crate) sends_started_handled: u64,
-    /// The pooled connection each watched peer's watcher follows, by stable
-    /// id (`None` while its dial runs), so a replaced connection gets a fresh
-    /// watcher and a stale one's reports are dropped.
-    pub(crate) path_watchers: HashMap<EndpointId, Option<usize>>,
-    /// The last selected path kind each watcher reported, for the alive
-    /// tick's nudge of peers riding `WebRTC`.
-    pub(crate) path_kinds: HashMap<EndpointId, probe::PathKind>,
+    /// The pooled connection that the path watcher of each watched peer follows, and the selected path
+    /// that it reported last.
+    pub(crate) path_watches: probe::PathWatches,
     /// The multihop route that was last dialed for each pair on the relay, so that a route that
     /// arrives between two alive ticks is dialed once, and a route that was dialed is not dialed
     /// again by a link-state event (the alive tick dials it as the backstop).
@@ -1153,8 +1149,7 @@ impl EventLoopState {
             path_changes: mpsc::unbounded_channel().0,
             send_started: mpsc::unbounded_channel().0,
             sends_started_handled: 0,
-            path_watchers: HashMap::new(),
-            path_kinds: HashMap::new(),
+            path_watches: probe::PathWatches::default(),
             route_dialed: HashMap::new(),
             known_endpoints: BoundedFifoSet::new(KNOWN_ENDPOINTS_CAP),
             proven_endpoints: proven_endpoints::ProvenEndpoints::new(KNOWN_ENDPOINTS_CAP),
@@ -1828,8 +1823,7 @@ impl EventLoopState {
     /// the rest.
     pub(crate) fn release_unbound_endpoint(&mut self, endpoint: EndpointId) {
         if self.linked_endpoints.contains(&endpoint) {
-            self.path_kinds.remove(&endpoint);
-            self.path_watchers.remove(&endpoint);
+            self.path_watches.end(endpoint);
             self.insert_orphan(endpoint);
         } else {
             self.forget_endpoint_state(endpoint);
@@ -2006,8 +2000,7 @@ impl EventLoopState {
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
-        self.path_watchers.remove(&endpoint);
-        self.path_kinds.remove(&endpoint);
+        self.path_watches.end(endpoint);
         self.webrtc_admission.forget_refusal(endpoint);
         self.departed_endpoints.remove(&endpoint);
     }
@@ -2895,7 +2888,7 @@ impl EventLoopState {
     /// [`crate::transport::probe::pair_kind`]).
     pub(crate) fn pair_path_kind(&self, peer: EndpointId) -> Option<probe::PathKind> {
         probe::pair_kind(
-            self.path_kinds.get(&peer).copied(),
+            self.path_watches.kind(peer),
             self.webrtc_admission.selected_kind(peer),
         )
     }

@@ -1567,7 +1567,7 @@ mod tests {
                 let mut state = node.state();
                 state.relay_transport = PayloadPath::DirectOnly;
                 state.direct.insert(node.bob, DirectState::RelayOnly);
-                state.path_kinds.insert(node.bob, PathKind::Multihop);
+                state.path_watches.assume_kind(node.bob, PathKind::Multihop);
                 let (started, mut told) = mpsc::unbounded_channel();
                 state.send_started = started;
                 let frame = node.frame_to_bob();

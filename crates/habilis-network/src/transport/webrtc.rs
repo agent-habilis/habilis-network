@@ -2101,7 +2101,7 @@ mod tests {
                     .expect("a send dials the peer");
                 state.direct.insert(bob, DirectState::Direct);
 
-                state.path_kinds.insert(bob, PathKind::Ip);
+                state.path_watches.assume_kind(bob, PathKind::Ip);
                 retry::retry_sessions(&mut state, &context);
                 assert_eq!(
                     state.webrtc_admission.in_flight(),
@@ -2114,7 +2114,7 @@ mod tests {
                     "bob is direct in the state after the verdict"
                 );
 
-                state.path_kinds.insert(bob, PathKind::Relay);
+                state.path_watches.assume_kind(bob, PathKind::Relay);
                 retry::retry_sessions(&mut state, &context);
                 assert_eq!(
                     state.webrtc_admission.in_flight(),
@@ -2491,7 +2491,9 @@ mod tests {
                 .insert(testing::nick(&name), server.addr());
             // A multihop route carries the pair. The sweep proves it, and the demand send finds it
             // proved.
-            state.path_kinds.insert(server.id(), PathKind::Multihop);
+            state
+                .path_watches
+                .assume_kind(server.id(), PathKind::Multihop);
             if matches!(script, Script::DemandSend) {
                 state.direct.insert(server.id(), DirectState::Direct);
             }
@@ -3014,7 +3016,7 @@ mod tests {
                 // Attach a session: a frame is held for the peer, and the higher id offers for it.
                 state.want_lane_session(bob, clock::Instant::now());
                 state.direct.insert(bob, DirectState::RelayOnly);
-                state.path_kinds.insert(bob, PathKind::Relay);
+                state.path_watches.assume_kind(bob, PathKind::Relay);
                 // The server serves no unicast ALPN: a cooldown stands for the failed dial that keeps UDP
                 // from winning the race, without the WARN of a refused ALPN.
                 state.unicast_pool.note_dial_failure(bob).await;
@@ -3028,7 +3030,7 @@ mod tests {
                 // The session is up and the proof is back, but a connection still reads as the relay. The
                 // frame is still held, so that the pair is not left alone for want of a send.
                 state.direct.insert(bob, DirectState::Direct);
-                state.path_kinds.insert(bob, PathKind::Relay);
+                state.path_watches.assume_kind(bob, PathKind::Relay);
                 let address = server.addr();
                 negotiate_session::negotiate_session(&mut state, &context, bob, address);
                 assert_eq!(
@@ -3114,7 +3116,7 @@ mod tests {
 
                 state.want_lane_session(bob, clock::Instant::now());
                 state.direct.insert(bob, DirectState::RelayOnly);
-                state.path_kinds.insert(bob, PathKind::Relay);
+                state.path_watches.assume_kind(bob, PathKind::Relay);
                 // The server serves no unicast ALPN: a cooldown stands for the failed dial that keeps UDP
                 // from winning the race, without the WARN of a refused ALPN.
                 state.unicast_pool.note_dial_failure(bob).await;
@@ -3125,14 +3127,14 @@ mod tests {
                     "the session attaches"
                 );
 
-                state.path_kinds.insert(bob, PathKind::Relay);
+                state.path_watches.assume_kind(bob, PathKind::Relay);
                 session_policy::detach_sessions_under_udp(&mut state, &context);
                 assert!(
                     handle.has_session(&bob),
                     "the pair still reads as the relay"
                 );
 
-                state.path_kinds.insert(bob, PathKind::Ip);
+                state.path_watches.assume_kind(bob, PathKind::Ip);
                 session_policy::detach_sessions_under_udp(&mut state, &context);
                 assert!(!handle.has_session(&bob), "UDP is selected again");
                 assert_eq!(
@@ -3567,7 +3569,7 @@ mod tests {
                     Box::pin(rounds_of_a_pass(50, &[1], TickPass::Sessions, |node| {
                         node.want_lane_session(waits, clock::Instant::now());
                         node.direct.insert(waits, DirectState::Direct);
-                        node.path_kinds.insert(waits, PathKind::Relay);
+                        node.path_watches.assume_kind(waits, PathKind::Relay);
                         node.webrtc_admission.note_refused(waits);
                     }))
                     .await;

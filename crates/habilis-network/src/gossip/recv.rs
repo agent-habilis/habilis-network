@@ -2759,8 +2759,8 @@ mod first_contact_tests {
             state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
             state.direct.insert(eid, DirectState::RelayOnly);
             state
-                .path_kinds
-                .insert(eid, transport::probe::PathKind::Relay);
+                .path_watches
+                .assume_kind(eid, transport::probe::PathKind::Relay);
             let frame = Message::new_pong(
                 &node.mesh,
                 &node.author,
@@ -2882,8 +2882,8 @@ mod first_contact_tests {
                 state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
                 state.direct.insert(eid, DirectState::RelayOnly);
                 state
-                    .path_kinds
-                    .insert(eid, transport::probe::PathKind::Multihop);
+                    .path_watches
+                    .assume_kind(eid, transport::probe::PathKind::Multihop);
                 let frame = Message::new_pong(
                     &node.mesh,
                     &node.author,

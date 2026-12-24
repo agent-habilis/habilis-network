@@ -67,16 +67,12 @@ pub(crate) fn ensure_watchers(
             // its connection, and the watcher went with it. The last path kind it
             // reported must go too, or every alive tick connects to the peer
             // again to nudge it.
-            state.path_watchers.remove(&peer);
-            state.path_kinds.remove(&peer);
+            state.path_watches.end(peer);
             continue;
         };
-        if state.path_watchers.get(&peer) == Some(&Some(connection.stable_id())) {
+        if !state.path_watches.follow(peer, &connection) {
             continue;
         }
-        state
-            .path_watchers
-            .insert(peer, Some(connection.stable_id()));
         tracing::debug!(target: transport::LOG_TARGET, %peer, "watching the selected path");
         let tx = state.path_changes.clone();
         task::spawn(async move {
@@ -166,10 +162,7 @@ pub(crate) fn nudge_climbing_pairs(
         .iter()
         .filter(|address| address.id != context.rendezvous_id)
         .filter_map(|address| {
-            let kind = kinds::pair_kind(
-                state.path_kinds.get(&address.id).copied(),
-                state.webrtc_admission.selected_kind(address.id),
-            )?;
+            let kind = state.pair_path_kind(address.id)?;
             // The relay is the rung that a route can still climb from.
             (kind == PathKind::Relay).then(|| {
                 let has_session = state
@@ -268,12 +261,7 @@ pub(crate) fn route_to(_state: &EventLoopState, _peer: EndpointId) -> Option<iro
 /// The peers that an alive tick nudges: those whose last reported path is a
 /// `WebRTC` session.
 pub(crate) fn webrtc_riders(state: &EventLoopState) -> Vec<EndpointId> {
-    state
-        .path_kinds
-        .iter()
-        .filter(|(_, kind)| **kind == PathKind::WebRtc)
-        .map(|(peer, _)| *peer)
-        .collect()
+    state.path_watches.peers_on(PathKind::WebRtc)
 }
 
 /// Apply a watcher's report (requirements 3 and 4): drop the session once UDP
@@ -285,18 +273,11 @@ pub(crate) async fn on_path_change(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
-    let PathChange {
-        peer,
-        kind,
-        conn_id,
-    } = change;
-    match state.path_watchers.get(&peer) {
-        Some(Some(watched)) if *watched == conn_id => {}
-        // A replaced connection's watcher.
-        _ => return,
+    if !state.path_watches.record(change) {
+        return;
     }
+    let PathChange { peer, kind, .. } = change;
     tracing::debug!(target: transport::LOG_TARGET, %peer, ?kind, "selected path changed");
-    state.path_kinds.insert(peer, kind);
     forget_route_unless_climbing(&mut state.route_dialed, peer, kind);
     // The pair may have just reached WebRTC, or IP: the underlay opens or drops its
     // session now, not at the alive tick.
@@ -372,14 +353,14 @@ pub(crate) fn nudge_known(peer: EndpointId, addrs: &NudgeAddrs) -> Vec<iroh::Tra
 pub(crate) fn proven_by_route(
     peers: impl IntoIterator<Item = EndpointId>,
     direct: &HashMap<EndpointId, DirectState>,
-    watched: &HashMap<EndpointId, Option<usize>>,
+    is_watched: impl Fn(EndpointId) -> bool,
     kind_of: impl Fn(EndpointId) -> Option<PathKind>,
 ) -> Vec<EndpointId> {
     let mut proven: Vec<EndpointId> = peers
         .into_iter()
         .filter(|peer| {
             direct.get(peer) != Some(&DirectState::Direct)
-                && !watched.contains_key(peer)
+                && !is_watched(*peer)
                 && kind_of(*peer) == Some(PathKind::Multihop)
         })
         .collect();
@@ -393,9 +374,13 @@ pub(crate) fn prove_by_route(
     state: &mut EventLoopState,
     peers: impl IntoIterator<Item = EndpointId>,
 ) -> Vec<EndpointId> {
-    let proven = proven_by_route(peers, &state.direct, &state.path_watchers, |peer| {
-        state.pair_path_kind(peer)
-    });
+    let watches = &state.path_watches;
+    let proven = proven_by_route(
+        peers,
+        &state.direct,
+        |peer| watches.is_watched(peer),
+        |peer| state.pair_path_kind(peer),
+    );
     for peer in &proven {
         tracing::info!(target: transport::LOG_TARGET, %peer, "pair is off the relay on a multihop route; proven");
         mark_proven(state, *peer);
@@ -430,7 +415,7 @@ fn awaits_a_lane(state: &EventLoopState, peer: EndpointId) -> bool {
         .as_ref()
         .is_some_and(|handle| handle.has_session(&peer));
     state.direct.get(&peer) == Some(&DirectState::Direct)
-        && !state.path_watchers.contains_key(&peer)
+        && !state.path_watches.is_watched(peer)
         && state.pair_path_kind(peer) == Some(PathKind::Multihop)
         && !has_session
 }

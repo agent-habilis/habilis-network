@@ -59,7 +59,7 @@ impl EventLoopState {
             return PathLabel::Multihop;
         }
         let selected: Option<PathKind> = self.webrtc_admission.selected_kind(peer);
-        let watched: Option<PathKind> = self.path_kinds.get(&peer).copied();
+        let watched: Option<PathKind> = self.path_watches.kind(peer);
         let kind: PathKind = selected.or(watched).unwrap_or(PathKind::None);
         PathLabel::from(kind)
     }
@@ -91,11 +91,7 @@ impl EventLoopState {
 
     fn peer_link(&self, peer: EndpointId, ledger: &LedgerView) -> PeerLink {
         // A pinned peer takes multihop paths only, and a pair may have no path watcher to report one.
-        let reported: PathKind = self
-            .path_kinds
-            .get(&peer)
-            .copied()
-            .unwrap_or(PathKind::None);
+        let reported: PathKind = self.path_watches.kind(peer).unwrap_or(PathKind::None);
         let kind: PathKind = if ledger.pinned.contains(&peer) {
             PathKind::Multihop
         } else {
@@ -307,8 +303,8 @@ mod tests {
         let (bob, carol) = (endpoint_id(1), endpoint_id(2));
         state.webrtc_admission.note_success(bob);
         state.link(carol);
-        state.path_kinds.insert(bob, PathKind::WebRtc);
-        state.path_kinds.insert(carol, PathKind::Ip);
+        state.path_watches.assume_kind(bob, PathKind::WebRtc);
+        state.path_watches.assume_kind(carol, PathKind::Ip);
         state.note_peer_endpoint(nick("bob"), EndpointAddr::new(bob));
 
         let snapshot = state.topology_snapshot();
@@ -426,7 +422,7 @@ mod tests {
             "unknown label formats in lowercase"
         );
 
-        state.path_kinds.insert(bob, PathKind::Ip);
+        state.path_watches.assume_kind(bob, PathKind::Ip);
         assert_eq!(
             state.peer_path(bob),
             PathLabel::Ip,
@@ -439,7 +435,7 @@ mod tests {
         );
 
         // A pinned peer reports multihop even if an earlier watched kind was relay.
-        state.path_kinds.insert(carol, PathKind::Relay);
+        state.path_watches.assume_kind(carol, PathKind::Relay);
         state.webrtc_admission = SignalAdmission::new(1);
         state.webrtc_admission.note_success(dave);
         state.webrtc_admission.plan_dial(carol, true);

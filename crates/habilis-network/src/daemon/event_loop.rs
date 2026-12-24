@@ -3496,7 +3496,9 @@ mod route_wake_tests {
                 );
                 state.multihop = Some(me.clone());
                 state.note_peer_endpoint(nick("dst"), EndpointAddr::new(dst.app_id().get()));
-                state.path_kinds.insert(dst.app_id().get(), PathKind::Relay);
+                state
+                    .path_watches
+                    .assume_kind(dst.app_id().get(), PathKind::Relay);
 
                 nudge_climbing_pairs(&mut state, &context, true);
                 let dst_key = dst.app_id().get();
