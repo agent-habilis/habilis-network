@@ -1048,9 +1048,10 @@ pub const RELAY_RUNG_STAGGER: Duration = Duration::from_secs(1);
 /// more than this.
 pub const RELAY_SPEED_GRACE: Duration = Duration::from_secs(1);
 
-/// How long the first home of an endpoint has to connect before the endpoint measures again. The
-/// choice can come from a result of some minutes ago, and a caller waits 5 s for the home.
-pub const RELAY_FIRST_HOME_WAIT: Duration = Duration::from_secs(2);
+/// How long the probe of a kept home relay has to be accepted before the relay counts as silent.
+/// The probe asks for no QUIC address discovery, so blocked UDP does not slow it, and a silent
+/// relay still leaves a caller, which waits 5 s, the time to measure again.
+pub const RELAY_KEPT_PROBE: Duration = Duration::from_secs(2);
 
 /// The most that a measurement of a relay list may take, in probe windows ([`RELAY_RUNG_PROBE`]).
 /// A probe ends within 1 window, and it takes some more to bind and close its endpoint.

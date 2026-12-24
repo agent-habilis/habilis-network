@@ -40,6 +40,7 @@ mod stoppable_task;
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
+use std::slice;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -71,7 +72,7 @@ use crate::lookup::HomePolicy;
 use crate::protocol::meshes::RelayChoice;
 use crate::util::jitter::Spread;
 use crate::util::tuning::{
-    self, RELAY_FIRST_HOME_WAIT, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_MEASUREMENT_WINDOWS,
+    self, RELAY_KEPT_PROBE, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_MEASUREMENT_WINDOWS,
     RELAY_REPROBE_BACKOFF_MAX, RELAY_REPROBE_BACKOFF_MIN, RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER,
     RELAY_SPEED_GRACE, RELAY_SPEED_MAX_AGE,
 };
@@ -191,8 +192,27 @@ fn rung_config(url: &RelayUrl) -> RelayConfig {
     {
         return webrtc_transport::with_client_identity(config.clone());
     }
+    #[cfg(test)]
+    if let Some(port) = test_qad_port(url) {
+        return webrtc_transport::with_client_identity(config_with_qad(url.clone(), Some(port)));
+    }
     let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
     webrtc_transport::with_client_identity(config_with_qad(url.clone(), qad_port))
+}
+
+/// Relays of a test that ask for QUIC address discovery on a port where nothing answers, as a
+/// relay does from a network that blocks UDP.
+#[cfg(test)]
+static TEST_QAD_PORTS: parking_lot::Mutex<Vec<(RelayUrl, u16)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn test_qad_port(url: &RelayUrl) -> Option<u16> {
+    let ports = TEST_QAD_PORTS.lock();
+    ports
+        .iter()
+        .find(|(asked, _)| asked == url)
+        .map(|(_, port)| *port)
 }
 
 /// The relay config of `url`, with QUIC address discovery on `qad_port`, or none. The QUIC config
@@ -307,7 +327,7 @@ impl Homing {
         times: HomingTimes,
     ) -> n0future_task::JoinHandle<()> {
         n0future_task::spawn(async move {
-            let Some(rung) = first_connected_home(&endpoint, &self.list, times).await else {
+            let Some(rung) = first_accepting_home(&endpoint, &self.list, times).await else {
                 return;
             };
             follow_peer(&endpoint, &self.list, rung, policy, times).await;
@@ -326,32 +346,54 @@ fn first_home(speeds: Option<&[RungSpeed<RelayUrl>]>, first: &RelayUrl) -> Relay
     order.into_iter().next().unwrap_or_else(|| first.clone())
 }
 
-/// Put the first home in the relay map of `endpoint`, and return it. A choice that does not
-/// connect within [`RELAY_FIRST_HOME_WAIT`] proves its measurement wrong, as a kept one can be
-/// minutes old: the result serves nobody else, and the endpoint takes the choice of a new one.
-/// `None` once the endpoint closes.
-async fn first_connected_home(
+/// Put the first home in the relay map of `endpoint`, and return it. A kept choice can be minutes
+/// old, so a probe asks its relay beside the insert, whose home can take seconds: it waits for
+/// QUIC address discovery, and the probe asks for none. A relay that turns the probe away and has
+/// not connected `endpoint` leaves the map before anything can resolve on it, the result serves
+/// nobody else, and the endpoint takes the choice of a new one. `None` once the endpoint closes.
+async fn first_accepting_home(
     endpoint: &Endpoint,
     list: &[RelayUrl],
     times: HomingTimes,
 ) -> Option<RelayUrl> {
     let kept_since = Instant::now().checked_sub(times.remeasure);
+    let kept = speed_book::has_kept(list, kept_since);
     let rung = choose_home(endpoint, list, kept_since, times.probe).await?;
-    let config = Arc::new(rung_config(&rung)); // The relay actor of iroh shares it.
     let tried = Instant::now();
-    endpoint.insert_relay(rung.clone(), config).await;
-    let mut status = endpoint.home_relay_status();
-    let soon = times.probe.min(RELAY_FIRST_HOME_WAIT);
-    if connected_within(endpoint, &mut status, &rung, soon, None).await? {
+    insert_home(endpoint, &rung).await;
+    if !kept || kept_home_stands(endpoint, &rung, times.probe).await? {
         return Some(rung);
     }
+    // The first poll takes the relay out of the map, with no await after the check above.
+    endpoint.remove_relay(&rung).await;
     speed_book::distrust(list, tried);
     // A measurement that another endpoint started since then serves as well.
     let next = choose_home(endpoint, list, Some(tried), times.probe).await?;
-    if next != rung {
-        move_peer(endpoint, &rung, &next, "first").await;
-    }
+    insert_home(endpoint, &next).await;
     Some(next)
+}
+
+/// Put `rung` in the relay map of `endpoint`, which makes it the home.
+async fn insert_home(endpoint: &Endpoint, rung: &RelayUrl) {
+    let config = Arc::new(rung_config(rung)); // The relay actor of iroh shares it.
+    endpoint.insert_relay(rung.clone(), config).await;
+}
+
+/// Whether the kept home of `endpoint` is one to stay on: its relay accepts a probe, or has
+/// already connected the endpoint, as an almost full one that refuses new clients has. The
+/// endpoints that ask at once share one probe, as they share a measurement of a list. `None` once
+/// the endpoint closes.
+async fn kept_home_stands(endpoint: &Endpoint, rung: &RelayUrl, probe: Duration) -> Option<bool> {
+    let within = probe.min(RELAY_KEPT_PROBE);
+    let since = Instant::now().checked_sub(within);
+    let alone = slice::from_ref(rung);
+    let speeds = measurement(alone, within, since, Window::Accepts, endpoint).await;
+    if endpoint.is_closed() {
+        return None;
+    }
+    let speeds = speeds.unwrap_or_default();
+    let accepted = speeds.iter().any(|speed| speed.took.is_some());
+    Some(accepted || home_connected(&endpoint.home_relay_status().get(), rung))
 }
 
 /// The fastest rung of `list` that accepted a relay connection, by [`by_speed`] from the first
@@ -834,7 +876,9 @@ async fn rung_speeds(
             let probes_stopped = probes_stopped.clone();
             async move {
                 let started = Instant::now();
-                let reachable = relay_rung_reachable_at(rung, probe, Some(probes_stopped)).await;
+                let at_refusal = window == Window::Accepts;
+                let reachable =
+                    relay_rung_reachable_at(rung, probe, at_refusal, Some(probes_stopped)).await;
                 (index, reachable.map(|at| at.duration_since(started)))
             }
         })
@@ -1184,14 +1228,18 @@ async fn relay_rung_reachable(
     timeout: Duration,
     stop: Option<watch::Receiver<()>>,
 ) -> bool {
-    relay_rung_reachable_at(rung, timeout, stop).await.is_some()
+    relay_rung_reachable_at(rung, timeout, false, stop)
+        .await
+        .is_some()
 }
 
 /// [`relay_rung_reachable`] with the time at which the probe came online, before its endpoint
-/// closed. `None` when the rung is not reachable.
+/// closed. `None` when the rung is not reachable, and with `ends_at_refusal` as soon as one
+/// connection attempt failed.
 async fn relay_rung_reachable_at(
     rung: &RelayUrl,
     timeout: Duration,
+    ends_at_refusal: bool,
     stop: Option<watch::Receiver<()>>,
 ) -> Option<Instant> {
     if stop.as_ref().is_some_and(is_stopped) {
@@ -1208,10 +1256,26 @@ async fn relay_rung_reachable_at(
         online = n0future_time::timeout(timeout, endpoint.online()) => {
             online.ok().map(|()| Instant::now())
         }
+        () = connection_failed(&endpoint), if ends_at_refusal => None,
         () = stopped(stop) => None,
     };
     endpoint.close().await;
     reachable
+}
+
+/// Resolves once a connection of `endpoint` to its home relay failed.
+async fn connection_failed(endpoint: &Endpoint) {
+    let mut status = endpoint.home_relay_status();
+    while !any_failed(&status.get()) {
+        if status.updated().await.is_err() {
+            return future::pending().await;
+        }
+    }
+}
+
+/// Whether a connection to one of the relays of `statuses` failed.
+fn any_failed(statuses: &[RelayStatus]) -> bool {
+    statuses.iter().any(|relay| relay.last_error().is_some())
 }
 
 /// Resolves once `stop`'s sender is dropped; never without a `stop`.
@@ -1783,6 +1847,52 @@ mod tests {
         tokio::spawn(async move {
             super::follow_peer(&endpoint, &list, rung, HomePolicy::FollowFastest, times).await;
         })
+    }
+
+    /// An endpoint that a relay which is full by now has already connected stays on it: the
+    /// relay refuses the probe, and holds its member. Endpoints that ask at once share the probe.
+    #[test]
+    fn a_kept_relay_that_refuses_the_probe_is_kept_by_the_member_that_it_connected() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            allow_refused_rung_warnings();
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh_relay::server::http_server",
+                "error accepting upgraded connection",
+            );
+            let (behind, _server) = test_relay::spawn_plain().await.expect("a relay");
+            let (near, full, refused) = spawn_filling_relay(&behind).await;
+            let member = build_peer_endpoint(&lookups_on(vec![near.clone()]))
+                .await
+                .expect("a member");
+            member.online().await;
+            let others = [
+                build_peer_endpoint(&lookups_on(vec![refused_rung()]))
+                    .await
+                    .expect("an endpoint"),
+                build_peer_endpoint(&lookups_on(vec![refused_rung()]))
+                    .await
+                    .expect("an endpoint"),
+            ];
+            full.store(true, Ordering::SeqCst);
+            let probe = std_Duration::from_secs(10);
+            let (kept, first, second) = tokio::join!(
+                super::kept_home_stands(&member, &near, probe),
+                super::kept_home_stands(&others[0], &near, probe),
+                super::kept_home_stands(&others[1], &near, probe),
+            );
+
+            assert_eq!(kept, Some(true), "the connected member stays");
+            assert_eq!(
+                (first, second),
+                (Some(false), Some(false)),
+                "the others leave"
+            );
+            assert_eq!(refused.load(Ordering::SeqCst), 1, "one probe for all");
+            member.close().await;
+            for other in others {
+                other.close().await;
+            }
+        });
     }
 
     /// A relay URL in front of `real` that holds each new connection for `delay` before it forwards.
@@ -2980,6 +3090,7 @@ mod tests {
     /// The blob server, whose ticket hands out the address of its endpoint.
     #[cfg(feature = "blob")]
     mod blob_tickets {
+        use std::net::{Ipv4Addr, UdpSocket};
         use std::sync::atomic::Ordering;
         use std::time::Duration as std_Duration;
         use std::{env, fs};
@@ -2993,12 +3104,33 @@ mod tests {
             spawn_slow_relay,
         };
         use crate::blob::{BlobServer, ContentId};
+        use crate::lookup::relay::{self, speed_book};
         use crate::lookup::{build_peer_endpoint, test_relay};
         use crate::transport::PayloadPath;
 
+        /// Makes `relay` ask for QUIC address discovery on a port that never answers, for as long as
+        /// the returned socket lives.
+        fn silence_qad(relay: &RelayUrl) -> UdpSocket {
+            let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free loopback port");
+            let port = silent.local_addr().expect("the bound address").port();
+            relay::TEST_QAD_PORTS.lock().push((relay.clone(), port));
+            silent
+        }
+
+        /// An endpoint of `list` that homes on `home`, and is gone again, with its result kept.
+        async fn warm_book(list: &[RelayUrl], home: &RelayUrl) {
+            let warm = build_peer_endpoint(&lookups_on(list.to_vec()))
+                .await
+                .expect("an endpoint");
+            assert_eq!(home_of(&warm).await, vec![home.clone()], "the kept choice");
+            time::sleep(std_Duration::from_secs(2)).await;
+            warm.close().await;
+        }
+
         /// The relays of a blob ticket that a server mints right after its bind, and of one that it
-        /// mints once its measurement is long over.
-        async fn ticket_relays(list: &[RelayUrl]) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
+        /// mints once its measurement is long over, with the time that the first one took.
+        async fn ticket_relays(list: &[RelayUrl]) -> (Vec<RelayUrl>, Vec<RelayUrl>, std_Duration) {
+            let asked = Instant::now();
             let run: u64 = rand::random();
             let scratch = env::temp_dir().join(format!("habilis-network-relay-ticket-{run}"));
             fs::create_dir_all(&scratch).expect("a scratch directory");
@@ -3017,6 +3149,7 @@ mod tests {
                 .register(&source, content_id.clone())
                 .await
                 .expect("register");
+            let took = asked.elapsed();
             time::sleep(std_Duration::from_secs(4)).await;
             let later = server
                 .register(&source, content_id)
@@ -3026,7 +3159,7 @@ mod tests {
             drop(fs::remove_dir_all(&scratch));
             let early_relays: Vec<RelayUrl> = early.address.relay_urls().cloned().collect();
             let later_relays: Vec<RelayUrl> = later.address.relay_urls().cloned().collect();
-            (early_relays, later_relays)
+            (early_relays, later_relays, took)
         }
 
         /// **A ticket minted right after the bind names the relay that the server stays on.** The
@@ -3044,9 +3177,9 @@ mod tests {
                 let (fast, _fast_server) = test_relay::spawn_plain().await.expect("a local relay");
                 let list = [slow, fast.clone()];
 
-                let (cold, cold_later) = ticket_relays(&list).await;
+                let (cold, cold_later, _) = ticket_relays(&list).await;
                 // The process now holds the result of the measurement.
-                let (warm, warm_later) = ticket_relays(&list).await;
+                let (warm, warm_later, _) = ticket_relays(&list).await;
 
                 assert_eq!(
                     cold_later,
@@ -3060,7 +3193,8 @@ mod tests {
         }
 
         /// **A kept result whose relay is full by now does not keep a ticket without a relay.**
-        /// The result serves the next endpoint at once, and that relay refuses it.
+        /// The result serves the next endpoint at once, and that relay refuses it. The probe
+        /// beside it is refused at once, so the ticket only waits for the next measurement.
         #[test]
         fn a_blob_ticket_names_a_relay_that_accepts_when_the_kept_one_is_full() {
             ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -3072,34 +3206,51 @@ mod tests {
                 let (behind, _near_server) = test_relay::spawn_plain().await.expect("a relay");
                 let (near, full, _refused) = spawn_filling_relay(&behind).await;
                 let (far, _far_server) = test_relay::spawn_plain().await.expect("a relay");
-                let far = spawn_slow_relay(&far, std_Duration::from_millis(400)).await;
+                let far = spawn_slow_relay(&far, std_Duration::from_millis(100)).await;
                 let list = [far.clone(), near.clone()];
-                let warm = build_peer_endpoint(&lookups_on(list.to_vec()))
-                    .await
-                    .expect("an endpoint");
-                assert_eq!(home_of(&warm).await, vec![near], "the kept choice");
-                time::sleep(std_Duration::from_secs(2)).await;
-                warm.close().await;
+                warm_book(&list, &near).await;
 
                 full.store(true, Ordering::SeqCst);
-                let (early, _later) = ticket_relays(&list).await;
-                let at = Instant::now();
-                let next = build_peer_endpoint(&lookups_on(list.to_vec()))
-                    .await
-                    .expect("an endpoint");
-                let home = home_of(&next).await;
-                let took = at.elapsed();
-                next.close().await;
+                let (early, later, took) = ticket_relays(&list).await;
 
                 assert_eq!(
                     early,
                     vec![far.clone()],
                     "the ticket names a relay that accepts"
                 );
-                assert_eq!(home, vec![far], "the next endpoint takes it too");
+                assert_eq!(later, vec![far], "and the server stays on it");
                 assert!(
-                    took < std_Duration::from_secs(2),
-                    "the wrong result served again: {took:?}"
+                    took < std_Duration::from_secs(3),
+                    "the ticket waited for the full relay: {took:?}"
+                );
+            });
+        }
+
+        /// **A kept relay that is slow to become the home is not left for it.** From a network
+        /// that blocks UDP a good relay is the home only once QUIC address discovery gave up.
+        #[test]
+        fn a_kept_relay_that_is_slow_to_become_home_stays_and_stays_trusted() {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                let (near, _near_server) = test_relay::spawn_plain().await.expect("a relay");
+                let (far, _far_server) = test_relay::spawn_plain().await.expect("a relay");
+                let far = spawn_slow_relay(&far, std_Duration::from_millis(400)).await;
+                let list = [far, near.clone()];
+                warm_book(&list, &near).await;
+                let warmed = Instant::now();
+                let _silent = silence_qad(&near);
+
+                let (early, later, took) = ticket_relays(&list).await;
+
+                assert!(
+                    took >= std_Duration::from_millis(2500),
+                    "the premise: the home waits for discovery, {took:?}"
+                );
+                assert_eq!(early, vec![near.clone()], "the ticket names the kept relay");
+                assert_eq!(later, vec![near], "and the server stays on it");
+                assert!(speed_book::has_kept(&list, None), "the result is trusted");
+                assert!(
+                    !speed_book::has_kept(&list, Some(warmed)),
+                    "and nothing was measured again"
                 );
             });
         }
@@ -3116,7 +3267,7 @@ mod tests {
                 );
                 let (live, _live_server) = test_relay::spawn_plain().await.expect("a local relay");
 
-                let (early, _later) = ticket_relays(&[refused_rung(), live.clone()]).await;
+                let (early, _later, _took) = ticket_relays(&[refused_rung(), live.clone()]).await;
 
                 assert_eq!(early, vec![live], "the ticket names the live relay");
             });

@@ -24,6 +24,9 @@ pub(super) enum Window {
     Short,
     /// The whole probe for each relay, so that a slow one has a time too.
     Full,
+    /// Whether the relay accepts at all, for a list of one kept home: the probe ends at its first
+    /// connection error, so that a relay that refuses says so at once.
+    Accepts,
 }
 
 /// The book of the process.
@@ -91,6 +94,11 @@ pub(super) async fn speeds(
         .await
 }
 
+/// Whether the book of the process keeps a result of `list` that started at `not_before` or later.
+pub(super) fn has_kept(list: &[RelayUrl], not_before: Option<Instant>) -> bool {
+    SPEED_BOOK.has_kept(list, not_before)
+}
+
 /// Drop the kept result of `list` in the book of the process, if it started before `before`.
 pub(super) fn distrust(list: &[RelayUrl], before: Instant) {
     SPEED_BOOK.distrust(list, before);
@@ -121,6 +129,12 @@ impl SpeedBook {
     #[cfg(any(test, feature = "iroh-test-utils"))]
     fn forget(&self) {
         self.lists.lock().clear();
+    }
+
+    fn has_kept(&self, list: &[RelayUrl], not_before: Option<Instant>) -> bool {
+        let lists = self.lists.lock();
+        let kept = lists.get(list).and_then(|page| page.kept.as_ref());
+        kept.is_some_and(|kept| Some(kept.started) >= not_before)
     }
 
     fn distrust(&self, list: &[RelayUrl], before: Instant) {
@@ -178,7 +192,7 @@ impl SpeedBook {
         lists.retain(|_, page| page.is_of_use(self.max_age));
         let page = lists.entry(list.to_vec()).or_default();
         // A full caller asks for the time of each relay, which only a full measurement has.
-        let enough = |made: Window| window == Window::Short || made == Window::Full;
+        let enough = |made: Window| window != Window::Full || made == Window::Full;
         if let Some(kept) = &page.kept
             && Some(kept.started) >= not_before
             && enough(kept.window)

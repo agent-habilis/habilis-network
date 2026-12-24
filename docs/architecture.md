@@ -279,7 +279,10 @@ A member with 2 rungs or more binds with no relay, and chooses its home before i
 It times a relay connection to every rung at once, takes the fastest that accepts it, and puts that relay alone in its relay map.
 So the endpoint is online only once it is on the relay that it stays on, and an address that is read then, as for a ticket, names that relay.
 A kept result serves at once.
-A first home that does not connect within 2 s (`RELAY_FIRST_HOME_WAIT`) proves its result wrong, as a relay can fill up or die after it: the result serves nobody else, and the member measures again, so that it still has a home within the 5 s that a caller waits.
+A kept result can be minutes old, so an endpoint that takes its first home from one also probes that relay, beside the connect (`RELAY_KEPT_PROBE`, 2 s, no QUIC address discovery, so blocked UDP does not slow it).
+A probe that the relay accepts changes nothing, however long the connect takes.
+A probe that the relay refuses, or does not answer in time, changes nothing either when the endpoint is connected already: a full relay refuses a new client and holds its member.
+Otherwise the relay leaves the map before anything can name it, the result serves nobody else, and the endpoint measures again.
 With none, the member gets its relay at most 1 s after the first answer, plus the connection to the relay that it chose: in a test with relays that take some hundred milliseconds, about 0.8 s later than a connection to the first one, and 1.4 s with a silent relay on the list.
 If no relay answers, the member takes the first rung of the list and goes on as after a failure.
 One process measures a list once: the member, the blob endpoint and the endpoint of each blob fetch share the result for 5 minutes (`RELAY_SPEED_MAX_AGE`), and they wait for a measurement that is running.
