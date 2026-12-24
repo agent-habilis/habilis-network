@@ -133,7 +133,21 @@ pub(crate) fn ensure_direct(
             // round that fails sends no verdict, so nothing would end it, and it would hide the member
             // from the passes that offer again.
             if want_session {
-                state.want_lane_session(peer, Instant::now());
+                // With no place the node offers to nobody, as it probes nobody below. Only a member that a frame waits
+                // for gets its offer then, and the graft does not renew that want.
+                let now = Instant::now();
+                if state.webrtc_admission.session_fits_without_eviction(peer) {
+                    state.want_lane_session(peer, now);
+                } else if !state.lane_session_wanted(peer, now) {
+                    tracing::debug!(
+                        target: transport::LOG_TARGET,
+                        local = %context.endpoint.id().fmt_short(),
+                        %peer,
+                        holders = %state.webrtc_admission.holders(),
+                        "no place for a session"
+                    );
+                    return false;
+                }
                 webrtc::negotiate_session::negotiate_session(
                     state,
                     context,

@@ -1994,11 +1994,12 @@ mod tests {
                     .warm_or_dial(server.id())
                     .await
                     .expect("a send dials the peer");
+                take_units(&state, 0);
                 retry::retry_sessions(&mut state, &context);
                 assert_eq!(
                     state.webrtc_admission.in_flight(),
                     1,
-                    "after a send, the pair is offered a session"
+                    "after a send, the pair is offered a session, at a full ceiling too"
                 );
 
                 // The dial to a closed signal port would hold its slot for a long deadline.
@@ -3521,14 +3522,62 @@ mod tests {
         (rounds, state)
     }
 
-    /// Pin `peer` to multihop: each unit of the ceiling is taken, so the dial of a member with a route pins it.
-    fn pin(node: &state::EventLoopState, peer: EndpointId) {
-        for unit in 101..=164 {
+    /// Take all units of the ceiling but `free`, each with the session of another peer.
+    fn take_units(node: &state::EventLoopState, free: u8) {
+        for unit in 101..=164 - free {
             node.webrtc_admission
                 .note_success(testing::endpoint_id(unit));
         }
+    }
+
+    /// Pin `peer` to multihop: each unit of the ceiling is taken, so the dial of a member with a route pins it.
+    fn pin(node: &state::EventLoopState, peer: EndpointId) {
+        take_units(node, 0);
         node.webrtc_admission.plan_dial(peer, true);
         assert!(node.webrtc_admission.is_pinned(peer), "the pair is pinned");
+    }
+
+    /// **A node at its cap offers no session that no send asks for.** Each pass offers at most as many sessions as units
+    /// are free, with the rounds in flight counted. A frame that waits for a member is a send, so that member is offered
+    /// a session at a full ceiling too.
+    #[test]
+    fn a_node_at_its_cap_offers_no_session_that_no_send_asks_for() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                // The lowest id of the 4 offers, so each pass offers to the 3 others.
+                let mut ranked = [1, 2, 3, 4];
+                ranked.sort_unstable_by_key(|seed| testing::endpoint_id(*seed));
+                let [own, seeds @ ..] = ranked;
+                for pass in [TickPass::Sessions, TickPass::Direct, TickPass::TopUp] {
+                    for free in [0, 1, 2] {
+                        let (rounds, _) = Box::pin(rounds_of_a_pass(own, &seeds, pass, |node| {
+                            take_units(node, free);
+                        }))
+                        .await;
+                        assert_eq!(
+                            rounds.len(),
+                            usize::from(free),
+                            "{pass:?}, {free} free units"
+                        );
+                    }
+                }
+                let waits = testing::endpoint_id(seeds[0]);
+                for pass in [TickPass::Sessions, TickPass::Direct, TickPass::TopUp] {
+                    let (rounds, _) = Box::pin(rounds_of_a_pass(own, &seeds, pass, |node| {
+                        take_units(node, 0);
+                        node.want_lane_session(waits, clock::Instant::now());
+                    }))
+                    .await;
+                    assert_eq!(
+                        rounds,
+                        [waits],
+                        "{pass:?}, the member that a frame waits for"
+                    );
+                }
+            },
+        );
     }
 
     /// Each pass on a node that wants a session with `blocked` members that `block` holds back and with 1
