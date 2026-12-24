@@ -3302,9 +3302,9 @@ mod tests {
     /// An endpoint that is connected to `relay` and to no other relay.
     async fn relay_endpoint(relay: &iroh::RelayUrl) -> iroh::Endpoint {
         use iroh::RelayMode;
-        use iroh::endpoint::presets;
+        use iroh::endpoint::{Builder, presets};
 
-        let builder: iroh::endpoint::Builder = iroh::Endpoint::builder(presets::Minimal)
+        let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::custom([relay.clone()]))
             .alpns(vec![HOLDER_ALPN.to_vec()]);
         let endpoint: iroh::Endpoint = builder.bind().await.expect("an endpoint on a local relay");
