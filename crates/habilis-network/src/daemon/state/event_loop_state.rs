@@ -36,16 +36,19 @@ use iroh::{EndpointAddr, EndpointId};
 
 use super::own_run_gate::{OwnRunGate, own_run_gate};
 use super::proof_exchange::ProofExchange;
+use super::refusals::{Refusals, Refuser};
 use crate::chunk_fetch::{ChunkServeBudget, Fetches};
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
+use crate::gossip::NameRefusal;
 use crate::gossip::digest_round::DigestRound;
 use crate::gossip::outstanding_pulls::OutstandingPulls;
 use crate::gossip::serve_budget::ServeBudget;
+use crate::lifecycle::heartbeat::QUIET_TTL;
 use crate::lifecycle::suspend_ledger::SuspendLedger;
 use crate::protocol::identity::{Identity, IdentityProof, verify_proof};
 use crate::protocol::meshes::Mesh;
-use crate::protocol::messages::{Authored, Message, Verified, WireFrame};
+use crate::protocol::messages::{Authored, Message, NameHeld, Verified, WireFrame};
 use crate::protocol::{AuthorKey, DedupKey, MeshId, Nickname, ShardGroup, SymmetricKey, UnixSecs};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::bounded_queue::BoundedQueue;
@@ -999,6 +1002,7 @@ pub struct EventLoopState {
     /// Bounded by `QUIET_CAP`: a full book drops its oldest dead session, and refuses a new proof
     /// when every held session is live.
     pub(crate) proofs: ProofExchange,
+    pub(crate) refusals: Refusals,
     /// The proof answer of this run, signed once: every asker gets this same frame.
     own_answer: Option<Verified>,
     /// The proof requests that this node signed, to show that a path-less ask signs none.
@@ -1274,6 +1278,7 @@ impl EventLoopState {
             fetches: Fetches::new(mpsc::unbounded_channel().0),
             teardown_pending: BoundedFifoSet::new(TEARDOWN_PENDING_MAX),
             proofs: ProofExchange::with_cap(QUIET_CAP),
+            refusals: Refusals::default(),
             own_answer: None,
             #[cfg(test)]
             proof_requests_signed: AtomicU64::new(0),
@@ -3338,19 +3343,102 @@ impl EventLoopState {
         mesh: &MeshId,
     ) -> Option<Verified> {
         self.asks_for_proof(alive, own)
-            .then(|| self.proof_request_to(&alive.key(), own, mesh))
+            .then(|| self.proof_request_to(&alive.key(), &alive.author, own, mesh))
     }
 
-    /// The signed request for the proof of `session`.
+    /// The signed request for the proof of `session`, which claims `nickname`. When a member holds that
+    /// nickname, the request names it, and so tells the session that this node refuses it.
     pub(crate) fn proof_request_to(
         &self,
         session: &AuthorKey,
+        nickname: &Nickname,
         own: &Nickname,
         mesh: &MeshId,
     ) -> Verified {
         #[cfg(test)]
         self.proof_requests_signed.fetch_add(1, Ordering::Relaxed);
-        Message::new_proof_request(mesh, own, *session).sign(&self.identity)
+        let claims: bool = self.claims_bound_nickname(session, nickname, own);
+        let holder: Option<iroh::PublicKey> =
+            claims.then(|| self.holder_of(nickname, own)).flatten();
+        let held: Option<NameHeld> =
+            holder.map(|by| NameHeld::new(by, self.silence_of(by, Instant::now())));
+        match held {
+            Some(held) => Message::new_held_name_request(mesh, own, *session, &held),
+            None => Message::new_proof_request(mesh, own, *session),
+        }
+        .sign(&self.identity)
+    }
+
+    /// The member that holds `nickname`: our own member for our own nickname.
+    fn holder_of(&self, nickname: &Nickname, own: &Nickname) -> Option<iroh::PublicKey> {
+        if nickname == own {
+            return self.member_identity.as_ref().map(|member| member.public());
+        }
+        self.proofs
+            .bound_to(nickname, |session| self.session_is_held(session))
+    }
+
+    /// How long `member` has been silent, in seconds: `None` when a session of it is in the roster, or
+    /// when this node holds none that is quiet.
+    fn silence_of(&self, member: iroh::PublicKey, now: Instant) -> Option<JsUint> {
+        let sessions = self.proofs.sessions_of(member);
+        if sessions.iter().any(|session| self.peers.contains(session)) {
+            return None;
+        }
+        let silences = sessions
+            .iter()
+            .filter_map(|session| self.quiet_since.silence(session, now));
+        let least = silences.min()?;
+        Some(JsUint::saturating(least.as_secs()))
+    }
+
+    /// Note a request of a peer that says that another member holds our nickname. Gives the refusal when
+    /// it is news ([`Refusals::news`]). A request of a session that is neither in the roster nor a claimant of our
+    /// nickname says nothing.
+    pub(crate) fn note_name_held(
+        &mut self,
+        request: &Verified,
+        held: NameHeld,
+        own: &Nickname,
+        now: Instant,
+    ) -> Option<NameRefusal> {
+        let key = request.key();
+        let from = if self.peers.contains(&key) {
+            Refuser::Peer(key)
+        } else if request.author == *own {
+            Refuser::Twin
+        } else {
+            return None;
+        };
+        let held_before = self.name_refusal_at(own, now).is_some();
+        let silent_secs: Option<u64> = held
+            .silent_secs
+            .map(|silent| silent.get().min(QUIET_TTL.as_secs()));
+        self.refusals.note(from, silent_secs, now);
+        let after = self.name_refusal_at(own, now)?;
+        self.refusals
+            .news(held_before, after.by_a_peer)
+            .then_some(after)
+    }
+
+    /// The peers that refuse our nickname `own` now: `None` when none does.
+    #[must_use]
+    pub fn name_refusal(&self, own: &Nickname) -> Option<NameRefusal> {
+        self.name_refusal_at(own, Instant::now())
+    }
+
+    fn name_refusal_at(&self, own: &Nickname, now: Instant) -> Option<NameRefusal> {
+        let tally = self
+            .refusals
+            .tally(now, |session| self.peers.contains(session))?;
+        let twin = usize::from(tally.twin_refuses);
+        Some(NameRefusal {
+            nickname: own.clone(),
+            refused_by: tally.peers_that_refuse + twin,
+            peers: self.peers.len() + twin,
+            by_a_peer: tally.peers_that_refuse > 0,
+            silent_secs: tally.silent_secs,
+        })
     }
 
     /// Whether a frame of a session that this node holds no proof for asks for one now: the session is in
@@ -3369,15 +3457,25 @@ impl EventLoopState {
         own: &Nickname,
     ) -> bool {
         // A session of a bound nickname with no proof is no peer yet, and it is asked as well: the
-        // proof is the way in. So is a session that claims OUR nickname (`own`): its proof is the only way to tell
-        // this node that another member holds the nickname, and the start `joined` of the claimant, which a node that
-        // was not yet its neighbor misses, is sent once.
+        // proof is the way in. So is a session that claims OUR nickname (`own`): only its proof shows that it is another
+        // member, which this node then refuses and tells. The start `joined` of the claimant, which a node that was not
+        // yet its neighbor misses, is sent once.
         let asked_for = self.peers.contains(key)
             || nickname == own
             || self
                 .proofs
                 .is_bound(nickname, |session| self.session_is_held(session));
-        asked_for && self.proofs.wants_proof(key, Instant::now())
+        if !asked_for {
+            return false;
+        }
+        // A session with the proof of another member is asked again while it claims a held name: the
+        // request is how it learns that this node refuses it.
+        let now = Instant::now();
+        let names_another = |holder| self.proofs.proves_another(key, holder);
+        let refused_by_proof: bool = self.claims_bound_nickname(key, nickname, own)
+            && self.holder_of(nickname, own).is_some_and(names_another)
+            && self.proofs.may_retry(key, now);
+        refused_by_proof || self.proofs.wants_proof(key, now)
     }
 
     /// The sessions whose ask waits for a warm path and may be tried now, with their nicknames. With an
@@ -3480,8 +3578,8 @@ impl EventLoopState {
     }
 
     /// Hold the proof in the body of a `joined` frame, if it verifies for the author of the frame.
-    /// A frame with an empty or bad body holds none. True means: this is the first proof that shows
-    /// our own nickname bound to another member, which is the join error of this node.
+    /// A frame with an empty or bad body holds none. A proof of another member under our own
+    /// nickname is not held: the nickname of this node is bound to its member.
     ///
     /// `claimant_enters` says that the sender of the frame is in the roster, or is about to be put there by this
     /// frame. Then the proof is ACTIVE: it binds the nickname, replaces the older sessions of its member, and ends
@@ -3495,15 +3593,14 @@ impl EventLoopState {
         mesh: &MeshId,
         own: &Nickname,
         claimant_enters: bool,
-    ) -> bool {
+    ) {
         let Some(proof) = message.joined_proof() else {
-            return false;
+            return;
         };
         let key = message.key();
         let ours = self.member_identity.as_ref().map(|member| member.public());
         if message.author == *own && ours.is_some_and(|ours| proof.identity != ours) {
-            let proved = verify_proof(&proof, &key, message.author.as_ref(), mesh.as_ref());
-            return proved && self.proofs.tell_once(&key);
+            return;
         }
         // Read before the proof is held: holding it drops the older sessions of the same member from the
         // book (a newer run replaces them, and they end with a `left` line), and they must not read as
@@ -3537,7 +3634,6 @@ impl EventLoopState {
             // does not keep the name.
             self.proofs.evict(intruders);
         }
-        false
     }
 
     /// The sessions under `nickname` in the roster (live or quiet) that do not belong to `member`, apart from

@@ -21,7 +21,7 @@ fn a_refused_frame_never_changes_the_roster_and_a_goodbye_of_a_known_key_ends_it
     let facts = RefusedFacts {
         class: any_class(),
         key_known: kani::any(),
-        claims_our_nickname: kani::any(),
+        claims_held_nickname: kani::any(),
     };
 
     let step = Refused::of(facts);
@@ -54,15 +54,16 @@ fn a_refused_frame_never_changes_the_roster_and_a_goodbye_of_a_known_key_ends_it
             "only an address card retains an address"
         );
         assert_eq!(
-            ask_proof, facts.claims_our_nickname,
-            "a card or a data frame asks for the proof exactly when its author claims our nickname"
+            ask_proof, facts.claims_held_nickname,
+            "a card or a data frame asks for the proof exactly when its author claims a held nickname"
         );
     }
     if let Refused::Drop { ask_proof } = step {
         assert_eq!(
             ask_proof,
-            facts.class == KindClass::Alive,
-            "a dropped frame asks for the proof exactly when it is an alive beat"
+            facts.class == KindClass::Alive
+                || (facts.class == KindClass::Membership && facts.claims_held_nickname),
+            "a dropped frame asks for the proof on an alive beat, and on a membership frame of a claim on a held name"
         );
     }
     if facts.class == KindClass::Data {
@@ -70,7 +71,7 @@ fn a_refused_frame_never_changes_the_roster_and_a_goodbye_of_a_known_key_ends_it
             step,
             Refused::Relay {
                 retain_address: false,
-                ask_proof: facts.claims_our_nickname,
+                ask_proof: facts.claims_held_nickname,
             },
             "a data frame is relayed with the mark of a refusal and keeps no address"
         );
@@ -94,7 +95,7 @@ fn a_refused_frame_never_changes_the_roster_and_a_goodbye_of_a_known_key_ends_it
                 ..
             }
         ),
-        "a frame of a claimant of our nickname that is asked for its proof"
+        "a frame of a claimant of a held nickname that is asked for its proof"
     );
     kani::cover!(
         facts.class == KindClass::Goodbye

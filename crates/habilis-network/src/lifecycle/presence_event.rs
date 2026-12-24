@@ -434,7 +434,7 @@ async fn send_proof_ask(
     }
     #[cfg(test)]
     state.note_ask_dial_address(eid);
-    let request = state.proof_request_to(key, context.author, context.mesh);
+    let request = state.proof_request_to(key, nickname, context.author, context.mesh);
     messages::log_out(&request);
     let sent = match request.serialize() {
         Ok(bytes) if dials_back => transport::send_dialing_back(eid, bytes, state).await,

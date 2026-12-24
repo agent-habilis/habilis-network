@@ -18,6 +18,7 @@ mod placement;
 mod proof_book;
 mod proof_exchange;
 mod quiet_book;
+mod refusals;
 mod screen;
 mod socket_bytes;
 mod state_init;
@@ -594,32 +595,19 @@ mod tests {
         assert_eq!(receiver.proofs.bound_refused(), 1, "the refusal is counted");
     }
 
-    /// The nickname of this node is bound to its member key. The first proof of another member for
-    /// it is the join error of this node, told once for each session.
+    /// The nickname of this node is bound to its member key: the proof of another member for it is not held.
     #[test]
-    fn a_proof_of_another_member_for_our_nickname_is_the_join_error_once() {
+    fn a_proof_of_another_member_for_our_nickname_is_not_held() {
         let mut ours = fresh_state();
         let other = fresh_state();
         let mesh = MeshId::from("💬test");
         let mine = nick("alice");
         let joined: messages::Verified = other.own_joined(&mesh, &mine);
 
-        assert!(
-            ours.note_joined_proof(&joined, &mesh, &mine, true),
-            "the first proof of another member for our nickname is told"
-        );
-        assert!(
-            !ours.note_joined_proof(&joined, &mesh, &mine, true),
-            "the same session is told once"
-        );
+        ours.note_joined_proof(&joined, &mesh, &mine, true);
         assert!(
             ours.proofs.proof_of(&other.identity.author_key()).is_none(),
             "the proof is not held: our nickname is not up for binding"
-        );
-        let ours_joined: messages::Verified = ours.own_joined(&mesh, &mine);
-        assert!(
-            !ours.note_joined_proof(&ours_joined, &mesh, &mine, true),
-            "a proof of our own member key is no error"
         );
     }
 
@@ -633,10 +621,7 @@ mod tests {
         let mesh = MeshId::from("💬test");
         let (mine, other_name) = (nick("alice"), nick("bob"));
         let for_bob: messages::Verified = session.own_joined(&mesh, &other_name);
-        assert!(
-            !ours.note_joined_proof(&for_bob, &mesh, &mine, true),
-            "a proof of our own member for another nickname is no error"
-        );
+        ours.note_joined_proof(&for_bob, &mesh, &mine, true);
         assert!(
             ours.proofs
                 .proof_of(&session.identity.author_key())
@@ -666,10 +651,7 @@ mod tests {
         let proof = member.prove(&session.author_key(), "bob", mesh.as_ref(), JsUint::from(6));
         let for_bob: messages::Verified =
             Message::new_joined_with_proof(&mesh, &other_name, &proof).sign(&session);
-        assert!(
-            !ours.note_joined_proof(&for_bob, &mesh, &mine, true),
-            "a proof of our own member for another nickname is no error"
-        );
+        ours.note_joined_proof(&for_bob, &mesh, &mine, true);
         let as_alice: messages::Verified = Message::new_alive(&mesh, &mine).sign(&session);
 
         assert_eq!(

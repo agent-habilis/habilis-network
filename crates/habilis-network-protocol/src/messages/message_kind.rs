@@ -72,7 +72,9 @@ pub enum MessageKind {
         probe: MessageId,
     },
     /// Sent to `to` alone by a member that holds no proof for the current session of `to`; it asks
-    /// `to` for that proof. Never gossiped, empty body. Addressed by author key, like `Pong`: a
+    /// `to` for that proof. When `to` claims a nickname that a member holds, the body is a
+    /// [`NameHeld`](super::NameHeld) and the sender also repeats it for as long as it refuses `to`; else
+    /// the body is empty. Never gossiped. Addressed by author key, like `Pong`: a
     /// nickname is a label that two live sessions can share, and only the asked session answers.
     ProofRequest {
         /// The session whose proof is asked for, by author key.

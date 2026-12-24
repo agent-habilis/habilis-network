@@ -1,3 +1,4 @@
+use crate::gossip::NameRefusal;
 use crate::gossip::held_by_earlier_run::HeldByEarlierRun;
 use crate::protocol::meshes::MeshName;
 use crate::protocol::messages::Authored;
@@ -58,6 +59,8 @@ pub enum NodeEvent {
         /// The run number of the newer run.
         run: u64,
     },
+    /// The first peer refuses our nickname: none did a moment before.
+    NicknameHeld(NameRefusal),
     /// A member went quiet.
     PeerTimeout {
         /// The nickname of the member. A label: two keys can use one.

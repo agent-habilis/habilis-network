@@ -18,8 +18,9 @@
 //! holders, the end result of the binding of a nickname to one key, and not what it heard in the window.
 //! Turning off the 2 sites of the gate
 //! (the binding of the first proof, and the claim of our own nickname) does not change what the observer
-//! hears, because another layer keeps the second key out as well; the held event is the assert that fails when
-//! those 2 sites are off.
+//! hears, because another layer keeps the second key out as well. A holder is also told when only the observer
+//! refuses it, so the held event of this mesh does not show that the holders refuse each other: the mesh of the 2
+//! holders alone does, in the second test.
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
@@ -166,7 +167,7 @@ async fn binding_settled(alpha: &mut Member, beta: &mut Member, observer: &Membe
             .event_lines
             .iter()
             .chain(&beta.event_lines)
-            .any(|line| line.contains("is held by another member"));
+            .any(|line| line.contains("your nickname dup"));
         let keys: Vec<String> = keys_named(observer, "dup").await;
         match (held, keys.as_slice()) {
             (true, [key]) => {
@@ -216,10 +217,7 @@ async fn heard_from_holders(alpha: &mut Member, beta: &mut Member, observer: &mu
 fn a_second_key_under_a_nickname_is_not_admitted_and_the_two_holders_do_not_see_each_other() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        habilis_network_test_tracing::allow_warn(
-            "habilis_network::lifecycle",
-            "our nickname is held by another member",
-        );
+        habilis_network_test_tracing::allow_warn("habilis_network::lifecycle", "your nickname dup");
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
         let mut alpha = Member::create("dup", &relay).await;
         let mut beta = Member::join("dup", &alpha).await;
@@ -253,7 +251,7 @@ fn a_second_key_under_a_nickname_is_not_admitted_and_the_two_holders_do_not_see_
         let lines: Vec<&String> = alpha.event_lines.iter().chain(&beta.event_lines).collect();
         let held_events: usize = lines
             .iter()
-            .filter(|line| line.contains("is held by another member"))
+            .filter(|line| line.contains("your nickname dup"))
             .count();
 
         alpha.leave().await;
@@ -283,6 +281,43 @@ fn a_second_key_under_a_nickname_is_not_admitted_and_the_two_holders_do_not_see_
         assert!(
             held_events >= 1,
             "no member raised the nickname held event: {held_events}"
+        );
+    });
+}
+
+/// With no third member, only the other node of the nickname can refuse a holder. So the held event here shows
+/// that a node refuses a claim of its own nickname and says it to the claimant.
+#[test]
+fn a_holder_of_a_nickname_is_told_by_the_other_holder_with_no_other_member_there() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        habilis_network_test_tracing::allow_warn(
+            "habilis_network::lifecycle",
+            "Another node uses your nickname dup",
+        );
+        let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
+        let mut alpha = Member::create("dup", &relay).await;
+        let mut beta = Member::join("dup", &alpha).await;
+
+        let started = Instant::now();
+        let mut told = false;
+        while !told && started.elapsed() < SETTLE_DEADLINE {
+            alpha.saw("");
+            beta.saw("");
+            told = alpha
+                .event_lines
+                .iter()
+                .chain(&beta.event_lines)
+                .any(|line| line.contains("Another node uses your nickname dup"));
+            time::sleep(Duration::from_millis(250)).await;
+        }
+
+        alpha.leave().await;
+        beta.leave().await;
+
+        assert!(
+            told,
+            "no holder was told in {SETTLE_DEADLINE:?} that the other node uses its nickname"
         );
     });
 }

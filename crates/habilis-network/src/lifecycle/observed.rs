@@ -323,6 +323,7 @@ mod churn_red {
                     self.keys.lock().expect("the recorder lock").push(key);
                     format!("timeout {nickname}")
                 }
+                NodeEvent::NicknameHeld(refusal) => format!("nickname held: {refusal}"),
                 NodeEvent::PeerReturn { nickname, key } => {
                     self.keys.lock().expect("the recorder lock").push(key);
                     format!("return {nickname}")

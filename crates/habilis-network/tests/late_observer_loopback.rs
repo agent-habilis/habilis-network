@@ -68,10 +68,7 @@ async fn join_as(mesh: &Mesh, nick: &str) -> Membership {
 #[test]
 fn a_late_observer_holds_one_holder_of_a_shared_nickname_within_seconds() {
     let guard = habilis_network_test_tracing::init();
-    guard.allow_warn(
-        "habilis_network::lifecycle",
-        "our nickname is held by another member",
-    );
+    guard.allow_warn("habilis_network::lifecycle", "your nickname alice");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
         let mesh: Mesh = Mesh::try_new(
@@ -125,10 +122,7 @@ fn a_late_observer_holds_one_holder_of_a_shared_nickname_within_seconds() {
 #[test]
 fn an_observer_that_joins_with_the_two_members_holds_one_holder_ten_seconds_later() {
     let guard = habilis_network_test_tracing::init();
-    guard.allow_warn(
-        "habilis_network::lifecycle",
-        "our nickname is held by another member",
-    );
+    guard.allow_warn("habilis_network::lifecycle", "your nickname alice");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
         let mesh: Mesh = Mesh::try_new(

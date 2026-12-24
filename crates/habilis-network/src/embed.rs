@@ -17,6 +17,7 @@ pub use crate::daemon::state::TestDrop;
 pub use crate::daemon::state::{
     EventLoopState, KeyOfError, Reach, RosterEntry, RosterSnapshot, Syncing,
 };
+pub use crate::gossip::NameRefusal;
 pub use crate::gossip::app::{AppClass, AppFrameError, InboundApp, NodeApp};
 pub use crate::gossip::event::{NodeEvent, NodeSink, SilentSink};
 pub use crate::gossip::held_by_earlier_run::HeldByEarlierRun;

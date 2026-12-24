@@ -1088,8 +1088,8 @@ async fn roster_gate(
     let claimant_enters = joined
         && membership_update::leaves_sender_in_roster(verified, state)
         && membership_update::heard_live(verified, state);
-    if joined && state.note_joined_proof(verified, context.mesh, context.author, claimant_enters) {
-        report_nickname_held(context);
+    if joined {
+        state.note_joined_proof(verified, context.mesh, context.author, claimant_enters);
     }
     end_displaced_sessions(verified, state, app, context).await;
     let admitted = state.admits_session(verified, context.author);
@@ -1134,7 +1134,7 @@ async fn roster_gate(
     let step = Refused::of(RefusedFacts {
         class: KindClass::of(&verified.kind),
         key_known: state.peers.contains(&key) || state.quiet.contains(&key),
-        claims_our_nickname: verified.author == *context.author,
+        claims_held_nickname: state.claims_bound_nickname(&key, &verified.author, context.author),
     });
     match step {
         Refused::EndSession => {
@@ -1164,16 +1164,6 @@ async fn roster_gate(
             None
         }
     }
-}
-
-/// Tell the operator that another member holds our nickname: the line that the app maps to its `nickname_held` event.
-fn report_nickname_held(context: &HandlerCtx<'_>) {
-    let line = format!(
-        "The nickname {} is held by another member with another key. The two nodes do not accept the frames of each other",
-        context.author
-    );
-    tracing::warn!(target: "habilis_network::lifecycle", nickname = %context.author, "our nickname is held by another member");
-    context.sink.emit(NodeEvent::Error(line));
 }
 
 /// End the sessions that a proof displaced: the sessions of other members under a nickname that the proof bound
@@ -1315,6 +1305,19 @@ async fn answer_proof_request(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
+    // A request that names another member as the holder of our nickname says that its sender refuses
+    // us: there is nothing to prove. A request that names our own member is an ask like any other.
+    let our_member = state.member_identity.as_ref().map(|member| member.public());
+    if let Some(held) = message.name_held()
+        && *to == state.identity.author_key()
+        && our_member != Some(held.by)
+    {
+        if let Some(refusal) = state.note_name_held(message, held, context.author, Instant::now()) {
+            tracing::warn!(target: "habilis_network::lifecycle", nickname = %context.author, "{refusal}");
+            context.sink.emit(NodeEvent::NicknameHeld(refusal));
+        }
+        return;
+    }
     let Some(eid) = return_path(state, &message.key()) else {
         tracing::debug!(target: "habilis_network::gossip", asker = %message.author, "proof answer skipped: no path");
         return;
@@ -1874,11 +1877,7 @@ async fn restore_lost_proof(
         return;
     }
     let live = state.peers.contains(&key) && membership_update::heard_live(verified, state);
-    // The first proof that shows our own nickname bound to another member is the held error: the copy that reads it
-    // first raises it, as the first arrival does, or the signal (`tell_once`) is spent with no line.
-    if state.note_joined_proof(verified, context.mesh, context.author, live) {
-        report_nickname_held(context);
-    }
+    state.note_joined_proof(verified, context.mesh, context.author, live);
     if live {
         end_displaced_sessions(verified, state, app, context).await;
     }
@@ -2226,7 +2225,7 @@ mod first_contact_tests {
 
     use crate::daemon::state::{Overlay, RendezvousFlag};
     use crate::gossip::digest_round::RootVerdict;
-    use crate::gossip::merge_ctx;
+    use crate::gossip::{NameRefusal, merge_ctx};
     use crate::lifecycle;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
     use crate::transport::UdpTransport;
@@ -3554,6 +3553,30 @@ mod first_contact_tests {
         }
     }
 
+    /// A sink that keeps the reports that peers refuse our nickname.
+    #[derive(Default)]
+    pub(super) struct SeenRefusals(Mutex<Vec<NameRefusal>>);
+
+    impl SeenRefusals {
+        pub(super) fn all(&self) -> Vec<NameRefusal> {
+            self.0
+                .lock()
+                .expect("the report lock is not poisoned")
+                .clone()
+        }
+    }
+
+    impl NodeSink for SeenRefusals {
+        fn emit(&self, event: NodeEvent) {
+            if let NodeEvent::NicknameHeld(refusal) = event {
+                self.0
+                    .lock()
+                    .expect("the report lock is not poisoned")
+                    .push(refusal);
+            }
+        }
+    }
+
     /// A sink that keeps the text of each error line.
     #[derive(Default)]
     struct ErrorLines(Mutex<Vec<String>>);
@@ -3784,21 +3807,97 @@ mod first_contact_tests {
         });
     }
 
-    /// The claimant of OUR nickname (another member with its own key) is asked for its proof, as the claimant of a
-    /// bound nickname is. Else the nickname-held event depends on one frame, the `joined` that the claimant sends at its
-    /// start: a node that is not yet a neighbor of the claimant misses it, and nothing sends it again. Here the start
-    /// `joined` never arrives, the `alive` frames of the claimant do, and the answer to the ask raises the event once.
+    /// A joined frame is signed once for each run. A copy of it gives back the proof that its session lost:
+    /// pending while the session is not in the roster, active once it is.
     #[test]
-    fn the_claimant_of_our_nickname_is_asked_for_its_proof_and_its_answer_raises_the_held_event() {
+    fn a_copy_of_a_joined_frame_gives_back_the_proof_that_its_session_lost() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "habilis_network::lifecycle",
-                "our nickname is held by another member",
-            );
             let node = Node::spawn().await;
-            let lines = ErrorLines::default();
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let name = nick("bob");
+            let member = Identity::generate();
+            let joined_of = |session: &Identity| -> Verified {
+                let proof = member.prove(
+                    &session.author_key(),
+                    "bob",
+                    node.mesh.as_ref(),
+                    JsUint::from(1),
+                );
+                Message::new_joined_with_proof(&node.mesh, &name, &proof).sign(session)
+            };
+            let (away, here) = (Identity::generate(), Identity::generate());
+
+            super::restore_lost_proof(&joined_of(&away), &mut state, &mut app, &context).await;
+            assert!(
+                state.proofs.has_pending(&away.author_key()),
+                "the copy gave no proof back to a session that is not in the roster"
+            );
+
+            state.peers.insert(here.author_key());
+            super::restore_lost_proof(&joined_of(&here), &mut state, &mut app, &context).await;
+            assert!(
+                state.proofs.proof_of(&here.author_key()).is_some(),
+                "the copy gave no active proof back to a session that is in the roster"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A refuser says that it refuses when a refused frame comes, chat too: a node that talks sends no
+    /// `alive`.
+    #[test]
+    fn a_refused_chat_frame_of_a_claimant_has_its_proof_asked_with_the_holder_named() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let name = nick("bob");
+            let (holder, claimant) = (Identity::generate(), Identity::generate());
+            let member = Identity::generate();
+            let proof = member.prove(
+                &holder.author_key(),
+                "bob",
+                node.mesh.as_ref(),
+                JsUint::from(1),
+            );
+            let joined = Message::new_joined_with_proof(&node.mesh, &name, &proof).sign(&holder);
+            let chat = Message::new_app(&node.mesh, &name, frame_params("app_msg", None, "hi"))
+                .sign(&claimant);
+
+            for frame in [joined, chat] {
+                let bytes = frame.serialize().expect("serialize").into_bytes();
+                ingest(bytes, &mut state, &mut app, &context).await;
+            }
+
+            let key = claimant.author_key();
+            assert!(!state.peers.contains(&key), "the gate let the claimant in");
+            assert!(
+                !state.proofs.deferred_is_empty(),
+                "the refused chat frame set off no request for a proof"
+            );
+            let request = state.proof_request_to(&key, &name, &nick("reader"), &node.mesh);
+            assert_eq!(
+                request.name_held().map(|held| held.by),
+                Some(member.public()),
+                "the request does not name the member that holds the nickname"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The claimant of OUR nickname (another member with its own key) is asked for its proof, and the request
+    /// names our member: that is how it learns that this node holds the name. Its proof tells us nothing, so
+    /// an old copy of it cannot raise a report here.
+    #[test]
+    fn the_claimant_of_our_nickname_is_told_who_holds_it_and_its_proof_raises_no_event() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let refusals = SeenRefusals::default();
             let context = HandlerCtx {
-                sink: &lines,
+                sink: &refusals,
                 ..node.context()
             };
             let mut state = fresh_state();
@@ -3819,12 +3918,19 @@ mod first_contact_tests {
                 &context,
             )
             .await;
-
             assert_eq!(
                 state.proof_requests_signed.load(Ordering::Relaxed),
                 1,
-                "the claimant of our nickname was not asked for its proof: the held event waits for one frame"
+                "the claimant of our nickname was not asked for its proof"
             );
+            let ours = state.member_identity.as_ref().map(|member| member.public());
+            let request = state.proof_request_to(&key, &node.author, &node.author, &node.mesh);
+            assert_eq!(
+                request.name_held().map(|held| held.by),
+                ours,
+                "the request does not name our member as the holder"
+            );
+
             let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
             let proof = other_member.prove(&key, name, mesh_text, JsUint::from(1));
             let answer: Verified =
@@ -3836,18 +3942,54 @@ mod first_contact_tests {
                 &context,
             )
             .await;
-            let seen: Vec<String> = lines
-                .0
-                .lock()
-                .expect("the lines lock is not poisoned")
-                .clone();
-            let held: usize = seen
-                .iter()
-                .filter(|line| line.contains("is held by another member"))
-                .count();
             assert_eq!(
-                held, 1,
-                "the answer of the claimant did not raise the held event once"
+                refusals.all(),
+                [],
+                "the proof of a claimant raised a report"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A restart under the same nickname gets the old frames of its predecessor: the `left` and then the `joined` with
+    /// its proof. That member is gone, so it holds no nickname and there is nothing to tell the operator.
+    #[test]
+    fn the_proof_of_a_claimant_that_said_goodbye_does_not_raise_the_held_event() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let refusals = SeenRefusals::default();
+            let context = HandlerCtx {
+                sink: &refusals,
+                ..node.context()
+            };
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let (claimant, other_member) = (Identity::generate(), Identity::generate());
+            let key = claimant.author_key();
+            let goodbye: Verified = Message::new_left(&node.mesh, &node.author).sign(&claimant);
+            ingest(
+                goodbye.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
+            let proof = other_member.prove(&key, name, mesh_text, JsUint::from(1));
+            let old_joined: Verified =
+                Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&claimant);
+            ingest(
+                old_joined.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+            assert_eq!(
+                refusals.all(),
+                [],
+                "a member that said goodbye raised the report"
             );
             node.endpoint.close().await;
         });
@@ -3969,7 +4111,7 @@ mod first_contact_tests {
 
     /// A claimant of OUR nickname that is chatty sends no `Alive` (a node that broadcast something recently sends none):
     /// its frames are a `PeerInfo` and app frames, which the gate refuses as no membership kind. The first of them is
-    /// asked for its proof too, once for each wait of the retry clock, and the answer raises the held event.
+    /// asked for its proof too, once for each wait of the retry clock.
     #[test]
     fn a_chatty_claimant_of_our_nickname_is_asked_for_its_proof_by_its_other_frames() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -7876,48 +8018,6 @@ mod first_contact_tests {
         });
     }
 
-    #[test]
-    fn a_copy_that_goes_through_the_restore_still_raises_the_held_event_once() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "habilis_network::lifecycle",
-                "our nickname is held by another member",
-            );
-            let node = Node::spawn().await;
-            let lines = ErrorLines::default();
-            let context = HandlerCtx {
-                sink: &lines,
-                ..node.context()
-            };
-            let mut state = fresh_state();
-            let mut app = Inert;
-            let (claimant, other_member) = (Identity::generate(), Identity::generate());
-            let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
-            let proof =
-                other_member.prove(&claimant.author_key(), name, mesh_text, JsUint::from(1));
-            let joined: Verified =
-                Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&claimant);
-
-            super::restore_lost_proof(&joined, &mut state, &mut app, &context).await;
-            super::restore_lost_proof(&joined, &mut state, &mut app, &context).await;
-
-            let seen: Vec<String> = lines
-                .0
-                .lock()
-                .expect("the lines lock is not poisoned")
-                .clone();
-            let held: usize = seen
-                .iter()
-                .filter(|line| line.contains("is held by another member"))
-                .count();
-            assert_eq!(
-                held, 1,
-                "the copy spent the held signal without a line, or raised it twice: {seen:?}"
-            );
-            node.endpoint.close().await;
-        });
-    }
-
     /// A proof request that came on a cold unlinked arrival is answered by a dial back: the answer
     /// goes to the endpoint of that arrival, and the pool starts the dial to it at once.
     #[test]
@@ -9688,21 +9788,24 @@ mod dedup_counter_tests {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
 
+    use super::first_contact_tests::SeenRefusals;
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::EventLoopState;
     use crate::gossip::app::{AppClass, InboundApp, NodeApp};
     use crate::gossip::event::{NodeEvent, NodeSink, SilentSink};
     use crate::lifecycle;
     use crate::protocol::identity::Identity;
-    use crate::protocol::messages::{Authored, Verified};
-    use crate::protocol::{AuthorKey, MeshId, Message, MessageKind, PresenceSubtype};
+    use crate::protocol::messages::{Authored, NameHeld, Verified};
+    use crate::protocol::{AuthorKey, MeshId, Message, MessageKind, PresenceSubtype, UnixSecs};
     use crate::testing::{
         TEST_JOIN_AGE, endpoint_id, endpoint_key, fresh_state, nick, peer_info_json,
     };
     use crate::transport::MeshSender;
+    use crate::util::clock::Instant;
     use bytes::Bytes;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     struct Inert;
 
@@ -9909,6 +10012,157 @@ mod dedup_counter_tests {
     fn alive_of(session: &Identity, nickname: &str) -> Bytes {
         let frame = Message::new_alive(&MeshId::from("test"), &nick(nickname)).sign(session);
         frame.serialize().expect("serialize").into_bytes()
+    }
+
+    /// The request that `session`, under `nickname`, sends to `to` while `holder` holds the nickname of `to`.
+    fn held_request_of(
+        session: &Identity,
+        nickname: &str,
+        to: AuthorKey,
+        holder: &Identity,
+    ) -> Bytes {
+        let held = NameHeld::new(holder.public(), None);
+        let frame =
+            Message::new_held_name_request(&MeshId::from("test"), &nick(nickname), to, &held)
+                .sign(session);
+        frame.serialize().expect("serialize").into_bytes()
+    }
+
+    #[test]
+    fn a_claimant_counts_the_refusal_of_a_peer_and_of_the_holder_of_its_nickname() {
+        let (peer, holder) = (Identity::generate(), Identity::generate());
+        let (member, mut reader) = (Identity::generate(), fresh_state());
+        let us = reader.identity.author_key();
+        reader.peers.insert(peer.author_key());
+        let refusals = SeenRefusals::default();
+
+        let reader = reader_expecting(
+            reader,
+            vec![
+                held_request_of(&holder, "reader", us, &member),
+                held_request_of(&peer, "pat", us, &member),
+            ],
+            &refusals,
+            &[
+                (
+                    "habilis_network::lifecycle",
+                    "Another node uses your nickname",
+                ),
+                (
+                    "habilis_network::lifecycle",
+                    "A peer does not accept your nickname",
+                ),
+            ],
+        );
+
+        let now = reader
+            .name_refusal(&nick("reader"))
+            .expect("the refusals hold");
+        assert_eq!(
+            (now.refused_by, now.peers, now.by_a_peer),
+            (2, 2, true),
+            "the peer and the other node of the nickname"
+        );
+        let reported: Vec<bool> = refusals
+            .all()
+            .iter()
+            .map(|refusal| refusal.by_a_peer)
+            .collect();
+        assert_eq!(
+            reported,
+            [false, true],
+            "one report for the first refusal, and one when a member refuses too"
+        );
+    }
+
+    #[test]
+    fn the_other_node_adds_no_report_after_a_member_refused() {
+        let (peer, holder) = (Identity::generate(), Identity::generate());
+        let (member, mut reader) = (Identity::generate(), fresh_state());
+        let us = reader.identity.author_key();
+        reader.peers.insert(peer.author_key());
+        let refusals = SeenRefusals::default();
+
+        reader_expecting(
+            reader,
+            vec![
+                held_request_of(&peer, "pat", us, &member),
+                held_request_of(&holder, "reader", us, &member),
+            ],
+            &refusals,
+            &[(
+                "habilis_network::lifecycle",
+                "A peer does not accept your nickname",
+            )],
+        );
+
+        assert_eq!(
+            refusals.all().len(),
+            1,
+            "a member already said which node must change"
+        );
+    }
+
+    #[test]
+    fn a_request_that_names_our_own_member_or_is_replayed_refuses_nothing() {
+        let (holder, stranger, other) = (
+            Identity::generate(),
+            Identity::generate(),
+            Identity::generate(),
+        );
+        let reader = fresh_state();
+        let us = reader.identity.author_key();
+        let ours = reader
+            .member_identity
+            .as_ref()
+            .expect("the state has a member key")
+            .public();
+        let own_member_named = {
+            let held = NameHeld::new(ours, None);
+            let frame =
+                Message::new_held_name_request(&MeshId::from("test"), &nick("reader"), us, &held)
+                    .sign(&holder);
+            frame.serialize().expect("serialize").into_bytes()
+        };
+        // A request that is older than one alive timeout does not put its sender in the roster: it can be a relay's copy
+        // of a frame of a session that is gone. A fresh one does, and then its sender is a peer that refuses us.
+        let replayed = {
+            let held = NameHeld::new(other.public(), None);
+            let mut frame =
+                Message::new_held_name_request(&MeshId::from("test"), &nick("carol"), us, &held);
+            frame.timestamp = UnixSecs::now() - Duration::from_secs(3600);
+            frame
+                .sign(&stranger)
+                .serialize()
+                .expect("serialize")
+                .into_bytes()
+        };
+        // A copy of a request from an earlier run names the session key of that run. Each run has a new key.
+        let earlier_run = held_request_of(
+            &Identity::generate(),
+            "reader",
+            Identity::generate().author_key(),
+            &other,
+        );
+        let refusals = SeenRefusals::default();
+
+        let reader = reader_expecting(
+            reader,
+            vec![own_member_named, replayed, earlier_run],
+            &refusals,
+            &[],
+        );
+
+        assert_eq!(
+            refusals.all(),
+            [],
+            "a request that refuses nothing made a report"
+        );
+        assert_eq!(
+            reader.name_refusal(&nick("reader")),
+            None,
+            "a request that refuses nothing is counted as a refusal"
+        );
     }
 
     /// A state that holds the proof of the live session `bound`, which a member key made for
@@ -10190,57 +10444,109 @@ mod dedup_counter_tests {
         }
     }
 
-    /// A sink that counts the lines that say that our nickname is held by another member.
-    #[derive(Default)]
-    struct HeldLines(Mutex<usize>);
+    /// A node answers 1 proof request of a peer in a minute. A refusal is not answered, so it must not use
+    /// that answer up: the next real request of the same peer gets the proof.
+    #[test]
+    fn a_refusal_does_not_use_up_the_answer_of_a_real_request() {
+        let peer = Identity::generate();
+        let (member, mut reader) = (Identity::generate(), fresh_state());
+        let us = reader.identity.author_key();
+        reader.peers.insert(peer.author_key());
 
-    impl NodeSink for HeldLines {
-        fn emit(&self, event: NodeEvent) {
-            if let NodeEvent::Error(text) = event
-                && text.contains("is held by another member")
-            {
-                *self.0.lock().expect("the count lock is not poisoned") += 1;
-            }
-        }
+        let mut reader = reader_expecting(
+            reader,
+            vec![held_request_of(&peer, "pat", us, &member)],
+            &SeenRefusals::default(),
+            &[(
+                "habilis_network::lifecycle",
+                "A peer does not accept your nickname",
+            )],
+        );
+
+        assert!(
+            reader
+                .proofs
+                .may_answer(&peer.author_key(), Instant::now(), reader.peers.len()),
+            "the refusal used up the answer for the peer"
+        );
+    }
+
+    /// A peer writes the silence of the holder into its frame, so it is never read as more than the quiet limit.
+    #[test]
+    fn a_silence_of_the_holder_beyond_the_quiet_limit_is_read_as_the_limit() {
+        use crate::lifecycle::heartbeat::QUIET_TTL;
+
+        let peer = Identity::generate();
+        let (member, mut reader) = (Identity::generate(), fresh_state());
+        let us = reader.identity.author_key();
+        reader.peers.insert(peer.author_key());
+        let held = NameHeld::new(member.public(), Some(JsUint::from(u32::MAX)));
+        let frame: Bytes =
+            Message::new_held_name_request(&MeshId::from("test"), &nick("pat"), us, &held)
+                .sign(&peer)
+                .serialize()
+                .expect("serialize")
+                .into_bytes();
+
+        let reader = reader_expecting(
+            reader,
+            vec![frame],
+            &SeenRefusals::default(),
+            &[(
+                "habilis_network::lifecycle",
+                "A peer does not accept your nickname",
+            )],
+        );
+
+        assert_eq!(
+            reader
+                .name_refusal(&nick("reader"))
+                .and_then(|refusal| refusal.silent_secs),
+            Some(QUIET_TTL.as_secs()),
+            "no name stays held past the quiet limit, so a longer silence is not possible"
+        );
     }
 
     /// The claimant of a nickname must learn that another member holds it, once, whatever the order of the
-    /// frames of that member: its alive frame (refused under our nickname), its `joined` frame with the proof,
-    /// the same `joined` frame again (a duplicate), and an old copy of a `joined` frame with the same proof
-    /// (stamped 3 days ago, a different frame). Every order of the four gives exactly one line.
+    /// frames of that member: its alive frame and its `joined` frame (both refused under our nickname) and 2
+    /// requests that name it as the holder. Every order of the four gives exactly one report.
     #[test]
     fn the_claimant_of_a_nickname_is_told_once_whatever_the_order_of_the_frames_of_the_other_member()
      {
         let (member, session) = (Identity::generate(), Identity::generate());
-        let alive = alive_of(&session, "reader");
-        let joined = joined_of(&session, &member, "reader", 1);
-        let old = old_joined_of(&session, &member, "reader", 3 * 86_400);
-        let frames = [alive, joined.clone(), joined, old];
         let mut orders = 0_usize;
         for first in 0..4 {
             for second in (0..4).filter(|index| *index != first) {
                 for third in (0..4).filter(|index| *index != first && *index != second) {
                     let fourth = 6 - first - second - third;
+                    let reader = fresh_state();
+                    let us = reader.identity.author_key();
+                    let frames = [
+                        alive_of(&session, "reader"),
+                        joined_of(&session, &member, "reader", 1),
+                        held_request_of(&session, "reader", us, &member),
+                        held_request_of(&session, "reader", us, &member),
+                    ];
                     let arrivals: Vec<Bytes> = [first, second, third, fourth]
                         .iter()
                         .map(|index| frames[*index].clone())
                         .collect();
-                    let lines = HeldLines::default();
+                    let refusals = SeenRefusals::default();
 
                     reader_expecting(
-                        fresh_state(),
+                        reader,
                         arrivals,
-                        &lines,
+                        &refusals,
                         &[(
                             "habilis_network::lifecycle",
-                            "our nickname is held by another member",
+                            "Another node uses your nickname",
                         )],
                     );
 
-                    let told = *lines.0.lock().expect("the count lock is not poisoned");
                     assert_eq!(
-                        told, 1,
-                        "the order {first}, {second}, {third}, {fourth} gave {told} lines that our nickname is held"
+                        refusals.all().len(),
+                        1,
+                        "the order {first}, {second}, {third}, {fourth} did not tell the claimant once"
                     );
                     orders += 1;
                 }

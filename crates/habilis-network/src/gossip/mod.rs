@@ -22,6 +22,8 @@ pub(crate) mod held_by_earlier_run;
 mod ingest_gate;
 pub(crate) mod lan;
 mod merge_ctx;
+mod name_refusal;
+pub use name_refusal::NameRefusal;
 pub(crate) mod outstanding_pulls;
 mod reclaim_reason;
 mod recv;
