@@ -1048,6 +1048,10 @@ pub const RELAY_RUNG_STAGGER: Duration = Duration::from_secs(1);
 /// more than this.
 pub const RELAY_SPEED_GRACE: Duration = Duration::from_secs(1);
 
+/// How long the speeds of a relay list stay good: a peer endpoint that is built within it of a
+/// measurement opens no probe, and a peer endpoint measures again each time that it ends.
+pub const RELAY_SPEED_MAX_AGE: Duration = Duration::from_mins(5);
+
 /// How often the beacon polls whether its current relay rung is still
 /// connected (`timeout(RELAY_RUNG_PROBE, online())` on its own
 /// endpoint). Off the event loop, inside the beacon co-host task.
