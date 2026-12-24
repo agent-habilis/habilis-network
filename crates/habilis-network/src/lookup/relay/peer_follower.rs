@@ -492,6 +492,25 @@ mod tests {
     }
 
     #[test]
+    fn a_home_that_is_back_during_a_failure_measurement_needs_a_clearly_faster_rung() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let close = [speed("home", Some(300)), speed("other", Some(290))];
+        let clearly = [speed("home", Some(300)), speed("other", Some(100))];
+        for (speeds, next) in [
+            (silent_home(), None),
+            (close, None),
+            (clearly, Some("other")),
+        ] {
+            let (mut follower, now) = start(true);
+            let failed = fail(&mut follower, now);
+            follower.measure(failed);
+            follower.read(true, true, failed, Spread::ZERO);
+            let verdict = follower.measured(Some(&speeds), failed, Spread::ZERO);
+            assert_eq!(verdict.next, next, "with {speeds:?}");
+        }
+    }
+
+    #[test]
     fn only_the_periodic_measurement_waits_the_full_window() {
         let _guard = ::habilis_network_test_tracing::init();
         let now = Instant::now();
@@ -529,12 +548,14 @@ mod tests {
         let (mut follower, now) = start(true);
         let due = now + TIMES.remeasure;
         follower.measure(due);
-        let failed = fail(&mut follower, due + Duration::from_secs(1));
+        let first_failed_read = due + Duration::from_secs(1);
+        let failed = fail(&mut follower, first_failed_read);
         let verdict = follower.measured(Some(&silent_home()), failed, Spread::ZERO);
         assert_eq!(verdict.next, None, "the result says nothing of the failure");
-        assert!(
-            matches!(follower.measure(failed), Some(Freshness::Since(_))),
-            "a new one is due at once"
+        assert_eq!(
+            follower.measure(failed),
+            Some(Freshness::Since(first_failed_read)),
+            "a new one is due at once, from the first failed read on"
         );
     }
 
