@@ -104,6 +104,8 @@ pub(super) struct PeerFollower<Rung = RelayUrl, Time = Instant> {
     health: Health<Time>,
     measuring: Measuring<Time>,
     next_read: Time,
+    /// The wait before the next measurement after a failure that moved nothing is twice this.
+    wait: Duration,
 }
 
 impl<Rung, Time> PeerFollower<Rung, Time>
@@ -145,6 +147,7 @@ where
             health,
             measuring,
             next_read: now + times.interval,
+            wait: failed_reads_wait(times),
         }
     }
 
@@ -181,6 +184,7 @@ where
         }
         if connected && probes_answer {
             self.health = Health::Alive;
+            self.wait = failed_reads_wait(self.times);
             if let Measuring::Due {
                 cause: Cause::Failure { .. },
                 ..
@@ -263,11 +267,19 @@ where
                 until: now + self.times.settle,
             };
             self.next_read = now + self.times.interval;
-        } else if failed_since.is_some() {
-            // The failed reads start over, so the next ones measure again.
-            self.health = Health::Alive;
+            self.wait = failed_reads_wait(self.times);
         }
-        self.measuring = self.next_period(now, spread);
+        self.measuring = if next.is_none() && failed_since.is_some() {
+            // Each try that moves nothing waits twice as long, so that a member with no relay does
+            // not connect to every relay again and again for the whole outage.
+            self.wait = self.wait.saturating_mul(2).min(self.times.remeasure);
+            Measuring::Due {
+                at: now + self.wait,
+                cause: Cause::Failure { since: now },
+            }
+        } else {
+            self.next_period(now, spread)
+        };
         Verdict {
             after_failure,
             next,
@@ -288,6 +300,13 @@ where
             cause: Cause::Failure { since },
         }
     }
+}
+
+/// The time that the failed reads of a rung take: the wait of the first try after a failure.
+fn failed_reads_wait(times: HomingTimes) -> Duration {
+    times
+        .interval
+        .saturating_mul(super::RELAY_LIVENESS_FAILS_TO_EVICT)
 }
 
 #[cfg(test)]
@@ -473,16 +492,61 @@ mod tests {
         );
     }
 
+    /// Run the measurement that is due `wait` after `now`, and not before, with no rung to take.
+    /// The reads keep failing meanwhile. Returns the time of its end.
+    fn fruitless_after(
+        follower: &mut PeerFollower<&'static str>,
+        now: Instant,
+        wait: Duration,
+    ) -> Instant {
+        let due = now + wait;
+        let before = due - Duration::from_millis(1);
+        follower.read(false, true, before, Spread::ZERO);
+        assert_eq!(follower.measure(before), None, "not before {wait:?}");
+        assert!(follower.measure(due).is_some(), "due after {wait:?}");
+        follower.measured(None, due, Spread::ZERO);
+        due
+    }
+
     #[test]
-    fn a_failure_with_no_better_rung_waits_for_2_more_failed_reads() {
+    fn each_failure_measurement_that_moves_nothing_doubles_the_wait_up_to_the_period() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        let mut at = fail(&mut follower, now);
+        follower.measure(at);
+        follower.measured(None, at, Spread::ZERO);
+        for seconds in [40, 80, 160, 300, 300] {
+            at = fruitless_after(&mut follower, at, Duration::from_secs(seconds));
+        }
+    }
+
+    #[test]
+    fn a_retry_takes_no_result_from_before_the_last_try() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mut follower, now) = start(true);
         let failed = fail(&mut follower, now);
         follower.measure(failed);
         follower.measured(None, failed, Spread::ZERO);
-        assert_eq!(follower.measure(failed), None, "not at once");
-        let again = fail(&mut follower, failed);
-        assert!(follower.measure(again).is_some(), "after 2 more reads");
+        assert_eq!(
+            follower.measure(failed + TIMES.interval * 4),
+            Some(Freshness::Since(failed)),
+            "newer than the fruitless one"
+        );
+    }
+
+    #[test]
+    fn a_live_read_resets_the_backoff() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        let mut at = fail(&mut follower, now);
+        follower.measure(at);
+        follower.measured(None, at, Spread::ZERO);
+        at = fruitless_after(&mut follower, at, Duration::from_secs(40));
+        follower.read(true, true, at, Spread::ZERO);
+        let again = fail(&mut follower, at);
+        follower.measure(again);
+        follower.measured(None, again, Spread::ZERO);
+        fruitless_after(&mut follower, again, Duration::from_secs(40));
     }
 
     #[test]
