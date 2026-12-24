@@ -7190,13 +7190,23 @@ mod first_contact_tests {
         number: u32,
         port: u16,
     ) -> Verified {
+        unsigned_peer_info(node, (key, by), number, port).sign(by)
+    }
+
+    /// [`numbered_peer_info`] before its signature.
+    fn unsigned_peer_info(
+        node: &Node,
+        (key, by): (&iroh::SecretKey, &Identity),
+        number: u32,
+        port: u16,
+    ) -> Message {
         use crate::protocol::messages::MessageBody;
 
         let address = iroh::EndpointAddr::new(key.public()).with_ip_addr(local(port));
         let mut json = peer_info_json(&node.mesh, key, &address, by);
         json["number"] = serde_json::Value::from(number);
         let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-        Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(by)
+        Message::new_peer_info(&node.mesh, &nick("bob"), body)
     }
 
     /// A session counts its `PeerInfo` frames. The mesh can bring them in another order, or bring one again,
@@ -7230,6 +7240,50 @@ mod first_contact_tests {
                     "[the book, the pool] after row {index}, the PeerInfo {number} that names port {port}"
                 );
             }
+            node.endpoint.close().await;
+        });
+    }
+
+    /// **The address of the session that holds an endpoint stays when another session of it speaks.** A new run
+    /// takes the endpoint, and its proof leaves the table at the cap. The old run, which the roster trusts, holds
+    /// the endpoint again then, with no frame that says so.
+    #[test]
+    fn a_refused_peer_info_keeps_the_address_of_the_session_that_holds_the_endpoint() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            state.proven_endpoints = ProvenEndpoints::new(1);
+            let (key, of_carol) = (iroh::SecretKey::generate(), iroh::SecretKey::generate());
+            let (old, new) = (Identity::generate(), Identity::generate());
+            state.names.insert(old.author_key(), nick("bob"));
+            state.peers.insert(old.author_key());
+
+            let first = numbered_peer_info(&node, (&key, &old), 1, 4001);
+            let mut of_new = unsigned_peer_info(&node, (&key, &new), 1, 4002);
+            of_new.timestamp = first.timestamp + Duration::from_secs(1);
+            let of_new = of_new.sign(&new);
+            let last = numbered_peer_info(&node, (&key, &old), 2, 4003);
+            let other = numbered_peer_info(&node, (&of_carol, &Identity::generate()), 1, 4009);
+            for info in [first, of_new, last, other] {
+                super::handle_peer_info(&info, &mut state, &context).await;
+            }
+            assert_eq!(
+                state.proven_endpoints.holder_of(key.public()),
+                Some(old.author_key()),
+                "the old run holds the endpoint"
+            );
+
+            let refused = numbered_peer_info(&node, (&key, &new), 2, 4004);
+            super::retain_refused_peer_info_address(&refused, &mut state, &node.mesh);
+
+            let entry = state.register_addresses(key.public());
+            let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
+            assert_eq!(
+                ips,
+                [local(4003), local(4004)],
+                "the last address of both runs"
+            );
             node.endpoint.close().await;
         });
     }

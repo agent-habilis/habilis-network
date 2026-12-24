@@ -219,6 +219,7 @@ The mesh can bring the frames in another order, so a node drops a `PeerInfo` wit
 The number is required: a node takes no address and no binding from a `PeerInfo` with no number.
 A node keeps the last address of the session that holds the endpoint, and the last address of 1 other session of it.
 A new address of a session replaces its last one, in the address book and in the pool.
+When one of the 2 sessions ends, its address goes.
 The number of addresses of each kind of an endpoint has a max.
 
 ## 5. Bootstrap

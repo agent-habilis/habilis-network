@@ -1941,9 +1941,20 @@ impl EventLoopState {
         if self.rendezvous_id == Some(endpoint) {
             return;
         }
-        let holds = self.proven_endpoints.holder_of(endpoint) == Some(signer);
+        let holder = self.proven_endpoints.holder_of(endpoint);
         let cards = self.card_addresses.entry(endpoint).or_default();
-        cards.note(signer, holds, number, address);
+        cards.note(signer, number, address, holder);
+    }
+
+    /// The session `key` ended, so a dial does not try its address any more if another session of the endpoint gave
+    /// one.
+    pub(crate) fn forget_card_addresses_of(&mut self, key: AuthorKey) {
+        let cards = self.card_addresses.iter_mut();
+        let changed = cards.filter_map(|(id, cards)| cards.end_session(key).then_some(*id));
+        let changed: Vec<EndpointId> = changed.collect();
+        for endpoint in changed {
+            self.register_addresses(endpoint);
+        }
     }
 
     /// Whether `signer` sent the `PeerInfo` with this `number` before the one whose address is kept for
@@ -1967,7 +1978,8 @@ impl EventLoopState {
             None => self.member_address_of(endpoint),
         };
         let given = self.card_addresses.get(&endpoint);
-        let given = given.into_iter().flat_map(CardAddresses::in_order);
+        let holder = self.proven_endpoints.holder_of(endpoint);
+        let given = given.into_iter().flat_map(|cards| cards.in_order(holder));
         let on_lan = self.lan_grafts.record_of(&endpoint);
         card_addresses::joined(endpoint, given.chain(&hint).chain(on_lan))
     }
@@ -2038,6 +2050,7 @@ impl EventLoopState {
         self.clock_evidence.live_run.remove(&key);
         self.clock_evidence.lapsed_quiet.remove(&key);
         self.proven_endpoints.forget_trust(&key);
+        self.forget_card_addresses_of(key);
         self.seal_keys.remove(&key);
         self.pending_seal_keys
             .retain(|(waiting, _, _)| *waiting != key);

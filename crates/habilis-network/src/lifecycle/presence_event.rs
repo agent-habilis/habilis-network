@@ -202,6 +202,7 @@ pub(crate) async fn end_session(
         // for the key: it goes too, with the state of an endpoint that nothing else binds, and with its
         // pooled connection and cooldown (`end_unbound_endpoints` keeps the shared-endpoint check).
         let retained = state.release_refused_endpoint(&key);
+        state.forget_card_addresses_of(key);
         let hinted = stranger_hints.iter().map(|hint| hint.id);
         end_unbound_endpoints(state, hinted.chain(retained).collect(), leave).await;
         end_pending_endpoints(state).await;

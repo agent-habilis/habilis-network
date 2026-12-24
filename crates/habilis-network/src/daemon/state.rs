@@ -828,6 +828,7 @@ mod tests {
 
     use crate::protocol::messages;
     use crate::transport::probe::PathKind;
+    use crate::transport::proven_endpoints::ProvenEndpoints;
     use crate::transport::webrtc::web_rtc_signal_acceptor;
     use crate::transport::{Lane, PayloadPath};
     use crate::util::tuning;
@@ -1317,6 +1318,73 @@ mod tests {
         let entry = info.expect("the book has the peer").into_endpoint_addr();
         let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
         assert_eq!(ips, [at(4001), at(4002)], "the addresses of both runs");
+    }
+
+    /// **The address of the session that holds an endpoint stays, whatever made it the holder.** A new run takes the
+    /// endpoint before the roster admits it, and the proof table drops that pair at its cap. The old run, which the
+    /// roster trusts, holds the endpoint again then, and it sends no frame for that.
+    #[test]
+    fn a_frame_of_another_session_keeps_the_address_of_the_holder() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (bob, carol) = (endpoint_id(1), endpoint_id(2));
+        let (old, new) = (test_key("old"), test_key("new"));
+        let at = |port| net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+        let told = |port| iroh::EndpointAddr::new(bob).with_ip_addr(at(port));
+        let mut state = fresh_state();
+        state.proven_endpoints = ProvenEndpoints::new(1);
+        state.peers.insert(old);
+        for (signer, stamp, port) in [(old, 100, 4001), (new, 200, 4002)] {
+            state.note_proven_endpoint(signer, bob, UnixSecs::from(stamp));
+            state.note_card_address(signer, 1, told(port));
+        }
+        state.note_card_address(old, 2, told(4003));
+        state.note_proven_endpoint(test_key("carol"), carol, UnixSecs::from(100));
+        assert_eq!(
+            state.proven_endpoints.holder_of(bob),
+            Some(old),
+            "the old run holds the endpoint again"
+        );
+
+        state.note_proven_endpoint(new, bob, UnixSecs::from(200));
+        state.note_card_address(new, 2, told(4004));
+
+        let entry = state.register_addresses(bob);
+        let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
+        assert_eq!(ips, [at(4003), at(4004)], "the last address of both runs");
+    }
+
+    /// **The address of a run goes with its session.** Both runs of a restart that keeps the key of its endpoint gave
+    /// an address, and a dial does not try the one of the run that ended.
+    #[test]
+    fn the_address_of_a_session_that_ended_goes_when_another_session_gave_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let bob = endpoint_id(1);
+        let (old, new) = (test_key("old"), test_key("new"));
+        let at = |port| net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+        let book = memory::MemoryLookup::new();
+        let mut state = fresh_state_with_book(book.clone());
+        state.peers.insert(old);
+        for (signer, stamp) in [(old, 100), (new, 200)] {
+            state.note_proven_endpoint(signer, bob, UnixSecs::from(stamp));
+        }
+        for (signer, port) in [(new, 4002), (old, 4001)] {
+            let address = iroh::EndpointAddr::new(bob).with_ip_addr(at(port));
+            state.note_card_address(signer, 1, address);
+        }
+        state.register_addresses(bob);
+        let in_book = |peer| {
+            let info = book.get_endpoint_info(peer);
+            let entry = info.expect("the book has the peer").into_endpoint_addr();
+            let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
+            ips
+        };
+        assert_eq!(in_book(bob), [at(4001), at(4002)], "both runs");
+
+        state.forget_key(old);
+        assert_eq!(in_book(bob), [at(4002)], "after the end of the old run");
+
+        state.forget_key(new);
+        assert_eq!(in_book(bob), [at(4002)], "the last address of the endpoint");
     }
 
     /// The ladder writes the entry of the rendezvous. A record on the LAN is no proof of an address, and
