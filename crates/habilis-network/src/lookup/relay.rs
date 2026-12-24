@@ -263,7 +263,7 @@ impl Homing {
     /// different rungs reach each other.
     async fn fastest_first(self, endpoint: &Endpoint, probe: Duration) -> Self {
         let speeds = rung_speeds(&self.list, probe, endpoint).await;
-        let list = by_speed(&speeds);
+        let list = by_speed(&speeds, &self.rung);
         let rung = list.first().unwrap_or(&self.rung).clone();
         if rung != self.rung && !endpoint.is_closed() {
             tracing::info!(target: "habilis_network::lookup", from = %self.rung, to = %rung, kind = "fastest", "peer endpoint moves to another relay rung");

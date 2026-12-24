@@ -16,8 +16,8 @@ pub(super) struct RungSpeed<Rung> {
     pub(super) took: Option<Duration>,
 }
 
-/// The rungs of a list in the order that one member prefers them for its own home. `speeds` is in
-/// the order of the list, and its first rung is the current home.
+/// The rungs of a list in the order that one member prefers them for its own home, `home` being
+/// its current one. `speeds` is in the order of the list.
 ///
 /// - A rung that answered comes before one that did not.
 /// - A direct rung comes before a tunnel rung.
@@ -27,14 +27,18 @@ pub(super) struct RungSpeed<Rung> {
 ///
 /// The rungs that did not answer keep the order of the list. If none answered, the order is the
 /// list.
-pub(super) fn by_speed<Rung: Clone + PartialEq>(speeds: &[RungSpeed<Rung>]) -> Vec<Rung> {
+pub(super) fn by_speed<Rung: Clone + PartialEq>(
+    speeds: &[RungSpeed<Rung>],
+    home: &Rung,
+) -> Vec<Rung> {
     let mut order: Vec<&RungSpeed<Rung>> = speeds.iter().collect();
     // The sort is stable, so equal rungs keep the order of the list.
     order.sort_by_key(|speed| {
         let silent = speed.took.is_none();
         (silent, !silent && speed.tunnel, speed.took)
     });
-    if let (Some(home), Some(best)) = (speeds.first(), order.first().copied())
+    let home = speeds.iter().find(|speed| speed.rung == *home);
+    if let (Some(home), Some(best)) = (home, order.first().copied())
         && home.tunnel == best.tunnel
         && let (Some(now), Some(then)) = (home.took, best.took)
         && !clearly_faster(then, now)
@@ -74,12 +78,13 @@ mod tests {
     #[test]
     fn the_fastest_direct_rung_comes_first_and_the_tunnels_after_the_direct_ones() {
         let _guard = ::habilis_network_test_tracing::init();
-        let order = by_speed(&[
+        let speeds = [
             direct("new-york", Some(900)),
             tunnel("tunnel", Some(100)),
             direct("europe", Some(700)),
             direct("asia", Some(200)),
-        ]);
+        ];
+        let order = by_speed(&speeds, &"new-york");
         assert_eq!(
             order,
             ["asia", "europe", "new-york", "tunnel"],
@@ -90,12 +95,13 @@ mod tests {
     #[test]
     fn a_rung_that_did_not_answer_comes_last() {
         let _guard = ::habilis_network_test_tracing::init();
-        let order = by_speed(&[
+        let speeds = [
             direct("full", None),
             tunnel("tunnel", Some(300)),
             direct("down", None),
             direct("far", Some(900)),
-        ]);
+        ];
+        let order = by_speed(&speeds, &"full");
         assert_eq!(
             order,
             ["far", "tunnel", "full", "down"],
@@ -108,28 +114,51 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let by_a_quarter = [direct("home", Some(400)), direct("other", Some(300))];
         assert_eq!(
-            by_speed(&by_a_quarter),
+            by_speed(&by_a_quarter, &"home"),
             ["home", "other"],
             "a quarter less time is not enough"
         );
         let by_little_time = [direct("home", Some(40)), direct("other", Some(10))];
         assert_eq!(
-            by_speed(&by_little_time),
+            by_speed(&by_little_time, &"home"),
             ["home", "other"],
             "30 ms less can be noise"
         );
         let by_a_third = [direct("home", Some(300)), direct("other", Some(200))];
         assert_eq!(
-            by_speed(&by_a_third),
+            by_speed(&by_a_third, &"home"),
             ["other", "home"],
             "a third less time is enough"
         );
     }
 
     #[test]
+    fn the_home_is_the_one_given_and_not_the_first_of_the_list() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let speeds = [direct("other", Some(290)), direct("home", Some(300))];
+        assert_eq!(
+            by_speed(&speeds, &"home"),
+            ["home", "other"],
+            "10 ms less can be noise"
+        );
+    }
+
+    #[test]
+    fn a_home_that_did_not_answer_has_no_claim_to_stay() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let speeds = [direct("other", Some(900)), direct("home", None)];
+        assert_eq!(
+            by_speed(&speeds, &"home"),
+            ["other", "home"],
+            "a silent home comes last"
+        );
+    }
+
+    #[test]
     fn a_tunnel_home_gives_way_to_a_direct_rung() {
         let _guard = ::habilis_network_test_tracing::init();
-        let order = by_speed(&[tunnel("tunnel", Some(100)), direct("direct", Some(150))]);
+        let speeds = [tunnel("tunnel", Some(100)), direct("direct", Some(150))];
+        let order = by_speed(&speeds, &"tunnel");
         assert_eq!(
             order,
             ["direct", "tunnel"],
@@ -140,11 +169,12 @@ mod tests {
     #[test]
     fn a_list_with_no_answer_keeps_its_order() {
         let _guard = ::habilis_network_test_tracing::init();
-        let order = by_speed(&[
+        let speeds = [
             direct("one", None),
             tunnel("two", None),
             direct("three", None),
-        ]);
+        ];
+        let order = by_speed(&speeds, &"two");
         assert_eq!(order, ["one", "two", "three"], "the order of the list");
     }
 }
