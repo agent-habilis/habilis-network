@@ -152,7 +152,10 @@ pub use util::version::VERSION;
 /// `lookup` is `pub(crate)`, so without this agent-share had to keep its own
 /// copy of the list — two constants that must agree, with nothing to make them.
 /// A share and the mesh derived from it should home on one relay, not two.
-pub use lookup::{DEFAULT_RELAY_LIST, DefaultRelay, RelayPath};
+pub use lookup::{
+    ClientIdentity, DEFAULT_RELAY_LIST, DefaultRelay, InvalidClientIdentity, RelayPath,
+    set_client_identity,
+};
 
 // The `NodeApp` / `NodeDriver` seams are `#[async_trait]`, so any consumer
 // implementing them needs the same macro. Re-export it so a downstream crate

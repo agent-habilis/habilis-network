@@ -22,6 +22,8 @@
 //! mDNS and the DHT.
 
 use std::future;
+#[cfg(test)]
+mod client_identity_tests;
 mod default_relay;
 mod peer_follower;
 mod relay_path;
@@ -48,6 +50,9 @@ use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
 pub use default_relay::DefaultRelay;
+pub use habilis_network_iroh_webrtc_transport::{
+    ClientIdentity, InvalidClientIdentity, set_client_identity,
+};
 use peer_follower::{Freshness, Jitter, PeerFollower};
 pub use relay_path::RelayPath;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
@@ -58,6 +63,8 @@ use speed_book::Window;
 #[cfg(feature = "iroh-test-utils")]
 pub(super) use speed_book::forget as forget_speeds;
 pub(crate) use stoppable_task::StoppableTask;
+
+use habilis_network_iroh_webrtc_transport as webrtc_transport;
 
 use crate::protocol::meshes::RelayChoice;
 use crate::util::jitter::Spread;
@@ -172,15 +179,18 @@ pub fn relay_list(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
 /// list is URLs only, on the wire and in the API, so a custom rung that the default list does
 /// not name takes the rule of its scheme. An `https://` rung asks for QUIC address discovery on
 /// the default port. An `http://` rung has no TLS, and QUIC needs TLS, so it asks for none.
+///
+/// Every relay config of the engine comes from here, so each rung of ours carries the identity of the
+/// process. The parsed list holds none, because the app can set it later.
 fn rung_config(url: &RelayUrl) -> RelayConfig {
     if let Some(config) = DEFAULT_RELAY_LIST_CONFIGS
         .iter()
         .find(|config| config.url == *url)
     {
-        return config.clone();
+        return webrtc_transport::with_client_identity(config.clone());
     }
     let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
-    config_with_qad(url.clone(), qad_port)
+    webrtc_transport::with_client_identity(config_with_qad(url.clone(), qad_port))
 }
 
 /// The relay config of `url`, with QUIC address discovery on `qad_port`, or none. The QUIC config
