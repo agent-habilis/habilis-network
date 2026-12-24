@@ -2605,17 +2605,24 @@ mod tests {
     /// the flag turns on, it cuts the open connections, still forwards a plain request, and
     /// refuses the relay upgrade with 403.
     async fn spawn_switchable_relay(real: &RelayUrl) -> (RelayUrl, Arc<AtomicBool>) {
-        spawn_relay_front(real, true).await
+        let (url, full, _refused) = spawn_relay_front(real, true).await;
+        (url, full)
     }
 
     /// A relay URL in front of `real` that is full once the flag turns on: it keeps the open
-    /// connections, and refuses the relay upgrade of a new one with 403.
-    async fn spawn_filling_relay(real: &RelayUrl) -> (RelayUrl, Arc<AtomicBool>) {
+    /// connections, and refuses the relay upgrade of a new one with 403. Also returns the count of
+    /// the upgrades that it refused.
+    // The flag and the count are shared between the fake relay and the test.
+    async fn spawn_filling_relay(real: &RelayUrl) -> (RelayUrl, Arc<AtomicBool>, Arc<AtomicUsize>) {
         spawn_relay_front(real, false).await
     }
 
     // The flag is shared between the fake relay and the test.
-    async fn spawn_relay_front(real: &RelayUrl, cuts: bool) -> (RelayUrl, Arc<AtomicBool>) {
+    async fn spawn_relay_front(
+        real: &RelayUrl,
+        cuts: bool,
+        // The flag and the count are shared between the fake relay and the test.
+    ) -> (RelayUrl, Arc<AtomicBool>, Arc<AtomicUsize>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional};
         let host = real.host_str().expect("the relay URL has a host");
         let real_port = real.port().expect("the relay URL has a port");
@@ -2628,6 +2635,9 @@ mod tests {
         // The flag is shared with the connection tasks of the fake relay and with the test.
         let half_open = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&half_open);
+        // The count is shared with the connection tasks of the fake relay and with the test.
+        let refused = Arc::new(AtomicUsize::new(0));
+        let refusals = Arc::clone(&refused);
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _peer)) = listener.accept().await else {
@@ -2635,6 +2645,7 @@ mod tests {
                 };
                 let flag = Arc::clone(&flag);
                 let upstream = upstream.clone();
+                let refusals = Arc::clone(&refusals);
                 tokio::spawn(async move {
                     if !flag.load(Ordering::SeqCst) {
                         let Ok(mut onward) = TcpStream::connect(&upstream).await else {
@@ -2656,6 +2667,7 @@ mod tests {
                         .windows(7)
                         .any(|window| window.eq_ignore_ascii_case(b"upgrade"));
                     if upgrade {
+                        refusals.fetch_add(1, Ordering::SeqCst);
                         let reply = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
                         drop(stream.write_all(reply.as_bytes()).await);
                         return;
@@ -2672,7 +2684,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/")
             .parse()
             .expect("a literal http URL parses");
-        (url, half_open)
+        (url, half_open, refused)
     }
 
     /// **The rung walk stops when its endpoint closes.**
@@ -3007,7 +3019,7 @@ mod tests {
                 "error accepting upgraded connection",
             );
             let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let (home, full) = spawn_filling_relay(&behind).await;
+            let (home, full, refused) = spawn_filling_relay(&behind).await;
             let (other, _other_server) = test_relay::spawn_plain().await.expect("a local relay");
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
                 .relay_mode(super::one_rung_mode(Some(&home)));
@@ -3030,6 +3042,8 @@ mod tests {
             endpoint.close().await;
             drop(follower.await);
 
+            let probes = refused.load(Ordering::SeqCst);
+            assert!(probes >= 2, "the full home refused {probes} probes");
             assert_eq!(after, vec![home], "the member left its live home");
             assert_eq!(walks, 0, "the home counted as failed");
         });
