@@ -2753,58 +2753,61 @@ mod tests {
         (url, half_open, refused)
     }
 
-    /// **The rung walk stops when its endpoint closes.**
-    ///
-    /// The rung of the endpoint never connects, so the follower walks the list, and every other
-    /// rung accepts the connection and never answers: each probe waits out its time. A fetch that
-    /// closes its endpoint during the walk must not leave the task to bind and probe the rungs that
-    /// remain. The task ends soon after the close, and the probe in flight closes its own endpoint
-    /// (iroh logs an error for an endpoint that is dropped open, and the test fails on it).
+    /// **A measurement in flight ends once its endpoint closes.** A periodic measurement of a live
+    /// home waits the whole probe for each relay, so a silent one holds it for 30 s.
     #[test]
-    fn the_rung_walk_stops_when_its_endpoint_closes() {
+    fn a_measurement_in_flight_stops_when_its_endpoint_closes() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            let mut list = vec![refused_rung()];
-            let mut silent = Vec::new();
-            for _ in 0..3 {
-                let (rung, listener) = spawn_silent_rung().await;
-                list.push(rung);
-                silent.push(listener);
-            }
-            let first = list[0].clone();
+            let (home, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let (silent, listener) = spawn_counting_silent_rung().await;
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
-                .relay_mode(super::one_rung_mode(Some(&first)));
+                .relay_mode(super::one_rung_mode(Some(&home)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
-            let probe = std_Duration::from_secs(3);
-            let times = super::HomingTimes {
-                probe,
-                interval: std_Duration::from_secs(1),
-                return_every: std_Duration::from_hours(1),
-                return_backoff_max: std_Duration::from_hours(1),
-                return_hold: std_Duration::from_hours(1),
-                settle: std_Duration::from_secs(10),
-                remeasure: std_Duration::from_hours(1),
-                jitter: super::Jitter::OFF,
+            home_of(&endpoint).await;
+            let mut times = measure_times(std_Duration::from_secs(1));
+            times.probe = std_Duration::from_secs(30);
+            let follower = follow_from(endpoint.clone(), vec![home.clone(), silent], home, times);
+            // The measurement of the start gives up on the silent relay 1 s after the home
+            // answers. The next connection to it is of a periodic measurement.
+            let periodic = async {
+                while listener.load(Ordering::SeqCst) < 2 {
+                    time::sleep(std_Duration::from_millis(50)).await;
+                }
             };
-            let follower = follow_from(endpoint.clone(), list, first, times);
+            time::timeout(std_Duration::from_secs(20), periodic)
+                .await
+                .expect("a periodic measurement probes the silent relay");
 
-            // The first walk starts after the 3 s that the rung gets to connect, and it takes 9 s.
-            time::sleep(std_Duration::from_millis(4500)).await;
             endpoint.close().await;
-            let ended = time::timeout(std_Duration::from_secs(2), follower).await;
+            let ended = time::timeout(std_Duration::from_secs(5), follower).await;
 
             assert!(
                 ended.is_ok(),
-                "the walk went on for more than 2 s after its endpoint closed"
+                "the measurement went on after its endpoint closed"
             );
         });
+    }
+
+    /// [`spawn_silent_rung`] with the count of the connections that it accepted.
+    async fn spawn_counting_silent_rung() -> (RelayUrl, Arc<AtomicUsize>) {
+        let listener: AsyncListener = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a free loopback port");
+        let port = listener.local_addr().expect("the bound address").port();
+        // The count is shared with the accept task and with the test.
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            let mut held: Vec<TcpStream> = Vec::new();
+            while let Ok((stream, _peer)) = listener.accept().await {
+                held.push(stream);
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/")
+            .parse()
+            .expect("a literal http URL parses");
+        (url, accepted)
     }
 
     /// A relay URL on a local port that accepts connections and never answers.
@@ -3410,26 +3413,33 @@ mod tests {
     #[test]
     fn the_member_and_the_blob_endpoint_share_one_home_rung() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (first, _first_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let (second, second_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let lookups = lookups_on(vec![first.clone(), second]);
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh_relay::server::http_server",
+                "error accepting upgraded connection",
+            );
+            let (behind, slow_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let slow = spawn_slow_relay(&behind, std_Duration::from_millis(400)).await;
+            let (fast, _fast_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let lookups = lookups_on(vec![slow, fast.clone()]);
             let blob = build_peer_endpoint(&lookups)
                 .await
                 .expect("a blob endpoint");
+            assert_eq!(
+                home_of(&blob).await,
+                vec![fast.clone()],
+                "the blob endpoint"
+            );
+
             let (member, _handle) = build_peer_webrtc(&lookups, TransportOpts::default())
                 .await
                 .expect("a member endpoint");
-
-            assert_eq!(
-                home_of(&blob).await,
-                vec![first.clone()],
-                "the blob endpoint"
-            );
-            // Both endpoints read one measurement.
-            wait_for_speed_probes(&second_server, 1).await;
-            assert_eq!(home_of(&member).await, vec![first], "the member endpoint");
+            assert_eq!(home_of(&member).await, vec![fast], "the member endpoint");
+            time::sleep(std_Duration::from_secs(2)).await;
             blob.close().await;
             member.close().await;
+
+            // No endpoint homes on the slow relay, so only a measurement connects to it.
+            assert_eq!(relay_clients(&slow_server), 1, "1 measurement serves both");
         });
     }
 

@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use habilis_network::iroh::RelayUrl;
-use habilis_network::membership::{
-    self, Blocking, Inspect, InspectTest, Membership, Request, Rung,
-};
+use habilis_network::membership::{self, Blocking, Inspect, InspectTest, Membership, Request};
 use habilis_network::net::{Bind, test_relay};
 use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
@@ -118,12 +116,11 @@ impl Member {
             .max_connections(MIN_MAX_CONNECTIONS)
     }
 
-    /// Take the direct paths away from this member.
-    async fn block_ip(&self) {
+    /// Take UDP away from every member of this process.
+    async fn block_udp(&self) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockRung {
-                    rung: Rung::Ip,
+                Request::Blocking(Blocking::BlockUdp {
                     blocked: true,
                     reply,
                 })
@@ -184,11 +181,16 @@ fn moves(from: &RelayUrl, to: &RelayUrl) -> usize {
         .count()
 }
 
-/// Wait until a member moved its home from `from` to `to`.
-async fn wait_for_move(from: &RelayUrl, to: &RelayUrl) -> bool {
+/// Wait until a member chose `home` as its first home.
+async fn wait_for_home(home: &RelayUrl) -> bool {
+    let chosen = format!("relay={home}");
     let started = Instant::now();
     while started.elapsed() < HOME_DEADLINE {
-        if moves(from, to) > 0 {
+        let logs = habilis_network_test_tracing::captured_logs();
+        let mut homes = logs
+            .lines()
+            .filter(|line| line.contains("peer endpoint homes on a relay rung"));
+        if homes.any(|line| line.split_whitespace().any(|field| field == chosen)) {
             return true;
         }
         time::sleep(Duration::from_millis(200)).await;
@@ -197,8 +199,8 @@ async fn wait_for_move(from: &RelayUrl, to: &RelayUrl) -> bool {
 }
 
 /// **Members on different relays form a mesh from the mesh id alone.** Each one homes on its own
-/// fastest relay, and the joiner finds the mesh by the first relay of the list. With no direct
-/// path, they still reach each other, by the relay of the other one.
+/// fastest relay, and the joiner finds the mesh by the first relay of the list. UDP is blocked
+/// before the joiner starts, so they meet and stay linked by the relay of the other one.
 #[test]
 fn two_members_on_different_fastest_relays_form_a_mesh() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network=info");
@@ -214,7 +216,12 @@ fn two_members_on_different_fastest_relays_form_a_mesh() {
             .transport(vec![Transport::Udp, Transport::Relay])
             .relay_urls(list.to_vec());
         let creator = Member::open(&options).await;
-        let creator_home = wait_for_move(&meeting.url, &second.url).await;
+        let creator_home = wait_for_home(&second.url).await;
+        // Before the joiner exists, so that no path between the two members is ever over UDP.
+        creator.block_udp().await;
+        // The follower of the creator reads the same measurement once it is on its home, so the
+        // delays change after that.
+        time::sleep(Duration::from_secs(3)).await;
 
         second.set_delay(FAR_MS);
         third.set_delay(NEAR_MS);
@@ -222,10 +229,8 @@ fn two_members_on_different_fastest_relays_form_a_mesh() {
         test_relay::forget_relay_speeds();
         let mesh = creator.membership.node.mesh_id().to_string();
         let joiner = Member::open(&Member::options("joiner").mesh(Some(mesh))).await;
-        let joiner_home = wait_for_move(&meeting.url, &third.url).await;
+        let joiner_home = wait_for_home(&third.url).await;
         let meshed = joiner.meets("creator").await && creator.meets("joiner").await;
-        creator.block_ip().await;
-        joiner.block_ip().await;
         let by_relay =
             joiner.reaches_by_relay("creator").await && creator.reaches_by_relay("joiner").await;
         let creator_left = moves(&second.url, &meeting.url) + moves(&second.url, &third.url);
