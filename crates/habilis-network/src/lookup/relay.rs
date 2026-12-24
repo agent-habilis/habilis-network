@@ -54,7 +54,7 @@ pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
 pub(crate) use rung_refresh::RungRefresh;
 use rung_speed::RungSpeed;
-#[cfg(any(test, feature = "iroh-test-utils"))]
+#[cfg(feature = "iroh-test-utils")]
 pub(super) use speed_book::forget as forget_speeds;
 pub(crate) use stoppable_task::StoppableTask;
 

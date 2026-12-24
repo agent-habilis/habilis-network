@@ -68,7 +68,7 @@ pub(super) async fn speeds(
 }
 
 /// Drop every kept and running measurement of the process.
-#[cfg(any(test, feature = "iroh-test-utils"))]
+#[cfg(feature = "iroh-test-utils")]
 pub(in crate::lookup) fn forget() {
     SPEED_BOOK.lists.lock().clear();
 }
