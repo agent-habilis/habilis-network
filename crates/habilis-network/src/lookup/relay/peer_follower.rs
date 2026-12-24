@@ -289,9 +289,11 @@ where
         // A live home that is kept is not left for a faster one, also when the measurement was
         // made because it failed and it came back.
         let kept = self.policy == HomePolicy::KeepUntilFailed && failed_since.is_none();
-        let next = speeds
-            .filter(|_| !kept)
-            .and_then(|speeds| next_home(speeds, &self.rung, failed_since.is_none()));
+        let next = if kept {
+            None
+        } else {
+            speeds.and_then(|speeds| next_home(speeds, &self.rung, failed_since.is_none()))
+        };
         if let Some(rung) = &next {
             self.rung = rung.clone();
             self.health = Health::Settling {

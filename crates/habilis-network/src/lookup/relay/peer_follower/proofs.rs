@@ -63,13 +63,14 @@ fn speed(rung: u8, millis: u64) -> RungSpeed<u8> {
 #[kani::unwind(6)]
 fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
     let connected: bool = kani::any();
-    let policy = if kani::any() {
-        HomePolicy::KeepUntilFailed
-    } else {
-        HomePolicy::FollowFastest
-    };
-    let mut follower: PeerFollower<u8, Second> =
-        PeerFollower::new(0, TIMES, policy, connected, Second(0), Spread::ZERO);
+    let mut follower: PeerFollower<u8, Second> = PeerFollower::new(
+        0,
+        TIMES,
+        HomePolicy::FollowFastest,
+        connected,
+        Second(0),
+        Spread::ZERO,
+    );
     let mut now = Second(0);
 
     for _ in 0..EVENTS {
@@ -82,15 +83,7 @@ fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
             follower.measure(now);
         } else {
             let speeds = [speed(0, 300), speed(1, 100)];
-            let dead = matches!(
-                follower.health,
-                Health::Failing { reads, .. } if should_evict_rung(reads)
-            );
             let verdict = follower.measured(Some(&speeds), now, Spread::ZERO);
-            assert!(
-                verdict.next.is_none() || dead || policy == HomePolicy::FollowFastest,
-                "a kept home that is live was left"
-            );
             kani::cover!(verdict.next.is_some(), "a move");
         }
 
@@ -121,4 +114,52 @@ fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
             "the longest wait"
         );
     }
+}
+
+/// A follower that keeps its home moves at the end of a measurement only when the home failed,
+/// whatever its health and the cause of the measurement.
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_kept_home_is_left_only_once_it_failed() {
+    let now = Second(100);
+    let mut follower: PeerFollower<u8, Second> = PeerFollower::new(
+        0,
+        TIMES,
+        HomePolicy::KeepUntilFailed,
+        true,
+        Second(0),
+        Spread::ZERO,
+    );
+    let reads: u32 = kani::any();
+    let health: u8 = kani::any_where(|health: &u8| *health < 3);
+    follower.health = if health == 0 {
+        Health::Alive
+    } else if health == 1 {
+        Health::Settling { until: now }
+    } else {
+        Health::Failing {
+            since: Second(0),
+            reads,
+        }
+    };
+    let cause = if kani::any() {
+        Cause::Start
+    } else {
+        Cause::Failure { since: Second(0) }
+    };
+    follower.measuring = Measuring::Running { cause };
+    let dead = health == 2 && should_evict_rung(reads);
+
+    let speeds = [speed(0, 300), speed(1, 100)];
+    let verdict = follower.measured(Some(&speeds), now, Spread::ZERO);
+
+    assert!(
+        verdict.next.is_none() || dead,
+        "a kept home that is live was left"
+    );
+    kani::cover!(verdict.next.is_some(), "a failed home is left");
+    kani::cover!(
+        !dead && speeds[1].took.is_some(),
+        "a live home with a faster rung"
+    );
 }
