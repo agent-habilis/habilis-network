@@ -709,6 +709,7 @@ pub(super) async fn apply_later_rung_answer(
         return;
     };
     if state.holder_is_in_mesh(holder) {
+        state.later_rungs.join_wanted.remove(&holder);
         return;
     }
     tracing::info!(
@@ -753,9 +754,13 @@ pub(super) async fn apply_later_rung_answer(
         state.later_rungs.session_wanted.insert(holder);
     }
     if !joins {
-        state.join_wanted.insert(holder);
+        // Only a path that is waited for keeps the `Join`: with no room and no lane, nothing does.
+        if state.direct.get(&holder) == Some(&DirectState::Pending) {
+            state.later_rungs.join_wanted.insert(holder);
+        }
         return;
     }
+    state.later_rungs.join_wanted.remove(&holder);
     if let Err(error) = context.sender.join_peers(vec![holder]).await {
         tracing::warn!(
             target: "habilis_network::beacon",
@@ -3592,6 +3597,11 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
+                // The gossip of a test member is gone once it is built, so a `Join` cannot be sent.
+                habilis_network_test_tracing::allow_warn(
+                    "habilis_network::beacon",
+                    "was not asked for",
+                );
                 let list = unserved_list();
                 let params = public_params();
                 let holder = iroh::SecretKey::generate().public();

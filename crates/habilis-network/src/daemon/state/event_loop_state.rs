@@ -906,8 +906,6 @@ pub struct EventLoopState {
     pub(crate) holder_contest: beacon::HolderContest,
     /// The asks of the holder on the later rungs of the relay ladder.
     pub(crate) later_rungs: beacon::LaterRungs,
-    /// The peers whose link is a `Join` that still waits for a direct path.
-    pub(crate) join_wanted: HashSet<EndpointId>,
     /// When a flag or a sign last brought the next ask forward ([`Self::bring_ask_to_now`]).
     pub(crate) ask_hurried_at: Option<Instant>,
     /// When the member last said that every rung of its ladder is held by another process.
@@ -1213,7 +1211,6 @@ impl EventLoopState {
             next_holder_probe: None,
             holder_contest: beacon::HolderContest::default(),
             later_rungs: beacon::LaterRungs::default(),
-            join_wanted: HashSet::new(),
             ask_hurried_at: None,
             no_rung_noted_at: None,
             beacon_closing: None,
@@ -2266,6 +2263,8 @@ impl EventLoopState {
 
     /// A gossip link to `peer` is up.
     pub(crate) fn link(&mut self, peer: EndpointId) {
+        // The link is here: no `Join` waits for it any more.
+        self.later_rungs.join_wanted.remove(&peer);
         self.linked_endpoints.insert(peer);
         self.zero_links_since = None;
         self.regraft_at.remove(&peer);
