@@ -14,6 +14,7 @@
 /// assert_eq!(TransportHandles::default().home, HomePolicy::KeepUntilFailed);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 #[non_exhaustive]
 pub enum HomePolicy {
     /// Leave the home only when it failed. For an endpoint whose address is handed out once, as

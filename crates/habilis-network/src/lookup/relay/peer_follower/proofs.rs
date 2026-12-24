@@ -57,20 +57,15 @@ fn speed(rung: u8, millis: u64) -> RungSpeed<u8> {
     }
 }
 
-/// After any reads and ends of measurements, a home with 2 or more failed reads in a row has a
+/// Under either policy, after any reads and ends of measurements, a home with 2 or more failed reads in a row has a
 /// measurement for its failure that is due or running, and the wait stays under its cap.
 #[kani::proof]
 #[kani::unwind(6)]
 fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
     let connected: bool = kani::any();
-    let mut follower: PeerFollower<u8, Second> = PeerFollower::new(
-        0,
-        TIMES,
-        HomePolicy::FollowFastest,
-        connected,
-        Second(0),
-        Spread::ZERO,
-    );
+    let policy: HomePolicy = kani::any();
+    let mut follower: PeerFollower<u8, Second> =
+        PeerFollower::new(0, TIMES, policy, connected, Second(0), Spread::ZERO);
     let mut now = Second(0);
 
     for _ in 0..EVENTS {
@@ -109,6 +104,10 @@ fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
             "a member with no relay would wait too long"
         );
         kani::cover!(failed, "a failed home");
+        kani::cover!(
+            failed && policy == HomePolicy::KeepUntilFailed,
+            "a kept home that failed"
+        );
         kani::cover!(
             follower.wait == RELAY_FAILURE_BACKOFF_MAX,
             "the longest wait"
