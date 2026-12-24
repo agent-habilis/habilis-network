@@ -62,6 +62,8 @@ enum Health<Time> {
 /// Why a measurement is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cause<Time> {
+    /// The follower started on a live home.
+    Start,
     /// The period ended, scheduled at `scheduled`.
     Period { scheduled: Time },
     /// The home failed, first at `since`.
@@ -78,6 +80,8 @@ enum Measuring<Time> {
 /// Which kept result of the speed book is good enough for a measurement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Freshness<Time> {
+    /// One that started no longer ago than this.
+    MaxAge(Duration),
     /// One that started after `after` and no longer ago than `max_age`: newer than what the
     /// member read last.
     Recent { after: Time, max_age: Duration },
@@ -132,8 +136,8 @@ where
         };
         let measuring = if connected {
             Measuring::Due {
-                at: now + times.jitter.period(times.remeasure, spread),
-                cause: Cause::Period { scheduled: now },
+                at: now,
+                cause: Cause::Start,
             }
         } else {
             Measuring::Due {
@@ -201,7 +205,7 @@ where
         self.health = Health::Failing { since, reads };
         if should_evict_rung(reads)
             && let Measuring::Due {
-                cause: Cause::Period { .. },
+                cause: Cause::Start | Cause::Period { .. },
                 ..
             } = self.measuring
         {
@@ -222,6 +226,7 @@ where
             cause,
         };
         Some(match cause {
+            Cause::Start => Freshness::MaxAge(self.times.remeasure),
             Cause::Period { scheduled } => Freshness::Recent {
                 after: scheduled,
                 max_age: self.times.remeasure,
@@ -346,8 +351,24 @@ mod tests {
 
     fn start(connected: bool) -> (PeerFollower<&'static str>, Instant) {
         let now = Instant::now();
-        let follower = PeerFollower::new("home", TIMES, connected, now, Spread::ZERO);
+        let mut follower = PeerFollower::new("home", TIMES, connected, now, Spread::ZERO);
+        // The measurement of the start of a live home is done, with nothing to say.
+        if connected && follower.measure(now).is_some() {
+            follower.measured(None, now, Spread::ZERO);
+        }
         (follower, now)
+    }
+
+    #[test]
+    fn a_live_home_measures_at_the_start_and_takes_a_kept_result() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        let mut follower = PeerFollower::new("home", TIMES, true, now, Spread::ZERO);
+        assert_eq!(
+            follower.measure(now),
+            Some(Freshness::MaxAge(TIMES.remeasure)),
+            "the measurement of the process serves"
+        );
     }
 
     /// 2 failed reads from `now`, one interval apart. Returns the time of the second.

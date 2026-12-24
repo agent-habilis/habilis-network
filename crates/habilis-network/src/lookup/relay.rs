@@ -53,7 +53,7 @@ pub use relay_path::RelayPath;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
 pub(crate) use rung_refresh::RungRefresh;
-use rung_speed::{RungSpeed, next_home};
+use rung_speed::RungSpeed;
 #[cfg(any(test, feature = "iroh-test-utils"))]
 pub(super) use speed_book::forget as forget_speeds;
 pub(crate) use stoppable_task::StoppableTask;
@@ -285,17 +285,7 @@ impl Homing {
     /// member names its home, so members on different rungs reach each other.
     fn follow_with(self, endpoint: Endpoint, times: HomingTimes) -> n0future_task::JoinHandle<()> {
         n0future_task::spawn(async move {
-            let Self { list, mut rung } = self;
-            let oldest = Instant::now().checked_sub(times.remeasure);
-            let alive = home_connected(&endpoint.home_relay_status().get(), &rung);
-            let speeds = measurement(&list, times.probe, oldest, &endpoint).await;
-            if let Some(fastest) = speeds.and_then(|speeds| next_home(&speeds, &rung, alive))
-                && !endpoint.is_closed()
-            {
-                move_peer(&endpoint, &rung, &fastest, "fastest").await;
-                rung = fastest;
-            }
-            follow_peer(&endpoint, &list, rung, times).await;
+            follow_peer(&endpoint, &self.list, self.rung, times).await;
         })
     }
 }
@@ -348,6 +338,7 @@ async fn follow_peer(endpoint: &Endpoint, list: &[RelayUrl], rung: RelayUrl, tim
     loop {
         if let Some(freshness) = follower.measure(Instant::now()) {
             let not_before = match freshness {
+                Freshness::MaxAge(age) => Instant::now().checked_sub(age),
                 Freshness::Recent { after, max_age } => {
                     Instant::now().checked_sub(max_age).max(Some(after))
                 }
