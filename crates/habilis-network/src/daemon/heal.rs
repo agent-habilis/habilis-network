@@ -153,7 +153,11 @@ pub(super) async fn run_heal(
     // healthy (`hard_edge` false and links remain) and for a lone node
     // (nothing remembered), so it adds no churn. `linked_endpoints` is
     // not cleared on the resume edge, hence the explicit `hard_edge` arm.
-    if (hard_edge || state.linked_endpoints.is_empty()) && !state.known_endpoints.is_empty() {
+    // A starved node re-bridges in its recovery below, and a second re-bridge would take the marks of
+    // the probes that the first one just started.
+    let starved = state.starvation_due(Instant::now(), tuning::starvation_threshold());
+    let alone = hard_edge || state.linked_endpoints.is_empty();
+    if alone && !starved && !state.known_endpoints.is_empty() {
         gossip::heal::rebridge_known(state, context).await;
     }
     // A member of the LAN that was asked to be a neighbor and is still not one is asked again.
@@ -161,7 +165,7 @@ pub(super) async fn run_heal(
     // Starvation watchdog: links/heal can look busy while no traffic
     // flows (the roster-collapse signature), so the last word every heal
     // tick is a check on verified *inbound* silence.
-    if state.starvation_due(Instant::now(), tuning::starvation_threshold()) {
+    if starved {
         gossip::heal::recover_from_starvation(state, context).await;
     }
 }
@@ -615,6 +619,35 @@ mod tests {
                     );
                 }
             }
+        });
+    }
+
+    /// **A tick asks each member once, whatever it finds.** A process that was stopped for long finds an outage and a
+    /// starved node in the same tick. A second probe of a member takes the mark of the first one, whose result then
+    /// counts for nothing.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_tick_that_finds_an_outage_and_a_starved_node_asks_each_member_once() {
+        use crate::daemon::state::{ProbeId, Standing};
+        use crate::util::tuning;
+
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::gossip", "hard re-bootstrap edge");
+        guard.expect_warn("habilis_network::gossip", "mesh starvation");
+        ::habilis_network_test_tracing::run(guard, async {
+            let member = testing::endpoint_id(31);
+            let state = Box::pin(state_after_a_heal_tick(Duration::from_hours(1), |node| {
+                add_proven(node, 31);
+                node.standing.insert(Standing::Announced);
+                let silent = Instant::now().checked_sub(tuning::starvation_threshold() * 2);
+                node.last_inbound_at = silent.expect("a clock");
+            }))
+            .await;
+            assert_eq!(
+                state.direct.get(&member),
+                Some(&DirectState::Pending(ProbeId::default().next())),
+                "the member has the mark of the first probe of this node"
+            );
         });
     }
 
