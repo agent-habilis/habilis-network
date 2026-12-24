@@ -292,7 +292,7 @@ A custom list works the same way.
 A member measures again in 2 cases.
 The first is that its relay failed. A kept result serves then only if it is newer than the failure.
 The second is every 5 minutes, plus or minus a fifth (`RELAY_SPEED_JITTER`), new for each period, so that members that start together do not measure together.
-The first measurement after a failure waits a random 0 to 2 s (`RELAY_FAILURE_JITTER`), so that the members that lose one relay together do not either.
+A failure is 2 failed reads in a row, and the first measurement after it starts a random 0 to 2 s later (`RELAY_FAILURE_JITTER`), so that the members that lose one relay together do not either.
 The reads of the home go on while a measurement runs.
 
 A live home, one whose reads have not failed, is not left for a silent probe.
@@ -300,8 +300,8 @@ The probe is a new client, so a relay that is almost full refuses it and still h
 A member leaves a live home only for a relay that is clearly faster than the time that the home took.
 A failed home has no claim: the member takes the first answer of its order.
 If no relay answers, the member stays where it is.
-A measurement after a failure that moves nothing doubles the wait to the next one, from 20 s up to 2 minutes (`RELAY_FAILURE_BACKOFF_MAX`), and a live read of the home resets it.
-Each of these waits varies by a fifth too, so that the members that lost every relay together spread out.
+While such measurements move nothing, the waits between them are 40, 80, 120, 120 s and so on (`RELAY_FAILURE_BACKOFF_MAX` is the 2 minutes), and a live read of the home resets them.
+Each of these waits varies by a fifth, so that the members that lost every relay together spread out.
 The cap is well under the 5 minutes of a period, because a member with a dead home has no relay, and another relay can come back.
 A member has no return rounds and does not walk the list.
 
