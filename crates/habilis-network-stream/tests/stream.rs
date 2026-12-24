@@ -600,13 +600,12 @@ fn a_hash_minted_by_a_bind_for_node_carries_its_relay() {
 
 /// A relay URL in front of `real` that holds each new connection for `delay` before it forwards.
 async fn slow_front(real: &iroh::RelayUrl, delay: Duration) -> iroh::RelayUrl {
-    let upstream = format!(
-        "{}:{}",
-        real.host_str().expect("a host"),
-        real.port().expect("a port")
-    );
+    let host = real.host_str().expect("a host");
+    let real_port = real.port().expect("a port");
+    let upstream = format!("{host}:{real_port}");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
-    let port = listener.local_addr().expect("the bound address").port();
+    let address = listener.local_addr().expect("the bound address");
+    let port = address.port();
     tokio::spawn(async move {
         while let Ok((mut stream, _peer)) = listener.accept().await {
             let upstream = upstream.clone();
@@ -618,20 +617,25 @@ async fn slow_front(real: &iroh::RelayUrl, delay: Duration) -> iroh::RelayUrl {
             });
         }
     });
-    format!("http://127.0.0.1:{port}/").parse().expect("a URL")
+    let url: iroh::RelayUrl = format!("http://127.0.0.1:{port}/").parse().expect("a URL");
+    url
 }
 
 /// The relays of a hash that a node mints at once, and of one that it mints once its measurement
 /// is long over.
 async fn hash_relays(list: &[&iroh::RelayUrl]) -> (Vec<iroh::RelayUrl>, Vec<iroh::RelayUrl>) {
-    let mut opts = StreamOpts::default();
-    opts.lookup = vec![Lookup::Relay];
-    opts.relay_urls = list.iter().map(ToString::to_string).collect();
-    let node = StreamNode::bind(&opts).await.expect("bind");
+    let mut options = StreamOpts::default();
+    options.lookup = vec![Lookup::Relay];
+    let urls: Vec<String> = list.iter().map(ToString::to_string).collect();
+    options.relay_urls = urls;
+    let node = StreamNode::bind(&options).await.expect("bind");
     let early = node.create().await;
     time::sleep(Duration::from_secs(4)).await;
     let later = node.create().await;
-    let relays = |producer: &Producer| producer.hash().address.relay_urls().cloned().collect();
+    let relays = |producer: &Producer| {
+        let address = &producer.hash().address;
+        address.relay_urls().cloned().collect()
+    };
     let found = (relays(&early), relays(&later));
     node.close().await;
     found
@@ -676,6 +680,6 @@ fn a_hash_names_a_live_relay_when_the_first_relay_is_down() {
 
         let (early, _later) = hash_relays(&[&down, &live]).await;
 
-        assert_eq!(early, vec![live]);
+        assert_eq!(early, vec![live], "the hash names the live relay");
     });
 }

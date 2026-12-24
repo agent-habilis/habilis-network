@@ -317,6 +317,17 @@ impl Homing {
     }
 }
 
+/// The rung that `speeds` puts first, with `first` as the current home, or `first` when no rung
+/// answered.
+fn first_home(speeds: Option<&[RungSpeed<RelayUrl>]>, first: &RelayUrl) -> RelayUrl {
+    let measured = speeds.unwrap_or_default();
+    if measured.iter().all(|speed| speed.took.is_none()) {
+        return first.clone();
+    }
+    let order = by_speed(measured, first);
+    order.into_iter().next().unwrap_or_else(|| first.clone())
+}
+
 /// The first home of an endpoint: the fastest rung of `list` that accepted a relay connection, by
 /// [`by_speed`] from the first one, or the first one when none did. A kept result of the process
 /// serves at once. `None` once the endpoint closes.
@@ -331,10 +342,7 @@ async fn choose_home(
     if endpoint.is_closed() {
         return None;
     }
-    let chosen = speeds
-        .filter(|speeds| speeds.iter().any(|speed| speed.took.is_some()))
-        .and_then(|speeds| by_speed(&speeds, first).into_iter().next())
-        .unwrap_or_else(|| first.clone());
+    let chosen = first_home(speeds.as_deref(), first);
     tracing::info!(target: "habilis_network::lookup", relay = %chosen, "peer endpoint homes on a relay rung");
     Some(chosen)
 }
@@ -1541,7 +1549,7 @@ mod tests {
         let list = rungs(&["first", "second", "third"]);
         let (mode, homing) = super::peer_relay_mode(&RelayChoice::Custom(list.clone()));
         let held: Vec<RelayUrl> = mode.relay_map().urls();
-        assert_eq!(held, Vec::<RelayUrl>::new(), "the relay map is empty");
+        assert!(held.is_empty(), "the relay map is empty: {held:?}");
         let homing = homing.expect("a list of 3 rungs has a choice to make");
         assert_eq!(
             homing.list, list,
@@ -1555,7 +1563,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (mode, homing) = super::peer_relay_mode(&RelayChoice::Pinned);
         let held: Vec<RelayUrl> = mode.relay_map().urls();
-        assert_eq!(held, Vec::<RelayUrl>::new(), "the relay map is empty");
+        assert!(held.is_empty(), "the relay map is empty: {held:?}");
         let homing = homing.expect("the default list has a choice to make");
         assert_eq!(
             homing.list, *DEFAULT_RELAY_LIST_URLS,
@@ -1807,7 +1815,7 @@ mod tests {
             times.interval = std_Duration::from_millis(500);
             times.probe = std_Duration::from_secs(8);
             let before = walks_ended();
-            let follower = follow_from(
+            let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
                 vec![first.clone(), second.clone()],
                 second,
@@ -2184,7 +2192,7 @@ mod tests {
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
                 .relay_mode(super::one_rung_mode(Some(&first)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
-            let follower = follow_from(
+            let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
                 vec![first.clone(), second],
                 first.clone(),
@@ -2508,7 +2516,7 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&first)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             let before = walks_ended();
-            let follower = follow_from(
+            let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
                 vec![first.clone(), second],
                 first,
@@ -2549,7 +2557,7 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&first)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             let before = walks_ended();
-            let follower = follow_from(
+            let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
                 vec![first.clone(), second.clone()],
                 first.clone(),
@@ -2796,7 +2804,8 @@ mod tests {
         let listener: AsyncListener = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("a free loopback port");
-        let port = listener.local_addr().expect("the bound address").port();
+        let address = listener.local_addr().expect("the bound address");
+        let port = address.port();
         // The count is shared with the accept task and with the test.
         let accepted = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&accepted);
@@ -2946,10 +2955,8 @@ mod tests {
     /// The relays of a blob ticket that a server mints right after its bind, and of one that it
     /// mints once its measurement is long over.
     async fn ticket_relays(list: &[RelayUrl]) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
-        let scratch = env::temp_dir().join(format!(
-            "habilis-network-relay-ticket-{}",
-            rand::random::<u64>()
-        ));
+        let run: u64 = rand::random();
+        let scratch = env::temp_dir().join(format!("habilis-network-relay-ticket-{run}"));
         fs::create_dir_all(&scratch).expect("a scratch directory");
         let source = scratch.join("source");
         fs::write(&source, b"a ticket").expect("a source file");
@@ -2973,10 +2980,9 @@ mod tests {
             .expect("register again");
         server.shutdown().await;
         drop(fs::remove_dir_all(&scratch));
-        (
-            early.address.relay_urls().cloned().collect(),
-            later.address.relay_urls().cloned().collect(),
-        )
+        let early_relays: Vec<RelayUrl> = early.address.relay_urls().cloned().collect();
+        let later_relays: Vec<RelayUrl> = later.address.relay_urls().cloned().collect();
+        (early_relays, later_relays)
     }
 
     /// **A ticket minted right after the bind names the relay that the server stays on.** The
@@ -3022,7 +3028,7 @@ mod tests {
 
             let (early, _later) = ticket_relays(&[refused_rung(), live.clone()]).await;
 
-            assert_eq!(early, vec![live]);
+            assert_eq!(early, vec![live], "the ticket names the live relay");
         });
     }
 
@@ -3108,7 +3114,7 @@ mod tests {
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
                 .relay_mode(super::one_rung_mode(Some(&slow)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
-            let follower = follow_from(
+            let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
                 vec![slow.clone(), back.clone()],
                 slow.clone(),
@@ -3149,7 +3155,7 @@ mod tests {
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
                 .relay_mode(super::one_rung_mode(Some(&home)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
-            let follower = follow_from(
+            let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
                 vec![home.clone(), far, near.clone()],
                 home.clone(),
@@ -3220,7 +3226,7 @@ mod tests {
             let endpoint = builder.bind().await.expect("bind the endpoint");
             home_of(&endpoint).await;
             let before = walks_ended();
-            let follower = follow_from(
+            let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
                 vec![home.clone(), other],
                 home.clone(),
@@ -3259,7 +3265,7 @@ mod tests {
                 probe: std_Duration::from_secs(8),
                 ..measure_times(std_Duration::from_secs(1))
             };
-            let follower = follow_from(
+            let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
                 vec![home, near.clone()],
                 home_of(&endpoint).await.remove(0),

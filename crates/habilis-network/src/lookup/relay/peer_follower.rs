@@ -779,9 +779,13 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (mut follower, now) = kept(true);
         let failed = fail(&mut follower, now);
-        assert_eq!(follower.measure(failed), Some(Freshness::Since(now)));
+        assert_eq!(
+            follower.measure(failed),
+            Some(Freshness::Since(now)),
+            "the failure is measured"
+        );
         let verdict = follower.measured(Some(&silent_home()), failed, Spread::ZERO);
-        assert_eq!(verdict.next, Some("other"));
+        assert_eq!(verdict.next, Some("other"), "the failed home is left");
         assert_eq!(
             follower.measure(failed + TIMES.remeasure * 10),
             None,
@@ -801,6 +805,6 @@ mod tests {
         follower.read(true, true, failed + TIMES.interval, Spread::ZERO);
         let speeds = [speed("home", Some(900)), speed("other", Some(100))];
         let verdict = follower.measured(Some(&speeds), failed + TIMES.interval, Spread::ZERO);
-        assert_eq!(verdict.next, None);
+        assert_eq!(verdict.next, None, "a home that came back is kept");
     }
 }
