@@ -4,6 +4,7 @@ use std::ops::Add;
 use std::time::Duration;
 
 use crate::lookup::relay::HomingTimes;
+use crate::lookup::relay::peer_follower::Jitter;
 use crate::lookup::relay::rung_follower::RungFollower;
 use crate::util::moment::Moment;
 use crate::util::tuning::RELAY_LIVENESS_FAILS_TO_EVICT;
@@ -37,6 +38,7 @@ const TIMES: HomingTimes = HomingTimes {
     return_hold: Duration::from_secs(4),
     settle: Duration::from_secs(1),
     remeasure: Duration::from_mins(5),
+    jitter: Jitter::OFF,
 };
 
 /// The list of the proofs: rung 0 is the best, and the follower is on rung 2.

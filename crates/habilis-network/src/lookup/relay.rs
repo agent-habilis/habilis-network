@@ -48,7 +48,7 @@ use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
 pub use default_relay::DefaultRelay;
-use peer_follower::{Freshness, PeerFollower};
+use peer_follower::{Freshness, Jitter, PeerFollower};
 pub use relay_path::RelayPath;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
@@ -59,6 +59,7 @@ pub(super) use speed_book::forget as forget_speeds;
 pub(crate) use stoppable_task::StoppableTask;
 
 use crate::protocol::meshes::RelayChoice;
+use crate::util::jitter::Spread;
 use crate::util::tuning::{
     self, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_REPROBE_BACKOFF_MAX, RELAY_REPROBE_BACKOFF_MIN,
     RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER, RELAY_SPEED_GRACE, RELAY_SPEED_MAX_AGE,
@@ -248,6 +249,8 @@ struct HomingTimes {
     /// How often a peer endpoint measures the speeds of its list again, and for how long a
     /// measurement of the process stays good.
     remeasure: Duration,
+    /// How much the waits before the measurements of a peer endpoint vary.
+    jitter: Jitter,
 }
 
 impl HomingTimes {
@@ -263,6 +266,7 @@ impl HomingTimes {
             return_hold: tuning::relay_return_hold(),
             settle: tuning::relay_home_settle(),
             remeasure: RELAY_SPEED_MAX_AGE,
+            jitter: Jitter::LIVE,
         }
     }
 }
@@ -338,12 +342,15 @@ async fn follow_peer(endpoint: &Endpoint, list: &[RelayUrl], rung: RelayUrl, tim
     else {
         return;
     };
-    let mut follower = PeerFollower::new(rung, times, connected, Instant::now());
+    let spread = || Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
+    let mut follower = PeerFollower::new(rung, times, connected, Instant::now(), spread());
     let mut measuring: Option<Measurement> = None;
     loop {
         if let Some(freshness) = follower.measure(Instant::now()) {
             let not_before = match freshness {
-                Freshness::MaxAge(age) => Instant::now().checked_sub(age),
+                Freshness::Recent { after, max_age } => {
+                    Instant::now().checked_sub(max_age).max(Some(after))
+                }
                 Freshness::Since(time) => Some(time),
             };
             measuring = Some(measurement(list, times.probe, not_before, endpoint));
@@ -360,7 +367,7 @@ async fn follow_peer(endpoint: &Endpoint, list: &[RelayUrl], rung: RelayUrl, tim
             }
             speeds = finished(&mut measuring) => {
                 let from = follower.rung().clone();
-                let verdict = follower.measured(speeds.as_deref(), Instant::now());
+                let verdict = follower.measured(speeds.as_deref(), Instant::now(), spread());
                 #[cfg(test)]
                 if verdict.after_failure {
                     note_walk_ended();
@@ -375,7 +382,7 @@ async fn follow_peer(endpoint: &Endpoint, list: &[RelayUrl], rung: RelayUrl, tim
             () = n0future_time::sleep(until_wake) => {
                 if follower.read_due(Instant::now()) {
                     let up = home_connected(&status.get(), follower.rung());
-                    follower.read(up, probes_answer(endpoint), Instant::now());
+                    follower.read(up, probes_answer(endpoint), Instant::now(), spread());
                 }
             }
         }
@@ -1669,6 +1676,7 @@ mod tests {
             return_hold: hold,
             settle: std_Duration::from_secs(10),
             remeasure: std_Duration::from_hours(1),
+            jitter: super::Jitter::OFF,
         }
     }
 
@@ -2359,6 +2367,7 @@ mod tests {
                 return_hold: std_Duration::from_hours(1),
                 settle: std_Duration::from_secs(10),
                 remeasure: std_Duration::from_hours(1),
+                jitter: super::Jitter::OFF,
             };
             let (rung_tx, mut rung_rx): (mpsc::UnboundedSender<RungDecision>, _) =
                 mpsc::unbounded_channel();
@@ -2699,6 +2708,7 @@ mod tests {
                 return_hold: std_Duration::from_hours(1),
                 settle: std_Duration::from_secs(10),
                 remeasure: std_Duration::from_hours(1),
+                jitter: super::Jitter::OFF,
             };
             let follower = homing.follow_with(endpoint.clone(), times);
 

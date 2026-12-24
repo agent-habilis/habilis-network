@@ -1052,6 +1052,14 @@ pub const RELAY_SPEED_GRACE: Duration = Duration::from_secs(1);
 /// measurement opens no probe, and a peer endpoint measures again each time that it ends.
 pub const RELAY_SPEED_MAX_AGE: Duration = Duration::from_mins(5);
 
+/// The part of [`RELAY_SPEED_MAX_AGE`] by which the period of a member between 2 measurements
+/// varies, each way, so that members that start together do not measure together.
+pub const RELAY_SPEED_JITTER: f64 = 0.2;
+
+/// The longest random wait before a measurement after the relay of a member failed, so that the
+/// members that lose one relay together do not measure together.
+pub const RELAY_FAILURE_JITTER: Duration = Duration::from_secs(2);
+
 /// How often the beacon polls whether its current relay rung is still
 /// connected (`timeout(RELAY_RUNG_PROBE, online())` on its own
 /// endpoint). Off the event loop, inside the beacon co-host task.

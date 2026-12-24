@@ -166,6 +166,7 @@ mod proofs;
 mod tests {
     use super::RungFollower;
     use crate::lookup::relay::HomingTimes;
+    use crate::lookup::relay::peer_follower::Jitter;
     use crate::util::tuning::RELAY_LIVENESS_FAILS_TO_EVICT;
     use iroh::RelayUrl;
     use n0_future::time::Instant;
@@ -179,6 +180,7 @@ mod tests {
         return_hold: Duration::from_mins(3),
         settle: Duration::from_secs(10),
         remeasure: Duration::from_mins(5),
+        jitter: Jitter::OFF,
     };
 
     fn rung(host: &str) -> RelayUrl {
