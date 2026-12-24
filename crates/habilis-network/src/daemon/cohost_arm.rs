@@ -680,10 +680,14 @@ pub(super) async fn start_later_rung_probe_if_due(
 }
 
 /// The answer of the ask on a later rung. A holder there that is not in our mesh has a group of its
-/// own, so we link to it over that rung, and the two groups are one mesh. Both holders stay: a joiner
-/// that our relay refuses needs the one on the later rung. The link is a `Join`, which a member with
-/// a full view accepts too. On a mesh whose relay carries no payload, the graft waits for a direct
-/// path (`probe::ensure_direct`).
+/// own, so we link to it, and the two groups are one mesh. Both holders stay: a joiner that our
+/// relay refuses needs the one on the later rung. The link is a `Join`, which a member with a full
+/// view accepts too. On a mesh whose relay carries no payload, the graft waits for a direct path
+/// (`probe::ensure_direct`).
+///
+/// The answer names the holder and no address. Its beacon is on the rung that was asked, and the
+/// holder itself can be on another relay of the ladder, so it is dialled with every relay of the
+/// ladder: iroh sends the first packets of a connection to each of them.
 pub(super) async fn apply_later_rung_answer(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
@@ -705,7 +709,8 @@ pub(super) async fn apply_later_rung_answer(
         rung = %rung,
         "a holder on a later relay rung is outside our mesh: linking to it"
     );
-    let address = EndpointAddr::new(holder).with_relay_url(rung);
+    let relays = state.later_rungs.ladder().iter().cloned();
+    let address = relays.fold(EndpointAddr::new(holder), EndpointAddr::with_relay_url);
     lookup::add_peer_addr(&state.address_book, address.clone());
     if probe::ensure_direct(state, context, holder, &address)
         && let Err(error) = context.sender.join_peers(vec![holder]).await

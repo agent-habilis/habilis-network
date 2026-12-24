@@ -18,6 +18,7 @@ pub(crate) struct LaterRungs {
     next: Option<Instant>,
     round: usize,
     asked: Option<RelayUrl>,
+    ladder: Vec<RelayUrl>,
 }
 
 impl LaterRungs {
@@ -37,7 +38,13 @@ impl LaterRungs {
         let rung = later_rung(ladder, own?, self.round)?.clone();
         self.round = self.round.wrapping_add(1);
         self.asked = Some(rung.clone());
+        self.ladder = ladder.to_vec();
         Some(rung)
+    }
+
+    /// The ladder of the ask that was made last: the relays that the members of the mesh share.
+    pub(crate) fn ladder(&self) -> &[RelayUrl] {
+        &self.ladder
     }
 
     /// The rung of the ask that was answered.
