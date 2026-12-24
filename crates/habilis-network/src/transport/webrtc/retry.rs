@@ -74,22 +74,26 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
     let (lane, mut offers): (Vec<_>, Vec<_>) = peers
         .into_iter()
         .partition(|address| own_needs_lane || lane_needs::needs_webrtc_lane(address));
-    let mut ready = Vec::new();
+    let (mut ready, mut distrusted) = (Vec::new(), Vec::new());
     for address in lane {
         let facts = negotiate_session::facts_of(state, context, &address);
-        match facts.map(session_policy::session_plan) {
-            Some(SessionPlan::Offer { .. }) if state.webrtc_admission.can_offer(address.id) => {
-                ready.push(address);
-            }
-            // No round can start now, so the pair takes no place. A directed send must not trust its stale proof
-            // until one can.
-            Some(SessionPlan::Offer { demote: true, .. }) => {
-                negotiate_session::take_proof_back(state, address.id);
-            }
-            _ => {}
+        let plan = facts.map(session_policy::session_plan);
+        let Some(SessionPlan::Offer { demote, .. }) = plan else {
+            continue;
+        };
+        if demote {
+            distrusted.push(address.id);
         }
+        ready.push(address);
     }
-    offers.extend(probe::plan_lane_offers(&state.webrtc_admission, ready));
+    let paced = probe::plan_lane_offers(&state.webrtc_admission, ready);
+    // A pair that this pass leaves out waits for a later one. A directed send must not trust its stale proof
+    // until then.
+    distrusted.retain(|peer| paced.iter().all(|address| address.id != *peer));
+    for peer in distrusted {
+        negotiate_session::take_proof_back(state, peer);
+    }
+    offers.extend(paced);
     for address in offers {
         negotiate_session::negotiate_session(state, context, address.id, address);
     }

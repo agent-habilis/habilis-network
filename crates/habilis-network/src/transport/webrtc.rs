@@ -3154,6 +3154,46 @@ mod tests {
         );
     }
 
+    /// **A pass takes back each stale proof, also of a pair that it offers nothing.** A directed send trusts the proof,
+    /// and the relay path refuses its frame. With the proof gone, the frame waits for a session.
+    #[test]
+    fn a_retry_pass_takes_back_the_stale_proof_of_each_pair_that_it_leaves_out() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let node = testing::LaneNode::start().await;
+                let mut state = node.state();
+                state.local_udp_transport = UdpTransport::Present;
+                state.relay_transport = PayloadPath::DirectOnly;
+                let members: Vec<EndpointId> = (1..=6).map(testing::endpoint_id).collect();
+                for (index, id) in (0..).zip(&members) {
+                    let nickname = testing::nick(&format!("member{index}"));
+                    state.peer_endpoints.insert(nickname, browser_shaped(*id));
+                    state.linked_endpoints.insert(*id);
+                    state.direct.insert(*id, DirectState::Direct);
+                    state.path_watches.assume_kind(*id, PathKind::Relay);
+                }
+
+                retry::retry_sessions(&mut state, &node.context());
+
+                assert_eq!(
+                    state.webrtc_admission.in_flight(),
+                    tuning::LANE_OFFERS_IN_FLIGHT,
+                    "the pass leaves 2 of the 6 pairs out"
+                );
+                let trusted =
+                    |id: &&EndpointId| state.direct.get(*id) == Some(&DirectState::Direct);
+                assert_eq!(members.iter().filter(trusted).count(), 0, "stale proofs");
+
+                // The dials to a closed signal port would hold their slots for a long deadline.
+                state.webrtc_admission.close();
+                node.stop_gossip().await;
+                node.endpoint.close().await;
+            },
+        );
+    }
+
     /// **A pass paces the lane offers.** Six lane members, none linked: the pass offers a session
     /// to `LANE_OFFERS_IN_FLIGHT` of them. The others are not touched: the
     /// next pass picks them.
