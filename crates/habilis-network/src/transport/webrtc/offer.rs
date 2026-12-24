@@ -67,7 +67,6 @@ pub(crate) fn spawn_offer_round(
 ) {
     let endpoint = context.endpoint.clone();
     let book = state.address_book.clone();
-    let admission = state.webrtc_admission.clone();
     let ice = state.webrtc_ice;
     let proven = state.direct_proven.clone();
     let pool = state.unicast_pool.clone();
@@ -88,21 +87,20 @@ pub(crate) fn spawn_offer_round(
             // The race is judged on the connection after the nudge, before taking a ceiling unit:
             // if UDP already won, detaching immediately must not evict an existing direct peer.
             if pool.udp_won(peer).await {
-                admission.forget_refusal(peer);
+                guard.forget_rounds();
                 if handle.detach(&peer) {
                     tracing::debug!(target: LOG_TARGET, %peer, "udp won the race; webrtc session detached");
                 }
                 return;
             }
-            admission.note_success(peer);
+            guard.note_session();
             let _ = proven.send(probe::DirectOutcome {
                 peer,
                 news: probe::PathNews::Offered,
             });
             return;
         }
-        // The peer took the round: it is not refusing us, so its wait starts over.
-        admission.note_success(peer);
+        guard.note_session();
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
         }

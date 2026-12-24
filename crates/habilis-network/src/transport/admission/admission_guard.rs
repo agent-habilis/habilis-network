@@ -10,7 +10,7 @@ use crate::util::clock::Instant;
 /// Released on `Drop`, not on a `return`. That is the whole point: a round can
 /// end by being aborted — Router shutdown, a dropped future — and a release
 /// written as a statement at the end of the task never runs on that path.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[must_use = "dropping the guard releases the peer's negotiation slot"]
 pub(crate) struct AdmissionGuard {
     pub(crate) admission: SignalAdmission,
@@ -36,6 +36,18 @@ impl AdmissionGuard {
         if let Some(rest) = rest.flatten() {
             self.admission.end_rest_later(self.peer, rest);
         }
+    }
+
+    /// This round ended in a session: the peer is not refusing us any more, so its wait starts over, and the session
+    /// takes its place in the ledger. The session is there also when the round was given up meanwhile.
+    pub(crate) fn note_session(&self) {
+        self.while_held(|refused, now| refused.note_session(self.peer, now));
+        self.admission.register_session(self.peer);
+    }
+
+    /// The pair has a direct path with no session, so what the rounds with the peer said counts no more.
+    pub(crate) fn forget_rounds(&self) {
+        self.while_held(|refused, _now| refused.forget(&self.peer));
     }
 
     /// The underlay of the peer turned the offer of this round away as not a neighbor. Whether to offer

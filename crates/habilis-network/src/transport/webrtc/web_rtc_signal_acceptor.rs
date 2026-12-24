@@ -289,7 +289,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    admission.note_success(remote);
+                    guard.note_session();
                     admission.report_answered(remote);
                     register_session_addr(&book, remote);
                     connection.close(0u32.into(), b"jsep done");

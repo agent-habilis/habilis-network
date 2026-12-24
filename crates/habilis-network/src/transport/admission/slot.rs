@@ -44,8 +44,8 @@ impl<Abort, Conn> Slot<Abort, Conn> {
         self.epoch
     }
 
-    /// The round is given up: the slot has no round, and the next epoch, so that the guard of the round that
-    /// went holds nothing. Gives the handle of its task if it was running, for the caller to cancel.
+    /// The round ends, or is given up: the slot has no round, and the next epoch, so that the guard of the round
+    /// that went holds nothing. Gives the handle of its task if it was running, for a caller that cancels it.
     pub(crate) fn end_round(&mut self) -> Option<Abort> {
         let running = match mem::replace(&mut self.state, RoundState::Free) {
             RoundState::Offering(Round::Running(abort))
@@ -80,7 +80,7 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     pub(crate) fn release(&mut self, epoch: RoundEpoch) -> bool {
         let holds = self.holds(epoch);
         if holds {
-            self.state = RoundState::Free;
+            self.end_round();
         }
         holds
     }

@@ -146,11 +146,10 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
                 continue;
             }
         };
-        let (endpoint, book, handle, admission) = (
+        let (endpoint, book, handle) = (
             underlay.endpoint.clone(),
             underlay.book.clone(),
             underlay.handle.clone(),
-            underlay.admission.clone(),
         );
         let address = (*address).clone();
         let ice = state.webrtc_ice;
@@ -162,7 +161,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
             .await
             {
                 Ok(()) => {
-                    admission.note_success(peer);
+                    guard.note_session();
                     // The acceptor of the other side nudges when it takes the
                     // session; the dialer must too. An underlay connection that
                     // was dialed before the session learns the address of the

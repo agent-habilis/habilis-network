@@ -396,11 +396,17 @@ impl SignalAdmission {
         self.lock().refused.forget_strangers(Instant::now());
     }
 
-    /// A round with `peer` ended in a session: it is no longer refusing us, so
-    /// its wait starts over.
+    /// Tests only: a round with `peer` ended in a session, with no round that says so (see
+    /// [`AdmissionGuard::note_session`]).
+    #[cfg(test)]
     pub(crate) fn note_success(&self, peer: EndpointId) {
+        self.lock().refused.note_session(peer, Instant::now());
+        self.register_session(peer);
+    }
+
+    /// The session of `peer` is attached: it takes its unit in the ledger, and evicts for it at the ceiling.
+    pub(super) fn register_session(&self, peer: EndpointId) {
         let mut inner = self.lock();
-        inner.refused.note_session(peer, Instant::now());
         let evictions = inner.ceiling.register_session(peer, Instant::now());
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);

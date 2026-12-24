@@ -108,7 +108,7 @@ mod tests {
     use crate::util::clock::Instant;
     use crate::util::tuning;
 
-    use super::{AdmissionGuard, Refusal, RefusalBackoff, Sessions, SignalAdmission};
+    use super::{AdmissionGuard, Refusal, RefusalBackoff, Sessions, Side, SignalAdmission, Slot};
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
     use crate::transport::ceiling::DialPlan;
@@ -1071,7 +1071,8 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let late: [(&str, LateNote); 3] = [
+                let late: [(&str, LateNote); 4] = [
+                    ("a session", AdmissionGuard::note_session),
                     ("a refusal", AdmissionGuard::note_refused),
                     ("a failure", AdmissionGuard::note_failed),
                     ("2 turn-aways", |guard| {
@@ -1092,6 +1093,11 @@ mod tests {
                         !admission.has_failed_round(&peer(36)) && !admission.is_resting(&peer(36)),
                         "{what} of the round that was given up is left"
                     );
+                    assert_eq!(
+                        admission.last_round_end(&peer(36)),
+                        None,
+                        "the new holder counts as tried after {what}"
+                    );
                     assert!(
                         admission.try_admit_offer(peer(36), &hub()).is_ok(),
                         "the first offer to the new holder waits after {what}"
@@ -1099,6 +1105,19 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// A round that let its slot go holds it no more, also before another round takes it.
+    #[test]
+    fn a_round_that_released_its_slot_does_not_hold_it() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut slot: Slot<(), ()> = Slot::new();
+        let round = slot.begin(Side::Offering);
+        assert!(slot.holds(round), "the round runs");
+
+        assert!(slot.release(round), "the round lets its slot go");
+
+        assert!(!slot.holds(round), "the round ended");
     }
 
     /// **What the rounds said does not count for ever.** A node that holds all its links offers to nobody, so the row
