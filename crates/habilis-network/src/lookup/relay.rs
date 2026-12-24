@@ -2830,35 +2830,44 @@ mod tests {
         });
     }
 
-    /// The walk probes every rung at once, so its own throwaway probe endpoints reach the last
-    /// rung. The endpoint itself must hold no rung after its home: an endpoint that holds a relay
-    /// in its map probes it in each net report, every 20 to 26 s. So the count of the last relay
+    /// The walk probes every rung at once, so its own throwaway probe endpoints reach every
+    /// rung. The 2 live relays are equally near, so either one can be the home. The endpoint itself must hold no rung but its home: an endpoint that holds a relay
+    /// in its map probes it in each net report, every 20 to 26 s. So the count of the other relay
     /// is read once the endpoint is home and the walk has closed its probes, and must not grow
     /// over one net report period.
     #[test]
     #[ignore = "40 s: waits for the probe budget of the dead rung, then one net report period"]
-    fn a_peer_endpoint_homes_on_the_next_rung_when_rung_0_is_down() {
+    fn a_peer_endpoint_homes_on_one_live_rung_when_rung_0_is_down() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // Rung 0 refuses connections on purpose, so the probe of its latency fails.
             ::habilis_network_test_tracing::allow_warn(
                 "iroh::net_report::reportgen",
                 "probe failed",
             );
-            let (next, _next_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let (last, last_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let (one, one_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let (two, two_server) = test_relay::spawn_plain().await.expect("a local relay");
             let endpoint =
-                build_peer_endpoint(&lookups_on(vec![refused_rung(), next.clone(), last]))
+                build_peer_endpoint(&lookups_on(vec![refused_rung(), one.clone(), two.clone()]))
                     .await
                     .expect("a peer endpoint");
 
-            assert_eq!(home_of(&endpoint).await, vec![next], "the home relay");
-            let after_the_walk = http_connections(&last_server);
+            // The endpoint can take the first live rung and then move to the other one.
+            wait_for_speed_probes(&one_server, 1).await;
+            wait_for_speed_probes(&two_server, 1).await;
+            let home = home_of(&endpoint).await;
+            let other_server = if home == [one.clone()] {
+                &two_server
+            } else {
+                assert_eq!(home, [two], "the home relay is a live one");
+                &one_server
+            };
+            let after_the_walk = http_connections(other_server);
             time::sleep(std_Duration::from_secs(30)).await;
-            let later = http_connections(&last_server);
+            let later = http_connections(other_server);
             endpoint.close().await;
             assert_eq!(
                 later, after_the_walk,
-                "a rung after the first reachable one sees the endpoint after the walk"
+                "the relay that is not the home sees the endpoint after the walk"
             );
         });
     }
