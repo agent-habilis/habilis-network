@@ -343,7 +343,13 @@ The joiner cannot reach the first relay, so only the holder on that relay can fi
 Each minute, a holder asks one later rung which member serves the id there (`beacon/later_rungs.rs`).
 The rung after its own gets every other ask, and the rungs after that one take turns on the asks between.
 A holder never asks a lower rung, because a member on a later rung returns to a lower one by itself (section 5.3).
-When the answer is a member outside the mesh, the holder links to it over that rung, and the two groups are one mesh.
+When the answer is a member outside the mesh, the holder links to it, and the two groups are one mesh.
+The answer names that member and no address.
+Its beacon is on the rung that was asked, and the member itself can be on another relay, so the holder dials it with every relay of the ladder, which the members of a mesh share: iroh sends the first packets of a connection to each of them.
+The link is a `Join`, which a member with a full view accepts too.
+On a mesh whose relay carries no payload, the link waits for a direct path.
+The holder probes the member over UDP first, and when that finds no direct path, the member can be a browser, so the next answer from its rung offers a `WebRTC` session.
+On such a mesh a browser that holds the later rung is linked one round of asks later, about 2 minutes on the next rung.
 This is no contest: both holders stay, because the next joiner that the full relay refuses needs the one on the later rung.
 When the full relay has room again, the member on the later rung returns, its beacon moves with it, and the contest leaves one holder.
 A sign of a second group brings the next ask to now too.
