@@ -11,7 +11,8 @@ use super::unicast_pool::{DialEnd, DialOutcome, UnicastPool};
 /// with its runtime must not leave the peer marked in flight, which would make every later cold send
 /// to it wait for a dial that is gone. A dial that ends without an outcome publishes
 /// [`DialEnd::DialerLeft`], so that its waiters wake and take its place: a dropped dialer did not
-/// fail to dial, and no caller fails for it.
+/// fail to dial, and no caller fails for it. A dial that failed on an older `DialBasis` is dropped
+/// for the same reason.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct InFlightDial {

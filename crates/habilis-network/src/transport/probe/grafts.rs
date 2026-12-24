@@ -341,6 +341,8 @@ mod tests {
     #[cfg(feature = "host")]
     use iroh::{EndpointAddr, EndpointId};
     #[cfg(feature = "host")]
+    use std::time::Duration;
+    #[cfg(feature = "host")]
     use tokio::{sync::mpsc, time};
 
     #[test]
@@ -373,6 +375,72 @@ mod tests {
                 probe_members_that_are_gone(outage),
             );
         }
+    }
+
+    /// **A probe after an outage measures the network of now.** A dial of before the outage says nothing of it: the
+    /// probe that joined such a dial took its failure, and the probe that came after it met its cooldown. The member
+    /// then read `RelayOnly`, though no dial had tried it.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_probe_after_an_outage_makes_its_own_dial() {
+        for before in [DialBefore::Runs, DialBefore::Failed] {
+            ::habilis_network_test_tracing::run(
+                ::habilis_network_test_tracing::init(),
+                probe_after_an_outage(before),
+            );
+        }
+    }
+
+    /// Where the dial of the first probe is when the outage is found.
+    #[cfg(feature = "host")]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DialBefore {
+        Runs,
+        Failed,
+    }
+
+    #[cfg(feature = "host")]
+    async fn probe_after_an_outage(before: DialBefore) {
+        let node = testing::LaneNode::start().await;
+        let context = node.context();
+        let (tx, mut ended) = mpsc::unbounded_channel();
+        let mut state = node.state();
+        state.webrtc = None;
+        state.direct_proven = tx;
+        let member = testing::endpoint_id(100);
+        let gone = EndpointAddr::new(member).with_ip_addr(([127, 0, 0, 1], 9).into());
+        state.peer_endpoints.insert(testing::nick("member"), gone);
+        state.known_endpoints.insert(member);
+        time::pause();
+
+        super::retry_direct(&mut state, &context, false).await;
+        while state.unicast_pool.dials_to(member) == 0 {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+        if before == DialBefore::Failed {
+            let outcome = ended.recv().await.expect("a probe always ends");
+            super::on_outcome(outcome, &mut state, &context).await;
+        }
+        state.note_outage();
+        super::retry_direct(&mut state, &context, true).await;
+        assert_eq!(
+            state.direct_counts().pending,
+            1,
+            "{before:?}: the outage lets the member be probed again"
+        );
+        while state.direct_counts().pending > 0 {
+            let outcome = ended.recv().await.expect("a probe always ends");
+            super::on_outcome(outcome, &mut state, &context).await;
+        }
+
+        let dials = state.unicast_pool.dials_to(member);
+        assert_eq!(
+            dials, 2,
+            "{before:?}: the probe after the outage read the end of the dial of before"
+        );
+        time::resume();
+        node.stop_gossip().await;
+        node.endpoint.close().await;
     }
 
     /// 4 passes of a node with 16 free units over 64 members that are gone. With `outage`, each member had a proof

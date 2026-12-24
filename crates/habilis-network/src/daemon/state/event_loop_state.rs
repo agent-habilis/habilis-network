@@ -1748,7 +1748,9 @@ impl EventLoopState {
     }
 
     /// The network of this node changed: no wait after a failed round holds, of a lane or of the underlay.
+    /// No failed dial of before holds either, and no dial that runs now speaks for the peers of later.
     fn note_network_changed(&self) {
+        self.unicast_pool.note_network_changed();
         self.webrtc_admission.note_network_changed();
         #[cfg(feature = "multihop")]
         if let Some(underlay) = self.underlay_webrtc.as_ref() {

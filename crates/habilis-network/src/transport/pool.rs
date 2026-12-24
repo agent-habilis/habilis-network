@@ -534,7 +534,8 @@ mod tests {
                 "the dial that the cooldown stopped gave its unit back"
             );
 
-            pool.inner.dial_failures.lock().await.forget(&server);
+            let basis = pool.dial_basis(server);
+            pool.inner.dial_failures.lock().await.forget(&basis);
             pool.warm_or_dial(server).await.expect("dial");
             admission.release_dial(server);
             let warm_registration = pool.register_planned_dial(server, || None);
@@ -1926,11 +1927,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let pool = super::UnicastPool::disconnected();
             let bob = testing::endpoint_id(1);
-            pool.inner
-                .dial_failures
-                .lock()
-                .await
-                .note(bob, Instant::now());
+            pool.note_dial_failure(bob).await;
 
             pool.forget(bob).await;
 
