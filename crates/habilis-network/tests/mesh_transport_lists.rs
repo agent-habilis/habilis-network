@@ -250,6 +250,56 @@ async fn linked_pair_ordered(
     panic!("no draw of ids gave bob the order (higher: {bob_is_higher}) in 20 tries");
 }
 
+/// How many lines of the log say `what` about a member of the pair `ids`. The rendezvous has sessions
+/// of its own, so a line counts only with a member as its peer.
+fn lines_of_pair(ids: &[String; 2], what: &str) -> usize {
+    let logs = logs();
+    let of_a_member = |line: &str| ids.iter().any(|id| line.contains(id));
+    let lines = logs.lines().filter(|line| line.contains(what));
+    lines.filter(|line| of_a_member(line)).count()
+}
+
+/// The line of a new path watcher.
+const WATCHER: &str = "watching the selected path";
+
+/// [`linked_pair`] again, until the pair has no path watcher when its join burst is over, and the
+/// endpoint ids of the pair. The burst can open a pooled connection, whose watcher sees a loss.
+async fn linked_pair_that_only_gossips(
+    relay: &RelayUrl,
+    transport: Vec<Transport>,
+) -> (Member, Member, [String; 2]) {
+    for _ in 0..5 {
+        let (alice, bob) = linked_pair(relay, transport.clone()).await;
+        let ids = [alice.endpoint_id().await, bob.endpoint_id().await];
+        let ids = ids.map(|id| id.to_string());
+        // Each card of the burst races the pair again, so the burst is over when no race of the pair
+        // starts or ends for 2 s.
+        let mut counts = [0; 3];
+        let mut quiet_since = Instant::now();
+        let settled = eventually(LINK_DEADLINE, || {
+            let now = [
+                "webrtc session attached",
+                "udp already selected",
+                "webrtc session detached",
+            ];
+            let now = now.map(|what| lines_of_pair(&ids, what));
+            if now != counts {
+                (counts, quiet_since) = (now, Instant::now());
+            }
+            now[1..] != [0, 0] && quiet_since.elapsed() > Duration::from_secs(2)
+        });
+        let settled = settled.await;
+        assert!(settled, "the first race did not end:\n{}", link_trace());
+        if lines_of_pair(&ids, WATCHER) == 0 {
+            return (alice, bob, ids);
+        }
+        let _ = alice.membership.node.leave().await;
+        let _ = bob.membership.node.leave().await;
+        habilis_network_test_tracing::clear_captured_logs();
+    }
+    panic!("each of 5 pairs has a path watcher after its join burst");
+}
+
 /// Broadcast, a directed message and a state merge, each checked on the far
 /// side.
 async fn every_lane_carries(alice: &mut Member, bob: &mut Member) {
@@ -451,5 +501,39 @@ fn pair_races_again_when_udp_drops(bob_is_higher: Option<bool>) {
             link_trace()
         );
         assert!(carried_on_udp, "no payload once udp was back");
+    });
+}
+
+/// A pair that only gossips has no pooled connection, and so no path watcher. The loss of its last
+/// direct path starts the race by itself, without the alive tick.
+#[test]
+fn a_pair_that_only_gossips_races_again_when_its_last_direct_path_goes() {
+    let guard = habilis_network_test_tracing::init_capturing(
+        "habilis_network=info,habilis_network::transport=debug,iroh_gossip::net=debug",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let _serial = serial().lock().await;
+        habilis_network_test_tracing::clear_captured_logs();
+
+        let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
+        let transport = vec![Transport::Udp, Transport::WebRtc];
+        let (alice, bob, ids) = linked_pair_that_only_gossips(&relay, transport).await;
+        let attached = || lines_of_pair(&ids, "webrtc session attached (offerer)");
+        let before = attached();
+        let watchers = lines_of_pair(&ids, WATCHER);
+
+        alice.block_udp(true).await;
+        let raced = eventually(Duration::from_secs(10), || attached() > before).await;
+        // Both ends see the loss and can both offer. A second session would attach in this second too.
+        time::sleep(Duration::from_secs(1)).await;
+        let sessions = attached() - before;
+
+        let trace = link_trace();
+        alice.block_udp(false).await;
+        let _ = alice.membership.node.leave().await;
+        let _ = bob.membership.node.leave().await;
+        assert_eq!(watchers, 0, "the pair has a path watcher:\n{trace}");
+        assert!(raced, "no session 10 s after the loss:\n{trace}");
+        assert_eq!(sessions, 1, "sessions of the pair for 1 loss:\n{trace}");
     });
 }

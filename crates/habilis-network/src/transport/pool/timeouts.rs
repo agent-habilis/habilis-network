@@ -12,10 +12,10 @@ use crate::util::tuning::QUIC_PATH_IDLE_TIMEOUT;
 pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// After a failed dial the endpoint goes on cooldown: further cold sends to it
-/// error immediately instead of re-dialing. The dial blocks the event loop, so
-/// without this a burst of directed frames to one dead peer (a 16-shard repair
-/// reply, a flushed backlog) serializes a [`DIAL_TIMEOUT`] stall per frame —
-/// the cooldown bounds that to one stall per window per peer.
+/// error immediately instead of re-dialing. A send waits for its dial in a task
+/// of its own, so without this each frame of a burst to one dead peer (a 16-shard
+/// repair reply, a flushed backlog) can hold a task for a [`DIAL_TIMEOUT`] — the
+/// cooldown bounds that to one failed dial per window per peer.
 pub(super) const DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// The error of a probe that gets no place: a probe that no send waits on evicts nobody.
@@ -27,11 +27,12 @@ pub(crate) const COOLDOWN_REFUSED: &str = "unicast dial on cooldown after a rece
 
 /// How long a *fresh* inline dial may wait for iroh to select a non-relay
 /// path before the send is refused. Shorter than the accept side's
-/// `PROBE_DEADLINE`: this wait blocks the event loop exactly like the dial
-/// itself, so it gets a dial-sized budget, not an accept-sized one — and a
-/// punch or a `WebRTC` path-open lands in single-digit seconds when it lands
-/// at all.
-pub(super) const PATH_SELECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// `PROBE_DEADLINE`: the caller waits for the verdict of the send here as it
+/// does for the dial, so it gets a dial-sized budget, not an accept-sized one —
+/// and a punch or a `WebRTC` path-open lands in single-digit seconds when it
+/// lands at all. The watch of a pair takes the same time for the same answer:
+/// see `probe::watch_pair`.
+pub(crate) const PATH_SELECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a pinned connection, one that rides multihop for a peer that the node could not dial
 /// directly, stays open with no send. It is shorter than the idle timeout of a direct connection: a

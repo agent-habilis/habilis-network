@@ -38,6 +38,9 @@ pub(crate) struct Inner {
     /// Where the close of a dialed gossip link by a peer that refuses it as relay-only is reported to
     /// the event loop, set with the sinks above.
     pub(crate) relay_refused_sink: Option<mpsc::UnboundedSender<probe::RelayRefused>>,
+    /// Where the watch of each connection reports that it took a direct path or left one, set with the
+    /// sinks above.
+    pub(crate) pair_moved_sink: Option<mpsc::UnboundedSender<probe::PairMoved>>,
     /// The peers that we evicted. A peer whose session we detach has no connection to read the code
     /// on, so we refuse its offer for the same minute instead.
     pub(crate) we_evicted: ceiling::EvictionBackoff,

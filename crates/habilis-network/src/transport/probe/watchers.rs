@@ -32,10 +32,9 @@ use n0_future::{task, time};
 /// Direct connections are on demand (decision D4): the watcher follows the
 /// pooled connection that a send opened, and dials none of its own. A pair that
 /// was never sent to, or whose connection the pool closed for want of a send,
-/// has nothing to watch and stays where it is until the next send. A gossip
-/// link on such a pair is not watched either: a direct path that it loses is
-/// found by the relay policy on the link, and the peer is probed again from the
-/// alive tick.
+/// has nothing to watch here. On a mesh whose relay is lookup only, the
+/// connections of such a pair report their own paths, and the loss of the last
+/// direct one is offered a session (`on_pair_moved`).
 ///
 /// Who races again a pair that loses IP: the lower id, through this watcher. When
 /// the higher id is the one that sends, there is no watcher at all, and the higher

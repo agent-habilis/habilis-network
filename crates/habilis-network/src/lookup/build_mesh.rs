@@ -66,7 +66,7 @@ pub(crate) fn build_mesh(
     // Cloned before the Router consumes the endpoint.
     let endpoint_for_acceptor = endpoint.clone();
     if let Some((_, admission, _)) = &webrtc {
-        admission.watch_dialed_gossip(!relay_transport);
+        admission.watch_paths(!relay_transport);
     }
     let gated = webrtc.as_ref().filter(|_| needs_session);
     let session_gate: Option<(

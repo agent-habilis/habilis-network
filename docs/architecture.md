@@ -802,6 +802,7 @@ Transport *policy* is part of the mesh id, beside the lookups.
 `MeshConfig::transport` says what the relay may carry.
 By default the relay also carries payload, as the last path (`relay` is in the default `transport` list, and a mesh with no relay lookup leaves it out).
 Without `relay` in the list, the relay is lookup only: it carries the bootstrap dial, JSEP signalling, and the NAT-traversal frames of a new connection, and no payload.
+The one exception is a gossip connection that loses its direct path: its frames can ride the relay until it is closed (below).
 The rest of this paragraph describes that lookup-only mode.
 A payload lane (gossip graft, unicast, blob) sends to a peer only after iroh selected a non-relay path to it, or a WebRTC session is attached.
 A gossip graft waits for that proof (`transport::probe`), so a pair never dials a link through the relay.
@@ -845,6 +846,11 @@ A path watcher on the offerer's pooled connection follows the selected path to e
 - UDP lost (relay or nothing selected for longer than 500 ms): the pair races again, and its frames park until a direct path is back.
 - UDP back while a session exists: the session is detached, and the far side drops its half at once (a DTLS close).
 - While a pair rides WebRTC, a nudge each alive tick (a connection that completes and closes at once) makes iroh try the UDP punch again and re-run path selection; iroh alone retries only every 60 s.
+
+A pair that only gossips has no pooled connection.
+On a mesh whose relay is lookup only, each connection therefore reports when it takes a direct path, when it leaves one, and when it got none in its first 5 s (`transport::probe::watch_pair`).
+When no connection of the pair has a direct path any more, the node offers a session at once, 1 time for each loss.
+A direct path that comes back proves the pair again.
 
 A live connection gains a path only when another connection to the peer completes, which is why the graft follows the attach event and the watcher nudges.
 

@@ -42,10 +42,10 @@ pub struct SignalAdmission {
     // the table and the sampler share the inner state
     pub(crate) inner: Arc<Mutex<Inner>>,
     pub(crate) cap: usize,
-    /// The mesh lets no payload ride the relay, so the hook keeps watch over the
-    /// gossip connections that this node dialed (see [`ConnectionHook`]). Set once
-    /// the router, which knows the mesh policy, is built.
-    pub(crate) watch_dialed_gossip: Arc<AtomicBool>,
+    /// The mesh lets no payload ride the relay, so the hook keeps watch over the paths
+    /// of the connections (see [`ConnectionHook`]). Set once the router, which knows the
+    /// mesh policy, is built.
+    pub(crate) watch_paths: Arc<AtomicBool>,
     /// Woken when a round ends, offered or answered, so that the event loop can offer the
     /// sessions that the budget kept back (see [`Self::slot_freed`]).
     pub(crate) freed: Arc<tokio_Notify>,
@@ -100,13 +100,14 @@ impl SignalAdmission {
                 proven_sink: None,
                 relay_refused_sink: None,
                 path_sink: None,
+                pair_moved_sink: None,
                 local: None,
                 #[cfg(test)]
                 rounds_begun: 0,
             })),
             cap,
-            // the flag is shared by the table and the gossip watch
-            watch_dialed_gossip: Arc::new(AtomicBool::new(false)),
+            // the flag is shared by the table and the hook
+            watch_paths: Arc::new(AtomicBool::new(false)),
             // the slot-freed signal is shared with the pool that waits on it
             freed: Arc::new(tokio_Notify::new()),
         }
@@ -118,10 +119,10 @@ impl SignalAdmission {
         self.cap
     }
 
-    /// Whether the hook keeps the relay policy on the gossip connections that
-    /// this node dials: on when the mesh lets no payload ride the relay.
-    pub(crate) fn watch_dialed_gossip(&self, on: bool) {
-        self.watch_dialed_gossip.store(on, Ordering::Relaxed);
+    /// Whether the hook watches the paths of the connections: on when the mesh lets no
+    /// payload ride the relay.
+    pub(crate) fn watch_paths(&self, on: bool) {
+        self.watch_paths.store(on, Ordering::Relaxed);
     }
 
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -476,7 +477,7 @@ impl SignalAdmission {
     }
 
     /// How many rounds the table admitted, offered and answered.
-    #[cfg(all(test, feature = "host", feature = "iroh-test-utils"))]
+    #[cfg(all(test, feature = "host"))]
     pub(crate) fn rounds_begun(&self) -> usize {
         self.lock().rounds_begun
     }
@@ -794,6 +795,15 @@ impl SignalAdmission {
     /// The event loop's channel for the dialed gossip links that left a direct path.
     pub(crate) fn set_path_sink(&self, sink: mpsc::UnboundedSender<probe::PathChange>) {
         self.lock().path_sink = Some(sink);
+    }
+
+    /// The event loop's channel for the connections that took a direct path or left one.
+    pub(crate) fn set_pair_moved_sink(&self, sink: mpsc::UnboundedSender<probe::PairMoved>) {
+        self.lock().pair_moved_sink = Some(sink);
+    }
+
+    pub(crate) fn pair_moved_sink(&self) -> Option<mpsc::UnboundedSender<probe::PairMoved>> {
+        self.lock().pair_moved_sink.clone()
     }
 
     pub(crate) fn set_relay_refused_sink(&self, sink: mpsc::UnboundedSender<probe::RelayRefused>) {

@@ -219,7 +219,7 @@ async fn run_checked<Driver: NodeDriver>(
         runtime.live_count.take(),
         &rendezvous.rendezvous_params,
     );
-    let relay_refused_rx = wire_relay_refused(&state);
+    let (relay_refused_rx, pair_moved_rx) = wire_connection_reports(&state);
 
     let (rendezvous_state, rival_probe, rung_reports) = start_rendezvous(
         &mut state,
@@ -310,6 +310,7 @@ async fn run_checked<Driver: NodeDriver>(
         path_rx,
         send_started_rx,
         relay_refused_rx,
+        pair_moved_rx,
         owned: entry.owned,
         owned_files,
     }))
@@ -740,13 +741,20 @@ fn initial_state(
     )
 }
 
-/// The peers that close a gossip dial of ours as relay-only report to the receiver that this
-/// returns, through the sink of the admission table. The channel never closes: the table holds
-/// the sender for the life of the loop.
-fn wire_relay_refused(state: &EventLoopState) -> mpsc::UnboundedReceiver<probe::RelayRefused> {
-    let (sink, refused) = mpsc::unbounded_channel();
-    state.webrtc_admission.set_relay_refused_sink(sink);
-    refused
+/// The peers that close a gossip dial of ours as relay-only, and the connections whose direct path
+/// comes or goes, report to the receivers that this returns, through the sinks of the admission
+/// table. The channels never close: the table holds the senders for the life of the loop.
+fn wire_connection_reports(
+    state: &EventLoopState,
+) -> (
+    mpsc::UnboundedReceiver<probe::RelayRefused>,
+    mpsc::UnboundedReceiver<probe::PairMoved>,
+) {
+    let (refused_tx, refused_rx) = mpsc::unbounded_channel();
+    state.webrtc_admission.set_relay_refused_sink(refused_tx);
+    let (moved_tx, moved_rx) = mpsc::unbounded_channel();
+    state.webrtc_admission.set_pair_moved_sink(moved_tx);
+    (refused_rx, moved_rx)
 }
 
 /// Wires the transports into the state, and returns the receivers of the three channels that
@@ -1231,6 +1239,9 @@ struct EventLoop<Driver: NodeDriver> {
     send_started_rx: mpsc::UnboundedReceiver<EndpointId>,
     /// The peers that closed a gossip dial of ours as relay-only. Never closes, like `direct_rx`.
     relay_refused_rx: mpsc::UnboundedReceiver<probe::RelayRefused>,
+    /// The connections that took a direct path, left one, or got none. Never closes, like
+    /// `direct_rx`.
+    pair_moved_rx: mpsc::UnboundedReceiver<probe::PairMoved>,
     /// Closed with the rendezvous as the loop ends.
     owned: OwnedEndpoints,
     /// Removed when the loop ends clean.
@@ -1292,6 +1303,7 @@ struct Loop<'node, Driver: NodeDriver> {
     path_rx: mpsc::UnboundedReceiver<probe::PathChange>,
     send_started_rx: mpsc::UnboundedReceiver<EndpointId>,
     relay_refused_rx: mpsc::UnboundedReceiver<probe::RelayRefused>,
+    pair_moved_rx: mpsc::UnboundedReceiver<probe::PairMoved>,
     anchors: TickAnchors,
     resubscribe_attempts: u32,
     /// `None` once the loop left the network.
@@ -1601,6 +1613,12 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             stamp_cleared,
             "a peer closed our gossip dial as relay-only"
         );
+    }
+
+    fn pair_moved(&mut self, moved: probe::PairMoved) {
+        self.state.idle.ext.path_rx += 1;
+        let context = self.parts.handler_ctx(&self.sender);
+        probe::on_pair_moved(moved, &mut self.state, &context);
     }
 
     async fn path_change(&mut self, change: probe::PathChange) {
@@ -2151,6 +2169,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         path_rx,
         send_started_rx,
         relay_refused_rx,
+        pair_moved_rx,
         owned,
         owned_files,
     } = loop_state;
@@ -2239,6 +2258,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         path_rx,
         send_started_rx,
         relay_refused_rx,
+        pair_moved_rx,
         anchors,
         resubscribe_attempts,
         owned: Some(owned),
@@ -2320,6 +2340,7 @@ async fn run_loop<Driver: NodeDriver>(
             Some(change) = lp.path_rx.recv() => { lp.path_change(change).await; },
             Some(peer) = lp.send_started_rx.recv() => { lp.directed_send_started(peer); },
             Some(refused) = lp.relay_refused_rx.recv() => { lp.relay_refused(refused); },
+            Some(moved) = lp.pair_moved_rx.recv() => { lp.pair_moved(moved); },
             frame = recv_opt(&mut lp.unicast_rx) => match frame {
                 Some(frame) => { lp.unicast(frame).await; },
                 None => { lp.unicast_rx = None; },

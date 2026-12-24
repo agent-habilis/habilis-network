@@ -1332,7 +1332,7 @@ mod tests {
                     }
                 };
                 let admission = SignalAdmission::new(2);
-                admission.watch_dialed_gossip(true);
+                admission.watch_paths(true);
                 let server = bind(None).await;
                 let router = Router::builder(server.clone())
                     .accept(net::GOSSIP_ALPN, Hold)

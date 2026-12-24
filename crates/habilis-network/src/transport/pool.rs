@@ -17,7 +17,7 @@ mod timeouts;
 pub use timeouts::LONGEST_SEND_CALL;
 #[cfg(test)]
 pub(crate) use timeouts::SEND_ANSWER_TIMEOUT;
-pub(crate) use timeouts::{COOLDOWN_REFUSED, DIAL_TIMEOUT};
+pub(crate) use timeouts::{COOLDOWN_REFUSED, DIAL_TIMEOUT, PATH_SELECT_TIMEOUT};
 mod unicast_pool;
 pub(crate) use unicast_pool::UnicastPool;
 mod warm_send;
