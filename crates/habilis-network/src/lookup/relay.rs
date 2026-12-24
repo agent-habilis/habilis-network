@@ -1356,7 +1356,6 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use crate::beacon::{Rendezvous, RendezvousParams};
-    use crate::blob::{BlobServer, ContentId};
     use crate::lookup::{HomePolicy, test_relay};
     use crate::transport::PayloadPath;
     use crate::util::tuning;
@@ -1364,7 +1363,7 @@ mod tests {
     use iroh::endpoint::{Builder, presets};
     use iroh_gossip::proto::TopicId;
     use std::time::Duration as std_Duration;
-    use std::{cell, env, fs, future};
+    use std::{cell, future};
     use tokio::time;
     /// The default list names only relays of the project.
     #[test]
@@ -2952,84 +2951,100 @@ mod tests {
         });
     }
 
-    /// The relays of a blob ticket that a server mints right after its bind, and of one that it
-    /// mints once its measurement is long over.
-    async fn ticket_relays(list: &[RelayUrl]) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
-        let run: u64 = rand::random();
-        let scratch = env::temp_dir().join(format!("habilis-network-relay-ticket-{run}"));
-        fs::create_dir_all(&scratch).expect("a scratch directory");
-        let source = scratch.join("source");
-        fs::write(&source, b"a ticket").expect("a source file");
-        let server = BlobServer::start(
-            lookups_on(list.to_vec()),
-            scratch.join("spool"),
-            None,
-            PayloadPath::RelayAllowed,
-        )
-        .await
-        .expect("a blob server");
-        let content_id = ContentId::new("relay-ticket");
-        let early = server
-            .register(&source, content_id.clone())
+    /// The blob server, whose ticket hands out the address of its endpoint.
+    #[cfg(feature = "blob")]
+    mod blob_tickets {
+        use std::time::Duration as std_Duration;
+        use std::{env, fs};
+
+        use iroh::RelayUrl;
+        use tokio::time;
+
+        use super::{allow_refused_rung_warnings, lookups_on, refused_rung, spawn_slow_relay};
+        use crate::blob::{BlobServer, ContentId};
+        use crate::lookup::test_relay;
+        use crate::transport::PayloadPath;
+
+        /// The relays of a blob ticket that a server mints right after its bind, and of one that it
+        /// mints once its measurement is long over.
+        async fn ticket_relays(list: &[RelayUrl]) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
+            let run: u64 = rand::random();
+            let scratch = env::temp_dir().join(format!("habilis-network-relay-ticket-{run}"));
+            fs::create_dir_all(&scratch).expect("a scratch directory");
+            let source = scratch.join("source");
+            fs::write(&source, b"a ticket").expect("a source file");
+            let server = BlobServer::start(
+                lookups_on(list.to_vec()),
+                scratch.join("spool"),
+                None,
+                PayloadPath::RelayAllowed,
+            )
             .await
-            .expect("register");
-        time::sleep(std_Duration::from_secs(4)).await;
-        let later = server
-            .register(&source, content_id)
-            .await
-            .expect("register again");
-        server.shutdown().await;
-        drop(fs::remove_dir_all(&scratch));
-        let early_relays: Vec<RelayUrl> = early.address.relay_urls().cloned().collect();
-        let later_relays: Vec<RelayUrl> = later.address.relay_urls().cloned().collect();
-        (early_relays, later_relays)
-    }
+            .expect("a blob server");
+            let content_id = ContentId::new("relay-ticket");
+            let early = server
+                .register(&source, content_id.clone())
+                .await
+                .expect("register");
+            time::sleep(std_Duration::from_secs(4)).await;
+            let later = server
+                .register(&source, content_id)
+                .await
+                .expect("register again");
+            server.shutdown().await;
+            drop(fs::remove_dir_all(&scratch));
+            let early_relays: Vec<RelayUrl> = early.address.relay_urls().cloned().collect();
+            let later_relays: Vec<RelayUrl> = later.address.relay_urls().cloned().collect();
+            (early_relays, later_relays)
+        }
 
-    /// **A ticket minted right after the bind names the relay that the server stays on.** The
-    /// server publishes nothing else, so a consumer behind a NAT reaches it by that relay alone.
-    #[test]
-    fn a_blob_ticket_minted_right_after_the_bind_names_the_relay_that_the_server_stays_on() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
-            );
-            let (behind, _slow_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let slow = spawn_slow_relay(&behind, std_Duration::from_millis(400)).await;
-            let (fast, _fast_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let list = [slow, fast.clone()];
+        /// **A ticket minted right after the bind names the relay that the server stays on.** The
+        /// server publishes nothing else, so a consumer behind a NAT reaches it by that relay alone.
+        #[test]
+        fn a_blob_ticket_minted_right_after_the_bind_names_the_relay_that_the_server_stays_on() {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                ::habilis_network_test_tracing::allow_warn(
+                    "iroh_relay::server::http_server",
+                    "error accepting upgraded connection",
+                );
+                let (behind, _slow_server) =
+                    test_relay::spawn_plain().await.expect("a local relay");
+                let slow = spawn_slow_relay(&behind, std_Duration::from_millis(400)).await;
+                let (fast, _fast_server) = test_relay::spawn_plain().await.expect("a local relay");
+                let list = [slow, fast.clone()];
 
-            let (cold, cold_later) = ticket_relays(&list).await;
-            // The process now holds the result of the measurement.
-            let (warm, warm_later) = ticket_relays(&list).await;
+                let (cold, cold_later) = ticket_relays(&list).await;
+                // The process now holds the result of the measurement.
+                let (warm, warm_later) = ticket_relays(&list).await;
 
-            assert_eq!(
-                cold_later,
-                vec![fast.clone()],
-                "cold, after the measurement"
-            );
-            assert_eq!(cold, cold_later, "cold, right after the bind");
-            assert_eq!(warm_later, vec![fast], "warm, after the measurement");
-            assert_eq!(warm, warm_later, "warm, right after the bind");
-        });
-    }
+                assert_eq!(
+                    cold_later,
+                    vec![fast.clone()],
+                    "cold, after the measurement"
+                );
+                assert_eq!(cold, cold_later, "cold, right after the bind");
+                assert_eq!(warm_later, vec![fast], "warm, after the measurement");
+                assert_eq!(warm, warm_later, "warm, right after the bind");
+            });
+        }
 
-    /// **With the first relay down, a ticket still names a relay.** A server waits 5 s for its
-    /// home before it serves.
-    #[test]
-    fn a_blob_ticket_names_a_live_relay_when_the_first_relay_is_down() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
-            );
-            let (live, _live_server) = test_relay::spawn_plain().await.expect("a local relay");
+        /// **With the first relay down, a ticket still names a relay.** A server waits 5 s for its
+        /// home before it serves.
+        #[test]
+        fn a_blob_ticket_names_a_live_relay_when_the_first_relay_is_down() {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                allow_refused_rung_warnings();
+                ::habilis_network_test_tracing::allow_warn(
+                    "iroh_relay::server::http_server",
+                    "error accepting upgraded connection",
+                );
+                let (live, _live_server) = test_relay::spawn_plain().await.expect("a local relay");
 
-            let (early, _later) = ticket_relays(&[refused_rung(), live.clone()]).await;
+                let (early, _later) = ticket_relays(&[refused_rung(), live.clone()]).await;
 
-            assert_eq!(early, vec![live], "the ticket names the live relay");
-        });
+                assert_eq!(early, vec![live], "the ticket names the live relay");
+            });
+        }
     }
 
     /// **An endpoint that keeps its home stays on it while it lives, and leaves it once it fails.**
