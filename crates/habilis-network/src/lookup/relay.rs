@@ -15,7 +15,7 @@
 //! A member picks its own home, because its address names it, so members on
 //! different rungs reach each other. It measures the list once per process
 //! (`speed_book`), again when its relay fails and every
-//! [`RELAY_SPEED_MAX_AGE`](tuning::RELAY_SPEED_MAX_AGE), and it has no return
+//! [`RELAY_SPEED_MAX_AGE`], and it has no return
 //! rounds. Two limits: the age of a result is read from a clock that stops while
 //! a macOS machine sleeps, so a result can count as fresh for that much awake
 //! time after a sleep; and a member that no relay accepts has only mDNS and the
@@ -362,7 +362,7 @@ impl MoveKind {
 ///
 /// **A peer endpoint** then measures the speeds of the list again, and moves to the rung that
 /// [`by_speed`] puts first. It takes a kept result only if that is newer than the failure. It does
-/// the same each [`RELAY_SPEED_MAX_AGE`](tuning::RELAY_SPEED_MAX_AGE), so it has no return rounds.
+/// the same each [`RELAY_SPEED_MAX_AGE`], so it has no return rounds.
 /// If no relay answers, it stays, and the next failed reads measure again.
 ///
 /// **The beacon** then walks the list, and takes the first rung that answers. A walk that finds no
