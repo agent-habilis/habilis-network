@@ -169,7 +169,7 @@ impl fmt::Display for SetupError {
             }
             Self::HolderReplaced { holder } => write!(
                 formatter,
-                "a newer session of this member replaced the daemon on this path (pid {holder}), which is no member now: leave the mesh there, then join again, which takes the member back, or use another --state-file"
+                "a newer session of this member replaced the daemon on this path (pid {holder}), which is no member now"
             ),
             Self::DaemonRuns {
                 mesh,

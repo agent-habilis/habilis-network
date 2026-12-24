@@ -507,6 +507,11 @@ fn a_start_on_the_path_of_a_replaced_run_is_told_that_it_was_replaced() {
                     .contains("a newer session of this member replaced"),
                 "the replaced holder: {refused}"
             );
+            // What to do about it is advice of the app, which knows its reader. The library states the fact.
+            assert!(
+                !refused.to_string().contains("join again"),
+                "the library tells its reader to take the member back: {refused}"
+            );
             assert!(
                 matches!(refused, SetupError::HolderReplaced { holder } if holder == process::id()),
                 "the type of the refusal: {refused:?}"
