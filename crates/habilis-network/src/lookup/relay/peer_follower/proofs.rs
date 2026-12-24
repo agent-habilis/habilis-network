@@ -3,6 +3,7 @@
 use std::ops::Add;
 use std::time::Duration;
 
+use crate::lookup::HomePolicy;
 use crate::lookup::relay::peer_follower::{Cause, Health, Jitter, Measuring, PeerFollower};
 use crate::lookup::relay::rung_speed::RungSpeed;
 use crate::lookup::relay::{HomingTimes, should_evict_rung};
@@ -62,8 +63,13 @@ fn speed(rung: u8, millis: u64) -> RungSpeed<u8> {
 #[kani::unwind(6)]
 fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
     let connected: bool = kani::any();
+    let policy = if kani::any() {
+        HomePolicy::KeepUntilFailed
+    } else {
+        HomePolicy::FollowFastest
+    };
     let mut follower: PeerFollower<u8, Second> =
-        PeerFollower::new(0, TIMES, connected, Second(0), Spread::ZERO);
+        PeerFollower::new(0, TIMES, policy, connected, Second(0), Spread::ZERO);
     let mut now = Second(0);
 
     for _ in 0..EVENTS {
@@ -76,7 +82,15 @@ fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
             follower.measure(now);
         } else {
             let speeds = [speed(0, 300), speed(1, 100)];
+            let dead = matches!(
+                follower.health,
+                Health::Failing { reads, .. } if should_evict_rung(reads)
+            );
             let verdict = follower.measured(Some(&speeds), now, Spread::ZERO);
+            assert!(
+                verdict.next.is_none() || dead || policy == HomePolicy::FollowFastest,
+                "a kept home that is live was left"
+            );
             kani::cover!(verdict.next.is_some(), "a move");
         }
 

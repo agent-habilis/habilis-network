@@ -7,6 +7,7 @@ use n0_future::time::Instant;
 use super::rung_speed::{RungSpeed, next_home};
 use super::speed_book::Window;
 use super::{HomingTimes, should_evict_rung};
+use crate::lookup::HomePolicy;
 use crate::util::jitter::Spread;
 use crate::util::moment::Moment;
 use crate::util::tuning::{RELAY_FAILURE_BACKOFF_MAX, RELAY_FAILURE_JITTER, RELAY_SPEED_JITTER};
@@ -77,8 +78,15 @@ enum Cause<Time> {
 /// Where the next measurement of a peer endpoint is.
 #[derive(Debug, Clone, Copy)]
 enum Measuring<Time> {
-    Due { at: Time, cause: Cause<Time> },
-    Running { cause: Cause<Time> },
+    /// None until the home fails: the endpoint keeps a live home.
+    Idle,
+    Due {
+        at: Time,
+        cause: Cause<Time>,
+    },
+    Running {
+        cause: Cause<Time>,
+    },
 }
 
 /// Which kept result of the speed book is good enough for a measurement.
@@ -120,6 +128,7 @@ pub(super) struct Verdict<Rung> {
 pub(super) struct PeerFollower<Rung = RelayUrl, Time = Instant> {
     rung: Rung,
     times: HomingTimes,
+    policy: HomePolicy,
     health: Health<Time>,
     measuring: Measuring<Time>,
     next_read: Time,
@@ -137,6 +146,7 @@ where
     pub(super) fn new(
         rung: Rung,
         times: HomingTimes,
+        policy: HomePolicy,
         connected: bool,
         now: Time,
         spread: Spread,
@@ -150,9 +160,12 @@ where
             }
         };
         let measuring = if connected {
-            Measuring::Due {
-                at: now,
-                cause: Cause::Start,
+            match policy {
+                HomePolicy::KeepUntilFailed => Measuring::Idle,
+                HomePolicy::FollowFastest => Measuring::Due {
+                    at: now,
+                    cause: Cause::Start,
+                },
             }
         } else {
             Measuring::Due {
@@ -163,6 +176,7 @@ where
         Self {
             rung,
             times,
+            policy,
             health,
             measuring,
             next_read: now + times.interval,
@@ -179,7 +193,7 @@ where
     pub(super) fn wake_at(&self) -> Time {
         match self.measuring {
             Measuring::Due { at, .. } if self.next_read.since(at) > Duration::ZERO => at,
-            Measuring::Due { .. } | Measuring::Running { .. } => self.next_read,
+            Measuring::Due { .. } | Measuring::Running { .. } | Measuring::Idle => self.next_read,
         }
     }
 
@@ -221,7 +235,8 @@ where
         // A running measurement of a live home says nothing of the failure, and it can take its
         // whole window: the next one starts beside it.
         if should_evict_rung(reads)
-            && let Measuring::Due {
+            && let Measuring::Idle
+            | Measuring::Due {
                 cause: Cause::Start | Cause::Period { .. },
                 ..
             }
@@ -271,7 +286,12 @@ where
             Health::Alive | Health::Settling { .. } | Health::Failing { .. } => None,
         };
         let after_failure = matches!(cause, Cause::Failure { .. });
-        let next = speeds.and_then(|speeds| next_home(speeds, &self.rung, failed_since.is_none()));
+        // A live home that is kept is not left for a faster one, also when the measurement was
+        // made because it failed and it came back.
+        let kept = self.policy == HomePolicy::KeepUntilFailed && failed_since.is_none();
+        let next = speeds
+            .filter(|_| !kept)
+            .and_then(|speeds| next_home(speeds, &self.rung, failed_since.is_none()));
         if let Some(rung) = &next {
             self.rung = rung.clone();
             self.health = Health::Settling {
@@ -298,9 +318,12 @@ where
     }
 
     fn next_period(&self, now: Time, spread: Spread) -> Measuring<Time> {
-        Measuring::Due {
-            at: now + self.times.jitter.vary(self.times.remeasure, spread),
-            cause: Cause::Period { scheduled: now },
+        match self.policy {
+            HomePolicy::KeepUntilFailed => Measuring::Idle,
+            HomePolicy::FollowFastest => Measuring::Due {
+                at: now + self.times.jitter.vary(self.times.remeasure, spread),
+                cause: Cause::Period { scheduled: now },
+            },
         }
     }
 
@@ -328,6 +351,7 @@ mod tests {
     use n0_future::time::Instant;
 
     use super::{Freshness, Jitter, PeerFollower, Verdict, Window};
+    use crate::lookup::HomePolicy;
     use crate::lookup::relay::HomingTimes;
     use crate::lookup::relay::rung_speed::RungSpeed;
     use crate::util::jitter::Spread;
@@ -358,7 +382,14 @@ mod tests {
 
     fn start(connected: bool) -> (PeerFollower<&'static str>, Instant) {
         let now = Instant::now();
-        let mut follower = PeerFollower::new("home", TIMES, connected, now, Spread::ZERO);
+        let mut follower = PeerFollower::new(
+            "home",
+            TIMES,
+            HomePolicy::FollowFastest,
+            connected,
+            now,
+            Spread::ZERO,
+        );
         // The measurement of the start of a live home is done, with nothing to say.
         if connected && follower.measure(now).is_some() {
             follower.measured(None, now, Spread::ZERO);
@@ -370,7 +401,14 @@ mod tests {
     fn a_live_home_measures_at_the_start_and_takes_a_kept_result() {
         let _guard = ::habilis_network_test_tracing::init();
         let now = Instant::now();
-        let mut follower = PeerFollower::new("home", TIMES, true, now, Spread::ZERO);
+        let mut follower = PeerFollower::new(
+            "home",
+            TIMES,
+            HomePolicy::FollowFastest,
+            true,
+            now,
+            Spread::ZERO,
+        );
         assert_eq!(
             follower.measure(now),
             Some(Freshness::MaxAge(TIMES.remeasure)),
@@ -663,7 +701,14 @@ mod tests {
             ..TIMES
         };
         let now = Instant::now();
-        let mut follower = PeerFollower::new("home", times, false, now, Spread::new(1.0));
+        let mut follower = PeerFollower::new(
+            "home",
+            times,
+            HomePolicy::FollowFastest,
+            false,
+            now,
+            Spread::new(1.0),
+        );
         assert_eq!(follower.measure(now), None, "not at once");
         assert_eq!(
             follower.measure(now + Duration::from_secs(2)),
@@ -681,7 +726,14 @@ mod tests {
         };
         for (draw, seconds) in [(-1.0, 32), (1.0, 48)] {
             let now = Instant::now();
-            let mut follower = PeerFollower::new("home", times, false, now, Spread::new(-1.0));
+            let mut follower = PeerFollower::new(
+                "home",
+                times,
+                HomePolicy::FollowFastest,
+                false,
+                now,
+                Spread::new(-1.0),
+            );
             follower.measure(now);
             follower.measured(None, now, Spread::new(draw));
             let due = now + Duration::from_secs(seconds);
@@ -701,5 +753,54 @@ mod tests {
         assert_eq!(follower.wake_at(), now, "the measurement comes first");
         let (live, started) = start(true);
         assert_eq!(live.wake_at(), started + TIMES.interval, "the read");
+    }
+
+    fn kept(connected: bool) -> (PeerFollower<&'static str>, Instant) {
+        let now = Instant::now();
+        let policy = HomePolicy::KeepUntilFailed;
+        let follower = PeerFollower::new("home", TIMES, policy, connected, now, Spread::ZERO);
+        (follower, now)
+    }
+
+    #[test]
+    fn a_kept_home_that_is_live_is_never_measured() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = kept(true);
+        assert_eq!(follower.measure(now), None, "not at the start");
+        assert_eq!(
+            follower.measure(now + TIMES.remeasure * 10),
+            None,
+            "not at any period"
+        );
+    }
+
+    #[test]
+    fn a_kept_home_that_failed_is_left() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = kept(true);
+        let failed = fail(&mut follower, now);
+        assert_eq!(follower.measure(failed), Some(Freshness::Since(now)));
+        let verdict = follower.measured(Some(&silent_home()), failed, Spread::ZERO);
+        assert_eq!(verdict.next, Some("other"));
+        assert_eq!(
+            follower.measure(failed + TIMES.remeasure * 10),
+            None,
+            "the new home is kept too"
+        );
+    }
+
+    #[test]
+    fn a_kept_home_that_came_back_is_not_left_for_a_faster_rung() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = kept(true);
+        let failed = fail(&mut follower, now);
+        assert!(
+            follower.measure(failed).is_some(),
+            "measured for the failure"
+        );
+        follower.read(true, true, failed + TIMES.interval, Spread::ZERO);
+        let speeds = [speed("home", Some(900)), speed("other", Some(100))];
+        let verdict = follower.measured(Some(&speeds), failed + TIMES.interval, Spread::ZERO);
+        assert_eq!(verdict.next, None);
     }
 }

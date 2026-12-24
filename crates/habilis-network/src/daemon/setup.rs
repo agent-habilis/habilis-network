@@ -323,6 +323,7 @@ async fn build_member_endpoint(
             ),
             build.lookups,
             build.relay_transport.relay_allowed(),
+            injected.chooses_home,
         )?;
         // The caller built the underlay of its handle itself, so there is no
         // `WebRTC` leg on it.
@@ -346,6 +347,8 @@ async fn build_member_endpoint(
             Some(&admission),
             lookup::multihop_handle_config(build.relay_transport),
             lookup::underlay_cap(build.max_connections),
+            // The mesh tells its members a new address.
+            lookup::HomePolicy::FollowFastest,
         )
         .await?;
         Ok((
@@ -357,9 +360,13 @@ async fn build_member_endpoint(
             mdns,
         ))
     } else {
-        let (endpoint, webrtc, mdns) =
-            lookup::build_peer_webrtc_with(build.lookups, build.transports, Some(&admission))
-                .await?;
+        let (endpoint, webrtc, mdns) = lookup::build_peer_webrtc_with(
+            build.lookups,
+            build.transports,
+            Some(&admission),
+            lookup::HomePolicy::FollowFastest,
+        )
+        .await?;
         Ok((endpoint, None, webrtc, admission, None, mdns))
     }
 }
@@ -388,6 +395,7 @@ async fn build_member_endpoint(
             false,
             build.lookups,
             build.relay_transport.relay_allowed(),
+            injected.chooses_home,
         )?;
         return Ok((
             injected.endpoint,
@@ -407,6 +415,8 @@ async fn build_member_endpoint(
             Some(&admission),
             lookup::browser_handle_config(build.relay_transport),
             lookup::underlay_cap(build.max_connections),
+            // The mesh tells its members a new address.
+            lookup::HomePolicy::FollowFastest,
         )
         .await?;
         return Ok((
@@ -418,8 +428,13 @@ async fn build_member_endpoint(
             mdns,
         ));
     }
-    let (endpoint, webrtc, mdns) =
-        lookup::build_peer_webrtc_with(build.lookups, build.transports, Some(&admission)).await?;
+    let (endpoint, webrtc, mdns) = lookup::build_peer_webrtc_with(
+        build.lookups,
+        build.transports,
+        Some(&admission),
+        lookup::HomePolicy::FollowFastest,
+    )
+    .await?;
     Ok((endpoint, None, webrtc, admission, None, mdns))
 }
 
@@ -4886,6 +4901,7 @@ mod tests {
                 webrtc: Some(webrtc),
                 admission: None,
                 role: lookup::EndpointRole::Peer,
+                home: lookup::HomePolicy::default(),
                 options: lookup::TransportOpts::default(),
             },
             tuning::MAX_CONNECTIONS,
@@ -4912,6 +4928,7 @@ mod tests {
                         webrtc,
                         admission: None,
                         role: lookup::EndpointRole::Peer,
+                        home: lookup::HomePolicy::default(),
                         options: lookup::TransportOpts::default(),
                     },
                     tuning::MAX_CONNECTIONS,

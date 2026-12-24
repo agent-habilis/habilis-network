@@ -88,6 +88,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     transports: super::TransportHandles,
 ) -> Result<(Endpoint, Option<super::MdnsHandle>)> {
     let role = transports.role;
+    let home = transports.home;
     let network = lookups.network_label();
     let mut homing = None;
     let mut builder = if lookups.is_loopback() {
@@ -217,7 +218,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     // caller treats that as "someone else is the beacon" and retries.
     let endpoint = builder.bind().await.context("failed to bind endpoint")?;
     if let Some(homing) = homing {
-        homing.follow(endpoint.clone());
+        homing.follow(endpoint.clone(), home);
     }
     // Post-bind address-lookup wiring: in iroh 1.0 the mDNS / mainline-DHT
     // providers are companion crates built from the bound endpoint's id and

@@ -33,6 +33,7 @@ mod capability;
 mod dht;
 mod endpoint_role;
 mod error;
+mod home_policy;
 #[cfg(all(feature = "host", feature = "mdns"))]
 mod mdns;
 mod relay;
@@ -67,6 +68,7 @@ pub use bind::Bind;
 pub use capability::{NetworkCapability, probe as capability_probe};
 pub use endpoint_role::EndpointRole;
 pub use error::EndpointError;
+pub use home_policy::HomePolicy;
 pub use relay::{
     ClientIdentity, DEFAULT_RELAY_LIST, DefaultRelay, InvalidClientIdentity, RelayPath,
     probe_relay_list, relay_list, set_client_identity,

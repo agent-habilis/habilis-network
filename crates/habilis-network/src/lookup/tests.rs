@@ -586,6 +586,7 @@ fn the_underlay_leg_takes_the_cap_it_is_given_and_needs_webrtc_on() {
                 None,
                 super::multihop_handle_config(PayloadPath::DirectOnly),
                 cap,
+                super::HomePolicy::default(),
             )
             .await
             .expect("a multihop peer binds")
@@ -677,12 +678,13 @@ fn an_injected_multihop_handle_must_obey_the_mesh_relay_rule() {
         let (endpoint, _webrtc) = super::build_peer_webrtc(&lookups, TransportOpts::default())
             .await
             .expect("a peer binds");
-        super::check_injected_against_mesh(&endpoint, false, &lookups, false)
+        super::check_injected_against_mesh(&endpoint, false, &lookups, false, false)
             .expect("a handle that does not carry cells is allowed");
-        let relay_error = super::check_injected_against_mesh(&endpoint, true, &lookups, false)
-            .expect_err("relay cells on a lookup-only mesh");
+        let relay_error =
+            super::check_injected_against_mesh(&endpoint, true, &lookups, false, false)
+                .expect_err("relay cells on a lookup-only mesh");
         assert!(relay_error.to_string().contains("relay"), "{relay_error}");
-        super::check_injected_against_mesh(&endpoint, true, &lookups, true)
+        super::check_injected_against_mesh(&endpoint, true, &lookups, true, false)
             .expect("the mesh lets the relay carry cells");
         endpoint.close().await;
     });
