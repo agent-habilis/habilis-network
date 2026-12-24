@@ -1,4 +1,5 @@
 use super::endpoint_role::EndpointRole;
+use super::lan_service::LanService;
 use super::transport_opts::TransportOpts;
 
 use crate::protocol::meshes::RelayChoice;
@@ -61,4 +62,6 @@ pub struct TransportHandles {
     /// The relays of the mesh, for an endpoint that homes on 1 of them. The default is the ladder of
     /// the lookups that the endpoint is built with.
     pub(crate) mesh_relays: Option<RelayChoice>,
+    /// The mDNS service that the endpoint speaks in, when its lookups have mDNS.
+    pub(crate) lan_service: LanService,
 }

@@ -11,8 +11,8 @@ use tokio::sync::{oneshot, watch};
 #[cfg(all(feature = "host", feature = "dht"))]
 use crate::lookup;
 use crate::lookup::{
-    EndpointError, EndpointRole, ProbeAnswer, TransportHandles, TransportOpts, await_close,
-    build_endpoint, probe_answer,
+    EndpointError, EndpointRole, LanService, ProbeAnswer, TransportHandles, TransportOpts,
+    await_close, build_endpoint, probe_answer,
 };
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 use crate::util::clock::Instant;
@@ -448,6 +448,7 @@ struct ProberSpec {
     options: TransportOpts,
     role: EndpointRole,
     mesh_relays: RelayChoice,
+    lan_service: LanService,
 }
 
 impl ProberSpec {
@@ -464,6 +465,7 @@ impl ProberSpec {
             options,
             role: prober_role(purpose),
             mesh_relays: params.lookups.relay_lookup.clone(),
+            lan_service: LanService::Mesh(params.topic_id),
         }
     }
 
@@ -472,6 +474,7 @@ impl ProberSpec {
             options: self.options,
             role: self.role,
             mesh_relays: Some(self.mesh_relays.clone()),
+            lan_service: self.lan_service,
             ..TransportHandles::default()
         };
         build_endpoint(&self.lookups, None, None, Vec::new(), handles).await
@@ -733,7 +736,10 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             None,
             None,
             Vec::new(),
-            TransportHandles::default(),
+            TransportHandles {
+                lan_service: LanService::Mesh(params.topic_id),
+                ..TransportHandles::default()
+            },
         )
         .await
         {

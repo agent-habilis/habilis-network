@@ -64,10 +64,6 @@ pub struct InjectedEndpoint {
     /// enforces its direct-peer cap on this table, so a table made elsewhere would
     /// get no report from the hook.
     pub(super) admission: transport::SignalAdmission,
-    /// The handle of the mDNS address lookup of the endpoint, when `bind` wired one.
-    /// The mesh hears the other members of its mesh on the LAN through it, and marks
-    /// the endpoint as a member in the record it announces.
-    pub(super) mdns: Option<lookup::MdnsHandle>,
 }
 
 impl InjectedEndpoint {
@@ -77,6 +73,9 @@ impl InjectedEndpoint {
     /// The keys of the handles are checked before anything is bound, so a
     /// refused handle is not spent on an endpoint. `max_connections` is the ceiling of
     /// direct connections, as in [`SetupParams::max_connections`](super::SetupParams::max_connections).
+    ///
+    /// The mDNS switch of `lookups` has no effect here. Each mesh that the endpoint joins has its own mDNS service, and
+    /// the lookups of that mesh decide if its member speaks on the LAN.
     ///
     /// # Errors
     /// `max_connections` is below the minimum, `0` too. `transports` has no `WebRTC` handle, or it already has an admission table
@@ -118,32 +117,17 @@ impl InjectedEndpoint {
         transports.admission = Some(admission.clone());
         #[cfg(all(feature = "multihop", feature = "host"))]
         let multihop = transports.multihop.clone();
-        let (endpoint, mdns) =
-            lookup::build_endpoint_keeping_mdns(lookups, Some(secret), None, alpns, transports)
-                .await?;
+        // Each mesh of the endpoint opens its own LAN service on it.
+        transports.lan_service = lookup::LanService::OfTheMember;
+        let endpoint =
+            lookup::build_endpoint(lookups, Some(secret), None, alpns, transports).await?;
         Ok(Self {
             endpoint,
             webrtc,
             #[cfg(all(feature = "multihop", feature = "host"))]
             multihop,
             admission,
-            mdns,
         })
-    }
-}
-
-impl InjectedEndpoint {
-    /// A copy of the mDNS handle. Where mDNS is compiled in the handle is a clonable lookup, and
-    /// where it is not the handle is `Infallible`, which is `Copy`: one `clone` call cannot suit
-    /// both builds.
-    #[cfg(all(feature = "host", feature = "mdns"))]
-    pub(super) fn mdns_handle(&self) -> Option<lookup::MdnsHandle> {
-        self.mdns.clone()
-    }
-
-    #[cfg(all(feature = "host", not(feature = "mdns")))]
-    pub(super) fn mdns_handle(&self) -> Option<lookup::MdnsHandle> {
-        self.mdns
     }
 }
 

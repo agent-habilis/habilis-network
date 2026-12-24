@@ -24,7 +24,6 @@ pub use crate::daemon::setup::{
 pub use crate::daemon::{DaemonHolder, SetupError};
 #[cfg(feature = "host")]
 pub use crate::daemon::{OwnerPidError, validate_owner_pid};
-pub use crate::lookup::MdnsHandle;
 pub use crate::transport::SendError;
 pub use habilis_network_doc::SliceError;
 
@@ -60,7 +59,6 @@ pub mod ipc {
 pub mod tuning {
     pub use crate::util::tuning::{
         NODE_INBOUND_CAP, POLL_LONG_MIN_CYCLE, READY_FRESH, READY_MAX, READY_POLL_INTERVAL, Tuning,
-        advertise_interval, directory_expiry, directory_private_for_test, init,
-        mdns_service_for_test, ping_window,
+        advertise_interval, directory_expiry, directory_private_for_test, init, ping_window,
     };
 }

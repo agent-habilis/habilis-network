@@ -29,54 +29,61 @@ use std::time::Duration as std_Duration;
 use tokio::sync::mpsc;
 #[cfg(feature = "host")]
 use tokio::time as tokio_time;
-/// R1: the tag of a mesh is the same for one topic, differs between topics (the topic id
-/// folds in the password: two rooms of one name with two passwords are two topics) and fits the
-/// user data of an endpoint.
+/// The service of a mesh follows its topic (the topic id folds in the password: two rooms of one name with two
+/// passwords are two topics), and its name fits the 15 characters that DNS-SD takes. The endpoints of no mesh share
+/// one service, and a member endpoint has none at its bind.
 #[cfg(all(feature = "host", feature = "mdns"))]
 #[test]
-fn the_lan_tag_follows_the_topic() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let one = proto::TopicId::from_bytes([1u8; 32]);
-    let other = proto::TopicId::from_bytes([2u8; 32]);
+fn the_lan_service_follows_the_topic() {
+    use super::LanService;
 
-    assert_eq!(
-        super::lan::lan_member_tag(&one),
-        super::lan::lan_member_tag(&one),
-        "the lan tag is the same for the same topic"
-    );
+    let _guard = ::habilis_network_test_tracing::init();
+    let of = |byte| LanService::Mesh(proto::TopicId::from_bytes([byte; 32])).name();
+
+    assert_eq!(of(1), of(1), "one topic has one service");
+    assert_ne!(of(1), of(2), "two topics have two services");
     assert_ne!(
-        super::lan::lan_member_tag(&one),
-        super::lan::lan_member_tag(&other),
-        "the lan tag differs between topics"
+        LanService::NoMesh.name(),
+        of(1),
+        "a mesh does not use the service of the endpoints of no mesh"
     );
-    let user_data: Result<endpoint_info::UserData, _> = super::lan::lan_member_tag(&one).parse();
-    assert!(user_data.is_ok(), "the tag must fit the user data");
+    assert_eq!(
+        LanService::OfTheMember.name(),
+        None,
+        "a member endpoint speaks in no service at its bind"
+    );
+    let names: Vec<String> = [LanService::NoMesh.name(), of(1)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let fits = |name: &String| {
+        let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+        name.len() <= 15 && name.bytes().all(plain)
+    };
+    assert!(
+        names.iter().all(fits),
+        "a name that DNS-SD refuses: {names:?}"
+    );
 }
 
-/// R1: our tag in, a foreign tag out, no user data out.
+/// Only a record with the mark of a member is one: a beacon, a probe and an underlay speak in the service too.
 #[cfg(all(feature = "host", feature = "mdns"))]
 #[test]
-fn only_our_tag_is_a_member_of_our_mesh() {
+fn only_a_marked_record_is_a_member() {
     let _guard = ::habilis_network_test_tracing::init();
-    let ours = super::lan::lan_member_tag(&proto::TopicId::from_bytes([1u8; 32]));
-    let foreign = super::lan::lan_member_tag(&proto::TopicId::from_bytes([2u8; 32]));
     let user = |text: &str| -> endpoint_info::UserData { text.parse().expect("fits") };
 
     assert!(
-        super::mdns::is_member_tag(Some(&user(&ours)), &ours),
-        "only our tag counts as a member of our mesh"
+        super::mdns::is_member(Some(&user(super::mdns::MEMBER_MARK))),
+        "a record with the mark is not a member"
     );
     assert!(
-        !super::mdns::is_member_tag(Some(&user(&foreign)), &ours),
-        "a foreign tag is not a member of our mesh"
+        !super::mdns::is_member(Some(&user("republish-1"))),
+        "the record of a beacon is a member"
     );
     assert!(
-        !super::mdns::is_member_tag(Some(&user("hello")), &ours),
-        "a tag that is not a mesh tag is not a member of our mesh"
-    );
-    assert!(
-        !super::mdns::is_member_tag(None, &ours),
-        "a missing tag is not a member of our mesh"
+        !super::mdns::is_member(None),
+        "a record with no user data is a member"
     );
 }
 
@@ -128,20 +135,87 @@ fn the_forwarder_passes_news_only() {
     );
 }
 
-/// Name an mDNS service that no other process on the LAN takes part in, for each endpoint of this process.
+/// A topic that no other process on the LAN has.
 #[cfg(all(feature = "host", feature = "mdns"))]
-fn name_an_own_mdns_service() {
-    use crate::util::tuning::{Tuning, init, mdns_service_for_test};
+fn own_topic() -> proto::TopicId {
+    proto::TopicId::from_bytes(rand::random())
+}
 
-    let mut tuning = Tuning::DEFAULTS;
-    let run: u64 = rand::random();
-    tuning.mdns_service = Some(format!("hn-test-{run:x}").leak());
-    init(tuning);
-    assert_eq!(
-        mdns_service_for_test(),
-        tuning.mdns_service,
-        "another test of this process set the tuning first"
-    );
+/// The endpoint of a member, on the LAN and with no other lookup.
+#[cfg(all(feature = "host", feature = "mdns"))]
+async fn lan_member(topic: proto::TopicId) -> (iroh::Endpoint, mpsc::Receiver<super::LanEvent>) {
+    let lookups = LookupOpts::new(RelayChoice::Disabled).mdns(true);
+    let handles = super::TransportHandles {
+        lan_service: super::LanService::OfTheMember,
+        ..super::TransportHandles::default()
+    };
+    let endpoint = super::build_endpoint(&lookups, None, None, Vec::new(), handles);
+    let endpoint = endpoint.await.expect("a LAN endpoint");
+    let events = join_lan(&endpoint, topic).await;
+    (endpoint, events)
+}
+
+/// Open the LAN service of `topic` on `endpoint`, as a mesh does.
+#[cfg(all(feature = "host", feature = "mdns"))]
+async fn join_lan(
+    endpoint: &iroh::Endpoint,
+    topic: proto::TopicId,
+) -> mpsc::Receiver<super::LanEvent> {
+    let lookups = LookupOpts::new(RelayChoice::Disabled).mdns(true);
+    let contacts = super::lan_contacts(endpoint, &lookups, topic).await;
+    let contacts = contacts.expect("the LAN service of the mesh opens");
+    contacts.expect("the lookups have mDNS")
+}
+
+/// An injected endpoint can carry more than 1 mesh. It is a member on the LAN in each of them, and no more in one that
+/// it left.
+#[cfg(all(feature = "host", feature = "mdns"))]
+#[test]
+#[ignore = "needs a host that sends mDNS multicast: run with --ignored --nocapture"]
+fn an_endpoint_of_2_meshes_is_a_member_in_each_until_it_leaves() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let topics = [own_topic(), own_topic()];
+        let (shared, first) = lan_member(topics[0]).await;
+        let second = join_lan(&shared, topics[1]).await;
+        let is_heard_in = async |topic, limit| {
+            let (other, mut events) = lan_member(topic).await;
+            let heard = async {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, super::LanEvent::Seen(address) if address.id == shared.id())
+                    {
+                        break;
+                    }
+                }
+            };
+            let heard = tokio_time::timeout(limit, heard).await.is_ok();
+            other.close().await;
+            heard
+        };
+        let limit = std_Duration::from_secs(10);
+        let in_each = [
+            is_heard_in(topics[0], limit).await,
+            is_heard_in(topics[1], limit).await,
+        ];
+
+        drop(first);
+        let after_the_leave = [
+            is_heard_in(topics[0], limit).await,
+            is_heard_in(topics[1], limit).await,
+        ];
+        drop(second);
+        shared.close().await;
+
+        assert_eq!(
+            in_each,
+            [true, true],
+            "[first, second] mesh of the endpoint"
+        );
+        assert_eq!(
+            after_the_leave,
+            [false, true],
+            "[first, second] mesh after the endpoint left the first"
+        );
+    });
 }
 
 /// R3: two members of one mesh and a stranger of another, all on the LAN with mDNS and no
@@ -168,7 +242,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
             use iroh::protocol::Router;
             use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
 
-            use super::{LanEvent, TransportHandles, address_book};
+            use super::{LanEvent, address_book};
 
             struct Member {
                 endpoint: Endpoint,
@@ -180,17 +254,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
             }
 
             async fn member(topic: proto::TopicId) -> Member {
-                let lan = LookupOpts::new(RelayChoice::Disabled).mdns(true);
-                let (endpoint, handle) = super::build_endpoint_keeping_mdns(
-                    &lan,
-                    None,
-                    None,
-                    Vec::new(),
-                    TransportHandles::default(),
-                )
-                .await
-                .expect("a LAN endpoint");
-                super::lan::tag_as_member(&endpoint, &topic).expect("the tag fits");
+                let (endpoint, events) = lan_member(topic).await;
                 let gossip = Gossip::builder().spawn(endpoint.clone());
                 let router_builder =
                     Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone());
@@ -200,12 +264,6 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                     .await
                     .expect("subscribe without a bootstrap")
                     .split();
-                let events = super::mdns::spawn_lan_contacts(
-                    &handle.expect("mDNS is wired on a LAN endpoint"),
-                    super::lan::lan_member_tag(&topic),
-                    endpoint.id(),
-                )
-                .await;
                 Member {
                     book: address_book(&endpoint),
                     endpoint,
@@ -216,9 +274,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                 }
             }
 
-            name_an_own_mdns_service();
-            let topic = proto::TopicId::from_bytes([3u8; 32]);
-            let other_topic = proto::TopicId::from_bytes([4u8; 32]);
+            let (topic, other_topic) = (own_topic(), own_topic());
             let started = Instant::now();
             let mut first = member(topic).await;
             let mut second = member(topic).await;
@@ -603,13 +659,13 @@ fn the_underlay_leg_takes_the_cap_it_is_given_and_needs_webrtc_on() {
                 None,
                 super::multihop_handle_config(PayloadPath::DirectOnly),
                 cap,
+                None,
             )
             .await
             .expect("a multihop peer binds")
         };
 
-        let (endpoint, handle, _webrtc, leg, _mdns) =
-            build(TransportOpts::default(), Some(5)).await;
+        let (endpoint, handle, _webrtc, leg) = build(TransportOpts::default(), Some(5)).await;
         let leg = leg.expect("a leg when a cap is given");
         assert_eq!(leg.admission.cap(), 5, "the table has the cap of G");
         assert_eq!(
@@ -625,7 +681,7 @@ fn the_underlay_leg_takes_the_cap_it_is_given_and_needs_webrtc_on() {
         handle.close().await;
         endpoint.close().await;
 
-        let (capless_endpoint, capless_handle, _, without_cap, _) =
+        let (capless_endpoint, capless_handle, _, without_cap) =
             build(TransportOpts::default(), None).await;
         capless_handle.close().await;
         capless_endpoint.close().await;
@@ -634,7 +690,7 @@ fn the_underlay_leg_takes_the_cap_it_is_given_and_needs_webrtc_on() {
             webrtc: false,
             ..TransportOpts::default()
         };
-        let (off_endpoint, off_handle, _, webrtc_off, _) = build(off, Some(5)).await;
+        let (off_endpoint, off_handle, _, webrtc_off) = build(off, Some(5)).await;
         off_handle.close().await;
         off_endpoint.close().await;
         assert!(webrtc_off.is_none(), "WebRTC off, no leg");

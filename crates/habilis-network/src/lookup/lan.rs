@@ -8,69 +8,46 @@ use iroh::{Endpoint, RelayMode, SecretKey};
 use super::transport_opts;
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
+#[cfg(all(feature = "host", feature = "mdns"))]
+use iroh::endpoint_info::UserData;
 use iroh_gossip::proto;
-/// The LAN members of our mesh, as the event loop reads them. `None` where the endpoint has no
-/// mDNS handle: that is the off switch of the LAN arm.
+/// The LAN members of our mesh, as the event loop reads them. This opens the mDNS service of the mesh on the endpoint of
+/// the member, and the service closes when the receiver is dropped. `None` where the lookups of the node have no mDNS or
+/// the endpoint has no IP: that is the off switch of the LAN arm.
 ///
 /// # Errors
-/// Returns an error if the tag does not fit the user data of the endpoint.
+/// Returns an error if the mDNS service does not open.
+#[cfg(all(feature = "host", feature = "mdns"))]
 pub(crate) async fn lan_contacts(
     endpoint: &Endpoint,
-    mdns: Option<super::MdnsHandle>,
-    topic: &proto::TopicId,
+    lookups: &LookupOpts,
+    topic: proto::TopicId,
 ) -> Result<Option<mpsc::Receiver<super::LanEvent>>> {
-    #[cfg(all(feature = "host", feature = "mdns"))]
-    if let Some(handle) = mdns {
-        // The tag first, so that the record we announce already says that we are a member.
-        tag_as_member(endpoint, topic)?;
-        return Ok(Some(
-            super::mdns::spawn_lan_contacts(&handle, lan_member_tag(topic), endpoint.id()).await,
-        ));
-    }
-    #[cfg(not(all(feature = "host", feature = "mdns")))]
-    let _ = (endpoint, mdns, topic);
+    let service = super::LanService::Mesh(topic).name();
+    let on_the_lan = lookups.mdns && !endpoint.bound_sockets().is_empty();
+    let Some(service) = service.filter(|_| on_the_lan) else {
+        return Ok(None);
+    };
+    // The mark first, so that the first record already says that we are a member.
+    let mark: UserData = super::mdns::MEMBER_MARK
+        .parse()
+        .context("the mark of a member does not fit the endpoint user data")?;
+    endpoint.set_user_data_for_address_lookup(Some(mark));
+    let contacts = super::mdns::spawn_lan_contacts(endpoint, service).await?;
+    Ok(Some(contacts))
+}
+
+/// mDNS is not compiled in, so the LAN tells of no member.
+#[cfg(not(all(feature = "host", feature = "mdns")))]
+pub(crate) async fn lan_contacts(
+    _endpoint: &Endpoint,
+    _lookups: &LookupOpts,
+    _topic: proto::TopicId,
+) -> Result<Option<mpsc::Receiver<super::LanEvent>>> {
     Ok(None)
 }
 
-/// What a member of a mesh puts in the user data of its endpoint, so that another member can tell
-/// it from a beacon, a probe, or an endpoint of another mesh in the same mDNS service. It hashes
-/// the topic id of the mesh, which already folds in the name, the config and the password: two
-/// rooms with the same name and different passwords do not share a tag.
-#[cfg(all(feature = "host", feature = "mdns"))]
-#[must_use]
-pub(crate) fn lan_member_tag(topic: &proto::TopicId) -> String {
-    use std::fmt::Write as _;
-
-    use sha2::{Digest as _, Sha256};
-
-    let topic_bytes = topic.as_bytes();
-    let digest = Sha256::new()
-        .chain_update(b"habilis-network/lan-member/1")
-        .chain_update(topic_bytes)
-        .finalize();
-    let mut tag = String::from("hn1:");
-    for byte in &digest[..8] {
-        let _ = write!(tag, "{byte:02x}");
-    }
-    tag
-}
-
-/// Mark the endpoint as a member of the mesh with this topic, in the mDNS record it announces.
-/// The tag is set after the endpoint is built, because the member endpoint exists before the mesh
-/// is known, and an injected endpoint is built by the caller. The lookup announces the new record in
-/// its next answer to a query, not at once.
-/// # Errors
-/// Returns an error if the tag does not fit the user data of an endpoint.
-#[cfg(all(feature = "host", feature = "mdns"))]
-pub(crate) fn tag_as_member(endpoint: &Endpoint, topic: &proto::TopicId) -> Result<()> {
-    let tag = lan_member_tag(topic)
-        .parse()
-        .context("the member tag does not fit the endpoint user data")?;
-    endpoint.set_user_data_for_address_lookup(Some(tag));
-    Ok(())
-}
-
-/// `build_endpoint`, and the mDNS handle when the endpoint has one.
+/// [`build_endpoint`](super::build_endpoint), with the plain error.
 /// # Errors
 /// As `build_endpoint`.
 #[cfg_attr(
@@ -80,14 +57,16 @@ pub(crate) fn tag_as_member(endpoint: &Endpoint, topic: &proto::TopicId) -> Resu
         reason = "`bind_port` feeds the loopback `bind_addr` below, which is `host`-only"
     )
 )]
-pub(crate) async fn build_endpoint_keeping_mdns(
+pub(super) async fn build_endpoint_checked(
     lookups: &LookupOpts,
     secret_key: Option<SecretKey>,
     bind_port: Option<u16>,
     alpns: Vec<Vec<u8>>,
     transports: super::TransportHandles,
-) -> Result<(Endpoint, Option<super::MdnsHandle>)> {
+) -> Result<Endpoint> {
     let role = transports.role;
+    #[cfg(all(feature = "host", feature = "mdns"))]
+    let lan_service = transports.lan_service.name();
     let network = lookups.network_label();
     let mut homing = None;
     let mut builder = if lookups.is_loopback() {
@@ -234,13 +213,9 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     // A dialer dials an address that it is given, so it resolves nothing and wires no lookup.
     let wires_lookups = options.udp && role != super::EndpointRole::Dialer;
     #[cfg(all(feature = "host", feature = "mdns"))]
-    let mdns_handle = if lookups.mdns && wires_lookups {
-        Some(super::mdns::wire(&endpoint)?)
-    } else {
-        None
-    };
-    #[cfg(not(all(feature = "host", feature = "mdns")))]
-    let mdns_handle: Option<super::MdnsHandle> = None;
+    if let Some(service) = lan_service.filter(|_| lookups.mdns && wires_lookups) {
+        super::mdns::open(&endpoint, service)?;
+    }
     if lookups.dht && wires_lookups {
         #[cfg(all(feature = "host", feature = "dht"))]
         super::dht::wire(&endpoint, super::dht::Publish::of(role))?;
@@ -254,5 +229,5 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         endpoint_id = %endpoint.id(),
         "endpoint bound"
     );
-    Ok((endpoint, mdns_handle))
+    Ok(endpoint)
 }

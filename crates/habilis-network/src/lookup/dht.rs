@@ -133,9 +133,8 @@ mod tests {
     async fn endpoint_with_key(secret: SecretKey) -> Endpoint {
         let lookups = LookupOpts::loopback();
         let handles = lookup::TransportHandles::default();
-        let bound =
-            lookup::build_endpoint_keeping_mdns(&lookups, Some(secret), None, Vec::new(), handles);
-        let (endpoint, _) = bound.await.expect("a loopback endpoint");
+        let bound = lookup::build_endpoint(&lookups, Some(secret), None, Vec::new(), handles);
+        let endpoint = bound.await.expect("a loopback endpoint");
         let closer = endpoint.clone();
         habilis_network_test_tracing::at_end(async move { closer.close().await });
         endpoint

@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use crate::util::clock::Instant;
 use crate::util::tuning::RENDEZVOUS_CLOSE;
 
-use crate::lookup::{EndpointRole, TransportHandles, await_close, build_endpoint};
+use crate::lookup::{EndpointRole, LanService, TransportHandles, await_close, build_endpoint};
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
 use super::{
@@ -61,6 +61,7 @@ pub(crate) async fn build_public_rendezvous_endpoint(
     let admission = transport::SignalAdmission::of_the_beacon();
     let transport_handles = TransportHandles {
         options: params.bind_options,
+        lan_service: LanService::Mesh(params.topic_id),
         ..public_beacon_handles(&params.lookups, &webrtc, &admission)
     };
     let endpoint = build_endpoint(
@@ -116,6 +117,7 @@ pub(crate) async fn build_rendezvous_endpoint(
             TransportHandles {
                 role: beacon_role(&params.lookups),
                 options: params.bind_options,
+                lan_service: LanService::Mesh(params.topic_id),
                 ..TransportHandles::default()
             },
         )
