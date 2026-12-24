@@ -2600,6 +2600,7 @@ mod tests {
         spawn_relay_front(real, false).await
     }
 
+    // The flag is shared between the fake relay and the test.
     async fn spawn_relay_front(real: &RelayUrl, cuts: bool) -> (RelayUrl, Arc<AtomicBool>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional};
         let host = real.host_str().expect("the relay URL has a host");

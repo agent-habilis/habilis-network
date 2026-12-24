@@ -61,7 +61,7 @@ pub(super) fn next_home<Rung: Clone + PartialEq>(
     alive: bool,
 ) -> Option<Rung> {
     let answered = |speed: &&RungSpeed<Rung>| speed.took.is_some();
-    let silent_home = speeds
+    let silent_home: bool = speeds
         .iter()
         .find(|speed| speed.rung == *home)
         .is_some_and(|speed| speed.took.is_none());

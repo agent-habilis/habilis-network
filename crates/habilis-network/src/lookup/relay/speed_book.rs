@@ -185,7 +185,7 @@ impl SpeedBook {
 impl Page {
     /// Whether a measurement runs for the list, or the kept result is no older than `max_age`.
     fn is_of_use(&self, max_age: Duration) -> bool {
-        let runs = self.running.as_ref().is_some_and(|running| {
+        let runs: bool = self.running.as_ref().is_some_and(|running| {
             running.interest.strong_count() > 0 && running.done.borrow().is_none()
         });
         let fresh = self
@@ -209,8 +209,8 @@ mod tests {
     use tokio::time;
 
     use super::{SpeedBook, Speeds};
+    use crate::lookup::relay;
     use crate::lookup::relay::rung_speed::RungSpeed;
-    use crate::lookup::relay::stopped;
 
     fn list() -> Vec<RelayUrl> {
         vec!["https://a.example/".parse().expect("a relay URL")]
@@ -252,11 +252,11 @@ mod tests {
     async fn held(
         release: oneshot::Receiver<()>,
         stop: watch::Receiver<()>,
-        closed: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>, // Shared with the test, which reads it.
     ) -> Speeds {
         tokio::select! {
             _ = release => answer(Some(10)),
-            () = stopped(Some(stop)) => {
+            () = relay::stopped(Some(stop)) => {
                 time::sleep(Duration::from_millis(100)).await;
                 closed.store(true, Ordering::SeqCst);
                 answer(None)
@@ -269,10 +269,10 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let book = book(Duration::from_hours(1));
         let (release, released) = oneshot::channel();
-        let closed = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false)); // Shared with the measurement.
         let of_measure = Arc::clone(&closed);
         let list = list();
-        let (end, ended) = oneshot::channel::<()>();
+        let (end, ended): (oneshot::Sender<()>, _) = oneshot::channel();
         let first = book.speeds(&list, None, async { drop(ended.await) }, |_list, stop| {
             held(released, stop, of_measure)
         });
@@ -301,7 +301,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let book = book(Duration::from_hours(1));
         let (_release, released) = oneshot::channel();
-        let closed = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false)); // Shared with the measurement.
         let of_measure = Arc::clone(&closed);
 
         let got = book
@@ -325,7 +325,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let book = book(Duration::from_hours(1));
         let (_release, released) = oneshot::channel();
-        let closed = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false)); // Shared with the measurement.
         let list = list();
         let dropped = book.speeds(&list, None, future::pending(), |_list, stop| {
             held(released, stop, closed)
