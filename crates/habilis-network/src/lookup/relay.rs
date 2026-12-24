@@ -13,10 +13,11 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 //!
 //! A member picks its own home, because its address names it, so members on
-//! different rungs reach each other. It measures the list once per process
-//! (`speed_book`), again when its relay fails and every
-//! [`RELAY_SPEED_MAX_AGE`] (with jitter), and it has no return rounds
-//! (`peer_follower`). Two limits: the age of a result is read from a clock that
+//! different rungs reach each other. It chooses before it connects, from a
+//! measurement that one process makes once (`speed_book`), so that its address names no relay that
+//! it leaves at once. It measures again when its relay fails, and one that moves for speed
+//! ([`HomePolicy::FollowFastest`](crate::lookup::HomePolicy)) also every
+//! [`RELAY_SPEED_MAX_AGE`] (with jitter). It has no return rounds (`peer_follower`). Two limits: the age of a result is read from a clock that
 //! stops while a macOS machine sleeps, so a result can count as fresh for that
 //! much awake time after a sleep; and a member that no relay accepts has only
 //! mDNS and the DHT.

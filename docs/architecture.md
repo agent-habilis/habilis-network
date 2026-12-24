@@ -275,10 +275,15 @@ The list has two uses, and they pick a rung in different ways:
 - **The rendezvous**: the beacon takes the first rung of the shared order that answers, so that a joiner that knows only the mesh id finds it.
 - **The home of a member** is the fastest rung that accepts that member. Its address names its home, so members on different rungs reach each other.
 
-After the bind, a member times a relay connection to every rung at once.
+A member with 2 rungs or more binds with no relay, and chooses its home before it connects to one.
+It times a relay connection to every rung at once, takes the fastest that accepts it, and puts that relay alone in its relay map.
+So the endpoint is online only once it is on the relay that it stays on, and an address that is read then, as for a ticket, names that relay.
+A kept result serves at once.
+With none, the member gets its relay at most 1 s after the first answer, plus the connection to the relay that it chose: in a test with relays that take some hundred milliseconds, about 0.8 s later than a connection to the first one, and 1.4 s with a silent relay on the list.
+If no relay answers, the member takes the first rung of the list and goes on as after a failure.
 One process measures a list once: the member, the blob endpoint and the endpoint of each blob fetch share the result for 5 minutes (`RELAY_SPEED_MAX_AGE`), and they wait for a measurement that is running.
 A result in which no relay answered is not kept.
-The first measurement and the one after a failure stop 1 s after the first answer (`RELAY_SPEED_GRACE`), so that the move does not wait.
+The first measurement and the one after a failure stop 1 s after the first answer (`RELAY_SPEED_GRACE`), so that the home does not wait.
 The periodic one waits for each relay up to the whole probe, so a slow home has a time and is left for a clearly faster relay.
 A periodic measurement is served by another full one only, kept or running: a short one has no time for a slow relay.
 The other two take either kept result, and they do not wait for a running full one.
@@ -289,9 +294,13 @@ A full relay refuses the connection, so it counts as a rung that did not answer.
 The home choice of iroh is not used: it reads the latency probe only, and it stays on a full relay with no connection.
 A custom list works the same way.
 
-A member measures again in 2 cases.
-The first is that its relay failed. A kept result serves then only if it is newer than the failure.
-The second is every 5 minutes, plus or minus a fifth (`RELAY_SPEED_JITTER`), new for each period, so that members that start together do not measure together.
+When an endpoint leaves its home depends on who learns its address (`HomePolicy`, in `TransportHandles::home`).
+By default an endpoint keeps its home until it fails (`KeepUntilFailed`): `build_peer_endpoint`, stream nodes, blob servers and blob fetches.
+Its address is handed out once, as in a ticket, and nobody tells the holder that the home moved.
+The endpoint of a mesh member and its multihop underlay also move to a clearly faster relay (`FollowFastest`), because their peers learn the new address.
+
+An endpoint measures again when its relay failed, and a kept result serves then only if it is newer than the failure.
+A `FollowFastest` one also measures every 5 minutes, plus or minus a fifth (`RELAY_SPEED_JITTER`), new for each period, so that members that start together do not measure together.
 A failure is 2 failed reads in a row, and the first measurement after it starts a random 0 to 2 s later (`RELAY_FAILURE_JITTER`), so that the members that lose one relay together do not either.
 The reads of the home go on while a measurement runs.
 
