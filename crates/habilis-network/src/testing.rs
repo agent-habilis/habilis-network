@@ -7,6 +7,7 @@
 use crate::transport;
 #[cfg(feature = "host")]
 use std::net;
+use std::time::Duration;
 #[cfg(feature = "host")]
 use tokio::runtime;
 mod lane_node;
@@ -34,6 +35,9 @@ pub(crate) use lane_node::LaneNode;
 #[cfg(feature = "multihop")]
 pub(crate) use log_capture::LogCapture;
 pub(crate) use wire_counter::{FrameClass, WireCounter};
+
+/// The join of a test state lies this far back, so a frame that a test builds before its state is from after it.
+pub(crate) const TEST_JOIN_AGE: Duration = Duration::from_secs(10);
 
 /// A bare state with a fresh identity: no state file, no secrets, no per-peer
 /// gate. The starting point for a test that only cares about one field.
@@ -74,7 +78,7 @@ fn fresh_state_that_waits_with_book_and_member(
     member_key: bool,
     secrets: MeshSecrets,
 ) -> EventLoopState {
-    EventLoopState::new(
+    let mut state: EventLoopState = EventLoopState::new(
         StateInit {
             #[cfg(feature = "host")]
             state_file: None,
@@ -115,7 +119,9 @@ fn fresh_state_that_waits_with_book_and_member(
             webrtc_ice: transport::IceProfile::default(),
         },
         Instant::now(),
-    )
+    );
+    state.joined_at = state.joined_at - TEST_JOIN_AGE;
+    state
 }
 
 /// An address of `endpoint` with 1 IP address, 1 relay and 1 custom address for each number.

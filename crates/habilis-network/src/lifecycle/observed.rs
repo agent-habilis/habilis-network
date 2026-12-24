@@ -3104,12 +3104,7 @@ mod churn_red {
             let mut app = Inert;
             assert!(
                 receive(
-                    &chat(
-                        &rig.mesh,
-                        &who,
-                        &old_run,
-                        UnixSecs::now() - Duration::from_secs(2)
-                    ),
+                    &chat(&rig.mesh, &who, &old_run, state.joined_at),
                     &mut state,
                     &context
                 ),

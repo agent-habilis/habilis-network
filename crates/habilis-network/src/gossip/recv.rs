@@ -9696,7 +9696,9 @@ mod dedup_counter_tests {
     use crate::protocol::identity::Identity;
     use crate::protocol::messages::{Authored, Verified};
     use crate::protocol::{AuthorKey, MeshId, Message, MessageKind, PresenceSubtype};
-    use crate::testing::{endpoint_id, endpoint_key, fresh_state, nick, peer_info_json};
+    use crate::testing::{
+        TEST_JOIN_AGE, endpoint_id, endpoint_key, fresh_state, nick, peer_info_json,
+    };
     use crate::transport::MeshSender;
     use bytes::Bytes;
     use std::sync::Mutex;
@@ -10267,8 +10269,8 @@ mod dedup_counter_tests {
         );
     }
 
-    /// A `joined` frame with the proof of `member`, stamped `age_secs` seconds ago: a stored copy that a relay
-    /// or a backfill answer hands out long after its author spoke.
+    /// A `joined` frame with the proof of `member`, stamped `age_secs` seconds before the join of a test state: a
+    /// stored copy that a relay or a backfill answer hands out long after its author spoke.
     fn old_joined_of(
         session: &Identity,
         member: &Identity,
@@ -10284,12 +10286,12 @@ mod dedup_counter_tests {
         );
         let mut message =
             Message::new_joined_with_proof(&MeshId::from("test"), &nick(nickname), &proof);
-        message.timestamp = UnixSecs::from(UnixSecs::now().as_secs() - age_secs);
+        message.timestamp = UnixSecs::from((UnixSecs::now() - TEST_JOIN_AGE).as_secs() - age_secs);
         let frame = message.sign(session);
         frame.serialize().expect("serialize").into_bytes()
     }
 
-    /// A `joined` frame of `member` for `run`, stamped `age_secs` seconds ago.
+    /// A `joined` frame of `member` for `run`, stamped `age_secs` seconds before the join of a test state.
     fn old_joined_run_of(session: &Identity, member: &Identity, run: u64, age_secs: i64) -> Bytes {
         use crate::protocol::UnixSecs;
         let proof = member.prove(
@@ -10300,7 +10302,7 @@ mod dedup_counter_tests {
         );
         let mut message =
             Message::new_joined_with_proof(&MeshId::from("test"), &nick("alice"), &proof);
-        message.timestamp = UnixSecs::from(UnixSecs::now().as_secs() - age_secs);
+        message.timestamp = UnixSecs::from((UnixSecs::now() - TEST_JOIN_AGE).as_secs() - age_secs);
         let frame = message.sign(session);
         frame.serialize().expect("serialize").into_bytes()
     }
@@ -10604,7 +10606,6 @@ mod dedup_counter_tests {
     #[test]
     fn a_sender_whose_clock_is_behind_binds_after_a_run_of_paced_frames() {
         use crate::lifecycle::membership_update::STEP_BACK_FRAMES;
-        use crate::protocol::UnixSecs;
         use crate::util::clock::Instant;
         use std::time::Duration;
         let (member, session) = (Identity::generate(), Identity::generate());
@@ -10631,7 +10632,7 @@ mod dedup_counter_tests {
                     .expect("the monotonic clock has run past 20 s since boot");
             }
             let mut alive = Message::new_alive(&MeshId::from("test"), &nick("alice"));
-            alive.timestamp = UnixSecs::now() - Duration::from_secs(60)
+            alive.timestamp = state.joined_at - Duration::from_secs(60)
                 + Duration::from_secs(u64::from(index) * 20);
             let signed: Verified = alive.sign(&session);
             let frame = signed.serialize().expect("serialize").into_bytes();
