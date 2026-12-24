@@ -41,7 +41,7 @@ pub async fn run(
 
     let relay_mode = match relay {
         Some(url) => RelayMode::custom([url]),
-        None => RelayMode::Default,
+        None => RelayMode::custom(chat_proto::default_relays()),
     };
 
     let transport = handle.transport();
