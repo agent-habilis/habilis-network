@@ -34,8 +34,8 @@ impl Jitter {
         failure: Duration::ZERO,
     };
 
-    /// The period between 2 measurements, for `spread` from -1 to 1.
-    fn period(self, period: Duration, spread: Spread) -> Duration {
+    /// A period between 2 measurements, varied by `spread` from -1 to 1.
+    fn vary(self, period: Duration, spread: Spread) -> Duration {
         period.mul_f64(1.0 + self.period * spread.get())
     }
 
@@ -282,7 +282,7 @@ where
             // not connect to every relay again and again for the whole outage.
             self.wait = self.wait.saturating_mul(2).min(RELAY_FAILURE_BACKOFF_MAX);
             Measuring::Due {
-                at: now + self.wait,
+                at: now + self.times.jitter.vary(self.wait, spread),
                 cause: Cause::Failure { since: now },
             }
         } else {
@@ -296,7 +296,7 @@ where
 
     fn next_period(&self, now: Time, spread: Spread) -> Measuring<Time> {
         Measuring::Due {
-            at: now + self.times.jitter.period(self.times.remeasure, spread),
+            at: now + self.times.jitter.vary(self.times.remeasure, spread),
             cause: Cause::Period { scheduled: now },
         }
     }
@@ -612,7 +612,7 @@ mod tests {
         let period = Duration::from_mins(5);
         let live = Jitter::LIVE;
         assert_eq!(
-            [-1.0, 0.0, 1.0].map(|draw| live.period(period, Spread::new(draw))),
+            [-1.0, 0.0, 1.0].map(|draw| live.vary(period, Spread::new(draw))),
             [
                 Duration::from_mins(4),
                 Duration::from_mins(5),
@@ -646,6 +646,28 @@ mod tests {
             Some(Freshness::Since(now)),
             "after the longest wait"
         );
+    }
+
+    #[test]
+    fn the_backoff_wait_has_the_jitter_of_the_period() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let times = HomingTimes {
+            jitter: Jitter::LIVE,
+            ..TIMES
+        };
+        for (draw, seconds) in [(-1.0, 32), (1.0, 48)] {
+            let now = Instant::now();
+            let mut follower = PeerFollower::new("home", times, false, now, Spread::new(-1.0));
+            follower.measure(now);
+            follower.measured(None, now, Spread::new(draw));
+            let due = now + Duration::from_secs(seconds);
+            assert_eq!(
+                follower.measure(due - Duration::from_secs(1)),
+                None,
+                "draw {draw}: not before {seconds} s"
+            );
+            assert!(follower.measure(due).is_some(), "draw {draw}: due");
+        }
     }
 
     #[test]
