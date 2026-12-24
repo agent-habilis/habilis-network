@@ -9,7 +9,7 @@ use super::speed_book::Window;
 use super::{HomingTimes, should_evict_rung};
 use crate::util::jitter::Spread;
 use crate::util::moment::Moment;
-use crate::util::tuning::{RELAY_FAILURE_JITTER, RELAY_SPEED_JITTER};
+use crate::util::tuning::{RELAY_FAILURE_BACKOFF_MAX, RELAY_FAILURE_JITTER, RELAY_SPEED_JITTER};
 
 /// How much the waits of a peer endpoint vary.
 #[derive(Debug, Clone, Copy)]
@@ -280,7 +280,7 @@ where
         self.measuring = if next.is_none() && failed_since.is_some() {
             // Each try that moves nothing waits twice as long, so that a member with no relay does
             // not connect to every relay again and again for the whole outage.
-            self.wait = self.wait.saturating_mul(2).min(self.times.remeasure);
+            self.wait = self.wait.saturating_mul(2).min(RELAY_FAILURE_BACKOFF_MAX);
             Measuring::Due {
                 at: now + self.wait,
                 cause: Cause::Failure { since: now },
@@ -315,6 +315,7 @@ fn failed_reads_wait(times: HomingTimes) -> Duration {
     times
         .interval
         .saturating_mul(super::RELAY_LIVENESS_FAILS_TO_EVICT)
+        .min(RELAY_FAILURE_BACKOFF_MAX)
 }
 
 #[cfg(test)]
@@ -565,13 +566,13 @@ mod tests {
     }
 
     #[test]
-    fn each_failure_measurement_that_moves_nothing_doubles_the_wait_up_to_the_period() {
+    fn each_failure_measurement_that_moves_nothing_doubles_the_wait_up_to_2_minutes() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mut follower, now) = start(true);
         let mut at = fail(&mut follower, now);
         follower.measure(at);
         follower.measured(None, at, Spread::ZERO);
-        for seconds in [40, 80, 160, 300, 300] {
+        for seconds in [40, 80, 120, 120] {
             at = fruitless_after(&mut follower, at, Duration::from_secs(seconds));
         }
     }

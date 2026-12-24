@@ -1060,6 +1060,11 @@ pub const RELAY_SPEED_JITTER: f64 = 0.2;
 /// members that lose one relay together do not measure together.
 pub const RELAY_FAILURE_JITTER: Duration = Duration::from_secs(2);
 
+/// The longest wait between 2 measurements of a member whose relay stays dead, before jitter. It is
+/// well under [`RELAY_SPEED_MAX_AGE`]: such a member has no relay, so it must not wait that long
+/// when another relay comes back.
+pub const RELAY_FAILURE_BACKOFF_MAX: Duration = Duration::from_mins(2);
+
 /// How often the beacon polls whether its current relay rung is still
 /// connected (`timeout(RELAY_RUNG_PROBE, online())` on its own
 /// endpoint). Off the event loop, inside the beacon co-host task.
