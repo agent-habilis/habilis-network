@@ -29,8 +29,8 @@
 //!   them is above 0);
 //! - no member evicts a connection at its ceiling;
 //! - the snapshot of alice shows dave on the multihop path, pinned, with a first hop that is a
-//!   current neighbor of alice and also a neighbor of dave, and 9 connections of the 16 that twice
-//!   the cap allows;
+//!   current neighbor of alice and has a way to dave without alice, and 9 connections of the 16 that
+//!   twice the cap allows;
 //! - alice counts 8 direct units, none over the cap, after the send. A direct dial to dave would
 //!   take a ninth unit, and an eviction would take one of her neighbors.
 //!
@@ -427,6 +427,38 @@ fn first_hop_nick<'a>(snapshot: &'a TopologySnapshot, far: &str) -> Option<&'a s
         .iter()
         .find(|link| link.endpoint == via && link.neighbor)?;
     hop.nickname.as_deref()
+}
+
+/// Whether `hop` has a way to `far` over the directed `links` that does not go through `without`.
+///
+/// The router takes the lowest total cost, and the lowest id for an equal cost, so a way with 2
+/// members between the ends is as right as a way with 1.
+fn leads_to(links: &[(&str, &str)], hop: &str, far: &str, without: &str) -> bool {
+    let mut reached: Vec<&str> = vec![hop];
+    let mut position = 0;
+    while let Some(&at) = reached.get(position) {
+        position += 1;
+        for (from, to) in links {
+            if *from == at && *to != without && !reached.contains(to) {
+                reached.push(to);
+            }
+        }
+    }
+    reached.contains(&far)
+}
+
+/// The links that the snapshot knows, by the nicknames of their 2 ends.
+fn links_by_nick<'a>(snapshot: &'a TopologySnapshot, own_nick: &'a str) -> Vec<(&'a str, &'a str)> {
+    let nick_of = |id: &str| {
+        if snapshot.self_id.as_deref() == Some(id) {
+            return Some(own_nick);
+        }
+        let link = snapshot.peers.iter().find(|link| link.endpoint == id)?;
+        link.nickname.as_deref()
+    };
+    let edges = snapshot.graph.iter().flat_map(|graph| &graph.edges);
+    let named = edges.map(|edge| nick_of(&edge.from).zip(nick_of(&edge.to)));
+    named.flatten().collect()
 }
 
 /// Whether the snapshot lists `nick` as a pinned peer.
@@ -835,11 +867,10 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         return Err(end_void_try(alice, (far_nick, dave), joined, views).await);
     }
     let hop = assert_far_is_pinned_through_a_neighbor(&snapshot, far_nick);
-    // The first hop is a neighbor of alice, and the far member holds it in its own view too.
-    let far_view = dave.snapshot().await;
+    let links = links_by_nick(&snapshot, "alice");
     assert!(
-        neighbor_nicks(&far_view).contains(&hop.as_str()),
-        "the first hop {hop} is no neighbor of {far_nick}: {far_view:?}"
+        leads_to(&links, &hop, far_nick, "alice"),
+        "the first hop {hop} has no way to {far_nick} without alice: {snapshot:?}"
     );
     assert!(
         alice.dials_to(far_nick).await >= 1,
@@ -870,6 +901,30 @@ fn report_slow_closes() {
     for line in slow {
         println!("{line}");
     }
+}
+
+/// **A first hop is right when it leads to the far member, over 1 member or over 2.**
+///
+/// Here alice > erin > judy > ivan costs the same as alice > carol > ivan, and the router takes the
+/// lower id, erin. Erin holds no link to ivan.
+#[test]
+fn a_first_hop_can_be_two_links_from_the_far_member() {
+    let _guard = habilis_network_test_tracing::init_capturing("habilis_network::transport=info");
+    let links = [
+        ("alice", "erin"),
+        ("alice", "carol"),
+        ("alice", "bob"),
+        ("erin", "judy"),
+        ("judy", "ivan"),
+        ("carol", "ivan"),
+        ("bob", "alice"),
+    ];
+    let leads = |hop| leads_to(&links, hop, "ivan", "alice");
+    assert_eq!(
+        ["erin", "carol", "bob"].map(leads),
+        [true, true, false],
+        "erin and carol lead to ivan, and bob has only the way back over alice"
+    );
 }
 
 #[test]
