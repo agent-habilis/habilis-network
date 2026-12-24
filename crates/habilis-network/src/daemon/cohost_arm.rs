@@ -679,6 +679,15 @@ pub(super) async fn start_later_rung_probe_if_due(
     }
 }
 
+/// `holder` with every relay of `ladder` as a place to dial it.
+fn address_on_every_relay(holder: EndpointId, ladder: &[RelayUrl]) -> EndpointAddr {
+    let bare = EndpointAddr::new(holder);
+    ladder
+        .iter()
+        .cloned()
+        .fold(bare, EndpointAddr::with_relay_url)
+}
+
 /// The answer of the ask on a later rung. A holder there that is not in our mesh has a group of its
 /// own, so we link to it, and the two groups are one mesh. Both holders stay: a joiner that our
 /// relay refuses needs the one on the later rung. The link is a `Join`, which a member with a full
@@ -709,15 +718,17 @@ pub(super) async fn apply_later_rung_answer(
         rung = %rung,
         "a holder on a later relay rung is outside our mesh: linking to it"
     );
-    let relays = state.later_rungs.ladder().iter().cloned();
-    let address = relays.fold(EndpointAddr::new(holder), EndpointAddr::with_relay_url);
+    let address = address_on_every_relay(holder, state.later_rungs.ladder());
     lookup::add_peer_addr(&state.address_book, address.clone());
     // An address with relays and no IP address reads as a browser (`needs_webrtc_lane`), and this
     // one says nothing about the holder. So the holder is first one of unknown transports, which is
     // probed over UDP. When that found no direct path, the holder can be a browser, so the next
     // answer hands over the relays, and the plan offers a session.
-    let known = if state.direct.get(&holder) == Some(&DirectState::RelayOnly) {
+    let probed_in_vain = state.direct.get(&holder) == Some(&DirectState::RelayOnly);
+    if probed_in_vain {
         state.direct.remove(&holder);
+    }
+    let known = if probed_in_vain && state.webrtc.is_some() {
         address
     } else {
         EndpointAddr::new(holder)
@@ -3293,12 +3304,10 @@ mod tests {
         use iroh::RelayMode;
         use iroh::endpoint::presets;
 
-        let endpoint = iroh::Endpoint::builder(presets::Minimal)
+        let builder: iroh::endpoint::Builder = iroh::Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::custom([relay.clone()]))
-            .alpns(vec![HOLDER_ALPN.to_vec()])
-            .bind()
-            .await
-            .expect("an endpoint on a local relay");
+            .alpns(vec![HOLDER_ALPN.to_vec()]);
+        let endpoint: iroh::Endpoint = builder.bind().await.expect("an endpoint on a local relay");
         let closer = endpoint.clone();
         habilis_network_test_tracing::at_end(async move { closer.close().await });
         time::timeout(Duration::from_secs(5), endpoint.online())
@@ -3373,10 +3382,10 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let list: Vec<iroh::RelayUrl> = ["https://a.invalid/", "https://b.invalid/"]
-                    .iter()
-                    .map(|raw| raw.parse().expect("a literal https URL parses"))
-                    .collect();
+                let relay = |raw: &str| -> iroh::RelayUrl {
+                    raw.parse().expect("a literal https URL parses")
+                };
+                let list = [relay("https://a.invalid/"), relay("https://b.invalid/")];
                 let params = public_params();
                 let mut member = Member::new(&params).await;
                 let id = member.endpoint.id();
