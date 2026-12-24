@@ -804,7 +804,8 @@ impl UnicastPool {
         };
         self.drop_connection(eid).await;
         self.note_dial_failure(eid).await;
-        in_flight.publish(Err("the dial was failed for a test".to_owned()));
+        let failed = Err("the dial was failed for a test".to_owned());
+        in_flight.publish(self.dial_basis(eid), failed);
     }
 
     /// Put `eid` on the dial-failure cooldown, as a failed dial does.
@@ -887,11 +888,8 @@ impl UnicastPool {
                     let dialed = self.dial_now(basis, hold).await;
                     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
                     self.wait_outcome_hold(eid).await;
-                    match &dialed {
-                        Ok(_) => in_flight.publish(Ok(())),
-                        Err(_) if self.dial_basis(eid) != basis => drop(in_flight),
-                        Err(error) => in_flight.publish(Err(error.to_string())),
-                    }
+                    let ended = dialed.as_ref().map(drop).map_err(ToString::to_string);
+                    in_flight.publish(basis, ended);
                     return dialed;
                 }
                 Registration::Waiter(outcome) => {
@@ -1469,7 +1467,7 @@ mod tests {
             matches!(pool.register_dial(peer), Registration::Waiter(_)),
             "a caller that comes while the dial is in flight waits for it"
         );
-        first.publish(Err("the dial ended".to_owned()));
+        first.publish(pool.dial_basis(peer), Err("the dial ended".to_owned()));
         assert!(
             !pool.is_dialing(peer),
             "the outcome takes the entry out of the map"
@@ -1505,7 +1503,7 @@ mod tests {
             thread::scope(|scope| {
                 scope.spawn(|| {
                     start.wait();
-                    first.publish(Err("the dial ended".to_owned()));
+                    first.publish(pool.dial_basis(peer), Err("the dial ended".to_owned()));
                     drop(first);
                 });
                 scope.spawn(|| {

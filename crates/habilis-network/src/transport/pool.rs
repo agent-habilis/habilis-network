@@ -30,6 +30,7 @@ mod tests {
     use std::time::Duration;
 
     use super::timeouts::DIAL_FAILURE_COOLDOWN;
+    use super::unicast_pool::DialEnd;
     use crate::util::cooldown::Cooldown;
 
     use crate::lookup;
@@ -39,7 +40,7 @@ mod tests {
     use iroh::endpoint::{ConnectionError, presets};
     use iroh::{endpoint, protocol};
     use std::collections::HashSet;
-    use std::{future, mem, net};
+    use std::{future, mem, net, thread};
     use tokio::sync::mpsc;
     use tokio::{runtime, task, time};
     #[test]
@@ -1072,6 +1073,49 @@ mod tests {
         });
     }
 
+    /// **A caller that waits on the network of now does not get the failure of a dial of before.** The network changes
+    /// between the end of the dial and its verdict: the dialer waits for the registry then.
+    #[test]
+    fn a_network_change_before_the_verdict_of_a_dial_is_no_failure_for_its_waiter() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let pool = super::UnicastPool::disconnected();
+                let peer = testing::endpoint_id(1);
+                let dialer = pool.register_dial(peer);
+                let super::registration::Registration::Waiter(outcome) = pool.register_dial(peer)
+                else {
+                    panic!("the second caller waits for the first");
+                };
+                let ended = {
+                    let _registry = pool.inner.dialing.lock();
+                    let sending = pool.clone();
+                    let ended = task::spawn(async move {
+                        let frame = bytes::Bytes::from_static(b"a frame");
+                        sending.send_registered(dialer, peer, frame).await
+                    });
+                    while pool.dial_attempts() == 0 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    // The dial of a pool with no endpoint fails at once, on the other thread.
+                    thread::sleep(Duration::from_millis(200));
+                    pool.note_network_changed();
+                    ended
+                };
+
+                let failed = ended.await.expect("the send task ends");
+
+                assert!(failed.is_err(), "the dialer itself failed");
+                let end = outcome.borrow().clone();
+                assert!(
+                    matches!(end, Some(DialEnd::DialerLeft)),
+                    "the waiter takes the place of the dialer, and does not fail: {end:?}"
+                );
+            },
+        );
+    }
+
     /// **A probe that waits behind the dial of a send leaves the connection held as used.** The
     /// probe reads the connection with its own hold, which does not turn a connection that a send
     /// opened into a probe hold.
@@ -1674,7 +1718,7 @@ mod tests {
             let super::registration::Registration::Dialer(first) = pool.register_dial(bob) else {
                 panic!("the first register of a peer is its dialer");
             };
-            first.publish(Err("an old dial failed".to_owned()));
+            first.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             let second = pool.register_dial(bob);
             let is_dialer = matches!(second, super::registration::Registration::Dialer(_));
             drop(second);
@@ -1704,7 +1748,7 @@ mod tests {
 
             let first = pool.register_planned_dial(bob, || None);
             if let super::registration::Registration::Dialer(first) = &first {
-                first.publish(Err("an old dial failed".to_owned()));
+                first.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             }
             let second = pool.register_planned_dial(bob, || None);
             drop(first);
@@ -1729,7 +1773,7 @@ mod tests {
 
             let old = pool.register_dial(bob);
             if let super::registration::Registration::Dialer(old) = &old {
-                old.publish(Err("an old dial failed".to_owned()));
+                old.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             }
             let new = pool.register_dial(bob);
             drop(old);
