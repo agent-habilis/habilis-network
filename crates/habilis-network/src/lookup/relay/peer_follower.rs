@@ -11,6 +11,9 @@ use crate::util::jitter::Spread;
 use crate::util::moment::Moment;
 use crate::util::tuning::{RELAY_FAILURE_BACKOFF_MAX, RELAY_FAILURE_JITTER, RELAY_SPEED_JITTER};
 
+#[cfg(kani)]
+mod proofs;
+
 /// How much the waits of a peer endpoint vary.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Jitter {
