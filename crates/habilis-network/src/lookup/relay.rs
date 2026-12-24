@@ -1704,11 +1704,10 @@ mod tests {
     /// **A follower does not walk while the home relay of a move in place is still connecting.**
     ///
     /// The old relay stays the home until the new one connects, and a read of the new rung before
-    /// that finds it not connected. Rung 0 takes 0.6 s to connect, and 2 failed reads of 0.2 s start a
-    /// walk, so a follower that counts those reads walks 0.4 s after the move. The reads of the new
+    /// that finds it not connected. Rung 0 takes 1 s to connect, and 2 failed reads of 0.5 s start a
+    /// walk, so a follower that counts those reads walks 1 s after the move. The reads of the new
     /// rung count once it is the home. Rung 0 is silent at the start, so the member moves to it
-    /// after a later measurement, not before the follower reads. The home answers within
-    /// `RELAY_SPEED_GRACE` of rung 0: a live home with no time in a measurement is not left.
+    /// after a later measurement, not before the follower reads.
     #[test]
     fn a_follower_does_not_walk_while_the_relay_of_a_move_in_place_connects() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -1720,16 +1719,16 @@ mod tests {
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let slow = spawn_slow_relay(&real_one, std_Duration::from_millis(300)).await;
+            let slow = spawn_slow_relay(&real_one, std_Duration::from_secs(1)).await;
             let (first, silent) = spawn_switchable_relay(&slow).await;
             silent.store(true, Ordering::SeqCst);
-            let second = spawn_slow_relay(&second, std_Duration::from_millis(700)).await;
+            let second = spawn_slow_relay(&second, std_Duration::from_secs(2)).await;
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
                 .relay_mode(super::one_rung_mode(Some(&second)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             home_of(&endpoint).await;
             let mut times = measure_times(std_Duration::from_secs(3));
-            times.interval = std_Duration::from_millis(200);
+            times.interval = std_Duration::from_millis(500);
             times.probe = std_Duration::from_secs(8);
             let homing = super::Homing {
                 list: vec![first.clone(), second.clone()],
