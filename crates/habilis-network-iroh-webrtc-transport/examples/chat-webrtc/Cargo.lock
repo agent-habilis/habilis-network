@@ -1259,14 +1259,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "libc",
  "parking_lot",

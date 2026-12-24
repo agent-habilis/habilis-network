@@ -216,6 +216,8 @@ habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 # The unit tests of the daemon setup bind on a relay of this machine (`test_relay::spawn_plain`)
 # with no `iroh-test-utils`: a test must not reach the real relay and its DNS.
 iroh-relay = { workspace = true, features = ["server"] }
+# The test seam of the client identity: a test sets it for its own thread.
+habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native", "test-hooks"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # The local DHT that the test of the DHT lookup publishes to and resolves from, in place of the mainline network.

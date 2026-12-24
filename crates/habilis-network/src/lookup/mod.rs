@@ -67,7 +67,10 @@ pub use bind::Bind;
 pub use capability::{NetworkCapability, probe as capability_probe};
 pub use endpoint_role::EndpointRole;
 pub use error::EndpointError;
-pub use relay::{DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, probe_ladder, relay_ladder};
+pub use relay::{
+    ClientIdentity, DefaultRung, InvalidClientIdentity, RENDEZVOUS_RELAY_LADDER, RungPath,
+    probe_ladder, relay_ladder, set_client_identity,
+};
 pub(crate) use relay::{
     Generation, RungChange, RungDecision, RungRefresh, StoppableTask, plan_rung_refresh,
     select_bootstrap_rung, spawn_relay_monitor,
