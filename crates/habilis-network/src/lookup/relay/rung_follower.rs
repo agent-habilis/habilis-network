@@ -8,18 +8,18 @@ use super::return_watch::ReturnWatch;
 use super::{HomingTimes, next_return_wait, rungs_below, rungs_to_walk, should_evict_rung};
 use crate::util::moment::Moment;
 
-/// The state of a member that follows its ladder, with no timer and no I/O. The driver
+/// The state of a member that follows its list, with no timer and no I/O. The driver
 /// (`follow_rung`) feeds it the events (a liveness read, a walk, a return round, a move) with the
 /// time of each, and does what it decides: walk now, move to a rung, start a return round, and read
 /// the liveness at a time.
 #[derive(Debug)]
-pub(super) struct RungFollower<'ladder, Rung = RelayUrl, Time = Instant> {
-    ladder: &'ladder [Rung],
+pub(super) struct RungFollower<'list, Rung = RelayUrl, Time = Instant> {
+    list: &'list [Rung],
     rung: Rung,
     times: HomingTimes,
     fails: u32,
     /// The first walk of a rung that never connected does not probe it again: the probe would wait
-    /// out its time. A later walk probes the whole ladder, because a net report under load can drop
+    /// out its time. A later walk probes the whole list, because a net report under load can drop
     /// the preferred relay of a live rung, and the walk must be able to stay on it.
     skip_rung: bool,
     next_read: Time,
@@ -29,7 +29,7 @@ pub(super) struct RungFollower<'ladder, Rung = RelayUrl, Time = Instant> {
     round_runs: bool,
 }
 
-impl<'ladder, Rung, Time> RungFollower<'ladder, Rung, Time>
+impl<'list, Rung, Time> RungFollower<'list, Rung, Time>
 where
     Rung: Clone + PartialEq,
     Time: Moment + Add<Duration, Output = Time>,
@@ -37,14 +37,14 @@ where
     /// A follower on `rung` at `now`. A rung that did not connect in the probe time counts as
     /// dead at once, so the first call to [`Self::walk_due`] walks.
     pub(super) fn new(
-        ladder: &'ladder [Rung],
+        list: &'list [Rung],
         rung: Rung,
         times: HomingTimes,
         connected: bool,
         now: Time,
     ) -> Self {
         Self {
-            ladder,
+            list,
             rung,
             times,
             fails: if connected {
@@ -79,7 +79,7 @@ where
         }
         self.fails = 0;
         self.round_runs = false;
-        let walk = rungs_to_walk(self.ladder, &self.rung, self.skip_rung);
+        let walk = rungs_to_walk(self.list, &self.rung, self.skip_rung);
         self.skip_rung = false;
         Some(walk)
     }
@@ -101,7 +101,7 @@ where
     /// The rungs of a return round to start at `now`: on a later rung whose last read was alive,
     /// with no round in flight, once the wait of the round ends.
     pub(super) fn round_due(&mut self, now: Time) -> Option<Vec<Rung>> {
-        let below = rungs_below(self.ladder, &self.rung);
+        let below = rungs_below(self.list, &self.rung);
         if self.fails > 0
             || self.round_runs
             || below.is_empty()
@@ -186,7 +186,7 @@ mod tests {
             .expect("a test host forms a valid https URL")
     }
 
-    fn ladder() -> Vec<RelayUrl> {
+    fn list() -> Vec<RelayUrl> {
         vec![rung("a"), rung("b"), rung("c")]
     }
 
@@ -217,8 +217,8 @@ mod tests {
     #[test]
     fn a_rung_that_did_not_connect_walks_at_once_without_itself() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
-        let mut follower = RungFollower::new(&ladder, rung("a"), TIMES, false, Instant::now());
+        let list = list();
+        let mut follower = RungFollower::new(&list, rung("a"), TIMES, false, Instant::now());
         assert_eq!(
             follower.walk_due(),
             Some(vec![rung("b"), rung("c")]),
@@ -230,9 +230,9 @@ mod tests {
     #[test]
     fn a_later_walk_probes_the_rung_too() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("a"), TIMES, false, start);
+        let mut follower = RungFollower::new(&list, rung("a"), TIMES, false, start);
         let first = follower
             .walk_due()
             .expect("a rung that never connected walks");
@@ -248,7 +248,7 @@ mod tests {
         );
         assert_eq!(
             fail_until_walk(&mut follower, start),
-            ladder,
+            list,
             "a later walk can stay on a live rung that a net report under load dropped"
         );
     }
@@ -256,9 +256,9 @@ mod tests {
     #[test]
     fn one_failed_read_does_not_walk_and_a_live_read_clears_it() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("a"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("a"), TIMES, true, start);
         assert_eq!(follower.walk_due(), None, "a connected rung does not walk");
         follower.read(false, start);
         assert_eq!(follower.walk_due(), None, "1 failed read is a blip");
@@ -272,7 +272,7 @@ mod tests {
         follower.read(false, start);
         assert_eq!(
             follower.walk_due(),
-            Some(ladder),
+            Some(list),
             "2 failed reads in a row walk"
         );
     }
@@ -280,9 +280,9 @@ mod tests {
     #[test]
     fn each_read_schedules_the_next_one_interval_later() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("a"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("a"), TIMES, true, start);
         assert_eq!(follower.read_at(), start + TIMES.interval, "the first read");
         let late = start + Duration::from_secs(7);
         follower.read(true, late);
@@ -296,9 +296,9 @@ mod tests {
     #[test]
     fn a_walk_moves_only_to_another_rung() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("b"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("b"), TIMES, true, start);
         assert_eq!(
             follower.walked(None, start),
             None,
@@ -326,9 +326,9 @@ mod tests {
     #[test]
     fn a_lower_rung_that_answers_for_the_hold_is_the_return() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         assert_eq!(
             follower.round_due(start),
             None,
@@ -353,9 +353,9 @@ mod tests {
     #[test]
     fn a_return_round_waits_for_a_live_read_and_runs_alone() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let due = start + TIMES.return_every;
         follower.read(false, due);
         assert_eq!(
@@ -374,9 +374,9 @@ mod tests {
     #[test]
     fn a_return_round_that_finds_no_rung_doubles_the_wait() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let first = start + TIMES.return_every;
         assert_eq!(round(&mut follower, &[], first), None, "no rung answered");
         let doubled = first + TIMES.return_every * 2;
@@ -394,9 +394,9 @@ mod tests {
     #[test]
     fn a_walk_ends_the_return_round_in_flight() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let due = start + TIMES.return_every;
         assert!(follower.round_due(due).is_some(), "a round starts");
         fail_until_walk(&mut follower, due);
@@ -416,9 +416,9 @@ mod tests {
     #[test]
     fn a_walk_that_stays_starts_the_waits_of_the_lower_rungs_over() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         for minute in 1..4 {
             let now = start + TIMES.return_every * minute;
             assert_eq!(
@@ -450,9 +450,9 @@ mod tests {
     #[test]
     fn a_return_schedules_the_next_read_from_the_move() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let mut lower = None;
         for minute in 1..5 {
             lower = round(
@@ -478,9 +478,9 @@ mod tests {
     #[test]
     fn a_move_starts_the_failed_reads_over() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         for minute in 1..4 {
             round(
                 &mut follower,
@@ -488,15 +488,18 @@ mod tests {
                 start + TIMES.return_every * minute,
             );
         }
-        let last = start + TIMES.return_every * 4;
-        follower.read(true, last);
-        assert!(follower.round_due(last).is_some(), "the last round starts");
-        follower.read(false, last);
+        let deadline = start + TIMES.return_every * 4;
+        follower.read(true, deadline);
+        assert!(
+            follower.round_due(deadline).is_some(),
+            "the last round starts"
+        );
+        follower.read(false, deadline);
         let lower = follower
-            .round_ended(&[rung("a")], last, last)
+            .round_ended(&[rung("a")], deadline, deadline)
             .expect("rung 0 answered for the hold");
-        follower.moved(lower, last);
-        follower.read(false, last + TIMES.interval);
+        follower.moved(lower, deadline);
+        follower.read(false, deadline + TIMES.interval);
         assert_eq!(
             follower.walk_due(),
             None,
@@ -511,9 +514,9 @@ mod tests {
     #[test]
     fn a_round_after_a_backed_off_wait_counts_to_the_hold() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let minute = |count: u32| start + TIMES.return_every * count;
         assert_eq!(
             round(&mut follower, &[rung("a")], minute(1)),
@@ -551,9 +554,9 @@ mod tests {
     #[test]
     fn a_round_after_a_stall_starts_the_hold_again() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let minute = |count: u32| start + TIMES.return_every * count;
         assert_eq!(
             round(&mut follower, &[rung("a")], minute(1)),
@@ -582,9 +585,9 @@ mod tests {
     #[test]
     fn a_round_read_after_a_stall_is_not_the_first_sample_of_a_streak() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let minute = |count: u32| start + TIMES.return_every * count;
         assert_eq!(
             round(&mut follower, &[rung("a")], minute(1)),
@@ -625,9 +628,9 @@ mod tests {
     #[test]
     fn a_round_read_at_once_counts_to_the_hold() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let lag = TIMES.interval / 2;
         let mut returned = None;
         for count in 1..5 {
@@ -655,9 +658,9 @@ mod tests {
     #[test]
     fn a_round_that_completes_the_hold_before_a_stall_and_is_read_after_it_returns_nothing() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = ladder();
+        let list = list();
         let start = Instant::now();
-        let mut follower = RungFollower::new(&ladder, rung("c"), TIMES, true, start);
+        let mut follower = RungFollower::new(&list, rung("c"), TIMES, true, start);
         let minute = |count: u32| start + TIMES.return_every * count;
         for count in 1..4 {
             assert_eq!(

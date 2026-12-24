@@ -68,7 +68,7 @@ typedef struct {
                              relay" ("relay" is left out when `lookup` has no
                              "relay"). "relay", or a list without "udp",
                              needs "relay" in `lookup` */
-  const char *relay_urls; /* comma-separated custom relay ladder; NULL = the
+  const char *relay_urls; /* comma-separated custom relay list; NULL = the
                              default. Needs "relay" in `lookup` */
   size_t max_connections;
 } habilis_network_opts;
@@ -196,7 +196,7 @@ typedef struct habilis_network_reader habilis_network_reader;
 typedef struct {
   const char *lookup;     /* "mdns,dht,relay", any subset; NULL = loopback */
   const char *transport;  /* "udp,webrtc,relay", as habilis_network_opts; NULL = "udp,webrtc" */
-  const char *relay_urls; /* comma-separated custom relay ladder; NULL = default */
+  const char *relay_urls; /* comma-separated custom relay list; NULL = default */
 } habilis_network_stream_opts;
 
 /* Stand up a stream node. NULL on failure. */

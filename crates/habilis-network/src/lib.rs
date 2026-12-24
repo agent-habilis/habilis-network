@@ -66,7 +66,7 @@ pub mod protocol {
         IdError, Identity, InviteTicket, JoinTarget, JoinTargetError, LockedMesh, Lookup,
         LookupOpts, LookupSet, Mesh, MeshConfig, MeshId, MeshIdError, MeshName, Message,
         MessageBody, MessageId, MessageKind, NameError, Nickname, NicknameError, OptFlag, Password,
-        PresenceSubtype, Proof, RelayChoice, RelayLadder, RelayLadderError, RelaySelection, Seed,
+        PresenceSubtype, Proof, RelayChoice, RelayList, RelayListError, RelaySelection, Seed,
         Shard, ShardGroup, Signer, SymmetricKey, TicketAuth, TicketSecret, TopicId, Transport,
         TransportPolicy, UnixSecs, UnlockError, Verified, base58check, crypto, ct_eq, directory,
         encode_pubkey, identity, invite, iroh_base, js_number, meshes, messages, nickname_error,
@@ -146,13 +146,13 @@ pub mod util {
 // reach the build version stamp as `crate::VERSION`.
 pub use util::version::VERSION;
 
-/// The relay ladder, re-exported so consumers resolve `Pinned` to the **same**
+/// The relay list, re-exported so consumers resolve `Pinned` to the **same**
 /// rungs this crate's gossip does.
 ///
 /// `lookup` is `pub(crate)`, so without this agent-share had to keep its own
 /// copy of the list — two constants that must agree, with nothing to make them.
 /// A share and the mesh derived from it should home on one relay, not two.
-pub use lookup::{DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath};
+pub use lookup::{DEFAULT_RELAY_LIST, DefaultRelay, RelayPath};
 
 // The `NodeApp` / `NodeDriver` seams are `#[async_trait]`, so any consumer
 // implementing them needs the same macro. Re-export it so a downstream crate

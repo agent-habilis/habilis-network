@@ -66,7 +66,7 @@ pub use identity::{Identity, encode_pubkey};
 pub use meshes::{
     AdvertiseRequiresReachable, ChoiceError, ConfigError, DEFAULT_DIRECTORY, DirectorySelection,
     LockedMesh, Lookup, LookupOpts, LookupSet, Mesh, MeshConfig, MeshId, MeshIdError, MeshName,
-    NameError, OptFlag, RelayChoice, RelayLadder, RelayLadderError, RelaySelection, Transport,
+    NameError, OptFlag, RelayChoice, RelayList, RelayListError, RelaySelection, Transport,
     TransportPolicy, UnlockError, resolve_lookups, validate_advertise,
 };
 pub use messages::{

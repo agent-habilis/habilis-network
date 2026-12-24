@@ -16,8 +16,8 @@ pub(super) struct RungSpeed<Rung> {
     pub(super) took: Option<Duration>,
 }
 
-/// The rungs of a ladder in the order that one member prefers them for its own home. `speeds` is in
-/// the order of the ladder, and its first rung is the current home.
+/// The rungs of a list in the order that one member prefers them for its own home. `speeds` is in
+/// the order of the list, and its first rung is the current home.
 ///
 /// - A rung that answered comes before one that did not.
 /// - A direct rung comes before a tunnel rung.
@@ -25,11 +25,11 @@ pub(super) struct RungSpeed<Rung> {
 /// - The current home stays first when it is direct and the fastest rung is not clearly faster: by
 ///   a third, as iroh asks, and by [`MIN_GAIN`].
 ///
-/// The rungs that did not answer keep the order of the ladder. If none answered, the order is the
-/// ladder.
+/// The rungs that did not answer keep the order of the list. If none answered, the order is the
+/// list.
 pub(super) fn by_speed<Rung: Clone + PartialEq>(speeds: &[RungSpeed<Rung>]) -> Vec<Rung> {
     let mut order: Vec<&RungSpeed<Rung>> = speeds.iter().collect();
-    // The sort is stable, so equal rungs keep the order of the ladder.
+    // The sort is stable, so equal rungs keep the order of the list.
     order.sort_by_key(|speed| {
         let silent = speed.took.is_none();
         (silent, !silent && speed.tunnel, speed.took)
@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(
             order,
             ["far", "tunnel", "full", "down"],
-            "the silent rungs come last, in ladder order"
+            "the silent rungs come last, in list order"
         );
     }
 
@@ -138,13 +138,13 @@ mod tests {
     }
 
     #[test]
-    fn a_ladder_with_no_answer_keeps_its_order() {
+    fn a_list_with_no_answer_keeps_its_order() {
         let _guard = ::habilis_network_test_tracing::init();
         let order = by_speed(&[
             direct("one", None),
             tunnel("two", None),
             direct("three", None),
         ]);
-        assert_eq!(order, ["one", "two", "three"], "the order of the ladder");
+        assert_eq!(order, ["one", "two", "three"], "the order of the list");
     }
 }

@@ -483,7 +483,7 @@ async fn take_quit_channel(
     }
 }
 
-/// Stops the relay ladder walk and waits for the closes of the endpoints that read the busy rungs at setup, for a
+/// Stops the relay list walk and waits for the closes of the endpoints that read the busy rungs at setup, for a
 /// run that ends before its loop starts. The end of the loop does the same in `finish`, and the callers run it at
 /// the same time as the close of the owned endpoints, as `finish` does. Without it, a refused start hands those
 /// closes to tasks that nobody waits for: one that a runtime drop cuts off leaves its endpoint open, and iroh logs

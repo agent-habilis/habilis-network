@@ -52,7 +52,7 @@ pub(crate) struct RendezvousParams {
     /// sent: a channel that kept the last value only would lose a move in place that a failover
     /// followed before the loop read it. The event loop holds the matching receiver and, on a
     /// decision, updates [`Self::bootstrap_relay`], re-registers the
-    /// rendezvous, and re-homes the beacon — so the heavy ladder walk
+    /// rendezvous, and re-homes the beacon — so the heavy list walk
     /// never runs on the sole event loop. A beacon that moved its own relay in place to a lower rung
     /// is not re-homed: the loop updates the rung and the registration only.
     pub(crate) rung_tx: mpsc::UnboundedSender<lookup::RungDecision>,

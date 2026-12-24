@@ -320,7 +320,7 @@ fn the_mesh_policy_turns_off_the_paths_it_leaves_out() {
 // ladder, no lookup wired) and the loopback all-off branch. mDNS
 // multicast / mainline-DHT socket setup is environment-dependent, so
 // it is not exercised here; presence-allowlist resolution is
-// unit-tested in `protocol::meshes`, and the relay ladder logic in
+// unit-tested in `protocol::meshes`, and the relay list logic in
 // [`super::relay`].
 
 /// **A receiver that never reads grants the whole window to one stream.** Every endpoint of the
@@ -1062,15 +1062,15 @@ fn every_way_a_dial_ends_is_read_by_what_it_proves() {
 }
 
 #[test]
-#[ignore = "needs the public relay ladder; run with --ignored"]
+#[ignore = "needs the public relay list; run with --ignored"]
 fn public_default_relay_binds() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // No lookup wired: exercises the `Minimal` + pinned-ladder
+        // No lookup wired: exercises the `Minimal` + pinned-list
         // composition. `bind()` is non-blocking wrt the relay, so this
-        // is offline-safe even with the relay ladder configured.
+        // is offline-safe even with the relay list configured.
         let endpoint = build_peer_endpoint(&LookupOpts::public_preset())
             .await
-            .expect("endpoint with pinned relay ladder must bind");
+            .expect("endpoint with pinned relay list must bind");
         endpoint.close().await;
     });
 }

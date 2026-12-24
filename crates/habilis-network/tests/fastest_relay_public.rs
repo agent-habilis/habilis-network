@@ -1,6 +1,6 @@
 //! Members of one **public** mesh, each on the relay that is the fastest for it.
 //!
-//! The ladder has 3 relays, each behind a proxy that adds a delay. The first is where the beacon
+//! The list has 3 relays, each behind a proxy that adds a delay. The first is where the beacon
 //! waits. The second is the fastest when the creator starts, and the third when the joiner starts.
 //! The joiner knows only the mesh id.
 
@@ -197,7 +197,7 @@ async fn wait_for_move(from: &RelayUrl, to: &RelayUrl) -> bool {
 }
 
 /// **Members on different relays form a mesh from the mesh id alone.** Each one homes on its own
-/// fastest relay, and the joiner finds the mesh by the first relay of the ladder. With no direct
+/// fastest relay, and the joiner finds the mesh by the first relay of the list. With no direct
 /// path, they still reach each other, by the relay of the other one.
 #[test]
 fn two_members_on_different_fastest_relays_form_a_mesh() {
@@ -207,12 +207,12 @@ fn two_members_on_different_fastest_relays_form_a_mesh() {
         let meeting = DelayedRelay::spawn(FAR_MS).await;
         let second = DelayedRelay::spawn(NEAR_MS).await;
         let third = DelayedRelay::spawn(FAR_MS).await;
-        let ladder = [&meeting, &second, &third].map(|relay| relay.url.to_string());
+        let list = [&meeting, &second, &third].map(|relay| relay.url.to_string());
 
         let options: membership::JoinOptions = Member::options("creator")
             .lookup(vec![Lookup::Relay])
             .transport(vec![Transport::Udp, Transport::Relay])
-            .relay_urls(ladder.to_vec());
+            .relay_urls(list.to_vec());
         let creator = Member::open(&options).await;
         let creator_home = wait_for_move(&meeting.url, &second.url).await;
 

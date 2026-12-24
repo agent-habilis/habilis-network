@@ -1,9 +1,9 @@
-//! The relay leg of the lookup layer: the default **relay ladder** (our
+//! The relay leg of the lookup layer: the default **relay list** (our
 //! own relays), how a [`RelayChoice`] maps to an iroh [`RelayMode`] of one rung, and the
 //! deterministic "home on the first reachable rung" bootstrap selection
 //! plus its steady-state failover decision.
 //!
-//! Why a ladder (vs a single pinned relay, or iroh's latency-pick over
+//! Why a list (vs a single pinned relay, or iroh's latency-pick over
 //! the set): the cold-join bootstrap needs every member to meet at the
 //! *same* relay, and iroh does not reliably race multiple relay
 //! candidates in an `EndpointAddr`. So members agree on a fixed order
@@ -14,11 +14,11 @@
 
 use std::future;
 mod by_speed;
-mod default_rung;
+mod default_relay;
+mod relay_path;
 mod return_watch;
 mod rung_decision;
 mod rung_follower;
-mod rung_path;
 mod rung_refresh;
 mod stoppable_task;
 
@@ -36,10 +36,10 @@ use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
 use by_speed::{RungSpeed, by_speed};
-pub use default_rung::DefaultRung;
+pub use default_relay::DefaultRelay;
+pub use relay_path::RelayPath;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
-pub use rung_path::RungPath;
 pub(crate) use rung_refresh::RungRefresh;
 pub(crate) use stoppable_task::StoppableTask;
 
@@ -51,7 +51,7 @@ use crate::util::tuning::{
 use n0_future::time::Instant;
 use n0_future::{task as n0future_task, time as n0future_time};
 
-/// The default relay **ladder** — the relays of the project, in fixed
+/// The default relay **list** — the relays of the project, in fixed
 /// preference order. The beacon homes on the first reachable rung
 /// (`select_bootstrap_rung`) and the joiner pre-registers
 /// `rendezvous_id` at that same rung — `EndpointAddr::new(rendezvous_id)
@@ -66,56 +66,56 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// drop its own session. Rung 0 is direct: it answers QUIC address discovery,
 /// so a member homed on it learns its public address. A rung behind a tunnel
 /// answers none, because the tunnel carries no UDP: give it
-/// [`RungPath::Tunnel`], or an endpoint that asks it waits 3 s for its first
+/// [`RelayPath::Tunnel`], or an endpoint that asks it waits 3 s for its first
 /// net report.
 ///
 /// With 1 rung, a member has no other relay to move to, and no speed to
-/// compare. A mesh with a custom ladder of 2 or more rungs does both.
+/// compare. A mesh with a custom list of 2 or more rungs does both.
 ///
 /// The public relays of n0 are not here: they are for development and tests,
-/// and their limits are not ours to set. The ladder is hardcoded, so members on
+/// and their limits are not ours to set. The list is hardcoded, so members on
 /// different iroh versions still agree on the *same* one. Keep rung 0 the same
 /// across releases: a joiner looks for the rendezvous there first.
-pub const RENDEZVOUS_RELAY_LADDER: &[DefaultRung] = &[
+pub const DEFAULT_RELAY_LIST: &[DefaultRelay] = &[
     // No trailing-dot FQDN on any rung. Safari rejects the certificate of a
     // dotted host, so a browser member could reach none of them. A tunnel
     // routes by exact Host header, and it answers the dotted form with 404.
-    DefaultRung {
+    DefaultRelay {
         url: "https://nyc-relay1.agent-habilis.com/",
         path: DIRECT,
     },
 ];
 
-/// The path of a direct rung of the default ladder: QUIC address discovery on the default port.
-const DIRECT: RungPath = RungPath::Direct {
+/// The path of a direct rung of the default list: QUIC address discovery on the default port.
+const DIRECT: RelayPath = RelayPath::Direct {
     qad_port: DEFAULT_RELAY_QUIC_PORT,
 };
 
-/// The relay config of each rung of the default ladder, parsed once.
-static RENDEZVOUS_RELAY_LADDER_CONFIGS: LazyLock<Vec<RelayConfig>> = LazyLock::new(|| {
-    RENDEZVOUS_RELAY_LADDER
+/// The relay config of each rung of the default list, parsed once.
+static DEFAULT_RELAY_LIST_CONFIGS: LazyLock<Vec<RelayConfig>> = LazyLock::new(|| {
+    DEFAULT_RELAY_LIST
         .iter()
         .map(|rung| {
             let url: RelayUrl = rung
                 .url()
                 .parse()
-                .expect("RENDEZVOUS_RELAY_LADDER entries are valid relay URL constants");
+                .expect("DEFAULT_RELAY_LIST entries are valid relay URL constants");
             config_with_qad(url, rung.path().qad_port())
         })
         .collect()
 });
 
-/// The URLs of the default ladder, in order. `RelayUrl` clones are `Arc`-backed (cheap).
-static RENDEZVOUS_RELAY_LADDER_URLS: LazyLock<Vec<RelayUrl>> = LazyLock::new(|| {
-    RENDEZVOUS_RELAY_LADDER_CONFIGS
+/// The URLs of the default list, in order. `RelayUrl` clones are `Arc`-backed (cheap).
+static DEFAULT_RELAY_LIST_URLS: LazyLock<Vec<RelayUrl>> = LazyLock::new(|| {
+    DEFAULT_RELAY_LIST_CONFIGS
         .iter()
         .map(|config| config.url.clone())
         .collect()
 });
 
-/// Resolve a [`RelayChoice`] into the ordered relay **ladder**:
-/// `Disabled` ⇒ empty (no relay), `Pinned` ⇒ the default ladder
-/// ([`RENDEZVOUS_RELAY_LADDER`]: our own relays), `Custom` ⇒ the operator ladder (`--relay a,b,c`, order
+/// Resolve a [`RelayChoice`] into the ordered relay **list**:
+/// `Disabled` ⇒ empty (no relay), `Pinned` ⇒ the default list
+/// ([`DEFAULT_RELAY_LIST`]: our own relays), `Custom` ⇒ the operator list (`--relay a,b,c`, order
 /// preserved). The beacon homes on, and the joiner pre-registers at, the
 /// first reachable rung (`select_bootstrap_rung`) — the beacon leg of
 /// `peer_relay_mode` and `daemon::setup::register_rendezvous` must agree or
@@ -123,18 +123,18 @@ static RENDEZVOUS_RELAY_LADDER_URLS: LazyLock<Vec<RelayUrl>> = LazyLock::new(|| 
 ///
 /// # Examples
 ///
-/// A disabled relay choice has no relay on its ladder.
+/// A disabled relay choice has no relay on its list.
 ///
 /// ```
-/// use habilis_network::net::relay_ladder;
+/// use habilis_network::net::relay_list;
 /// use habilis_network::protocol::meshes::RelayChoice;
 ///
-/// assert_eq!(relay_ladder(&RelayChoice::Disabled).count(), 0);
+/// assert_eq!(relay_list(&RelayChoice::Disabled).count(), 0);
 /// ```
-pub fn relay_ladder(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
+pub fn relay_list(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
     let rungs = match choice {
-        RelayChoice::Pinned => RENDEZVOUS_RELAY_LADDER_URLS.clone(),
-        RelayChoice::Custom(ladder) => ladder.clone(),
+        RelayChoice::Pinned => DEFAULT_RELAY_LIST_URLS.clone(),
+        RelayChoice::Custom(list) => list.clone(),
         RelayChoice::Disabled | _ => Vec::new(),
     };
     rungs.into_iter()
@@ -144,13 +144,13 @@ pub fn relay_ladder(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
 /// endpoint that asks a relay for QUIC address discovery that it does not answer holds its first
 /// net report until the 3 s probe timeout of iroh, and has no home relay until then.
 ///
-/// The setting belongs to the relay, so it follows the URL: a rung of the default ladder takes its
-/// [`RungPath`] wherever a ladder names it, a one-rung custom ladder of the beacon too. A custom
-/// ladder is URLs only, on the wire and in the API, so a custom rung that the default ladder does
+/// The setting belongs to the relay, so it follows the URL: a rung of the default list takes its
+/// [`RelayPath`] wherever a list names it, a one-rung custom list of the beacon too. A custom
+/// list is URLs only, on the wire and in the API, so a custom rung that the default list does
 /// not name takes the rule of its scheme. An `https://` rung asks for QUIC address discovery on
 /// the default port. An `http://` rung has no TLS, and QUIC needs TLS, so it asks for none.
 fn rung_config(url: &RelayUrl) -> RelayConfig {
-    if let Some(config) = RENDEZVOUS_RELAY_LADDER_CONFIGS
+    if let Some(config) = DEFAULT_RELAY_LIST_CONFIGS
         .iter()
         .find(|config| config.url == *url)
     {
@@ -186,30 +186,30 @@ fn one_rung_mode(rung: Option<&RelayUrl>) -> RelayMode {
     RelayMode::Custom([rung_config(rung)].into_iter().collect())
 }
 
-/// The relay mode of a peer endpoint, and the ladder it must follow when its rung does not connect.
+/// The relay mode of a peer endpoint, and the list it must follow when its rung does not connect.
 ///
 /// iroh homes on the relay with the lowest latency and ignores the order of the map, so a map
-/// that holds the whole ladder does not make rung 0 the home. It also keeps a full relay as the
+/// that holds the whole list does not make rung 0 the home. It also keeps a full relay as the
 /// home, with no connection, because a full relay still answers the latency probe. So a peer homes
 /// on one rung, alone in its map, and the engine picks it. The bind does not wait for a probe: the
 /// endpoint starts on rung 0, and [`Homing::follow`] moves it to the fastest rung that accepts a
-/// connection. A one-rung ladder has no choice to make, and an empty one has no relay: neither gets a
-/// [`Homing`]. The beacon homes on its rung through a one-rung ladder.
+/// connection. A one-rung list has no choice to make, and an empty one has no relay: neither gets a
+/// [`Homing`]. The beacon homes on its rung through a one-rung list.
 pub(super) fn peer_relay_mode(choice: &RelayChoice) -> (RelayMode, Option<Homing>) {
-    let ladder: Vec<RelayUrl> = relay_ladder(choice).collect();
-    let mode = one_rung_mode(ladder.first());
-    let homing: Option<RelayUrl> = ladder.first().filter(|_| ladder.len() > 1).cloned();
-    (mode, homing.map(|rung| Homing { ladder, rung }))
+    let list: Vec<RelayUrl> = relay_list(choice).collect();
+    let mode = one_rung_mode(list.first());
+    let homing: Option<RelayUrl> = list.first().filter(|_| list.len() > 1).cloned();
+    (mode, homing.map(|rung| Homing { list, rung }))
 }
 
-/// The ladder of a peer endpoint, and the rung that it homes on.
+/// The list of a peer endpoint, and the rung that it homes on.
 #[derive(Debug)]
 pub(super) struct Homing {
-    ladder: Vec<RelayUrl>,
+    list: Vec<RelayUrl>,
     rung: RelayUrl,
 }
 
-/// The times of a member that follows its ladder, as parameters so that a test runs it in seconds.
+/// The times of a member that follows its list, as parameters so that a test runs it in seconds.
 #[derive(Debug, Clone, Copy)]
 struct HomingTimes {
     /// The window of one probe of a rung.
@@ -244,7 +244,7 @@ impl HomingTimes {
 }
 
 impl Homing {
-    /// Order the ladder by speed, move to its first rung, and follow it until the endpoint closes
+    /// Order the list by speed, move to its first rung, and follow it until the endpoint closes
     /// ([`follow_rung`]). The endpoint swaps its own relay map in place, because a peer endpoint
     /// cannot be rebuilt under its owner.
     pub(super) fn follow(self, endpoint: Endpoint) {
@@ -257,19 +257,19 @@ impl Homing {
         }));
     }
 
-    /// The same ladder with the fastest rung first, and the endpoint homed on it. Only the home of
-    /// this member changes: the beacon keeps the order of the ladder, because a joiner that knows
+    /// The same list with the fastest rung first, and the endpoint homed on it. Only the home of
+    /// this member changes: the beacon keeps the order of the list, because a joiner that knows
     /// only the mesh id looks for it there. The address of a member names its home, so members on
     /// different rungs reach each other.
     async fn fastest_first(self, endpoint: &Endpoint, probe: Duration) -> Self {
-        let speeds = rung_speeds(&self.ladder, probe, endpoint).await;
-        let ladder = by_speed(&speeds);
-        let rung = ladder.first().unwrap_or(&self.rung).clone();
+        let speeds = rung_speeds(&self.list, probe, endpoint).await;
+        let list = by_speed(&speeds);
+        let rung = list.first().unwrap_or(&self.rung).clone();
         if rung != self.rung && !endpoint.is_closed() {
             tracing::info!(target: "habilis_network::lookup", from = %self.rung, to = %rung, kind = "fastest", "peer endpoint moves to another relay rung");
             move_relay_in_place(endpoint, &self.rung, &rung).await;
         }
-        Self { ladder, rung }
+        Self { list, rung }
     }
 
     /// [`Self::follow`] with its times as parameters. It returns the task, which ends when the
@@ -278,7 +278,7 @@ impl Homing {
         n0future_task::spawn(async move {
             follow_rung(
                 &endpoint,
-                &self.ladder,
+                &self.list,
                 self.rung,
                 times,
                 Mover::InPlace,
@@ -321,7 +321,7 @@ impl MoveKind {
     }
 }
 
-/// Follow the ladder from `rung` until the endpoint closes or `stop`'s sender is dropped. The peer
+/// Follow the list from `rung` until the endpoint closes or `stop`'s sender is dropped. The peer
 /// endpoint and the beacon run this one loop, and differ only in their [`Mover`].
 ///
 /// A rung is alive when the status of the home relay says that the relay connection is up, and,
@@ -331,7 +331,7 @@ impl MoveKind {
 /// and the probes of the net report find it dead. A browser has no net report, so the status alone
 /// decides there. A rung that has not connected when the probe time of a rung ends counts as dead
 /// at once. A later read counts one failure per interval. After [`RELAY_LIVENESS_FAILS_TO_EVICT`]
-/// failures in a row, the member walks the ladder.
+/// failures in a row, the member walks the list.
 ///
 /// A walk that finds no rung (a full outage: a sleep, Wi-Fi off) keeps the member on its rung, the
 /// peer and the beacon alike. The next failed reads walk again, and the first rung that comes back
@@ -345,7 +345,7 @@ impl MoveKind {
 /// rung doubles the wait to the next round, up to [`RELAY_REPROBE_BACKOFF_MAX`].
 async fn follow_rung(
     endpoint: &Endpoint,
-    ladder: &[RelayUrl],
+    list: &[RelayUrl],
     rung: RelayUrl,
     times: HomingTimes,
     mover: Mover<'_>,
@@ -359,7 +359,7 @@ async fn follow_rung(
         ) => matches!(connected, Ok(true)),
         () = ended(endpoint, stop) => return,
     };
-    let mut follower = RungFollower::new(ladder, rung, times, connected_at_start, Instant::now());
+    let mut follower = RungFollower::new(list, rung, times, connected_at_start, Instant::now());
     let mut round: Option<ReturnRound> = None;
     // After a move in place the old relay stays the home until the new one connects, so a read of
     // the new rung finds it not connected for a while. Those reads count as alive, until the new
@@ -610,11 +610,11 @@ where
     }
 }
 
-/// Time a relay connection to each rung of `ladder` at once, in the order of the ladder. It waits
+/// Time a relay connection to each rung of `list` at once, in the order of the list. It waits
 /// [`RELAY_SPEED_GRACE`] after the first answer and no longer: a later rung is not the fastest. It
 /// ends early when `endpoint` closes. Every probe closes its endpoint before this returns.
 async fn rung_speeds(
-    ladder: &[RelayUrl],
+    list: &[RelayUrl],
     probe: Duration,
     endpoint: &Endpoint,
 ) -> Vec<RungSpeed<RelayUrl>> {
@@ -622,7 +622,7 @@ async fn rung_speeds(
 
     let (stop, stopped) = watch::channel(());
     let mut stop = Some(stop);
-    let mut probes: FuturesUnordered<_> = ladder
+    let mut probes: FuturesUnordered<_> = list
         .iter()
         .enumerate()
         .map(|(index, rung)| {
@@ -634,7 +634,7 @@ async fn rung_speeds(
             }
         })
         .collect();
-    let mut speeds: Vec<RungSpeed<RelayUrl>> = ladder
+    let mut speeds: Vec<RungSpeed<RelayUrl>> = list
         .iter()
         .map(|rung| RungSpeed {
             rung: rung.clone(),
@@ -670,12 +670,12 @@ async fn rung_speeds(
     }
 }
 
-/// Whether `url` is a tunnel rung of the default ladder.
+/// Whether `url` is a tunnel rung of the default list.
 fn is_tunnel(url: &RelayUrl) -> bool {
-    RENDEZVOUS_RELAY_LADDER_URLS
+    DEFAULT_RELAY_LIST_URLS
         .iter()
-        .zip(RENDEZVOUS_RELAY_LADDER)
-        .any(|(rung, default)| rung == url && default.path == RungPath::Tunnel)
+        .zip(DEFAULT_RELAY_LIST)
+        .any(|(rung, default)| rung == url && default.path == RelayPath::Tunnel)
 }
 
 /// Probe each of `rungs` at once, and return the rungs that answered, in their order. Each rung
@@ -701,20 +701,19 @@ async fn probe_lower_rungs(
     answered
 }
 
-/// The rungs of `ladder` below `home`. Empty when `home` is rung 0, or is not on the ladder.
-fn rungs_below<'ladder, Rung: PartialEq>(ladder: &'ladder [Rung], home: &Rung) -> &'ladder [Rung] {
-    let position = ladder.iter().position(|rung| rung == home).unwrap_or(0);
-    ladder.get(..position).unwrap_or_default()
+/// The rungs of `list` below `home`. Empty when `home` is rung 0, or is not on the list.
+fn rungs_below<'list, Rung: PartialEq>(list: &'list [Rung], home: &Rung) -> &'list [Rung] {
+    let position = list.iter().position(|rung| rung == home).unwrap_or(0);
+    list.get(..position).unwrap_or_default()
 }
 
-/// The rungs that a walk probes: the whole ladder, or without `rung` when it never connected.
+/// The rungs that a walk probes: the whole list, or without `rung` when it never connected.
 fn rungs_to_walk<Rung: Clone + PartialEq>(
-    ladder: &[Rung],
+    list: &[Rung],
     rung: &Rung,
     skip_rung: bool,
 ) -> Vec<Rung> {
-    ladder
-        .iter()
+    list.iter()
         .filter(|other| !skip_rung || *other != rung)
         .cloned()
         .collect()
@@ -758,7 +757,7 @@ async fn wait_for_home_connection(
     }
 }
 
-/// Walk a relay ladder and return the first **reachable** rung
+/// Walk a relay list and return the first **reachable** rung
 /// — the deterministic bootstrap relay every member converges on under
 /// equal visibility. Reachability is "an endpoint pinned to this single
 /// relay reaches `online()` within `per_rung`": iroh pings the relay and
@@ -767,17 +766,17 @@ async fn wait_for_home_connection(
 ///
 /// The walk starts the probe of each rung [`RELAY_RUNG_STAGGER`] after the one
 /// below it, or at once when the rung below says no. A healthy rung 0 answers
-/// before rung 1 starts, so the later rungs see no probe. A ladder of silent
+/// before rung 1 starts, so the later rungs see no probe. A list of silent
 /// rungs costs one window of `per_rung` plus the staggers, not one window for
 /// each rung. Eight concurrent probes cost about the CPU of eight probes in
 /// order, and about 80 sockets at the peak.
 ///
-/// `None` ⇒ the ladder is empty (relay disabled) or every rung was
+/// `None` ⇒ the list is empty (relay disabled) or every rung was
 /// unreachable; the caller then leans on mDNS/DHT (the other reliability
 /// layers). Also `None` once `stop`'s sender is dropped: the walk ends
 /// early, but every probe endpoint is still closed before this returns.
 pub(crate) async fn select_bootstrap_rung(
-    ladder: &[RelayUrl],
+    list: &[RelayUrl],
     per_rung: Duration,
     stop: Option<&watch::Receiver<()>>,
 ) -> Option<RelayUrl> {
@@ -788,20 +787,20 @@ pub(crate) async fn select_bootstrap_rung(
         }
         reachable
     };
-    let selected = select_first_reachable(ladder, stop, RELAY_RUNG_STAGGER, probe).await;
+    let selected = select_first_reachable(list, stop, RELAY_RUNG_STAGGER, probe).await;
     match &selected {
         Some(rung) => {
             tracing::info!(target: "habilis_network::lookup", relay = %rung, "selected bootstrap relay rung");
         }
-        None if !ladder.is_empty() => {
-            tracing::info!(target: "habilis_network::lookup", rungs = ladder.len(), "no relay ladder rung reachable; relying on mDNS/DHT");
+        None if !list.is_empty() => {
+            tracing::info!(target: "habilis_network::lookup", rungs = list.len(), "no relay list rung reachable; relying on mDNS/DHT");
         }
         None => {}
     }
     selected
 }
 
-/// The pure ladder walk behind [`select_bootstrap_rung`]: start the probe of
+/// The pure list walk behind [`select_bootstrap_rung`]: start the probe of
 /// rung 0 at once, and of each later rung `stagger` after the one before it,
 /// or at once when a rung says no. Return the lowest rung for which
 /// `reachable` is `true`, else `None`. A rung wins only when every rung
@@ -821,7 +820,7 @@ pub(crate) async fn select_bootstrap_rung(
 /// reachability probe so the order logic is unit tested without touching the
 /// network.
 async fn select_first_reachable<Probe, Fut>(
-    ladder: &[RelayUrl],
+    list: &[RelayUrl],
     stop: Option<&watch::Receiver<()>>,
     stagger: Duration,
     mut reachable: Probe,
@@ -835,9 +834,9 @@ where
     let (stop_probes, probes_stopped) = watch::channel(());
     let mut stop_probes = Some(stop_probes);
     let mut probes = FuturesUnordered::new();
-    let mut unstarted = ladder.iter().enumerate();
+    let mut unstarted = list.iter().enumerate();
     let mut next_start = Instant::now();
-    let mut answers: Vec<Option<bool>> = vec![None; ladder.len()];
+    let mut answers: Vec<Option<bool>> = vec![None; list.len()];
     let mut selected = None;
     loop {
         // The caller can have stopped the walk before it began, or between 2 passes: no probe
@@ -883,14 +882,14 @@ where
             // The rung answered itself, with every rung below it already said no: its answer is
             // fresh.
             WalkVerdict::Rung(lowest) if lowest == index => {
-                selected = ladder.get(lowest).cloned();
+                selected = list.get(lowest).cloned();
                 stop_probes = None;
             }
             // A rung below said no after this one answered, and the answer waited behind it. The
             // rung can be offline now, as the old walk, which probed one rung after the other,
             // would have found: ask it again, and take the rung above if it says no.
             WalkVerdict::Rung(lowest) => {
-                if let Some(rung) = ladder.get(lowest)
+                if let Some(rung) = list.get(lowest)
                     && let Some(slot) = answers.get_mut(lowest)
                 {
                     *slot = None;
@@ -931,31 +930,31 @@ fn lowest_reachable(answers: &[Option<bool>]) -> WalkVerdict {
     }
 }
 
-/// Probe every rung of `ladder` for reachability, in order, returning each
+/// Probe every rung of `list` for reachability, in order, returning each
 /// rung's online status. Unlike `select_bootstrap_rung` this does **not**
 /// short-circuit at the first reachable rung — `doctor --mesh` shows the full
-/// ladder's health, not just the bootstrap pick.
+/// list's health, not just the bootstrap pick.
 ///
 /// # Examples
 ///
-/// It probes each relay of a ladder and reports which ones answer. The doc test compiles it but does not run it.
+/// It probes each relay of a list and reports which ones answer. The doc test compiles it but does not run it.
 ///
 /// ```no_run
 /// use std::time::Duration;
 ///
 /// use habilis_network::iroh::RelayUrl;
-/// use habilis_network::net::probe_ladder;
+/// use habilis_network::net::probe_relay_list;
 ///
-/// # async fn demo(ladder: &[RelayUrl]) -> usize {
-/// probe_ladder(ladder, Duration::from_secs(1)).await.count()
+/// # async fn demo(list: &[RelayUrl]) -> usize {
+/// probe_relay_list(list, Duration::from_secs(1)).await.count()
 /// # }
 /// ```
-pub async fn probe_ladder(
-    ladder: &[RelayUrl],
+pub async fn probe_relay_list(
+    list: &[RelayUrl],
     per_rung: Duration,
 ) -> impl Iterator<Item = (RelayUrl, bool)> {
-    let mut statuses = Vec::with_capacity(ladder.len());
-    for rung in ladder {
+    let mut statuses = Vec::with_capacity(list.len());
+    for rung in list {
         let reachable = relay_rung_reachable(rung, per_rung, None).await;
         statuses.push((rung.clone(), reachable));
     }
@@ -1054,7 +1053,7 @@ fn should_evict_rung(consecutive_fails: u32) -> bool {
 /// double `current`, saturating at [`RELAY_REPROBE_BACKOFF_MAX`].
 /// The first wait is [`RELAY_REPROBE_BACKOFF_MIN`] (the caller
 /// seeds `current` with it); thereafter the beacon keeps re-walking the
-/// ladder forever, just ever more sparsely while every rung stays down.
+/// list forever, just ever more sparsely while every rung stays down.
 /// Pure, so the progression is unit-tested.
 fn next_relay_backoff(current: Duration) -> Duration {
     let max = RELAY_REPROBE_BACKOFF_MAX;
@@ -1066,8 +1065,8 @@ fn next_relay_backoff(current: Duration) -> Duration {
 /// gossip co-host or the event loop. It **never stops probing**:
 ///
 /// - **Homed** (`home`, the rung the event loop homed the beacon on):
-///   follow the ladder with the signal and the times of a peer endpoint
-///   ([`follow_rung`]). On a sustained outage, re-walk the ladder once and
+///   follow the list with the signal and the times of a peer endpoint
+///   ([`follow_rung`]). On a sustained outage, re-walk the list once and
 ///   publish the rung it picks; the event loop re-homes the beacon on it.
 ///   A walk that picks the same rung, or finds no rung, publishes nothing,
 ///   and the beacon goes on following on its rung. On a later rung, move the relay of the beacon
@@ -1076,7 +1075,7 @@ fn next_relay_backoff(current: Duration) -> Duration {
 ///   and the monitor goes on following. The rendezvous address names every rung, and the
 ///   connection to the old relay stays until the home moves, so a joiner reaches the beacon all
 ///   the time.
-/// - **Relay-less** (no rung): re-walk the ladder; a reachable rung ⇒
+/// - **Relay-less** (no rung): re-walk the list; a reachable rung ⇒
 ///   publish it; an empty round ⇒ back off ([`next_relay_backoff`]) and
 ///   loop.
 ///
@@ -1087,7 +1086,7 @@ fn next_relay_backoff(current: Duration) -> Duration {
 #[must_use]
 pub(crate) fn spawn_relay_monitor(
     endpoint: Endpoint,
-    ladder: Vec<RelayUrl>,
+    list: Vec<RelayUrl>,
     rung_tx: mpsc::UnboundedSender<RungDecision>,
     home: Option<RelayUrl>,
     generation: Generation,
@@ -1098,7 +1097,7 @@ pub(crate) fn spawn_relay_monitor(
             Some(home) => {
                 follow_rung(
                     &endpoint,
-                    &ladder,
+                    &list,
                     home,
                     HomingTimes::live(),
                     mover,
@@ -1107,18 +1106,18 @@ pub(crate) fn spawn_relay_monitor(
                 .await;
             }
             None => {
-                monitor_relay_less(&ladder, &rung_tx, generation, RELAY_RUNG_PROBE, &stop).await;
+                monitor_relay_less(&list, &rung_tx, generation, RELAY_RUNG_PROBE, &stop).await;
             }
         }
     })
 }
 
-/// Relay-less: keep re-walking the ladder to rediscover a rung, backing off
-/// after each fruitless round so an all-down ladder isn't hammered. Never
+/// Relay-less: keep re-walking the list to rediscover a rung, backing off
+/// after each fruitless round so an all-down list isn't hammered. Never
 /// stops. Split out of [`spawn_relay_monitor`] so the loop body is not
 /// nested in its spawned future.
 async fn monitor_relay_less(
-    ladder: &[RelayUrl],
+    list: &[RelayUrl],
     rung_tx: &mpsc::UnboundedSender<RungDecision>,
     generation: Generation,
     probe: Duration,
@@ -1126,7 +1125,7 @@ async fn monitor_relay_less(
 ) {
     let mut backoff = RELAY_REPROBE_BACKOFF_MIN;
     loop {
-        let selected = select_bootstrap_rung(ladder, probe, Some(stop)).await;
+        let selected = select_bootstrap_rung(list, probe, Some(stop)).await;
         if is_stopped(stop) {
             return;
         }
@@ -1157,8 +1156,8 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::{
-        RELAY_LIVENESS_FAILS_TO_EVICT, RENDEZVOUS_RELAY_LADDER_URLS, RelayChoice, RelayUrl,
-        RungChange, RungDecision, RungRefresh, next_relay_backoff, plan_rung_refresh, relay_ladder,
+        DEFAULT_RELAY_LIST_URLS, RELAY_LIVENESS_FAILS_TO_EVICT, RelayChoice, RelayUrl, RungChange,
+        RungDecision, RungRefresh, next_relay_backoff, plan_rung_refresh, relay_list,
         select_bootstrap_rung, select_first_reachable, should_evict_rung,
     };
     use crate::lookup::{TransportOpts, build_peer_endpoint, build_peer_webrtc};
@@ -1184,12 +1183,12 @@ mod tests {
     use std::time::Duration as std_Duration;
     use std::{cell, future};
     use tokio::time;
-    /// The default ladder names only relays of the project.
+    /// The default list names only relays of the project.
     #[test]
-    fn the_default_ladder_has_only_our_own_relays() {
+    fn the_default_list_has_only_our_own_relays() {
         let _guard = ::habilis_network_test_tracing::init();
-        for url in RENDEZVOUS_RELAY_LADDER_URLS.iter() {
-            let host = url.host_str().expect("a ladder relay URL has a host");
+        for url in DEFAULT_RELAY_LIST_URLS.iter() {
+            let host = url.host_str().expect("a list relay URL has a host");
             assert!(
                 host.ends_with(".agent-habilis.com"),
                 "{host} is not a relay of the project"
@@ -1198,16 +1197,16 @@ mod tests {
     }
 
     /// Every member homes on the first reachable rung, so rung 0 carries the
-    /// bootstrap load of every mesh on the default ladder. It is a direct rung,
+    /// bootstrap load of every mesh on the default list. It is a direct rung,
     /// so a member homed on it learns its public address.
     #[test]
     fn rung_zero_is_a_direct_rung_with_qad() {
         let _guard = ::habilis_network_test_tracing::init();
-        let rung_zero = &RENDEZVOUS_RELAY_LADDER_URLS[0];
+        let rung_zero = &DEFAULT_RELAY_LIST_URLS[0];
         assert_eq!(
             rung_zero.as_str(),
             "https://nyc-relay1.agent-habilis.com/",
-            "rung 0 of the default ladder"
+            "rung 0 of the default list"
         );
         assert_eq!(
             qad_port(rung_zero),
@@ -1221,17 +1220,17 @@ mod tests {
         super::rung_config(url).quic.map(|quic| quic.port)
     }
 
-    /// **The default ladder, in order, with the QUIC address discovery of each rung.**
+    /// **The default list, in order, with the QUIC address discovery of each rung.**
     ///
     /// A direct rung answers QUIC address discovery. A tunnel rung carries no UDP, so an endpoint
     /// that asks it for the discovery waits 3 s for its first net report and has no home relay
     /// until then.
     #[test]
-    fn the_default_ladder_is_typed_rung_by_rung() {
+    fn the_default_list_is_typed_rung_by_rung() {
         let _guard = ::habilis_network_test_tracing::init();
         let direct = Some(DEFAULT_RELAY_QUIC_PORT);
         let expected = [("https://nyc-relay1.agent-habilis.com/", direct)];
-        let actual: Vec<(&str, Option<u16>)> = RENDEZVOUS_RELAY_LADDER_URLS
+        let actual: Vec<(&str, Option<u16>)> = DEFAULT_RELAY_LIST_URLS
             .iter()
             .map(|url| (url.as_str(), qad_port(url)))
             .collect();
@@ -1241,7 +1240,7 @@ mod tests {
         );
     }
 
-    /// The QUIC address discovery port of a beacon homed on `raw`: its one-rung custom ladder.
+    /// The QUIC address discovery port of a beacon homed on `raw`: its one-rung custom list.
     fn beacon_qad(raw: &str) -> Option<u16> {
         let rung: RelayUrl = raw.parse().expect("a literal https URL parses");
         let relay_map = super::one_rung_mode(Some(&rung)).relay_map();
@@ -1251,7 +1250,7 @@ mod tests {
 
     /// **A beacon on a default rung asks for the QUIC address discovery of that rung.**
     ///
-    /// The beacon homes on its rung through a one-rung custom ladder
+    /// The beacon homes on its rung through a one-rung custom list
     /// (`beacon::beacon_lookups`), so the setting follows the URL of the rung, not the choice that
     /// names it.
     #[test]
@@ -1264,9 +1263,9 @@ mod tests {
         );
     }
 
-    /// **A custom rung that the default ladder does not name keeps the rule of its scheme.**
+    /// **A custom rung that the default list does not name keeps the rule of its scheme.**
     ///
-    /// A custom ladder is URLs only, on the wire and in the API. An https rung asks for QUIC
+    /// A custom list is URLs only, on the wire and in the API. An https rung asks for QUIC
     /// address discovery on the default port. An http rung has no TLS, and QUIC needs TLS, so it
     /// asks for none.
     #[test]
@@ -1290,20 +1289,20 @@ mod tests {
         );
     }
 
-    /// **A new default ladder changes no mesh id.**
+    /// **A new default list changes no mesh id.**
     ///
     /// The default choice puts one flag byte in the mesh config and no relay URL. An old build and
-    /// a new build with a different default ladder derive the same mesh id and the same topic. A
-    /// custom ladder is the case that puts URLs on the wire.
+    /// a new build with a different default list derive the same mesh id and the same topic. A
+    /// custom list is the case that puts URLs on the wire.
     #[test]
-    fn the_default_ladder_is_not_on_the_wire() {
+    fn the_default_list_is_not_on_the_wire() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut pinned = Vec::new();
         LookupOpts::new(RelayChoice::Pinned).encode_into(&mut pinned);
         assert_eq!(
             pinned,
             [0b0100],
-            "the default choice is one flag byte: relay on, no custom ladder"
+            "the default choice is one flag byte: relay on, no custom list"
         );
         let url: RelayUrl = "https://a.example/"
             .parse()
@@ -1312,43 +1311,40 @@ mod tests {
         LookupOpts::new(RelayChoice::Custom(vec![url])).encode_into(&mut custom);
         assert!(
             custom.len() > pinned.len(),
-            "a custom ladder puts its URLs on the wire"
+            "a custom list puts its URLs on the wire"
         );
     }
 
     /// Safari refuses the TLS certificate of a host written with a trailing
     /// dot, so a browser member could reach no dotted rung at all.
     #[test]
-    fn no_ladder_rung_has_a_trailing_dot() {
+    fn no_list_rung_has_a_trailing_dot() {
         let _guard = ::habilis_network_test_tracing::init();
-        let hosts = RENDEZVOUS_RELAY_LADDER_URLS
+        let hosts = DEFAULT_RELAY_LIST_URLS
             .iter()
             .filter_map(|url| url.host_str());
         let dotted: Vec<&str> = hosts.filter(|host| host.ends_with('.')).collect();
-        assert!(dotted.is_empty(), "dotted ladder hosts: {dotted:?}");
+        assert!(dotted.is_empty(), "dotted list hosts: {dotted:?}");
     }
 
     #[test]
-    fn pinned_ladder_resolves_to_prod_set() {
+    fn pinned_list_resolves_to_prod_set() {
         let _guard = ::habilis_network_test_tracing::init();
-        let pinned: Vec<_> = relay_ladder(&RelayChoice::Pinned).collect();
+        let pinned: Vec<_> = relay_list(&RelayChoice::Pinned).collect();
         assert_eq!(
-            pinned, *RENDEZVOUS_RELAY_LADDER_URLS,
-            "Pinned ⇒ the full default ladder"
+            pinned, *DEFAULT_RELAY_LIST_URLS,
+            "Pinned ⇒ the full default list"
         );
         assert!(
-            relay_ladder(&RelayChoice::Disabled).next().is_none(),
-            "a disabled choice has an empty ladder"
+            relay_list(&RelayChoice::Disabled).next().is_none(),
+            "a disabled choice has an empty list"
         );
         let url: RelayUrl = "https://a.example./"
             .parse()
             .expect("a literal https URL parses");
         let custom = vec![url];
-        let ladder: Vec<_> = relay_ladder(&RelayChoice::Custom(custom.clone())).collect();
-        assert_eq!(
-            ladder, custom,
-            "a pinned ladder resolves to the given rungs"
-        );
+        let list: Vec<_> = relay_list(&RelayChoice::Custom(custom.clone())).collect();
+        assert_eq!(list, custom, "a pinned list resolves to the given rungs");
     }
 
     // --- the home rung of a peer endpoint -----------------------------
@@ -1356,50 +1352,47 @@ mod tests {
     // iroh picks its home relay by latency and stays on a full one, so the map of a peer endpoint
     // holds 1 rung and the engine picks it: the fastest rung that accepts a connection.
 
-    /// **A peer starts on rung 0 alone, and follows the whole ladder.**
+    /// **A peer starts on rung 0 alone, and follows the whole list.**
     ///
     /// iroh homes on the relay with the lowest latency, so a map with 2 rungs could home on rung
-    /// 1. The map holds rung 0 alone, and the ladder that the endpoint follows holds every rung.
+    /// 1. The map holds rung 0 alone, and the list that the endpoint follows holds every rung.
     #[test]
-    fn a_peer_starts_on_rung_0_alone_and_follows_the_whole_ladder() {
+    fn a_peer_starts_on_rung_0_alone_and_follows_the_whole_list() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = rungs(&["first", "second", "third"]);
-        let (mode, homing) = super::peer_relay_mode(&RelayChoice::Custom(ladder.clone()));
+        let list = rungs(&["first", "second", "third"]);
+        let (mode, homing) = super::peer_relay_mode(&RelayChoice::Custom(list.clone()));
         let held: Vec<RelayUrl> = mode.relay_map().urls();
-        assert_eq!(held, ladder[..1], "the relay map holds rung 0 alone");
-        let homing = homing.expect("a ladder of 3 rungs has a choice to make");
-        assert_eq!(
-            homing.ladder, ladder,
-            "the endpoint follows the whole ladder"
-        );
+        assert_eq!(held, list[..1], "the relay map holds rung 0 alone");
+        let homing = homing.expect("a list of 3 rungs has a choice to make");
+        assert_eq!(homing.list, list, "the endpoint follows the whole list");
     }
 
-    /// The default ladder has 1 rung, so a default peer has no other rung to follow.
+    /// The default list has 1 rung, so a default peer has no other rung to follow.
     #[test]
     fn a_default_peer_holds_the_one_default_rung() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mode, homing) = super::peer_relay_mode(&RelayChoice::Pinned);
         let held: Vec<RelayUrl> = mode.relay_map().urls();
-        assert_eq!(held, *RENDEZVOUS_RELAY_LADDER_URLS, "the default rung");
+        assert_eq!(held, *DEFAULT_RELAY_LIST_URLS, "the default rung");
         assert!(homing.is_none(), "1 rung leaves no choice to make");
     }
 
     #[test]
     fn the_rungs_below_a_home() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder = rungs(&["a", "b", "c"]);
+        let list = rungs(&["a", "b", "c"]);
         assert_eq!(
-            super::rungs_below(&ladder, &rung("c")),
-            &ladder[..2],
+            super::rungs_below(&list, &rung("c")),
+            &list[..2],
             "the rungs below rung 2 are rungs 0 and 1"
         );
         assert!(
-            super::rungs_below(&ladder, &rung("a")).is_empty(),
+            super::rungs_below(&list, &rung("a")).is_empty(),
             "rung 0 has no rung below it"
         );
         assert!(
-            super::rungs_below(&ladder, &rung("elsewhere")).is_empty(),
-            "a home that is not on the ladder has no rung below it"
+            super::rungs_below(&list, &rung("elsewhere")).is_empty(),
+            "a home that is not on the list has no rung below it"
         );
     }
 
@@ -1472,7 +1465,7 @@ mod tests {
 
     /// **A peer endpoint does not wait for the relay probes to bind.**
     ///
-    /// The choice of the rung runs after the bind. Before the bind, with every rung of the ladder
+    /// The choice of the rung runs after the bind. Before the bind, with every rung of the list
     /// out of reach, the bind would take the sum of the probes (up to 10 s each, one after the
     /// other), and the member would not be ready for that long.
     #[test]
@@ -1503,7 +1496,7 @@ mod tests {
     /// in the end: the mutation that ignores the status of the home relay passes this test too,
     /// about 20 s later (51 s against 31 s). So the test pins the behavior, not the signal.
     #[test]
-    #[ignore = "60 s: waits for the endpoint to judge the rung dead and walk the ladder"]
+    #[ignore = "60 s: waits for the endpoint to judge the rung dead and walk the list"]
     fn a_peer_endpoint_leaves_a_rung_that_refuses_the_relay_connection() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             ::habilis_network_test_tracing::allow_warn(
@@ -1605,7 +1598,7 @@ mod tests {
             times.interval = std_Duration::from_millis(500);
             times.probe = std_Duration::from_secs(8);
             let homing = super::Homing {
-                ladder: vec![first.clone(), second.clone()],
+                list: vec![first.clone(), second.clone()],
                 rung: second,
             };
             let before = walks_ended();
@@ -1631,7 +1624,7 @@ mod tests {
     /// back. A move on failure alone keeps the endpoint on rung 1 for good: rung 1 never fails.
     /// The endpoint probes the rungs below its own, and returns once rung 0 answered every round
     /// for the hold time, not before: about 6 s after rung 0 comes back, with a hold of 4 s. The
-    /// bound is 15 s, well before a later walk of the ladder could find rung 0 by another path.
+    /// bound is 15 s, well before a later walk of the list could find rung 0 by another path.
     #[test]
     fn a_peer_endpoint_returns_to_rung_0_after_the_hold() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -1654,7 +1647,7 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&front)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             let homing = super::Homing {
-                ladder: vec![front.clone(), second.clone()],
+                list: vec![front.clone(), second.clone()],
                 rung: front.clone(),
             };
             let hold = std_Duration::from_secs(4);
@@ -1695,7 +1688,7 @@ mod tests {
             );
             assert_eq!(
                 walks_after_back, 0,
-                "the follower walked the ladder after a return in place, while its home moved"
+                "the follower walked the list after a return in place, while its home moved"
             );
         });
     }
@@ -1754,12 +1747,12 @@ mod tests {
         let mut published: Option<RungDecision> = None;
         let (_stop, stopped) = watch::channel(());
         let hold = std_Duration::from_secs(3);
-        let ladder = [first.clone(), second.clone()];
+        let list = [first.clone(), second.clone()];
 
         let started = time::Instant::now();
         let following = super::follow_rung(
             &endpoint,
-            &ladder,
+            &list,
             second.clone(),
             return_times(hold),
             super::Mover::Publish(&rung_tx, super::Generation::next()),
@@ -1967,7 +1960,7 @@ mod tests {
                 mpsc::UnboundedReceiver<RungDecision>,
             ) = mpsc::unbounded_channel();
             let (_stop, stopped) = watch::channel(());
-            let ladder = [first.clone(), second.clone()];
+            let list = [first.clone(), second.clone()];
             let decided_at: cell::Cell<Option<time::Instant>> = cell::Cell::new(None);
 
             let applying = async {
@@ -1982,7 +1975,7 @@ mod tests {
                 first_refuses.store(false, Ordering::SeqCst);
                 super::follow_rung(
                     &beacon,
-                    &ladder,
+                    &list,
                     second.clone(),
                     return_times(std_Duration::from_secs(3)),
                     super::Mover::Publish(&rung_tx, generation),
@@ -2033,7 +2026,7 @@ mod tests {
     /// iroh measures a relay in an incremental net report by QUIC address discovery only. A rung
     /// without it, a tunnel rung or a plain `http://` rung, gets no latency there, so every second
     /// periodic report, every 20 to 26 s, has no preferred relay for one period. A liveness read
-    /// that takes that as a dead rung evicts a healthy rung and walks the ladder.
+    /// that takes that as a dead rung evicts a healthy rung and walks the list.
     ///
     /// A walk probes rung 0 first, at once, with an endpoint of its own, and that endpoint is a new
     /// client key of the relay. The endpoint under test is the only other client of rung 0, so a
@@ -2049,7 +2042,7 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&first)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             let homing = super::Homing {
-                ladder: vec![first.clone(), second],
+                list: vec![first.clone(), second],
                 rung: first.clone(),
             };
             let follower =
@@ -2063,7 +2056,7 @@ mod tests {
 
             assert_eq!(
                 clients, 1,
-                "the endpoint judged its healthy rung dead and walked the ladder: a probe endpoint of the walk joined rung 0"
+                "the endpoint judged its healthy rung dead and walked the list: a probe endpoint of the walk joined rung 0"
             );
         });
     }
@@ -2075,17 +2068,17 @@ mod tests {
             let (silent, _held) = spawn_silent_rung().await;
             let mut times = return_times(std_Duration::from_hours(1));
             times.return_every = std_Duration::ZERO;
-            let ladder = vec![silent.clone(), rung("later")];
+            let list = vec![silent.clone(), rung("later")];
             let now = time::Instant::now();
 
-            let mut on_rung_0 = super::RungFollower::new(&ladder, silent, times, true, now);
+            let mut on_rung_0 = super::RungFollower::new(&list, silent, times, true, now);
             assert_eq!(
                 on_rung_0.round_due(now),
                 None,
                 "rung 0 has no rung below it"
             );
 
-            let mut on_rung_1 = super::RungFollower::new(&ladder, rung("later"), times, true, now);
+            let mut on_rung_1 = super::RungFollower::new(&list, rung("later"), times, true, now);
             let below = on_rung_1
                 .round_due(now)
                 .expect("a due round of a later home starts");
@@ -2232,14 +2225,14 @@ mod tests {
                 mpsc::UnboundedReceiver<RungDecision>,
             ) = mpsc::unbounded_channel();
             let (_stop, stopped) = watch::channel(());
-            let ladder = [first.clone(), second.clone()];
+            let list = [first.clone(), second.clone()];
 
             drop(first_server);
             let published = time::timeout(
                 std_Duration::from_secs(60),
                 super::follow_rung(
                     &endpoint,
-                    &ladder,
+                    &list,
                     first,
                     return_times(std_Duration::from_hours(1)),
                     super::Mover::Publish(&rung_tx, super::Generation::next()),
@@ -2292,7 +2285,7 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&front)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             let homing = super::Homing {
-                ladder: vec![silent, front.clone(), third.clone()],
+                list: vec![silent, front.clone(), third.clone()],
                 rung: front.clone(),
             };
             let times = super::HomingTimes {
@@ -2357,7 +2350,7 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&first)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             let homing = super::Homing {
-                ladder: vec![first.clone(), second],
+                list: vec![first.clone(), second],
                 rung: first,
             };
             let before = walks_ended();
@@ -2398,7 +2391,7 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&first)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             let homing = super::Homing {
-                ladder: vec![first.clone(), second.clone()],
+                list: vec![first.clone(), second.clone()],
                 rung: first.clone(),
             };
             let before = walks_ended();
@@ -2463,14 +2456,14 @@ mod tests {
                 mpsc::UnboundedReceiver<RungDecision>,
             ) = mpsc::unbounded_channel();
             let (_stop, stopped) = watch::channel(());
-            let ladder = [first.clone(), second.clone()];
+            let list = [first.clone(), second.clone()];
 
             let before = walks_ended();
             first_refuses.store(true, Ordering::SeqCst);
             second_refuses.store(true, Ordering::SeqCst);
             let following = super::follow_rung(
                 &endpoint,
-                &ladder,
+                &list,
                 first.clone(),
                 return_times(std_Duration::from_hours(1)),
                 super::Mover::Publish(&rung_tx, super::Generation::next()),
@@ -2579,7 +2572,7 @@ mod tests {
 
     /// **The rung walk stops when its endpoint closes.**
     ///
-    /// The rung of the endpoint never connects, so the follower walks the ladder, and every other
+    /// The rung of the endpoint never connects, so the follower walks the list, and every other
     /// rung accepts the connection and never answers: each probe waits out its time. A fetch that
     /// closes its endpoint during the walk must not leave the task to bind and probe the rungs that
     /// remain. The task ends soon after the close, and the probe in flight closes its own endpoint
@@ -2595,21 +2588,18 @@ mod tests {
                 "iroh::socket::transports::relay::actor",
                 "Failed to connect to relay server",
             );
-            let mut ladder = vec![refused_rung()];
+            let mut list = vec![refused_rung()];
             let mut silent = Vec::new();
             for _ in 0..3 {
                 let (rung, listener) = spawn_silent_rung().await;
-                ladder.push(rung);
+                list.push(rung);
                 silent.push(listener);
             }
-            let first = ladder[0].clone();
+            let first = list[0].clone();
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
                 .relay_mode(super::one_rung_mode(Some(&first)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
-            let homing = super::Homing {
-                ladder,
-                rung: first,
-            };
+            let homing = super::Homing { list, rung: first };
             let probe = std_Duration::from_secs(3);
             let times = super::HomingTimes {
                 probe,
@@ -2663,15 +2653,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let first = rung("first.example");
         let second = rung("second.example");
-        let ladder = vec![first.clone(), second.clone()];
+        let list = vec![first.clone(), second.clone()];
 
         assert_eq!(
-            super::rungs_to_walk(&ladder, &first, false),
-            ladder,
-            "the walk of a rung that connected probes the whole ladder"
+            super::rungs_to_walk(&list, &first, false),
+            list,
+            "the walk of a rung that connected probes the whole list"
         );
         assert_eq!(
-            super::rungs_to_walk(&ladder, &first, true),
+            super::rungs_to_walk(&list, &first, true),
             vec![second],
             "the first walk of a rung that never connected leaves it out"
         );
@@ -2788,9 +2778,9 @@ mod tests {
             .expect("a literal http URL parses")
     }
 
-    fn lookups_on(ladder: Vec<RelayUrl>) -> LookupOpts {
+    fn lookups_on(list: Vec<RelayUrl>) -> LookupOpts {
         let mut lookups = LookupOpts::loopback();
-        lookups.relay_lookup = RelayChoice::Custom(ladder);
+        lookups.relay_lookup = RelayChoice::Custom(list);
         lookups
     }
 
@@ -2799,7 +2789,7 @@ mod tests {
     /// Rung 0 is a direct rung: it answers QUIC address discovery, so the net report has a public
     /// address and `udp_v4`. This test needs the internet.
     #[test]
-    #[ignore = "needs the internet, and the direct relay of rung 0 deployed: it builds a peer endpoint on the default ladder"]
+    #[ignore = "needs the internet, and the direct relay of rung 0 deployed: it builds a peer endpoint on the default list"]
     fn a_default_peer_endpoint_homes_on_rung_0_and_has_a_public_address() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let endpoint = build_peer_endpoint(&LookupOpts::new(RelayChoice::Pinned))
@@ -2817,7 +2807,7 @@ mod tests {
 
             assert_eq!(
                 home,
-                vec![RENDEZVOUS_RELAY_LADDER_URLS[0].clone()],
+                vec![DEFAULT_RELAY_LIST_URLS[0].clone()],
                 "the home relay is not rung 0"
             );
             assert!(udp_v4, "the net report has no udp_v4");
@@ -2874,7 +2864,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "60 s: waits for the relay monitor to judge the rung dead and walk the ladder"]
+    #[ignore = "60 s: waits for the relay monitor to judge the rung dead and walk the list"]
     fn a_peer_endpoint_moves_to_the_next_rung_when_its_rung_dies() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // Killing the home rung is the point of the test, so its probes and sockets fail.
@@ -2937,7 +2927,7 @@ mod tests {
     /// **A healthy rung 0 leaves the later rungs unprobed.**
     ///
     /// The walk starts rung 1 a stagger after rung 0, and a healthy rung 0 answers before that.
-    /// A walk that starts every rung at once sends a probe to every relay of the ladder, the n0
+    /// A walk that starts every rung at once sends a probe to every relay of the list, the n0
     /// relays too, each time a member walks.
     #[test]
     fn a_healthy_rung_0_leaves_the_later_rungs_unprobed() {
@@ -2975,15 +2965,15 @@ mod tests {
                 "iroh::socket::transports::relay::actor",
                 "Failed to connect to relay server",
             );
-            let mut ladder = Vec::new();
+            let mut list = Vec::new();
             let mut silent = Vec::new();
             for _ in 0..3 {
                 let (rung, listener) = spawn_silent_rung().await;
-                ladder.push(rung);
+                list.push(rung);
                 silent.push(listener);
             }
             let (live, _live_server) = test_relay::spawn_plain().await.expect("a local relay");
-            ladder.push(live.clone());
+            list.push(live.clone());
             let window = std_Duration::from_secs(2);
 
             let probe = |rung: RelayUrl, probes_stopped| async move {
@@ -2992,7 +2982,7 @@ mod tests {
 
             let started = time::Instant::now();
             let stagger = std_Duration::from_millis(200);
-            let selected = select_first_reachable(&ladder, None, stagger, probe).await;
+            let selected = select_first_reachable(&list, None, stagger, probe).await;
             let took = started.elapsed();
 
             assert_eq!(selected, Some(live), "the walk picks the live rung");
@@ -3004,9 +2994,9 @@ mod tests {
     }
 
     #[test]
-    fn select_bootstrap_rung_empty_ladder_is_none() {
+    fn select_bootstrap_rung_empty_list_is_none() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // Relay disabled / private ⇒ empty ladder ⇒ no probing, `None`
+            // Relay disabled / private ⇒ empty list ⇒ no probing, `None`
             // (joiners fall back to mDNS/DHT). The ordering/fall-through
             // logic is unit-tested via `select_first_reachable` below; the
             // down-detection primitive by `unreachable_rung_*` below.
@@ -3014,7 +3004,7 @@ mod tests {
                 select_bootstrap_rung(&[], std_Duration::from_secs(1), None)
                     .await
                     .is_none(),
-                "an empty ladder selects no bootstrap rung"
+                "an empty list selects no bootstrap rung"
             );
         });
     }
@@ -3114,7 +3104,7 @@ mod tests {
         assert_eq!(next_relay_backoff(max), max, "stays capped at MAX");
     }
 
-    // --- ladder walk (`select_first_reachable`) ---------------------
+    // --- list walk (`select_first_reachable`) ---------------------
     //
     // Network-free coverage of the walk: a fake probe answers after a delay,
     // up or down, and ends early when the walk stops it. We assert which rung
@@ -3153,7 +3143,7 @@ mod tests {
     /// The stagger of the fake walks: a rung that answers in 10 ms answers before the next starts.
     const FAKE_STAGGER: std_Duration = std_Duration::from_millis(100);
 
-    /// Run the ladder walk over fake rungs, with `stop` as the stop of the caller. The time is
+    /// Run the list walk over fake rungs, with `stop` as the stop of the caller. The time is
     /// paused, so the order of the probes depends on the delays of the fakes alone: a late poll of
     /// the walk on a loaded machine does not start a probe before a fast rung answers.
     async fn walk_with(
@@ -3163,10 +3153,10 @@ mod tests {
     ) -> Walk {
         time::pause();
         let hosts: Vec<&str> = fakes.iter().map(|fake| fake.host).collect();
-        let ladder = rungs(&hosts);
+        let list = rungs(&hosts);
         let started = cell::RefCell::new(Vec::new());
         let stopped = cell::RefCell::new(Vec::new());
-        let selected = select_first_reachable(&ladder, stop, stagger, |rung, probes_stopped| {
+        let selected = select_first_reachable(&list, stop, stagger, |rung, probes_stopped| {
             let host = short_host(&rung);
             let fake = fakes
                 .iter()
@@ -3205,7 +3195,7 @@ mod tests {
     }
 
     #[test]
-    fn ladder_picks_first_when_all_reachable() {
+    fn list_picks_first_when_all_reachable() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let walked = walk(&[
                 fake("a", std_Duration::from_millis(400), true),
@@ -3227,7 +3217,7 @@ mod tests {
     }
 
     #[test]
-    fn ladder_falls_through_to_next_reachable() {
+    fn list_falls_through_to_next_reachable() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // rung 0 down → rung 1 wins once rung 0 said no; the slow rung 2 is stopped.
             let walked = walk(&[
@@ -3239,7 +3229,7 @@ mod tests {
             assert_eq!(
                 walked.selected.as_deref(),
                 Some("b"),
-                "the ladder falls through to the next reachable rung"
+                "the list falls through to the next reachable rung"
             );
             assert_eq!(
                 walked.stopped,
@@ -3250,7 +3240,7 @@ mod tests {
     }
 
     #[test]
-    fn ladder_skips_multiple_dead_prefix_rungs() {
+    fn list_skips_multiple_dead_prefix_rungs() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let walked = walk(&[
                 fake("a", std_Duration::from_millis(30), false),
@@ -3261,7 +3251,7 @@ mod tests {
             assert_eq!(
                 walked.selected.as_deref(),
                 Some("c"),
-                "the ladder skips multiple dead prefix rungs"
+                "the list skips multiple dead prefix rungs"
             );
             assert_eq!(
                 walked.started,
@@ -3272,7 +3262,7 @@ mod tests {
     }
 
     #[test]
-    fn ladder_prefers_first_rung_when_it_recovers() {
+    fn list_prefers_first_rung_when_it_recovers() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // "reset and start from the first": the walk always re-picks the
             // earliest reachable rung, so a recovered rung 0 wins over a
@@ -3297,7 +3287,7 @@ mod tests {
     }
 
     #[test]
-    fn ladder_all_down_is_none() {
+    fn list_all_down_is_none() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let walked = walk(&[
                 fake("a", std_Duration::from_millis(10), false),
@@ -3309,20 +3299,16 @@ mod tests {
                 walked.selected.is_none(),
                 "every rung down ⇒ None (use mDNS/DHT)"
             );
-            assert_eq!(
-                walked.started,
-                vec!["a", "b", "c"],
-                "probes the whole ladder"
-            );
+            assert_eq!(walked.started, vec!["a", "b", "c"], "probes the whole list");
         });
     }
 
     #[test]
-    fn ladder_empty_is_none_without_probing() {
+    fn list_empty_is_none_without_probing() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let walked = walk(&[]).await;
-            assert!(walked.selected.is_none(), "an empty ladder selects nothing");
-            assert!(walked.started.is_empty(), "an empty ladder probes nothing");
+            assert!(walked.selected.is_none(), "an empty list selects nothing");
+            assert!(walked.started.is_empty(), "an empty list probes nothing");
         });
     }
 
@@ -3400,7 +3386,7 @@ mod tests {
     /// script is shorter.
     type Script = (&'static str, &'static [(u64, bool)]);
 
-    /// Run the ladder walk over scripted rungs on paused time. Returns the selected rung and the
+    /// Run the list walk over scripted rungs on paused time. Returns the selected rung and the
     /// rungs of the probes, in the order that they started.
     async fn walk_scripted(
         script: &[Script],
@@ -3408,9 +3394,9 @@ mod tests {
     ) -> (Option<String>, Vec<String>) {
         time::pause();
         let hosts: Vec<&str> = script.iter().map(|(host, _)| *host).collect();
-        let ladder = rungs(&hosts);
+        let list = rungs(&hosts);
         let started = cell::RefCell::new(Vec::new());
-        let selected = select_first_reachable(&ladder, None, stagger, |rung, probes_stopped| {
+        let selected = select_first_reachable(&list, None, stagger, |rung, probes_stopped| {
             let host = short_host(&rung);
             let (_, answers) = script
                 .iter()

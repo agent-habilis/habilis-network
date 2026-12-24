@@ -117,7 +117,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         }
     } else {
         // `Minimal` (not `presets::N0`): N0-DNS is intentionally not
-        // wired (the relay ladder is the fast path; DHT is the
+        // wired (the relay list is the fast path; DHT is the
         // operator-free eternal backstop). `Minimal` still sets the
         // rustls crypto provider. The mDNS / DHT address-lookups are
         // wired **after** bind (below) — in iroh 1.0 they live in

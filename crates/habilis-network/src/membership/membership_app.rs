@@ -73,7 +73,7 @@ pub const DEPARTURE_GRACE: Duration = Duration::from_millis(750);
 /// What a signed `App` frame costs beyond its body: ids, the pubkey, the
 /// signature, the mesh id and the JSON keys. Checked by
 /// `the_envelope_fits_its_reserve` against a 32-scalar author, an addressee key
-/// and a mesh id carrying a custom relay ladder.
+/// and a mesh id carrying a custom relay list.
 const ENVELOPE_RESERVE: usize = 1024;
 
 /// The escaped-body budget one frame leaves after [`ENVELOPE_RESERVE`].
@@ -1843,7 +1843,7 @@ mod tests {
     #[cfg(feature = "host")]
     #[cfg(feature = "host")]
     use crate::gossip::app::{InboundApp, NodeApp};
-    use crate::protocol::{AuthorKey, Identity, Lookup, MeshConfig, MeshId, Message, RelayLadder};
+    use crate::protocol::{AuthorKey, Identity, Lookup, MeshConfig, MeshId, Message, RelayList};
     use crate::runtime;
     #[cfg(feature = "host")]
     use crate::testing::LaneNode;
@@ -1861,18 +1861,15 @@ mod tests {
     }
 
     /// A mesh id well past the common case: every lookup and a four-rung
-    /// custom relay ladder.
+    /// custom relay list.
     fn long_mesh() -> MeshId {
         let urls: Vec<String> = (0..4)
             .map(|rung| format!("https://relay-{rung}.a-rather-long-relay-domain.example/"))
             .collect();
-        let ladder: RelayLadder = urls.join(",").parse().expect("ladder");
-        let config = MeshConfig::resolve(
-            &[Lookup::Mdns, Lookup::Dht, Lookup::Relay],
-            Some(ladder),
-            &[],
-        )
-        .expect("config");
+        let list: RelayList = urls.join(",").parse().expect("list");
+        let config =
+            MeshConfig::resolve(&[Lookup::Mdns, Lookup::Dht, Lookup::Relay], Some(list), &[])
+                .expect("config");
         let mesh = runtime::derive_topic_mesh_config("standup", config).expect("mesh");
         MeshId::try_new(&mesh.to_string()).expect("id")
     }

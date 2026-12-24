@@ -1,5 +1,5 @@
 //! The mesh-wide config carried in the mesh id — the lookup allowlist
-//! (`mdns`/`dht`/`relay`) and the relay ladder it may carry — plus its byte
+//! (`mdns`/`dht`/`relay`) and the relay list it may carry — plus its byte
 //! codec and the `--advertise` directory selection. A mesh's network reach is
 //! fully described by its lookups: no lookups means loopback-only; any lookup
 //! means reachable across machines. The transport policy the id also carries
@@ -19,11 +19,11 @@ use habilis_network_util::tuning;
 use std::{error, str};
 /// The connectivity relay. `Disabled` ⇒ no relay at all
 /// (`RelayMode::Disabled`); `Pinned` ⇒ the lookup-layer pinned default
-/// *ladder* (the relays of the project); `Custom` ⇒ an operator-supplied **ordered
-/// ladder** (`--relay a,b,c`). Relay is an allowlist member like
+/// *list* (the relays of the project); `Custom` ⇒ an operator-supplied **ordered
+/// list** (`--relay a,b,c`). Relay is an allowlist member like
 /// mdns/dht, not an always-on URL — the lookup layer turns
-/// `Pinned`/`Custom` into an ordered relay ladder, and the beacon homes
-/// on the first reachable rung (see `lookup::relay_ladder` /
+/// `Pinned`/`Custom` into an ordered relay list, and the beacon homes
+/// on the first reachable rung (see `lookup::relay_list` /
 /// `lookup::select_bootstrap_rung`).
 ///
 /// # Examples
@@ -75,9 +75,9 @@ pub struct LookupOpts {
     pub relay_lookup: RelayChoice,
 }
 
-/// Wire ceiling on a custom relay ladder, so a forged id can't blow up
-/// allocation. Far above any real ladder.
-pub(super) const MAX_RELAY_LADDER: usize = 16;
+/// Wire ceiling on a custom relay list, so a forged id can't blow up
+/// allocation. Far above any real list.
+pub(super) const MAX_RELAY_LIST: usize = 16;
 /// Wire ceiling on a single relay URL's byte length.
 pub(super) const MAX_RELAY_URL_BYTES: usize = 512;
 
@@ -133,7 +133,7 @@ impl LookupOpts {
     }
 
     /// The all-on default for a mesh reachable across machines: both
-    /// address-lookups plus the pinned default relay ladder.
+    /// address-lookups plus the pinned default relay list.
     #[must_use]
     pub fn public_preset() -> Self {
         LookupOpts {
@@ -161,27 +161,27 @@ impl LookupOpts {
     }
 
     /// The wire ceilings [`encode_into`](Self::encode_into) relies on. A
-    /// caller-supplied ladder (`--relay-url`, `relayUrls`, the `relay_urls` C
+    /// caller-supplied list (`--relay-url`, `relayUrls`, the `relay_urls` C
     /// field) reaches the encoder unbounded otherwise: past
-    /// `MAX_RELAY_LADDER` it mints an id [`decode_from`](Self::decode_from)
+    /// `MAX_RELAY_LIST` it mints an id [`decode_from`](Self::decode_from)
     /// rejects, and past 255 the count no longer fits its `u8`.
     ///
     /// # Errors
     /// # Errors
-    /// A [`ConfigError::Invalid`] when the custom ladder has more than
-    /// `MAX_RELAY_LADDER` rungs, or one of its URLs is longer than
+    /// A [`ConfigError::Invalid`] when the custom list has more than
+    /// `MAX_RELAY_LIST` rungs, or one of its URLs is longer than
     /// `MAX_RELAY_URL_BYTES`.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let RelayChoice::Custom(ladder) = &self.relay_lookup else {
+        let RelayChoice::Custom(list) = &self.relay_lookup else {
             return Ok(());
         };
-        if ladder.len() > MAX_RELAY_LADDER {
+        if list.len() > MAX_RELAY_LIST {
             return Err(ConfigError::Invalid(format!(
-                "relay ladder too long: {} rungs, the wire ceiling is {MAX_RELAY_LADDER}",
-                ladder.len()
+                "relay list too long: {} rungs, the wire ceiling is {MAX_RELAY_LIST}",
+                list.len()
             )));
         }
-        for url in ladder {
+        for url in list {
             let len = url.to_string().len();
             if len > MAX_RELAY_URL_BYTES {
                 return Err(ConfigError::Invalid(format!(
@@ -196,7 +196,7 @@ impl LookupOpts {
     /// `[flags u8][if custom: [count u8] ([len u16 LE] url)*]`.
     ///
     /// # Panics
-    /// If a relay ladder longer than `MAX_RELAY_LADDER`, or a relay URL longer
+    /// If a relay list longer than `MAX_RELAY_LIST`, or a relay URL longer
     /// than `MAX_RELAY_URL_BYTES`, reaches here — [`validate`](Self::validate)
     /// rejects both, and every mint runs it, so this is a broken invariant
     /// rather than bad input.
@@ -208,13 +208,11 @@ impl LookupOpts {
         };
         let flags = flags_byte(self.mdns, self.dht, relay);
         buffer.push(flags);
-        if let RelayChoice::Custom(ladder) = &self.relay_lookup {
-            // The ladder is created locally and bounded by the CLI / library API,
+        if let RelayChoice::Custom(list) = &self.relay_lookup {
+            // The list is created locally and bounded by the CLI / library API,
             // so this cast and the lengths below always fit.
-            buffer.push(
-                u8::try_from(ladder.len()).expect("relay ladder bounded by MAX_RELAY_LADDER"),
-            );
-            for url in ladder {
+            buffer.push(u8::try_from(list.len()).expect("relay list bounded by MAX_RELAY_LIST"));
+            for url in list {
                 let text = url.to_string();
                 let len =
                     u16::try_from(text.len()).expect("relay URL bounded by MAX_RELAY_URL_BYTES");
@@ -229,7 +227,7 @@ impl LookupOpts {
     /// # Errors
     /// A [`ConfigError::Truncated`] when the buffer ends before a field, or a
     /// [`ConfigError::Invalid`] for a flag set without its enabling bit, an empty
-    /// ladder, or one longer than `MAX_RELAY_LADDER`. A [`ConfigError::Source`] when a
+    /// list, or one longer than `MAX_RELAY_LIST`. A [`ConfigError::Source`] when a
     /// relay URL does not parse.
     pub fn decode_from(bytes: &[u8], position: &mut usize) -> Result<Self, ConfigError> {
         let flags = *bytes
@@ -244,20 +242,20 @@ impl LookupOpts {
             RelayBits::Custom => {
                 let count = *bytes
                     .get(*position)
-                    .ok_or(ConfigError::Truncated("truncated relay ladder count"))?
+                    .ok_or(ConfigError::Truncated("truncated relay list count"))?
                     as usize;
                 *position += 1;
                 if count == 0 {
                     return Err(ConfigError::Invalid(
-                        "custom relay ladder is empty".to_owned(),
+                        "custom relay list is empty".to_owned(),
                     ));
                 }
-                if count > MAX_RELAY_LADDER {
+                if count > MAX_RELAY_LIST {
                     return Err(ConfigError::Invalid(format!(
-                        "relay ladder too long: {count}"
+                        "relay list too long: {count}"
                     )));
                 }
-                RelayChoice::Custom(decode_relay_ladder(bytes, position, count)?)
+                RelayChoice::Custom(decode_relay_list(bytes, position, count)?)
             }
         };
         Ok(LookupOpts {
@@ -275,12 +273,12 @@ pub(super) enum RelayBits {
     Off,
     /// The pinned relay.
     Pinned,
-    /// A custom ladder follows the flags byte.
+    /// A custom list follows the flags byte.
     Custom,
 }
 
 /// The flags byte of the lookups: `mdns` is bit 0, `dht` bit 1, the relay bit 2, and the custom
-/// ladder bit 3, which comes with the relay bit.
+/// list bit 3, which comes with the relay bit.
 pub(super) fn flags_byte(mdns: bool, dht: bool, relay: RelayBits) -> u8 {
     let relay_bits = match relay {
         RelayBits::Off => 0,
@@ -290,7 +288,7 @@ pub(super) fn flags_byte(mdns: bool, dht: bool, relay: RelayBits) -> u8 {
     u8::from(mdns) | (u8::from(dht) << 1) | relay_bits
 }
 
-/// The lookups that a flags byte names. A bit that no lookup owns, and the custom ladder bit
+/// The lookups that a flags byte names. A bit that no lookup owns, and the custom list bit
 /// without the relay bit, are refused: such a byte would decode to a config that encodes to another
 /// byte, so one mesh would have two ids.
 pub(super) fn parse_flags(flags: u8) -> Result<(bool, bool, RelayBits), &'static str> {
@@ -307,12 +305,12 @@ pub(super) fn parse_flags(flags: u8) -> Result<(bool, bool, RelayBits), &'static
 }
 
 /// Decode `count` length-prefixed relay URLs from the cursor, advancing `pos`.
-fn decode_relay_ladder(
+fn decode_relay_list(
     bytes: &[u8],
     position: &mut usize,
     count: usize,
 ) -> Result<Vec<RelayUrl>, ConfigError> {
-    let mut ladder = Vec::with_capacity(count);
+    let mut list = Vec::with_capacity(count);
     for _ in 0..count {
         let len = read_u16(bytes, position)
             .map_err(ConfigError::with_step("truncated relay URL length"))?
@@ -331,9 +329,9 @@ fn decode_relay_ladder(
         let url: RelayUrl = text
             .parse()
             .map_err(ConfigError::with_step("invalid relay URL"))?;
-        ladder.push(url);
+        list.push(url);
     }
-    Ok(ladder)
+    Ok(list)
 }
 
 pub(super) fn read_u16(bytes: &[u8], position: &mut usize) -> Result<u16, ConfigError> {
@@ -376,7 +374,7 @@ pub(super) const TRANSPORT_RELAY: u8 = 0b1000;
 pub(super) const KNOWN_TRANSPORT_BITS: u8 =
     TRANSPORT_UDP | TRANSPORT_WEBRTC | TRANSPORT_MULTIHOP | TRANSPORT_RELAY;
 
-/// The lookup flags that a byte may carry: `mdns`, `dht`, the relay, and the custom ladder. A byte
+/// The lookup flags that a byte may carry: `mdns`, `dht`, the relay, and the custom list. A byte
 /// with another bit would decode to a config that encodes to a different byte, so one mesh would
 /// have two ids.
 const KNOWN_LOOKUP_FLAGS: u8 = 0b1111;
@@ -512,11 +510,11 @@ impl MeshConfig {
     }
 
     /// The config a create names, from its three independent choices: the
-    /// lookups, the relay ladder, and the transports. Password and invite
+    /// lookups, the relay list, and the transports. Password and invite
     /// stay unset; a caller that wants them fills those fields in.
     ///
     /// This is the one place that knows all three, so the rules that need two
-    /// of them live here and nowhere else: a ladder needs `relay` among the
+    /// of them live here and nowhere else: a list needs `relay` among the
     /// lookups (through [`LookupSet::choose`]), and so does letting the
     /// relay carry payload (through [`MeshConfig::validate`]).
     ///
@@ -528,7 +526,7 @@ impl MeshConfig {
     /// A [`ConfigError::Invalid`] also from [`TransportPolicy`]'s `TryFrom` list conversion.
     pub fn resolve(
         lookups: &[Lookup],
-        relay_urls: Option<RelayLadder>,
+        relay_urls: Option<RelayList>,
         transports: &[Transport],
     ) -> Result<Self, ConfigError> {
         let lookups = resolve_lookups(LookupSet::choose(lookups, relay_urls)?);
@@ -708,9 +706,9 @@ impl<T> OptFlag<T> {
     }
 }
 
-/// Relay intent in a [`LookupSet`]: absent / default / custom ladder.
+/// Relay intent in a [`LookupSet`]: absent / default / custom list.
 /// Resolved into a `RelayChoice` by `resolve_lookups`. [`OptFlag::Named`]
-/// carries the ordered [`RelayLadder`] (iroh-free), so this is part of the
+/// carries the ordered [`RelayList`] (iroh-free), so this is part of the
 /// public library API surface.
 ///
 /// # Examples
@@ -723,22 +721,22 @@ impl<T> OptFlag<T> {
 /// let flag: RelaySelection = RelaySelection::Unset;
 /// assert!(!flag.is_set());
 /// ```
-pub type RelaySelection = OptFlag<RelayLadder>;
+pub type RelaySelection = OptFlag<RelayList>;
 
-impl FromStr for OptFlag<RelayLadder> {
-    type Err = RelayLadderError;
+impl FromStr for OptFlag<RelayList> {
+    type Err = RelayListError;
 
     /// Parse a `--relay` optional-value flag. The bare form resolves via the
     /// `"default"` `default_missing_value` (the same token the MCP / library API
     /// surface uses) to [`RelaySelection::Default`]; any other value is a
-    /// custom ladder. `Unset` comes from the *absent* flag (`Option::None`),
+    /// custom list. `Unset` comes from the *absent* flag (`Option::None`),
     /// not from this parser.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if text == "default" {
             Ok(RelaySelection::Default)
         } else {
-            let ladder: Result<RelayLadder, _> = text.parse();
-            ladder.map(RelaySelection::Named)
+            let list: Result<RelayList, _> = text.parse();
+            list.map(RelaySelection::Named)
         }
     }
 }
@@ -924,7 +922,7 @@ impl fmt::Display for Lookup {
 
 /// The lookups a create selected, before they become the [`LookupOpts`] in
 /// the id. `mdns`/`dht` are address-lookups; `relay_lookup` is the
-/// rendezvous through a relay, bare or with a custom ladder.
+/// rendezvous through a relay, bare or with a custom list.
 ///
 /// # Examples
 ///
@@ -949,21 +947,18 @@ pub struct LookupSet {
 }
 
 impl LookupSet {
-    /// The set a `lookup` list names, with `relay_urls` as the ladder the
+    /// The set a `lookup` list names, with `relay_urls` as the list the
     /// relay lookup homes on (`None` ⇒ the pinned default).
     ///
     /// # Errors
     /// # Errors
     /// A [`ConfigError::Invalid`] when `relay_urls` is given but `lookups` does not
-    /// name [`Lookup::Relay`]: a ladder says *which* relay, and only a relay lookup uses one.
-    pub fn choose(
-        lookups: &[Lookup],
-        relay_urls: Option<RelayLadder>,
-    ) -> Result<Self, ConfigError> {
+    /// name [`Lookup::Relay`]: a list says *which* relay, and only a relay lookup uses one.
+    pub fn choose(lookups: &[Lookup], relay_urls: Option<RelayList>) -> Result<Self, ConfigError> {
         let relay = lookups.contains(&Lookup::Relay);
         if relay_urls.is_some() && !relay {
             return Err(ConfigError::Invalid(
-                "a relay ladder needs lookup `relay`".to_owned(),
+                "a relay list needs lookup `relay`".to_owned(),
             ));
         }
         let relay_lookup = if relay {
@@ -991,7 +986,7 @@ impl LookupSet {
 /// Resolve a selection into the effective [`LookupOpts`] baked into the mesh
 /// id. Naming **any** lookup uses *only* those named (so `mdns` alone is
 /// mDNS-only, relay/dht off); naming none is a loopback-only mesh. A bare
-/// relay ⇒ the pinned default ladder, a named one ⇒ that custom ladder.
+/// relay ⇒ the pinned default list, a named one ⇒ that custom list.
 ///
 /// # Examples
 ///
@@ -1011,7 +1006,7 @@ pub fn resolve_lookups(lookups: LookupSet) -> LookupOpts {
     let relay_lookup = match lookups.relay_lookup {
         RelaySelection::Unset => RelayChoice::Disabled,
         RelaySelection::Default => RelayChoice::Pinned,
-        RelaySelection::Named(ladder) => RelayChoice::Custom(ladder.as_urls().to_vec()),
+        RelaySelection::Named(list) => RelayChoice::Custom(list.as_urls().to_vec()),
     };
     LookupOpts {
         mdns: lookups.mdns,
@@ -1020,18 +1015,18 @@ pub fn resolve_lookups(lookups: LookupSet) -> LookupOpts {
     }
 }
 
-/// Parse a comma-separated, ordered relay **ladder** (`a,b,c`) — order
+/// Parse a comma-separated, ordered relay **list** (`a,b,c`) — order
 /// preserved (the beacon homes on the first reachable rung); an empty or
 /// whitespace-only entry is a hard error so a typo never silently
-/// shrinks the ladder. The single source of truth for `--relay` syntax,
-/// shared by the CLI value-parser and `RelayLadder` (the MCP / library API
+/// shrinks the list. The single source of truth for `--relay` syntax,
+/// shared by the CLI value-parser and `RelayList` (the MCP / library API
 /// string path); `String` error so clap can surface it directly.
-pub(crate) fn parse_relay_ladder(raw: &str) -> Result<Vec<RelayUrl>, String> {
+pub(crate) fn parse_relay_list(raw: &str) -> Result<Vec<RelayUrl>, String> {
     raw.split(',')
         .map(|entry| {
             let trimmed = entry.trim();
             if trimmed.is_empty() {
-                return Err(format!("empty entry in relay ladder {raw:?}"));
+                return Err(format!("empty entry in relay list {raw:?}"));
             }
             let url: RelayUrl = trimmed
                 .parse()
@@ -1041,62 +1036,62 @@ pub(crate) fn parse_relay_ladder(raw: &str) -> Result<Vec<RelayUrl>, String> {
         .collect()
 }
 
-/// An ordered, non-empty relay ladder (`a,b,c` in preference order),
+/// An ordered, non-empty relay list (`a,b,c` in preference order),
 /// validated at construction. Public + **iroh-free**: the wrapped
 /// `Vec<RelayUrl>` stays private, so embedders (`CreateConfig`) name a
-/// ladder without depending on the `iroh` type. Parsing reuses
-/// `parse_relay_ladder` — the same source of truth as the CLI value
-/// parser — and rejects empty entries, so a `RelayLadder` is never empty;
-/// "no custom ladder" is the `Option::None` case at the boundary.
+/// list without depending on the `iroh` type. Parsing reuses
+/// `parse_relay_list` — the same source of truth as the CLI value
+/// parser — and rejects empty entries, so a `RelayList` is never empty;
+/// "no custom list" is the `Option::None` case at the boundary.
 ///
 /// # Examples
 ///
-/// A relay ladder holds the relay URLs that it is given, in order.
+/// A relay list holds the relay URLs that it is given, in order.
 ///
 /// ```
-/// use habilis_network_protocol::meshes::RelayLadder;
+/// use habilis_network_protocol::meshes::RelayList;
 ///
-/// let ladder: RelayLadder = "https://relay.example.com".parse().expect("a relay ladder");
-/// assert_eq!(ladder.len(), 1);
+/// let list: RelayList = "https://relay.example.com".parse().expect("a relay list");
+/// assert_eq!(list.len(), 1);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RelayLadder(Vec<RelayUrl>);
+pub struct RelayList(Vec<RelayUrl>);
 
-/// A relay ladder that couldn't be parsed (empty entry / invalid URL).
+/// A relay list that couldn't be parsed (empty entry / invalid URL).
 ///
 /// # Examples
 ///
 /// Text that is not a relay URL returns an error that says why.
 ///
 /// ```
-/// use habilis_network_protocol::meshes::RelayLadder;
+/// use habilis_network_protocol::meshes::RelayList;
 ///
-/// let error = "not a relay".parse::<RelayLadder>().unwrap_err();
+/// let error = "not a relay".parse::<RelayList>().unwrap_err();
 /// assert!(!error.to_string().is_empty());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
-pub struct RelayLadderError(String);
+pub struct RelayListError(String);
 
-impl fmt::Display for RelayLadderError {
+impl fmt::Display for RelayListError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
-impl error::Error for RelayLadderError {}
+impl error::Error for RelayListError {}
 
-impl FromStr for RelayLadder {
-    type Err = RelayLadderError;
+impl FromStr for RelayList {
+    type Err = RelayListError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        parse_relay_ladder(input)
-            .map(RelayLadder)
-            .map_err(RelayLadderError)
+        parse_relay_list(input)
+            .map(RelayList)
+            .map_err(RelayListError)
     }
 }
 
-impl RelayLadder {
+impl RelayList {
     /// The ordered rungs, for internal consumers — keeps `RelayUrl` off
     /// the public surface.
     pub(crate) fn as_urls(&self) -> &[RelayUrl] {
@@ -1109,7 +1104,7 @@ impl RelayLadder {
         self.0.len()
     }
 
-    /// Always `false` — a `RelayLadder` is constructed non-empty. Present
+    /// Always `false` — a `RelayList` is constructed non-empty. Present
     /// for API completeness (and `clippy::len_without_is_empty`).
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -1117,7 +1112,7 @@ impl RelayLadder {
     }
 }
 
-impl fmt::Display for RelayLadder {
+impl fmt::Display for RelayList {
     /// The canonical `a,b,c` text form — round-trips through [`FromStr`].
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut separator = "";
@@ -1133,7 +1128,7 @@ impl fmt::Display for RelayLadder {
 #[cfg(test)]
 mod lookup_tests {
     use super::{
-        Lookup, LookupOpts, LookupSet, MeshConfig, RelayChoice, RelayLadder, RelaySelection,
+        Lookup, LookupOpts, LookupSet, MeshConfig, RelayChoice, RelayList, RelaySelection,
         Transport, TransportPolicy, resolve_lookups,
     };
     use std::collections::HashSet;
@@ -1147,50 +1142,50 @@ mod lookup_tests {
     }
 
     #[test]
-    fn relay_ladder_parses_ordered_rungs() {
+    fn relay_list_parses_ordered_rungs() {
         let _guard = ::habilis_network_test_tracing::init();
-        let one: RelayLadder = "https://a.example"
+        let one: RelayList = "https://a.example"
             .parse()
             .expect("the literal is a valid relay URL");
         assert_eq!(one.len(), 1, "a single rung parses to one rung");
-        assert!(!one.is_empty(), "a single rung is not an empty ladder");
+        assert!(!one.is_empty(), "a single rung is not an empty list");
 
-        let two: RelayLadder = "https://a.example,https://b.example"
+        let two: RelayList = "https://a.example,https://b.example"
             .parse()
             .expect("the literal is a list of valid relay URLs");
         assert_eq!(two.len(), 2, "two rungs parse to two rungs");
         // Display round-trips through FromStr (canonical `a,b` text form).
         let rendered = two.to_string();
-        let reparsed: RelayLadder = rendered
+        let reparsed: RelayList = rendered
             .parse()
-            .expect("the text was rendered from a valid relay ladder");
-        assert_eq!(reparsed, two, "the ladder re-parses to the same rungs");
-        assert_eq!(two.as_urls().len(), 2, "the ladder lists its two urls");
+            .expect("the text was rendered from a valid relay list");
+        assert_eq!(reparsed, two, "the list re-parses to the same rungs");
+        assert_eq!(two.as_urls().len(), 2, "the list lists its two urls");
     }
 
-    fn ladder_of(rungs: usize) -> LookupOpts {
+    fn list_of(rungs: usize) -> LookupOpts {
         let text: Vec<String> = (0..rungs)
             .map(|rung| format!("https://r{rung}.example"))
             .collect();
-        let ladder: RelayLadder = text.join(",").parse().expect("a list of valid relay URLs");
-        LookupOpts::new(RelayChoice::Custom(ladder.as_urls().to_vec()))
+        let list: RelayList = text.join(",").parse().expect("a list of valid relay URLs");
+        LookupOpts::new(RelayChoice::Custom(list.as_urls().to_vec()))
     }
 
-    /// The ladder of the wire ceiling (16 rungs) validates and round-trips, and one rung more is refused both when it
+    /// The list of the wire ceiling (16 rungs) validates and round-trips, and one rung more is refused both when it
     /// is built and when it is read.
     #[test]
-    fn a_ladder_at_the_wire_ceiling_is_accepted_and_one_more_is_refused() {
+    fn a_list_at_the_wire_ceiling_is_accepted_and_one_more_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
-        let full = ladder_of(16);
+        let full = list_of(16);
         full.validate().expect("16 rungs are at the ceiling");
         let mut bytes = Vec::new();
         full.encode_into(&mut bytes);
         let mut position = 0;
         let back = LookupOpts::decode_from(&bytes, &mut position).expect("16 rungs decode");
-        assert_eq!(back, full, "the ladder comes back");
+        assert_eq!(back, full, "the list comes back");
 
         assert!(
-            ladder_of(17).validate().is_err(),
+            list_of(17).validate().is_err(),
             "17 rungs are over the ceiling"
         );
         let mut over = bytes.clone();
@@ -1208,7 +1203,7 @@ mod lookup_tests {
         );
     }
 
-    /// The wire of a custom ladder of one rung, given the text of its url.
+    /// The wire of a custom list of one rung, given the text of its url.
     fn wire_of_one_rung(url: &str) -> Vec<u8> {
         let mut bytes = vec![0b1100, 1];
         bytes.extend_from_slice(&u16::try_from(url.len()).expect("a short url").to_le_bytes());
@@ -1229,10 +1224,10 @@ mod lookup_tests {
             LookupOpts::decode_from(&wire_of_one_rung(&at), &mut 0).is_ok(),
             "512 bytes are read"
         );
-        let at_rung: RelayLadder = at.parse().expect("a valid relay URL");
-        let over_rung: RelayLadder = over.parse().expect("a valid relay URL");
+        let at_rung: RelayList = at.parse().expect("a valid relay URL");
+        let over_rung: RelayList = over.parse().expect("a valid relay URL");
         let built =
-            |rung: &RelayLadder| LookupOpts::new(RelayChoice::Custom(rung.as_urls().to_vec()));
+            |rung: &RelayList| LookupOpts::new(RelayChoice::Custom(rung.as_urls().to_vec()));
         built(&at_rung).validate().expect("512 bytes are built");
         assert!(
             built(&over_rung).validate().is_err(),
@@ -1245,17 +1240,17 @@ mod lookup_tests {
     }
 
     #[test]
-    fn relay_ladder_rejects_empty_and_empty_entries() {
+    fn relay_list_rejects_empty_and_empty_entries() {
         let _guard = ::habilis_network_test_tracing::init();
-        let empty: Result<RelayLadder, _> = "".parse();
+        let empty: Result<RelayList, _> = "".parse();
         assert!(
             empty.is_err(),
-            "an empty ladder and an empty entry are refused"
+            "an empty list and an empty entry are refused"
         );
-        let doubled: Result<RelayLadder, _> = "https://a.example,,https://b.example".parse();
+        let doubled: Result<RelayList, _> = "https://a.example,,https://b.example".parse();
         assert!(
             doubled.is_err(),
-            "an empty entry must be rejected so a typo never shrinks the ladder"
+            "an empty entry must be rejected so a typo never shrinks the list"
         );
     }
 
@@ -1264,10 +1259,10 @@ mod lookup_tests {
         let _guard = ::habilis_network_test_tracing::init();
         // Naming any lookup uses only those. A relay alone yields a reachable
         // (non-loopback) mesh.
-        let ladder: RelayLadder = "https://a.example"
+        let list: RelayList = "https://a.example"
             .parse()
             .expect("the literal is a valid relay URL");
-        let options = resolve_lookups(lookups(false, false, RelaySelection::Named(ladder)));
+        let options = resolve_lookups(lookups(false, false, RelaySelection::Named(list)));
         assert!(
             !options.mdns && !options.dht,
             "naming relay alone leaves mdns and dht off"
@@ -1314,7 +1309,7 @@ mod lookup_tests {
     }
 
     #[test]
-    fn valued_relay_preserves_ladder_order() {
+    fn valued_relay_preserves_list_order() {
         let _guard = ::habilis_network_test_tracing::init();
         let rung0: iroh_base::RelayUrl = "https://a.example"
             .parse()
@@ -1322,14 +1317,14 @@ mod lookup_tests {
         let rung1: iroh_base::RelayUrl = "https://b.example"
             .parse()
             .expect("the literal is a valid relay URL");
-        let ladder: RelayLadder = "https://a.example,https://b.example"
+        let list: RelayList = "https://a.example,https://b.example"
             .parse()
             .expect("the literal is a list of valid relay URLs");
-        let options = resolve_lookups(lookups(false, false, RelaySelection::Named(ladder)));
+        let options = resolve_lookups(lookups(false, false, RelaySelection::Named(list)));
         assert_eq!(
             options.relay_lookup,
             RelayChoice::Custom(vec![rung0, rung1]),
-            "a valued relay keeps the order of its ladder"
+            "a valued relay keeps the order of its list"
         );
     }
 
@@ -1355,7 +1350,7 @@ mod lookup_tests {
     }
 
     #[test]
-    fn config_round_trips_custom_relay_ladder() {
+    fn config_round_trips_custom_relay_list() {
         let _guard = ::habilis_network_test_tracing::init();
         let config: MeshConfig = MeshConfig {
             lookups: LookupOpts {
@@ -1376,10 +1371,7 @@ mod lookup_tests {
         };
         let decoded = MeshConfig::try_from(config.to_bytes().as_slice())
             .expect("the config was just encoded by to_bytes, so it decodes");
-        assert_eq!(
-            decoded, config,
-            "a custom relay ladder survives a round trip"
-        );
+        assert_eq!(decoded, config, "a custom relay list survives a round trip");
     }
 
     #[test]
@@ -1625,7 +1617,7 @@ mod lookup_tests {
     fn a_mesh_without_udp_needs_the_relay_lookup() {
         let _guard = ::habilis_network_test_tracing::init();
         let error = MeshConfig::resolve(&[Lookup::Mdns], None, &[Transport::WebRtc])
-            .expect_err("a relay-only lookup with no relay ladder is refused by resolve")
+            .expect_err("a relay-only lookup with no relay list is refused by resolve")
             .to_string();
         assert!(error.contains("relay"), "{error}");
         assert!(
@@ -1882,7 +1874,7 @@ mod proofs;
 #[cfg(test)]
 mod choice_tests {
     use super::{
-        Lookup, LookupSet, MeshConfig, RelayChoice, RelayLadder, RelaySelection, Transport,
+        Lookup, LookupSet, MeshConfig, RelayChoice, RelayList, RelaySelection, Transport,
         TransportPolicy, resolve_lookups,
     };
 
@@ -2013,7 +2005,7 @@ mod choice_tests {
     fn a_lookup_list_becomes_the_set_of_exactly_those() {
         let _guard = ::habilis_network_test_tracing::init();
         let set = LookupSet::choose(&[Lookup::Mdns], None)
-            .expect("a mDNS-only lookup set has a valid choice with no ladder");
+            .expect("a mDNS-only lookup set has a valid choice with no list");
         assert!(
             set.mdns && !set.dht,
             "a lookup list sets mdns and leaves dht off"
@@ -2044,41 +2036,41 @@ mod choice_tests {
         );
         for lookup in [Lookup::Mdns, Lookup::Dht, Lookup::Relay] {
             let set = LookupSet::choose(&[lookup], None)
-                .expect("the lookup set in this test has a valid choice with no ladder");
+                .expect("the lookup set in this test has a valid choice with no list");
             assert!(set.any(), "{lookup:?} alone is a lookup");
         }
     }
 
     #[test]
-    fn naming_relay_takes_the_default_ladder_unless_one_is_given() {
+    fn naming_relay_takes_the_default_list_unless_one_is_given() {
         let _guard = ::habilis_network_test_tracing::init();
         let bare = LookupSet::choose(&[Lookup::Relay], None)
-            .expect("a relay lookup with no ladder has a valid choice");
+            .expect("a relay lookup with no list has a valid choice");
         assert_eq!(
             bare.relay_lookup,
             RelaySelection::Default,
-            "naming relay takes the default ladder when none is given"
+            "naming relay takes the default list when none is given"
         );
-        let ladder: RelayLadder = "https://a.example,https://b.example"
+        let list: RelayList = "https://a.example,https://b.example"
             .parse()
             .expect("the literal is a list of valid relay URLs");
-        let custom = LookupSet::choose(&[Lookup::Relay], Some(ladder.clone()))
-            .expect("the relay lookup with this ladder is a valid choice");
+        let custom = LookupSet::choose(&[Lookup::Relay], Some(list.clone()))
+            .expect("the relay lookup with this list is a valid choice");
         assert_eq!(
             custom.relay_lookup,
-            RelaySelection::Named(ladder),
-            "naming relay with a ladder keeps the named ladder"
+            RelaySelection::Named(list),
+            "naming relay with a list keeps the named list"
         );
     }
 
     #[test]
-    fn a_ladder_without_the_relay_lookup_is_an_error() {
+    fn a_list_without_the_relay_lookup_is_an_error() {
         let _guard = ::habilis_network_test_tracing::init();
-        let ladder: RelayLadder = "https://a.example"
+        let list: RelayList = "https://a.example"
             .parse()
             .expect("the literal is a valid relay URL");
-        let error = LookupSet::choose(&[Lookup::Mdns], Some(ladder))
-            .expect_err("LookupSet::choose refuses the mDNS lookup when the relay ladder is set")
+        let error = LookupSet::choose(&[Lookup::Mdns], Some(list))
+            .expect_err("LookupSet::choose refuses the mDNS lookup when the relay list is set")
             .to_string();
         assert!(error.contains("relay"), "{error}");
     }

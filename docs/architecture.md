@@ -225,7 +225,7 @@ The first network contact is the relay registration.
 ```mermaid
 sequenceDiagram
     participant J as Joiner
-    participant R as Relay (ladder rung)
+    participant R as Relay (list rung)
     participant B as Beacon (a member)
     participant M as Mesh
     J->>J: decode join id, derive topic and rendezvous
@@ -251,40 +251,40 @@ Each flood draws a random factor between 1.0 and 1.5 that lengthens the next per
 The factor is never below 1.0, so the whole mesh sends at most 1 refresh per 5 seconds, whatever its size.
 A lost `PeerInfo` is back within one period, that is within 7.5 minutes for a mesh of up to 60 members.
 
-### 5.3 The relay ladder
+### 5.3 The relay list
 
-`RENDEZVOUS_RELAY_LADDER` is a list of `DefaultRung` values. Each one is a relay of the project, and it has 1 rung now, `nyc-relay1`, which is direct.
+`DEFAULT_RELAY_LIST` is a list of `DefaultRelay` values. Each one is a relay of the project, and it has 1 rung now, `nyc-relay1`, which is direct.
 With 1 rung there is no other relay to move to: a member that it refuses, or that cannot reach it, has no relay.
 The public relays of n0 are not on it.
 Each URL reaches its own relay process.
 A relay drops the older session of an endpoint id, so 2 URLs of one process make an endpoint drop its own session.
 
-Each rung has a `RungPath`: direct or tunnel.
+Each rung has a `RelayPath`: direct or tunnel.
 A direct rung faces the internet and answers QUIC address discovery (QAD) on a UDP port.
 A member homed on a direct rung learns its public address.
 A tunnel rung is behind an HTTP tunnel, which carries no UDP, so it answers no QAD.
-A tunnel host has no direct name: each relay host and path has 1 URL on the ladder.
+A tunnel host has no direct name: each relay host and path has 1 URL on the list.
 The relay config of a rung asks for QAD only on a direct rung.
 An endpoint that asks a tunnel rung for QAD waits 3 s for its first net report, and has no home relay until then.
 The QAD setting follows the URL.
-Thus a beacon that homes on a default rung through a one-rung custom ladder gets it too.
-A custom ladder is URLs only, on the wire and in the API.
+Thus a beacon that homes on a default rung through a one-rung custom list gets it too.
+A custom list is URLs only, on the wire and in the API.
 A custom `https` rung asks for QAD on port 7842, and a custom `http` rung asks for none.
 
-The ladder has two uses, and they pick a rung in different ways:
+The list has two uses, and they pick a rung in different ways:
 
 - **The rendezvous** is on the first reachable rung of the shared order, so that a joiner that knows only the mesh id finds it.
 - **The home of a member** is the fastest rung for that member. Its address names its home, so members on different rungs reach each other.
 
 After the bind, a member times a relay connection to every rung at once.
 It waits 1 s after the first answer (`RELAY_SPEED_GRACE`), and no longer.
-Then it orders its own ladder: the direct rungs that answered, the tunnel rungs that answered, and the rest, with the fastest first in each group.
+Then it orders its own list: the direct rungs that answered, the tunnel rungs that answered, and the rest, with the fastest first in each group.
 A tunnel rung comes later because it answers no QAD.
 The member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
 A full relay refuses the connection, so it counts as a rung that did not answer.
 The home choice of iroh is not used: it reads the latency probe only, and it stays on a full relay with no connection.
 The order is read once for each endpoint, and the member then follows it with the rules below.
-A custom ladder works the same way.
+A custom list works the same way.
 
 The beacon homes on the first reachable rung, and the joiner pre-registers at the same rung.
 These two choices must agree, or the bootstrap dial finds nothing.
@@ -297,13 +297,13 @@ A healthy rung answers in 0.3 to 0.5 s, so a healthy rung 0 answers before rung 
 Then the later rungs see no probe.
 A rung wins only when every rung below it said no, so every member picks the same rung.
 A lower rung that answers late still wins over a higher rung that answers early.
-A ladder of silent rungs costs one probe window plus the staggers, not one window for each rung.
+A list of silent rungs costs one probe window plus the staggers, not one window for each rung.
 When the walk decides, it starts no more probes and stops the probes that are left.
 Each probe closes its endpoint before the walk returns.
 
 The peer endpoint and the beacon follow their rung with one loop.
 A rung is alive when the relay status says that the relay connection is up, and the net report has a preferred relay.
-After 2 failed reads in a row, the member walks the ladder.
+After 2 failed reads in a row, the member walks the list.
 A walk that finds no rung keeps the member on its rung, the beacon too, and the next failed reads walk again.
 A walk that stays on the rung starts the waits of the lower rungs over, because the rung failed.
 After a move, the failed reads of the old rung do not count, and the next read comes one read interval after the move.
@@ -826,8 +826,8 @@ A mesh with no relay lookup (`dht` alone, or `dht` with `mdns`) has no relay URL
 `transport` (`--transport udp,webrtc,multihop,relay`, `transport: ['udp', 'webrtc', 'multihop', 'relay']`) says what payload may ride; it needs `udp` or `webrtc`, `multihop` needs one of the two next to it, and `udp,webrtc,multihop,relay` is the default (`relay` is dropped from the default when there is no relay lookup).
 `relay_urls` (`--relay-url`, `relayUrls`) says which relay, and nothing about its role.
 `habilis_network_protocol::Lookup` and `Transport` are the entries of the first two lists, and `MeshConfig::resolve` is the one place that knows all three.
-The two rules that need two of them live there and nowhere else: a ladder needs `relay` among the lookups, and so does letting the relay carry payload.
-A config that breaks either is rejected before any network, along with a custom ladder that would not survive the wire (`MeshConfig::validate`).
+The two rules that need two of them live there and nowhere else: a list needs `relay` among the lookups, and so does letting the relay carry payload.
+A config that breaks either is rejected before any network, along with a custom list that would not survive the wire (`MeshConfig::validate`).
 Per-node capability is a different thing and stays out of the id: `TransportOpts` in the engine, `paths` on a create surface, says whether *this* node has IP, WebRTC or a relay transport at all.
 The policy is validated end to end by `cargo task e2e --suite mesh`: a real native peer and a real browser tab on a local relay, swept over the policy, the native transport set, and the join mode.
 

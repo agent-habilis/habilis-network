@@ -111,7 +111,7 @@ pub(super) async fn run_heal(
         // Re-assert the rendezvous hint (the network changed). The rung
         // is re-validated off-loop by the beacon's liveness self-monitor,
         // so a rung that died during the freeze self-corrects — no inline
-        // ladder walk on the event loop here.
+        // list walk on the event loop here.
         setup::reregister_rendezvous(&state.address_book, context.endpoint, params, &state.rungs)
             .await;
         if webrtc::rendezvous::rendezvous_graftable(state) {
@@ -270,7 +270,7 @@ pub(super) async fn try_resubscribe(
 /// Apply a bootstrap rung chosen **off the event loop** (the startup
 /// confirmation probe or the beacon's liveness self-monitor publishing
 /// through `rendezvous_params.rung_tx`). Cheap and non-blocking — the
-/// ladder walk already ran in the background task. A rung that the monitor
+/// list walk already ran in the background task. A rung that the monitor
 /// of a beacon decided is applied only while that beacon is the one held:
 /// a beacon that was shed ends its monitor, but a decision that the monitor
 /// published at the same time can still arrive. A beacon that moved its own

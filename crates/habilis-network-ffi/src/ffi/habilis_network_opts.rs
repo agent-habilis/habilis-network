@@ -23,7 +23,7 @@ pub struct HabilisNetworkOpts {
     /// Comma-separated transports, any of `udp`, `webrtc`, `multihop`, `relay`;
     /// NULL ⇒ `udp,webrtc,multihop,relay` (no `relay` without a relay lookup).
     pub transport: *const c_char,
-    /// Comma-separated custom relay ladder; NULL ⇒ the default ladder.
+    /// Comma-separated custom relay list; NULL ⇒ the default list.
     pub relay_urls: *const c_char,
     /// The cap on the direct connections of the node: gossip neighbors, `WebRTC` sessions and
     /// unicast connections together. It is also the size of the gossip active view.

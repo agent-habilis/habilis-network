@@ -707,7 +707,7 @@ jobs:
       # loopback-only mesh, no internet, converging purely from exchanged
       # `lc_turn` inputs. See the plan's "Verification plan" #6.
       #
-      # `pubprobe.rs` is ignored: it needs the public relay ladder and a
+      # `pubprobe.rs` is ignored: it needs the public relay list and a
       # hole-punchable network. What runs here is `two_bots.rs`, offline and
       # deterministic; it wires both crates' tracing to `RUST_LOG`, so a
       # failure prints the captured timeline.

@@ -1904,7 +1904,7 @@ mod tests {
 
     /// **A hedge whose endpoint is slow to build does not hold the dial past its cap.**
     ///
-    /// The builder of the second endpoint can be slow: a ladder walk with every relay down takes
+    /// The builder of the second endpoint can be slow: a list walk with every relay down takes
     /// 10 s for each rung. The cap of the attempt still applies while it builds.
     #[test]
     fn a_slow_hedge_build_keeps_the_cap() {

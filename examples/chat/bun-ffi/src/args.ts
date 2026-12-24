@@ -25,7 +25,7 @@ export const USAGE = `usage: bun src/main.ts <how to reach the mesh> [options]
                           or another list such as webrtc
                           (part of the mesh id, so every member must pass the
                           same list; relay needs relay in --lookup)
-    --relay-url <url>     custom relay ladder, repeatable (which relay, nothing
+    --relay-url <url>     custom relay list, repeatable (which relay, nothing
                           more; part of the mesh id like --transport)
     --max-connections <n> cap on the direct connections (default 16)
     --json                automation mode: NDJSON events out, commands in

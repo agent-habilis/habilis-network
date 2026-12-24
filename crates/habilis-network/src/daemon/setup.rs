@@ -45,7 +45,7 @@ use crate::protocol::{MeshId, Nickname};
 use crate::util::js_number::JsUint;
 use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 use lookup::{
-    ProbeAnswer, StoppableTask, add_peer_addr, build_mesh, relay_ladder, select_bootstrap_rung,
+    ProbeAnswer, StoppableTask, add_peer_addr, build_mesh, relay_list, select_bootstrap_rung,
 };
 
 use crate::beacon::RendezvousParams;
@@ -86,13 +86,13 @@ fn rendezvous_params(
     } else {
         Vec::new()
     };
-    // Optimistic rung 0 — the first ladder rung, **unprobed**, so setup
+    // Optimistic rung 0 — the first list rung, **unprobed**, so setup
     // (and the joiner's `ready`) never blocks on a relay handshake. A
     // backgrounded probe (`spawn_startup_rung_confirmation`) and the
     // beacon's own liveness self-monitor correct it off the event loop
     // via `rung_tx` if rung 0 turns out to be unreachable. Empty for
     // private / relay-disabled ⇒ `None`.
-    let bootstrap_relay = relay_ladder(&lookups.relay_lookup).next();
+    let bootstrap_relay = relay_list(&lookups.relay_lookup).next();
     let relay_transport = mesh.config().transport.allows(Transport::Relay);
     RendezvousParams {
         topic_id,
@@ -107,28 +107,28 @@ fn rendezvous_params(
     }
 }
 
-/// Confirm the optimistic rung 0 **off the event loop**: walk the ladder
+/// Confirm the optimistic rung 0 **off the event loop**: walk the list
 /// once (the only relay handshakes setup pays, and detached so `ready`
 /// is already out) and, if the first *reachable* rung differs from rung
 /// 0, publish it through `rung_tx`. Covers a rung-0-down-at-start for
 /// both creator and joiner; the joiner has no beacon self-monitor, so
 /// this is its only startup correction. `None` for an empty (private /
-/// relay-disabled) ladder.
+/// relay-disabled) list.
 fn spawn_startup_rung_confirmation(
-    ladder: Vec<RelayUrl>,
+    list: Vec<RelayUrl>,
     rung_tx: mpsc::UnboundedSender<lookup::RungDecision>,
 ) -> Option<StoppableTask> {
-    if ladder.is_empty() {
+    if list.is_empty() {
         return None;
     }
     Some(StoppableTask::spawn(|stopped| async move {
-        let confirmed = select_bootstrap_rung(&ladder, RELAY_RUNG_PROBE, Some(&stopped)).await;
+        let confirmed = select_bootstrap_rung(&list, RELAY_RUNG_PROBE, Some(&stopped)).await;
         if stopped.has_changed().is_err() {
             // A departure ended the walk: its `None` is not a verdict.
             return;
         }
-        // The setup homes on the first rung of the ladder, so a verdict that is that rung is no news.
-        if confirmed != ladder.first().cloned() {
+        // The setup homes on the first rung of the list, so a verdict that is that rung is no news.
+        if confirmed != list.first().cloned() {
             let _ = rung_tx.send(lookup::RungDecision::at_startup(confirmed));
         }
     }))
@@ -162,7 +162,7 @@ pub(crate) fn rungs_offered_at_setup(read: &[(u16, ProbeAnswer)]) -> Vec<u16> {
 ///   answers as ours, a few hundred ms after the beacon binds.
 /// - **reachable across machines**: the seed-derived `rendezvous_id` at
 ///   **every rung** of the relay choice, and at the rung of the walk
-///   (`params.bootstrap_relay`). The beacon homes on one rung of the ladder
+///   (`params.bootstrap_relay`). The beacon homes on one rung of the list
 ///   (`beacon::beacon_lookups`), the rung that its own walk read, and a
 ///   peer's walk can read another one. An address with every rung reaches
 ///   the beacon on whichever it is, so this is a real relay-direct dial, no
@@ -1991,10 +1991,10 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     // The off-loop rung channel: the backgrounded startup probe and the
     // beacon's liveness self-monitor publish a chosen rung here; the
     // event loop applies each decision, in the order that they were sent (re-register + re-home),
-    // without ever running a ladder walk on the sole loop. The channel has no initial value: the
-    // setup homes on the optimistic rung 0 (empty ladder ⇒ `None`), and the probe sends a decision
+    // without ever running a list walk on the sole loop. The channel has no initial value: the
+    // setup homes on the optimistic rung 0 (empty list ⇒ `None`), and the probe sends a decision
     // only when its verdict is another rung.
-    let ladder: Vec<_> = relay_ladder(&lookups.relay_lookup).collect();
+    let list: Vec<_> = relay_list(&lookups.relay_lookup).collect();
     let (rung_tx, rung_rx) = mpsc::unbounded_channel();
     // The table of the node, made before the acceptors that read it and before the endpoint that
     // reports its connections to it from the first handshake on. An endpoint that the caller
@@ -2135,7 +2135,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             // Off the critical path: nothing below blocks `ready`, which `run` emits
             // once the IPC socket accepts. Confirm/correct the optimistic rung 0 in the
             // background (covers a joiner, which has no beacon self-monitor of its own).
-            rung_probe: spawn_startup_rung_confirmation(ladder, rung_tx),
+            rung_probe: spawn_startup_rung_confirmation(list, rung_tx),
             prober_closes,
             cohost: cohost_override.unwrap_or(cohost),
         },

@@ -3,7 +3,7 @@
 //! ladder) play a whole match against each other and independently derive
 //! the same outcome, having exchanged nothing but per-tick inputs.
 //!
-//! Ignored by default: it needs the public relay ladder and a network where
+//! Ignored by default: it needs the public relay list and a network where
 //! two endpoints on one host can hole-punch each other, and on a shared CI
 //! runner the session handshake never completes. Run it by hand with
 //! `cargo test --test pubprobe -- --ignored`.
@@ -88,7 +88,7 @@ async fn drive(
 }
 
 #[test]
-#[ignore = "needs the public relay ladder and a hole-punchable network; run with --ignored"]
+#[ignore = "needs the public relay list and a hole-punchable network; run with --ignored"]
 fn public_path_probe() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(

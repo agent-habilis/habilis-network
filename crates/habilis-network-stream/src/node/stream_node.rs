@@ -12,7 +12,7 @@ use habilis_network::net::direct::{
 };
 use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
-    LookupOpts, MeshConfig, RelayChoice, RelayLadder, RelayLadderError, Transport, TransportPolicy,
+    LookupOpts, MeshConfig, RelayChoice, RelayList, RelayListError, Transport, TransportPolicy,
 };
 use zeroize::Zeroizing;
 
@@ -82,7 +82,7 @@ impl StreamNode {
             &options.transport
         };
         let relays =
-            relay_ladder(&options.relay_urls).map_err(StreamError::bind("parse the relay list"))?;
+            relay_list(&options.relay_urls).map_err(StreamError::bind("parse the relay list"))?;
         let config = MeshConfig::resolve(&options.lookup, relays, list)
             .map_err(StreamError::bind("resolve the mesh config"))?;
         let transports = TransportOpts::default().within(&config.transport);
@@ -267,12 +267,12 @@ impl StreamNode {
     }
 }
 
-/// The ladder `urls` name, or `None` for the default. Parsed as one list, so an
-/// empty or bad entry is an error rather than a shrunk ladder.
-fn relay_ladder(urls: &[String]) -> Result<Option<RelayLadder>, RelayLadderError> {
+/// The list `urls` name, or `None` for the default. Parsed as one list, so an
+/// empty or bad entry is an error rather than a shrunk list.
+fn relay_list(urls: &[String]) -> Result<Option<RelayList>, RelayListError> {
     if urls.is_empty() {
         return Ok(None);
     }
-    let ladder: Result<RelayLadder, _> = urls.join(",").parse();
-    ladder.map(Some)
+    let list: Result<RelayList, _> = urls.join(",").parse();
+    list.map(Some)
 }

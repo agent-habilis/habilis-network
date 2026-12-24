@@ -78,9 +78,9 @@ const ROWS: &[Row] = &[
         file: "mesh-id-v2-custom-ladder.txt",
         text: include_str!("../../wire-vectors/mesh-id-v2-custom-ladder.txt"),
         value: || {
-            let ladder =
+            let list =
                 RelayChoice::Custom(vec![relay("https://a.example"), relay("https://b.example")]);
-            open(lookups(LookupOpts::new(ladder).mdns(true)))
+            open(lookups(LookupOpts::new(list).mdns(true)))
         },
     },
     Row {
