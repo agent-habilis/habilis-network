@@ -6,9 +6,9 @@
 //! mind while reading that file — nine functions spread across four claim
 //! sites, interleaved with the tick arms they have nothing to do with.
 
-use crate::daemon::state::RendezvousFlag;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
+use crate::daemon::state::{DirectState, RendezvousFlag};
 use tokio::sync::oneshot;
 
 use std::time::Duration;
@@ -712,7 +712,17 @@ pub(super) async fn apply_later_rung_answer(
     let relays = state.later_rungs.ladder().iter().cloned();
     let address = relays.fold(EndpointAddr::new(holder), EndpointAddr::with_relay_url);
     lookup::add_peer_addr(&state.address_book, address.clone());
-    if probe::ensure_direct(state, context, holder, &address)
+    // An address with relays and no IP address reads as a browser (`needs_webrtc_lane`), and this
+    // one says nothing about the holder. So the holder is first one of unknown transports, which is
+    // probed over UDP. When that found no direct path, the holder can be a browser, so the next
+    // answer hands over the relays, and the plan offers a session.
+    let known = if state.direct.get(&holder) == Some(&DirectState::RelayOnly) {
+        state.direct.remove(&holder);
+        address
+    } else {
+        EndpointAddr::new(holder)
+    };
+    if probe::ensure_direct(state, context, holder, &known)
         && let Err(error) = context.sender.join_peers(vec![holder]).await
     {
         tracing::warn!(
