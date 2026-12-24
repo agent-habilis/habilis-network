@@ -92,6 +92,15 @@ enum Later {
     DownThenLive,
 }
 
+/// What the member that holds the rendezvous does when its relay is full.
+#[derive(Debug, Clone, Copy)]
+enum Holder {
+    /// It stays on the full relay.
+    Stays,
+    /// It leaves the mesh, and the full relay refuses the beacon of the member that takes over.
+    Leaves,
+}
+
 struct Member {
     membership: Membership,
     _events: UnboundedReceiver<String>,
@@ -188,7 +197,7 @@ async fn url_of_a_relay_that_is_down() -> RelayUrl {
         .expect("a literal http URL parses")
 }
 
-async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload) {
+async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload, holder: Holder) {
     habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
     habilis_network_test_tracing::allow_warn(
         "iroh::socket::transports::relay::actor",
@@ -221,14 +230,28 @@ async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload) {
     assert!(asked, "the holder never read its own rung");
 
     full.store(true, Ordering::SeqCst);
+    let staying_creator = match holder {
+        Holder::Stays => Some(creator),
+        Holder::Leaves => {
+            let _ = creator.membership.node.leave().await;
+            None
+        }
+    };
     let late = Member::join_mesh("late", &mesh).await;
-    let meshed = wait_for_neighbor(&late, &["creator", "early"], MESH_DEADLINE).await;
+    let members: &[&str] = match holder {
+        Holder::Stays => &["creator", "early"],
+        Holder::Leaves => &["early"],
+    };
+    let meshed = wait_for_neighbor(&late, members, MESH_DEADLINE).await;
+    println!("meshed after {meshed:?}");
     let late_claimed = logged(&late.short_id(), "beacon assumed");
 
     time::sleep(QUIET).await;
     let _ = late.membership.node.leave().await;
     let _ = early.membership.node.leave().await;
-    let _ = creator.membership.node.leave().await;
+    if let Some(member) = staying_creator {
+        let _ = member.membership.node.leave().await;
+    }
 
     assert!(
         meshed.is_some(),
@@ -255,14 +278,14 @@ async fn wait_for_neighbor(
     None
 }
 
-fn run(later: Later, payload: Payload) {
+fn run(later: Later, payload: Payload, holder: Holder) {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::beacon=debug",
     );
     habilis_network_test_tracing::run_multi_thread(
         guard,
         4,
-        a_joiner_that_the_first_relay_refuses(later, payload),
+        a_joiner_that_the_first_relay_refuses(later, payload, holder),
     );
 }
 
@@ -271,7 +294,7 @@ fn run(later: Later, payload: Payload) {
 #[test]
 #[ignore = "timed; enable after 10 local runs, see PR body"]
 fn a_joiner_refused_by_a_full_relay_meshes_with_the_members_on_it() {
-    run(Later::Live, Payload::OnRelay);
+    run(Later::Live, Payload::OnRelay, Holder::Stays);
 }
 
 /// **The holder asks the relays after the next one too.** The next relay is down, so the joiner is on
@@ -279,12 +302,20 @@ fn a_joiner_refused_by_a_full_relay_meshes_with_the_members_on_it() {
 #[test]
 #[ignore = "timed; enable after 10 local runs, see PR body"]
 fn a_joiner_on_the_third_relay_meshes_with_the_members_on_the_full_one() {
-    run(Later::DownThenLive, Payload::OnRelay);
+    run(Later::DownThenLive, Payload::OnRelay, Holder::Stays);
 }
 
 /// **A mesh whose relays are for lookup only merges too.** The link waits for a direct path.
 #[test]
 #[ignore = "timed; enable after 10 local runs, see PR body"]
 fn a_joiner_refused_by_a_full_relay_meshes_over_a_direct_path() {
-    run(Later::Live, Payload::DirectOnly);
+    run(Later::Live, Payload::DirectOnly, Holder::Stays);
+}
+
+/// **A joiner meets the mesh when the holder on the full relay left.** The member that stays cannot
+/// put its beacon on the full relay.
+#[test]
+#[ignore = "timed; enable after 10 local runs, see PR body"]
+fn a_joiner_meshes_with_the_member_that_the_holder_left_on_a_full_relay() {
+    run(Later::Live, Payload::OnRelay, Holder::Leaves);
 }
