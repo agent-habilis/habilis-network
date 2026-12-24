@@ -64,10 +64,13 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// another rung opens a session on that rung too, and a relay drops the older
 /// session of an endpoint id, so 2 URLs of one relay process make an endpoint
 /// drop its own session. Rung 0 is direct: it answers QUIC address discovery,
-/// so a member homed on it learns its public address. Rungs 1 and 2 are
-/// tunnels, and a tunnel host has no direct name: the tunnel carries no UDP,
-/// so they answer no QUIC address discovery, and an endpoint that asked them
-/// for it would wait 3 s for its first net report.
+/// so a member homed on it learns its public address. A rung behind a tunnel
+/// answers none, because the tunnel carries no UDP: give it
+/// [`RungPath::Tunnel`], or an endpoint that asks it waits 3 s for its first
+/// net report.
+///
+/// With 1 rung, a member has no other relay to move to, and no speed to
+/// compare. A mesh with a custom ladder of 2 or more rungs does both.
 ///
 /// The public relays of n0 are not here: they are for development and tests,
 /// and their limits are not ours to set. The ladder is hardcoded, so members on
@@ -75,20 +78,11 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// across releases: a joiner looks for the rendezvous there first.
 pub const RENDEZVOUS_RELAY_LADDER: &[DefaultRung] = &[
     // No trailing-dot FQDN on any rung. Safari rejects the certificate of a
-    // dotted host, so a browser member could reach none of them. Our tunnel
-    // rungs have a second reason: the tunnel routes by exact Host header and
-    // 404s the dotted form (including the /relay websocket upgrade).
+    // dotted host, so a browser member could reach none of them. A tunnel
+    // routes by exact Host header, and it answers the dotted form with 404.
     DefaultRung {
         url: "https://nyc-relay1.agent-habilis.com/",
         path: DIRECT,
-    },
-    DefaultRung {
-        url: "https://nyc-relay2.habilis.network/",
-        path: RungPath::Tunnel,
-    },
-    DefaultRung {
-        url: "https://slz-relay1.habilis.network/",
-        path: RungPath::Tunnel,
     },
 ];
 
@@ -1197,7 +1191,7 @@ mod tests {
         for url in RENDEZVOUS_RELAY_LADDER_URLS.iter() {
             let host = url.host_str().expect("a ladder relay URL has a host");
             assert!(
-                host.ends_with(".agent-habilis.com") || host.ends_with(".habilis.network"),
+                host.ends_with(".agent-habilis.com"),
                 "{host} is not a relay of the project"
             );
         }
@@ -1236,11 +1230,7 @@ mod tests {
     fn the_default_ladder_is_typed_rung_by_rung() {
         let _guard = ::habilis_network_test_tracing::init();
         let direct = Some(DEFAULT_RELAY_QUIC_PORT);
-        let expected = [
-            ("https://nyc-relay1.agent-habilis.com/", direct),
-            ("https://nyc-relay2.habilis.network/", None),
-            ("https://slz-relay1.habilis.network/", None),
-        ];
+        let expected = [("https://nyc-relay1.agent-habilis.com/", direct)];
         let actual: Vec<(&str, Option<u16>)> = RENDEZVOUS_RELAY_LADDER_URLS
             .iter()
             .map(|url| (url.as_str(), qad_port(url)))
@@ -1271,11 +1261,6 @@ mod tests {
             beacon_qad("https://nyc-relay1.agent-habilis.com/"),
             Some(DEFAULT_RELAY_QUIC_PORT),
             "a beacon on a direct rung asks for QUIC address discovery"
-        );
-        assert_eq!(
-            beacon_qad("https://nyc-relay2.habilis.network/"),
-            None,
-            "a beacon on a tunnel rung asks for no QUIC address discovery"
         );
     }
 
@@ -1371,25 +1356,32 @@ mod tests {
     // iroh picks its home relay by latency and stays on a full one, so the map of a peer endpoint
     // holds 1 rung and the engine picks it: the fastest rung that accepts a connection.
 
-    /// **A peer on the default choice starts on rung 0 alone, and follows the whole ladder.**
+    /// **A peer starts on rung 0 alone, and follows the whole ladder.**
     ///
     /// iroh homes on the relay with the lowest latency, so a map with 2 rungs could home on rung
     /// 1. The map holds rung 0 alone, and the ladder that the endpoint follows holds every rung.
     #[test]
-    fn a_default_peer_starts_on_rung_0_alone_and_follows_the_whole_ladder() {
+    fn a_peer_starts_on_rung_0_alone_and_follows_the_whole_ladder() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let ladder = rungs(&["first", "second", "third"]);
+        let (mode, homing) = super::peer_relay_mode(&RelayChoice::Custom(ladder.clone()));
+        let held: Vec<RelayUrl> = mode.relay_map().urls();
+        assert_eq!(held, ladder[..1], "the relay map holds rung 0 alone");
+        let homing = homing.expect("a ladder of 3 rungs has a choice to make");
+        assert_eq!(
+            homing.ladder, ladder,
+            "the endpoint follows the whole ladder"
+        );
+    }
+
+    /// The default ladder has 1 rung, so a default peer has no other rung to follow.
+    #[test]
+    fn a_default_peer_holds_the_one_default_rung() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mode, homing) = super::peer_relay_mode(&RelayChoice::Pinned);
         let held: Vec<RelayUrl> = mode.relay_map().urls();
-        assert_eq!(
-            held,
-            vec![RENDEZVOUS_RELAY_LADDER_URLS[0].clone()],
-            "the relay map of a default peer holds rung 0 alone"
-        );
-        let homing = homing.expect("a ladder of more than 1 rung has a choice to make");
-        assert_eq!(
-            homing.ladder, *RENDEZVOUS_RELAY_LADDER_URLS,
-            "the endpoint follows the whole default ladder"
-        );
+        assert_eq!(held, *RENDEZVOUS_RELAY_LADDER_URLS, "the default rung");
+        assert!(homing.is_none(), "1 rung leaves no choice to make");
     }
 
     #[test]
