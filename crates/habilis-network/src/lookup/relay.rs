@@ -1,16 +1,25 @@
 //! The relay leg of the lookup layer: the default **relay list** (our
-//! own relays), how a [`RelayChoice`] maps to an iroh [`RelayMode`] of one rung, and the
-//! deterministic "home on the first reachable rung" bootstrap selection
-//! plus its steady-state failover decision.
+//! own relays), how a [`RelayChoice`] maps to an iroh [`RelayMode`] of one rung, the
+//! deterministic "first rung that answers" selection of the beacon with its return rounds,
+//! and the home of a member, the fastest rung that accepts it.
 //!
 //! Why a list (vs a single pinned relay, or iroh's latency-pick over
 //! the set): the cold-join bootstrap needs every member to meet at the
 //! *same* relay, and iroh does not reliably race multiple relay
 //! candidates in an `EndpointAddr`. So members agree on a fixed order
-//! and home on the first reachable rung — under equal relay visibility
-//! that is a global function, so all converge on the same rung and fail
-//! over together. The public analog of the private loopback-port ladder
+//! and the beacon takes the first rung that answers — under equal relay
+//! visibility that is a global function, so every beacon converges on the
+//! same rung. The public analog of the private loopback-port ladder
 //! (`beacon::RendezvousParams::bind_ports`).
+//!
+//! A member picks its own home, because its address names it, so members on
+//! different rungs reach each other. It measures the list once per process
+//! (`speed_book`), again when its relay fails and every
+//! [`RELAY_SPEED_MAX_AGE`](tuning::RELAY_SPEED_MAX_AGE), and it has no return
+//! rounds. Two limits: the age of a result is read from a clock that stops while
+//! a macOS machine sleeps, so a result can count as fresh for that much awake
+//! time after a sleep; and a member that no relay accepts has only mDNS and the
+//! DHT.
 
 use std::future;
 mod default_relay;
@@ -339,8 +348,8 @@ impl MoveKind {
     }
 }
 
-/// Follow the list from `rung` until the endpoint closes or `stop`'s sender is dropped. The peer
-/// endpoint and the beacon run this one loop, and differ only in their [`Mover`].
+/// Watch the relay of an endpoint on `rung` until the endpoint closes or `stop`'s sender is
+/// dropped. The peer endpoint and the beacon run this one loop, and differ only in their [`Mover`].
 ///
 /// A rung is alive when the status of the home relay says that the relay connection is up, and,
 /// off the browser, the net report of iroh still has a preferred relay. Neither signal is enough
@@ -348,21 +357,25 @@ impl MoveKind {
 /// relay but has no connection. A relay that dies keeps its connection in the status for minutes,
 /// and the probes of the net report find it dead. A browser has no net report, so the status alone
 /// decides there. A rung that has not connected when the probe time of a rung ends counts as dead
-/// at once. A later read counts one failure per interval. After [`RELAY_LIVENESS_FAILS_TO_EVICT`]
-/// failures in a row, the member walks the list.
+/// at once. A later read counts one failure per interval, up to
+/// [`RELAY_LIVENESS_FAILS_TO_EVICT`] failures in a row.
 ///
-/// A walk that finds no rung (a full outage: a sleep, Wi-Fi off) keeps the member on its rung, the
-/// peer and the beacon alike. The next failed reads walk again, and the first rung that comes back
-/// wins. The peer endpoint does not walk: it measures the speeds of the list again, and moves to the
-/// fastest rung that answers. It does so too each [`RELAY_SPEED_MAX_AGE`](tuning::RELAY_SPEED_MAX_AGE),
-/// so it has no return rounds. The beacon is not demoted to no relay: that would drop its endpoint and wait out the
-/// backoff of the relay-less monitor (30 s to 5 min) after the outage, while the peers stay. The
+/// **A peer endpoint** then measures the speeds of the list again, and moves to the rung that
+/// [`by_speed`] puts first. It takes a kept result only if that is newer than the failure. It does
+/// the same each [`RELAY_SPEED_MAX_AGE`](tuning::RELAY_SPEED_MAX_AGE), so it has no return rounds.
+/// If no relay answers, it stays, and the next failed reads measure again.
+///
+/// **The beacon** then walks the list, and takes the first rung that answers. A walk that finds no
+/// rung (a full outage: a sleep, Wi-Fi off) keeps it on its rung, and the next failed reads walk
+/// again. The beacon is not demoted to no relay: that would drop its endpoint and wait out the
+/// backoff of the relay-less monitor (30 s to 5 min) after the outage, while the members stay. The
 /// rendezvous address names every rung, so a beacon on its dead rung costs a joiner nothing.
 ///
-/// On a later rung, the beacon probes the rungs below it each [`RELAY_RETURN_PROBE_INTERVAL`](tuning::RELAY_RETURN_PROBE_INTERVAL), in a
-/// task beside the liveness reads, so a slow round never holds back a read. It returns to the
-/// lowest rung that answered every round for [`RELAY_RETURN_HOLD`](tuning::RELAY_RETURN_HOLD). A round that finds no lower
-/// rung doubles the wait to the next round, up to [`RELAY_REPROBE_BACKOFF_MAX`].
+/// On a later rung, the beacon probes the rungs below it each
+/// [`RELAY_RETURN_PROBE_INTERVAL`](tuning::RELAY_RETURN_PROBE_INTERVAL), in a task beside the
+/// liveness reads, so a slow round never holds back a read. It returns to the lowest rung that
+/// answered every round for [`RELAY_RETURN_HOLD`](tuning::RELAY_RETURN_HOLD). A round that finds
+/// no lower rung doubles the wait to the next round, up to [`RELAY_REPROBE_BACKOFF_MAX`].
 async fn follow_rung(
     endpoint: &Endpoint,
     list: &[RelayUrl],
@@ -1253,9 +1266,9 @@ mod tests {
         }
     }
 
-    /// Every member homes on the first reachable rung, so rung 0 carries the
-    /// bootstrap load of every mesh on the default list. It is a direct rung,
-    /// so a member homed on it learns its public address.
+    /// The beacon of every mesh on the default list takes the first rung that
+    /// answers, so rung 0 carries the bootstrap load. It is a direct rung, so a
+    /// member homed on it learns its public address.
     #[test]
     fn rung_zero_is_a_direct_rung_with_qad() {
         let _guard = ::habilis_network_test_tracing::init();

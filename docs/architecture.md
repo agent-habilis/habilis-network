@@ -253,8 +253,7 @@ A lost `PeerInfo` is back within one period, that is within 7.5 minutes for a me
 
 ### 5.3 The relay list
 
-`DEFAULT_RELAY_LIST` is a list of `DefaultRelay` values. Each one is a relay of the project, and it has 1 rung now, `nyc-relay1`, which is direct.
-With 1 rung there is no other relay to move to: a member that it refuses, or that cannot reach it, has no relay.
+`DEFAULT_RELAY_LIST` is a list of `DefaultRelay` values. Each one is a relay of the project, and it has 3 rungs now, in this order: `nyc-relay1`, `ams-relay1` and `sfo-relay1`, all direct.
 The public relays of n0 are not on it.
 Each URL reaches its own relay process.
 A relay drops the older session of an endpoint id, so 2 URLs of one process make an endpoint drop its own session.
@@ -273,18 +272,30 @@ A custom `https` rung asks for QAD on port 7842, and a custom `http` rung asks f
 
 The list has two uses, and they pick a rung in different ways:
 
-- **The rendezvous** is on the first reachable rung of the shared order, so that a joiner that knows only the mesh id finds it.
-- **The home of a member** is the fastest rung for that member. Its address names its home, so members on different rungs reach each other.
+- **The rendezvous**: the beacon takes the first rung of the shared order that answers, so that a joiner that knows only the mesh id finds it.
+- **The home of a member** is the fastest rung that accepts that member. Its address names its home, so members on different rungs reach each other.
 
 After the bind, a member times a relay connection to every rung at once.
+One process measures a list once: the member, the blob endpoint and the endpoint of each blob fetch share the result for 5 minutes (`RELAY_SPEED_MAX_AGE`), and they wait for a measurement that is running.
+A result in which no relay answered is not kept.
 It waits 1 s after the first answer (`RELAY_SPEED_GRACE`), and no longer.
 Then it orders its own list: the direct rungs that answered, the tunnel rungs that answered, and the rest, with the fastest first in each group.
 A tunnel rung comes later because it answers no QAD.
 The member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
 A full relay refuses the connection, so it counts as a rung that did not answer.
 The home choice of iroh is not used: it reads the latency probe only, and it stays on a full relay with no connection.
-The order is read once for each endpoint, and the member then follows it with the rules below.
 A custom list works the same way.
+
+A member measures again in 2 cases, and moves by the same rule.
+The first is that its relay failed. A kept result serves then only if it is newer than the failure.
+The second is every 5 minutes.
+A home that did not answer has no claim to stay.
+If no relay answers, the member stays where it is, and tries again with the next failed reads.
+A member has no return rounds and does not walk the list.
+
+This has 2 limits.
+The age of a result is read from a clock that stops while a macOS machine sleeps, so a result can count as fresh for up to 5 minutes of awake time after a sleep.
+A member that no relay accepts has no relay, so it has mDNS and the DHT only.
 
 The beacon homes on the first reachable rung, and the joiner pre-registers at the same rung.
 These two choices must agree, or the bootstrap dial finds nothing.
@@ -301,25 +312,25 @@ A list of silent rungs costs one probe window plus the staggers, not one window 
 When the walk decides, it starts no more probes and stops the probes that are left.
 Each probe closes its endpoint before the walk returns.
 
-The peer endpoint and the beacon follow their rung with one loop.
+The peer endpoint and the beacon watch their rung with one loop.
 A rung is alive when the relay status says that the relay connection is up, and the net report has a preferred relay.
-After 2 failed reads in a row, the member walks the list.
-A walk that finds no rung keeps the member on its rung, the beacon too, and the next failed reads walk again.
+After 2 failed reads in a row, the member measures the list again, and the beacon walks it.
+A walk that finds no rung keeps the beacon on its rung, and the next failed reads walk again.
 A walk that stays on the rung starts the waits of the lower rungs over, because the rung failed.
 After a move, the failed reads of the old rung do not count, and the next read comes one read interval after the move.
-The beacon is not demoted to no relay by a short full outage, because the peers are not.
+The beacon is not demoted to no relay by a short full outage, because the members are not.
 A peer endpoint moves its relay map in place.
 The beacon publishes the new rung through the watch channel, and the event loop re-homes the beacon on it.
 
-A member on a later rung returns to a lower rung when that rung comes back.
-Each minute, the member probes every rung below its rung, in a task beside the liveness reads.
+A beacon on a later rung returns to a lower rung when that rung comes back.
+Each minute, the beacon probes every rung below its rung, in a task beside the liveness reads.
 Each lower rung keeps the time since which it answered every round.
-When a lower rung answered every round for 3 minutes, the member moves to the lowest such rung.
+When a lower rung answered every round for 3 minutes, the beacon moves to the lowest such rung.
 A rung that flaps restarts only its own wait, so it does not hold back a steady rung above it.
 A round that comes later than its wait plus a read interval and a probe starts every wait again, because no round probed the rungs in the gap.
-The hold keeps a relay that restarts or flaps from moving every member back and forth.
+The hold keeps a relay that restarts or flaps from moving the beacon back and forth.
 A round that finds no lower rung doubles the wait to the next round, up to 5 minutes.
-A walk after a failure can pick a healthy lower rung with no hold, because the member must leave its rung anyway.
+A walk after a failure can pick a healthy lower rung with no hold, because the beacon must leave its rung anyway.
 The rendezvous address names every rung, so a joiner still reaches the beacon while it moves.
 
 ### 5.4 Rendezvous and beacon
