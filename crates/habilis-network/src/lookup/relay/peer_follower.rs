@@ -1,0 +1,441 @@
+use std::ops::Add;
+use std::time::Duration;
+
+use iroh::RelayUrl;
+use n0_future::time::Instant;
+
+use super::rung_speed::{RungSpeed, next_home};
+use super::{HomingTimes, should_evict_rung};
+use crate::util::moment::Moment;
+
+/// What the liveness reads say about the home of a peer endpoint.
+#[derive(Debug, Clone, Copy)]
+enum Health<Time> {
+    Alive,
+    /// The home moved, and the new relay has until `until` to become the home.
+    Settling {
+        until: Time,
+    },
+    /// `reads` failed reads in a row, the first one at `since`.
+    Failing {
+        since: Time,
+        reads: u32,
+    },
+}
+
+/// Why a measurement is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause<Time> {
+    /// The period ended.
+    Period,
+    /// The home failed, first at `since`.
+    Failure { since: Time },
+}
+
+/// Where the next measurement of a peer endpoint is.
+#[derive(Debug, Clone, Copy)]
+enum Measuring<Time> {
+    Due { at: Time, cause: Cause<Time> },
+    Running { started: Time, cause: Cause<Time> },
+}
+
+/// Which kept result of the speed book is good enough for a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Freshness<Time> {
+    /// One that started no longer ago than this.
+    MaxAge(Duration),
+    /// One that started at this time or later.
+    Since(Time),
+}
+
+/// What the end of a measurement says.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Verdict<Rung> {
+    /// Whether the measurement was made because the home failed.
+    pub(super) after_failure: bool,
+    /// The rung to move to, or `None` to stay.
+    pub(super) next: Option<Rung>,
+}
+
+/// The state of a peer endpoint that watches its home relay and measures its list, with no timer
+/// and no I/O. The driver (`follow_peer`) feeds it the liveness reads and the results of the
+/// measurements, each with its time, and does what it says: read, measure, move.
+#[derive(Debug)]
+pub(super) struct PeerFollower<Rung = RelayUrl, Time = Instant> {
+    rung: Rung,
+    times: HomingTimes,
+    health: Health<Time>,
+    measuring: Measuring<Time>,
+    next_read: Time,
+}
+
+impl<Rung, Time> PeerFollower<Rung, Time>
+where
+    Rung: Clone + PartialEq,
+    Time: Moment + Add<Duration, Output = Time> + PartialEq,
+{
+    /// A follower on `rung` at `now`. A rung that did not connect in the probe time counts as
+    /// failed at once.
+    pub(super) fn new(rung: Rung, times: HomingTimes, connected: bool, now: Time) -> Self {
+        let health = if connected {
+            Health::Alive
+        } else {
+            Health::Failing {
+                since: now,
+                reads: super::RELAY_LIVENESS_FAILS_TO_EVICT,
+            }
+        };
+        let measuring = if connected {
+            Measuring::Due {
+                at: now + times.remeasure,
+                cause: Cause::Period,
+            }
+        } else {
+            Measuring::Due {
+                at: now,
+                cause: Cause::Failure { since: now },
+            }
+        };
+        Self {
+            rung,
+            times,
+            health,
+            measuring,
+            next_read: now + times.interval,
+        }
+    }
+
+    /// The home rung.
+    pub(super) fn rung(&self) -> &Rung {
+        &self.rung
+    }
+
+    /// When the driver has something to do next: a read, or a measurement to start.
+    pub(super) fn wake_at(&self) -> Time {
+        match self.measuring {
+            Measuring::Due { at, .. } if self.next_read.since(at) > Duration::ZERO => at,
+            Measuring::Due { .. } | Measuring::Running { .. } => self.next_read,
+        }
+    }
+
+    /// Whether a liveness read is due at `now`.
+    pub(super) fn read_due(&self, now: Time) -> bool {
+        self.next_read.since(now) == Duration::ZERO
+    }
+
+    /// Note a liveness read at `now`: whether the relay connection to the home is up, and whether
+    /// the probes of the net report answer. After a move the old relay stays the home until the new
+    /// one connects, so a read of the new rung counts as alive until it is connected or the settle
+    /// time ends.
+    pub(super) fn read(&mut self, connected: bool, probes_answer: bool, now: Time) {
+        self.next_read = now + self.times.interval;
+        let settling = match self.health {
+            Health::Settling { until } => !connected && until.since(now) > Duration::ZERO,
+            Health::Alive | Health::Failing { .. } => false,
+        };
+        if settling {
+            return;
+        }
+        if connected && probes_answer {
+            self.health = Health::Alive;
+            if let Measuring::Due {
+                cause: Cause::Failure { .. },
+                ..
+            } = self.measuring
+            {
+                self.measuring = self.next_period(now);
+            }
+            return;
+        }
+        let (since, reads) = match self.health {
+            Health::Failing { since, reads } => (since, reads.saturating_add(1)),
+            Health::Alive | Health::Settling { .. } => (now, 1),
+        };
+        self.health = Health::Failing { since, reads };
+        if should_evict_rung(reads)
+            && let Measuring::Due {
+                cause: Cause::Period,
+                ..
+            } = self.measuring
+        {
+            self.measuring = Measuring::Due {
+                at: now,
+                cause: Cause::Failure { since },
+            };
+        }
+    }
+
+    /// The measurement to start at `now`, if one is due: which kept result serves it.
+    pub(super) fn measure(&mut self, now: Time) -> Option<Freshness<Time>> {
+        let Measuring::Due { at, cause } = self.measuring else {
+            return None;
+        };
+        if at.since(now) > Duration::ZERO {
+            return None;
+        }
+        self.measuring = Measuring::Running {
+            started: now,
+            cause,
+        };
+        Some(match cause {
+            Cause::Period => Freshness::MaxAge(self.times.remeasure),
+            Cause::Failure { since } => Freshness::Since(since),
+        })
+    }
+
+    /// Note the end of the measurement at `now`, with its speeds, or `None` when it gave none. A
+    /// measurement that started before the failure of the home says nothing of it, so another one
+    /// is due at once.
+    pub(super) fn measured(
+        &mut self,
+        speeds: Option<&[RungSpeed<Rung>]>,
+        now: Time,
+    ) -> Verdict<Rung> {
+        let Measuring::Running { started, cause } = self.measuring else {
+            return Verdict {
+                after_failure: false,
+                next: None,
+            };
+        };
+        let failed_since = match self.health {
+            Health::Failing { since, reads } if should_evict_rung(reads) => Some(since),
+            Health::Alive | Health::Settling { .. } | Health::Failing { .. } => None,
+        };
+        let after_failure = matches!(cause, Cause::Failure { .. });
+        if let Some(since) = failed_since
+            && !after_failure
+            && since.since(started) > Duration::ZERO
+        {
+            self.measuring = Measuring::Due {
+                at: now,
+                cause: Cause::Failure { since },
+            };
+            return Verdict {
+                after_failure,
+                next: None,
+            };
+        }
+        let next = speeds.and_then(|speeds| next_home(speeds, &self.rung, failed_since.is_none()));
+        if let Some(rung) = &next {
+            self.rung = rung.clone();
+            self.health = Health::Settling {
+                until: now + self.times.settle,
+            };
+            self.next_read = now + self.times.interval;
+        } else if failed_since.is_some() {
+            // The failed reads start over, so the next ones measure again.
+            self.health = Health::Alive;
+        }
+        self.measuring = self.next_period(now);
+        Verdict {
+            after_failure,
+            next,
+        }
+    }
+
+    fn next_period(&self, now: Time) -> Measuring<Time> {
+        Measuring::Due {
+            at: now + self.times.remeasure,
+            cause: Cause::Period,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use n0_future::time::Instant;
+
+    use super::{Freshness, PeerFollower, Verdict};
+    use crate::lookup::relay::HomingTimes;
+    use crate::lookup::relay::rung_speed::RungSpeed;
+
+    const TIMES: HomingTimes = HomingTimes {
+        probe: Duration::from_secs(2),
+        interval: Duration::from_secs(10),
+        return_every: Duration::from_mins(1),
+        return_backoff_max: Duration::from_mins(5),
+        return_hold: Duration::from_mins(3),
+        settle: Duration::from_secs(30),
+        remeasure: Duration::from_mins(5),
+    };
+
+    fn speed(rung: &'static str, millis: Option<u64>) -> RungSpeed<&'static str> {
+        RungSpeed {
+            rung,
+            tunnel: false,
+            took: millis.map(Duration::from_millis),
+        }
+    }
+
+    /// The home is silent and the other rung answers.
+    fn silent_home() -> [RungSpeed<&'static str>; 2] {
+        [speed("home", None), speed("other", Some(100))]
+    }
+
+    fn start(connected: bool) -> (PeerFollower<&'static str>, Instant) {
+        let now = Instant::now();
+        (PeerFollower::new("home", TIMES, connected, now), now)
+    }
+
+    /// 2 failed reads from `now`, one interval apart. Returns the time of the second.
+    fn fail(follower: &mut PeerFollower<&'static str>, now: Instant) -> Instant {
+        follower.read(false, true, now);
+        follower.read(false, true, now + TIMES.interval);
+        now + TIMES.interval
+    }
+
+    #[test]
+    fn a_live_home_measures_each_period_and_takes_any_result_of_that_age() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        assert_eq!(follower.measure(now), None, "nothing is due at the start");
+        assert_eq!(
+            follower.measure(now + TIMES.remeasure),
+            Some(Freshness::MaxAge(TIMES.remeasure)),
+            "due at the period"
+        );
+        assert_eq!(
+            follower.measure(now + TIMES.remeasure),
+            None,
+            "1 measurement at a time"
+        );
+    }
+
+    #[test]
+    fn a_home_that_failed_measures_after_2_reads_with_results_from_after_the_failure() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        follower.read(false, true, now);
+        assert_eq!(follower.measure(now), None, "1 failed read is a blip");
+        follower.read(false, true, now + TIMES.interval);
+        assert_eq!(
+            follower.measure(now + TIMES.interval),
+            Some(Freshness::Since(now)),
+            "no result from before the first failed read"
+        );
+    }
+
+    #[test]
+    fn a_read_that_does_not_answer_the_net_report_fails_too() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        follower.read(true, false, now);
+        follower.read(true, false, now + TIMES.interval);
+        assert!(
+            follower.measure(now + TIMES.interval).is_some(),
+            "a connection with no preferred relay is a failed read"
+        );
+    }
+
+    #[test]
+    fn a_live_home_stays_over_several_measurements_with_a_silent_probe() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, mut now) = start(true);
+        for round in 0..3 {
+            now += TIMES.remeasure;
+            follower.read(true, true, now);
+            assert!(follower.measure(now).is_some(), "round {round} is due");
+            let verdict = follower.measured(Some(&silent_home()), now);
+            assert_eq!(verdict.next, None, "round {round}: the home is up");
+        }
+        assert_eq!(follower.rung(), &"home", "it never left");
+    }
+
+    #[test]
+    fn a_failed_home_takes_the_fastest_rung_and_settles_there() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        let failed = fail(&mut follower, now);
+        follower.measure(failed);
+        let verdict = follower.measured(Some(&silent_home()), failed);
+        assert_eq!(
+            verdict,
+            Verdict {
+                after_failure: true,
+                next: Some("other")
+            },
+            "the silent failed home has no claim"
+        );
+        follower.read(false, true, failed + TIMES.interval);
+        follower.read(false, true, failed + TIMES.interval * 2);
+        assert_eq!(
+            follower.measure(failed + TIMES.interval * 2),
+            None,
+            "the reads of the settle time are no failures"
+        );
+    }
+
+    #[test]
+    fn the_reads_after_the_settle_time_count_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        let failed = fail(&mut follower, now);
+        follower.measure(failed);
+        follower.measured(Some(&silent_home()), failed);
+        let after = failed + TIMES.settle;
+        let second = fail(&mut follower, after);
+        assert_eq!(
+            follower.measure(second),
+            Some(Freshness::Since(after)),
+            "the new home failed"
+        );
+    }
+
+    #[test]
+    fn a_live_read_takes_back_a_measurement_that_waits_for_a_failure() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        let failed = fail(&mut follower, now);
+        follower.read(true, true, failed);
+        assert_eq!(follower.measure(failed), None, "the home is back");
+    }
+
+    #[test]
+    fn a_measurement_from_before_the_failure_is_done_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        let due = now + TIMES.remeasure;
+        follower.measure(due);
+        let failed = fail(&mut follower, due + Duration::from_secs(1));
+        let verdict = follower.measured(Some(&silent_home()), failed);
+        assert_eq!(verdict.next, None, "the result says nothing of the failure");
+        assert!(
+            matches!(follower.measure(failed), Some(Freshness::Since(_))),
+            "a new one is due at once"
+        );
+    }
+
+    #[test]
+    fn a_rung_that_never_connected_measures_at_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(false);
+        assert_eq!(
+            follower.measure(now),
+            Some(Freshness::Since(now)),
+            "no wait for the reads"
+        );
+    }
+
+    #[test]
+    fn a_failure_with_no_better_rung_waits_for_2_more_failed_reads() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut follower, now) = start(true);
+        let failed = fail(&mut follower, now);
+        follower.measure(failed);
+        follower.measured(None, failed);
+        assert_eq!(follower.measure(failed), None, "not at once");
+        let again = fail(&mut follower, failed);
+        assert!(follower.measure(again).is_some(), "after 2 more reads");
+    }
+
+    #[test]
+    fn the_wake_is_the_read_or_an_earlier_measurement() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (follower, now) = start(false);
+        assert_eq!(follower.wake_at(), now, "the measurement comes first");
+        let (live, started) = start(true);
+        assert_eq!(live.wake_at(), started + TIMES.interval, "the read");
+    }
+}

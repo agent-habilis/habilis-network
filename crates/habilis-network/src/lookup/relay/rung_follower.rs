@@ -8,12 +8,10 @@ use super::return_watch::ReturnWatch;
 use super::{HomingTimes, next_return_wait, rungs_below, rungs_to_walk, should_evict_rung};
 use crate::util::moment::Moment;
 
-/// The state of an endpoint that watches its relay, with no timer and no I/O. The driver
+/// The state of a beacon that follows its list, with no timer and no I/O. The driver
 /// (`follow_rung`) feeds it the events (a liveness read, a walk, a return round, a move) with the
 /// time of each, and does what it decides: walk now, move to a rung, start a return round, and read
-/// the liveness at a time. The beacon gives it the list, so it walks and returns by it. A peer
-/// endpoint gives it no rung: it has no return rounds, and on a walk the driver measures the list
-/// instead.
+/// the liveness at a time.
 #[derive(Debug)]
 pub(super) struct RungFollower<'list, Rung = RelayUrl, Time = Instant> {
     list: &'list [Rung],
