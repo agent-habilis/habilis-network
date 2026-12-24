@@ -143,6 +143,8 @@ fn take_step(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #[cfg(feature = "host")]
+    use std::iter;
     use std::time::Duration;
 
     use iroh::endpoint::{Connection, presets};
@@ -217,8 +219,8 @@ mod tests {
         let node = testing::LaneNode::start().await;
         let local = node.endpoint.id();
         let is_other_end = |peer: &iroh::EndpointId| (local > *peer) == (role == Role::Higher);
-        let peer = (1..=u8::MAX).map(testing::endpoint_id).find(is_other_end);
-        let peer = peer.expect("an id on that side of ours");
+        let mut ids = iter::repeat_with(|| iroh::SecretKey::generate().public());
+        let peer = ids.find(is_other_end).expect("an id on that side of ours");
         let context = node.context();
         let mut state = node.state();
         state.local_udp_transport = UdpTransport::Present;
