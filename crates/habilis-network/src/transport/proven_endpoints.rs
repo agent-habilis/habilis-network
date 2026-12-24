@@ -113,6 +113,12 @@ impl ProvenEndpoints {
         self.by_signer.get(signer).copied()
     }
 
+    /// The signer that holds `endpoint`: the one of its pair. The signer that the roster trusts holds it
+    /// only while there is no pair, because a newer run takes the pair before the roster admits it.
+    pub(crate) fn holder_of(&self, endpoint: EndpointId) -> Option<AuthorKey> {
+        self.holders_of(endpoint).into_iter().next()
+    }
+
     /// The signers that hold `endpoint`: the signer of its pair and the signer that the roster
     /// trusts for it. They are two keys when a newer `PeerInfo` of a key that is not in the roster
     /// yet took the pair and the roster still trusts the old key.

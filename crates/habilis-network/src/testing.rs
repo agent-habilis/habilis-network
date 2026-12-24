@@ -13,9 +13,10 @@ mod lane_node;
 mod log_capture;
 mod wire_counter;
 
+use std::ops::Range;
 use std::sync::Arc;
 
-use iroh::{EndpointId, SecretKey};
+use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use sha2::{Digest as _, Sha256};
 
 use crate::daemon::state::{
@@ -117,9 +118,41 @@ fn fresh_state_that_waits_with_book_and_member(
     )
 }
 
-/// The JSON body of a `PeerInfo` for `address`, with a seal key: the body of this wire version
-/// names one, and a receiver refuses a body that does not.
-pub(crate) fn address_json_with_seal(address: &iroh::EndpointAddr) -> serde_json::Value {
+/// An address of `endpoint` with 1 IP address, 1 relay and 1 custom address for each number.
+pub(crate) fn addresses_of_each_kind(endpoint: EndpointId, numbers: Range<u16>) -> EndpointAddr {
+    let addresses = numbers.flat_map(|number| {
+        let at = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, number));
+        let relay = format!("https://relay{number}.example");
+        [
+            TransportAddr::Ip(at),
+            TransportAddr::Relay(relay.parse().expect("a relay url")),
+            TransportAddr::Custom((7_u64, &number.to_be_bytes()[..]).into()),
+        ]
+    });
+    EndpointAddr::from_parts(endpoint, addresses)
+}
+
+/// The key of the endpoint [`endpoint_id`] of `seed`.
+pub(crate) fn endpoint_key(seed: u8) -> SecretKey {
+    SecretKey::from_bytes(&[seed; 32])
+}
+
+/// The JSON body of the `PeerInfo` that `signer` signs for its endpoint at `address`: with the proof of
+/// `endpoint_key` and a seal key. A receiver refuses a body that has not both.
+pub(crate) fn peer_info_json(
+    mesh: &MeshId,
+    endpoint_key: &SecretKey,
+    address: &EndpointAddr,
+    signer: &Identity,
+) -> serde_json::Value {
+    let mut json = address_json_with_seal(address);
+    let proof = transport::proven_endpoints::sign(endpoint_key, mesh, &signer.author_key());
+    json["proof"] = serde_json::Value::String(proof);
+    json
+}
+
+/// The JSON body of a `PeerInfo` for `address`, with a seal key and no proof.
+pub(crate) fn address_json_with_seal(address: &EndpointAddr) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     let seal = x25519_dalek::PublicKey::from([9u8; 32]);
     json["seal"] = serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
@@ -171,7 +204,7 @@ pub(crate) fn longest_mesh_id() -> MeshId {
 /// A deterministic endpoint id from `seed`, so a test can name the same peer
 /// twice and assert on identity.
 pub(crate) fn endpoint_id(seed: u8) -> EndpointId {
-    SecretKey::from_bytes(&[seed; 32]).public()
+    endpoint_key(seed).public()
 }
 
 /// A relay url for a loopback listener that never accepts: the relay

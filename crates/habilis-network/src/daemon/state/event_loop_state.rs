@@ -2,6 +2,7 @@
 use super::TestDrop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use super::TestHold;
+use super::card_addresses::{self, CardAddresses};
 use super::key_of_error::KeysNamed;
 use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
@@ -67,14 +68,17 @@ use crate::protocol::crypto;
 /// How far the re-graft after a link loss moves either way: 30 % of [`REGRAFT_AFTER`].
 const REGRAFT_JITTER: JitterFraction = JitterFraction::new(0.3);
 
+use crate::lookup;
 #[cfg(test)]
 use crate::testing;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::transport::redial;
 #[cfg(feature = "multihop")]
 use crate::transport::underlay_webrtc;
+use crate::transport::webrtc::web_rtc_signal_acceptor;
 use crate::transport::{graft_backoff, probe, proven_endpoints};
 use crate::util::tuning;
+use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::address_lookup::memory;
 use tokio::sync::{mpsc, oneshot};
 
@@ -657,6 +661,9 @@ pub struct EventLoopState {
     /// The address our last `PeerInfo` carried. `None` until the first flood.
     /// Stamped by `broadcast_peer_info`; read by `address_flood_due`.
     pub(crate) last_flooded_addr: Option<EndpointAddr>,
+    /// How many `PeerInfo` frames this session sent. The number goes into the frame, so that a receiver knows
+    /// the last one.
+    pub(crate) peer_infos_sent: u32,
     /// Tests only: the closes of direct connections and the reconnects soon after.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) redials: redial::Redials,
@@ -881,7 +888,7 @@ pub struct EventLoopState {
     /// The `WebRTC` transport handle, when one is registered on this peer's
     /// endpoint. Portable — it is the browser's only direct path, and an
     /// opportunistic extra one for a native peer. `None` on the beacon.
-    pub(crate) webrtc: Option<habilis_network_iroh_webrtc_transport::WebRtcHandle>,
+    pub(crate) webrtc: Option<WebRtcHandle>,
     /// Who may start a JSEP round, and how many may run at once.
     ///
     /// `has_session` only flips at *attach*, so without an in-flight record a
@@ -893,9 +900,12 @@ pub struct EventLoopState {
     /// so the direct-peer ceiling is one number for this node rather than one
     /// per role. See [`crate::transport::SignalAdmission`].
     pub(crate) webrtc_admission: transport::SignalAdmission,
-    /// The address book of the member endpoint (`lookup::address_book`): where the addresses of the
-    /// peers are registered with `lookup::add_peer_addr`.
+    /// The address book of the member endpoint (`lookup::address_book`): what a dial by id reads.
+    /// [`Self::register_addresses`] writes the entry of a member.
     pub(crate) address_book: memory::MemoryLookup,
+    /// The addresses that each endpoint gave in its `PeerInfo` frames. An entry goes with the entry of
+    /// the address book.
+    pub(crate) card_addresses: HashMap<EndpointId, CardAddresses>,
     /// How far ICE may reach when this peer gathers candidates. Host-only on a
     /// loopback mesh, which promises to make no external network call —
     /// `IceConfig::default()` would query two public STUN servers.
@@ -1154,6 +1164,7 @@ impl EventLoopState {
             newcomer_floods: None,
             latches: BTreeSet::new(),
             last_flooded_addr: None,
+            peer_infos_sent: 0,
             below_target_since: None,
             links_short: 0,
             link_cap: None,
@@ -1215,6 +1226,7 @@ impl EventLoopState {
             webrtc: None,
             webrtc_admission: init.webrtc_admission,
             address_book: init.address_book,
+            card_addresses: HashMap::new(),
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
             next_holder_probe: None,
@@ -1904,8 +1916,78 @@ impl EventLoopState {
         self.regraft_at.remove(&endpoint);
         self.route_dialed.remove(&endpoint);
         self.clear_lane_wanted(endpoint);
+        self.card_addresses.remove(&endpoint);
         self.address_book.remove_endpoint_info(endpoint);
         self.unicast_pool.forget_addr(endpoint);
+    }
+
+    /// Keep the address that `signer` gave for its endpoint in the `PeerInfo` with this `number`, whose
+    /// proof the caller checked. The ladder knows the rungs of the rendezvous, so nothing is kept for it.
+    pub(crate) fn note_card_address(
+        &mut self,
+        signer: AuthorKey,
+        number: Option<u32>,
+        address: EndpointAddr,
+    ) {
+        let endpoint = address.id;
+        if self.rendezvous_id == Some(endpoint) {
+            return;
+        }
+        let holds = self.proven_endpoints.holder_of(endpoint) == Some(signer);
+        let cards = self.card_addresses.entry(endpoint).or_default();
+        cards.note(signer, holds, number, address);
+    }
+
+    /// Whether `signer` sent the `PeerInfo` with this `number` before the one whose address is kept for
+    /// `endpoint`.
+    pub(crate) fn peer_info_is_late(
+        &self,
+        signer: AuthorKey,
+        endpoint: EndpointId,
+        number: Option<u32>,
+    ) -> bool {
+        let cards = self.card_addresses.get(&endpoint);
+        cards.is_some_and(|cards| cards.is_late(signer, number))
+    }
+
+    /// The address of `endpoint` that its sources give now. The addresses that the endpoint gave go
+    /// first, then its record on the LAN. A dial hint of the app names an endpoint with no proof, so it
+    /// counts only for an endpoint that gave no address.
+    fn address_of_sources(&self, endpoint: EndpointId) -> EndpointAddr {
+        let hint = match self.card_addresses.get(&endpoint) {
+            Some(_) => None,
+            None => self.member_address_of(endpoint),
+        };
+        let given = self.card_addresses.get(&endpoint);
+        let given = given.into_iter().flat_map(CardAddresses::in_order);
+        let on_lan = self.lan_grafts.record_of(&endpoint);
+        card_addresses::joined(endpoint, given.chain(&hint).chain(on_lan))
+    }
+
+    /// Whether the pool holds the address of `endpoint` that its sources give now. The pool can drop its
+    /// address while the sources stay, so a frame that names nothing new can still have work to do.
+    pub(crate) fn address_is_registered(&self, endpoint: EndpointId) -> bool {
+        self.unicast_pool
+            .remembers_address(&self.address_of_sources(endpoint))
+    }
+
+    /// Write the address of `endpoint` into the address book and the pool, in place of what they hold,
+    /// and give it back. The entry of the rendezvous belongs to the ladder, which knows its rungs, so it
+    /// stays.
+    pub(crate) fn register_addresses(&mut self, endpoint: EndpointId) -> EndpointAddr {
+        let address = self.address_of_sources(endpoint);
+        if self.rendezvous_id == Some(endpoint) {
+            return address;
+        }
+        self.unicast_pool.note_addr(&address);
+        lookup::replace_peer_addr(&self.address_book, address.clone());
+        // The task of an offer adds the address of its session to the book after the attach, so a session
+        // that is attached now is added again here: the write above can have taken its address out.
+        let attached = |handle: &WebRtcHandle| handle.has_session(&endpoint);
+        if self.webrtc.as_ref().is_some_and(attached) {
+            web_rtc_signal_acceptor::register_session_addr(&self.address_book, endpoint);
+        }
+        address
     }
 
     /// Drop sync state for an endpoint whose confirmed departure finished on `NeighborDown`,

@@ -10,18 +10,17 @@ use crate::daemon::state::{DirectState, EventLoopState};
 use crate::transport::webrtc;
 use crate::util::clock::Instant;
 
-use crate::{lookup, transport};
+use crate::transport;
 /// Graft again the proven peers whose link went down about a second ago (see
 /// [`EventLoopState::on_link_loss`]). The reclaim ticker calls this, because
 /// the heal tick would leave the pair apart for 10 to 15 s.
 pub(crate) async fn regraft_due(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     for peer in state.take_regrafts_due(Instant::now()) {
-        let Some(address) = state.member_address_of(peer) else {
+        if state.member_address_of(peer).is_none() {
             continue;
-        };
+        }
         state.note_relink(peer, Instant::now());
-        lookup::add_peer_addr(&state.address_book, address.clone());
-        state.unicast_pool.note_addr(&address);
+        let address = state.register_addresses(peer);
         tracing::debug!(target: transport::LOG_TARGET, %peer, "the link went down: grafting the proven peer again");
         if grafts::ensure_direct(state, context, peer, &address) {
             grafts::graft_proven(state, context, peer).await;
@@ -107,7 +106,7 @@ pub(crate) async fn fill_active_view(state: &mut EventLoopState, context: &Handl
     ) else {
         return;
     };
-    graft_one(state, context, address, now).await;
+    graft_one(state, context, address.id, now).await;
 }
 
 /// The member that a reclaim tick asks for a link when this node lost every one: the member
@@ -206,7 +205,7 @@ pub(crate) async fn refill_isolated(state: &mut EventLoopState, context: &Handle
         return;
     };
     tracing::info!(target: transport::LOG_TARGET, peer = %address.id, "no link left: asking another known peer");
-    graft_one(state, context, address, now).await;
+    graft_one(state, context, address.id, now).await;
 }
 
 /// The pass that a reclaim tick of a node with no link runs: the starved `Join` when it is due, else the fill.
@@ -218,19 +217,18 @@ fn isolated_pass(state: &EventLoopState, now: Instant) -> Pass {
     }
 }
 
-/// Ask `addr` for a link now, and start its relink cooldown.
+/// Ask `peer` for a link now, and start its relink cooldown.
 pub(crate) async fn graft_one(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
-    address: iroh::EndpointAddr,
+    peer: EndpointId,
     now: Instant,
 ) {
-    state.note_relink(address.id, now);
-    lookup::add_peer_addr(&state.address_book, address.clone());
-    state.unicast_pool.note_addr(&address);
-    tracing::debug!(target: transport::LOG_TARGET, peer = %address.id, linked = state.linked_endpoints.len(), "filling the active view");
-    if grafts::ensure_direct(state, context, address.id, &address) {
-        grafts::graft_proven(state, context, address.id).await;
+    state.note_relink(peer, now);
+    let address = state.register_addresses(peer);
+    tracing::debug!(target: transport::LOG_TARGET, %peer, linked = state.linked_endpoints.len(), "filling the active view");
+    if grafts::ensure_direct(state, context, peer, &address) {
+        grafts::graft_proven(state, context, peer).await;
     }
 }
 
@@ -592,7 +590,7 @@ mod tests {
             let socket = SocketAddr::from(([192, 0, 2, 7], 4000));
             let address = iroh::EndpointAddr::new(candidate).with_ip_addr(socket);
 
-            graft_one(&mut state, &context, address, now).await;
+            graft_one(&mut state, &context, address.id, now).await;
 
             let fell_back = state.join_ask != JoinAsk::Never;
             node.endpoint.close().await;

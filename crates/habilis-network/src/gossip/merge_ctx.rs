@@ -731,22 +731,30 @@ fn farewell_targets(state: &EventLoopState) -> Vec<iroh::EndpointId> {
 }
 
 /// The body of our `PeerInfo`: our address, the proof that we own it, the x25519 key that a peer
-/// seals a directed body to (`seal`, Base58), and, while we hold the rendezvous, a flag that lets
-/// another holder in the same overlay order itself against us. The `seal` is required: a receiver
-/// refuses a body that has none.
+/// seals a directed body to (`seal`, Base58), the number of the frame in this session (`number`, from 1),
+/// and, while we hold the rendezvous, a flag that lets another holder in the same overlay order itself
+/// against us. The `seal` is required: a receiver refuses a body that has none.
 pub(crate) fn peer_info_json(
     address: &iroh::EndpointAddr,
     proof: String,
     holds_beacon: bool,
     seal: &x25519_dalek::PublicKey,
+    number: u32,
 ) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     json["proof"] = serde_json::Value::String(proof);
     json["seal"] = serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+    json["number"] = serde_json::Value::from(number);
     if holds_beacon {
         json["beacon"] = serde_json::Value::Bool(true);
     }
     json
+}
+
+/// The number of a `PeerInfo` in its session, or `None` when the body has none.
+pub(crate) fn peer_info_number(json: &serde_json::Value) -> Option<u32> {
+    let number = json["number"].as_u64()?;
+    u32::try_from(number).ok()
 }
 
 /// The seal key that a `PeerInfo` body names, or `None` when the body names none or the text is
@@ -769,6 +777,7 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
     state.latches.remove(&Latch::PeerInfoDeferred);
     let our_addr = context.endpoint.addr();
     state.last_flooded_addr = Some(our_addr.clone());
+    state.peer_infos_sent = state.peer_infos_sent.saturating_add(1);
     let our_ips: Vec<_> = our_addr.ip_addrs().collect();
     let local = context.endpoint.id().fmt_short();
     let relay = our_addr.relay_urls().next();
@@ -795,6 +804,7 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
             .rendezvous_flags
             .contains(&RendezvousFlag::HostsRendezvous),
         &seal,
+        state.peer_infos_sent,
     );
     let addr_data = serde_json::to_string(&addr_json)
         .expect("endpoint_addr_to_json produces a Value that always serializes");
@@ -1253,8 +1263,8 @@ mod tests {
         let address = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
 
         let seal = x25519_dalek::PublicKey::from([7u8; 32]);
-        let holding = peer_info_json(&address, "proof".to_owned(), true, &seal);
-        let idle = peer_info_json(&address, "proof".to_owned(), false, &seal);
+        let holding = peer_info_json(&address, "proof".to_owned(), true, &seal, 1);
+        let idle = peer_info_json(&address, "proof".to_owned(), false, &seal, 1);
 
         assert_eq!(
             holding["beacon"],
@@ -1281,7 +1291,7 @@ mod tests {
         let address = iroh::EndpointAddr::new(id);
         let seal = x25519_dalek::PublicKey::from([7u8; 32]);
 
-        let json = peer_info_json(&address, "proof".to_owned(), false, &seal);
+        let json = peer_info_json(&address, "proof".to_owned(), false, &seal, 1);
 
         assert_eq!(
             json["seal"], "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
@@ -1329,7 +1339,7 @@ mod tests {
         }
         let proof = "1".repeat(100);
         let seal = x25519_dalek::PublicKey::from([255u8; 32]);
-        let json = peer_info_json(&address, proof, true, &seal);
+        let json = peer_info_json(&address, proof, true, &seal, u32::MAX);
         let body = MessageBody::try_new(&json.to_string()).expect("a body");
 
         let frame = Message::new_peer_info(&mesh, &nickname, body).sign(&Identity::generate());
@@ -1404,6 +1414,7 @@ mod tests {
             "proof".to_owned(),
             true,
             &seal,
+            1,
         );
 
         let (read, _) = peer_addr_error::endpoint_addr_from_json(&json).expect("the address reads");

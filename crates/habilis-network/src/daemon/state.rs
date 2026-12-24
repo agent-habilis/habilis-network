@@ -1,3 +1,4 @@
+pub(crate) mod card_addresses;
 mod collection_sizes;
 mod event_loop_state;
 mod exposure;
@@ -129,8 +130,8 @@ mod tests {
         AppFrameParams, AuthorKey, MeshId, Message, MessageBody, MessageId, Nickname, UnixSecs,
     };
     use crate::testing::{
-        endpoint_id, fresh_state, fresh_state_with_book, fresh_state_without_member_key, nick,
-        test_key,
+        addresses_of_each_kind, endpoint_id, fresh_state, fresh_state_with_book,
+        fresh_state_without_member_key, nick, test_key,
     };
     use habilis_network_util::js_number::JsUint;
 
@@ -845,6 +846,7 @@ mod tests {
 
     use crate::protocol::messages;
     use crate::transport::probe::PathKind;
+    use crate::transport::webrtc::web_rtc_signal_acceptor;
     use crate::transport::{Lane, PayloadPath};
     use crate::util::tuning;
     use crate::{lookup, protocol};
@@ -1268,6 +1270,124 @@ mod tests {
         assert!(
             book.get_endpoint_info(bob).is_some(),
             "an address written through the accessor reaches the book of the endpoint"
+        );
+    }
+
+    /// iroh keeps a max of addresses of each kind for each Address Lookup service. The entry of an endpoint
+    /// fits in it, whatever its sources name, so no address of the entry takes the place of another one.
+    #[test]
+    fn an_entry_of_the_address_book_has_a_max_of_addresses_of_each_kind() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let bob = endpoint_id(1);
+        let of_each_kind = |numbers| addresses_of_each_kind(bob, numbers);
+        for card in [false, true] {
+            let book = memory::MemoryLookup::new();
+            let mut state = fresh_state_with_book(book.clone());
+            state.note_peer_endpoint(nick("bob"), of_each_kind(1000..1100));
+            if card {
+                state.note_card_address(test_key("bob"), None, of_each_kind(2000..2100));
+            }
+            let on_lan = of_each_kind(3000..3100);
+            assert!(
+                state.lan_grafts.plan(&on_lan, false, Instant::now()),
+                "the member is asked"
+            );
+
+            state.register_addresses(bob);
+            web_rtc_signal_acceptor::register_session_addr(&book, bob);
+
+            let info = book.get_endpoint_info(bob);
+            let entry = info.expect("the book has the peer").into_endpoint_addr();
+            let (ips, relays) = (entry.ip_addrs().count(), entry.relay_urls().count());
+            assert_eq!(
+                [ips, relays, entry.addrs.len() - ips - relays],
+                [32, 8, 8],
+                "[IP, relay, custom], with a card: {card}"
+            );
+        }
+    }
+
+    /// A restart that keeps the key of its endpoint holds the endpoint before the roster admits it, and the
+    /// roster still trusts the old run then. A late frame of the old run leaves the address of the new one.
+    #[test]
+    fn a_late_frame_of_an_older_run_keeps_the_address_of_the_new_run() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let bob = endpoint_id(1);
+        let (old, new) = (test_key("old"), test_key("new"));
+        let at = |port| net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+        let book = memory::MemoryLookup::new();
+        let mut state = fresh_state_with_book(book.clone());
+        state.peers.insert(old);
+        for (signer, stamp) in [(old, 100), (new, 200)] {
+            state.note_proven_endpoint(signer, bob, UnixSecs::from(stamp));
+        }
+        let proven = &state.proven_endpoints;
+        assert_eq!(proven.get(&new), Some(bob), "the new run has the pair");
+        assert_eq!(proven.trusted(&old), Some(bob), "the old run is trusted");
+
+        for (signer, port) in [(old, 4001), (new, 4002), (old, 4001)] {
+            let address = iroh::EndpointAddr::new(bob).with_ip_addr(at(port));
+            state.note_card_address(signer, None, address);
+        }
+        state.register_addresses(bob);
+
+        let info = book.get_endpoint_info(bob);
+        let entry = info.expect("the book has the peer").into_endpoint_addr();
+        let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
+        assert_eq!(ips, [at(4001), at(4002)], "the addresses of both runs");
+    }
+
+    /// The ladder writes the entry of the rendezvous. A record on the LAN is no proof of an address, and
+    /// a beacon does not announce itself as a member.
+    #[test]
+    fn a_record_on_the_lan_does_not_change_the_entry_of_the_rendezvous() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let rendezvous = endpoint_id(7);
+        let at = |port| {
+            let at = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+            iroh::EndpointAddr::new(rendezvous).with_ip_addr(at)
+        };
+        let book = memory::MemoryLookup::new();
+        let mut state = fresh_state_with_book(book.clone());
+        state.rendezvous_id = Some(rendezvous);
+        lookup::add_peer_addr(&book, at(4001));
+        assert!(
+            state.lan_grafts.plan(&at(4002), false, Instant::now()),
+            "the member is asked"
+        );
+
+        state.register_addresses(rendezvous);
+
+        let info = book.get_endpoint_info(rendezvous);
+        let entry = info.expect("the rung is there").into_endpoint_addr();
+        assert_eq!(entry, at(4001), "the entry has the rung and nothing else");
+    }
+
+    /// The ladder knows the rungs of the rendezvous, so a `PeerInfo` that names the rendezvous gives no address
+    /// to a dial of it.
+    #[test]
+    fn a_peer_info_that_names_the_rendezvous_gives_no_address() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (rendezvous, member) = (endpoint_id(7), endpoint_id(8));
+        let mut state = fresh_state();
+        state.rendezvous_id = Some(rendezvous);
+        let told = |endpoint| {
+            let at = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, 4001));
+            iroh::EndpointAddr::new(endpoint).with_ip_addr(at)
+        };
+        for endpoint in [rendezvous, member] {
+            state.note_card_address(test_key("bob"), Some(1), told(endpoint));
+        }
+
+        assert_eq!(
+            state.register_addresses(rendezvous),
+            iroh::EndpointAddr::new(rendezvous),
+            "the address of a dial of the rendezvous"
+        );
+        assert_eq!(
+            state.register_addresses(member),
+            told(member),
+            "the address of a dial of a member"
         );
     }
 

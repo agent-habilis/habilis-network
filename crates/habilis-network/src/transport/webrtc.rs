@@ -729,6 +729,70 @@ mod tests {
         );
     }
 
+    /// The address of a peer in the book is replaced when the peer tells a new one. The address of its
+    /// attached session is no word of the peer, so it stays, and it goes when the session is gone.
+    #[test]
+    fn a_new_address_of_a_peer_keeps_the_address_of_its_attached_session() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (server, server_hub) = endpoint_with_lookup().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let router = serve(&server, &server_hub, &admission);
+
+                let (client, client_hub) = endpoint_with_lookup().await;
+                let mut state = testing::fresh_state();
+                state.webrtc = Some(client_hub.clone());
+                state.address_book = lookup::address_book(&client);
+                let session = iroh::TransportAddr::Custom(
+                    habilis_network_iroh_webrtc_transport::custom_addr(server.id()),
+                );
+                let in_book = |node: &state::EventLoopState| {
+                    let info = node.address_book.get_endpoint_info(server.id());
+                    info.expect("the book has the peer").into_endpoint_addr()
+                };
+                let tells = |node: &mut state::EventLoopState, port: u16| {
+                    let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                    let address = EndpointAddr::new(server.id()).with_ip_addr(at);
+                    let number = Some(u32::from(port));
+                    node.note_card_address(testing::test_key("bob"), number, address.clone());
+                    node.register_addresses(server.id());
+                    address
+                };
+
+                let before = tells(&mut state, 4001);
+                assert_eq!(in_book(&state), before, "no session is attached");
+                dial_signal::dial_signal_with(
+                    &client,
+                    &state.address_book,
+                    server.addr(),
+                    &client_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("the signal round must attach a session");
+                web_rtc_signal_acceptor::register_session_addr(&state.address_book, server.id());
+
+                let mut during = tells(&mut state, 4002);
+                during.addrs.insert(session);
+                assert_eq!(in_book(&state), during, "the session is attached");
+
+                assert!(client_hub.detach(&server.id()), "a session is attached");
+                assert!(
+                    until(|| !client_hub.has_session(&server.id())).await,
+                    "the session is gone"
+                );
+                let after = tells(&mut state, 4003);
+                assert_eq!(in_book(&state), after, "the session is gone");
+
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
     /// The **reverse** of [`a_bare_id_dial_resolves_to_the_attached_session`],
     /// and the direction the native/web matrix caught missing: the *answerer*
     /// dialing the *offerer* by bare id. The production acceptor registers the
