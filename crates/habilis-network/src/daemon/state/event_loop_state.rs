@@ -1323,6 +1323,13 @@ impl EventLoopState {
         shown.count() + 1
     }
 
+    /// The number of peers in the roster: each live key, without this node. [`NameRefusal::peers`] is this
+    /// number, and 1 more when the other node of our nickname refuses too.
+    #[must_use]
+    pub fn roster_peers(&self) -> usize {
+        self.peers.len()
+    }
+
     /// Write `member_count` to the state file, if configured, carrying the current
     /// `ready` flag, and mirror the count into the advertise counter, if present. No-op for
     /// neither.
@@ -3435,7 +3442,7 @@ impl EventLoopState {
         Some(NameRefusal {
             nickname: own.clone(),
             refused_by: tally.peers_that_refuse + twin,
-            peers: self.peers.len() + twin,
+            peers: self.roster_peers() + twin,
             by_a_peer: tally.peers_that_refuse > 0,
             silent_secs: tally.silent_secs,
         })
