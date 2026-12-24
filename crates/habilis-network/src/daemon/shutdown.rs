@@ -182,8 +182,8 @@ pub(super) fn spawn_quit_signal_tasks(
     // on a host reparent.
     #[cfg(unix)]
     if exit_on_quit {
+        runtime_watch::spawn(quit_tx.clone());
         spawn_orphan_watch(quit_tx, owner);
-        runtime_watch::spawn();
     }
     Ok(quit_rx)
 }

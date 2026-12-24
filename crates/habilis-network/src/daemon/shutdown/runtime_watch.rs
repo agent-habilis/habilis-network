@@ -8,9 +8,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-use std::{process, thread};
+use std::{io, process, thread};
 
 use n0_future::time as n0future_time;
+use tokio::sync::mpsc as tokio_mpsc;
 
 /// How often the runtime beats, and how often the watch reads the beat.
 const BEAT_EVERY: Duration = Duration::from_secs(1);
@@ -22,19 +23,27 @@ const HELD_AFTER_WAKEUPS: u32 = 30;
 const ERROR_LINE_WAIT: Duration = Duration::from_secs(1);
 
 /// Start the beat on the runtime of the caller, and the watch on a thread of its own.
-pub(super) fn spawn() {
+///
+/// The run of the daemon owns the receiver of `quit_tx`. The watch ends when that receiver is
+/// gone: a run that returned has no runtime to watch.
+pub(super) fn spawn(quit_tx: tokio_mpsc::Sender<()>) {
     // the beat task writes the count and the watch thread reads it
     let beats = Arc::new(AtomicU64::new(0));
     tokio::spawn(beat(Arc::clone(&beats), BEAT_EVERY));
-    let spawned = thread::Builder::new()
+    let spawned: io::Result<thread::JoinHandle<()>> = thread::Builder::new()
         .name("runtime-watch".to_owned())
         .spawn(move || {
-            if watch(&beats, BEAT_EVERY, HELD_AFTER_WAKEUPS) == Runtime::Held {
+            let run_returned = || quit_tx.is_closed();
+            if watch(&beats, BEAT_EVERY, HELD_AFTER_WAKEUPS, run_returned) == Runtime::Held {
                 end_process();
             }
         });
     if let Err(error) = spawned {
-        tracing::warn!(%error, "no runtime watch: the thread did not start");
+        tracing::warn!(
+            target: "habilis_network::lifecycle",
+            %error,
+            "no runtime watch: the thread did not start"
+        );
     }
 }
 
@@ -50,6 +59,7 @@ fn end_process() -> ! {
         .name("runtime-watch-log".to_owned())
         .spawn(move || {
             tracing::error!(
+                target: "habilis_network::lifecycle",
                 wakeups = HELD_AFTER_WAKEUPS,
                 "the runtime ran no task; the daemon ends"
             );
@@ -59,9 +69,10 @@ fn end_process() -> ! {
     process::abort()
 }
 
+/// Beat for as long as a watch reads the count: the watch holds the other handle of `beats`.
 // the count is shared with the watch thread
 async fn beat(beats: Arc<AtomicU64>, every: Duration) {
-    loop {
+    while Arc::strong_count(&beats) > 1 {
         n0future_time::sleep(every).await;
         beats.fetch_add(1, Ordering::Relaxed);
     }
@@ -72,24 +83,32 @@ async fn beat(beats: Arc<AtomicU64>, every: Duration) {
 enum Runtime {
     /// The beat task lives, and the runtime did not run it.
     Held,
-    /// The runtime ended, and dropped the beat task with it.
+    /// The run returned, or the runtime ended and dropped the beat task with it.
     Ended,
 }
 
 /// Return [`Runtime::Held`] when the watch woke `held_after` times in sequence and saw no new
-/// beat, or [`Runtime::Ended`] when the beat task no longer exists.
+/// beat, or [`Runtime::Ended`] when `run_returned` says so or the beat task no longer exists.
 ///
 /// The watch counts its own wakeups, not time. A process that was stopped (SIGSTOP, a debugger,
 /// a machine that sleeps) wakes with an old beat, and that is one wakeup, not the length of the stop.
 ///
 /// The beat task holds the other handle of `beats`. A runtime that is held keeps its tasks, and a
-/// runtime that ended dropped them, so one handle left means that no beat can come.
-fn watch(beats: &Arc<AtomicU64>, every: Duration, held_after: u32) -> Runtime {
+/// runtime that ended dropped them, so one handle left means that no beat can come. A runtime that
+/// nothing drives after the run returned keeps the beat task and never polls it, so the beat alone
+/// cannot tell that case from a held runtime: `run_returned` does.
+fn watch(
+    // the count is shared with the beat task
+    beats: &Arc<AtomicU64>,
+    every: Duration,
+    held_after: u32,
+    run_returned: impl Fn() -> bool,
+) -> Runtime {
     let mut seen = beats.load(Ordering::Relaxed);
     let mut wakeups_without_beat = 0;
     while wakeups_without_beat < held_after {
         thread::sleep(every);
-        if Arc::strong_count(beats) == 1 {
+        if run_returned() || Arc::strong_count(beats) == 1 {
             return Runtime::Ended;
         }
         let now = beats.load(Ordering::Relaxed);
@@ -110,6 +129,7 @@ mod tests {
     use std::time::Duration;
     use std::{hint, thread};
 
+    use tokio::sync::mpsc as tokio_mpsc;
     use tokio::{runtime, time};
 
     use super::{Runtime, beat, watch};
@@ -119,24 +139,40 @@ mod tests {
     /// Long enough for the watch to return 5 times over.
     const WAIT: Duration = Duration::from_secs(1);
 
-    /// Run a current-thread runtime with the beat and `work`, and give what the watch returned
-    /// within [`WAIT`], if it returned.
-    fn watch_returns(work: impl Future<Output = ()> + Send + 'static) -> Option<Runtime> {
+    fn current_thread_runtime() -> runtime::Runtime {
+        runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+    }
+
+    /// The run of the daemon goes on.
+    const fn run_goes_on() -> bool {
+        false
+    }
+
+    /// Run a current-thread runtime with the beat and the task of `work`, and give what the watch
+    /// returned within [`WAIT`], if it returned. `work` gets the flag that ends a [`spin`].
+    // `work` shares the flag with the test, which ends the task with it
+    fn watch_returns<Work>(work: impl FnOnce(Arc<AtomicBool>) -> Work) -> Option<Runtime>
+    where
+        Work: Future<Output = ()> + Send + 'static,
+    {
+        // the flag is shared between the test and the task that holds the runtime
+        let held = Arc::new(AtomicBool::new(true));
+        let work = work(Arc::clone(&held));
         // the beat task of the runtime writes the count and the watch thread reads it
         let beats = Arc::new(AtomicU64::new(0));
         let (returned_tx, returned_rx) = mpsc::channel();
         let watched = Arc::clone(&beats);
         thread::spawn(move || {
-            let _ = returned_tx.send(watch(&watched, EVERY, HELD_AFTER));
+            let _ = returned_tx.send(watch(&watched, EVERY, HELD_AFTER, run_goes_on));
         });
         // the flag is shared between the test and the runtime thread that it ends
         let released = Arc::new(AtomicBool::new(false));
         let release = Arc::clone(&released);
         let runtime_thread = thread::spawn(move || {
-            let runtime = runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .expect("runtime");
+            let runtime = current_thread_runtime();
             runtime.block_on(async move {
                 tokio::spawn(beat(beats, EVERY));
                 tokio::spawn(work);
@@ -147,22 +183,15 @@ mod tests {
         });
         let returned = returned_rx.recv_timeout(WAIT).ok();
         released.store(true, Ordering::Relaxed);
-        HELD.store(false, Ordering::Relaxed);
+        held.store(false, Ordering::Relaxed);
         runtime_thread.join().expect("runtime thread");
         returned
     }
 
-    /// Whether the task of [`spin`] goes on.
-    static HELD: AtomicBool = AtomicBool::new(false);
-
     /// A task that never returns to the runtime, as the receive loop of the defect did.
-    #[expect(
-        clippy::unused_async,
-        reason = "the defect is a task that holds the runtime"
-    )]
-    async fn spin() {
-        HELD.store(true, Ordering::Relaxed);
-        while HELD.load(Ordering::Relaxed) {
+    // the flag is shared with the test that ends the task
+    async fn spin(held: Arc<AtomicBool>) {
+        while held.load(Ordering::Relaxed) {
             hint::spin_loop();
         }
     }
@@ -170,7 +199,7 @@ mod tests {
     #[test]
     fn a_runtime_that_a_task_holds_is_seen() {
         assert_eq!(
-            watch_returns(spin()),
+            watch_returns(spin),
             Some(Runtime::Held),
             "the watch saw the held runtime"
         );
@@ -178,24 +207,59 @@ mod tests {
 
     #[test]
     fn a_runtime_with_no_work_is_not_held() {
-        assert_eq!(watch_returns(async {}), None, "an idle runtime still beats");
+        assert_eq!(
+            watch_returns(|_| async {}),
+            None,
+            "an idle runtime still beats"
+        );
     }
 
     #[test]
     fn a_runtime_that_ended_is_not_held() {
         // the beat task of the runtime holds the other handle until the runtime drops it
         let beats = Arc::new(AtomicU64::new(0));
-        let runtime = runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("runtime");
+        let runtime = current_thread_runtime();
         drop(runtime.spawn(beat(Arc::clone(&beats), EVERY)));
         drop(runtime);
         assert_eq!(
-            watch(&beats, EVERY, HELD_AFTER),
+            watch(&beats, EVERY, HELD_AFTER, run_goes_on),
             Runtime::Ended,
             "no beat can come from a runtime that ended, and that is not a held runtime"
         );
+    }
+
+    #[test]
+    fn a_runtime_that_no_longer_runs_is_not_held() {
+        // the beat task of the runtime holds the other handle, and nothing polls that task
+        let beats = Arc::new(AtomicU64::new(0));
+        let runtime = current_thread_runtime();
+        drop(runtime.spawn(beat(Arc::clone(&beats), EVERY)));
+        let (quit_tx, quit_rx): (tokio_mpsc::Sender<()>, _) = tokio_mpsc::channel(1);
+        runtime.block_on(async move { drop(quit_rx) });
+        assert_eq!(
+            watch(&beats, EVERY, HELD_AFTER, || quit_tx.is_closed()),
+            Runtime::Ended,
+            "the run returned, so a runtime that nothing drives is not a held runtime"
+        );
+        drop(runtime);
+    }
+
+    #[test]
+    fn a_beat_ends_with_its_watch() {
+        let runtime = current_thread_runtime();
+        let ended: Result<_, time::error::Elapsed> = runtime.block_on(async {
+            // the test holds the handle of a watch, and then drops it as a watch that returned
+            let beats = Arc::new(AtomicU64::new(0));
+            let beating = tokio::spawn(beat(Arc::clone(&beats), EVERY));
+            time::sleep(EVERY * 3).await;
+            assert!(
+                !beating.is_finished(),
+                "the beat goes on while a watch reads it"
+            );
+            drop(beats);
+            time::timeout(WAIT, beating).await
+        });
+        assert!(ended.is_ok(), "the beat ended after its watch: {ended:?}");
     }
 
     #[test]
@@ -206,7 +270,7 @@ mod tests {
         let (returned_tx, returned_rx) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(move || {
-                let _ = returned_tx.send(watch(&watched, EVERY, HELD_AFTER));
+                let _ = returned_tx.send(watch(&watched, EVERY, HELD_AFTER, run_goes_on));
             });
             // No beat for 4 wakeups, then one beat: the count starts again, as after a stop of the
             // whole process, where the beat and the watch stop together.
