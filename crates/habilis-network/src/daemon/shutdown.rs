@@ -143,6 +143,8 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
 /// the default action terminated the daemon without cleanup, stranding a
 /// ghost pill on the statusline. Only SIGKILL stays uncatchable.
 ///
+/// A process that started with SIGHUP ignored (`nohup`) keeps it ignored: it asked to outlive its terminal.
+///
 /// On unix every handler is registered before this returns, not when its task first runs: a
 /// signal that comes before the registration takes the default action, which ends the process
 /// and leaves the state file.
@@ -164,12 +166,16 @@ pub(super) fn spawn_quit_signal_tasks(
         });
     }
     #[cfg(unix)]
-    for kind in [
-        unix::SignalKind::interrupt(),
-        unix::SignalKind::terminate(),
-        unix::SignalKind::hangup(),
-        unix::SignalKind::quit(),
-    ] {
+    let kinds = [
+        Some(unix::SignalKind::interrupt()),
+        Some(unix::SignalKind::terminate()),
+        (!process::hangup_ignored()).then(unix::SignalKind::hangup),
+        Some(unix::SignalKind::quit()),
+    ];
+    #[cfg(unix)]
+    let kinds = kinds.into_iter().flatten();
+    #[cfg(unix)]
+    for kind in kinds {
         let mut signal = unix::signal(kind)?;
         let signal_tx = quit_tx.clone();
         tokio::spawn(async move {
@@ -305,14 +311,14 @@ pub(super) fn never_quit() -> mpsc::Receiver<()> {
 #[cfg(all(unix, feature = "host"))]
 #[cfg(test)]
 mod tests {
-    use std::process::{Child, Command, ExitStatus};
+    use std::process::{Child, Command, ExitStatus, Output};
     use std::time::Duration;
 
     use tokio::sync::mpsc;
 
     use super::{Owner, orphan_watch_warranted, parent_lost, validate_owner_pid, watch_owner};
 
-    use crate::{membership, protocol};
+    use crate::{membership, protocol, util};
     use std::time::{Instant, Instant as std_Instant};
     use std::{env, process, thread};
     use tokio::time;
@@ -558,6 +564,30 @@ mod tests {
     /// in this variable.
     const SIGNAL_CHILD: &str = "HABILIS_TEST_EARLY_SIGNAL_CHILD";
 
+    /// Runs the test below again with `signal` to send, and gives the output of that run. `ignored` starts it with
+    /// SIGHUP ignored, as `nohup` does.
+    fn signal_child(signal: &str, ignored: bool) -> Output {
+        let binary = env::current_exe().expect("the test binary");
+        let mut command = if ignored {
+            let mut shell = Command::new("sh");
+            shell
+                .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
+                .arg(binary);
+            shell
+        } else {
+            Command::new(binary)
+        };
+        command
+            .args([
+                "--exact",
+                "daemon::shutdown::tests::each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SIGNAL_CHILD, signal);
+        command.output().expect("run the test binary")
+    }
+
     /// Each termination signal that comes right after the handlers are spawned reaches the quit
     /// channel.
     ///
@@ -586,17 +616,11 @@ mod tests {
                 return;
             }
             // TERM is what `leave` sends, HUP what a closing parent sends, INT is Ctrl-C.
-            for signal in ["-INT", "-TERM", "-HUP", "-QUIT"] {
-                let mut command = Command::new(env::current_exe().expect("the test binary"));
-                command
-                    .args([
-                        "--exact",
-                        "daemon::shutdown::tests::each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
-                    .env(SIGNAL_CHILD, signal);
-                let output = command.output().expect("run the test binary");
+            // A test run that itself ignores SIGHUP passes that on, and the rule for it is the test below.
+            let hangup = (!util::process::hangup_ignored()).then_some("-HUP");
+            let signals = ["-INT", "-TERM", "-QUIT"].into_iter().chain(hangup);
+            for signal in signals {
+                let output = signal_child(signal, false);
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 assert!(
                     stdout.contains(&format!("QUIT_RECEIVED {signal} true")),
@@ -605,5 +629,16 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn a_hangup_that_a_process_starts_with_ignored_does_not_reach_the_quit_channel() {
+        let output = signal_child("-HUP", true);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("QUIT_RECEIVED -HUP false"),
+            "a closed terminal must not stop a node that started with `nohup` (child {}): {stdout}",
+            output.status
+        );
     }
 }

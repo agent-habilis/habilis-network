@@ -1771,7 +1771,7 @@ dependencies = [
  "habilis-network",
  "habilis-network-stream",
  "habilis-network-test-tracing",
- "libc",
+ "habilis-network-util",
  "serde_json",
  "tokio",
  "tracing-subscriber",
