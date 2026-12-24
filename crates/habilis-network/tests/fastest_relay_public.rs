@@ -218,6 +218,8 @@ fn two_members_on_different_fastest_relays_form_a_mesh() {
 
         second.set_delay(FAR_MS);
         third.set_delay(NEAR_MS);
+        // The joiner is another process in real use, so it measures for itself.
+        test_relay::forget_relay_speeds();
         let mesh = creator.membership.node.mesh_id().to_string();
         let joiner = Member::open(&Member::options("joiner").mesh(Some(mesh))).await;
         let joiner_home = wait_for_move(&meeting.url, &third.url).await;

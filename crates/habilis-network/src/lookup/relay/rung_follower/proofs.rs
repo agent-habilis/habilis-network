@@ -36,6 +36,7 @@ const TIMES: HomingTimes = HomingTimes {
     return_backoff_max: Duration::from_secs(8),
     return_hold: Duration::from_secs(4),
     settle: Duration::from_secs(1),
+    remeasure: Duration::from_mins(5),
 };
 
 /// The list of the proofs: rung 0 is the best, and the follower is on rung 2.

@@ -20,6 +20,7 @@ mod return_watch;
 mod rung_decision;
 mod rung_follower;
 mod rung_refresh;
+mod speed_book;
 mod stoppable_task;
 
 #[cfg(test)]
@@ -41,12 +42,14 @@ pub use relay_path::RelayPath;
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
 pub(crate) use rung_refresh::RungRefresh;
+#[cfg(any(test, feature = "iroh-test-utils"))]
+pub(super) use speed_book::forget as forget_speeds;
 pub(crate) use stoppable_task::StoppableTask;
 
 use crate::protocol::meshes::RelayChoice;
 use crate::util::tuning::{
     self, RELAY_LIVENESS_FAILS_TO_EVICT, RELAY_REPROBE_BACKOFF_MAX, RELAY_REPROBE_BACKOFF_MIN,
-    RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER, RELAY_SPEED_GRACE,
+    RELAY_RUNG_PROBE, RELAY_RUNG_STAGGER, RELAY_SPEED_GRACE, RELAY_SPEED_MAX_AGE,
 };
 use n0_future::time::Instant;
 use n0_future::{task as n0future_task, time as n0future_time};
@@ -225,6 +228,9 @@ struct HomingTimes {
     /// How long a move in place waits for the new relay to become the home, before a read of it
     /// can count as a failure.
     settle: Duration,
+    /// How often a peer endpoint measures the speeds of its list again, and for how long a
+    /// measurement of the process stays good.
+    remeasure: Duration,
 }
 
 impl HomingTimes {
@@ -239,54 +245,61 @@ impl HomingTimes {
             return_backoff_max: tuning::relay_reprobe_backoff_max(),
             return_hold: tuning::relay_return_hold(),
             settle: tuning::relay_home_settle(),
+            remeasure: RELAY_SPEED_MAX_AGE,
         }
     }
 }
 
 impl Homing {
-    /// Order the list by speed, move to its first rung, and follow it until the endpoint closes
+    /// Home on the fastest rung of the list, and follow it until the endpoint closes
     /// ([`follow_rung`]). The endpoint swaps its own relay map in place, because a peer endpoint
     /// cannot be rebuilt under its owner.
     pub(super) fn follow(self, endpoint: Endpoint) {
-        drop(n0future_task::spawn(async move {
-            let times = HomingTimes::live();
-            let homing = self.fastest_first(&endpoint, times.probe).await;
-            if !endpoint.is_closed() {
-                drop(homing.follow_with(endpoint, times));
-            }
-        }));
-    }
-
-    /// The same list with the fastest rung first, and the endpoint homed on it. Only the home of
-    /// this member changes: the beacon keeps the order of the list, because a joiner that knows
-    /// only the mesh id looks for it there. The address of a member names its home, so members on
-    /// different rungs reach each other.
-    async fn fastest_first(self, endpoint: &Endpoint, probe: Duration) -> Self {
-        let speeds = rung_speeds(&self.list, probe, endpoint).await;
-        let list = by_speed(&speeds, &self.rung);
-        let rung = list.first().unwrap_or(&self.rung).clone();
-        if rung != self.rung && !endpoint.is_closed() {
-            tracing::info!(target: "habilis_network::lookup", from = %self.rung, to = %rung, kind = "fastest", "peer endpoint moves to another relay rung");
-            move_relay_in_place(endpoint, &self.rung, &rung).await;
-        }
-        Self { list, rung }
+        drop(self.follow_with(endpoint, HomingTimes::live()));
     }
 
     /// [`Self::follow`] with its times as parameters. It returns the task, which ends when the
-    /// endpoint closes.
+    /// endpoint closes. Only the home of this member changes: the beacon keeps the order of the
+    /// list, because a joiner that knows only the mesh id looks for it there. The address of a
+    /// member names its home, so members on different rungs reach each other.
     fn follow_with(self, endpoint: Endpoint, times: HomingTimes) -> n0future_task::JoinHandle<()> {
         n0future_task::spawn(async move {
-            follow_rung(
-                &endpoint,
-                &self.list,
-                self.rung,
-                times,
-                Mover::InPlace,
-                None,
-            )
-            .await;
+            let Self { list, mut rung } = self;
+            let oldest = Instant::now().checked_sub(times.remeasure);
+            if let Some(fastest) =
+                faster_rung(&list, &rung, times.probe, oldest, &endpoint, None).await
+            {
+                move_peer(&endpoint, &rung, &fastest, "fastest").await;
+                rung = fastest;
+            }
+            follow_rung(&endpoint, &list, rung, times, Mover::InPlace, None).await;
         })
     }
+}
+
+/// The rung that a member on `rung` moves to, by the speeds of `list` as measured at `not_before`
+/// or later: the first of [`by_speed`]. `None` to stay: the member prefers its rung, no relay
+/// answered, or it ended.
+async fn faster_rung(
+    list: &[RelayUrl],
+    rung: &RelayUrl,
+    probe: Duration,
+    not_before: Option<Instant>,
+    endpoint: &Endpoint,
+    stop: Option<&watch::Receiver<()>>,
+) -> Option<RelayUrl> {
+    let speeds = speed_book::speeds(list, probe, not_before, ended(endpoint, stop)).await?;
+    if speeds.iter().all(|speed| speed.took.is_none()) {
+        return None;
+    }
+    let first = by_speed(&speeds, rung).into_iter().next();
+    first.filter(|next| next != rung && !is_ended(endpoint, stop))
+}
+
+/// Move the home of a peer endpoint from `rung` to `next`, and log why.
+async fn move_peer(endpoint: &Endpoint, rung: &RelayUrl, next: &RelayUrl, kind: &str) {
+    tracing::info!(target: "habilis_network::lookup", from = %rung, to = %next, kind, "peer endpoint moves to another relay rung");
+    move_relay_in_place(endpoint, rung, next).await;
 }
 
 /// What a member does with a rung that its follower picks.
@@ -335,11 +348,13 @@ impl MoveKind {
 ///
 /// A walk that finds no rung (a full outage: a sleep, Wi-Fi off) keeps the member on its rung, the
 /// peer and the beacon alike. The next failed reads walk again, and the first rung that comes back
-/// wins. The beacon is not demoted to no relay: that would drop its endpoint and wait out the
+/// wins. The peer endpoint does not walk: it measures the speeds of the list again, and moves to the
+/// fastest rung that answers. It does so too each [`RELAY_SPEED_MAX_AGE`](tuning::RELAY_SPEED_MAX_AGE),
+/// so it has no return rounds. The beacon is not demoted to no relay: that would drop its endpoint and wait out the
 /// backoff of the relay-less monitor (30 s to 5 min) after the outage, while the peers stay. The
 /// rendezvous address names every rung, so a beacon on its dead rung costs a joiner nothing.
 ///
-/// On a later rung, the member probes the rungs below it each [`RELAY_RETURN_PROBE_INTERVAL`](tuning::RELAY_RETURN_PROBE_INTERVAL), in a
+/// On a later rung, the beacon probes the rungs below it each [`RELAY_RETURN_PROBE_INTERVAL`](tuning::RELAY_RETURN_PROBE_INTERVAL), in a
 /// task beside the liveness reads, so a slow round never holds back a read. It returns to the
 /// lowest rung that answered every round for [`RELAY_RETURN_HOLD`](tuning::RELAY_RETURN_HOLD). A round that finds no lower
 /// rung doubles the wait to the next round, up to [`RELAY_REPROBE_BACKOFF_MAX`].
@@ -359,7 +374,15 @@ async fn follow_rung(
         ) => matches!(connected, Ok(true)),
         () = ended(endpoint, stop) => return,
     };
-    let mut follower = RungFollower::new(list, rung, times, connected_at_start, Instant::now());
+    // The follower walks and returns by these rungs. A peer endpoint does neither: it measures.
+    let ladder = match mover {
+        Mover::InPlace => &[],
+        Mover::Publish(..) => list,
+    };
+    let mut follower = RungFollower::new(ladder, rung, times, connected_at_start, Instant::now());
+    // The first failed read of the run of failures that the rung is in.
+    let mut failed_since = (!connected_at_start).then(Instant::now);
+    let mut measure_at = Instant::now() + times.remeasure;
     let mut round: Option<ReturnRound> = None;
     // After a move in place the old relay stays the home until the new one connects, so a read of
     // the new rung finds it not connected for a while. Those reads count as alive, until the new
@@ -368,10 +391,28 @@ async fn follow_rung(
     loop {
         if let Some(walk) = follower.walk_due() {
             cancel_round(&mut round).await;
-            let selected = walk_until_ended(endpoint, stop, |walk_stopped| async move {
-                select_bootstrap_rung(&walk, times.probe, Some(&walk_stopped)).await
-            })
-            .await;
+            let selected = match mover {
+                // A kept result serves only if it is newer than the failure.
+                Mover::InPlace => {
+                    let failed = failed_since.take().unwrap_or_else(Instant::now);
+                    measure_at = Instant::now() + times.remeasure;
+                    faster_rung(
+                        list,
+                        follower.rung(),
+                        times.probe,
+                        Some(failed),
+                        endpoint,
+                        stop,
+                    )
+                    .await
+                }
+                Mover::Publish(..) => {
+                    walk_until_ended(endpoint, stop, |walk_stopped| async move {
+                        select_bootstrap_rung(&walk, times.probe, Some(&walk_stopped)).await
+                    })
+                    .await
+                }
+            };
             if is_ended(endpoint, stop) {
                 return;
             }
@@ -403,6 +444,18 @@ async fn follow_rung(
                 let settling = settling_until.is_some_and(|until| Instant::now() < until);
                 let alive = (connected && probes_answer(endpoint)) || settling;
                 follower.read(alive, Instant::now());
+                failed_since = (!alive).then(|| failed_since.unwrap_or_else(Instant::now));
+                if matches!(mover, Mover::InPlace) && Instant::now() >= measure_at {
+                    measure_at = Instant::now() + times.remeasure;
+                    let oldest = Instant::now().checked_sub(times.remeasure);
+                    let faster =
+                        faster_rung(list, follower.rung(), times.probe, oldest, endpoint, stop);
+                    if let Some(next) = faster.await {
+                        move_peer(endpoint, follower.rung(), &next, "fastest").await;
+                        follower.moved(next, Instant::now());
+                        settling_until = Some(Instant::now() + times.settle);
+                    }
+                }
             }
             Wake::Round(answered, ended_at) => {
                 if let Some(lower) = follower.round_ended(&answered, ended_at, Instant::now()) {
@@ -479,8 +532,7 @@ impl Mover<'_> {
         let kind_name = kind.name();
         match (self, kind) {
             (Self::InPlace, _) => {
-                tracing::info!(target: "habilis_network::lookup", from = %rung, to = %next, kind = kind_name, "peer endpoint moves to another relay rung");
-                move_relay_in_place(endpoint, rung, &next).await;
+                move_peer(endpoint, rung, &next, kind_name).await;
                 Some(next)
             }
             (Self::Publish(rung_tx, generation), MoveKind::Lower) => {
@@ -612,24 +664,24 @@ where
 
 /// Time a relay connection to each rung of `list` at once, in the order of the list. It waits
 /// [`RELAY_SPEED_GRACE`] after the first answer and no longer: a later rung is not the fastest. It
-/// ends early when `endpoint` closes. Every probe closes its endpoint before this returns.
+/// ends early once `stop`'s sender is dropped. Every probe closes its endpoint before this returns.
 async fn rung_speeds(
     list: &[RelayUrl],
     probe: Duration,
-    endpoint: &Endpoint,
+    stop: &watch::Receiver<()>,
 ) -> Vec<RungSpeed<RelayUrl>> {
     use futures_util::StreamExt as _;
 
-    let (stop, stopped) = watch::channel(());
-    let mut stop = Some(stop);
+    let (stop_probes, probes_stopped) = watch::channel(());
+    let mut stop_probes = Some(stop_probes);
     let mut probes: FuturesUnordered<_> = list
         .iter()
         .enumerate()
         .map(|(index, rung)| {
-            let stopped = stopped.clone();
+            let probes_stopped = probes_stopped.clone();
             async move {
                 let started = Instant::now();
-                let reachable = relay_rung_reachable_at(rung, probe, Some(stopped)).await;
+                let reachable = relay_rung_reachable_at(rung, probe, Some(probes_stopped)).await;
                 (index, reachable.map(|at| at.duration_since(started)))
             }
         })
@@ -664,8 +716,8 @@ async fn rung_speeds(
                     grace = Some(Instant::now() + RELAY_SPEED_GRACE);
                 }
             }
-            () = grace_ends, if stop.is_some() => stop = None,
-            _closed = endpoint.closed(), if stop.is_some() => stop = None,
+            () = grace_ends, if stop_probes.is_some() => stop_probes = None,
+            () = stopped(Some(stop.clone())), if stop_probes.is_some() => stop_probes = None,
         }
     }
 }
@@ -1548,6 +1600,7 @@ mod tests {
             return_backoff_max: std_Duration::from_hours(1),
             return_hold: hold,
             settle: std_Duration::from_secs(10),
+            remeasure: std_Duration::from_hours(1),
         }
     }
 
@@ -1579,22 +1632,30 @@ mod tests {
     /// **A follower does not walk while the home relay of a move in place is still connecting.**
     ///
     /// The old relay stays the home until the new one connects, and a read of the new rung before
-    /// that finds it not connected. Rung 0 takes 2 s to connect, and 2 failed reads of 0.5 s start a
-    /// walk, so a follower that counts those reads walks 1 s after the return, and a failed walk
-    /// of a healthy beacon sheds it. The reads of the new rung count once it is the home.
+    /// that finds it not connected. Rung 0 takes 1 s to connect, and 2 failed reads of 0.5 s start a
+    /// walk, so a follower that counts those reads walks 1 s after the move. The reads of the new
+    /// rung count once it is the home. Rung 0 is silent at the start, so the member moves to it
+    /// after a later measurement, not before the follower reads.
     #[test]
     fn a_follower_does_not_walk_while_the_relay_of_a_move_in_place_connects() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             allow_refused_rung_warnings();
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh_relay::server::http_server",
+                "error accepting upgraded connection",
+            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let first = spawn_slow_relay(&real_one, std_Duration::from_secs(1)).await;
+            let slow = spawn_slow_relay(&real_one, std_Duration::from_secs(1)).await;
+            let (first, silent) = spawn_switchable_relay(&slow).await;
+            silent.store(true, Ordering::SeqCst);
+            let second = spawn_slow_relay(&second, std_Duration::from_secs(2)).await;
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
                 .relay_mode(super::one_rung_mode(Some(&second)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             home_of(&endpoint).await;
-            let mut times = return_times(std_Duration::from_secs(2));
+            let mut times = measure_times(std_Duration::from_secs(3));
             times.interval = std_Duration::from_millis(500);
             times.probe = std_Duration::from_secs(8);
             let homing = super::Homing {
@@ -1604,6 +1665,8 @@ mod tests {
             let before = walks_ended();
             let follower = homing.follow_with(endpoint.clone(), times);
 
+            time::sleep(std_Duration::from_secs(1)).await;
+            silent.store(false, Ordering::SeqCst);
             let returned =
                 time::timeout(std_Duration::from_secs(30), home_becomes(&endpoint, &first)).await;
             time::sleep(std_Duration::from_secs(6)).await;
@@ -1612,84 +1675,9 @@ mod tests {
             endpoint.close().await;
             drop(follower.await);
 
-            assert!(returned.is_ok(), "the endpoint never returned to rung 0");
+            assert!(returned.is_ok(), "the endpoint never moved to rung 0");
             assert_eq!(walks, 0, "the follower walked while rung 0 connected");
             assert_eq!(home, vec![first], "the endpoint left rung 0 again");
-        });
-    }
-
-    /// **A peer endpoint returns to rung 0 once rung 0 answers again for the hold time.**
-    ///
-    /// Rung 0 refuses the relay connection, so the endpoint moves to rung 1. Then rung 0 comes
-    /// back. A move on failure alone keeps the endpoint on rung 1 for good: rung 1 never fails.
-    /// The endpoint probes the rungs below its own, and returns once rung 0 answered every round
-    /// for the hold time, not before: about 6 s after rung 0 comes back, with a hold of 4 s. The
-    /// bound is 15 s, well before a later walk of the list could find rung 0 by another path.
-    #[test]
-    fn a_peer_endpoint_returns_to_rung_0_after_the_hold() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Lost connection to relay server",
-            );
-            let (real, _real_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let (front, half_open) = spawn_switchable_relay(&real).await;
-            let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
-                .relay_mode(super::one_rung_mode(Some(&front)));
-            let endpoint = builder.bind().await.expect("bind the endpoint");
-            let homing = super::Homing {
-                list: vec![front.clone(), second.clone()],
-                rung: front.clone(),
-            };
-            let hold = std_Duration::from_secs(4);
-            let follower = homing.follow_with(endpoint.clone(), return_times(hold));
-            assert_eq!(
-                home_of(&endpoint).await,
-                vec![front.clone()],
-                "the first home relay"
-            );
-
-            half_open.store(true, Ordering::SeqCst);
-            let moved = time::timeout(
-                std_Duration::from_secs(30),
-                home_becomes(&endpoint, &second),
-            )
-            .await;
-            half_open.store(false, Ordering::SeqCst);
-            let back_at = time::Instant::now();
-            let walks_at_back = walks_ended();
-            let returned =
-                time::timeout(std_Duration::from_secs(15), home_becomes(&endpoint, &front)).await;
-            let took = back_at.elapsed();
-            // The move is in place: the reads of the new rung count only once it is the home, so
-            // the follower walks no more.
-            time::sleep(std_Duration::from_secs(8)).await;
-            let walks_after_back = walks_ended() - walks_at_back;
-            endpoint.close().await;
-            drop(follower.await);
-
-            assert!(moved.is_ok(), "the endpoint never left the dead rung 0");
-            assert!(
-                returned.is_ok(),
-                "the endpoint stayed on rung 1 for 15 s after rung 0 came back"
-            );
-            assert!(
-                took >= hold,
-                "the endpoint returned {took:?} after rung 0 came back, before the hold of {hold:?}"
-            );
-            assert_eq!(
-                walks_after_back, 0,
-                "the follower walked the list after a return in place, while its home moved"
-            );
         });
     }
 
@@ -2028,10 +2016,10 @@ mod tests {
     /// periodic report, every 20 to 26 s, has no preferred relay for one period. A liveness read
     /// that takes that as a dead rung evicts a healthy rung and walks the list.
     ///
-    /// A walk probes rung 0 first, at once, with an endpoint of its own, and that endpoint is a new
-    /// client key of the relay. The endpoint under test is the only other client of rung 0, so a
-    /// count of 1 says that no walk started. The count of rung 1 cannot say it: a healthy rung 0
-    /// answers inside the stagger, the walk stops there, and rung 1 sees nothing.
+    /// A measurement after a failure probes rung 0 with an endpoint of its own, and that endpoint
+    /// is a new client key of the relay. The endpoint under test and the probe of the first
+    /// measurement are the only other clients of rung 0, so a count of 2 says that the member
+    /// judged its rung alive all the time.
     #[test]
     #[ignore = "60 s: waits for 2 periods of the net report of iroh"]
     fn a_peer_on_a_healthy_rung_without_qad_is_not_evicted() {
@@ -2055,8 +2043,8 @@ mod tests {
             drop(follower.await);
 
             assert_eq!(
-                clients, 1,
-                "the endpoint judged its healthy rung dead and walked the list: a probe endpoint of the walk joined rung 0"
+                clients, 2,
+                "the endpoint judged its healthy rung dead and measured the list again: a probe endpoint joined rung 0"
             );
         });
     }
@@ -2259,7 +2247,7 @@ mod tests {
     ///
     /// Rung 0 accepts connections and never answers, so each return round waits its full probe
     /// window of 8 s. While a round runs, the home rung starts to refuse the relay connection.
-    /// The endpoint must judge it dead within 2 reads, not after the round: then the walk of 8 s
+    /// The beacon must judge it dead within 2 reads, not after the round: then the walk of 8 s
     /// finds rung 2, about 10 s after the refusal. A round that blocks the reads adds its 8 s.
     #[test]
     #[ignore = "25 s: waits for a return round and a walk of 8 s each"]
@@ -2284,10 +2272,7 @@ mod tests {
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
                 .relay_mode(super::one_rung_mode(Some(&front)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
-            let homing = super::Homing {
-                list: vec![silent, front.clone(), third.clone()],
-                rung: front.clone(),
-            };
+            let list = vec![silent, front.clone(), third.clone()];
             let times = super::HomingTimes {
                 probe: std_Duration::from_secs(8),
                 interval: std_Duration::from_secs(1),
@@ -2295,8 +2280,15 @@ mod tests {
                 return_backoff_max: std_Duration::from_hours(1),
                 return_hold: std_Duration::from_hours(1),
                 settle: std_Duration::from_secs(10),
+                remeasure: std_Duration::from_hours(1),
             };
-            let follower = homing.follow_with(endpoint.clone(), times);
+            let (rung_tx, mut rung_rx): (mpsc::UnboundedSender<RungDecision>, _) =
+                mpsc::unbounded_channel();
+            let (of_endpoint, rung) = (endpoint.clone(), front.clone());
+            let follower = n0future_task::spawn(async move {
+                let mover = super::Mover::Publish(&rung_tx, super::Generation::next());
+                super::follow_rung(&of_endpoint, &list, rung, times, mover, None).await;
+            });
             assert_eq!(
                 home_of(&endpoint).await,
                 vec![front],
@@ -2307,16 +2299,20 @@ mod tests {
 
             half_open.store(true, Ordering::SeqCst);
             let refused_at = time::Instant::now();
-            let moved =
-                time::timeout(std_Duration::from_secs(30), home_becomes(&endpoint, &third)).await;
+            let published = time::timeout(std_Duration::from_secs(30), rung_rx.recv()).await;
             let took = refused_at.elapsed();
             endpoint.close().await;
             drop(follower.await);
 
-            assert!(moved.is_ok(), "the endpoint never left the refusing rung");
+            let decision = published.ok().flatten();
+            assert_eq!(
+                decision.and_then(|decision| decision.rung),
+                Some(third),
+                "the beacon never left the refusing rung"
+            );
             assert!(
                 took < std_Duration::from_secs(13),
-                "the endpoint left the refusing rung {took:?} after the refusal: the round held \
+                "the beacon left the refusing rung {took:?} after the refusal: the round held \
                  back the liveness read"
             );
         });
@@ -2608,6 +2604,7 @@ mod tests {
                 return_backoff_max: std_Duration::from_hours(1),
                 return_hold: std_Duration::from_hours(1),
                 settle: std_Duration::from_secs(10),
+                remeasure: std_Duration::from_hours(1),
             };
             let follower = homing.follow_with(endpoint.clone(), times);
 
@@ -2768,6 +2765,127 @@ mod tests {
         time::sleep(std_Duration::from_millis(500)).await;
     }
 
+    /// Times for a test of the measurements of a peer endpoint: short liveness reads, and a
+    /// measurement every `remeasure`.
+    fn measure_times(remeasure: std_Duration) -> super::HomingTimes {
+        super::HomingTimes {
+            remeasure,
+            ..return_times(std_Duration::from_hours(1))
+        }
+    }
+
+    /// **A relay that was silent at the start becomes the home after the next measurement, once it
+    /// is the fastest.**
+    #[test]
+    fn a_peer_endpoint_takes_a_relay_that_comes_back_at_the_next_measurement() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            allow_refused_rung_warnings();
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh_relay::server::http_server",
+                "error accepting upgraded connection",
+            );
+            let (slow, _slow_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let slow = spawn_slow_relay(&slow, std_Duration::from_millis(400)).await;
+            let (behind, _back_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let (back, silent) = spawn_switchable_relay(&behind).await;
+            silent.store(true, Ordering::SeqCst);
+            let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
+                .relay_mode(super::one_rung_mode(Some(&slow)));
+            let endpoint = builder.bind().await.expect("bind the endpoint");
+            let homing = super::Homing {
+                list: vec![slow.clone(), back.clone()],
+                rung: slow.clone(),
+            };
+            let follower =
+                homing.follow_with(endpoint.clone(), measure_times(std_Duration::from_secs(3)));
+            home_of(&endpoint).await;
+            time::sleep(std_Duration::from_secs(2)).await;
+            let before = home_of(&endpoint).await;
+
+            silent.store(false, Ordering::SeqCst);
+            let moved =
+                time::timeout(std_Duration::from_secs(20), home_becomes(&endpoint, &back)).await;
+            endpoint.close().await;
+            drop(follower.await);
+
+            assert_eq!(before, vec![slow], "the silent relay is not the home");
+            assert!(moved.is_ok(), "the relay that came back is not the home");
+        });
+    }
+
+    /// **After its home relay dies, a peer endpoint goes to the fastest live relay, not to the next
+    /// one of the list.**
+    #[test]
+    fn a_peer_endpoint_goes_to_the_fastest_live_relay_when_its_home_dies() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            allow_refused_rung_warnings();
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh_relay::server::http_server",
+                "error accepting upgraded connection",
+            );
+            let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let (home, dead) = spawn_switchable_relay(&behind).await;
+            let (far, _far_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let far = spawn_slow_relay(&far, std_Duration::from_millis(600)).await;
+            let (near, _near_server) = test_relay::spawn_plain().await.expect("a local relay");
+            // Slower than the home, so the home stays while it lives.
+            let near = spawn_slow_relay(&near, std_Duration::from_millis(200)).await;
+            let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
+                .relay_mode(super::one_rung_mode(Some(&home)));
+            let endpoint = builder.bind().await.expect("bind the endpoint");
+            let homing = super::Homing {
+                list: vec![home.clone(), far, near.clone()],
+                rung: home.clone(),
+            };
+            let follower =
+                homing.follow_with(endpoint.clone(), measure_times(std_Duration::from_hours(1)));
+            home_of(&endpoint).await;
+            time::sleep(std_Duration::from_secs(2)).await;
+            let before = home_of(&endpoint).await;
+
+            dead.store(true, Ordering::SeqCst);
+            let moved =
+                time::timeout(std_Duration::from_secs(30), home_becomes(&endpoint, &near)).await;
+            endpoint.close().await;
+            drop(follower.await);
+
+            assert_eq!(before, vec![home], "the home before it dies");
+            assert!(
+                moved.is_ok(),
+                "the endpoint is not on the fastest live relay"
+            );
+        });
+    }
+
+    /// **2 peer endpoints with one list measure it once, and an endpoint that is built while the
+    /// result is fresh measures nothing.**
+    #[test]
+    fn peer_endpoints_with_one_list_share_one_measurement() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (first, _first_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let (second, second_server) = test_relay::spawn_plain().await.expect("a local relay");
+            let lookups = lookups_on(vec![first, second]);
+            let (one, two) =
+                tokio::join!(build_peer_endpoint(&lookups), build_peer_endpoint(&lookups));
+            let (one, two) = (one.expect("a peer endpoint"), two.expect("a peer endpoint"));
+            wait_for_speed_probes(&second_server, 1).await;
+            time::sleep(std_Duration::from_secs(1)).await;
+            let together = relay_clients(&second_server);
+
+            let later = build_peer_endpoint(&lookups)
+                .await
+                .expect("a peer endpoint");
+            time::sleep(std_Duration::from_secs(2)).await;
+            let after = relay_clients(&second_server);
+            one.close().await;
+            two.close().await;
+            later.close().await;
+
+            assert_eq!(together, 1, "2 endpoints built together probe once");
+            assert_eq!(after, 1, "an endpoint with a fresh result probes nothing");
+        });
+    }
+
     /// A relay URL on a local port that refuses connections.
     fn refused_rung() -> RelayUrl {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free loopback port");
@@ -2926,7 +3044,8 @@ mod tests {
                 vec![first.clone()],
                 "the blob endpoint"
             );
-            wait_for_speed_probes(&second_server, 2).await;
+            // Both endpoints read one measurement.
+            wait_for_speed_probes(&second_server, 1).await;
             assert_eq!(home_of(&member).await, vec![first], "the member endpoint");
             blob.close().await;
             member.close().await;
