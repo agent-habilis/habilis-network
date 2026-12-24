@@ -14,7 +14,6 @@ use std::{fs, process};
 use habilis_network::embed::{
     AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, NodeEvent, NodeSink,
 };
-use habilis_network::membership;
 use habilis_network::net::Bind;
 use habilis_network::protocol::messages::{Authored, MessageBody};
 use habilis_network::protocol::{AppFrameParams, AppTag, Message, Nickname};
@@ -22,6 +21,8 @@ use habilis_network::runtime::{
     EventLoopConfig, Node, SetupError, SetupKind, SetupParams, SignalHandling, setup_mesh,
 };
 use habilis_network::util::tuning::{self, Tuning};
+use habilis_network::{membership, ops};
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
@@ -38,6 +39,24 @@ type TickCount = Arc<AtomicUsize>;
 struct TestApp {
     /// How many times the engine called the periodic work of the application.
     ticks: TickCount,
+    /// The ping round that a caller waits for, as an application keeps it.
+    waited: Option<WaitedRound>,
+}
+
+type PingRows = Vec<(Nickname, u64)>;
+
+/// The rows of a ping round, and the caller that waits for them.
+type WaitedRound = (
+    oneshot::Receiver<PingRows>,
+    oneshot::Sender<Option<PingRows>>,
+);
+
+/// What a test asks a run to do.
+enum Request {
+    /// Broadcast one frame on the raw sender of the engine, and answer with the outcome.
+    Broadcast(oneshot::Sender<Result<(), String>>),
+    /// Start a ping round. The answer is its rows, or `None` when the round ended with no report.
+    Ping(oneshot::Sender<Option<PingRows>>),
 }
 
 #[habilis_network::async_trait]
@@ -58,7 +77,7 @@ impl NodeApp for TestApp {
 
 #[habilis_network::async_trait]
 impl NodeDriver for TestApp {
-    type Session = RawBroadcast;
+    type Session = Request;
     type Http = ();
     type Ipc = ();
 
@@ -68,10 +87,21 @@ impl NodeDriver for TestApp {
 
     async fn handle_session(
         &mut self,
-        reply: Self::Session,
-        _state: &mut EventLoopState,
+        request: Self::Session,
+        state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
     ) -> bool {
+        let reply = match request {
+            Request::Broadcast(reply) => reply,
+            Request::Ping(caller) => {
+                let (rows_tx, rows) = oneshot::channel();
+                ops::start_ping_round(state, context, Some(rows_tx))
+                    .await
+                    .expect("the run is a member");
+                self.waited = Some((rows, caller));
+                return true;
+            }
+        };
         let params = AppFrameParams::new(
             AppTag::try_new("app_msg").expect("a tag"),
             None,
@@ -85,10 +115,22 @@ impl NodeDriver for TestApp {
         let _ = reply.send(sent.map_err(|error| error.to_string()));
         true
     }
-}
 
-/// Asks a run to broadcast one frame on the raw sender of the engine, and takes its answer.
-type RawBroadcast = oneshot::Sender<Result<(), String>>;
+    fn drain_surfaced(&mut self) {
+        let Some((rows, _)) = self.waited.as_mut() else {
+            return;
+        };
+        let told = match rows.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(rows) => Some(rows),
+            Err(TryRecvError::Closed) => None,
+        };
+        if let Some((_, caller)) = self.waited.take() {
+            // The test stopped listening: it has what it waited for.
+            let _ = caller.send(told);
+        }
+    }
+}
 
 /// What a test waits for from a run or from a start.
 #[derive(Debug)]
@@ -177,8 +219,19 @@ struct Pair {
     _folder: TestFolder,
 }
 
-/// Start a run, with `owner` as its owner, and then a run of a copy of its member.
-async fn superseded_pair(name: &str, owner: Option<u32>) -> Pair {
+/// The first run of a member, before a run of a copy of its member starts.
+struct FirstRun {
+    old: PathBuf,
+    new: PathBuf,
+    mesh: String,
+    run: Node<TestApp>,
+    ticks: TickCount,
+    heard: mpsc::UnboundedReceiver<Heard>,
+    folder: TestFolder,
+}
+
+/// Start the first run of a member, with `owner` as its owner.
+async fn first_run(name: &str, owner: Option<u32>) -> FirstRun {
     // A short base, as a unix socket path is capped at 104 bytes on macOS.
     let folder =
         TestFolder(PathBuf::from("/tmp").join(format!("habilis-{name}-{}", process::id())));
@@ -189,7 +242,7 @@ async fn superseded_pair(name: &str, owner: Option<u32>) -> Pair {
 
     let loopback = membership::JoinOptions::default().bind(Bind::Loopback);
     let (create, _) = membership::resolve_kind(&loopback, None).expect("a new mesh");
-    let (heard_tx, mut heard) = mpsc::unbounded_channel();
+    let (heard_tx, heard) = mpsc::unbounded_channel();
     let mut config = setup(create, old.clone(), heard_tx)
         .await
         .expect("the setup of the first run");
@@ -198,35 +251,63 @@ async fn superseded_pair(name: &str, owner: Option<u32>) -> Pair {
     }
     let (old_run, old_ticks) = spawn_counted(config);
     let mesh = old_run.mesh_id().to_string();
-
-    // The same member: a copy of the key and of the run counter of the first run.
-    for file in ["member.key", "member.run"] {
-        fs::copy(old.join(file), new.join(file)).expect("a copy of the first run's file");
-    }
-    let (new_tx, _new_heard) = mpsc::unbounded_channel();
-    let joined = setup(join_of(&mesh), new.clone(), new_tx)
-        .await
-        .expect("the setup of the newer run");
-    let (new_run, new_ticks) = spawn_counted(joined);
-
-    let told = time::timeout(MEET_BOUND, heard.recv())
-        .await
-        .expect("the first run is superseded")
-        .expect("the sink of the first run lives");
-    assert!(
-        matches!(told, Heard::Superseded),
-        "the first run said something else: {told:?}"
-    );
-    Pair {
+    FirstRun {
         old,
         new,
         mesh,
-        old_run,
-        new_run,
-        old_ticks,
-        new_ticks,
-        _folder: folder,
+        run: old_run,
+        ticks: old_ticks,
+        heard,
+        folder,
     }
+}
+
+impl FirstRun {
+    /// Start a run of a copy of the member, and wait until that run superseded this one.
+    async fn supersede(self) -> Pair {
+        let FirstRun {
+            old,
+            new,
+            mesh,
+            run: old_run,
+            ticks: old_ticks,
+            mut heard,
+            folder,
+        } = self;
+        // The same member: a copy of the key and of the run counter of the first run.
+        for file in ["member.key", "member.run"] {
+            fs::copy(old.join(file), new.join(file)).expect("a copy of the first run's file");
+        }
+        let (new_tx, _new_heard) = mpsc::unbounded_channel();
+        let joined = setup(join_of(&mesh), new.clone(), new_tx)
+            .await
+            .expect("the setup of the newer run");
+        let (new_run, new_ticks) = spawn_counted(joined);
+
+        let told = time::timeout(MEET_BOUND, heard.recv())
+            .await
+            .expect("the first run is superseded")
+            .expect("the sink of the first run lives");
+        assert!(
+            matches!(told, Heard::Superseded),
+            "the first run said something else: {told:?}"
+        );
+        Pair {
+            old,
+            new,
+            mesh,
+            old_run,
+            new_run,
+            old_ticks,
+            new_ticks,
+            _folder: folder,
+        }
+    }
+}
+
+/// Start a run, with `owner` as its owner, and then a run of a copy of its member.
+async fn superseded_pair(name: &str, owner: Option<u32>) -> Pair {
+    first_run(name, owner).await.supersede().await
 }
 
 fn says_it_ends(dir: &Path) -> bool {
@@ -363,7 +444,7 @@ fn the_raw_sender_of_a_superseded_run_fails() {
         wait_until_no_member(&pair.old).await;
         let (reply, answer) = oneshot::channel();
         pair.old_run
-            .send(reply)
+            .send(Request::Broadcast(reply))
             .await
             .expect("the run takes the request");
         let answer = time::timeout(MEET_BOUND, answer)
@@ -374,6 +455,41 @@ fn the_raw_sender_of_a_superseded_run_fails() {
         pair.new_run.leave().await.expect("the newer run ends");
 
         assert!(answer.is_err(), "the raw sender took a frame: {answer:?}");
+    });
+}
+
+/// A superseded run left the network, so no pong can reach a ping round that it has in flight. The caller of the
+/// round must hear that, and not wait until the run ends.
+#[test]
+fn a_superseded_run_ends_the_ping_round_that_it_has_in_flight() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let first = first_run("superseded-ping", None).await;
+        let (caller, answer) = oneshot::channel();
+        first
+            .run
+            .send(Request::Ping(caller))
+            .await
+            .expect("the run takes the request");
+        let asked_at = time::Instant::now();
+        let pair = first.supersede().await;
+        let superseded_after = asked_at.elapsed();
+        let answer = time::timeout(tuning::ping_window() * 2, answer).await;
+        pair.old_run.leave().await.expect("the superseded run ends");
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        assert!(
+            superseded_after < tuning::ping_window(),
+            "the round was over before the run was superseded, so the test shows nothing"
+        );
+        let answer = answer
+            .expect("the caller of the ping round still waits")
+            .expect("the run keeps the caller");
+        assert_eq!(answer, None, "a superseded run gave a report");
     });
 }
 

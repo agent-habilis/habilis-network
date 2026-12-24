@@ -1344,6 +1344,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn retire(&mut self) {
         let context = self.parts.handler_ctx(&self.sender);
         self.app.on_shutdown(&mut self.state, &context).await;
+        // No pong can reach a ping round of a run that leaves: its caller hears now that the round ended.
+        self.state.ping_round = None;
+        self.app.drain_surfaced();
         // The next start here counts from the newer run, so it takes the member back: the last start wins.
         #[cfg(all(unix, feature = "host"))]
         if let (Some(state), Some(seen)) = (&self.state.keys_state, self.state.superseded_by())
