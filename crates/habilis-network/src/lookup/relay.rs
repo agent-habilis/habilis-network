@@ -13,6 +13,8 @@
 //! (`beacon::RendezvousParams::bind_ports`).
 
 use std::future;
+#[cfg(test)]
+mod client_identity_tests;
 mod default_rung;
 mod return_watch;
 mod rung_decision;
@@ -35,11 +37,16 @@ use iroh::{Endpoint, RelayConfig, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
 pub use default_rung::DefaultRung;
+pub use habilis_network_iroh_webrtc_transport::{
+    ClientIdentity, InvalidClientIdentity, set_client_identity,
+};
 pub(crate) use rung_decision::{Generation, RungChange, RungDecision};
 use rung_follower::RungFollower;
 pub use rung_path::RungPath;
 pub(crate) use rung_refresh::RungRefresh;
 pub(crate) use stoppable_task::StoppableTask;
+
+use habilis_network_iroh_webrtc_transport as webrtc_transport;
 
 use crate::protocol::meshes::RelayChoice;
 use crate::util::tuning::{
@@ -84,11 +91,11 @@ pub const RENDEZVOUS_RELAY_LADDER: &[DefaultRung] = &[
         path: DIRECT,
     },
     DefaultRung {
-        url: "https://nyc-relay2.habilis.network/",
+        url: "https://nyc-relay2.agent-habilis.com/",
         path: RungPath::Tunnel,
     },
     DefaultRung {
-        url: "https://slz-relay1.habilis.network/",
+        url: "https://slz-relay1.agent-habilis.com/",
         path: RungPath::Tunnel,
     },
     DefaultRung {
@@ -172,15 +179,18 @@ pub fn relay_ladder(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
 /// ladder is URLs only, on the wire and in the API, so a custom rung that the default ladder does
 /// not name takes the rule of its scheme. An `https://` rung asks for QUIC address discovery on
 /// the default port. An `http://` rung has no TLS, and QUIC needs TLS, so it asks for none.
+///
+/// Every relay config of the engine comes from here, so each rung of ours carries the identity of the
+/// process. The parsed ladder holds none, because the app can set it later.
 fn rung_config(url: &RelayUrl) -> RelayConfig {
     if let Some(config) = RENDEZVOUS_RELAY_LADDER_CONFIGS
         .iter()
         .find(|config| config.url == *url)
     {
-        return config.clone();
+        return webrtc_transport::with_client_identity(config.clone());
     }
     let qad_port = (url.scheme() == "https").then_some(DEFAULT_RELAY_QUIC_PORT);
-    config_with_qad(url.clone(), qad_port)
+    webrtc_transport::with_client_identity(config_with_qad(url.clone(), qad_port))
 }
 
 /// The relay config of `url`, with QUIC address discovery on `qad_port`, or none. The QUIC config
@@ -1178,8 +1188,8 @@ mod tests {
         let direct = Some(DEFAULT_RELAY_QUIC_PORT);
         let expected = [
             ("https://nyc-relay1.agent-habilis.com/", direct),
-            ("https://nyc-relay2.habilis.network/", None),
-            ("https://slz-relay1.habilis.network/", None),
+            ("https://nyc-relay2.agent-habilis.com/", None),
+            ("https://slz-relay1.agent-habilis.com/", None),
             ("https://use1-1.relay.n0.iroh.link/", direct),
             ("https://usw1-1.relay.n0.iroh.link/", direct),
             ("https://euc1-1.relay.n0.iroh.link/", direct),
@@ -1217,7 +1227,7 @@ mod tests {
             "a beacon on a direct rung asks for QUIC address discovery"
         );
         assert_eq!(
-            beacon_qad("https://nyc-relay2.habilis.network/"),
+            beacon_qad("https://nyc-relay2.agent-habilis.com/"),
             None,
             "a beacon on a tunnel rung asks for no QUIC address discovery"
         );
