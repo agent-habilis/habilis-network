@@ -49,6 +49,29 @@ pub(super) fn by_speed<Rung: Clone + PartialEq>(
     order.into_iter().map(|speed| speed.rung.clone()).collect()
 }
 
+/// The rung that a member on `home` moves to after a measurement, or `None` to stay.
+///
+/// `alive` says that the liveness reads of the home have not failed. A live home with a silent
+/// probe stays: the probe is a new client, so a relay that is almost full refuses it and still
+/// holds the member. Else the member takes the first rung of [`by_speed`]. It stays when no rung
+/// answered.
+pub(super) fn next_home<Rung: Clone + PartialEq>(
+    speeds: &[RungSpeed<Rung>],
+    home: &Rung,
+    alive: bool,
+) -> Option<Rung> {
+    let answered = |speed: &&RungSpeed<Rung>| speed.took.is_some();
+    let silent_home = speeds
+        .iter()
+        .find(|speed| speed.rung == *home)
+        .is_some_and(|speed| speed.took.is_none());
+    if (alive && silent_home) || !speeds.iter().any(|speed| answered(&speed)) {
+        return None;
+    }
+    let first = by_speed(speeds, home).into_iter().next();
+    first.filter(|next| next != home)
+}
+
 /// Whether a probe that took `then` is worth a move from a rung whose probe took `now`.
 fn clearly_faster(then: Duration, now: Duration) -> bool {
     then * 3 <= now * 2 && then + MIN_GAIN <= now
@@ -58,7 +81,7 @@ fn clearly_faster(then: Duration, now: Duration) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use super::{RungSpeed, by_speed};
+    use super::{RungSpeed, by_speed, next_home};
 
     fn direct(rung: &'static str, millis: Option<u64>) -> RungSpeed<&'static str> {
         RungSpeed {
@@ -164,6 +187,34 @@ mod tests {
             ["direct", "tunnel"],
             "a direct rung comes before a faster tunnel"
         );
+    }
+
+    #[test]
+    fn a_live_home_stays_when_its_probe_is_silent() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let speeds = [direct("home", None), direct("other", Some(10))];
+        assert_eq!(next_home(&speeds, &"home", true), None, "the home is up");
+        assert_eq!(
+            next_home(&speeds, &"home", false),
+            Some("other"),
+            "a failed home has no claim"
+        );
+    }
+
+    #[test]
+    fn a_live_home_that_answered_gives_way_to_a_clearly_faster_rung() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let speeds = [direct("home", Some(300)), direct("other", Some(100))];
+        assert_eq!(next_home(&speeds, &"home", true), Some("other"), "faster");
+        let close = [direct("home", Some(300)), direct("other", Some(290))];
+        assert_eq!(next_home(&close, &"home", true), None, "not clearly faster");
+    }
+
+    #[test]
+    fn a_member_stays_when_no_rung_answered() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let speeds = [direct("home", None), direct("other", None)];
+        assert_eq!(next_home(&speeds, &"home", false), None, "nowhere to go");
     }
 
     #[test]
