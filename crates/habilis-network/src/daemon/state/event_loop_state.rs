@@ -3414,7 +3414,7 @@ impl EventLoopState {
 
     /// Note a request of a peer that says that another member holds our nickname. Gives the refusal when
     /// it is news ([`Refusals::news`]). A request of a session that is neither in the roster nor a claimant of our
-    /// nickname says nothing.
+    /// nickname says nothing, and neither does a request that comes after the goodbye of its session.
     pub(crate) fn note_name_held(
         &mut self,
         request: &Verified,
@@ -3425,7 +3425,7 @@ impl EventLoopState {
         let key = request.key();
         let from = if self.peers.contains(&key) {
             Refuser::Peer(key)
-        } else if request.author == *own {
+        } else if request.author == *own && !self.key_said_goodbye(key) {
             Refuser::Twin
         } else {
             return None;

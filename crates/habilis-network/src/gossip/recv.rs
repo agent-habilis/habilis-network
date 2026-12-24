@@ -1129,11 +1129,10 @@ async fn roster_gate(
         return Some(observed);
     }
     // A goodbye is signed by the key that leaves, whatever nickname the frame names: the gate refuses the
-    // nickname, not the departure of a key of the roster, so the session of that key ends.
+    // nickname, not the departure, so the session of that key ends.
     let key = verified.key();
     let step = Refused::of(RefusedFacts {
         class: KindClass::of(&verified.kind),
-        key_known: state.peers.contains(&key) || state.quiet.contains(&key),
         claims_held_nickname: state.claims_bound_nickname(&key, &verified.author, context.author),
     });
     match step {
@@ -10189,6 +10188,78 @@ mod dedup_counter_tests {
             reported,
             [false, true],
             "one report for the first refusal, and one when a member refuses too"
+        );
+    }
+
+    /// A request can come after the goodbye of its session. A node that left refuses nobody.
+    #[test]
+    fn a_node_of_our_nickname_that_said_goodbye_refuses_nobody() {
+        let (holder, member) = (Identity::generate(), Identity::generate());
+        let reader = fresh_state();
+        let us = reader.identity.author_key();
+        let goodbye = Message::new_left(&MeshId::from("test"), &nick("reader")).sign(&holder);
+        let goodbye = goodbye.serialize().expect("serialize").into_bytes();
+        let refusals = SeenRefusals::default();
+
+        let reader = reader_expecting(
+            reader,
+            vec![goodbye, held_request_of(&holder, "reader", us, &member)],
+            &refusals,
+            &[],
+        );
+
+        assert!(
+            reader.key_said_goodbye(holder.author_key()),
+            "the goodbye was not taken, so the test shows nothing"
+        );
+        assert_eq!(
+            reader.name_refusal(&nick("reader")),
+            None,
+            "a node that left refuses us"
+        );
+    }
+
+    /// A key is the key of 1 run. So a goodbye of an earlier run, which any node can send again, says nothing about
+    /// the next run of the same member: that run stays a peer, and its refusal counts.
+    #[test]
+    fn a_goodbye_of_an_earlier_run_that_comes_again_leaves_the_next_run_as_it_is() {
+        let (earlier, later) = (Identity::generate(), Identity::generate());
+        let (member, holder) = (Identity::generate(), Identity::generate());
+        let reader = fresh_state();
+        let us = reader.identity.author_key();
+        // 2 frames, so that the second one passes the dedup gate and gets to the roster.
+        let goodbye = || -> Bytes {
+            let left = Message::new_left(&MeshId::from("test"), &nick("pat")).sign(&earlier);
+            left.serialize().expect("serialize").into_bytes()
+        };
+
+        let reader = reader_expecting(
+            reader,
+            vec![
+                joined_of(&earlier, &member, "pat", 3),
+                goodbye(),
+                joined_of(&later, &member, "pat", 4),
+                goodbye(),
+                held_request_of(&later, "pat", us, &holder),
+            ],
+            &SeenRefusals::default(),
+            &[(
+                "habilis_network::lifecycle",
+                "A peer does not accept your nickname",
+            )],
+        );
+
+        assert!(
+            reader.key_said_goodbye(earlier.author_key()),
+            "the goodbye was not taken, so the test shows nothing"
+        );
+        assert!(
+            reader.peers.contains(&later.author_key()),
+            "the goodbye of an earlier run ended the next one"
+        );
+        assert!(
+            reader.name_refusal(&nick("reader")).is_some(),
+            "the refusal of the next run does not count"
         );
     }
 
