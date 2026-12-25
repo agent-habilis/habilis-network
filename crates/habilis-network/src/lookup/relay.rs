@@ -350,7 +350,9 @@ fn first_home(speeds: Option<&[RungSpeed<RelayUrl>]>, first: &RelayUrl) -> Relay
 /// old, so a probe asks its relay beside the insert, whose home can take seconds: it waits for
 /// QUIC address discovery, and the probe asks for none. A relay that turns the probe away and has
 /// not connected `endpoint` leaves the map before anything can resolve on it, the result serves
-/// nobody else, and the endpoint takes the choice of a new one. `None` once the endpoint closes.
+/// nobody else, and the endpoint takes the choice of a new one. A relay that connects `endpoint`
+/// while it leaves goes back. What is left: a status that is overwritten before this task is
+/// polled is missed. `None` once the endpoint closes.
 async fn first_accepting_home(
     endpoint: &Endpoint,
     list: &[RelayUrl],
@@ -364,11 +366,19 @@ async fn first_accepting_home(
     if !kept || kept_home_stands(endpoint, &rung, times.probe).await? {
         return Some(rung);
     }
-    // The first poll takes the relay out of the map, with no await after the check above.
-    endpoint.remove_relay(&rung).await;
-    speed_book::distrust(list, tried);
-    // A measurement that another endpoint started since then serves as well.
-    let next = choose_home(endpoint, list, Some(tried), times.probe).await?;
+    let mut status = endpoint.home_relay_status(); // Watched from before the removal.
+    let replace = async {
+        // The first poll takes the relay out of the map, with no await after the check above.
+        endpoint.remove_relay(&rung).await;
+        speed_book::distrust(list, tried);
+        // A measurement that another endpoint started since then serves as well.
+        choose_home(endpoint, list, Some(tried), times.probe).await
+    };
+    let next = tokio::select! {
+        biased;
+        true = wait_for_home_connection(&mut status, &rung) => rung.clone(),
+        next = replace => next?,
+    };
     insert_home(endpoint, &next).await;
     Some(next)
 }
