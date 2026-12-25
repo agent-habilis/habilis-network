@@ -2003,6 +2003,10 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     let relay_transport =
         transport::PayloadPath::from(mesh_config.transport.allows(Transport::Relay));
     let transports = member_transports(&lookups, transports, &mesh_config.transport)?;
+    // An injected endpoint has the sockets that it was bound with: one without UDP makes a
+    // node without UDP, or a pair would probe over IP and never link.
+    let injected_udp = injected.as_ref().is_none_or(|injected| injected.udp);
+    let transports = transports.udp(transports.udp && injected_udp);
     // The off-loop rung channel: the backgrounded startup probe and the
     // beacon's liveness self-monitor publish a chosen rung here; the
     // event loop applies each decision, in the order that they were sent (re-register + re-home),
@@ -5095,6 +5099,49 @@ mod tests {
                 .expect("the router stops");
             if let Some(handle) = default_list.transports.multihop.as_ref() {
                 handle.close().await;
+            }
+        });
+    }
+
+    // The loop acts on the sockets that the endpoint has, not on what the options of the
+    // mesh would have given it.
+    #[test]
+    fn an_injected_endpoint_without_udp_gives_a_loop_without_udp() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            for (udp, expected) in [
+                (false, super::UdpTransport::Absent),
+                (true, super::UdpTransport::Present),
+            ] {
+                let secret = iroh::SecretKey::from_bytes(&[93; 32]);
+                let injected = super::InjectedEndpoint::bind(
+                    &LookupOpts::loopback(),
+                    secret.clone(),
+                    Vec::new(),
+                    lookup::TransportHandles {
+                        webrtc: Some(lookup::build_webrtc_handle(secret.public())),
+                        options: lookup::TransportOpts::default().udp(udp),
+                        ..lookup::TransportHandles::default()
+                    },
+                    tuning::MAX_CONNECTIONS,
+                )
+                .await
+                .expect("the injected endpoint binds");
+
+                let config = setup_with(Vec::new(), injected)
+                    .await
+                    .expect("a loopback mesh sets up");
+
+                assert_eq!(
+                    config.transports.local_udp_transport, expected,
+                    "bound with udp: {udp}"
+                );
+                config
+                    .endpoints
+                    .router
+                    .shutdown()
+                    .await
+                    .expect("the router stops");
+                config.endpoints.endpoint.close().await;
             }
         });
     }
