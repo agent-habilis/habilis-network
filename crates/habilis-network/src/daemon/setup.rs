@@ -2002,11 +2002,12 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     let lookups = mesh_config.lookups.clone();
     let relay_transport =
         transport::PayloadPath::from(mesh_config.transport.allows(Transport::Relay));
-    let transports = member_transports(&lookups, transports, &mesh_config.transport)?;
     // An injected endpoint has the sockets that it was bound with: one without UDP makes a
-    // node without UDP, or a pair would probe over IP and never link.
+    // node without UDP, or a pair would probe over IP and never link. Narrowed before the
+    // check of `member_transports`, which refuses a node that could link to nobody.
     let injected_udp = injected.as_ref().is_none_or(|injected| injected.udp);
     let transports = transports.udp(transports.udp && injected_udp);
+    let transports = member_transports(&lookups, transports, &mesh_config.transport)?;
     // The off-loop rung channel: the backgrounded startup probe and the
     // beacon's liveness self-monitor publish a chosen rung here; the
     // event loop applies each decision, in the order that they were sent (re-register + re-home),
@@ -2555,7 +2556,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     #[cfg(all(unix, feature = "host"))]
     use std::thread;
-    use std::{env, fs, process};
+    use std::{env, fs, mem, process};
 
     #[cfg(all(unix, feature = "host"))]
     fn member_key(keys: &RunKeys) -> Option<AuthorKey> {
@@ -5103,38 +5104,67 @@ mod tests {
         });
     }
 
+    /// Relays that nothing listens on: enough for a mesh to have its relay on. With 2, an
+    /// endpoint chooses its home, so it needs no relay address at the setup.
+    const DEAD_RELAYS: [&str; 2] = ["http://127.0.0.1:1/", "http://127.0.0.1:2/"];
+
+    /// An endpoint bound with or without UDP on the lookups of `options`.
+    async fn injected_on(
+        options: &membership::JoinOptions,
+        udp: bool,
+    ) -> anyhow::Result<super::EventLoopConfig> {
+        let (kind, author) = membership::resolve_kind(options, None)?;
+        let lookups = super::validated_mesh_config(&kind)?.lookups.clone();
+        let secret = iroh::SecretKey::from_bytes(&[93; 32]);
+        let injected: super::InjectedEndpoint = super::InjectedEndpoint::bind(
+            &lookups,
+            secret.clone(),
+            Vec::new(),
+            lookup::TransportHandles {
+                webrtc: Some(lookup::build_webrtc_handle(secret.public())),
+                options: lookup::TransportOpts::default().udp(udp),
+                ..lookup::TransportHandles::default()
+            },
+            tuning::MAX_CONNECTIONS,
+        )
+        .await?;
+        let endpoint = injected.endpoint.clone();
+        let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+            .max_connections(8)
+            .endpoint(injected);
+        let setup = super::setup_mesh(kind, params).await;
+        if setup.is_err() {
+            endpoint.close().await;
+        }
+        Ok(setup?)
+    }
+
     // The loop acts on the sockets that the endpoint has, not on what the options of the
     // mesh would have given it.
     #[test]
     fn an_injected_endpoint_without_udp_gives_a_loop_without_udp() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let options: membership::JoinOptions = membership::JoinOptions::default()
+                .lookup(vec![Lookup::Relay])
+                .relay_urls(DEAD_RELAYS.map(str::to_owned).to_vec());
             for (udp, expected) in [
                 (false, super::UdpTransport::Absent),
                 (true, super::UdpTransport::Present),
             ] {
-                let secret = iroh::SecretKey::from_bytes(&[93; 32]);
-                let injected: super::InjectedEndpoint = super::InjectedEndpoint::bind(
-                    &LookupOpts::loopback(),
-                    secret.clone(),
-                    Vec::new(),
-                    lookup::TransportHandles {
-                        webrtc: Some(lookup::build_webrtc_handle(secret.public())),
-                        options: lookup::TransportOpts::default().udp(udp),
-                        ..lookup::TransportHandles::default()
-                    },
-                    tuning::MAX_CONNECTIONS,
-                )
-                .await
-                .expect("the injected endpoint binds");
-
-                let config = setup_with(Vec::new(), injected)
+                let mut config = injected_on(&options, udp)
                     .await
-                    .expect("a loopback mesh sets up");
+                    .expect("a mesh with a relay sets up");
 
                 assert_eq!(
                     config.transports.local_udp_transport, expected,
                     "bound with udp: {udp}"
                 );
+                // A mesh with a relay also has the probes of its rungs to close.
+                if let Some(probe) = config.rendezvous.rung_probe.take() {
+                    probe.stop_and_wait().await;
+                }
+                let closes = mem::take(&mut config.rendezvous.prober_closes);
+                crate::daemon::cohost_arm::wait_for_prober_closes(closes).await;
                 config
                     .endpoints
                     .router
@@ -5143,6 +5173,19 @@ mod tests {
                     .expect("the router stops");
                 config.endpoints.endpoint.close().await;
             }
+        });
+    }
+
+    // With no UDP and no relay the node could link to nobody.
+    #[test]
+    fn an_injected_endpoint_without_udp_is_refused_on_a_mesh_with_no_relay() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let refused: anyhow::Error = injected_on(&membership::JoinOptions::default(), false)
+                .await
+                .map(drop)
+                .expect_err("a node that reaches nobody");
+
+            assert!(format!("{refused:#}").contains("relay"), "{refused:#}");
         });
     }
 
