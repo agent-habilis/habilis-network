@@ -21,8 +21,6 @@ pub(crate) struct LaterRungs {
     round: usize,
     asked: Option<RelayUrl>,
     ladder: Vec<RelayUrl>,
-    /// The holders whose last answer left a session to wait for, and not a probe.
-    pub(crate) session_wanted: HashSet<EndpointId>,
     /// The holders whose link is a `Join` that still waits for a path. They end with the holding, as
     /// all of this does.
     pub(crate) join_wanted: HashSet<EndpointId>,

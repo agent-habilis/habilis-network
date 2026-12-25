@@ -22,10 +22,10 @@ use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 #[cfg(feature = "multihop")]
@@ -673,6 +673,9 @@ pub struct EventLoopState {
     /// The lane peers that a frame is held for, and since when. Such a peer is offered a
     /// session although nothing was sent over a connection yet.
     lane_wanted: HashMap<EndpointId, Instant>,
+    /// The direct-path probes that run, by peer. Each probe task holds the other end, so an entry
+    /// is dead once its task ends.
+    pub(crate) direct_probes: HashMap<EndpointId, Weak<()>>,
     /// The proven peers whose gossip link went down, with the time of their quick re-graft.
     regraft_at: HashMap<EndpointId, Instant>,
     /// Tests only: the one inbound frame to drop before the app reads it, as a full queue between
@@ -1158,6 +1161,7 @@ impl EventLoopState {
             join_ask: JoinAsk::Never,
             graft_backoff: graft_backoff::GraftBackoff::default(),
             lane_wanted: HashMap::new(),
+            direct_probes: HashMap::new(),
             regraft_at: HashMap::new(),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drop: None,
@@ -2521,6 +2525,13 @@ impl EventLoopState {
     /// A probe reported no direct path to `peer`. A peer that proved itself
     /// another way while the probe ran (its inbound graft landed), or that
     /// left meanwhile, keeps what it has.
+    /// Whether a direct-path probe of `peer` runs.
+    pub(crate) fn probe_in_flight(&self, peer: EndpointId) -> bool {
+        self.direct_probes
+            .get(&peer)
+            .is_some_and(|probe| probe.strong_count() > 0)
+    }
+
     pub(crate) fn demote_unproven(&mut self, peer: EndpointId) -> bool {
         match self.direct.get_mut(&peer) {
             Some(verdict @ DirectState::Pending) => {

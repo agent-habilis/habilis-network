@@ -727,12 +727,11 @@ pub(super) async fn apply_later_rung_answer(
     // answer hands over the relays, and the plan offers a session. With no `WebRTC` handle there is
     // no session to offer, so the next answer probes again.
     //
-    // A round of that session that fails leaves no verdict, so the holder still reads `Pending`, and
-    // the plan would wait for it for ever. A probe always reports, so only the `Pending` of a session
-    // with no round in flight is taken back.
-    let waited_for_session = state.later_rungs.session_wanted.remove(&holder);
-    if waited_for_session
-        && state.direct.get(&holder) == Some(&DirectState::Pending)
+    // A session round that fails, or ends while an answer is applied, leaves no verdict, so the
+    // holder still reads `Pending`, and the plan would wait for it for ever. A `Pending` with no
+    // probe and no round in flight waits for nothing, and is taken back.
+    if state.direct.get(&holder) == Some(&DirectState::Pending)
+        && !state.probe_in_flight(holder)
         && !state.webrtc_admission.negotiating(holder)
     {
         state.direct.remove(&holder);
@@ -746,14 +745,7 @@ pub(super) async fn apply_later_rung_answer(
     } else {
         EndpointAddr::new(holder)
     };
-    let needs_lane = webrtc::lane_needs::needs_webrtc_lane(&known)
-        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
     let joins = probe::ensure_direct(state, context, holder, &known);
-    if state.direct.get(&holder) == Some(&DirectState::Pending)
-        && (needs_lane || state.webrtc_admission.negotiating(holder))
-    {
-        state.later_rungs.session_wanted.insert(holder);
-    }
     if !joins {
         // Only a path that is waited for keeps the `Join`: with no room and no lane, nothing does.
         if state.direct.get(&holder) == Some(&DirectState::Pending) {
@@ -1022,6 +1014,7 @@ mod tests {
     use crate::beacon::claim;
     use crate::daemon::cohost_arm::{LadderFacts, StartupWait};
     use crate::daemon::handler_ctx::HandlerCtx;
+    use crate::daemon::state::DirectState;
     use crate::daemon::{cohost_arm, config, state};
     use crate::gossip::event::SilentSink;
     use crate::protocol::identity::Identity;
@@ -3586,6 +3579,96 @@ mod tests {
                     );
                     member.state.demote_unproven(holder);
                 }
+                member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    /// The next answer about `holder`, which must probe it.
+    async fn the_next_answer_probes(
+        member: &mut Member,
+        params: &beacon::RendezvousParams,
+        holder: iroh::EndpointId,
+        now: &mut clock::Instant,
+    ) {
+        let (proven, mut verdicts) = mpsc::unbounded_channel();
+        member.state.direct_proven = proven;
+        ask_the_second_relay(&mut member.state, &unserved_list(), now);
+        member
+            .apply_later(params, beacon::WhoAnswer::Rival(holder))
+            .await;
+        let verdict = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
+        assert!(
+            matches!(verdict, Ok(Some(_))),
+            "the answer probes nobody: the holder stays pending for ever"
+        );
+    }
+
+    /// **A holder that waits for nothing is probed again**: a round that ends while the answer is
+    /// applied leaves it `Pending`, with no probe and no round in flight.
+    #[test]
+    fn a_pending_holder_with_nothing_in_flight_is_probed_again() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let params = public_params();
+                let mut member = Member::new(&params).await;
+                lookup_only_with_webrtc(&mut member);
+                let holder = iroh::SecretKey::generate().public();
+                member.state.direct.insert(holder, DirectState::Pending);
+                let mut now = clock::Instant::now();
+
+                the_next_answer_probes(&mut member, &params, holder, &mut now).await;
+                member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    /// **The asks of a node that lost its beacon and holds again reach the holder that it left
+    /// waiting for a session.**
+    #[test]
+    fn a_holder_left_pending_by_an_earlier_holding_is_probed_again() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let params = public_params();
+                let mut member = Member::new(&params).await;
+                lookup_only_with_webrtc(&mut member);
+                let holder = iroh::SecretKey::generate().public();
+                let mut now = clock::Instant::now();
+                the_next_answer_probes(&mut member, &params, holder, &mut now).await;
+                assert!(
+                    member.state.demote_unproven(holder),
+                    "the probe was pending"
+                );
+                ask_the_second_relay(&mut member.state, &unserved_list(), &mut now);
+                member
+                    .apply_later(&params, beacon::WhoAnswer::Rival(holder))
+                    .await;
+                assert!(
+                    member.state.webrtc_admission.cancel_round(holder),
+                    "the second answer offers a session"
+                );
+                member.state.webrtc_admission.note_round_failed(holder);
+
+                let arm = super::CohostArm {
+                    policy: CoHostPolicy::EagerProbed,
+                    params: &params,
+                    started: clock::Instant::now(),
+                };
+                let node = member.endpoint.id();
+                super::start_later_rung_probe_if_due(
+                    &mut member.state,
+                    &arm,
+                    false,
+                    &mut None,
+                    node,
+                )
+                .await;
+
+                the_next_answer_probes(&mut member, &params, holder, &mut now).await;
                 member.state.webrtc_admission.close();
             },
         );

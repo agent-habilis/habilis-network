@@ -1,5 +1,7 @@
 //! Grafting a peer once its direct path is proven.
 
+use std::sync::Arc;
+
 use super::candidacy::Pass;
 use super::direct_outcome::DirectOutcome;
 use super::graft_request::{GraftRequest, GraftTarget};
@@ -174,6 +176,11 @@ pub(crate) fn ensure_direct(
         DirectPlan::Probe => {}
     }
     state.direct.insert(peer, DirectState::Pending);
+    let running = Arc::new(()); // The probe task owns it: the state sees when the task ends.
+    state
+        .direct_probes
+        .retain(|_, probe| probe.strong_count() > 0);
+    state.direct_probes.insert(peer, Arc::downgrade(&running));
     let pool = state.unicast_pool.clone();
     let tx = state.direct_proven.clone();
     task::spawn(async move {
@@ -187,6 +194,7 @@ pub(crate) fn ensure_direct(
         // The graft that follows a proven path forms its link inside the probe
         // hold, and the probe's own connection goes after it unless a send took it.
         pool.probe_done(peer).await;
+        drop(running); // Before the verdict: whoever reads it sees no probe in flight.
         let _ = tx.send(DirectOutcome {
             peer,
             direct,
