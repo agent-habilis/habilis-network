@@ -208,6 +208,11 @@ async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload, h
         "iroh::socket::transports::relay::actor",
         "Failed to connect to relay server",
     );
+    // A ping of the relay that is late under load ends the connection, and iroh connects again.
+    habilis_network_test_tracing::allow_warn(
+        "iroh::socket::transports::relay::actor",
+        "Lost connection to relay server",
+    );
     habilis_network_test_tracing::allow_warn(
         "iroh::socket::transports::relay::actor",
         "Dropped datagram(s): ActiveRelayActor closed",
