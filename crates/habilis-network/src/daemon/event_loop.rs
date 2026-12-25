@@ -135,6 +135,10 @@ pub async fn run<Driver: NodeDriver>(
     session_rx: Option<mpsc::Receiver<Driver::Session>>,
     http_rx: Option<mpsc::Receiver<Driver::Http>>,
 ) -> Result<(), EventLoopError> {
+    // Held until the run returns, on every path: a start that fails or is refused, and the end of
+    // the loop. A CLI run that exits the process on its quit never drops it.
+    #[cfg(all(unix, feature = "host"))]
+    let _default_after = shutdown::DefaultAfterRun::arm(owns_signals(&config.runtime.driver));
     run_checked(config, app, session_rx, http_rx)
         .await
         .map_err(EventLoopError::internal)
@@ -171,10 +175,6 @@ async fn run_checked<Driver: NodeDriver>(
     // process on quit and binds the unix socket; in-process drivers
     // (in-process: library API or MCP) take typed requests on `session_rx` instead.
     let exit_on_quit = matches!(runtime.driver, DriverMode::Cli);
-    // Held until the run returns, on every path: a start that fails or is refused, and the end of
-    // the loop. A CLI run that exits the process on its quit never drops it.
-    #[cfg(all(unix, feature = "host"))]
-    let _default_after = shutdown::DefaultAfterRun::arm(owns_signals(&runtime.driver));
     let owned = OwnedEndpoints::new(endpoints.router, endpoints.endpoint_owner, &transports);
     let Some(entry) = enter_run(&mut runtime, &mesh, owned, &mut rendezvous, exit_on_quit).await?
     else {

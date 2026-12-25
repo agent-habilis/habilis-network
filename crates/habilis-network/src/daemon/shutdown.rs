@@ -10,6 +10,8 @@ use std::mem;
 #[cfg(all(feature = "host", not(unix)))]
 use tokio::signal;
 
+#[cfg(all(unix, feature = "host"))]
+mod default_after_run;
 mod owned_endpoints;
 mod owned_files;
 #[cfg(feature = "host")]
@@ -44,6 +46,8 @@ use std::process as std_process;
 #[cfg(unix)]
 use tokio::signal::unix;
 
+#[cfg(all(unix, feature = "host"))]
+pub(super) use default_after_run::DefaultAfterRun;
 pub(super) use owned_endpoints::OwnedEndpoints;
 pub(super) use owned_files::OwnedFiles;
 #[cfg(feature = "host")]
@@ -178,90 +182,6 @@ pub(super) fn spawn_quit_signal_tasks(
     }
     Ok(quit_rx)
 }
-/// Gives the termination signals their default action back once every CLI run of the process is
-/// over, while it is held by a run that owns its process.
-///
-/// The handlers of [`spawn_quit_signal_tasks`] stay for the rest of the process, and a signal
-/// that no run hears any more would be caught and dropped: a run that ended before its loop (a
-/// failed start, a refused claim) would leave a process that SIGTERM no longer ends. The default
-/// action is taken inside the signal handler, so it needs no runtime: the one of the run can be
-/// gone. A run that is not over holds the action off; the first run of the process registers it.
-#[cfg(all(unix, feature = "host"))]
-pub(super) struct DefaultAfterRun {
-    armed: bool,
-}
-
-/// How many CLI runs of this process are not over, and whether the signals have their default
-/// action back: the condition that the signal handler reads.
-#[cfg(all(unix, feature = "host"))]
-struct RunsOver {
-    live: std::sync::Mutex<usize>,
-    over: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[cfg(all(unix, feature = "host"))]
-static RUNS_OVER: std::sync::OnceLock<RunsOver> = std::sync::OnceLock::new();
-
-#[cfg(all(unix, feature = "host"))]
-impl DefaultAfterRun {
-    /// Hold the default action off for a run, when it owns its process (`owns_process`): only a
-    /// CLI run does. Another run holds nothing.
-    pub(super) fn arm(owns_process: bool) -> Self {
-        use std::sync::atomic::Ordering;
-        if !owns_process {
-            return Self { armed: false };
-        }
-        let runs = RUNS_OVER.get_or_init(|| {
-            let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            for signal in [
-                signal_hook::consts::SIGINT,
-                signal_hook::consts::SIGTERM,
-                signal_hook::consts::SIGHUP,
-                signal_hook::consts::SIGQUIT,
-            ] {
-                // Fails only for a signal that the library does not know, not for these 4.
-                if let Err(error) = signal_hook::flag::register_conditional_default(
-                    signal,
-                    std::sync::Arc::clone(&over),
-                ) {
-                    tracing::warn!(signal, %error, "the default action of a signal cannot come back after the run");
-                }
-            }
-            RunsOver {
-                live: std::sync::Mutex::new(0),
-                over,
-            }
-        });
-        let mut live = runs
-            .live
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *live = live.saturating_add(1);
-        runs.over.store(false, Ordering::SeqCst);
-        Self { armed: true }
-    }
-}
-
-#[cfg(all(unix, feature = "host"))]
-impl Drop for DefaultAfterRun {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
-        if !self.armed {
-            return;
-        }
-        if let Some(runs) = RUNS_OVER.get() {
-            let mut live = runs
-                .live
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *live = live.saturating_sub(1);
-            if *live == 0 {
-                runs.over.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-}
-
 /// Whether `pid` can own a daemon, with the checks and messages of
 /// `EventLoopConfig::owner_pid`. For a launcher that must refuse a bad
 /// pid in the foreground, before it re-spawns the daemon detached.
