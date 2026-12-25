@@ -42,6 +42,9 @@ pub struct MeshSender {
     /// wire.
     #[cfg(test)]
     tap: Arc<Mutex<Vec<Vec<u8>>>>, // shared with every clone of the sender, so a test counts them all
+    /// The peers that a `Join` was asked for, in order.
+    #[cfg(test)]
+    joins: Arc<Mutex<Vec<EndpointId>>>, // shared with every clone of the sender, so a test reads them all
 }
 
 impl MeshSender {
@@ -53,6 +56,8 @@ impl MeshSender {
             alive_clock: AliveClock::detached(),
             #[cfg(test)]
             tap: Arc::default(),
+            #[cfg(test)]
+            joins: Arc::default(),
         }
     }
 
@@ -75,6 +80,12 @@ impl MeshSender {
     #[cfg(test)]
     pub(crate) fn broadcast_frames(&self) -> Vec<Vec<u8>> {
         self.tap.lock().expect("the tap lock").clone()
+    }
+
+    /// The peers that a `Join` was asked for so far, also when the gossip was gone.
+    #[cfg(test)]
+    pub(crate) fn asked_to_join(&self) -> Vec<EndpointId> {
+        self.joins.lock().expect("the joins lock").clone()
     }
 
     /// The current gossip handle. Cloned out of the lock, so no lock is held
@@ -108,6 +119,10 @@ impl MeshSender {
     }
 
     pub(crate) async fn join_peers(&self, peers: Vec<EndpointId>) -> Result<(), ApiError> {
+        #[cfg(test)]
+        if let Ok(mut joins) = self.joins.lock() {
+            joins.extend(&peers);
+        }
         self.current().join_peers(peers).await
     }
 

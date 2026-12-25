@@ -3749,7 +3749,7 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                // The gossip of a test member is gone once it is built, so a `Join` cannot be sent.
+                // The gossip of a test member ends after it is built, so a `Join` can fail.
                 habilis_network_test_tracing::allow_warn(
                     "habilis_network::transport",
                     "graft request failed",
@@ -3765,6 +3765,11 @@ mod tests {
                 assert!(
                     !member.state.later_rungs.join_wanted.contains(&holder),
                     "the Join was not asked for"
+                );
+                assert_eq!(
+                    member.sender.asked_to_join(),
+                    [holder],
+                    "the graft at a full view is a Join"
                 );
             },
         );
@@ -3962,9 +3967,8 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                // The gossip of a test member is gone once it is built, so this line says that the answer asked for the
-                // link.
-                habilis_network_test_tracing::expect_warn(
+                // The gossip of a test member ends after it is built, so a `Join` can fail.
+                habilis_network_test_tracing::allow_warn(
                     "habilis_network::beacon",
                     "was not asked for",
                 );
@@ -3990,6 +3994,11 @@ mod tests {
                 assert!(
                     !member.state.later_rungs.join_wanted.contains(&holder),
                     "the link waits for a round that it does not need"
+                );
+                assert_eq!(
+                    member.sender.asked_to_join(),
+                    [holder],
+                    "the answer asks for the link to the holder"
                 );
                 drop(round);
                 member.state.webrtc_admission.close();
@@ -4210,7 +4219,7 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                // The gossip of a test member is gone once it is built, so a `Join` cannot be sent.
+                // The gossip of a test member ends after it is built, so a `Join` can fail.
                 habilis_network_test_tracing::allow_warn(
                     "habilis_network::beacon",
                     "was not asked for",
@@ -4243,6 +4252,11 @@ mod tests {
                     graft_of(&mut sent, holder, params.id),
                     GraftRequest::Neighbor,
                     "the Join went out at once"
+                );
+                assert_eq!(
+                    sent.sender.asked_to_join(),
+                    [holder],
+                    "the second answer sends the one Join"
                 );
 
                 let mut shed = Member::new(&params).await;
