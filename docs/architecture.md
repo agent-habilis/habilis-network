@@ -409,8 +409,8 @@ The holder probes the member over UDP first, and when that finds no direct path,
 An offer that fails is followed by a probe again at the answer after it, so probes and offers take turns.
 With no `WebRTC` on the holder, every answer probes.
 The first ask comes 60 s after the holder claimed.
-With 2 or more relays after its own, the next ask of the same relay comes 2 minutes later for the relay after its own, and later for the others, so a first probe that misses costs about 2 minutes more.
-With only one, both take about 1 minute.
+A first probe that misses waits for the next ask of the same relay.
+That ask comes 2 minutes later for the relay after its own, about 1 minute later when it is the only later relay, and later still for the others when there are 3 or more later relays.
 The probe has 3 s to connect, and it can fail on a path that works: in the tests, the sends of a member that a full relay refuses were held while it dialled that relay, and the dial over the second relay took 13 s.
 So on such a mesh no time is promised for the link.
 A node at its connection ceiling starts no probe there.
