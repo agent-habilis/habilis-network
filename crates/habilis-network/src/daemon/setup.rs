@@ -5113,7 +5113,7 @@ mod tests {
                 (true, super::UdpTransport::Present),
             ] {
                 let secret = iroh::SecretKey::from_bytes(&[93; 32]);
-                let injected = super::InjectedEndpoint::bind(
+                let injected: super::InjectedEndpoint = super::InjectedEndpoint::bind(
                     &LookupOpts::loopback(),
                     secret.clone(),
                     Vec::new(),
