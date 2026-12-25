@@ -42,9 +42,17 @@ pub(super) struct SpeedBook {
     max_age: Duration,
 }
 
-/// What the book holds for one list.
+/// What the book holds for one list, window by window: a measurement of one window neither
+/// replaces nor discards one of another.
 #[derive(Debug, Default)]
 struct Page {
+    /// Indexed by [`Window`].
+    slots: [Slot; 3],
+}
+
+/// What a page holds for one window.
+#[derive(Debug, Default)]
+struct Slot {
     /// The last measurement in which a relay answered.
     kept: Option<Kept>,
     running: Option<Running>,
@@ -63,7 +71,6 @@ struct Kept {
 #[derive(Debug)]
 struct Running {
     started: Instant,
-    window: Window,
     /// Held by each waiter. The task stops, and closes its probes, once the last one drops it.
     interest: Weak<watch::Sender<()>>,
     done: watch::Receiver<Option<Speeds>>,
@@ -133,13 +140,20 @@ impl SpeedBook {
 
     fn has_kept(&self, list: &[RelayUrl], not_before: Option<Instant>) -> bool {
         let lists = self.lists.lock();
-        let kept = lists.get(list).and_then(|page| page.kept.as_ref());
-        kept.is_some_and(|kept| Some(kept.started) >= not_before)
+        lists.get(list).is_some_and(|page| {
+            let mut kept = page.slots.iter().filter_map(|slot| slot.kept.as_ref());
+            kept.any(|kept| Some(kept.started) >= not_before)
+        })
     }
 
+    /// Drop what `list` has from before `before`, kept or running. The waiters of a running one
+    /// still get its result.
     fn distrust(&self, list: &[RelayUrl], before: Instant) {
         if let Some(page) = self.lists.lock().get_mut(list) {
-            page.kept = page.kept.take().filter(|kept| kept.started >= before);
+            for slot in &mut page.slots {
+                slot.kept = slot.kept.take().filter(|kept| kept.started >= before);
+                slot.running = slot.running.take().filter(|run| run.started >= before);
+            }
         }
     }
 
@@ -193,17 +207,18 @@ impl SpeedBook {
         let page = lists.entry(list.to_vec()).or_default();
         // A full caller asks for the time of each relay, which only a full measurement has.
         let enough = |made: Window| window != Window::Full || made == Window::Full;
-        if let Some(kept) = &page.kept
-            && Some(kept.started) >= not_before
-            && enough(kept.window)
-        {
+        let eligible = page.slots.iter().filter_map(|slot| slot.kept.as_ref());
+        let newest = eligible
+            .filter(|kept| Some(kept.started) >= not_before && enough(kept.window))
+            .max_by_key(|kept| kept.started);
+        if let Some(kept) = newest {
             return Lookup::Kept(kept.speeds.clone());
         }
-        if let Some(running) = &page.running
+        // A caller that waits for a home does not wait out a full window, and a full caller has
+        // no use for a short one: each joins its own window only.
+        let slot = &mut page.slots[window as usize];
+        if let Some(running) = &slot.running
             && Some(running.started) >= not_before
-            // A caller that waits for a home does not wait out a full window, and a full caller
-            // has no use for a short one: each starts its own.
-            && running.window == window
             && running.done.has_changed().is_ok()
             && let Some(interest) = running.interest.upgrade()
         {
@@ -216,9 +231,8 @@ impl SpeedBook {
         let interest = Arc::new(interest); // The waiters of this measurement share it.
         let (result, done) = watch::channel(None);
         let started = Instant::now();
-        page.running = Some(Running {
+        slot.running = Some(Running {
             started,
-            window,
             interest: Arc::downgrade(&interest),
             done: done.clone(),
         });
@@ -229,20 +243,32 @@ impl SpeedBook {
             // A stopped measurement is cut short, and one with no answer says nothing of the
             // relays: neither is kept.
             if !is_stopped(&stop) && speeds.iter().any(|speed| speed.took.is_some()) {
-                self.keep(list, started, window, speeds.clone());
+                self.keep(&list, window, &result, speeds.clone());
             }
             result.send_replace(Some(speeds));
         }));
         Lookup::Wait { interest, done }
     }
 
-    /// Keep `speeds`, unless a measurement that started later is kept.
-    fn keep(&self, list: Vec<RelayUrl>, started: Instant, window: Window, speeds: Speeds) {
+    /// Keep `speeds` of the measurement that sends to `result`, if the page still holds it as
+    /// the running one of its window: not one that a later start, [`Self::distrust`] or a forget
+    /// took out.
+    fn keep(
+        &self,
+        list: &[RelayUrl],
+        window: Window,
+        result: &watch::Sender<Option<Speeds>>,
+        speeds: Speeds,
+    ) {
         let mut lists = self.lists.lock();
-        let page = lists.entry(list).or_default();
-        if page.kept.as_ref().is_none_or(|kept| kept.started < started) {
-            page.kept = Some(Kept {
-                started,
+        let Some(page) = lists.get_mut(list) else {
+            return;
+        };
+        let slot = &mut page.slots[window as usize];
+        let held = slot.running.as_ref();
+        if let Some(running) = held.filter(|run| run.done.same_channel(&result.subscribe())) {
+            slot.kept = Some(Kept {
+                started: running.started,
                 window,
                 speeds,
             });
@@ -251,16 +277,19 @@ impl SpeedBook {
 }
 
 impl Page {
-    /// Whether a measurement runs for the list, or the kept result is no older than `max_age`.
-    fn is_of_use(&self, max_age: Duration) -> bool {
-        let runs: bool = self.running.as_ref().is_some_and(|running| {
-            running.interest.strong_count() > 0 && running.done.borrow().is_none()
-        });
-        let fresh = self
-            .kept
-            .as_ref()
-            .is_some_and(|kept| kept.started.elapsed() <= max_age);
-        runs || fresh
+    /// Drop the kept results older than `max_age`. Whether a measurement runs for the list, or a
+    /// result is left.
+    fn is_of_use(&mut self, max_age: Duration) -> bool {
+        self.slots.iter_mut().fold(false, |of_use, slot| {
+            let runs: bool = slot.running.as_ref().is_some_and(|running| {
+                running.interest.strong_count() > 0 && running.done.borrow().is_none()
+            });
+            slot.kept = slot
+                .kept
+                .take()
+                .filter(|kept| kept.started.elapsed() <= max_age);
+            of_use || runs || slot.kept.is_some()
+        })
     }
 }
 
@@ -479,15 +508,19 @@ mod tests {
     async fn an_older_measurement_does_not_replace_a_newer_one() {
         let _guard = ::habilis_network_test_tracing::init();
         let book = book(Duration::from_hours(1));
-        let older = Instant::now();
-        time::sleep(Duration::from_millis(5)).await;
-        book.keep(list(), Instant::now(), Window::Short, answer(Some(10)));
-        book.keep(list(), older, Window::Short, answer(Some(20)));
+        let (release, released) = oneshot::channel();
+        let older = held_caller(book, Window::Short, released);
         let starts = AtomicUsize::new(0);
+        let newer = async {
+            settle().await;
+            ask(book, Some(Instant::now()), Some(20), &starts).await;
+            release.send(()).expect("the measurement waits");
+        };
+        tokio::join!(older, newer);
 
         let got = ask(book, None, Some(30), &starts).await;
 
-        assert_eq!(got, Some(answer(Some(10))), "the newer result");
+        assert_eq!(got, Some(answer(Some(20))), "the newer result");
     }
 
     #[tokio::test]
@@ -658,11 +691,138 @@ mod tests {
         );
     }
 
+    /// A held measurement of `window` for a caller of `book`.
+    async fn held_caller(
+        book: &'static SpeedBook,
+        window: Window,
+        release: oneshot::Receiver<()>,
+    ) -> Option<Speeds> {
+        let closed = Arc::new(AtomicBool::new(false)); // The measurement wants one.
+        book.speeds(&list(), None, window, future::pending(), |_list, stop| {
+            held(release, stop, closed)
+        })
+        .await
+    }
+
+    /// A caller of `window` whose own measurement says `millis` at once.
+    async fn at_once(book: &'static SpeedBook, window: Window, millis: u64) -> Option<Speeds> {
+        book.speeds(&list(), None, window, future::pending(), |_list, _stop| {
+            future::ready(answer(Some(millis)))
+        })
+        .await
+    }
+
+    async fn settle() {
+        time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn a_short_start_leaves_a_running_full_one_to_be_shared() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+        let (release, released) = oneshot::channel();
+        let (_short_release, short_released) = oneshot::channel();
+        let first = held_caller(book, Window::Full, released);
+        let short = held_caller(book, Window::Short, short_released);
+        let rest = async {
+            settle().await;
+            let second = at_once(book, Window::Full, 30);
+            let ends = async {
+                settle().await;
+                release.send(()).expect("the measurement waits");
+            };
+            tokio::join!(second, ends).0
+        };
+
+        let (first, second) = tokio::select! {
+            got = async { tokio::join!(first, rest) } => got,
+            _ = short => panic!("the short measurement never ends"),
+        };
+
+        assert_eq!(first, Some(answer(Some(10))), "the full result");
+        assert_eq!(second, Some(answer(Some(10))), "the same one");
+    }
+
+    #[tokio::test]
+    async fn a_full_result_that_ends_after_a_newer_short_one_serves_a_full_caller() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+        let (release, released) = oneshot::channel();
+        let full = held_caller(book, Window::Full, released);
+        let short = async {
+            settle().await;
+            at_once(book, Window::Short, 20).await;
+            release.send(()).expect("the measurement waits");
+        };
+        tokio::join!(full, short);
+
+        let of_full = at_once(book, Window::Full, 30).await;
+        let of_short = at_once(book, Window::Short, 40).await;
+
+        assert_eq!(of_full, Some(answer(Some(10))), "the full one is kept");
+        assert_eq!(
+            of_short,
+            Some(answer(Some(20))),
+            "a short caller takes the newest"
+        );
+    }
+
+    /// Run a measurement, do `meanwhile` while it runs, and say what its waiter got and what
+    /// the next caller gets.
+    async fn across(
+        book: &'static SpeedBook,
+        meanwhile: impl FnOnce(),
+    ) -> (Option<Speeds>, Option<Speeds>) {
+        let (release, released) = oneshot::channel();
+        let waits = held_caller(book, Window::Short, released);
+        let does = async {
+            settle().await;
+            meanwhile();
+            release.send(()).expect("the measurement waits");
+        };
+        let (got, ()) = tokio::join!(waits, does);
+        (got, at_once(book, Window::Short, 30).await)
+    }
+
+    #[tokio::test]
+    async fn a_measurement_that_runs_across_a_distrust_is_not_kept() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+
+        let (got, next) = across(book, || book.distrust(&list(), Instant::now())).await;
+
+        assert_eq!(got, Some(answer(Some(10))), "its waiter gets it");
+        assert_eq!(next, Some(answer(Some(30))), "the next one measures");
+    }
+
+    #[tokio::test]
+    async fn a_measurement_that_runs_across_a_forget_is_not_kept() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+
+        let (got, next) = across(book, || book.forget()).await;
+
+        assert_eq!(got, Some(answer(Some(10))), "its waiter gets it");
+        assert_eq!(next, Some(answer(Some(30))), "the next one measures");
+    }
+
+    #[tokio::test]
+    async fn a_measurement_that_starts_after_the_cutoff_is_kept() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let book = book(Duration::from_hours(1));
+        let cutoff = Instant::now();
+        settle().await;
+
+        let (_, next) = across(book, || book.distrust(&list(), cutoff)).await;
+
+        assert_eq!(next, Some(answer(Some(10))), "the kept one");
+    }
+
     #[tokio::test]
     async fn the_page_of_an_old_result_goes() {
         let _guard = ::habilis_network_test_tracing::init();
         let book = book(Duration::from_millis(20));
-        book.keep(list(), Instant::now(), Window::Short, answer(Some(10)));
+        at_once(book, Window::Short, 10).await;
         time::sleep(Duration::from_millis(50)).await;
         let other = vec!["https://b.example/".parse().expect("a relay URL")];
 
