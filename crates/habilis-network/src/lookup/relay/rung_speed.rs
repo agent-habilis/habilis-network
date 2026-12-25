@@ -35,7 +35,12 @@ pub(super) fn by_speed<Rung: Clone + PartialEq>(
     // The sort is stable, so equal rungs keep the order of the list.
     order.sort_by_key(|speed| {
         let silent = speed.took.is_none();
-        (silent, !silent && speed.tunnel, speed.took)
+        // `u8`, not `bool`: Kani 0.68 orders a tuple that holds a `bool` wrongly (AGENTS.md).
+        (
+            u8::from(silent),
+            u8::from(!silent && speed.tunnel),
+            speed.took,
+        )
     });
     let home = speeds.iter().find(|speed| speed.rung == *home);
     if let (Some(home), Some(best)) = (home, order.first().copied())
