@@ -39,6 +39,28 @@ pub(crate) use wire_counter::{FrameClass, WireCounter};
 /// The join of a test state lies this far back, so a frame that a test builds before its state is from after it.
 pub(crate) const TEST_JOIN_AGE: Duration = Duration::from_secs(10);
 
+/// A free loopback port for a ladder rung that the code under test binds later. A socket of port 0
+/// cannot give it: when that socket closes, the next bind of port 0 can get the same port. So it
+/// comes from below the ephemeral ports (they start at 32768 on Linux, at 49152 on macOS). Its
+/// place comes from the process id and a count of the calls, so 2 tests that run at the same time
+/// ask for different ports. Another program can still take the port before that bind.
+pub(crate) fn free_rung_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::{net, process};
+
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    // A prime, so the places of 2 processes with near ids do not meet.
+    const PORTS: u32 = 11_987;
+    const CALLS_OF_A_PROCESS: u32 = 40;
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let from = process::id() * CALLS_OF_A_PROCESS + call;
+    let port_at =
+        |place: u32| 20_000 + u16::try_from(place % PORTS).expect("below the count of the ports");
+    let is_free = |port: &u16| net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, *port)).is_ok();
+    let free = (from..from + PORTS).map(port_at).find(is_free);
+    free.expect("a free loopback port")
+}
+
 /// A bare state with a fresh identity: no state file, no secrets, no per-peer
 /// gate. The starting point for a test that only cares about one field.
 pub(crate) fn fresh_state() -> EventLoopState {

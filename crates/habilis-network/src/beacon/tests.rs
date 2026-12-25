@@ -38,28 +38,6 @@ use tokio::sync::mpsc;
 #[cfg(feature = "host")]
 use tokio::time;
 use tokio::{task as tokio_task, time as tokio_time};
-/// A free loopback port for a rung that the walk binds later. A socket of port 0 cannot give it:
-/// when that socket closes, the next bind of port 0 can get the same port. So it comes from below
-/// the ephemeral ports (they start at 32768 on Linux, at 49152 on macOS). Its place comes from the
-/// process id and a count of the calls, so 2 tests that run at the same time ask for different
-/// ports. Another program can still take the port before the walk binds it.
-fn free_rung_port() -> u16 {
-    use std::process;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static CALLS: AtomicU32 = AtomicU32::new(0);
-    // A prime, so the places of 2 processes with near ids do not meet.
-    const PORTS: u32 = 11_987;
-    const CALLS_OF_A_PROCESS: u32 = 40;
-    let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    let from = process::id() * CALLS_OF_A_PROCESS + call;
-    let port_at =
-        |place: u32| 20_000 + u16::try_from(place % PORTS).expect("below the count of the ports");
-    let is_free = |port: &u16| net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, *port)).is_ok();
-    let free = (from..from + PORTS).map(port_at).find(is_free);
-    free.expect("a free loopback port")
-}
-
 /// Two ports of a ladder: the first is taken by `held` (a socket that says nothing, or another
 /// mesh's beacon), the second is free.
 fn ladder_of_two() -> (net::UdpSocket, Vec<u16>) {
@@ -67,7 +45,7 @@ fn ladder_of_two() -> (net::UdpSocket, Vec<u16>) {
         .expect("a loopback socket for the first rung");
     let ports = vec![
         first.local_addr().expect("its address").port(),
-        free_rung_port(),
+        testing::free_rung_port(),
     ];
     (first, ports)
 }
@@ -186,9 +164,7 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
             answer
         }
 
-        let bound =
-            net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
         let holder = loopback_endpoint().await;
@@ -868,9 +844,7 @@ fn a_walk_that_reads_a_holder_of_our_mesh_says_so() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use super::{Held, claim};
 
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
 
@@ -3577,9 +3551,7 @@ fn a_rendezvous_does_not_dial_its_own_peer() {
         use futures_util::StreamExt as _;
         use iroh_gossip::api::Event;
 
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
 

@@ -1802,10 +1802,7 @@ mod tests {
             use crate::transport::MeshSender;
             use crate::util::clock::Instant;
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_rung_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
@@ -1900,10 +1897,7 @@ mod tests {
         use crate::transport::MeshSender;
         use crate::util::clock::Instant;
 
-        let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr())
-            .expect("a free loopback port")
-            .port();
+        let port = testing::free_rung_port();
         let secret = iroh::SecretKey::generate();
         let params = beacon::RendezvousParams {
             topic_id: proto::TopicId::from_bytes([6u8; 32]),
@@ -2089,10 +2083,7 @@ mod tests {
                 "no rendezvous port is free: other processes hold every port of this room",
             );
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_rung_port();
             let params_of = |seed: u8| {
                 let secret = iroh::SecretKey::generate();
                 beacon::RendezvousParams {
@@ -2741,10 +2732,7 @@ mod tests {
             use crate::transport::MeshSender;
             use crate::util::clock::Instant;
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_rung_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),

@@ -2,6 +2,7 @@ use super::{GatePolicy, TransportOpts, build_peer_endpoint};
 #[cfg(feature = "host")]
 use crate::protocol::meshes::RelayChoice;
 use crate::protocol::meshes::{LookupOpts, TransportPolicy};
+use crate::testing;
 #[cfg(feature = "host")]
 use crate::transport::{PathGate, PayloadPath};
 #[cfg(feature = "host")]
@@ -968,9 +969,7 @@ fn a_holder_of_our_identity_that_serves_no_alpn_yet_is_not_a_foreign_mesh() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let holder = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),
@@ -1033,9 +1032,7 @@ fn a_refusal_from_a_listener_of_our_identity_is_not_a_foreign_mesh() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let listener = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),
@@ -1191,9 +1188,7 @@ fn a_router_that_carries_no_unicast_completes_a_nudge() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let beacon = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),
