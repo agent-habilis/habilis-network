@@ -500,6 +500,7 @@ async fn follow_peer(
             }
             speeds = finished(&mut measuring) => {
                 let from = follower.rung().clone();
+                tracing::debug!(target: "habilis_network::lookup", relay = %from, "peer endpoint read the speeds of its list");
                 let verdict = follower.measured(speeds.as_deref(), Instant::now(), spread());
                 #[cfg(test)]
                 if verdict.after_failure {

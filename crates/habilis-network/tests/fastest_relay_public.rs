@@ -183,14 +183,23 @@ fn moves(from: &RelayUrl, to: &RelayUrl) -> usize {
 
 /// Wait until a member chose `home` as its first home.
 async fn wait_for_home(home: &RelayUrl) -> bool {
-    let chosen = format!("relay={home}");
+    wait_for_line("peer endpoint homes on a relay rung", home).await
+}
+
+/// Wait until the follower of a member on `home` read its first speeds of the list. It reads them
+/// once it is on its home, and a measurement that it made later would see the new delays.
+async fn wait_for_first_read(home: &RelayUrl) -> bool {
+    wait_for_line("peer endpoint read the speeds of its list", home).await
+}
+
+/// Wait until a line says `message` of `relay`.
+async fn wait_for_line(message: &str, relay: &RelayUrl) -> bool {
+    let of_relay = format!("relay={relay}");
     let started = Instant::now();
     while started.elapsed() < HOME_DEADLINE {
         let logs = habilis_network_test_tracing::captured_logs();
-        let mut homes = logs
-            .lines()
-            .filter(|line| line.contains("peer endpoint homes on a relay rung"));
-        if homes.any(|line| line.split_whitespace().any(|field| field == chosen)) {
+        let mut lines = logs.lines().filter(|line| line.contains(message));
+        if lines.any(|line| line.split_whitespace().any(|field| field == of_relay)) {
             return true;
         }
         time::sleep(Duration::from_millis(200)).await;
@@ -203,7 +212,9 @@ async fn wait_for_home(home: &RelayUrl) -> bool {
 /// before the joiner starts, so they meet and stay linked by the relay of the other one.
 #[test]
 fn two_members_on_different_fastest_relays_form_a_mesh() {
-    let guard = habilis_network_test_tracing::init_capturing("habilis_network=info");
+    let guard = habilis_network_test_tracing::init_capturing(
+        "habilis_network=info,habilis_network::lookup=debug",
+    );
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
         let meeting = DelayedRelay::spawn(FAR_MS).await;
@@ -219,9 +230,7 @@ fn two_members_on_different_fastest_relays_form_a_mesh() {
         let creator_home = wait_for_home(&second.url).await;
         // Before the joiner exists, so that no path between the two members is ever over UDP.
         creator.block_udp().await;
-        // The follower of the creator reads the same measurement once it is on its home, so the
-        // delays change after that.
-        time::sleep(Duration::from_secs(3)).await;
+        let creator_read = wait_for_first_read(&second.url).await;
 
         second.set_delay(FAR_MS);
         third.set_delay(NEAR_MS);
@@ -239,6 +248,7 @@ fn two_members_on_different_fastest_relays_form_a_mesh() {
         let _ = creator.membership.node.leave().await;
 
         assert!(creator_home, "the creator is not on its fastest relay");
+        assert!(creator_read, "the creator read no speeds of its list");
         assert!(joiner_home, "the joiner is not on its fastest relay");
         assert!(meshed, "the members on different relays formed no mesh");
         assert!(by_relay, "the members do not reach each other by relay");
