@@ -47,7 +47,7 @@ use std::process as std_process;
 use tokio::signal::unix;
 
 #[cfg(all(unix, feature = "host"))]
-pub(super) use default_after_run::DefaultAfterRun;
+pub(super) use default_after_run::{DefaultAfterRun, hold_off};
 pub(super) use owned_endpoints::OwnedEndpoints;
 pub(super) use owned_files::OwnedFiles;
 #[cfg(feature = "host")]
@@ -179,6 +179,8 @@ pub(super) fn spawn_quit_signal_tasks(
     #[cfg(unix)]
     if exit_on_quit {
         spawn_orphan_watch(quit_tx, owner);
+        // After every handler is in, so that a signal before them took the default action.
+        hold_off();
     }
     Ok(quit_rx)
 }
