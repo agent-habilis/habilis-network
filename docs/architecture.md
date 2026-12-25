@@ -395,7 +395,7 @@ A relay that is full keeps its clients and refuses new ones.
 Its clients stay on it, and the beacon too.
 A joiner that it refuses takes the next relay of the list that accepts it, finds nobody there, and claims the rendezvous on that relay.
 The joiner cannot reach the first relay, so only the holder on that relay can find the joiner.
-Each minute, a holder asks one later relay which member serves the id there (`beacon/later_rungs.rs`).
+At most once a minute, a holder asks one later relay which member serves the id there (`beacon/later_rungs.rs`).
 The relay after the one of its beacon gets every other ask, and the relays after that one take turns on the asks between.
 With only one relay after its own, every ask goes to that one.
 A holder on the last relay of the list asks nobody.
@@ -408,9 +408,9 @@ On a mesh whose relay carries no payload, the link waits for a direct path.
 The holder probes the member over UDP first, and when that finds no direct path, the member can be a browser, so the next answer about it offers a `WebRTC` session.
 An offer that fails is followed by a probe again at the answer after it, so probes and offers take turns.
 With no `WebRTC` on the holder, every answer probes.
-The first ask comes 60 s after the holder claimed.
+The first ask comes at least 60 s after the holder claimed: the wait starts at its first reclaim tick, and a probe that still runs delays the ask.
 A first probe that misses waits for the next ask of the same relay.
-That ask comes 2 minutes later for the relay after its own, about 1 minute later when it is the only later relay, and later still for the others when there are 3 or more later relays.
+That ask comes at least 2 minutes later for the relay after its own, at least 1 minute later when it is the only later relay, and later still for the others when there are 3 or more later relays.
 The probe has 3 s to connect, and it can fail on a path that works: in the tests, the sends of a member that a full relay refuses were held while it dialled that relay, and the dial over the second relay took 13 s.
 So on such a mesh no time is promised for the link.
 A node at its connection ceiling starts no probe there.
