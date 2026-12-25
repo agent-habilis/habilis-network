@@ -42,8 +42,9 @@ pub(crate) struct Inner {
     /// sinks above.
     pub(crate) pair_moved_sink: Option<mpsc::UnboundedSender<probe::PairMoved>>,
     /// The peers that we evicted. A peer whose session we detach has no connection to read the code
-    /// on, so we refuse its offer for the same minute instead.
-    pub(crate) we_evicted: ceiling::EvictionBackoff,
+    /// on, so we refuse its offer for the same minute instead. `None` for the beacon: it can be the only
+    /// way into the mesh for a joiner, so it refuses no peer for that.
+    pub(crate) we_evicted: Option<ceiling::EvictionBackoff>,
     /// The peers that a test denied (see `SignalAdmission::deny`). Empty in a product build:
     /// only `deny` fills it.
     pub(crate) denied: HashSet<EndpointId>,
@@ -215,7 +216,9 @@ impl Inner {
             self.sync_pin(*peer, "eviction");
             self.ceiling.unregister_session(*peer);
             let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
-            self.we_evicted.note(*peer, Instant::now(), spread);
+            if let Some(we_evicted) = &mut self.we_evicted {
+                we_evicted.note(*peer, Instant::now(), spread);
+            }
             if let Some(hub) = self.hub.as_ref().filter(|hub| hub.has_session(peer)) {
                 victims.sessions.push((*peer, Arc::clone(hub)));
             }

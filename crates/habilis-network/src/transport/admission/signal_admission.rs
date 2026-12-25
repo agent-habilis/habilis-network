@@ -63,11 +63,18 @@ impl SignalAdmission {
         table
     }
 
-    /// The table of the beacon of a public rendezvous: it answers offers and makes none.
+    /// The table of the beacon of a public rendezvous: it answers offers and makes none. The link to its `holder` joins
+    /// the rendezvous to the mesh, so it is held like the link to the rendezvous in the table of a member
+    /// (see [`Self::set_rendezvous`]).
     #[must_use]
-    pub(crate) fn of_the_beacon() -> Self {
+    pub(crate) fn of_the_beacon(holder: EndpointId) -> Self {
         let table = Self::new(tuning::MAX_CONNECTIONS);
-        table.lock().refused = RefusalBackoff::of_an_answerer();
+        {
+            let mut inner = table.lock();
+            inner.refused = RefusalBackoff::of_an_answerer();
+            inner.we_evicted = None;
+            inner.ceiling.set_rendezvous(holder);
+        }
         table
     }
 
@@ -103,7 +110,7 @@ impl SignalAdmission {
                 closed: false,
                 ceiling: ceiling::Ceiling::new(cap),
                 evicted_by: ceiling::EvictionBackoff::default(),
-                we_evicted: ceiling::EvictionBackoff::default(),
+                we_evicted: Some(ceiling::EvictionBackoff::default()),
                 denied: HashSet::new(),
                 proven_sink: None,
                 relay_refused_sink: None,
@@ -133,7 +140,7 @@ impl SignalAdmission {
         self.watch_paths.store(on, Ordering::Relaxed);
     }
 
-    #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+    #[cfg(any(test, all(feature = "iroh-test-utils", not(target_arch = "wasm32"))))]
     /// Tests only: whether the hook recorded a live connection to `peer`.
     pub(crate) fn has_live_connection(&self, peer: EndpointId) -> bool {
         self.lock().slots.get(&peer).is_some_and(|slot| {
@@ -254,7 +261,11 @@ impl SignalAdmission {
             return Err(Refusal::HaveSession);
         }
         // Only the offer of the peer: our own offer, from a frame that is held for it, is a send.
-        if side == Side::Answering && inner.we_evicted.holds(&peer, now) {
+        let evicted_lately = inner
+            .we_evicted
+            .as_ref()
+            .is_some_and(|we_evicted| we_evicted.holds(&peer, now));
+        if side == Side::Answering && evicted_lately {
             return Err(Refusal::Evicted);
         }
         // The remote side of a pinned pair is not pinned on its own side, and offers. A session

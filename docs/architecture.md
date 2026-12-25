@@ -416,6 +416,9 @@ The value is the Tuning field `rendezvous_periodic_return`.
 
 A node that came back for the second, third or fourth case stays `RENDEZVOUS_DWELL` (30 s), then lets go again.
 The member that hosts the beacon keeps its link, so that the beacon's view is never empty: a joiner is introduced to the mesh through that view, and without it the mesh splits into islands that never meet.
+The beacon's admission table knows the gossip neighbors of the beacon, so at its cap it evicts none of them.
+It never evicts the member that hosts the beacon, from the first session of that member on, and that session takes no unit.
+It answers the next offer of a peer that it evicted, because it can be the only way into the mesh for a joiner.
 
 ### 5.5 The loopback ladder
 

@@ -27,7 +27,7 @@ use crate::daemon::setup;
 use crate::lookup;
 #[cfg(feature = "host")]
 use crate::testing;
-use crate::transport::{PathGate, PayloadPath};
+use crate::transport::{PathGate, PayloadPath, SignalAdmission};
 use crate::util::tuning;
 use iroh::address_lookup::memory;
 use n0_future::{task, task as n0future_task, time as n0future_time};
@@ -3694,6 +3694,128 @@ fn a_member_that_links_to_the_beacon_is_reported_to_its_holder() {
         assert!(
             arrivals.contains(&peer.id()),
             "the beacon did not report the member that linked to it"
+        );
+    });
+}
+
+/// Whether `done` became true within 5 s.
+async fn becomes_true(mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < std_Duration::from_secs(5) {
+        if done() {
+            return true;
+        }
+        tokio_time::sleep(std_Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Fill every place of `table` with the session of another peer.
+fn fill_the_table(table: &SignalAdmission) {
+    for other in 0..table.cap() {
+        let seed = u8::try_from(100 + other).expect("a seed of 1 byte");
+        table.note_success(testing::endpoint_id(seed));
+    }
+}
+
+/// **The rendezvous gives up no live link for a newcomer.** A member can have no other link. When the table is full, a
+/// member that left gives its place.
+#[test]
+fn a_full_rendezvous_keeps_its_links_and_takes_the_place_of_a_member_that_left() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::{RungWatch, rendezvous_bind};
+
+        let params = public_params();
+        let peer = loopback_endpoint().await;
+        let (gossip, router, _book) = lookup::build_mesh(
+            peer.clone(),
+            tuning::MAX_CONNECTIONS,
+            None,
+            None,
+            PathGate::SelectedOnly,
+            habilis_network_iroh_transport_util::ProtocolSet::default(),
+            lookup::GatePolicy {
+                relay_transport: false,
+                needs_session: false,
+            },
+        );
+        let topic = gossip
+            .subscribe(params.topic_id, Vec::new())
+            .await
+            .expect("subscribe without a bootstrap");
+        let (sender, _receiver) = topic.split();
+
+        let (endpoint, lane) =
+            rendezvous_bind::build_public_rendezvous_endpoint(&params, testing::endpoint_id(9))
+                .await
+                .expect("bind a public rendezvous");
+        let table = lane
+            .as_ref()
+            .expect("a public rendezvous has a lane")
+            .1
+            .clone();
+        let book = lookup::address_book(&peer);
+        let rungs = RungWatch::new(mpsc::unbounded_channel().0);
+        let mut held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane);
+
+        sender
+            .join_peers(vec![params.id])
+            .await
+            .expect("ask the gossip to join the rendezvous");
+        let linked = becomes_true(|| held.take_arrivals().contains(&peer.id())).await;
+        table.note_success(peer.id());
+        fill_the_table(&table);
+        let kept = table.lock().ceiling.holds(peer.id());
+
+        sender
+            .leave_peers(vec![params.id])
+            .await
+            .expect("ask the gossip to leave the rendezvous");
+        let gone = becomes_true(|| !table.has_live_connection(peer.id())).await;
+        fill_the_table(&table);
+        let kept_after_the_leave = table.lock().ceiling.holds(peer.id());
+
+        held.shed_and_wait().await;
+        let _ = router.shutdown().await;
+        assert!(linked, "the member never linked to the rendezvous");
+        assert!(kept, "the rendezvous evicted a member that is linked to it");
+        assert!(gone, "the link of the member never closed");
+        assert!(
+            !kept_after_the_leave,
+            "a member that left holds its place in a full table"
+        );
+    });
+}
+
+/// **The rendezvous keeps the session of its holder from the attach on.** The link of the holder joins the rendezvous
+/// to the mesh, and it comes up a moment after the session. Newcomers that fill the table in that moment evict each
+/// other.
+#[test]
+fn the_rendezvous_keeps_the_session_of_its_holder_before_the_link_is_up() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::rendezvous_bind;
+
+        let holder = testing::endpoint_id(9);
+        let (endpoint, lane) =
+            rendezvous_bind::build_public_rendezvous_endpoint(&public_params(), holder)
+                .await
+                .expect("bind a public rendezvous");
+        let table = lane.expect("a public rendezvous has a lane").1;
+        let newcomer = testing::endpoint_id(10);
+
+        table.note_success(holder);
+        table.note_success(newcomer);
+        fill_the_table(&table);
+
+        let held = table.lock().ceiling.session_peers();
+        endpoint.close().await;
+        assert!(
+            held.contains(&holder),
+            "the rendezvous evicted the session of its holder, whose link was not up yet"
+        );
+        assert!(
+            !held.contains(&newcomer),
+            "the table is over its cap: a newcomer with no link keeps its session"
         );
     });
 }

@@ -58,7 +58,7 @@ pub(crate) async fn build_public_rendezvous_endpoint(
     let webrtc = lookup::build_webrtc_handle(params.secret.public());
     // Made before the endpoint: the endpoint reports its connections to it from the first
     // handshake on.
-    let admission = transport::SignalAdmission::of_the_beacon();
+    let admission = transport::SignalAdmission::of_the_beacon(node);
     let transport_handles = TransportHandles {
         options: params.bind_options,
         lan_service: LanService::Mesh(params.topic_id),
@@ -333,7 +333,8 @@ mod tests {
     fn the_beacon_of_a_public_rendezvous_has_the_beacon_role() {
         let _guard = ::habilis_network_test_tracing::init();
         let webrtc = lookup::build_webrtc_handle(SecretKey::generate().public());
-        let admission = transport::SignalAdmission::of_the_beacon();
+        let holder = SecretKey::generate().public();
+        let admission = transport::SignalAdmission::of_the_beacon(holder);
         let configured = LookupOpts::new(RelayChoice::Pinned).dht(true);
 
         let handles = super::public_beacon_handles(&configured, &webrtc, &admission);

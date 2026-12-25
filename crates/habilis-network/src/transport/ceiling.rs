@@ -213,7 +213,8 @@ pub(crate) struct Ceiling {
     /// The peers whose direct dial holds a unit that no connection holds yet.
     reserved: HashSet<EndpointId>,
     /// The rendezvous of the mesh. A member at its ceiling may still return to it and hold it: the
-    /// link takes no unit, and no admission evicts it.
+    /// link takes no unit, and no admission evicts it. In the table of a beacon it is the member that
+    /// holds the rendezvous, the other end of that link.
     rendezvous: Option<EndpointId>,
     /// The peers that a dial reaches through multihop, from the plan of the dial to the opening of
     /// its connection: the pin before it has a connection. When the connection opens, the entry of

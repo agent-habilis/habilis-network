@@ -687,6 +687,28 @@ mod tests {
         );
     }
 
+    /// The rendezvous can be the only way into the mesh for a joiner, so its table answers a peer that it evicted.
+    #[test]
+    fn the_table_of_the_beacon_answers_a_peer_that_it_evicted() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::of_the_beacon(peer(99));
+        let hub = FakeHub::default();
+        for index in 0..=admission.cap() {
+            let joiner = peer(u8::try_from(index + 1).expect("a seed of 1 byte"));
+            drop(admission.try_admit(joiner, &hub).expect("admit"));
+            hub.attach(joiner);
+            admission.note_success(joiner);
+        }
+        assert!(!hub.has_session(&peer(1)), "the first session was evicted");
+
+        let answered = admission.try_admit(peer(1), &hub);
+        assert!(
+            answered.is_ok(),
+            "the evicted peer offers again at once: {:?}",
+            answered.err()
+        );
+    }
+
     #[test]
     fn a_slot_nothing_holds_is_dropped() {
         let _guard = ::habilis_network_test_tracing::init();
