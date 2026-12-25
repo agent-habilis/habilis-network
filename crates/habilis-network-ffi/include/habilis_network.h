@@ -68,7 +68,7 @@ typedef struct {
                              relay" ("relay" is left out when `lookup` has no
                              "relay"). "relay", or a list without "udp",
                              needs "relay" in `lookup` */
-  const char *relay_urls; /* comma-separated custom relay ladder; NULL = the
+  const char *relay_urls; /* comma-separated custom relay list; NULL = the
                              default. Needs "relay" in `lookup` */
   size_t max_connections;
 } habilis_network_opts;
@@ -196,7 +196,7 @@ typedef struct habilis_network_reader habilis_network_reader;
 typedef struct {
   const char *lookup;     /* "mdns,dht,relay", any subset; NULL = loopback */
   const char *transport;  /* "udp,webrtc,relay", as habilis_network_opts; NULL = "udp,webrtc" */
-  const char *relay_urls; /* comma-separated custom relay ladder; NULL = default */
+  const char *relay_urls; /* comma-separated custom relay list; NULL = default */
 } habilis_network_stream_opts;
 
 /* Stand up a stream node. NULL on failure. */
@@ -208,7 +208,7 @@ habilis_network_streams *habilis_network_streams_bind_for(const char *hash);
 /* Shut a node down; streams still open on it are abandoned. NULL is a no-op. */
 int habilis_network_streams_close(habilis_network_streams *streams);
 
-/* Open a new stream. With a relay lookup, blocks (at most 5 s, once) until the
+/* Open a new stream. With a relay lookup, blocks (at most 8 s, once) until the
  * node reaches its home relay, so the hash carries it. Release it with
  * habilis_network_stream_close(). NULL on failure. */
 habilis_network_producer *habilis_network_stream_create(habilis_network_streams *streams);

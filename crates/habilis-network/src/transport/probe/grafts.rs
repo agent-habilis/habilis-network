@@ -114,7 +114,7 @@ pub(crate) fn ensure_direct(
 ) -> bool {
     let relay_allowed = state.relay_transport.relay_allowed();
     let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
-        || webrtc::lane_needs::needs_webrtc_lane(&context.endpoint.addr());
+        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
     let session = match &state.webrtc {
         None => LaneSession::NoHandle,
         Some(handle) if handle.has_session(&peer) => LaneSession::Attached,
@@ -327,7 +327,7 @@ pub(crate) async fn retry_direct(
         distrust_links,
     )
     .into_iter()
-    .partition(|address| lanes::is_lane_offer(state, context, address));
+    .partition(|address| lanes::is_lane_offer(state, address));
     for address in rest {
         lanes::retry_one(state, context, address, distrust_links).await;
     }

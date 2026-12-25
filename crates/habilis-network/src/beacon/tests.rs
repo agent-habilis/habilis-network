@@ -2591,35 +2591,35 @@ fn unserved_rungs(names: &[&str]) -> Vec<iroh::RelayUrl> {
         .collect()
 }
 
-/// **The rendezvous is named at every rung of the ladder of the member, not at the one rung that
+/// **The rendezvous is named at every rung of the list of the member, not at the one rung that
 /// its own walk chose.**
 ///
 /// The walk gives each rung 10 s. A member on a loaded host loses that race on rung 0 and moves to
 /// rung 1, and its peer on a quiet host stays on rung 0. Each then dials the rung of its own walk,
 /// the beacon of the other is somewhere else, and the two never meet. The rung that a beacon homes
-/// on is always a rung of the ladder, so an address that names them all reaches it.
+/// on is always a rung of the list, so an address that names them all reaches it.
 #[test]
 fn the_rendezvous_address_names_every_rung_of_the_choice_of_the_member() {
     use crate::protocol::meshes::RelayChoice;
     use std::collections::BTreeSet;
 
     let _guard = ::habilis_network_test_tracing::init();
-    let ladder = unserved_rungs(&["a", "b", "c"]);
+    let list = unserved_rungs(&["a", "b", "c"]);
     let mut params = public_params();
-    params.lookups = LookupOpts::new(RelayChoice::Custom(ladder.clone()));
-    params.bootstrap_relay = ladder.get(2).cloned();
+    params.lookups = LookupOpts::new(RelayChoice::Custom(list.clone()));
+    params.bootstrap_relay = list.get(2).cloned();
 
-    let address = rendezvous_addr(&params).expect("a ladder is nameable");
+    let address = rendezvous_addr(&params).expect("a list is nameable");
 
     let named: BTreeSet<iroh::RelayUrl> = address.relay_urls().cloned().collect();
-    let wanted: BTreeSet<iroh::RelayUrl> = ladder.into_iter().collect();
+    let wanted: BTreeSet<iroh::RelayUrl> = list.into_iter().collect();
     assert_eq!(
         named, wanted,
         "the address names the rung of the walk and no other"
     );
 }
 
-/// The default choice names the whole default ladder, and a member with no relay names none.
+/// The default choice names the whole default list, and a member with no relay names none.
 #[test]
 fn the_rendezvous_address_follows_the_relay_choice() {
     use crate::protocol::meshes::RelayChoice;
@@ -2628,16 +2628,16 @@ fn the_rendezvous_address_follows_the_relay_choice() {
     let _guard = ::habilis_network_test_tracing::init();
     let mut pinned = public_params();
     pinned.lookups = LookupOpts::new(RelayChoice::Pinned);
-    pinned.bootstrap_relay = lookup::relay_ladder(&RelayChoice::Pinned).nth(1);
+    pinned.bootstrap_relay = lookup::relay_list(&RelayChoice::Pinned).last();
     let named: BTreeSet<iroh::RelayUrl> = rendezvous_addr(&pinned)
-        .expect("the default ladder is nameable")
+        .expect("the default list is nameable")
         .relay_urls()
         .cloned()
         .collect();
-    let wanted: BTreeSet<iroh::RelayUrl> = lookup::relay_ladder(&RelayChoice::Pinned).collect();
+    let wanted: BTreeSet<iroh::RelayUrl> = lookup::relay_list(&RelayChoice::Pinned).collect();
     assert_eq!(
         named, wanted,
-        "the default choice names the whole default ladder"
+        "the default choice names the whole default list"
     );
 
     let mut disabled = public_params();
@@ -2652,7 +2652,7 @@ fn the_rendezvous_address_follows_the_relay_choice() {
 ///
 /// The beacon homes on relay B and the joiner on relay A. The joiner dials the address that the
 /// rendezvous registration builds. It names every rung of the member, so the dial reaches B. The
-/// ladder holds 2 more relays: one that answers and one that takes the connection and says
+/// list holds 2 more relays: one that answers and one that takes the connection and says
 /// nothing. The dial must not wait for the rung that is silent, and it opens at most one relay
 /// connection to each of the other rungs.
 #[test]
@@ -2696,13 +2696,13 @@ fn a_joiner_whose_rung_is_not_the_home_of_the_beacon_still_dials_the_beacon() {
 
         let mut params = public_params();
         params.id = beacon.id();
-        let ladder = vec![
+        let list = vec![
             silent_rung,
             relay_a.clone(),
             relay_b.clone(),
             relay_c.clone(),
         ];
-        params.lookups = LookupOpts::new(RelayChoice::Custom(ladder));
+        params.lookups = LookupOpts::new(RelayChoice::Custom(list));
         params.bootstrap_relay = Some(relay_a);
         let address = rendezvous_addr(&params).expect("an address");
         let accepts = |server: &Server| server.metrics().server.accepts.get();

@@ -2,7 +2,7 @@
 
 habilis-network on Bun, Deno, and Node: `dlopen` over the C ABI of
 [`crates/habilis-network-ffi`](../../crates/habilis-network-ffi), with mDNS, the mainline
-DHT, and the relay ladder.
+DHT, and the relay list.
 
 The `join` / `create` entry point lives in `src/index.ts`. The mesh
 handle is owned by one worker thread (`src/worker.ts` driving

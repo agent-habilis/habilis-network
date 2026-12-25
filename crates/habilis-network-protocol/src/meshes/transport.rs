@@ -1,6 +1,6 @@
 //! The mesh-wide transport policy carried in the mesh id: which paths may
 //! carry **payload**. How members find each other is the lookup side
-//! (`lookup.rs`); which relay servers exist is the ladder inside it. This
+//! (`lookup.rs`); which relay servers exist is the list inside it. This
 //! module names neither: the one rule that needs both — letting the relay
 //! carry payload needs a relay lookup — lives in `MeshConfig`.
 

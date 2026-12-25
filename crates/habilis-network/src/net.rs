@@ -21,8 +21,8 @@ pub use crate::lookup::set_underlay_leg_off;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 pub use crate::lookup::test_relay;
 pub use crate::lookup::{
-    EndpointError, EndpointRole, TransportHandles, TransportOpts, add_peer_addr, address_book,
-    build_endpoint, build_peer_endpoint, probe_connect, probe_ladder, relay_ladder,
+    EndpointError, EndpointRole, HomePolicy, TransportHandles, TransportOpts, add_peer_addr,
+    address_book, build_endpoint, build_peer_endpoint, probe_connect, probe_relay_list, relay_list,
 };
 #[cfg(feature = "host")]
 pub use crate::lookup::{NetworkCapability, capability_probe};

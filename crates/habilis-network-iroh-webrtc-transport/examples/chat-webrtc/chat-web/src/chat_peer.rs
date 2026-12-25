@@ -61,7 +61,7 @@ impl ChatPeer {
         emit.status("binding the signalling endpoint");
         let relay_mode = match ticket.relay.clone() {
             Some(url) => RelayMode::custom([url]),
-            None => RelayMode::Default,
+            None => RelayMode::custom(chat_proto::default_relays()),
         };
         let builder = Endpoint::builder(presets::Minimal)
             .secret_key(key.clone())
