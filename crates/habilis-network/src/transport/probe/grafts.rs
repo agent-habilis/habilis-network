@@ -279,9 +279,11 @@ pub(crate) async fn graft_proven(
     // The rendezvous is asked for at the cap too: a member at its cap may return to it and hold it,
     // and the link takes no unit (see `Ceiling::set_rendezvous`). Without it, once every member
     // let go of the rendezvous, nobody could return and a late joiner saw an empty mesh.
-    if !state.linked_endpoints.contains(&peer)
-        && (peer == context.rendezvous_id || state.linked_endpoints.len() < context.max_connections)
-    {
+    // A `Join` that waited for its path goes out at the cap too: a member with a full view accepts
+    // a `Join`, and without it the two groups stay apart.
+    let room = state.linked_endpoints.len() < context.max_connections
+        || state.later_rungs.join_wanted.contains(&peer);
+    if !state.linked_endpoints.contains(&peer) && (peer == context.rendezvous_id || room) {
         state.note_relink(peer, Instant::now());
         if let Err(error) = request_graft(state, context, peer, true).await {
             tracing::warn!(target: transport::LOG_TARGET, %peer, %error, "graft request failed");

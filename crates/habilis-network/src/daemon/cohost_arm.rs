@@ -1020,7 +1020,7 @@ mod tests {
     use crate::protocol::identity::Identity;
     use crate::protocol::{MeshId, Nickname, meshes};
     use crate::transport::probe::{GraftRequest, GraftTarget, graft_request};
-    use crate::transport::{MeshSender, PayloadPath};
+    use crate::transport::{MeshSender, PayloadPath, probe};
     use crate::util::{clock, tuning};
     use crate::{beacon, lookup, protocol, testing};
     use iroh_gossip::proto;
@@ -1268,6 +1268,28 @@ mod tests {
                 sink: &self.sink,
             };
             super::apply_later_rung_answer(&mut self.state, &context, answer).await;
+        }
+
+        /// The graft of a proven `peer`, at a member that wants `max_connections` links.
+        async fn graft_proven(
+            &mut self,
+            params: &beacon::RendezvousParams,
+            peer: iroh::EndpointId,
+            max_connections: usize,
+        ) {
+            let context = HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: &self.identity,
+                our_pubkey: self.identity.author_key(),
+                max_connections,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &self.sink,
+            };
+            probe::graft_proven(&mut self.state, &context, peer).await;
         }
 
         async fn claim(&mut self, params: &beacon::RendezvousParams) {
@@ -3670,6 +3692,35 @@ mod tests {
 
                 the_next_answer_probes(&mut member, &params, holder, &mut now).await;
                 member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    /// **The `Join` that waited for a path goes out at a full view too**: a member with a full
+    /// view accepts a `Join`, and this is how the holder's link to the other group is made.
+    #[test]
+    fn the_join_of_a_holder_goes_out_at_a_full_view() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                // The gossip of a test member is gone once it is built, so a `Join` cannot be sent.
+                habilis_network_test_tracing::allow_warn(
+                    "habilis_network::transport",
+                    "graft request failed",
+                );
+                let params = public_params();
+                let mut member = Member::new(&params).await;
+                let holder = iroh::SecretKey::generate().public();
+                member.state.later_rungs.join_wanted.insert(holder);
+
+                // A view that wants no link is full.
+                member.graft_proven(&params, holder, 0).await;
+
+                assert!(
+                    !member.state.later_rungs.join_wanted.contains(&holder),
+                    "the Join was not asked for"
+                );
             },
         );
     }
