@@ -26,7 +26,7 @@ use habilis_network::runtime::{
 use habilis_network::util;
 use tokio::sync::oneshot;
 
-/// The test binary runs a case again, in a process of its own: this variable names the case, and
+/// The test binary runs a case again, in a process of its own: this variable names its test, and
 /// [`DIR`] its folder.
 const CASE: &str = "HABILIS_TEST_SIGNALS_CASE";
 
@@ -72,56 +72,26 @@ impl NodeDriver for Idle {
     }
 }
 
+/// How a run fails before its loop.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    /// The chunk store does not open.
+    Store,
+    /// The lock file is gone since the setup, so the claim is refused.
+    Claim,
+}
+
 /// What the child does before it signals itself.
 #[derive(Clone, Copy, Debug)]
 enum Case {
     /// An in-process node whose loop runs.
-    InProcessRunning,
+    Running,
     /// An in-process node that left.
-    InProcessLeft,
-    /// An in-process node whose chunk store does not open.
-    InProcessFailedStore,
-    /// An in-process node whose lock file is gone since the setup, so its claim is refused.
-    InProcessRefusedClaim,
-    /// A CLI run whose chunk store does not open.
-    CliFailedStore,
-    /// A CLI run whose lock file is gone since the setup.
-    CliRefusedClaim,
-}
-
-impl Case {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::InProcessRunning => "in-process-running",
-            Self::InProcessLeft => "in-process-left",
-            Self::InProcessFailedStore => "in-process-failed-store",
-            Self::InProcessRefusedClaim => "in-process-refused-claim",
-            Self::CliFailedStore => "cli-failed-store",
-            Self::CliRefusedClaim => "cli-refused-claim",
-        }
-    }
-
-    /// The name of the test that runs this case, for `--exact` in the child.
-    const fn test(self) -> &'static str {
-        match self {
-            Self::InProcessRunning => "sigterm_ends_the_process_while_an_in_process_node_runs",
-            Self::InProcessLeft => "sigterm_ends_the_process_after_an_in_process_node_left",
-            Self::InProcessFailedStore => {
-                "sigterm_ends_the_process_after_an_in_process_node_failed_on_its_store"
-            }
-            Self::InProcessRefusedClaim => {
-                "sigterm_ends_the_process_after_an_in_process_node_was_refused_its_claim"
-            }
-            Self::CliFailedStore => "sigterm_ends_the_process_after_a_cli_run_failed_on_its_store",
-            Self::CliRefusedClaim => {
-                "sigterm_ends_the_process_after_a_cli_run_was_refused_its_claim"
-            }
-        }
-    }
-
-    const fn is_cli(self) -> bool {
-        matches!(self, Self::CliFailedStore | Self::CliRefusedClaim)
-    }
+    Left,
+    /// An in-process node whose start fails.
+    InProcessFailed(Failure),
+    /// A CLI run whose start fails.
+    CliFailed(Failure),
 }
 
 fn private_dir(dir: &Path) {
@@ -161,65 +131,48 @@ fn take_the_lock_away(base: &Path, config: &EventLoopConfig, nickname: &Nickname
     fs::remove_file(&lock).expect("the lock file of the setup can be removed");
 }
 
-/// An in-process node: the case reaches its end state, and the child prints where it is.
-async fn in_process(case: Case, base: &Path, nickname: &Nickname) {
-    let config = setup(base, nickname).await;
-    match case {
-        Case::InProcessFailedStore => break_the_store(base, &config, nickname),
-        Case::InProcessRefusedClaim => take_the_lock_away(base, &config, nickname),
-        _ => {}
-    }
-    let node = Node::spawn(config, Idle, None);
-    match case {
-        Case::InProcessRunning => {
-            let (running, answered) = oneshot::channel();
-            node.send(running)
-                .await
-                .expect("the request reaches the loop");
-            answered.await.expect("the loop of the node runs");
-            println!("REACHED");
-            signal_self();
-            // The node stays: its loop runs when the signal comes.
-            thread::sleep(Duration::from_secs(2));
-            println!("SURVIVED");
-            drop(node.leave().await);
-        }
-        Case::InProcessLeft => {
-            let (running, answered) = oneshot::channel();
-            node.send(running)
-                .await
-                .expect("the request reaches the loop");
-            answered.await.expect("the loop of the node runs");
-            node.leave().await.expect("the node leaves");
-            println!("REACHED");
-        }
-        _ => {
-            // A request that no loop answers: its channel closes when the run ends on its own. A
-            // leave sent first would end the claim wait with a quit, before the failure.
-            let (running, answered) = oneshot::channel();
-            let sent = node.send(running).await;
-            assert!(
-                sent.is_err() || answered.await.is_err(),
-                "the loop of a start that must fail answered"
-            );
-            let ended = node.leave().await;
-            assert!(ended.is_err(), "the start must fail: {ended:?}");
-            println!("REACHED");
-        }
+/// The run of `config` fails before its loop, as `failure` says.
+fn make_fail(failure: Failure, base: &Path, config: &EventLoopConfig, nickname: &Nickname) {
+    match failure {
+        Failure::Store => break_the_store(base, config, nickname),
+        Failure::Claim => take_the_lock_away(base, config, nickname),
     }
 }
 
-/// A CLI run whose start fails before its loop.
-async fn cli(case: Case, base: &Path, nickname: &Nickname) {
+/// An in-process node whose loop answers a request: the loop runs.
+async fn running_node(base: &Path, nickname: &Nickname) -> Node<Idle> {
+    let node = Node::spawn(setup(base, nickname).await, Idle, None);
+    let (running, answered) = oneshot::channel();
+    node.send(running)
+        .await
+        .expect("the request reaches the loop");
+    answered.await.expect("the loop of the node runs");
+    node
+}
+
+/// An in-process node whose start fails, once its run has ended on its own.
+async fn failed_node(failure: Failure, base: &Path, nickname: &Nickname) {
     let config = setup(base, nickname).await;
-    if matches!(case, Case::CliFailedStore) {
-        break_the_store(base, &config, nickname);
-    } else {
-        take_the_lock_away(base, &config, nickname);
-    }
+    make_fail(failure, base, &config, nickname);
+    let node = Node::spawn(config, Idle, None);
+    // A request that no loop answers: its channel closes when the run ends on its own. A leave
+    // sent first would end the claim wait with a quit, before the failure.
+    let (running, answered) = oneshot::channel();
+    let sent = node.send(running).await;
+    assert!(
+        sent.is_err() || answered.await.is_err(),
+        "the loop of a start that must fail answered"
+    );
+    let ended = node.leave().await;
+    assert!(ended.is_err(), "the start must fail: {ended:?}");
+}
+
+/// A CLI run whose start fails before its loop.
+async fn failed_cli_run(failure: Failure, base: &Path, nickname: &Nickname) {
+    let config = setup(base, nickname).await;
+    make_fail(failure, base, &config, nickname);
     let ended = Box::pin(run(config, Idle, None, None)).await;
     assert!(ended.is_err(), "the start must fail: {ended:?}");
-    println!("REACHED");
 }
 
 fn signal_self() {
@@ -230,6 +183,8 @@ fn signal_self() {
     assert!(sent.success(), "kill could not signal this process");
 }
 
+/// The child: reach the end state of `case`, then signal this process. A child that survives the
+/// signal prints `SURVIVED`.
 fn run_child(case: Case, dir: &Path) {
     habilis_network_test_tracing::run_multi_thread(
         habilis_network_test_tracing::init(),
@@ -238,18 +193,30 @@ fn run_child(case: Case, dir: &Path) {
             let base = dir.join("run");
             private_dir(&base);
             let nickname = Nickname::try_new("member").expect("a nickname");
-            if case.is_cli() {
-                cli(case, &base, &nickname).await;
-            } else {
-                in_process(case, &base, &nickname).await;
+            match case {
+                Case::Running => {
+                    let node = running_node(&base, &nickname).await;
+                    println!("REACHED");
+                    signal_self();
+                    // The node stays: its loop runs when the signal comes.
+                    thread::sleep(Duration::from_secs(2));
+                    println!("SURVIVED");
+                    drop(node.leave().await);
+                    return;
+                }
+                Case::Left => {
+                    let node = running_node(&base, &nickname).await;
+                    node.leave().await.expect("the node leaves");
+                }
+                Case::InProcessFailed(failure) => failed_node(failure, &base, &nickname).await,
+                Case::CliFailed(failure) => failed_cli_run(failure, &base, &nickname).await,
             }
+            println!("REACHED");
+            signal_self();
         },
     );
-    if !matches!(case, Case::InProcessRunning) {
-        signal_self();
-        thread::sleep(Duration::from_secs(2));
-        println!("SURVIVED");
-    }
+    thread::sleep(Duration::from_secs(2));
+    println!("SURVIVED");
 }
 
 /// A new private folder under `/tmp`: the IPC socket of a run lives under it, and a unix socket
@@ -271,13 +238,14 @@ fn new_dir() -> PathBuf {
     dir
 }
 
-/// Run `case` in a child, or be that child. The child must end by SIGTERM, with its default action.
-fn check(case: Case) {
+/// Run `case` in a child, or be that child: the test named `name`. The child must end by SIGTERM,
+/// with its default action.
+fn check(name: &str, case: Case) {
     // For `read_to_string` on the pipe of the child.
     use std::io::Read as _;
     // For `ExitStatus::signal`, the signal that ended the child.
     use std::os::unix::process::ExitStatusExt as _;
-    if env::var(CASE).as_deref() == Ok(case.name()) {
+    if env::var(CASE).as_deref() == Ok(name) {
         let dir = env::var_os(DIR).expect("the folder of the child");
         run_child(case, &PathBuf::from(dir));
         return;
@@ -285,8 +253,8 @@ fn check(case: Case) {
     let dir = new_dir();
     let mut command = Command::new(env::current_exe().expect("the test binary"));
     command
-        .args(["--exact", case.test(), "--nocapture", "--test-threads=1"])
-        .env(CASE, case.name())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CASE, name)
         .env(DIR, &dir);
     let mut child: Child = command
         .stdout(Stdio::piped())
@@ -300,7 +268,7 @@ fn check(case: Case) {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the child of {} did not end within 60 s", case.name());
+            panic!("the child of {name} did not end within 60 s");
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -312,43 +280,59 @@ fn check(case: Case) {
     fs::remove_dir_all(&dir).ok();
     assert!(
         stdout.contains("REACHED"),
-        "the child of {} did not reach its end state (child {status}): {stdout}",
-        case.name()
+        "the child of {name} did not reach its end state (child {status}): {stdout}"
     );
     assert_eq!(
         status.signal(),
         Some(SIGTERM),
-        "{}: SIGTERM must take its default action and end the process (child {status}): {stdout}",
-        case.name()
+        "{name}: SIGTERM must take its default action and end the process (child {status}): {stdout}"
     );
 }
 
 #[test]
 fn sigterm_ends_the_process_while_an_in_process_node_runs() {
-    check(Case::InProcessRunning);
+    check(
+        "sigterm_ends_the_process_while_an_in_process_node_runs",
+        Case::Running,
+    );
 }
 
 #[test]
 fn sigterm_ends_the_process_after_an_in_process_node_left() {
-    check(Case::InProcessLeft);
+    check(
+        "sigterm_ends_the_process_after_an_in_process_node_left",
+        Case::Left,
+    );
 }
 
 #[test]
 fn sigterm_ends_the_process_after_an_in_process_node_failed_on_its_store() {
-    check(Case::InProcessFailedStore);
+    check(
+        "sigterm_ends_the_process_after_an_in_process_node_failed_on_its_store",
+        Case::InProcessFailed(Failure::Store),
+    );
 }
 
 #[test]
 fn sigterm_ends_the_process_after_an_in_process_node_was_refused_its_claim() {
-    check(Case::InProcessRefusedClaim);
+    check(
+        "sigterm_ends_the_process_after_an_in_process_node_was_refused_its_claim",
+        Case::InProcessFailed(Failure::Claim),
+    );
 }
 
 #[test]
 fn sigterm_ends_the_process_after_a_cli_run_failed_on_its_store() {
-    check(Case::CliFailedStore);
+    check(
+        "sigterm_ends_the_process_after_a_cli_run_failed_on_its_store",
+        Case::CliFailed(Failure::Store),
+    );
 }
 
 #[test]
 fn sigterm_ends_the_process_after_a_cli_run_was_refused_its_claim() {
-    check(Case::CliRefusedClaim);
+    check(
+        "sigterm_ends_the_process_after_a_cli_run_was_refused_its_claim",
+        Case::CliFailed(Failure::Claim),
+    );
 }
