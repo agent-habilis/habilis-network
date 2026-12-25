@@ -221,7 +221,7 @@ fn run_child(case: Case, dir: &Path) {
 
 /// A new private folder under `/tmp`: the IPC socket of a run lives under it, and a unix socket
 /// path is capped at 104 bytes on macOS.
-fn new_dir() -> PathBuf {
+fn private_temp_dir() -> PathBuf {
     let base = PathBuf::from("/tmp");
     // `create_dir` refuses a path that exists, a symlink that another local user planted in the
     // shared `/tmp` included, and a random suffix makes the name unguessable.
@@ -250,7 +250,7 @@ fn check(name: &str, case: Case) {
         run_child(case, &PathBuf::from(dir));
         return;
     }
-    let dir = new_dir();
+    let dir = private_temp_dir();
     let mut command = Command::new(env::current_exe().expect("the test binary"));
     command
         .args(["--exact", name, "--nocapture", "--test-threads=1"])

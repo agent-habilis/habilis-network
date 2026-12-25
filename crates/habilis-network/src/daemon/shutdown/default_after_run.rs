@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::flag;
@@ -21,6 +21,7 @@ pub(in crate::daemon) struct DefaultAfterRun {
 /// action back: the condition that the signal handler reads.
 struct RunsOver {
     live: Mutex<usize>,
+    // Shared with the signal handlers that signal-hook registers: each one reads it.
     over: Arc<AtomicBool>,
 }
 
@@ -34,11 +35,13 @@ impl DefaultAfterRun {
             return Self { armed: false };
         }
         let runs = RUNS_OVER.get_or_init(|| {
+            // Shared with the 4 signal handlers below, which read it.
             let over = Arc::new(AtomicBool::new(false));
             for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
                 // Fails only for a signal that the library does not know, not for these 4.
                 if let Err(error) = flag::register_conditional_default(signal, Arc::clone(&over)) {
                     tracing::warn!(
+                        target: "habilis_network::lifecycle",
                         signal,
                         %error,
                         "the default action of a signal cannot come back after the run"
@@ -50,7 +53,10 @@ impl DefaultAfterRun {
                 over,
             }
         });
-        let mut live = runs.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut live = runs
+            .live
+            .lock()
+            .expect("a run that counts itself in or out does not panic with the lock held");
         *live = live.saturating_add(1);
         runs.over.store(false, Ordering::SeqCst);
         Self { armed: true }
@@ -63,7 +69,10 @@ impl Drop for DefaultAfterRun {
             return;
         }
         if let Some(runs) = RUNS_OVER.get() {
-            let mut live = runs.live.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut live = runs
+                .live
+                .lock()
+                .expect("a run that counts itself in or out does not panic with the lock held");
             *live = live.saturating_sub(1);
             if *live == 0 {
                 runs.over.store(true, Ordering::SeqCst);
