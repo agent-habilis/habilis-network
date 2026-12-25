@@ -1,7 +1,7 @@
 //! The lookup layer: building the iroh endpoint for a mesh mode and
 //! wiring the selected lookups onto it. Each lookup mechanism lives in
 //! its own submodule — [`mdns`] (LAN multicast), [`dht`] (mainline DHT),
-//! and [`relay`] (the relay ladder + bootstrap-rung selection/failover).
+//! and [`relay`] (the relay list + bootstrap-rung selection/failover).
 
 mod await_close;
 mod build_mesh;
@@ -33,6 +33,7 @@ mod capability;
 mod dht;
 mod endpoint_role;
 mod error;
+mod home_policy;
 #[cfg(all(feature = "host", feature = "mdns"))]
 mod mdns;
 mod relay;
@@ -67,7 +68,11 @@ pub use bind::Bind;
 pub use capability::{NetworkCapability, probe as capability_probe};
 pub use endpoint_role::EndpointRole;
 pub use error::EndpointError;
-pub use relay::{DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, probe_ladder, relay_ladder};
+pub use home_policy::HomePolicy;
+pub use relay::{
+    ClientIdentity, DEFAULT_RELAY_LIST, DefaultRelay, InvalidClientIdentity, RelayPath,
+    probe_relay_list, relay_list, set_client_identity,
+};
 pub(crate) use relay::{
     Generation, RungChange, RungDecision, RungRefresh, StoppableTask, plan_rung_refresh,
     select_bootstrap_rung, spawn_relay_monitor,

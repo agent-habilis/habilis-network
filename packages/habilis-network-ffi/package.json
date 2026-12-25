@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "habilis-network on Bun, Deno and Node: dlopen over the C ABI, with mDNS, the mainline DHT and the relay ladder",
+  "description": "habilis-network on Bun, Deno and Node: dlopen over the C ABI, with mDNS, the mainline DHT and the relay list",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts"

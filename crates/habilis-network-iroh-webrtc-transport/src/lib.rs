@@ -45,6 +45,8 @@
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
 mod address;
+#[cfg(any(feature = "native", feature = "web"))]
+mod client_identity;
 mod consts;
 mod drop_policy;
 mod ice_uri;
@@ -111,6 +113,15 @@ mod signal_error;
 mod wire_vectors;
 
 pub use address::{WEBRTC_TRANSPORT_ID, custom_addr, parse_custom_addr};
+#[cfg(all(
+    any(test, feature = "test-hooks"),
+    any(feature = "native", feature = "web")
+))]
+pub use client_identity::test_override;
+#[cfg(any(feature = "native", feature = "web"))]
+pub use client_identity::{
+    ClientIdentity, InvalidClientIdentity, set_client_identity, with_client_identity,
+};
 pub use consts::{DATA_CHANNEL_LABEL, DEFAULT_STUN_HOSTS};
 #[cfg(any(feature = "native", feature = "web"))]
 pub(crate) use consts::{IN_QUEUE, OUT_QUEUE};

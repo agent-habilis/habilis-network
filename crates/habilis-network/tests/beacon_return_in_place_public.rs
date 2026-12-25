@@ -152,14 +152,14 @@ async fn spawn_gated_relay(real: &RelayUrl) -> (RelayUrl, Arc<AtomicBool>) {
 async fn spawn_with(
     topic: &str,
     nick: &str,
-    ladder: &[RelayUrl],
+    list: &[RelayUrl],
     // The node app writes into the set that the test reads.
     sink: Arc<Joined>,
 ) -> Node<Probe> {
     let mesh = derive_topic_mesh_config(
         topic,
         MeshConfig::new(
-            LookupOpts::new(RelayChoice::Custom(ladder.to_vec())),
+            LookupOpts::new(RelayChoice::Custom(list.to_vec())),
             None,
             None,
             TransportPolicy::default().relay_transport(false),
@@ -204,13 +204,13 @@ fn a_beacon_returns_to_rung_0_in_place_and_a_joiner_meshes_with_it() {
         let (real_one, _real_one_server) = test_relay::spawn_plain().await.expect("local relay");
         let (rung_1, _rung_1_server) = test_relay::spawn_plain().await.expect("local relay");
         let (rung_0, rung_0_open) = spawn_gated_relay(&real_one).await;
-        let ladder = [rung_0, rung_1];
+        let list = [rung_0, rung_1];
         let suffix: u64 = rand::random();
         let topic = format!("scratch-return-{suffix}");
 
         // The node app of alice writes into the set that the test reads.
         let alice_saw = Arc::new(Joined::default());
-        let alice = spawn_with(&topic, "alice", &ladder, Arc::clone(&alice_saw)).await;
+        let alice = spawn_with(&topic, "alice", &list, Arc::clone(&alice_saw)).await;
         // Rung 0 is down: the startup probe moves the rung to rung 1, and the beacon is claimed
         // on it.
         assert!(
@@ -238,7 +238,7 @@ fn a_beacon_returns_to_rung_0_in_place_and_a_joiner_meshes_with_it() {
 
         // The node app of bob writes into the set that the test reads.
         let bob_saw = Arc::new(Joined::default());
-        let bob = spawn_with(&topic, "bob", &ladder, Arc::clone(&bob_saw)).await;
+        let bob = spawn_with(&topic, "bob", &list, Arc::clone(&bob_saw)).await;
         let bob_nick = Nickname::try_new("bob").expect("valid");
         let alice_nick = Nickname::try_new("alice").expect("valid");
         let alice_ok = alice_saw.wait_for(&bob_nick, Duration::from_secs(75)).await;

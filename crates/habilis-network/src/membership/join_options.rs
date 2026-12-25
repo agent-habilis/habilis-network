@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::embed::NodeSink;
 use crate::protocol::{
-    DirectorySelection, JoinTarget, Lookup, MeshConfig, MeshName, Nickname, RelayLadder, Transport,
+    DirectorySelection, JoinTarget, Lookup, MeshConfig, MeshName, Nickname, RelayList, Transport,
 };
 use crate::runtime::{
     CreateParams, JoinParams, Node, Resolved, SetupKind, SetupParams, SignalHandling,
@@ -82,10 +82,10 @@ pub struct JoinOptions {
     /// needs `relay` in `lookup`. Part of the mesh id, so a joiner inherits
     /// it; ignored when joining by id.
     pub transport: Vec<Transport>,
-    /// Which relay: an ordered ladder (first preferred) replacing the
+    /// Which relay: an ordered list (first preferred) replacing the
     /// default. Needs `relay` in `lookup`. Part of the mesh id — with
     /// `topic`, every member must pass the same list or they derive
-    /// different meshes. Empty ⇒ the default ladder. Ignored when joining
+    /// different meshes. Empty ⇒ the default list. Ignored when joining
     /// by id.
     pub relay_urls: Vec<String>,
     /// Cap on the direct connections of the node, and the size of the gossip active view. An
@@ -194,14 +194,14 @@ impl JoinOptions {
     }
 }
 
-/// The ladder these options name, or `None` for the default. Parsed as one
-/// list, so an empty or bad entry is an error rather than a shrunk ladder.
-fn relay_ladder(urls: &[String]) -> Result<Option<RelayLadder>> {
+/// The list these options name, or `None` for the default. Parsed as one
+/// list, so an empty or bad entry is an error rather than a shrunk list.
+fn relay_list(urls: &[String]) -> Result<Option<RelayList>> {
     if urls.is_empty() {
         return Ok(None);
     }
-    let ladder: Result<RelayLadder, _> = urls.join(",").parse();
-    ladder.map(Some).map_err(|error| anyhow::anyhow!("{error}"))
+    let list: Result<RelayList, _> = urls.join(",").parse();
+    list.map(Some).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 /// One live membership's moving parts.
@@ -444,7 +444,7 @@ pub fn resolve_kind(
             // same values.
             let config = MeshConfig::resolve(
                 &[Lookup::Mdns, Lookup::Dht, Lookup::Relay],
-                relay_ladder(&options.relay_urls).map_err(SetupError::internal)?,
+                relay_list(&options.relay_urls).map_err(SetupError::internal)?,
                 &options.transport,
             )
             .map_err(SetupError::Config)?;
@@ -460,7 +460,7 @@ pub fn resolve_kind(
         (None, None) => {
             let config = MeshConfig::resolve(
                 &options.lookup,
-                relay_ladder(&options.relay_urls).map_err(SetupError::internal)?,
+                relay_list(&options.relay_urls).map_err(SetupError::internal)?,
                 &options.transport,
             )
             .map_err(SetupError::Config)?;
@@ -521,7 +521,7 @@ mod tests {
     }
 
     /// The JSON a browser tab hands over is this struct verbatim, so its
-    /// shape is a contract: the three lists and the ladder. An unknown field
+    /// shape is a contract: the three lists and the list. An unknown field
     /// is an error, not a silent no-op.
     #[test]
     fn the_json_shape_is_the_three_choices() {
@@ -703,7 +703,7 @@ mod tests {
 
     /// Naming the relay as a lookup and not as a transport is a mesh whose
     /// relay is the meeting point and nothing more: payload never rides it.
-    /// On a create, on a topic, and with a custom ladder alike.
+    /// On a create, on a topic, and with a custom list alike.
     #[test]
     fn the_relay_can_serve_lookup_alone() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -757,12 +757,12 @@ mod tests {
         assert!(format!("{error:#}").contains("udp"), "{error:#}");
     }
 
-    /// `relayUrls` swaps the default ladder for the caller's, on both the
+    /// `relayUrls` swaps the default list for the caller's, on both the
     /// create path and the topic path — and on a topic it changes the id,
     /// because the lookups are mixed into the derivation. It says *which*
     /// relay and nothing more: it does not turn the relay lookup on.
     #[test]
-    fn relay_urls_replace_the_ladder_and_change_a_topic_id() {
+    fn relay_urls_replace_the_list_and_change_a_topic_id() {
         let _guard = ::habilis_network_test_tracing::init();
         let urls = vec!["http://127.0.0.1:3340/".to_owned()];
         let config = create_config(&JoinOptions {
@@ -770,13 +770,13 @@ mod tests {
             relay_urls: urls.clone(),
             ..options()
         });
-        let RelayChoice::Custom(ladder) = &config.lookups.relay_lookup else {
-            panic!("relayUrls must resolve to a custom ladder")
+        let RelayChoice::Custom(list) = &config.lookups.relay_lookup else {
+            panic!("relayUrls must resolve to a custom list")
         };
         assert_eq!(
-            ladder.len(),
+            list.len(),
             1,
-            "one relay url replaces the ladder with one rung"
+            "one relay url replaces the list with one rung"
         );
         assert!(
             resolve_kind(
@@ -787,7 +787,7 @@ mod tests {
                 None,
             )
             .is_err(),
-            "a ladder without the relay lookup is an error, not an implied lookup"
+            "a list without the relay lookup is an error, not an implied lookup"
         );
 
         let (plain, _) = resolve_kind(
@@ -798,7 +798,7 @@ mod tests {
             None,
         )
         .expect("a plain topic resolves");
-        let (laddered, _) = resolve_kind(
+        let (listed, _) = resolve_kind(
             &JoinOptions {
                 topic: Some("standup".to_owned()),
                 relay_urls: urls,
@@ -806,16 +806,16 @@ mod tests {
             },
             None,
         )
-        .expect("a topic with a custom ladder resolves");
-        let (SetupKind::Topic { mesh: plain, .. }, SetupKind::Topic { mesh: laddered, .. }) =
-            (plain, laddered)
+        .expect("a topic with a custom list resolves");
+        let (SetupKind::Topic { mesh: plain, .. }, SetupKind::Topic { mesh: listed, .. }) =
+            (plain, listed)
         else {
             panic!("a topic selector must resolve to SetupKind::Topic")
         };
         assert_ne!(
             plain.to_string(),
-            laddered.to_string(),
-            "the ladder is mixed into the id, so both sides must name the same one"
+            listed.to_string(),
+            "the list is mixed into the id, so both sides must name the same one"
         );
 
         assert!(
@@ -828,18 +828,18 @@ mod tests {
                 None,
             )
             .is_err(),
-            "a bad URL is an error, not a shrunk ladder"
+            "a bad URL is an error, not a shrunk list"
         );
     }
 
     /// `relay_urls` is caller-supplied — the `relay_urls` C field splits an
-    /// arbitrary string on `,` — so an oversize ladder must be an error here,
+    /// arbitrary string on `,` — so an oversize list must be an error here,
     /// at the boundary. Past 255 rungs the wire count no longer fits its `u8`
     /// and the encoder panics; a wasm or in-process caller has no guard to
     /// catch that, and an FFI caller gets a bare "a panic crossed the FFI
     /// boundary" instead of a diagnostic.
     #[test]
-    fn an_oversize_relay_ladder_is_an_error_not_a_panic() {
+    fn an_oversize_relay_list_is_an_error_not_a_panic() {
         let _guard = ::habilis_network_test_tracing::init();
         let urls: Vec<String> = (0..300)
             .map(|index| format!("https://r{index}.example"))
@@ -855,7 +855,7 @@ mod tests {
                 resolve_kind(&oversize, None).expect_err("300 rungs must not reach the encoder");
             // `{:#}` so the topic path's context does not hide the cause.
             assert!(
-                format!("{error:#}").contains("relay ladder too long"),
+                format!("{error:#}").contains("relay list too long"),
                 "got: {error:#}"
             );
         }

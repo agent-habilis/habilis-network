@@ -320,7 +320,7 @@ fn native_opts(
     match selector {
         NativeSelector::Topic(topic) => opts.topic = Some(topic.to_owned()),
         // A topic always uses every lookup; a create names its own, and the
-        // relay ladder below needs `relay` among them.
+        // relay list below needs `relay` among them.
         NativeSelector::Create => opts.lookup = vec![Lookup::Relay],
     }
     opts.nick = Some("native".to_owned());

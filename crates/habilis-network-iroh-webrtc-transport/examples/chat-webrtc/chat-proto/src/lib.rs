@@ -15,11 +15,13 @@
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
 mod client_msg;
+mod default_relays;
 mod frame;
 mod proto_error;
 mod ticket;
 
 pub use client_msg::{ClientMsg, ServerMsg};
+pub use default_relays::default_relays;
 pub use frame::{FRAME_HEADER_LEN, decode_body, decode_frame_len, encode_frame};
 pub use proto_error::ProtoError;
 pub use ticket::Ticket;

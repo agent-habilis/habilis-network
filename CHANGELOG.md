@@ -1,3 +1,54 @@
+## 0.10.0 (2026-12-25)
+
+### Breaking Changes
+
+#### The relay ladder is now the relay list
+
+A member picks the fastest relay for itself, so the relays are a list and not a ladder. The wire format and the behavior do not change with the names.
+
+| Old | New |
+|---|---|
+| `RENDEZVOUS_RELAY_LADDER` | `DEFAULT_RELAY_LIST` |
+| `DefaultRung`, `RungPath` | `DefaultRelay`, `RelayPath` |
+| `RelayLadder`, `RelayLadderError` | `RelayList`, `RelayListError` |
+| `net::relay_ladder`, `net::probe_ladder` | `net::relay_list`, `net::probe_relay_list` |
+
+The error texts about a custom list say "relay list" where they said "relay ladder".
+
+### Features
+
+#### The default relays are 3 relays of the project
+
+The default list had 7 relays: 3 of the project and the 4 public ones of n0. It is now `nyc-relay1.agent-habilis.com`, `ams-relay1.agent-habilis.com` and `sfo-relay1.agent-habilis.com`, all 3 direct: no relay of n0 and no relay behind a tunnel. A member that none of them accepts finds the mesh by mDNS or the DHT only, and the relay connection is tried again until one accepts it. A mesh that names its own relays does not change.
+
+A member of an older release can be on a relay that is not in the new list. A member of this release finds it through a member on a shared relay, mDNS or the DHT.
+
+The beacon and the joiner meet on the first relay of the list that answers, `nyc-relay1.agent-habilis.com`. While it is down or full, members of an older release and of this one can fail to find each other, or form 2 groups, until it is back. A browser and a mesh that uses relays only have no mDNS and no DHT to join them.
+
+A custom list that names `nyc-relay2` or `slz-relay1` now starts about 3 s later. They are behind a tunnel, which answers no QUIC address discovery, and they are no longer on the default list, which said so.
+
+#### A member uses the relay that is the fastest for it
+
+A member timed no relay: it took the first one of the list that answered, so nearly every member was on one relay. It now times a relay connection to each relay of the list before it connects to one, and takes the fastest one that accepts it. A full relay refuses the connection, so a member does not pick it. A direct relay comes before one behind a tunnel, and another relay than the first one is taken only when it is clearly faster.
+
+An endpoint gets its relay at the same time as before when the process already measured the list, and about 1 s later when it did not. With the first relay down, it no longer waits 10 s on it, and a kept choice whose relay refuses a probe, or leaves it unanswered for 2 s, is not waited for either: the process measures again.
+
+An endpoint leaves its relay for a faster one only if it is a member of a mesh, whose peers learn the new address. Every other endpoint keeps its relay until that relay fails, so that a ticket or a stream hash stays true: `build_peer_endpoint`, `build_peer_webrtc`, stream nodes, blob servers and injected endpoints. `TransportHandles` has a new field, `home: HomePolicy`, and an injected endpoint that serves a mesh member can set it to `FollowFastest`.
+
+One process measures a list once, and its endpoints share the result for 5 minutes. An endpoint measures again when its relay fails, and a member of a mesh every 5 minutes (plus or minus a fifth, so that members do not measure together), so it takes a relay that came back and leaves one that got slow. It does not leave a relay that still holds it because a probe of it got no answer. The first measurement after a failure starts 0 to 2 s after the 2 failed reads. While the measurements move nothing, the waits between them are 40, 80, 120, 120 s and so on, each plus or minus a fifth. A measurement that hangs ends after 30 s. It has no return rounds. The periodic measurement waits for every relay, so a slow one is left too. On a macOS machine that slept, a result can count as fresh for up to 5 minutes of awake time.
+
+The rendezvous does not change: it stays on the first relay of the list that answers, so a joiner finds the mesh by the mesh id alone. The address of a member names its relay, so members on different relays reach each other.
+
+## 0.9.6 (2026-12-24)
+
+### Features
+
+#### Send the app and the engine version to our own relays
+
+`set_client_identity` sets the name and the version of the app. Call it once at startup, before the first endpoint. The engine adds its own version and sends both to the relays of `agent-habilis.com`, as the auth token of the relay connection: `agent-gossip/0.21.0 habilis-network/0.9.5`. A browser sends it too. A relay of n0, a custom relay and an `http` relay get nothing. A dial to the relay of a peer that is not in the relay map of the endpoint carries no token.
+
+New public API in `habilis-network` and `habilis-network-iroh-webrtc-transport`: `set_client_identity`, `ClientIdentity` and `InvalidClientIdentity`. `habilis-network-iroh-webrtc-transport` also has `with_client_identity`, for an app that builds its own relay map.
+
 ## 0.9.5 (2026-12-23)
 
 ### Fixes

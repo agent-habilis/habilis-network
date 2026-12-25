@@ -45,7 +45,7 @@ use crate::util::tuning;
 ///
 /// An outstanding probe-before-claim goes the same way, and for the same
 /// reason: its throwaway endpoint is just as capable of reaching `Drop` open.
-/// So does the startup rung probe, which walks the relay ladder on endpoints
+/// So does the startup rung probe, which walks the relay list on endpoints
 /// of its own, and so do the rung probes that are still out: each closes a
 /// prober endpoint of its own, which a departure would drop open. The
 /// endpoints of the node close with them. All of these close

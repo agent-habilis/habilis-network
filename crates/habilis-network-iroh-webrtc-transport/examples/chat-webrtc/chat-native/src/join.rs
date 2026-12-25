@@ -42,7 +42,7 @@ pub async fn run(
     let ticket = Ticket::decode(ticket).context("decode the ticket")?;
     let relay_mode = match ticket.relay.clone() {
         Some(url) => RelayMode::custom([url]),
-        None => RelayMode::Default,
+        None => RelayMode::custom(chat_proto::default_relays()),
     };
     let mut room_addr = EndpointAddr::new(ticket.id);
     if let Some(url) = ticket.relay.clone() {

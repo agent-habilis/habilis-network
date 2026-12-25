@@ -21,7 +21,7 @@ struct Row {
     lookup: &'static [Lookup],
     /// The transports.
     transport: &'static [Transport],
-    /// The relay ladder.
+    /// The relay list.
     relay_urls: &'static [&'static str],
     /// The cap on the connections.
     max_connections: u64,

@@ -28,6 +28,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[cfg(feature = "multihop")]
+use iroh::RelayUrl;
 use iroh::{EndpointAddr, EndpointId};
 
 use super::own_run_gate::{OwnRunGate, own_run_gate};
@@ -859,6 +861,9 @@ pub struct EventLoopState {
     /// first is not held back until the tick. See `event_loop::linkstate_now`.
     #[cfg(feature = "multihop")]
     pub(crate) last_advertised: Option<Vec<(EndpointId, u32)>>,
+    /// The relays of the underlay that the last vector named.
+    #[cfg(feature = "multihop")]
+    pub(crate) last_advertised_relays: Vec<RelayUrl>,
     /// The pace of the vectors that a change of the links sends between two ticks. See
     /// `event_loop::linkstate_now`.
     #[cfg(feature = "multihop")]
@@ -1195,6 +1200,8 @@ impl EventLoopState {
             parked_link_states: ParkedLinkStates::default(),
             #[cfg(feature = "multihop")]
             last_advertised: None,
+            #[cfg(feature = "multihop")]
+            last_advertised_relays: Vec::new(),
             #[cfg(feature = "multihop")]
             early_vector: EarlyVector::new(tuning::EARLY_VECTOR_GAP),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]

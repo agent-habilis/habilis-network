@@ -106,7 +106,7 @@ fn round_trip_public_preset() {
 }
 
 #[test]
-fn round_trip_custom_relay_ladder() {
+fn round_trip_custom_relay_list() {
     let _guard = ::habilis_network_test_tracing::init();
     let mesh = Mesh::try_new(dummy_seed(), dummy_name(), custom_config())
         .expect("the fixture seed, name and custom config form a valid mesh");
@@ -117,13 +117,13 @@ fn round_trip_custom_relay_ladder() {
     assert_eq!(
         decoded.config(),
         &custom_config(),
-        "the decoded custom relay ladder keeps its config"
+        "the decoded custom relay list keeps its config"
     );
 }
 
-/// A config whose custom ladder holds `count` distinct relay URLs.
-fn ladder_config(count: usize) -> MeshConfig {
-    let ladder: Vec<RelayUrl> = (0..count)
+/// A config whose custom list holds `count` distinct relay URLs.
+fn list_config(count: usize) -> MeshConfig {
+    let list: Vec<RelayUrl> = (0..count)
         .map(|index| {
             format!("https://r{index}.example")
                 .parse()
@@ -134,7 +134,7 @@ fn ladder_config(count: usize) -> MeshConfig {
         lookups: LookupOpts {
             mdns: false,
             dht: false,
-            relay_lookup: RelayChoice::Custom(ladder),
+            relay_lookup: RelayChoice::Custom(list),
         },
         password: None,
         issuer_pubkey: None,
@@ -143,26 +143,24 @@ fn ladder_config(count: usize) -> MeshConfig {
 }
 
 #[test]
-fn validate_rejects_a_ladder_over_the_wire_ceiling() {
+fn validate_rejects_a_list_over_the_wire_ceiling() {
     let _guard = ::habilis_network_test_tracing::init();
-    // One past `MAX_RELAY_LADDER`: encodes fine, then no joiner can decode it.
-    let error = ladder_config(17)
+    // One past `MAX_RELAY_LIST`: encodes fine, then no joiner can decode it.
+    let error = list_config(17)
         .validate()
-        .expect_err("the ladder with 17 rungs is refused by validate");
-    assert!(error.to_string().contains("relay ladder"), "got: {error}");
-    ladder_config(16)
-        .validate()
-        .expect("the ceiling itself fits");
+        .expect_err("the list with 17 rungs is refused by validate");
+    assert!(error.to_string().contains("relay list"), "got: {error}");
+    list_config(16).validate().expect("the ceiling itself fits");
 }
 
 #[test]
-fn validate_rejects_a_ladder_the_count_byte_cannot_hold() {
+fn validate_rejects_a_list_the_count_byte_cannot_hold() {
     let _guard = ::habilis_network_test_tracing::init();
     // Past 255 the count no longer fits a `u8` and the encoder panics.
-    let error = ladder_config(300)
+    let error = list_config(300)
         .validate()
-        .expect_err("the ladder with 300 rungs is refused by validate");
-    assert!(error.to_string().contains("relay ladder"), "got: {error}");
+        .expect_err("the list with 300 rungs is refused by validate");
+    assert!(error.to_string().contains("relay list"), "got: {error}");
 }
 
 #[test]
@@ -818,7 +816,7 @@ fn a_transport_byte_with_no_direct_path_is_refused() {
     }
 }
 
-/// The config region of a mesh id with a custom relay ladder of one URL spelled as `url`: the lookups
+/// The config region of a mesh id with a custom relay list of one URL spelled as `url`: the lookups
 /// flags (relay and custom bits), the count, the URL behind its length, and the transport byte (udp).
 fn config_bytes_with_relay(url: &str) -> Vec<u8> {
     let length = u16::try_from(url.len()).expect("a short URL");
