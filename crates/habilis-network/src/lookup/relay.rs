@@ -3266,8 +3266,8 @@ mod tests {
             });
         }
 
-        /// **With the first relay down, a ticket still names a relay.** A server waits 5 s for its
-        /// home before it serves.
+        /// **With the first relay down, a ticket still names a relay.** A server waits
+        /// `MINT_ONLINE_WAIT` for its home before it serves.
         #[test]
         fn a_blob_ticket_names_a_live_relay_when_the_first_relay_is_down() {
             ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {

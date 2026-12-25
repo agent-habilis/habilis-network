@@ -14,10 +14,11 @@ use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
     LookupOpts, MeshConfig, RelayChoice, RelayList, RelayListError, Transport, TransportPolicy,
 };
+use habilis_network::util::tuning::MINT_ONLINE_WAIT;
 use zeroize::Zeroizing;
 
+use super::StreamOpts;
 use super::open_plan::{LanePlan, LaneState, OpenFacts, OpenPlan};
-use super::{ONLINE_WAIT, StreamOpts};
 use crate::code;
 use crate::error::StreamError;
 use crate::hash::{ID_LEN, SECRET_LEN, StreamHash, StreamId, StreamSecret};
@@ -153,7 +154,7 @@ impl StreamNode {
     /// Open a new stream and return its writing end. Hand its
     /// [`hash`](Producer::hash) to the one consumer.
     ///
-    /// With a relay lookup, it first waits (at most `ONLINE_WAIT`, once) for
+    /// With a relay lookup, it first waits (at most `MINT_ONLINE_WAIT`, once) for
     /// the endpoint to reach its home relay, so the hash carries it. Here and
     /// not in `bind`: a node that only reads never pays for it.
     pub async fn create(&self) -> Producer {
@@ -161,7 +162,7 @@ impl StreamNode {
         // `online` resolves only once a home relay is reached, so without a
         // relay lookup it would cost the whole wait.
         if self.lookups.relay_lookup != RelayChoice::Disabled {
-            let _ = time::timeout(ONLINE_WAIT, self.endpoint.online()).await;
+            let _ = time::timeout(MINT_ONLINE_WAIT, self.endpoint.online()).await;
         }
         let mut id = [0; ID_LEN];
         let mut secret = Zeroizing::new([0; SECRET_LEN]);

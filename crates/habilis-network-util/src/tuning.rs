@@ -1023,6 +1023,14 @@ pub fn directory_private_for_test() -> bool {
     current().directory_private
 }
 
+/// The longest wait for the home relay of an endpoint before it mints a blob ticket or a stream
+/// hash, so that they carry it. Best effort: the mint does not block past this.
+///
+/// A ticket or a hash made with no relay stays unusable for a reader that has only the relay, so
+/// this covers a slow start: 2 s for a kept relay that is silent, 1 s or more to measure the
+/// list, and about 3 s for a home when UDP is blocked.
+pub const MINT_ONLINE_WAIT: Duration = Duration::from_secs(8);
+
 /// Per-rung timeout when selecting the public-mode bootstrap relay
 /// (`habilis_network::net`'s bootstrap-rung selection) and when the beacon polls
 /// its own rung's liveness. The selector probes every rung of the relay
