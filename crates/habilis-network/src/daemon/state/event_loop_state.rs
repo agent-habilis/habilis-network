@@ -673,8 +673,8 @@ pub struct EventLoopState {
     /// The lane peers that a frame is held for, and since when. Such a peer is offered a
     /// session although nothing was sent over a connection yet.
     lane_wanted: HashMap<EndpointId, Instant>,
-    /// The direct-path probes that run, by peer. Each probe task holds the other end, so an entry
-    /// is dead once its task ends.
+    /// The direct-path probes that run, by peer. Each probe holds the other end and hands it on
+    /// with its verdict, so an entry is dead once the loop has read the verdict.
     pub(crate) direct_probes: HashMap<EndpointId, Weak<()>>,
     /// The proven peers whose gossip link went down, with the time of their quick re-graft.
     regraft_at: HashMap<EndpointId, Instant>,

@@ -176,7 +176,7 @@ pub(crate) fn ensure_direct(
         DirectPlan::Probe => {}
     }
     state.direct.insert(peer, DirectState::Pending);
-    let running = Arc::new(()); // The probe task owns it: the state sees when the task ends.
+    let running = Arc::new(()); // The probe and then its verdict own it: the state sees when both are gone.
     state
         .direct_probes
         .retain(|_, probe| probe.strong_count() > 0);
@@ -194,11 +194,11 @@ pub(crate) fn ensure_direct(
         // The graft that follows a proven path forms its link inside the probe
         // hold, and the probe's own connection goes after it unless a send took it.
         pool.probe_done(peer).await;
-        drop(running); // Before the verdict: whoever reads it sees no probe in flight.
         let _ = tx.send(DirectOutcome {
             peer,
             direct,
             answered: false,
+            running: Some(running),
         });
     });
     false

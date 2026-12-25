@@ -11,6 +11,7 @@ use crate::daemon::state::TestHold;
 use crate::daemon::state::{DirectState, RendezvousFlag};
 use tokio::sync::oneshot;
 
+use std::mem;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, EndpointId, RelayUrl};
@@ -669,12 +670,15 @@ pub(super) async fn start_later_rung_probe_if_due(
         state.later_rungs = beacon::LaterRungs::default();
         return;
     }
-    // A `Join` whose session round failed waits for nothing.
-    let admission = &state.webrtc_admission;
-    state
-        .later_rungs
-        .join_wanted
-        .retain(|holder| admission.negotiating(*holder) || !admission.has_failed_round(holder));
+    // A `Join` whose session round failed waits for nothing. The record of a failed round stays
+    // until a success, so a probe that runs keeps the `Join`.
+    let mut wanted = mem::take(&mut state.later_rungs.join_wanted);
+    wanted.retain(|holder| {
+        state.probe_in_flight(*holder)
+            || state.webrtc_admission.negotiating(*holder)
+            || !state.webrtc_admission.has_failed_round(holder)
+    });
+    state.later_rungs.join_wanted = wanted;
     if probe.is_some() || !rival_recheck_applies(arm.policy, arm.params.bind_ports.is_empty()) {
         return;
     }
@@ -3599,12 +3603,10 @@ mod tests {
 
                 ask_the_second_relay(&mut member.state, &list, &mut now);
                 member.apply_later(&params, answer).await;
+                // The loop reads the verdict, and the probe is over.
                 let first = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
-                assert!(first.is_ok(), "the first answer probes");
-                assert!(
-                    member.state.demote_unproven(holder),
-                    "the probe was pending"
-                );
+                let first = first.expect("the first answer probes").expect("a verdict");
+                member.apply_outcome(&params, first).await;
                 ask_the_second_relay(&mut member.state, &list, &mut now);
                 member.apply_later(&params, answer).await;
                 // The round of the second answer fails.
@@ -3621,12 +3623,10 @@ mod tests {
                     !member.state.webrtc_admission.cancel_round(holder),
                     "the third answer offers a session and probes nothing"
                 );
+                // The loop reads the verdict, and the probe is over.
                 let third = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
-                assert!(third.is_ok(), "the third answer probes");
-                assert!(
-                    member.state.demote_unproven(holder),
-                    "the probe was pending"
-                );
+                let third = third.expect("the third answer probes").expect("a verdict");
+                member.apply_outcome(&params, third).await;
                 ask_the_second_relay(&mut member.state, &list, &mut now);
                 member.apply_later(&params, answer).await;
                 assert!(
@@ -3814,8 +3814,9 @@ mod tests {
                 let params = public_params();
                 let holder = iroh::SecretKey::generate().public();
                 let mut now = clock::Instant::now();
-                let (mut member, _outcome) =
+                let (mut member, outcome) =
                     Box::pin(probed_holder(&params, holder, &mut now)).await;
+                drop(outcome); // The probe is over.
                 let arm = super::CohostArm {
                     policy: CoHostPolicy::EagerProbed,
                     params: &params,
@@ -3843,6 +3844,79 @@ mod tests {
                 .await;
 
                 assert!(waits, "with no failed round, the Join still waits");
+                assert!(
+                    !member.state.later_rungs.join_wanted.contains(&holder),
+                    "a later graft would still ask with a Join"
+                );
+                member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    /// The failed round of an earlier answer stays on record. It does not end the wait while the
+    /// probe of a later answer runs, or while its verdict is not yet read.
+    #[test]
+    fn an_old_failed_round_does_not_end_the_wait_of_a_later_probe() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let params = public_params();
+                let holder = iroh::SecretKey::generate().public();
+                let answer = beacon::WhoAnswer::Rival(holder);
+                let mut now = clock::Instant::now();
+                let (mut member, outcome) =
+                    Box::pin(probed_holder(&params, holder, &mut now)).await;
+                let (proven, mut verdicts) = mpsc::unbounded_channel();
+                member.state.direct_proven = proven;
+                let list = unserved_list();
+                let arm = super::CohostArm {
+                    policy: CoHostPolicy::EagerProbed,
+                    params: &params,
+                    started: clock::Instant::now(),
+                };
+                let node = member.endpoint.id();
+
+                member.apply_outcome(&params, outcome).await;
+                ask_the_second_relay(&mut member.state, &list, &mut now);
+                member.apply_later(&params, answer).await;
+                assert!(
+                    member.state.webrtc_admission.cancel_round(holder),
+                    "the premise: the second answer offers a session"
+                );
+                member.state.webrtc_admission.note_round_failed(holder);
+                ask_the_second_relay(&mut member.state, &list, &mut now);
+                member.apply_later(&params, answer).await;
+
+                super::start_later_rung_probe_if_due(
+                    &mut member.state,
+                    &arm,
+                    true,
+                    &mut None,
+                    node,
+                )
+                .await;
+                assert!(
+                    member.state.later_rungs.join_wanted.contains(&holder),
+                    "the probe is out, and its Join was dropped"
+                );
+
+                let verdict = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
+                let later = verdict.expect("a verdict in time").expect("a verdict");
+                super::start_later_rung_probe_if_due(
+                    &mut member.state,
+                    &arm,
+                    true,
+                    &mut None,
+                    node,
+                )
+                .await;
+                assert!(
+                    member.state.later_rungs.join_wanted.contains(&holder),
+                    "the verdict is not read, and the Join was dropped"
+                );
+
+                member.apply_outcome(&params, later).await;
                 assert!(
                     !member.state.later_rungs.join_wanted.contains(&holder),
                     "a later graft would still ask with a Join"

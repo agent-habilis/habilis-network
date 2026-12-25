@@ -3260,9 +3260,11 @@ mod tests {
             peer,
             direct: true,
             answered: true,
+            running: None,
         };
         let offered = DirectOutcome {
             answered: false,
+            running: None,
             ..answered
         };
 
