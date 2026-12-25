@@ -1737,8 +1737,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         .await;
         // Retry WebRTC negotiation for any peer we still have no
         // session with. Without this a pair gets exactly one attempt
-        // ever: negotiation fires on `PeerInfo`, and once the pair is
-        // linked, `PeerInfo` stops re-flooding — so a first attempt
+        // ever: negotiation fires on `PeerInfo`, and that signal does not
+        // come again for a round that failed — so a first attempt
         // lost to a transient (the peer not yet reachable, an ICE
         // hiccup) is never retried, and the pair stays relay-only for
         // the life of the link. Observed exactly that, CLI↔browser.
@@ -4111,8 +4111,8 @@ mod alive_clock_tests {
         })
     }
 
-    /// A node below the graft cap that receives and forwards a foreign `PeerInfo` every 20 s
-    /// still sends its own `Alive` broadcast every 30 s.
+    /// A node below the graft cap that hears a new member's `PeerInfo` every 20 s sends none of them
+    /// again, and sends its own `Alive` broadcast every 30 s.
     #[test]
     fn foreign_peerinfo_below_graft_cap_keeps_alive_cadence() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -4159,8 +4159,12 @@ mod alive_clock_tests {
             rig.endpoint.close().await;
 
             assert!(
-                foreign_forwards >= 5,
-                "expected at least 5 foreign PeerInfo re-broadcasts, got {foreign_forwards}"
+                foreign_index > 5,
+                "the run hears at least 5 new members: next={foreign_index}"
+            );
+            assert_eq!(
+                foreign_forwards, 0,
+                "a node broadcasts only its own PeerInfo"
             );
             assert!(
                 alive_times.len() >= 4,

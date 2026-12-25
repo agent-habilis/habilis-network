@@ -3553,7 +3553,7 @@ mod tests {
     // Replicates the mesh-wide CPU runaway at its mechanism: a peer whose
     // transport link flaps (each `NeighborDown` drops it from
     // `linked_endpoints`, each re-learned `PeerInfo` re-passes the novelty
-    // gate) must NOT re-dial + re-flood once per flap. See memory
+    // gate) must NOT re-dial once per flap. See memory
     // `cpu-runaway-membership-amplifier`.
     #[test]
     fn relink_cooldown_caps_a_flapping_peer() {

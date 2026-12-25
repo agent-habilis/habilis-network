@@ -16,7 +16,7 @@ use crate::util::{clock, tuning};
 /// Re-attempt negotiation with every known peer we hold no session with.
 ///
 /// Driven by a periodic tick rather than by `PeerInfo`, because `PeerInfo` is
-/// the *arrival* signal and stops re-flooding once a pair is linked. A single
+/// the *arrival* signal: it does not come again for a round that failed. A single
 /// failed round would otherwise be permanent — the pair keeps a working relay
 /// link and silently never gets a direct path, which is the failure mode that
 /// looks like everything is fine.

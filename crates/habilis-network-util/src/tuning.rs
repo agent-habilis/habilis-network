@@ -864,8 +864,8 @@ pub const QUIET_CAP: usize = 1024;
 /// sender that makes up versions gets neither memory nor a line for each frame.
 pub const UNSUPPORTED_VERSION_CAP: usize = 16;
 
-/// Minimum gap between our own re-dial + `PeerInfo` re-flood of the *same*
-/// peer learned via `PeerInfo` (`gossip::recv::handle_peer_info`). Caps the
+/// Minimum gap between our own re-dials of the *same* peer
+/// learned via `PeerInfo` (`gossip::recv::handle_peer_info`). Caps the
 /// membership amplifier so a flapping/unstable peer is re-linked at most once
 /// per window instead of once per flap — the fix for the mesh-wide CPU
 /// runaway. `10s`: exceeds the QUIC idle timeout (a truly-gone peer isn't

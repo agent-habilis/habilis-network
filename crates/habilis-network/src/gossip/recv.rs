@@ -1146,7 +1146,7 @@ async fn roster_gate(
             if retain_address {
                 retain_refused_peer_info_address(verified, state, context.mesh);
             }
-            // A claimant of OUR nickname that is chatty sends no `Alive` (`tick_alive` stays silent after any broadcast), so
+            // A claimant of OUR nickname that is chatty sends no `Alive` (its own live broadcasts hold the timer back), so
             // its other frames are asked for the proof too, after the address is retained: the same ask path, retry clock
             // and budgets as for its `Alive` frame.
             if ask_proof {
@@ -2130,9 +2130,6 @@ async fn handle_peer_info(
             }
         } else {
             tracing::debug!(target: "habilis_network::gossip", endpoint_id = %peer_id, "graft held until a direct path is proven");
-        }
-        if let Ok(frame) = message.serialize() {
-            let _ = context.sender.broadcast(frame).await;
         }
         tracing::debug!(target: "habilis_network::gossip",
             endpoint_id = %peer_id,
@@ -7880,29 +7877,6 @@ mod first_contact_tests {
         });
     }
 
-    /// A relayed `PeerInfo` is re-serialized from its verified form, so the bytes that go out are the
-    /// bytes that came in: a `PeerInfo` carries no resend trailer, and the signed form round-trips.
-    #[test]
-    fn a_relayed_peer_info_is_the_inbound_bytes() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let inbound = Message::new_peer_info(
-            &MeshId::from("test"),
-            &nick("alice"),
-            MessageBody::from("{}"),
-        )
-        .sign(&Identity::generate())
-        .serialize()
-        .expect("serialize");
-        let parsed = Message::parse(inbound.as_bytes()).expect("parses");
-        let verified_frame = parsed.verify().expect("verifies");
-        let relayed = verified_frame.serialize().expect("serialize");
-        assert_eq!(
-            relayed.as_bytes(),
-            inbound.as_bytes(),
-            "a relayed peer info keeps the inbound bytes"
-        );
-    }
-
     /// The tie-break defers the first dial to the lower endpoint id. A second
     /// copy of the same `PeerInfo` milliseconds later (every member floods its
     /// address on a newcomer's first frame) must not dial either: both sides
@@ -8088,6 +8062,43 @@ mod first_contact_tests {
             state.webrtc_admission.close();
             node.endpoint.close().await;
             assert_eq!(offered, [true, true], "the offers after 1 wake");
+        });
+    }
+
+    /// The overlay brings each `PeerInfo` to the whole mesh. A node that dials the member of one has nothing to
+    /// add to that, so it sends the frame to nobody.
+    #[test]
+    fn a_peer_info_that_makes_this_node_dial_is_not_broadcast_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            // Higher than ours, so the first-sighting tie-break does not defer the dial.
+            let key = loop {
+                let key = iroh::SecretKey::generate();
+                if key.public() > node.endpoint.id() {
+                    break key;
+                }
+            };
+            let peer = key.public();
+            let address = iroh::EndpointAddr::new(peer);
+            let card = peer_info_signed_by(&node, &key, &address, &Identity::generate());
+
+            super::handle_peer_info(&card, &mut state, &context).await;
+            node.endpoint.close().await;
+
+            assert!(
+                state.direct.contains_key(&peer),
+                "the card makes the node dial"
+            );
+            let came = card.serialize().expect("serialize");
+            let sent = node.sender.broadcast_frames();
+            let again = sent.iter().filter(|frame| *frame == came.as_bytes());
+            assert_eq!(
+                again.count(),
+                0,
+                "the card of the peer went on the mesh again"
+            );
         });
     }
 

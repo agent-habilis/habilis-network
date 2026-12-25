@@ -643,7 +643,7 @@ pub struct EventLoopState {
     pub(crate) proven_endpoints: proven_endpoints::ProvenEndpoints,
     /// Our own `PeerInfo` proof, made once: it is the same for the session.
     pub(crate) peer_info_proof: Option<String>,
-    /// Per-endpoint re-link throttle: caps re-dialing + re-flooding a peer
+    /// Per-endpoint re-link throttle: caps re-dialing a peer
     /// learned via `PeerInfo` to once per window. Tracked *across*
     /// `NeighborDown` (unlike `linked_endpoints`), so a flapping/unstable peer
     /// is re-linked at most once per `RELINK_COOLDOWN` — the choke that
@@ -899,7 +899,7 @@ pub struct EventLoopState {
     /// Who may start a JSEP round, and how many may run at once.
     ///
     /// `has_session` only flips at *attach*, so without an in-flight record a
-    /// membership event and a re-flood of the same `PeerInfo` both start a
+    /// membership event and a `PeerInfo` of the same peer both start a
     /// negotiation with the same peer, and the loser fails on duplicate attach
     /// after paying a full gathering budget.
     ///
@@ -1500,9 +1500,9 @@ impl EventLoopState {
         if linked { Reach::Direct } else { Reach::Gossip }
     }
 
-    /// `true` if we re-dialed + re-flooded `peer` within the last
+    /// `true` if we re-dialed `peer` within the last
     /// `RELINK_COOLDOWN` of `now`, so the caller should skip re-linking
-    /// it again. Breaks the flap → re-dial → re-flood loop that otherwise
+    /// it again. Breaks the flap → re-dial loop that otherwise
     /// turns one unstable peer into a mesh-wide CPU storm.
     pub(crate) fn relink_on_cooldown(&self, peer: EndpointId, now: Instant) -> bool {
         self.relink.on_cooldown(&peer, now)
