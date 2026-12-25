@@ -22,10 +22,10 @@ use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 #[cfg(feature = "multihop")]
@@ -673,6 +673,9 @@ pub struct EventLoopState {
     /// The lane peers that a frame is held for, and since when. Such a peer is offered a
     /// session although nothing was sent over a connection yet.
     lane_wanted: HashMap<EndpointId, Instant>,
+    /// The direct-path probes that run, by peer. Each probe holds the other end and hands it on
+    /// with its verdict, so an entry is dead once the loop has read the verdict.
+    pub(crate) direct_probes: HashMap<EndpointId, Weak<()>>,
     /// The proven peers whose gossip link went down, with the time of their quick re-graft.
     regraft_at: HashMap<EndpointId, Instant>,
     /// Tests only: the one inbound frame to drop before the app reads it, as a full queue between
@@ -909,6 +912,8 @@ pub struct EventLoopState {
     pub(crate) next_holder_probe: Option<Instant>,
     /// What the holder remembers between two answers of that probe.
     pub(crate) holder_contest: beacon::HolderContest,
+    /// The asks of the holder on the later rungs of the relay ladder.
+    pub(crate) later_rungs: beacon::LaterRungs,
     /// When a flag or a sign last brought the next ask forward ([`Self::bring_ask_to_now`]).
     pub(crate) ask_hurried_at: Option<Instant>,
     /// When the member last said that every rung of its ladder is held by another process.
@@ -1156,6 +1161,7 @@ impl EventLoopState {
             join_ask: JoinAsk::Never,
             graft_backoff: graft_backoff::GraftBackoff::default(),
             lane_wanted: HashMap::new(),
+            direct_probes: HashMap::new(),
             regraft_at: HashMap::new(),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drop: None,
@@ -1215,6 +1221,7 @@ impl EventLoopState {
             reclaim_until: None,
             next_holder_probe: None,
             holder_contest: beacon::HolderContest::default(),
+            later_rungs: beacon::LaterRungs::default(),
             ask_hurried_at: None,
             no_rung_noted_at: None,
             beacon_closing: None,
@@ -2267,6 +2274,8 @@ impl EventLoopState {
 
     /// A gossip link to `peer` is up.
     pub(crate) fn link(&mut self, peer: EndpointId) {
+        // The link is here: no `Join` waits for it any more.
+        self.later_rungs.join_wanted.remove(&peer);
         self.linked_endpoints.insert(peer);
         self.zero_links_since = None;
         self.regraft_at.remove(&peer);
@@ -2296,6 +2305,8 @@ impl EventLoopState {
             return;
         }
         self.rival_holders.insert(signer, sender);
+        // It is in the mesh: no `Join` waits for it any more.
+        self.later_rungs.join_wanted.remove(&sender);
         if !self
             .rendezvous_flags
             .contains(&RendezvousFlag::HostsRendezvous)
@@ -2341,6 +2352,16 @@ impl EventLoopState {
     /// Whether some member is known to hold the rendezvous.
     pub(crate) fn rival_holder_known(&self) -> bool {
         !self.rival_holders.is_empty()
+    }
+
+    /// Whether `endpoint` is in our mesh, as a neighbor or as a member that says that it holds the
+    /// rendezvous.
+    pub(crate) fn holder_is_in_mesh(&self, endpoint: EndpointId) -> bool {
+        self.linked_endpoints.contains(&endpoint)
+            || self
+                .rival_holders
+                .values()
+                .any(|holder| *holder == endpoint)
     }
 
     /// Open the fast `beacon::ensure` burst; the only writer of
@@ -2501,6 +2522,20 @@ impl EventLoopState {
         if let Some(rendezvous) = self.rendezvous_id {
             self.webrtc_admission.cancel_round(rendezvous);
         }
+    }
+
+    /// Forget the ask of the later relays, and every `Join` that waits for it. It goes where the
+    /// member lets go of its beacon: an answer that comes after is dropped, and a proven path
+    /// sends no `Join`.
+    pub(crate) fn end_later_rung_asks(&mut self) {
+        self.later_rungs = beacon::LaterRungs::default();
+    }
+
+    /// Whether a direct-path probe of `peer` runs, or its verdict waits to be read.
+    pub(crate) fn probe_in_flight(&self, peer: EndpointId) -> bool {
+        self.direct_probes
+            .get(&peer)
+            .is_some_and(|probe| probe.strong_count() > 0)
     }
 
     /// A probe reported no direct path to `peer`. A peer that proved itself

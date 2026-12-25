@@ -336,6 +336,7 @@ pub(crate) fn apply_rung_change(
         if let Some(old) = rendezvous.take() {
             old.shed();
         }
+        state.end_later_rung_asks();
         // A rehome starts a fresh arbitration epoch, so the re-check backoff
         // starts over with it. Without this the next claim reads the round
         // count the *previous* epoch reached and backs off as though it were

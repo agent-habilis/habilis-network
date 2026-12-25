@@ -757,6 +757,7 @@ impl SignalAdmission {
                 peer,
                 direct: true,
                 answered: true,
+                running: None,
             });
         }
     }

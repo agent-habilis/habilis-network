@@ -878,6 +878,21 @@ mod tests {
         }
     }
 
+    /// The holder on a later rung is linked to once: a neighbor, or a member that says that it holds
+    /// the rendezvous, is in the mesh, and any other endpoint is not.
+    #[test]
+    fn a_holder_is_in_the_mesh_as_a_neighbor_or_by_its_flag() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let (neighbor, flagged, stranger) = (endpoint_id(1), endpoint_id(2), endpoint_id(3));
+        state.linked_endpoints.insert(neighbor);
+        state.rival_holders.insert(test_key("far-heron"), flagged);
+
+        assert!(state.holder_is_in_mesh(neighbor), "a neighbor");
+        assert!(state.holder_is_in_mesh(flagged), "a member with the flag");
+        assert!(!state.holder_is_in_mesh(stranger), "a stranger");
+    }
+
     /// A proven flag of a holder with a lower id brings our next ask of who serves the rendezvous
     /// to now: the answer decides, as for every ask. A flag is a report, and it can be old.
     #[test]
