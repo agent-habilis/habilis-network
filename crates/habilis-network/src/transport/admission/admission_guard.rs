@@ -3,6 +3,7 @@
 use iroh::EndpointId;
 
 use super::{RefusalBackoff, RoundEpoch, SignalAdmission};
+use crate::lookup::EndpointError;
 use crate::util::clock::Instant;
 
 /// Holds a peer's negotiation slot for as long as the round runs.
@@ -22,6 +23,17 @@ impl AdmissionGuard {
     /// Which round of the peer this guard holds.
     pub(crate) fn epoch(&self) -> RoundEpoch {
         self.epoch
+    }
+
+    /// The signal connection of this round is up: the round reached the peer.
+    pub(crate) fn note_reached(&self) {
+        self.admission.note_reached(self.peer, self.epoch);
+    }
+
+    /// This round failed with `error`, for each caller that waits for it too (see [`SignalAdmission::round_over`]). It
+    /// says nothing about the peer, so a later caller offers again at once.
+    pub(crate) fn share_failure(&self, error: &EndpointError) {
+        self.admission.share_failure(self.peer, self.epoch, error);
     }
 
     /// The peer refused the offer of this round at its cap: our next offers wait.

@@ -156,7 +156,13 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         let epoch = guard.epoch();
         let task = task::spawn(async move {
             match Box::pin(webrtc::dial_signal::dial_signal(
-                &endpoint, &book, address, &handle, ice,
+                &endpoint,
+                &book,
+                address,
+                &handle,
+                webrtc::signal_deadlines::SignalDeadlines::DEFAULT,
+                ice,
+                &guard,
             ))
             .await
             {

@@ -4,6 +4,7 @@ use std::future::{self, Future};
 
 use super::ice_profile::IceProfile;
 use super::nudge_acceptor;
+use super::round_connection::{self, RoundConnection};
 use super::signal_deadlines::SignalDeadlines;
 
 use anyhow::{Context, Result};
@@ -113,14 +114,14 @@ pub(crate) fn with_refusal(
     if refused_at_cap(connection) {
         return EndpointError::CapRefused {
             remote,
-            source: error.into(),
+            source: EndpointError::shared(error),
         };
     }
     #[cfg(any(feature = "multihop", test))]
     if refused_not_a_neighbor(connection) {
         return EndpointError::NotANeighbor {
             remote,
-            source: error.into(),
+            source: EndpointError::shared(error),
         };
     }
     EndpointError::internal(error)
@@ -224,8 +225,8 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         //   highest-id peer in a mesh a pure answerer, and with the cap checked
         //   only by dialers it attached everyone who asked.
         // - One peer cannot flood us. Admission is keyed by the TLS-proven id,
-        //   so N connections from one peer yield one task; the rest are closed
-        //   here and their `Connection`s dropped with them. Before this, a peer
+        //   so N connections from one peer hold one task: each new one ends the
+        //   task of the one before it, and drops its `Connection`. Before this, a peer
         //   that connected and never opened a stream left a detached task
         //   parked on `accept_bi` forever, one per connection.
         // Glare: when the lower id offers while our own offer to it runs, ours is given up and the
@@ -233,6 +234,11 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // of the higher id, as the lower id has always done.
         if remote < self.local && self.admission.preempt_offer(remote) {
             tracing::debug!(target: LOG_TARGET, %remote, "gave up our offer for the offer of the lower id");
+        }
+        // A peer runs 1 round at a time, so its newest offer is its round. The answer to an older one waits for a peer
+        // that went on (or that restarted and said no goodbye), and it would hold the slot to its deadline.
+        if self.admission.supersede_answer(remote) {
+            tracing::debug!(target: LOG_TARGET, %remote, "gave up our answer for the next offer of the peer");
         }
         let guard = match self.admission.try_admit(remote, &self.handle) {
             Ok(guard) => guard,
@@ -261,6 +267,8 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         let deadlines = self.deadlines;
         let ice = self.ice;
         let admission = self.admission.clone();
+        // Made before the task, so that a task that is aborted before its first step tells the peer too.
+        let held = RoundConnection(connection);
         // Negotiate off the accept future, for two independent reasons. It can
         // take seconds (candidate gathering, then DTLS/SCTP), and holding the
         // Router's accept task that long would serialize inbound offers. And in
@@ -273,18 +281,12 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // lives. The guard and the round deadline below are what replace those
         // two guarantees.
         let task = task::spawn(async move {
+            let signal = &held.0;
             // Boxed: the answer future carries the whole sans-io str0m state,
             // large enough that clippy flags it on this task's stack.
             match time::timeout(
                 deadlines.round,
-                Box::pin(answer_one(
-                    &connection,
-                    local,
-                    remote,
-                    &handle,
-                    deadlines,
-                    ice,
-                )),
+                Box::pin(answer_one(signal, local, remote, &handle, deadlines, ice)),
             )
             .await
             {
@@ -292,7 +294,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                     guard.note_session();
                     admission.report_answered(remote);
                     register_session_addr(&book, remote);
-                    connection.close(0u32.into(), b"jsep done");
+                    signal.close(0u32.into(), b"jsep done");
                     // A connection that we dialed before the attach moves onto the
                     // session only after a path event of our own endpoint, and the
                     // offerer's nudge gives us none: iroh opens a new path only
@@ -308,18 +310,23 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                 // stays reachable over whatever path it already had.
                 Ok(Err(error)) => {
                     guard.note_failed();
-                    connection.close(SIGNAL_FAILED.into(), b"answer failed");
+                    signal.close(SIGNAL_FAILED.into(), b"answer failed");
                     tracing::debug!(target: LOG_TARGET, %remote, %error, "webrtc answer failed");
+                    guard.share_failure(&EndpointError::internal(error));
                 }
                 Err(_elapsed) => {
                     guard.note_failed();
-                    connection.close(SIGNAL_ABORTED.into(), b"answer timed out");
+                    signal.close(SIGNAL_ABORTED.into(), b"answer timed out");
                     tracing::debug!(
                         target: LOG_TARGET,
                         %remote,
                         deadline = ?deadlines.round,
                         "webrtc answer timed out"
                     );
+                    guard.share_failure(&EndpointError::internal(anyhow::anyhow!(
+                        "the answer to {remote} exceeded {:?}",
+                        deadlines.round
+                    )));
                 }
             }
         });
@@ -373,5 +380,8 @@ pub(crate) async fn answer_one(
         .await
         .context("send signal answer")?;
     send.finish().context("finish signal stream")?;
-    answer.complete(remote, handle).await
+    tokio::select! {
+        attached = answer.complete(remote, handle) => attached,
+        () = round_connection::given_up(connection) => anyhow::bail!("the peer gave its offer up"),
+    }
 }

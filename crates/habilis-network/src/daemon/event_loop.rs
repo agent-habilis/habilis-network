@@ -1877,7 +1877,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn probe_answer(&mut self, purpose: beacon::ProbePurpose, answer: beacon::WhoAnswer) {
         match purpose {
             beacon::ProbePurpose::BeforeClaim => {
-                self.probe_verdict(beacon::holder_is_there(answer)).await;
+                self.probe_verdict(answer).await;
             }
             beacon::ProbePurpose::OfLaterRung => {
                 let context = self.parts.handler_ctx(&self.sender);
@@ -1936,9 +1936,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// tick: the probe already cost up to `HEAL_PROBE`, and making a free rendezvous wait out
     /// another 15s interval before anyone binds it would hand back the claim latency this change
     /// was meant to leave untouched.
-    async fn probe_verdict(&mut self, found_rival: bool) {
+    async fn probe_verdict(&mut self, answer: beacon::WhoAnswer) {
         self.state.idle.ext.probe_verdict += 1;
-        let found_rival = verdict_after_known_holders(found_rival, &self.state);
+        let found_rival = verdict_after_known_holders(beacon::holder_is_there(answer), &self.state);
         let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         self.state
             .probe_backoff
@@ -1968,13 +1968,18 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .insert(RendezvousFlag::ProbeReadFree);
+            self.state.holder_reading.note_free();
         } else {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::ProbeReadFree);
             if gate == ClaimGate::StayPeer {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
-                note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
+                note_rival_holds(
+                    &mut self.state,
+                    &self.parts.handler_ctx(&self.sender),
+                    answer.beacon_of_rival(),
+                );
                 return;
             }
             beacon::log_claim_on_free(self.parts.endpoint.id());

@@ -66,6 +66,7 @@ mod refusal;
 mod refusal_backoff;
 mod round;
 mod round_epoch;
+mod round_failure;
 mod round_state;
 mod sampler;
 mod sessions;
@@ -82,6 +83,7 @@ pub(crate) use refusal::Refusal;
 pub(crate) use refusal_backoff::RefusalBackoff;
 pub(crate) use round::Round;
 pub(crate) use round_epoch::RoundEpoch;
+pub(crate) use round_failure::RoundFailure;
 pub(crate) use round_state::{RoundState, Side};
 pub(crate) use sessions::Sessions;
 pub use signal_admission::SignalAdmission;
@@ -109,6 +111,7 @@ mod tests {
     use crate::util::tuning;
 
     use super::{AdmissionGuard, Refusal, RefusalBackoff, Sessions, Side, SignalAdmission, Slot};
+    use crate::lookup::EndpointError;
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
     use crate::transport::ceiling::DialPlan;
@@ -241,6 +244,144 @@ mod tests {
                     .is_ok(),
                 "the end of the round wakes the waiter"
             );
+        });
+    }
+
+    /// Each caller that waits for a round wakes at its end. A round that the offer of the peer ended is not over for
+    /// them: the answer to that offer is the round of the pair now.
+    #[test]
+    fn each_caller_that_waits_for_a_round_wakes_when_the_pair_has_none() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let admission = SignalAdmission::new(4);
+            let offer = admission
+                .try_admit_offer(peer(1), &hub())
+                .expect("a free slot");
+            let waits = || time::timeout(Duration::from_secs(1), admission.round_over(peer(1)));
+            let while_ours_runs = tokio::join!(waits(), waits(), waits());
+            assert!(
+                while_ours_runs.0.is_err()
+                    && while_ours_runs.1.is_err()
+                    && while_ours_runs.2.is_err(),
+                "a round in flight wakes nobody"
+            );
+
+            let answered = async {
+                admission.preempt_offer(peer(1));
+                let answer = admission
+                    .try_admit(peer(1), &hub())
+                    .expect("the slot is free");
+                drop(offer);
+                time::sleep(Duration::from_millis(500)).await;
+                let runs = admission.negotiating(peer(1));
+                drop(answer);
+                runs
+            };
+            let (first, second, third, answer_ran) =
+                tokio::join!(waits(), waits(), waits(), answered);
+            assert!(answer_ran, "the end of the offer does not end the answer");
+            assert_eq!(
+                (first.is_ok(), second.is_ok(), third.is_ok()),
+                (true, true, true),
+                "the end of the answer wakes each caller"
+            );
+        });
+    }
+
+    /// Each caller that waits for a round gets the error that it failed with, offered or answered. The next round with the
+    /// peer has no error of its own: it is over, and the caller looks again.
+    #[test]
+    fn each_caller_that_waits_for_a_round_gets_its_error() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            for side in [Side::Offering, Side::Answering] {
+                let admission = SignalAdmission::new(4);
+                for fails in [true, false] {
+                    let round = admission
+                        .admit(peer(1), &hub(), Instant::now(), side)
+                        .expect("a free slot");
+                    let ends = async {
+                        if fails {
+                            round.share_failure(&ended_exchange());
+                        }
+                        drop(round);
+                    };
+                    let (first, second, ()) = tokio::join!(
+                        admission.round_over(peer(1)),
+                        admission.round_over(peer(1)),
+                        ends
+                    );
+                    for waited in [first, second] {
+                        let error = waited.err().map(|error| error.to_string());
+                        assert_eq!(
+                            error,
+                            fails.then(|| ended_exchange().to_string()),
+                            "a caller that waits for a round of the side {side:?}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn ended_exchange() -> EndpointError {
+        EndpointError::internal(anyhow::anyhow!("the exchange ended"))
+    }
+
+    /// An offer that was given up for the offer of the peer says nothing, also when its task still ends with an error. The
+    /// answer is the round of its callers now: they get the error of the answer, also when they do not run
+    /// between the 2 rounds.
+    #[test]
+    fn a_caller_that_waits_for_an_offer_that_was_given_up_gets_the_error_of_the_answer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            for runs_between in [true, false] {
+                let admission = SignalAdmission::new(4);
+                let offer = admission
+                    .try_admit_offer(peer(1), &hub())
+                    .expect("a free slot");
+                let answered = async {
+                    admission.preempt_offer(peer(1));
+                    let answer = admission
+                        .try_admit(peer(1), &hub())
+                        .expect("the slot is free");
+                    offer.share_failure(&EndpointError::internal(anyhow::anyhow!("given up")));
+                    drop(offer);
+                    if runs_between {
+                        // The end of another round of the table wakes the caller.
+                        drop(admission.try_admit_offer(peer(2), &hub()));
+                        task::yield_now().await;
+                    }
+                    answer.share_failure(&ended_exchange());
+                    drop(answer);
+                };
+                let (waited, ()) = tokio::join!(admission.round_over(peer(1)), answered);
+                let error = waited.expect_err("the answer failed");
+                assert_eq!(
+                    error.to_string(),
+                    ended_exchange().to_string(),
+                    "the error is the one of the answer, runs between: {runs_between}"
+                );
+            }
+        });
+    }
+
+    /// A round that failed can still be given up before its guard lets go. Its error is for the callers that waited for it:
+    /// a caller of the answer that takes its place does not get it.
+    #[test]
+    fn the_error_of_a_round_reaches_no_caller_of_the_next_one() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let admission = SignalAdmission::new(4);
+            let offer = admission
+                .try_admit_offer(peer(1), &hub())
+                .expect("a free slot");
+            offer.share_failure(&ended_exchange());
+            admission.preempt_offer(peer(1));
+            let answer = admission
+                .try_admit(peer(1), &hub())
+                .expect("the slot is free");
+            drop(offer);
+            let ends = async { drop(answer) };
+            let (waited, ()) = tokio::join!(admission.round_over(peer(1)), ends);
+            waited.expect("the answer did not fail");
         });
     }
 

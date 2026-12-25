@@ -78,6 +78,7 @@ pub(super) async fn run_heal(
         })
         .await;
     }
+    webrtc::rendezvous::release_unwanted_session(state, context);
     // A browser-shaped peer's rendezvous link can only ever be admitted on
     // a data channel; keep offering one while the link is down.
     webrtc::rendezvous::negotiate_rendezvous_session(state, context);

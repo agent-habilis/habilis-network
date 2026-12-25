@@ -5,18 +5,24 @@ use std::mem;
 
 use n0_future::task::AbortHandle;
 
-use super::{Round, RoundEpoch, RoundState, Side};
+use super::{Round, RoundEpoch, RoundFailure, RoundState, Side};
 
 /// Everything held under one peer. `Abort` is the handle that cancels the task of a round, and `Conn` is the weak
-/// handle of a connection; each is a parameter so that a proof can build a slot without the handles of the network.
+/// handle of a connection, and `Failure` is why the round failed; each is a parameter so that a proof can build a slot
+/// without the handles of the network.
 #[derive(Debug, Clone)]
-pub(crate) struct Slot<Abort = AbortHandle, Conn = WeakConnectionHandle> {
+pub(crate) struct Slot<Abort = AbortHandle, Conn = WeakConnectionHandle, Failure = RoundFailure> {
     /// The signalling round that holds the negotiation slot, and the role of this node in it.
     pub(crate) state: RoundState<Abort>,
     /// Every QUIC connection to the peer, whatever its protocol or path.
     pub(crate) conns: Vec<Conn>,
     /// Which round holds the slot: a guard releases the slot only if its round still does.
     pub(crate) epoch: RoundEpoch,
+    /// Whether the offer that holds the slot reached the peer: its signal connection came up.
+    pub(crate) reached: bool,
+    /// Where the callers that wait for the round read why it failed. A round that fails takes it along, see
+    /// [`Self::fail`]. Each other end leaves it, so a caller that waits on has the failure of the next round.
+    pub(crate) failure: Failure,
 }
 
 /// What an offer of the peer did to the slot.
@@ -28,18 +34,21 @@ pub(crate) enum Preempted<Abort> {
     GivenUp(Option<Abort>),
 }
 
-impl<Abort, Conn> Slot<Abort, Conn> {
+impl<Abort, Conn, Failure: Default> Slot<Abort, Conn, Failure> {
     pub(crate) fn new() -> Self {
         Self {
             state: RoundState::Free,
             conns: Vec::new(),
             epoch: RoundEpoch::FIRST,
+            reached: false,
+            failure: Failure::default(),
         }
     }
 
     /// A round takes the slot: it is admitted, and its epoch is the one that its guard names.
     pub(crate) fn begin(&mut self, side: Side) -> RoundEpoch {
         self.state = RoundState::admitted(side);
+        self.reached = false;
         self.epoch = self.epoch.next();
         self.epoch
     }
@@ -68,6 +77,29 @@ impl<Abort, Conn> Slot<Abort, Conn> {
         } else {
             Preempted::Kept
         }
+    }
+
+    /// The peer offers again while an answer of this node holds the slot: a peer runs 1 round at a time, so its older
+    /// offer is over, and the answer to it is given up. Changes nothing when no answer of this node holds the slot.
+    pub(crate) fn supersede_answer(&mut self) -> Preempted<Abort> {
+        if self.state.is_answering() {
+            Preempted::GivenUp(self.end_round())
+        } else {
+            Preempted::Kept
+        }
+    }
+
+    /// The signal connection of the round `epoch` is up. Changes nothing if that round holds the slot no more.
+    pub(crate) fn note_reached(&mut self, epoch: RoundEpoch) {
+        if self.holds(epoch) {
+            self.reached = true;
+        }
+    }
+
+    /// The round `epoch` failed: gives the failure that the callers of now read, for its error. A later caller has a new
+    /// one. Gives nothing if that round holds the slot no more.
+    pub(crate) fn fail(&mut self, epoch: RoundEpoch) -> Option<Failure> {
+        self.holds(epoch).then(|| mem::take(&mut self.failure))
     }
 
     /// Whether the round `epoch` still holds the slot: it did not end, and no one gave it up.

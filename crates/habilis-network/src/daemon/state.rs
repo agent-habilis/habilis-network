@@ -6,6 +6,7 @@ mod exposure;
 mod ask_budget;
 mod gossip_msgs;
 mod heard_book;
+mod holder_reading;
 mod idle_counters;
 mod join_ask;
 mod key_of_error;
@@ -88,6 +89,7 @@ pub(crate) use direct_counts::DirectCounts;
 pub(crate) use direct_state::{DirectState, ProbeId};
 #[cfg(feature = "multihop")]
 pub(crate) use early_vector::EarlyVector;
+pub(crate) use holder_reading::{HolderNews, HolderReading};
 pub use key_of_error::KeyOfError;
 pub(crate) use overlay::Overlay;
 #[cfg(feature = "multihop")]

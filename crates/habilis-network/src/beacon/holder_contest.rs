@@ -73,7 +73,7 @@ pub(crate) fn log_holder_probe(node: EndpointId, answer: WhoAnswer, action: Cont
     }
     let cause = answer.cause().map_or("-", Cause::word);
     let rival = match answer {
-        WhoAnswer::Rival(id) => id.fmt_short().to_string(),
+        WhoAnswer::Rival(id, _) => id.fmt_short().to_string(),
         WhoAnswer::Ours | WhoAnswer::Reached(_) | WhoAnswer::Unknown(_) => "-".to_owned(),
     };
     tracing::info!(
@@ -195,7 +195,7 @@ impl<Peer: Copy + Ord> HolderContest<Peer> {
                 }
                 ContestAction::Stay
             }
-            WhoAnswer::Rival(rival) => {
+            WhoAnswer::Rival(rival, _) => {
                 self.unknown = 0;
                 self.ours = 0;
                 let contest = Contest { own, rival };
@@ -238,10 +238,13 @@ mod tests {
         ContestAction, HolderContest, Miss, Newest, how_to_be_newest, log_claim_missed,
         log_claim_on_free, log_holder_probe,
     };
-    use crate::beacon::{Cause, Held, WhoAnswer, holder_can_ask};
+    use crate::beacon::{BeaconNumber, Cause, Held, WhoAnswer, holder_can_ask};
     use crate::daemon::{CoHostPolicy, rival_recheck_applies};
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::testing::LogCapture;
+
+    /// The number of each beacon: the contest does not read it.
+    const BEACON: BeaconNumber = BeaconNumber(1);
 
     /// After the two holders have yielded, nobody holds the rendezvous and both start clean: the
     /// higher id yields at once, the lower id claims again `CLAIMS_BEFORE_YIELD` times against a relay that
@@ -254,19 +257,19 @@ mod tests {
         let mut higher: HolderContest<u8> = HolderContest::default();
 
         assert_eq!(
-            higher.on_answer(high, WhoAnswer::Rival(low)),
+            higher.on_answer(high, WhoAnswer::Rival(low, BEACON)),
             ContestAction::YieldTo(low),
             "the higher id yields at once"
         );
         for _ in 0..super::CLAIMS_BEFORE_YIELD {
             assert_eq!(
-                lower.on_answer(low, WhoAnswer::Rival(high)),
+                lower.on_answer(low, WhoAnswer::Rival(high, BEACON)),
                 ContestAction::ClaimAgain,
                 "the lower id claims again while the relay serves the higher id"
             );
         }
         assert_eq!(
-            lower.on_answer(low, WhoAnswer::Rival(high)),
+            lower.on_answer(low, WhoAnswer::Rival(high, BEACON)),
             ContestAction::YieldTo(high),
             "the lower id yields when its claims are not served"
         );
@@ -372,7 +375,7 @@ mod tests {
             match self.served {
                 None => WhoAnswer::Unknown(Cause::NoConnection),
                 Some(served) if served == holder => WhoAnswer::Ours,
-                Some(served) => WhoAnswer::Rival(ids[served]),
+                Some(served) => WhoAnswer::Rival(ids[served], BEACON),
             }
         }
 
@@ -516,7 +519,7 @@ mod tests {
         let id = SecretKey::from_bytes(&[3u8; 32]).public();
         let answers = [
             (WhoAnswer::Ours, "ours", None),
-            (WhoAnswer::Rival(id), "rival", None),
+            (WhoAnswer::Rival(id, BEACON), "rival", None),
             (
                 WhoAnswer::Reached(Cause::NoFrame),
                 "reached",
@@ -544,7 +547,7 @@ mod tests {
             (Cause::DialOrAlpnRefused, "dial_or_alpn_refused"),
             (Cause::NoConnection, "no_connection"),
             (Cause::NoFrame, "no_frame"),
-            (Cause::FrameNot32Bytes, "frame_not_32_bytes"),
+            (Cause::FrameWrongLength, "frame_wrong_length"),
             (Cause::FrameNotAnId, "frame_not_an_id"),
             (Cause::NoStream, "no_stream"),
             (Cause::FrameNotRead, "frame_not_read"),
@@ -580,14 +583,14 @@ mod tests {
         let rival_short = rival.fmt_short().to_string();
         let cases = [
             (
-                WhoAnswer::Rival(rival),
+                WhoAnswer::Rival(rival, BEACON),
                 ContestAction::ClaimAgain,
                 format!(
                     "holder probe node={node_short} kind=rival cause=- rival={rival_short} action=claim_again"
                 ),
             ),
             (
-                WhoAnswer::Rival(rival),
+                WhoAnswer::Rival(rival, BEACON),
                 ContestAction::YieldTo(rival),
                 format!(
                     "holder probe node={node_short} kind=rival cause=- rival={rival_short} action=yield"

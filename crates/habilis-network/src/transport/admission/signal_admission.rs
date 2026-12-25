@@ -1,4 +1,5 @@
 //! The admission gate of the signalling plane.
+use crate::lookup::EndpointError;
 use crate::transport::{ceiling, probe, webrtc};
 
 use std::collections::{HashMap, HashSet};
@@ -16,7 +17,7 @@ use crate::util::tuning;
 
 use super::{
     AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, NewRest, Preempted, Refusal,
-    RefusalBackoff, RoundEpoch, Sessions, Side, Slot, sampler,
+    RefusalBackoff, RoundEpoch, RoundFailure, Sessions, Side, Slot, sampler,
 };
 use tokio::sync::mpsc;
 
@@ -49,6 +50,9 @@ pub struct SignalAdmission {
     /// Woken when a round ends, offered or answered, so that the event loop can offer the
     /// sessions that the budget kept back (see [`Self::slot_freed`]).
     pub(crate) freed: Arc<tokio_Notify>,
+    /// Wakes each caller that waits for the end of a round (see [`Self::round_over`]). It is not `freed`, which keeps
+    /// one permit for the one loop that spends the budget.
+    pub(crate) round_ended: Arc<tokio_Notify>,
 }
 
 impl SignalAdmission {
@@ -126,6 +130,8 @@ impl SignalAdmission {
             watch_paths: Arc::new(AtomicBool::new(false)),
             // the slot-freed signal is shared with the pool that waits on it
             freed: Arc::new(tokio_Notify::new()),
+            // each caller that waits for a round shares the wake with the table
+            round_ended: Arc::new(tokio_Notify::new()),
         }
     }
 
@@ -285,7 +291,8 @@ impl SignalAdmission {
             // the table keeps the hub as a shared trait object
             inner.hub = Some(Arc::new(handle.clone()));
         }
-        let epoch = inner.slot(peer).begin(side);
+        let slot = inner.slot(peer);
+        let epoch = slot.begin(side);
         #[cfg(test)]
         {
             inner.rounds_begun += 1;
@@ -331,11 +338,21 @@ impl SignalAdmission {
     /// Without it, the guard of the round that was given up would drop later, and release the slot of
     /// the answer that took its place, so that a third round could start beside the answer.
     pub(crate) fn preempt_offer(&self, peer: EndpointId) -> bool {
+        self.give_up(peer, Slot::preempt_offer)
+    }
+
+    /// The peer offers a session while this node still answers an older offer of it: a peer runs 1 round at a time, so
+    /// nobody waits for that answer any more. Give it up, so that the newest offer is answered. Returns whether an
+    /// answer was given up.
+    pub(crate) fn supersede_answer(&self, peer: EndpointId) -> bool {
+        self.give_up(peer, Slot::supersede_answer)
+    }
+
+    /// End the round that holds the slot of `peer` if `rule` gives it up, and cancel its task. It wakes nobody that
+    /// waits in [`Self::round_over`]: the slot is for the offer of the peer, which the caller admits next.
+    fn give_up(&self, peer: EndpointId, rule: fn(&mut Slot) -> Preempted<AbortHandle>) -> bool {
         let mut inner = self.lock();
-        let preempted = inner
-            .slots
-            .get_mut(&peer)
-            .map_or(Preempted::Kept, Slot::preempt_offer);
+        let preempted = inner.slots.get_mut(&peer).map_or(Preempted::Kept, rule);
         let Preempted::GivenUp(task) = preempted else {
             return false;
         };
@@ -351,12 +368,22 @@ impl SignalAdmission {
     /// refusals of the previous holder earned. The round that was ended holds no slot any more, so whatever its
     /// task still notes is dropped (see [`AdmissionGuard`]). Returns whether a round was ended.
     pub(crate) fn cancel_round(&self, peer: EndpointId) -> bool {
+        self.cancel_round_if(peer, |_slot| true)
+    }
+
+    /// [`Self::cancel_round`] for a beacon that is no other one than before: a round that reached somebody reached
+    /// that beacon, and stays. A round with no signal connection can have started while nobody held the identity.
+    pub(crate) fn cancel_unreached_round(&self, peer: EndpointId) -> bool {
+        self.cancel_round_if(peer, |slot| !slot.reached)
+    }
+
+    fn cancel_round_if(&self, peer: EndpointId, ends: impl FnOnce(&Slot) -> bool) -> bool {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
         let Some(slot) = inner
             .slots
             .get_mut(&peer)
-            .filter(|slot| slot.state.is_held())
+            .filter(|slot| slot.state.is_held() && ends(slot))
         else {
             return false;
         };
@@ -365,8 +392,25 @@ impl SignalAdmission {
         }
         drop(inner);
         tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "cancelled the signalling round of a peer whose holder changed");
-        self.freed.notify_one();
+        self.note_round_ended();
         true
+    }
+
+    /// The signal connection of the round `epoch` with `peer` is up, from [`AdmissionGuard::note_reached`].
+    pub(crate) fn note_reached(&self, peer: EndpointId, epoch: RoundEpoch) {
+        if let Some(slot) = self.lock().slots.get_mut(&peer) {
+            slot.note_reached(epoch);
+        }
+    }
+
+    /// The round `epoch` with `peer` failed, from [`AdmissionGuard::share_failure`]. The error is there before the lock
+    /// goes, so a caller that finds the next failure in the slot reads this one first.
+    pub(crate) fn share_failure(&self, peer: EndpointId, epoch: RoundEpoch, error: &EndpointError) {
+        let mut inner = self.lock();
+        let slot = inner.slots.get_mut(&peer);
+        if let Some(failure) = slot.and_then(|slot| slot.fail(epoch)) {
+            failure.note(error);
+        }
     }
 
     /// Record the task holding `peer`'s slot, so shutdown can cancel it.
@@ -572,8 +616,45 @@ impl SignalAdmission {
                 .is_some_and(|slot| slot.release(epoch))
         };
         if ended {
-            self.freed.notify_one();
+            self.note_round_ended();
         }
+    }
+
+    /// A round let its slot go: wake the loop, and each caller that waits for a round.
+    fn note_round_ended(&self) {
+        self.freed.notify_one();
+        self.round_ended.notify_waiters();
+    }
+
+    /// Wait until no round with `peer` runs, offered or answered. An offer that was given up for the offer of the peer is
+    /// not over, because the answer to that one is the round of the pair now.
+    ///
+    /// # Errors
+    /// The error of the round, if it failed: the one that its own caller gets.
+    pub(crate) async fn round_over(&self, peer: EndpointId) -> Result<(), EndpointError> {
+        let mut waited: Option<RoundFailure> = None;
+        loop {
+            // Made before the look at the slot, so an end between the look and the wait wakes it too.
+            let ended = self.round_ended.notified();
+            let running = self.running_round(peer);
+            // Read after the look at the slot: a round that holds it no more has said all that it says.
+            if let Some(error) = waited.as_ref().and_then(RoundFailure::error) {
+                return Err(error);
+            }
+            if running.is_none() {
+                return Ok(());
+            }
+            waited = running;
+            ended.await;
+        }
+    }
+
+    /// The round that holds the slot of `peer`, if one does, by its failure to come.
+    fn running_round(&self, peer: EndpointId) -> Option<RoundFailure> {
+        let inner = self.lock();
+        let slot = inner.slots.get(&peer);
+        slot.filter(|slot| slot.state.is_held())
+            .map(|slot| slot.failure.clone())
     }
 
     pub(crate) fn in_flight(&self) -> usize {

@@ -20,8 +20,8 @@ use n0_future::task;
 /// notice. The link is never closed from here: an early close would reach the
 /// beacon as a lost connection, not as a leave. The `WebRTC` session, which
 /// gossip does not own, is not touched here either: once the link is down and
-/// the rendezvous is not wanted, the heal tick detaches it
-/// (`negotiate_rendezvous_session`). A timer here could detach the session of a
+/// the rendezvous is not wanted, the next held reading or heal tick detaches it
+/// (`release_unwanted_session`). A timer here could detach the session of a
 /// later visit.
 pub(crate) async fn release_rendezvous_if_due(
     state: &mut EventLoopState,

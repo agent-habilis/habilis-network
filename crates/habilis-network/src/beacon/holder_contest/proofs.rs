@@ -1,7 +1,10 @@
 //! Kani proofs of the rules of a holder that asks who serves its beacon.
 
-use crate::beacon::WhoAnswer;
 use crate::beacon::holder_contest::{CLAIMS_BEFORE_YIELD, ContestAction, HolderContest};
+use crate::beacon::{BeaconNumber, WhoAnswer};
+
+/// The number of each beacon: the contest does not read it.
+const BEACON: BeaconNumber = BeaconNumber(1);
 
 /// Two holders of one beacon that each read the other as the rival, for the first time: the one with the
 /// higher id yields at once, the other claims again. In this first round exactly one of them yields, whatever
@@ -15,8 +18,8 @@ fn two_holders_that_read_each_other_have_one_loser_in_the_first_round() {
     let mut first_state: HolderContest<u8> = HolderContest::default();
     let mut second_state: HolderContest<u8> = HolderContest::default();
 
-    let first_does = first_state.on_answer(first, WhoAnswer::Rival(second));
-    let second_does = second_state.on_answer(second, WhoAnswer::Rival(first));
+    let first_does = first_state.on_answer(first, WhoAnswer::Rival(second, BEACON));
+    let second_does = second_state.on_answer(second, WhoAnswer::Rival(first, BEACON));
 
     let first_yields = first_does == ContestAction::YieldTo(second);
     let second_yields = second_does == ContestAction::YieldTo(first);
@@ -50,7 +53,7 @@ fn a_holder_claims_again_a_fixed_number_of_times_and_then_yields() {
     let mut claims = 0;
 
     let ended = loop {
-        let action = state.on_answer(own, WhoAnswer::Rival(rival));
+        let action = state.on_answer(own, WhoAnswer::Rival(rival, BEACON));
         match action {
             ContestAction::ClaimAgain => claims += 1,
             ContestAction::YieldTo(to) => break to,

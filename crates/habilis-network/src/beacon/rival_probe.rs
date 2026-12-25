@@ -301,7 +301,7 @@ pub(crate) async fn probe_verdict(probe: &mut Option<RivalProbe>) -> bool {
 /// when it sent no valid frame (a slow beacon), and a claim on the other reading stands up a
 /// second holder. Only `Unknown`, where nothing was reached, reads the id as free.
 pub(crate) fn holder_is_there(answer: WhoAnswer) -> bool {
-    matches!(answer, WhoAnswer::Rival(_) | WhoAnswer::Reached(_))
+    matches!(answer, WhoAnswer::Rival(..) | WhoAnswer::Reached(_))
 }
 
 /// Read a probe task's outcome. A dropped sender — the task was aborted, or

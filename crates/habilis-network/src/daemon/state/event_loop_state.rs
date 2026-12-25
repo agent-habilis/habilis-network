@@ -7,10 +7,10 @@ use super::key_of_error::KeysNamed;
 use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
-    BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, IdleCounters,
-    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound, ProbeId,
-    QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit,
-    Syncing, key_of_error, watchdog,
+    BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, HolderReading,
+    IdleCounters, JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay,
+    PingRound, ProbeId, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
+    Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -811,6 +811,8 @@ pub struct EventLoopState {
     pub(crate) overlay: Overlay,
     /// The rendezvous facts this node holds, see [`RendezvousFlag`].
     pub(crate) rendezvous_flags: BTreeSet<RendezvousFlag>,
+    /// What the readings of the public rendezvous said about its beacon.
+    pub(crate) holder_reading: HolderReading,
     /// When a node that let go of the rendezvous on purpose wants it again, although it holds
     /// links enough: one period after the release, plus a share from its id. A mesh that split
     /// into islands, each with links enough, has no other reason to visit the rendezvous, which
@@ -1215,6 +1217,7 @@ impl EventLoopState {
             standing: BTreeSet::from([Standing::GossipOpen]),
             overlay: Overlay::NeverMeshed,
             rendezvous_flags: BTreeSet::from([RendezvousFlag::AnswersJsep]),
+            holder_reading: HolderReading::default(),
             rendezvous_return_due: None,
             rendezvous_comeback_until: None,
             rendezvous_dwell_until: None,
@@ -2654,6 +2657,7 @@ impl EventLoopState {
     /// holder's.
     pub(crate) fn forget_rendezvous_verdict(&mut self) {
         self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+        self.holder_reading.note_free();
         self.probe_backoff.reset();
         if let Some(rendezvous) = self.rendezvous_id {
             self.webrtc_admission.forget_refusal(rendezvous);
@@ -2666,6 +2670,14 @@ impl EventLoopState {
     pub(crate) fn cancel_rendezvous_round(&self) {
         if let Some(rendezvous) = self.rendezvous_id {
             self.webrtc_admission.cancel_round(rendezvous);
+        }
+    }
+
+    /// [`Self::cancel_rendezvous_round`] for a beacon that is no other one than before: a round that reached the
+    /// rendezvous reached that beacon, and stays.
+    pub(crate) fn cancel_unreached_rendezvous_round(&self) {
+        if let Some(rendezvous) = self.rendezvous_id {
+            self.webrtc_admission.cancel_unreached_round(rendezvous);
         }
     }
 

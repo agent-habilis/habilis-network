@@ -8,7 +8,7 @@
 
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
-use crate::daemon::state::{DirectState, RendezvousFlag};
+use crate::daemon::state::{DirectState, HolderNews, RendezvousFlag};
 use tokio::sync::oneshot;
 
 use std::mem;
@@ -345,20 +345,37 @@ fn note_no_rung_free(state: &mut EventLoopState, context: &HandlerCtx<'_>, ports
 
 /// Offer to our new beacon at once, to the address that the claim just registered. The round of
 /// this member that was started while nobody held the rendezvous was ended by
-/// [`arm_holder_probe`].
+/// [`arm_holder_probe`]. A session with the beacon before ours that this node does not want ends.
 pub(super) fn offer_to_the_new_holder(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    webrtc::rendezvous::release_unwanted_session(state, context);
     webrtc::rendezvous::offer_rendezvous_off_tick(state, context);
 }
 
-/// A probe found a holder of the rendezvous that is not us ("staying peer"): the holder changed for
-/// this member too. The round that it started while nobody held the rendezvous cannot find the
-/// holder, so it is ended and the offer is made anew, as at a claim.
+/// A probe found a holder of the rendezvous that is not us ("staying peer"), at `beacon` if the answer named it. A
+/// round or a session with another beacon is over, so the offer is made anew, as at a claim. The first held reading, and
+/// the first one after a free reading, ends only a round that reached nobody: it can have started while nobody held the
+/// rendezvous. The same beacon as before ends no round and no session that waits for its link: they are with that beacon.
+/// A session that this node does not want ends at each reading.
 ///
 /// It is also a holder that no member of our mesh may be known to host: the member then owes a
 /// return to it ([`EventLoopState::note_holder_outside_mesh`]).
-pub(super) fn note_rival_holds(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
-    state.cancel_rendezvous_round();
-    offer_to_the_new_holder(state, context);
+pub(super) fn note_rival_holds(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    beacon: Option<beacon::BeaconNumber>,
+) {
+    match state.holder_reading.note_held(beacon) {
+        HolderNews::Changed => {
+            state.cancel_rendezvous_round();
+            webrtc::rendezvous::detach_session_of_the_old_beacon(state, context);
+        }
+        HolderNews::Appeared => state.cancel_unreached_rendezvous_round(),
+        HolderNews::Same => state.webrtc_admission.forget_refusal(context.rendezvous_id),
+    }
+    webrtc::rendezvous::release_unwanted_session(state, context);
+    if !webrtc::rendezvous::holds_session(state, context) {
+        webrtc::rendezvous::offer_rendezvous_off_tick(state, context);
+    }
     state.note_holder_outside_mesh(Instant::now());
 }
 
@@ -714,7 +731,7 @@ pub(super) async fn apply_later_rung_answer(
     let Some(rung) = state.later_rungs.take_asked() else {
         return;
     };
-    let beacon::WhoAnswer::Rival(holder) = answer else {
+    let beacon::WhoAnswer::Rival(holder, _) = answer else {
         return;
     };
     if state.holder_is_in_mesh(holder) {
@@ -1030,6 +1047,8 @@ mod tests {
     use crate::transport::{MeshSender, PayloadPath, probe};
     use crate::util::{clock, tuning};
     use crate::{beacon, lookup, protocol, testing};
+    use iroh::endpoint::Connection;
+    use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh_gossip::proto;
     use n0_future::task;
     use std::{future, net};
@@ -1430,7 +1449,7 @@ mod tests {
             while rival < holder.endpoint.id() {
                 rival = iroh::SecretKey::generate().public();
             }
-            let answer = beacon::WhoAnswer::Rival(rival);
+            let answer = beacon::WhoAnswer::Rival(rival, beacon::BeaconNumber(1));
 
             let first = holder.sockets();
             holder.apply(&params, answer).await;
@@ -2902,7 +2921,7 @@ mod tests {
                 "one admission slot is in flight after the held verdict"
             );
 
-            super::note_rival_holds(&mut state, &context);
+            super::note_rival_holds(&mut state, &context, None);
 
             let round_running = state.webrtc_admission.in_flight() != 0;
             endpoint.close().await;
@@ -2911,6 +2930,404 @@ mod tests {
                 "the round that ran against the missing holder still holds the slot of the rendezvous"
             );
         });
+    }
+
+    /// What a node read of the rendezvous before it reads a beacon.
+    #[derive(Debug, Clone, Copy)]
+    enum ReadBefore {
+        Nothing,
+        Beacon(beacon::BeaconNumber),
+        /// This beacon, and then the rendezvous was free.
+        BeaconThenFree(beacon::BeaconNumber),
+    }
+
+    /// Whether a round of this node with the rendezvous still runs after the reading `now`. The beacon of `before` was
+    /// read before the round started, and a free reading came while it ran. `reached`: the signal connection of the
+    /// round is up.
+    async fn round_survives(before: ReadBefore, reached: bool, now: beacon::BeaconNumber) -> bool {
+        use iroh_gossip::net::Gossip;
+
+        use crate::daemon::handler_ctx::HandlerCtx;
+        use crate::gossip::event::SilentSink;
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+        use crate::protocol::meshes::LookupOpts;
+        use crate::testing::{endpoint_id, fresh_state, nick};
+        use crate::transport::MeshSender;
+
+        let endpoint = lookup::build_endpoint(
+            &LookupOpts::loopback(),
+            None,
+            None,
+            Vec::new(),
+            lookup::TransportHandles::default(),
+        )
+        .await
+        .expect("loopback endpoint");
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let topic = proto::TopicId::from_bytes([5u8; 32]);
+        let (gossip_sender, _receiver) = gossip
+            .subscribe(topic, Vec::new())
+            .await
+            .expect("subscribe without a bootstrap")
+            .split();
+        let sender = MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let author = nick("joiner");
+        let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let sink = SilentSink;
+        let rendezvous_id = endpoint_id(9);
+        let context = HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey,
+            max_connections: 16,
+            rendezvous_id,
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = fresh_state();
+        state.rendezvous_id = Some(rendezvous_id);
+        if let ReadBefore::Beacon(old) | ReadBefore::BeaconThenFree(old) = before {
+            super::note_rival_holds(&mut state, &context, Some(old));
+        }
+
+        let hub = lookup::build_webrtc_handle(endpoint.id());
+        let round = state
+            .webrtc_admission
+            .try_admit_offer(rendezvous_id, &hub)
+            .expect("a free slot");
+        if reached {
+            round.note_reached();
+        }
+        if matches!(before, ReadBefore::BeaconThenFree(_)) {
+            state.holder_reading.note_free();
+        }
+        super::note_rival_holds(&mut state, &context, Some(now));
+
+        let survives = state.webrtc_admission.in_flight() != 0;
+        drop(round);
+        endpoint.close().await;
+        survives
+    }
+
+    /// **Only news about the beacon ends a round with the rendezvous.** A joiner reads the rendezvous again and again
+    /// while its round runs. The beacon that it read before is no news, so its round goes on. Another beacon ends the
+    /// round, also when the rendezvous was free in between. The first held reading, and the first one after a free
+    /// reading, ends the round only if that round reached nobody.
+    #[test]
+    fn a_round_with_the_rendezvous_ends_only_when_the_beacon_is_another_one() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (first, second) = (beacon::BeaconNumber(1), beacon::BeaconNumber(2));
+            let (nothing, one) = (ReadBefore::Nothing, ReadBefore::Beacon(first));
+            let freed = ReadBefore::BeaconThenFree(first);
+            for (before, reached, now, survives) in [
+                (one, false, first, true),
+                (one, true, first, true),
+                (one, false, second, false),
+                (one, true, second, false),
+                (nothing, true, first, true),
+                (nothing, false, first, false),
+                (freed, true, first, true),
+                (freed, false, first, false),
+                (freed, true, second, false),
+                (freed, false, second, false),
+            ] {
+                assert_eq!(
+                    round_survives(before, reached, now).await,
+                    survives,
+                    "read before: {before:?}, the round reached the rendezvous: {reached}, read now: {now:?}"
+                );
+            }
+        });
+    }
+
+    /// An endpoint with the key given and no IP socket: it is reached through `relay` or over a `WebRTC` session.
+    async fn endpoint_on_the_relay(
+        key: iroh::SecretKey,
+        relay: &iroh::RelayUrl,
+    ) -> (
+        iroh::Endpoint,
+        habilis_network_iroh_webrtc_transport::WebRtcHandle,
+    ) {
+        use iroh::endpoint::{Builder, presets};
+
+        let hub = lookup::build_webrtc_handle(key.public());
+        let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .clear_ip_transports()
+            .relay_mode(iroh::RelayMode::custom([relay.clone()]));
+        let endpoint: iroh::Endpoint = builder
+            .add_custom_transport(hub.transport())
+            .bind()
+            .await
+            .expect("an endpoint on the relay");
+        endpoint.online().await;
+        (endpoint, hub)
+    }
+
+    /// A beacon that takes an offer, tells `offered`, and never answers.
+    #[derive(Debug, Clone)]
+    struct SilentBeacon {
+        offered: mpsc::UnboundedSender<()>,
+    }
+
+    impl ProtocolHandler for SilentBeacon {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let _ = self.offered.send(());
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    /// What the first beacon of a member does before the member binds the next one.
+    #[derive(Debug, Clone, Copy)]
+    enum FirstBeacon {
+        /// It takes the offer of the joiner and is gone with no goodbye.
+        Silent,
+        /// It takes the offer and says goodbye.
+        Closed,
+        /// It answers, so the joiner holds a session with it that has no link yet.
+        Attached,
+    }
+
+    /// Whether a joiner whose round is with the beacon of a member gets a session with the next beacon of the same
+    /// member within 5 s of the reading that names it.
+    async fn joins_the_next_beacon(before: FirstBeacon) -> bool {
+        use iroh::protocol::Router;
+        use iroh_gossip::net::Gossip;
+
+        use crate::daemon::handler_ctx::HandlerCtx;
+        use crate::gossip::event::SilentSink;
+        use crate::lookup::test_relay;
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+        use crate::testing::{fresh_state, nick};
+        use crate::transport::{
+            IceProfile, MESH_WEBRTC_SIGNAL_ALPN, MeshSender, SignalAdmission, UdpTransport,
+            WebRtcSignalAcceptor,
+        };
+
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let key = iroh::SecretKey::generate();
+        let answering = |beacon: &iroh::Endpoint, hub| {
+            WebRtcSignalAcceptor::new(
+                hub,
+                beacon.clone(),
+                lookup::address_book(beacon),
+                beacon.id(),
+                SignalAdmission::new(tuning::MAX_CONNECTIONS),
+                IceProfile { host_only: true },
+            )
+        };
+        let (offered_tx, mut offered) = mpsc::unbounded_channel();
+        let (first, first_hub) = endpoint_on_the_relay(key.clone(), &relay).await;
+        let silent = SilentBeacon {
+            offered: offered_tx,
+        };
+        let first_router = Router::builder(first.clone());
+        let first_router = match before {
+            FirstBeacon::Silent | FirstBeacon::Closed => {
+                first_router.accept(MESH_WEBRTC_SIGNAL_ALPN, silent)
+            }
+            FirstBeacon::Attached => {
+                first_router.accept(MESH_WEBRTC_SIGNAL_ALPN, answering(&first, first_hub))
+            }
+        };
+        let first_router = first_router.spawn();
+
+        let (endpoint, hub) = endpoint_on_the_relay(iroh::SecretKey::generate(), &relay).await;
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let topic = proto::TopicId::from_bytes([5u8; 32]);
+        let (gossip_sender, _receiver) = gossip
+            .subscribe(topic, Vec::new())
+            .await
+            .expect("subscribe without a bootstrap")
+            .split();
+        let sender = MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let author = nick("joiner");
+        let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let sink = SilentSink;
+        let rendezvous_id = key.public();
+        let context = HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey,
+            max_connections: 16,
+            rendezvous_id,
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = fresh_state();
+        state.rendezvous_id = Some(rendezvous_id);
+        state.webrtc = Some(hub.clone());
+        state.webrtc_ice = IceProfile { host_only: true };
+        state.local_udp_transport = UdpTransport::Absent;
+        state.address_book = lookup::address_book(&endpoint);
+        state.address_book.add_endpoint_info(
+            iroh::EndpointAddr::new(rendezvous_id).with_relay_url(relay.clone()),
+        );
+        super::note_rival_holds(&mut state, &context, Some(beacon::BeaconNumber(1)));
+        match before {
+            FirstBeacon::Silent => offered.recv().await.expect("the first beacon is offered"),
+            FirstBeacon::Closed => {
+                offered.recv().await.expect("the first beacon is offered");
+                first_router.shutdown().await.expect("the router stops");
+            }
+            FirstBeacon::Attached => {
+                while !hub.has_session(&rendezvous_id) {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        let (second, second_hub) = endpoint_on_the_relay(key, &relay).await;
+        let signal = answering(&second, second_hub.clone());
+        let second_router = Router::builder(second.clone())
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
+            .spawn();
+        super::note_rival_holds(&mut state, &context, Some(beacon::BeaconNumber(2)));
+        let joined = time::timeout(Duration::from_secs(5), async {
+            while !second_hub.has_session(&endpoint.id()) {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        endpoint.close().await;
+        let _ = first_router.shutdown().await;
+        let _ = second_router.shutdown().await;
+        joined.is_ok()
+    }
+
+    /// **A round is with one beacon, not with one member.** A member that binds its beacon anew serves the same 2 ids,
+    /// and its old beacon answers nothing. The joiner offers to the new beacon at once, whatever it had with the old one.
+    #[test]
+    fn a_joiner_offers_to_the_next_beacon_of_the_same_member_at_once() {
+        for before in [
+            FirstBeacon::Silent,
+            FirstBeacon::Closed,
+            FirstBeacon::Attached,
+        ] {
+            ::habilis_network_test_tracing::run_multi_thread(
+                ::habilis_network_test_tracing::init(),
+                4,
+                async move {
+                    assert!(
+                        Box::pin(joins_the_next_beacon(before)).await,
+                        "the joiner waits for a beacon that is gone: {before:?}"
+                    );
+                },
+            );
+        }
+    }
+
+    /// A moment at which a node looks at its session with the rendezvous.
+    #[derive(Debug, Clone, Copy)]
+    enum Look {
+        /// It reads the same beacon again.
+        HeldReading,
+        /// It claimed the rendezvous itself.
+        OwnClaim,
+        HealTick,
+    }
+
+    /// Whether a joiner that has a link to a member keeps its session with the rendezvous at `look`. The session has no
+    /// link yet, and the joiner wanted no more than that 1 link.
+    async fn keeps_an_unwanted_session(look: Look) -> bool {
+        use iroh::address_lookup::memory::MemoryLookup;
+        use iroh::protocol::Router;
+
+        use crate::daemon::event_loop::tick_gap::TickGap;
+        use crate::daemon::heal;
+        use crate::testing::{LaneNode, endpoint_id};
+        use crate::transport::{
+            IceProfile, MESH_WEBRTC_SIGNAL_ALPN, SignalAdmission, WebRtcSignalAcceptor,
+        };
+
+        let host = LaneNode::with_udp().await;
+        let signal = WebRtcSignalAcceptor::new(
+            host.handle.clone(),
+            host.endpoint.clone(),
+            MemoryLookup::new(),
+            host.endpoint.id(),
+            SignalAdmission::new(tuning::MAX_CONNECTIONS),
+            IceProfile { host_only: true },
+        );
+        let router = Router::builder(host.endpoint.clone())
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
+            .spawn();
+        let joiner = LaneNode::with_udp().await;
+        let mut context = joiner.context();
+        context.rendezvous_id = host.endpoint.id();
+        let has_session = || joiner.handle.has_session(&host.endpoint.id());
+        let mut state = joiner.state();
+        state.rendezvous_id = Some(context.rendezvous_id);
+        state.webrtc_ice = IceProfile { host_only: true };
+        state.address_book.add_endpoint_info(host.endpoint.addr());
+        state
+            .rendezvous_flags
+            .insert(state::RendezvousFlag::OfferFallback);
+        let same = Some(beacon::BeaconNumber(1));
+        super::note_rival_holds(&mut state, &context, same);
+        let attached = time::timeout(Duration::from_secs(5), async {
+            while !has_session() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        attached.await.expect("the joiner gets its session");
+        super::note_rival_holds(&mut state, &context, same);
+        assert!(
+            has_session(),
+            "a session that waits for its link is left alone while the node wants it"
+        );
+
+        state.rendezvous_release_links = 1;
+        state.linked_endpoints.insert(endpoint_id(1));
+        match look {
+            Look::HeldReading => super::note_rival_holds(&mut state, &context, same),
+            Look::OwnClaim => super::offer_to_the_new_holder(&mut state, &context),
+            Look::HealTick => {
+                let gap = TickGap {
+                    mono: Duration::ZERO,
+                    wall: Duration::ZERO,
+                };
+                heal::run_heal(gap, &mut state, &context, &public_params()).await;
+            }
+        }
+        let kept = has_session();
+
+        joiner.stop_gossip().await;
+        joiner.endpoint.close().await;
+        router.shutdown().await.expect("the router stops");
+        kept
+    }
+
+    /// **A node keeps a session with the rendezvous only while it wants the rendezvous.** A joiner can get its links to
+    /// members before the link of that session. The session then holds a slot of the beacon for nothing, so it ends when
+    /// the node looks at it next. A held reading names the same beacon as before, and it ends the session too.
+    #[test]
+    fn a_session_with_the_rendezvous_that_nobody_wants_ends_at_the_next_look() {
+        for look in [Look::HeldReading, Look::OwnClaim, Look::HealTick] {
+            ::habilis_network_test_tracing::run_multi_thread(
+                ::habilis_network_test_tracing::init(),
+                2,
+                async move {
+                    assert!(
+                        !Box::pin(keeps_an_unwanted_session(look)).await,
+                        "nobody wants the session, and it holds a slot of the beacon: {look:?}"
+                    );
+                },
+            );
+        }
     }
 
     #[test]
@@ -3024,7 +3441,7 @@ mod tests {
                 .apply_as(
                     CoHostPolicy::Eager,
                     &params,
-                    beacon::WhoAnswer::Rival(higher),
+                    beacon::WhoAnswer::Rival(higher, beacon::BeaconNumber(1)),
                 )
                 .await;
             assert_eq!(
@@ -3036,7 +3453,7 @@ mod tests {
                 .apply_as(
                     CoHostPolicy::Eager,
                     &params,
-                    beacon::WhoAnswer::Rival(lower),
+                    beacon::WhoAnswer::Rival(lower, beacon::BeaconNumber(1)),
                 )
                 .await;
             assert_eq!(
@@ -3444,7 +3861,7 @@ mod tests {
                 let mut now = clock::Instant::now();
                 ask_the_second_relay(&mut member.state, &list, &mut now);
 
-                let answer = beacon::WhoAnswer::Rival(holder.id());
+                let answer = beacon::WhoAnswer::Rival(holder.id(), beacon::BeaconNumber(1));
                 member.apply_later(&params, answer).await;
 
                 let dial = member.endpoint.connect(holder.id(), HOLDER_ALPN);
@@ -3481,7 +3898,7 @@ mod tests {
                 member.state.relay_transport = PayloadPath::DirectOnly;
                 member.state.unicast_pool = UnicastPool::new(member.endpoint.clone(), false);
                 let holder = iroh::SecretKey::generate().public();
-                let answer = beacon::WhoAnswer::Rival(holder);
+                let answer = beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1));
 
                 let mut now = clock::Instant::now();
                 ask_the_second_relay(&mut member.state, &list, &mut now);
@@ -3603,7 +4020,7 @@ mod tests {
                 let (proven, mut verdicts) = mpsc::unbounded_channel();
                 member.state.direct_proven = proven;
                 let holder = iroh::SecretKey::generate().public();
-                let answer = beacon::WhoAnswer::Rival(holder);
+                let answer = beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1));
                 let mut now = clock::Instant::now();
 
                 ask_the_second_relay(&mut member.state, &list, &mut now);
@@ -3655,7 +4072,10 @@ mod tests {
         member.state.direct_proven = proven;
         ask_the_second_relay(&mut member.state, &unserved_list(), now);
         member
-            .apply_later(params, beacon::WhoAnswer::Rival(holder))
+            .apply_later(
+                params,
+                beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1)),
+            )
             .await;
         let verdict = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
         let verdict = verdict.expect("the answer probes nobody: the holder waits for ever");
@@ -3671,7 +4091,10 @@ mod tests {
     ) {
         ask_the_second_relay(&mut member.state, &unserved_list(), now);
         member
-            .apply_later(params, beacon::WhoAnswer::Rival(holder))
+            .apply_later(
+                params,
+                beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1)),
+            )
             .await;
         assert!(
             member.state.webrtc_admission.cancel_round(holder),
@@ -3788,7 +4211,10 @@ mod tests {
         member.state.direct_proven = proven;
         ask_the_second_relay(&mut member.state, &unserved_list(), now);
         member
-            .apply_later(params, beacon::WhoAnswer::Rival(holder))
+            .apply_later(
+                params,
+                beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1)),
+            )
             .await;
         assert!(
             member.state.later_rungs.join_wanted.contains(&holder),
@@ -3881,7 +4307,7 @@ mod tests {
             async {
                 let params = public_params();
                 let holder = iroh::SecretKey::generate().public();
-                let answer = beacon::WhoAnswer::Rival(holder);
+                let answer = beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1));
                 let mut now = clock::Instant::now();
                 let (mut member, first) = Box::pin(probed_holder(&params, holder, &mut now)).await;
                 member.apply_outcome(&params, first).await;
@@ -3939,7 +4365,7 @@ mod tests {
             async {
                 let params = public_params();
                 let holder = iroh::SecretKey::generate().public();
-                let answer = beacon::WhoAnswer::Rival(holder);
+                let answer = beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1));
                 let mut now = clock::Instant::now();
                 let (mut member, first) = Box::pin(probed_holder(&params, holder, &mut now)).await;
                 member.apply_outcome(&params, first).await;
@@ -3984,7 +4410,10 @@ mod tests {
 
                 ask_the_second_relay(&mut member.state, &unserved_list(), &mut now);
                 member
-                    .apply_later(&params, beacon::WhoAnswer::Rival(holder))
+                    .apply_later(
+                        &params,
+                        beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1)),
+                    )
                     .await;
 
                 assert!(
@@ -4016,7 +4445,7 @@ mod tests {
             async {
                 let params = public_params();
                 let holder = iroh::SecretKey::generate().public();
-                let answer = beacon::WhoAnswer::Rival(holder);
+                let answer = beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1));
                 let mut now = clock::Instant::now();
                 let (mut member, outcome) =
                     Box::pin(probed_holder(&params, holder, &mut now)).await;
@@ -4138,7 +4567,10 @@ mod tests {
 
                     let_go(&mut member, &mut params, way).await;
                     member
-                        .apply_later(&params, beacon::WhoAnswer::Rival(holder))
+                        .apply_later(
+                            &params,
+                            beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1)),
+                        )
                         .await;
 
                     assert!(
@@ -4227,7 +4659,7 @@ mod tests {
                 let list = unserved_list();
                 let params = public_params();
                 let holder = iroh::SecretKey::generate().public();
-                let answer = beacon::WhoAnswer::Rival(holder);
+                let answer = beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1));
                 let mut now = clock::Instant::now();
 
                 let mut linked = Member::new(&params).await;

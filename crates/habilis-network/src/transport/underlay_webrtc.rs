@@ -45,11 +45,13 @@ mod tests {
 
     use crate::lookup::EndpointError;
     use crate::transport::webrtc;
+    use crate::transport::webrtc::signal_deadlines::SignalDeadlines;
     use crate::util::tuning;
     use crate::{lookup, testing};
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint;
     use std::collections::{BTreeSet, HashSet};
+    use std::sync::Arc;
     use std::time::{Duration, Duration as std_Duration};
     use std::{error, io};
     use tokio::{time, time as tokio_time};
@@ -361,8 +363,9 @@ mod tests {
 
     impl End {
         fn error(self, remote: EndpointId) -> EndpointError {
-            let source: Box<dyn error::Error + Send + Sync> =
-                io::Error::other("the exchange ended").into();
+            let ended = io::Error::other("the exchange ended");
+            // the error keeps its cause shared
+            let source: Arc<dyn error::Error + Send + Sync> = Arc::new(ended);
             match self {
                 Self::Failed => EndpointError::Internal(source),
                 Self::TurnedAway => EndpointError::NotANeighbor { remote, source },
@@ -729,11 +732,12 @@ mod tests {
             let handle = lookup::build_webrtc_handle(client.id());
             let book = lookup::address_book(&client);
 
-            let error = webrtc::dial_signal::dial_signal(
+            let error = webrtc::dial_signal::dial_signal_with(
                 &client,
                 &book,
                 server.addr(),
                 &handle,
+                SignalDeadlines::DEFAULT,
                 IceProfile { host_only: true },
             )
             .await
@@ -751,11 +755,12 @@ mod tests {
             allowed.replace([client.id()].into_iter().collect());
             if let Ok(Err(late_error)) = time::timeout(
                 Duration::from_secs(3),
-                webrtc::dial_signal::dial_signal(
+                webrtc::dial_signal::dial_signal_with(
                     &client,
                     &book,
                     server.addr(),
                     &handle,
+                    SignalDeadlines::DEFAULT,
                     IceProfile { host_only: true },
                 ),
             )
@@ -808,7 +813,7 @@ mod node_tests {
         Node::spawn(config, app, None, SignalHandling::Leave)
     }
 
-    /// **A peer that refuses the underlay offers rests between them.** The answerer holds a round of the pair, so it
+    /// **A peer that refuses the underlay offers rests between them.** The table of the answerer denies the offerer, so it
     /// refuses each offer of the test.
     #[test]
     fn a_peer_that_refuses_each_underlay_offer_is_left_to_rest() {
@@ -833,10 +838,7 @@ mod node_tests {
             } else {
                 (&bob_leg, &alice_leg)
             };
-            let older_round = answerer
-                .admission
-                .try_admit(offerer.endpoint.id(), &answerer.handle);
-            let _held = older_round.expect("no round of the pair runs yet");
+            answerer.admission.deny(offerer.endpoint.id(), true);
             let bob = spawn(bob_config);
 
             let deadline = Instant::now() + Duration::from_secs(60);

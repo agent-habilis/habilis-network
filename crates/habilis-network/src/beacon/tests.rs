@@ -2899,7 +2899,7 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
 ///
 /// Two holders of one rendezvous id are the same endpoint id, so a dial that connects does not say
 /// which of them answered. The beacon answers the question "who serves you?" with the endpoint id
-/// of its own member, 32 bytes on a unidirectional stream.
+/// of its own member and the number of the beacon, 40 bytes on a unidirectional stream.
 #[test]
 fn a_beacon_names_the_member_that_serves_it() {
     use super::BEACON_WHO_ALPN;
@@ -2938,19 +2938,21 @@ fn a_beacon_names_the_member_that_serves_it() {
         }
         prober.close().await;
         peer.close().await;
+        let frame = frame.ok().flatten().expect("the beacon answers");
         assert_eq!(
-            frame.ok().flatten(),
-            Some(member.as_bytes().to_vec()),
+            frame.first_chunk(),
+            Some(member.as_bytes()),
             "the beacon did not name the member that serves it"
         );
+        assert_eq!(frame.len(), 40, "the number of the beacon follows the id");
     });
 }
 
 /// **An asker with a relay path only gets the answer inside the probe budget.**
 ///
 /// A holder behind a NAT can reach the rendezvous by the relay alone. The beacon-who handler has no
-/// path gate of its own (the gate of the rendezvous applies to its gossip accepts), so the 32 bytes
-/// come at once: the asker is neither held for the path deadline nor closed as relay-only.
+/// path gate of its own (the gate of the rendezvous applies to its gossip accepts), so the frame
+/// comes at once: the asker is neither held for the path deadline nor closed as relay-only.
 #[test]
 fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
     use super::BEACON_WHO_ALPN;
@@ -2992,12 +2994,70 @@ fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
         }
         prober.close().await;
         peer.close().await;
-        assert_eq!(
-            frame.ok().flatten(),
-            Some(member.as_bytes().to_vec()),
-            "an asker with a relay path only did not get the member inside the probe budget"
+        let frame = frame.ok().flatten().unwrap_or_default();
+        assert!(
+            frame.starts_with(member.as_bytes()),
+            "an asker with a relay path only did not get the member inside the probe budget: {frame:?}"
         );
         eprintln!("relay-only ask took {took:?}");
+    });
+}
+
+/// **A beacon that a member binds again is another beacon.** Both ids stay the same, and the answer names the beacon by
+/// a number that is drawn at each bind.
+#[test]
+fn a_member_that_binds_its_beacon_again_serves_another_beacon() {
+    use super::beacon_who;
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+    use iroh::RelayMode;
+    use iroh::endpoint::presets;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let budget = std_Duration::from_secs(5);
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.bootstrap_relay = Some(relay.clone());
+        let peer = loopback_endpoint().await;
+        let book = lookup::address_book(&peer);
+        let address = rendezvous_addr(&params).expect("an address");
+        let stranger = SecretKey::generate().public();
+
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let mut beacon = None;
+            let claimed = claim::claim(&params, &peer, &book, &mut beacon).await;
+            assert!(claimed, "the beacon stands up");
+            let prober: Endpoint = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::custom([relay.clone()]))
+                .bind()
+                .await
+                .expect("a prober");
+            answers.push(beacon_who::ask_who(&prober, address.clone(), stranger, budget).await);
+            prober.close().await;
+            if let Some(held) = beacon.take() {
+                held.shed_and_wait().await;
+            }
+        }
+        peer.close().await;
+
+        let [
+            WhoAnswer::Rival(holder, first),
+            WhoAnswer::Rival(holder_again, second),
+        ] = answers[..]
+        else {
+            panic!("the 2 beacons of the member answer: {answers:?}");
+        };
+        assert_eq!(
+            [holder, holder_again],
+            [peer.id(); 2],
+            "both beacons are of the member"
+        );
+        assert_ne!(
+            first, second,
+            "the second beacon has the number of the first"
+        );
     });
 }
 
@@ -3116,10 +3176,9 @@ fn the_ask_names_who_serves_a_beacon_and_reads_silence_as_unknown() {
         unaware.close().await;
         prober.close().await;
         peer.close().await;
-        assert_eq!(
-            by_stranger,
-            WhoAnswer::Rival(member),
-            "a stranger reads the member as a rival"
+        assert!(
+            matches!(by_stranger, WhoAnswer::Rival(rival, _) if rival == member),
+            "a stranger reads the member as a rival: {by_stranger:?}"
         );
         assert_eq!(
             by_member,
@@ -4049,10 +4108,9 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
             peer_a.close().await;
             peer_b.close().await;
 
-            assert_eq!(
-                answer_2,
-                WhoAnswer::Rival(peer_b.id()),
-                "reused holder prober must see the rival on the relay, not our own cached local UDP"
+            assert!(
+                matches!(answer_2, WhoAnswer::Rival(rival, _) if rival == peer_b.id()),
+                "reused holder prober must see the rival on the relay, not our own cached local UDP: {answer_2:?}"
             );
         },
     );

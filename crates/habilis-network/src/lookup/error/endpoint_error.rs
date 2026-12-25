@@ -3,6 +3,7 @@ use std::fmt;
 use iroh::EndpointId;
 
 use std::error;
+use std::sync::Arc;
 /// Why an endpoint cannot be built, or a `WebRTC` signal cannot be exchanged.
 ///
 /// [`EndpointError::CapRefused`] and [`EndpointError::NotANeighbor`] are the refusals a
@@ -21,7 +22,7 @@ use std::error;
 /// matches!(error, EndpointError::CapRefused { .. })
 /// # }
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 #[must_use]
 pub enum EndpointError {
@@ -31,7 +32,7 @@ pub enum EndpointError {
         /// The peer that refused.
         remote: EndpointId,
         /// The exchange error.
-        source: Box<dyn error::Error + Send + Sync>,
+        source: Arc<dyn error::Error + Send + Sync>,
     },
     /// The underlay of the peer turned us away: we are not a neighbor of it yet. `source` is
     /// the exchange error the refusal came from.
@@ -39,16 +40,23 @@ pub enum EndpointError {
         /// The peer that refused.
         remote: EndpointId,
         /// The exchange error.
-        source: Box<dyn error::Error + Send + Sync>,
+        source: Arc<dyn error::Error + Send + Sync>,
     },
     /// A cause no caller acts on. It keeps its text and its chain.
-    Internal(Box<dyn error::Error + Send + Sync>),
+    Internal(Arc<dyn error::Error + Send + Sync>),
 }
 
 impl EndpointError {
     /// Wraps a cause no caller acts on, keeping its text and its chain.
     pub(crate) fn internal(error: anyhow::Error) -> Self {
-        Self::Internal(error.into())
+        Self::Internal(Self::shared(error))
+    }
+
+    /// The cause of an error that more than one caller gets: each one that waited for the same round.
+    pub(crate) fn shared(error: anyhow::Error) -> Arc<dyn error::Error + Send + Sync> {
+        let cause: Box<dyn error::Error + Send + Sync> = error.into();
+        // the callers share the cause
+        Arc::from(cause)
     }
 }
 

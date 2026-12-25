@@ -1,5 +1,6 @@
 //! The offer round: sends one offer and waits for its answer.
 
+use super::signal_deadlines::SignalDeadlines;
 use super::{dial_signal, nudge_acceptor};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::transport::admission::AdmissionGuard;
@@ -75,7 +76,16 @@ pub(crate) fn spawn_offer_round(
     let task = task::spawn(async move {
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
-        if let Err(error) = Box::pin(dial_signal(&endpoint, &book, address, &handle, ice)).await {
+        let dialed = dial_signal::dial_signal(
+            &endpoint,
+            &book,
+            address,
+            &handle,
+            SignalDeadlines::DEFAULT,
+            ice,
+            &guard,
+        );
+        if let Err(error) = Box::pin(dialed).await {
             note_error(&guard, &error);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
@@ -129,6 +139,7 @@ mod tests {
 
     use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
     use std::io;
+    use std::sync::Arc;
     use tokio::time;
 
     /// **Each error of a lane round but a refusal at the cap makes the peer rest.** An error that starts no rest lets
@@ -140,18 +151,19 @@ mod tests {
             time::pause();
             let remote = testing::endpoint_id(1);
             let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(2)));
-            let source = || io::Error::other("the exchange ended");
+            // the error keeps its cause shared
+            let source = || Arc::new(io::Error::other("the exchange ended"));
             let turned_away = EndpointError::NotANeighbor {
                 remote,
-                source: source().into(),
+                source: source(),
             };
             let at_cap = EndpointError::CapRefused {
                 remote,
-                source: source().into(),
+                source: source(),
             };
             for (error, rests) in [
                 (turned_away, true),
-                (EndpointError::Internal(source().into()), true),
+                (EndpointError::Internal(source()), true),
                 (at_cap, false),
             ] {
                 let admission = SignalAdmission::new(8);

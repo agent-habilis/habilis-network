@@ -231,10 +231,9 @@ mod tests {
                 let prober = endpoint_with_key(SecretKey::generate()).await;
                 let target = EndpointAddr::from_parts(id, foreign);
                 let answer = ask_who(&prober, target, older_member, Duration::from_secs(5)).await;
-                assert_eq!(
-                    answer,
-                    WhoAnswer::Rival(newer_member),
-                    "the older holder hears the member that serves the newer record"
+                assert!(
+                    matches!(answer, WhoAnswer::Rival(member, _) if member == newer_member),
+                    "the older holder hears the member that serves the newer record: {answer:?}"
                 );
 
                 older_router
