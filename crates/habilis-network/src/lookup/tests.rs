@@ -1135,6 +1135,84 @@ fn the_router_of_a_peer_serves_each_protocol_that_a_peer_dials() {
     });
 }
 
+/// The address of a peer has one source, its signed `PeerInfo`. The peer here sends none, so a member that hears of it in a
+/// membership message has no address to dial.
+#[test]
+fn the_address_of_a_peer_has_one_source() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use iroh::protocol::Router;
+        use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+        use iroh_gossip::proto::TopicId;
+
+        use super::{TransportHandles, address_book, build_endpoint, build_mesh};
+
+        let bind = || async {
+            let protocols = vec![GOSSIP_ALPN.to_vec()];
+            let handles = TransportHandles::default();
+            build_endpoint(&LookupOpts::loopback(), None, None, protocols, handles)
+                .await
+                .expect("a loopback endpoint")
+        };
+        let member = |endpoint| {
+            let protocols = habilis_network_iroh_transport_util::ProtocolSet::default();
+            let policy = GatePolicy {
+                relay_transport: true,
+                needs_session: false,
+            };
+            let gate = PathGate::SelectedOnly;
+            build_mesh(endpoint, 5, None, None, gate, protocols, policy)
+        };
+        let topic = TopicId::from_bytes([7; 32]);
+
+        let (first, second, peer) = (bind().await, bind().await, bind().await);
+        let (first_gossip, first_router, _first_book) = member(first.clone());
+        let (second_gossip, second_router, second_book) = member(second.clone());
+        second_book.add_endpoint_info(first.addr());
+        let _first_topic = first_gossip
+            .subscribe(topic, Vec::new())
+            .await
+            .expect("the first member opens the topic");
+        let mut second_topic = second_gossip
+            .subscribe(topic, vec![first.id()])
+            .await
+            .expect("the second member opens the topic");
+        second_topic.joined().await.expect("the members link");
+
+        // The gossip of the library, with its defaults: this peer is no member of the engine.
+        address_book(&peer).add_endpoint_info(second.addr());
+        let peer_gossip = Gossip::builder().spawn(peer.clone());
+        let peer_router: Router = Router::builder(peer.clone())
+            .accept(GOSSIP_ALPN, peer_gossip.clone())
+            .spawn();
+        let mut peer_topic = peer_gossip
+            .subscribe(topic, vec![second.id()])
+            .await
+            .expect("the peer opens the topic");
+        peer_topic.joined().await.expect("the peer links");
+
+        // The second member tells the first one of the peer, and the first one dials it.
+        let dials = first_gossip.metrics();
+        let connected = || dials.actor_tick_dialer_success.get();
+        let failed = || dials.actor_tick_dialer_failure.get();
+        let dialed = time::timeout(std_Duration::from_secs(10), async {
+            while connected() + failed() == 0 {
+                time::sleep(std_Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let connected = connected();
+
+        let _ = peer_router.shutdown().await;
+        let _ = first_router.shutdown().await;
+        let _ = second_router.shutdown().await;
+        assert!(dialed.is_ok(), "the first member never dialed the peer");
+        assert_eq!(
+            connected, 0,
+            "a member dials only an address that a `PeerInfo` gave"
+        );
+    });
+}
+
 /// A process that is not a node of the test can dial a port of the test. An example is a member of another mesh of the
 /// host, which looks for its rendezvous at a port that the holder left. The router of the node logs a WARN for that dial,
 /// and the guard of the test does not count it.

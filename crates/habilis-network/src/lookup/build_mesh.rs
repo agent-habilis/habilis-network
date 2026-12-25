@@ -57,6 +57,8 @@ pub(crate) fn build_mesh(
     };
     let gossip_builder = Gossip::builder()
         .membership_config(membership)
+        // The address of a peer comes from its signed `PeerInfo`, so the membership messages carry none.
+        .peer_data(false)
         .topic_event_capacity(TOPIC_EVENT_CAPACITY);
     let gossip = gossip_builder.spawn(endpoint.clone());
     let local = endpoint.id();
