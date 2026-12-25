@@ -6,3 +6,4 @@ unicast-relay-refused	5
 idle	8
 not-a-neighbor	9
 evicted	11
+signal-crossed	12

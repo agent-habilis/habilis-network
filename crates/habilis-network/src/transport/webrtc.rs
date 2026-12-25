@@ -434,6 +434,20 @@ mod tests {
         admission: &SignalAdmission,
         deadlines: SignalDeadlines,
     ) -> Router {
+        let signal = acceptor(endpoint, handle, admission, deadlines);
+        let router = Router::builder(endpoint.clone());
+        let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
+        let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+        router.spawn()
+    }
+
+    /// The signal acceptor of a test node.
+    fn acceptor(
+        endpoint: &Endpoint,
+        handle: &WebRtcHandle,
+        admission: &SignalAdmission,
+        deadlines: SignalDeadlines,
+    ) -> WebRtcSignalAcceptor {
         let book = lookup::address_book(&endpoint.clone());
         let signal: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
             handle.clone(),
@@ -444,11 +458,7 @@ mod tests {
             // Host candidates only: these tests must not touch STUN.
             IceProfile { host_only: true },
         );
-        let signal = signal.deadlines(deadlines);
-        let router = Router::builder(endpoint.clone());
-        let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-        let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
-        router.spawn()
+        signal.deadlines(deadlines)
     }
 
     /// Wait for `check` to hold, or give up. Polling beats a fixed sleep: the
@@ -672,6 +682,60 @@ mod tests {
                     "the newcomer keeps its place"
                 );
 
+                router.shutdown().await.expect("shutdown");
+                first.close().await;
+                second.close().await;
+                third.close().await;
+                server.close().await;
+            },
+        );
+    }
+
+    /// The offer of an evicted peer is refused, and our own offer to that peer goes on: the pair keeps one of the two rounds.
+    #[test]
+    fn the_refused_offer_of_the_lower_id_leaves_our_offer_alone() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let mut keys = [SecretKey::generate(), SecretKey::generate()];
+                keys.sort_by_key(SecretKey::public);
+                let [lower, higher] = keys;
+                let (server, server_hub) = endpoint_with(higher).await;
+                let admission = SignalAdmission::new(1);
+                let router = serve(&server, &server_hub, &admission);
+                let (first, first_hub) = endpoint_with(lower).await;
+                let (second, second_hub) = endpoint().await;
+                let (third, third_hub) = endpoint().await;
+                let offer = async |client: &Endpoint, hub: &WebRtcHandle| {
+                    let book = lookup::address_book(client);
+                    let ice = IceProfile { host_only: true };
+                    dial_signal::dial_signal_with(client, &book, server.addr(), hub, quick(), ice)
+                        .await
+                };
+                for (client, hub) in [
+                    (&first, &first_hub),
+                    (&second, &second_hub),
+                    (&third, &third_hub),
+                ] {
+                    offer(client, hub).await.expect("an offer attaches");
+                }
+                assert!(
+                    until(|| !first_hub.has_session(&server.id())).await,
+                    "the third session evicted the first"
+                );
+
+                let ours = admission
+                    .try_admit_offer(first.id(), &server_hub)
+                    .expect("our offer to the evicted peer");
+                let refused = offer(&first, &first_hub).await;
+                assert!(refused.is_err(), "the evicted peer is refused");
+                assert!(
+                    admission.negotiating(first.id()),
+                    "the refused offer ended our round, and the pair has none"
+                );
+
+                drop(ours);
                 router.shutdown().await.expect("shutdown");
                 first.close().await;
                 second.close().await;
@@ -1815,6 +1879,218 @@ mod tests {
                     ),
                     "the close does not say that the offer was given up: {close:?}"
                 );
+            },
+        );
+    }
+
+    /// **The dial of an open ends when the offer of the peer takes the slot.** An offer that arrives late would end the
+    /// session that the pair has by then.
+    #[test]
+    fn an_open_that_loses_its_slot_gives_its_offer_up_at_once() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (offered_tx, mut offered) = mpsc::unbounded_channel();
+                let (closed_tx, mut closed) = mpsc::unbounded_channel();
+                let (first, first_hub) = endpoint().await;
+                let (second, second_hub) = endpoint().await;
+                let ((lower, _lower_hub), (higher, higher_hub)) = if first.id() < second.id() {
+                    ((first, first_hub), (second, second_hub))
+                } else {
+                    ((second, second_hub), (first, first_hub))
+                };
+                let watcher = CloseWatcher {
+                    offered: offered_tx,
+                    closed: closed_tx,
+                };
+                let router = Router::builder(lower.clone())
+                    .accept(MESH_WEBRTC_SIGNAL_ALPN, watcher)
+                    .spawn();
+                let book = lookup::address_book(&higher);
+                let rounds = SignalAdmission::new(4);
+                let open = Box::pin(open_session(
+                    &higher,
+                    &book,
+                    lower.addr(),
+                    &higher_hub,
+                    &rounds,
+                    IceProfile { host_only: true },
+                ));
+
+                let peer = lower.id();
+                let claimed = async {
+                    offered.recv().await.expect("the offer arrives");
+                    let answer = rounds
+                        .try_admit_answer(peer, &higher_hub, higher.id())
+                        .expect("the offer of the lower id takes the slot");
+                    let close = time::timeout(Duration::from_secs(5), closed.recv()).await;
+                    drop(answer);
+                    close
+                };
+                let close = tokio::select! {
+                    ended = open => panic!("the open waits for the round of the peer: {ended:?}"),
+                    close = claimed => close,
+                };
+
+                router.shutdown().await.expect("shutdown");
+                higher.close().await;
+                let close = close.expect("the close comes at once").expect("a close");
+                assert!(
+                    matches!(
+                        close,
+                        ConnectionError::ApplicationClosed(ref reason)
+                            if reason.error_code == SIGNAL_ABORTED.into()
+                    ),
+                    "the close does not say that the offer was given up: {close:?}"
+                );
+            },
+        );
+    }
+
+    /// A signal acceptor that tells of each offer that it has refused or taken.
+    #[derive(Debug, Clone)]
+    struct ToldAcceptor {
+        acceptor: WebRtcSignalAcceptor,
+        decided: mpsc::UnboundedSender<()>,
+    }
+
+    impl ProtocolHandler for ToldAcceptor {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let accepted = self.acceptor.accept(connection).await;
+            let _ = self.decided.send(());
+            accepted
+        }
+    }
+
+    /// [`serve_within`] with a receiver that gets each decision about an offer.
+    fn serve_told(
+        endpoint: &Endpoint,
+        handle: &WebRtcHandle,
+        admission: &SignalAdmission,
+        deadlines: SignalDeadlines,
+    ) -> (Router, mpsc::UnboundedReceiver<()>) {
+        let (decided, decisions) = mpsc::unbounded_channel();
+        let acceptor = acceptor(endpoint, handle, admission, deadlines);
+        let router = Router::builder(endpoint.clone())
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, ToldAcceptor { acceptor, decided })
+            .spawn();
+        (router, decisions)
+    }
+
+    /// Two nodes, the one with the lower id first.
+    async fn endpoints_by_id() -> [(Endpoint, WebRtcHandle); 2] {
+        let mut nodes = [endpoint().await, endpoint().await];
+        nodes.sort_by_key(|(node, _hub)| node.id());
+        nodes
+    }
+
+    /// **A crossed offer ends no open.** The open that made the offer, and the open that waits for the same round, both
+    /// wait for the offer of the lower id and take its session.
+    #[test]
+    fn the_opens_of_a_crossed_offer_take_the_session_of_the_offer_that_won() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let ice = IceProfile { host_only: true };
+                let deadlines = SignalDeadlines::DEFAULT;
+                let [(lower, lower_hub), (higher, higher_hub)] = endpoints_by_id().await;
+                let lower_rounds = SignalAdmission::new(4);
+                let (lower_router, mut decisions) =
+                    serve_told(&lower, &lower_hub, &lower_rounds, deadlines);
+                let higher_rounds = SignalAdmission::new(4);
+                let higher_router = serve_within(&higher, &higher_hub, &higher_rounds, deadlines);
+                let winner = lower_rounds
+                    .try_admit_offer(higher.id(), &lower_hub)
+                    .expect("the lower id has a round of its own");
+
+                let book = lookup::address_book(&higher);
+                let open = || {
+                    let peer = lower.addr();
+                    Box::pin(open_session(
+                        &higher,
+                        &book,
+                        peer,
+                        &higher_hub,
+                        &higher_rounds,
+                        ice,
+                    ))
+                };
+                let (mut offers, mut waits) = (open(), open());
+                let refused = async {
+                    let decision = decisions.recv().await;
+                    decision.expect("the offer arrives");
+                    time::sleep(Duration::from_millis(500)).await;
+                };
+                tokio::select! {
+                    ended = &mut offers => panic!("the refusal ended the open that offers: {ended:?}"),
+                    ended = &mut waits => panic!("the refusal ended the open that waits: {ended:?}"),
+                    () = refused => {}
+                }
+                let lower_book = lookup::address_book(&lower);
+                let offer = Box::pin(dial_signal::dial_signal(
+                    &lower,
+                    &lower_book,
+                    higher.addr(),
+                    &lower_hub,
+                    deadlines,
+                    ice,
+                    &winner,
+                ));
+                let (offer, offers, waits) = tokio::join!(offer, offers, waits);
+
+                lower_router.shutdown().await.expect("shutdown");
+                higher_router.shutdown().await.expect("shutdown");
+                offer.expect("the offer of the lower id attaches");
+                offers.expect("the open that offered takes the session");
+                waits.expect("the open that waited takes the session");
+            },
+        );
+    }
+
+    /// **An offer that won and then ends holds back no open.** The open waits for it for one exchange, and offers again.
+    #[test]
+    fn an_open_offers_again_when_the_offer_that_won_does_not_come() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let deadlines = SignalDeadlines {
+                    exchange: Duration::from_secs(2),
+                    round: Duration::from_secs(20),
+                };
+                let [(lower, lower_hub), (higher, higher_hub)] = endpoints_by_id().await;
+                let lower_rounds = SignalAdmission::new(4);
+                let (router, mut decisions) =
+                    serve_told(&lower, &lower_hub, &lower_rounds, deadlines);
+                let winner = lower_rounds
+                    .try_admit_offer(higher.id(), &lower_hub)
+                    .expect("the lower id has a round of its own");
+
+                let book = lookup::address_book(&higher);
+                let higher_rounds = SignalAdmission::new(4);
+                let open = Box::pin(open_session::open_session_with(
+                    &higher,
+                    &book,
+                    lower.addr(),
+                    &higher_hub,
+                    &higher_rounds,
+                    deadlines,
+                    IceProfile { host_only: true },
+                ));
+                let winner_ends = async {
+                    let decision = decisions.recv().await;
+                    decision.expect("the offer arrives");
+                    drop(winner);
+                };
+                let both = async { tokio::join!(open, winner_ends).0 };
+                let opened = time::timeout(Duration::from_secs(10), both).await;
+
+                router.shutdown().await.expect("shutdown");
+                higher.close().await;
+                let opened = opened.expect("the open waits for an offer that does not come");
+                opened.expect("the second offer attaches");
             },
         );
     }
@@ -4222,7 +4498,7 @@ mod tests {
                 // One round fails: its slot is free, and its member rests.
                 let failed = *first_pass.first().expect("an offered member");
                 assert!(
-                    state.webrtc_admission.preempt_offer(failed),
+                    state.webrtc_admission.cancel_round(failed),
                     "a round to end"
                 );
                 state.webrtc_admission.note_round_failed(failed);

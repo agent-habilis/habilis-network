@@ -41,7 +41,7 @@ fn unicast_codes() -> String {
 /// The close codes of the transport plane, one line each, the name and the number, tab between. A peer that does not
 /// know a code sees a closed connection and retries, but two meanings on one number would be a silent bug.
 fn close_codes() -> String {
-    let codes: [(&str, u32); 8] = [
+    let codes: [(&str, u32); 9] = [
         ("cap-refused", close_code::CAP_REFUSED),
         ("signal-failed", close_code::SIGNAL_FAILED),
         ("signal-aborted", close_code::SIGNAL_ABORTED),
@@ -50,6 +50,7 @@ fn close_codes() -> String {
         ("idle", close_code::IDLE),
         ("not-a-neighbor", close_code::NOT_A_NEIGHBOR),
         ("evicted", close_code::EVICTED),
+        ("signal-crossed", close_code::SIGNAL_CROSSED),
     ];
     let lines: Vec<String> = codes
         .iter()

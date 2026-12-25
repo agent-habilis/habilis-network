@@ -22,11 +22,13 @@ use crate::lookup::EndpointError;
 
 use n0_future::time;
 /// Offer a session to `peer` and attach it, in the round that `guard` holds: a node runs 1 round with a peer at a time,
-/// so nobody dials without one. The caller decides *whether* to dial (see the role rule in `lifecycle`); this only
-/// performs the exchange, and tells the guard when the signal connection to the peer is up and why the round failed.
+/// so nobody dials without one. The dial ends with its round: when the slot is given up, the offer is too, because an
+/// offer that arrives late ends the session that the pair has by then. The caller decides *whether* to dial (see the
+/// role rule in `lifecycle`); this only performs the exchange, and tells the guard when the signal connection to the
+/// peer is up and why the round failed.
 ///
 /// # Errors
-/// The signalling dial fails, the peer refuses, or the negotiation does not
+/// The signalling dial fails, the peer refuses, the round is given up, or the negotiation does not
 /// complete before the deadline.
 pub(crate) async fn dial_signal(
     endpoint: &Endpoint,
@@ -44,23 +46,34 @@ pub(crate) async fn dial_signal(
     // writing kept this future alive for the life of the process, and its QUIC
     // keep-alives meant the connection never idled out either.
     let remote = peer.id;
-    let ended = match time::timeout(
-        deadlines.round,
-        // Boxed for the same reason `answer_one` is: the pending session state
-        // is large, and this future is held across a spawn.
-        Box::pin(dial_signal_round(
-            endpoint, book, peer, handle, deadlines, ice, guard,
-        )),
-    )
-    .await
-    {
+    // Boxed for the same reason `answer_one` is: the pending session state
+    // is large, and this future is held across a spawn.
+    let round = Box::pin(dial_signal_round(
+        endpoint, book, peer, handle, deadlines, ice, guard,
+    ));
+    let in_time = tokio::select! {
+        biased;
+        in_time = time::timeout(deadlines.round, round) => in_time,
+        () = guard.given_up() => {
+            return Err(EndpointError::internal(anyhow::anyhow!(
+                "our offer to {remote} was given up"
+            )));
+        }
+    };
+    let ended = match in_time {
         Ok(result) => result,
         Err(_elapsed) => Err(EndpointError::internal(anyhow::anyhow!(
             "webrtc signalling with {remote} exceeded {:?}",
             deadlines.round
         ))),
     };
-    ended.inspect_err(|error| guard.share_failure(error))
+    // The offer of the peer won over a crossed one, so the pair still has a round.
+    if let Err(error) = &ended
+        && !matches!(error, EndpointError::Crossed { .. })
+    {
+        guard.share_failure(error);
+    }
+    ended
 }
 
 pub(crate) async fn dial_signal_round(

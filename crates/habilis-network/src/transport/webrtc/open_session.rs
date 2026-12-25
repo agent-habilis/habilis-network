@@ -3,7 +3,7 @@
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{Endpoint, EndpointAddr};
-use n0_future::time;
+use n0_future::time::{self, Instant};
 
 use super::dial_signal;
 use super::ice_profile::IceProfile;
@@ -16,7 +16,7 @@ use crate::transport::admission::{AdmissionGuard, Refusal, SignalAdmission};
 /// A node runs 1 round with a peer at a time, and `admission` says so for its offers and its answers: it is the table of
 /// the [`WebRtcSignalAcceptor`](super::WebRtcSignalAcceptor) of the node. A call that finds a round with `peer` waits
 /// for its end and takes its session, or its error. A round that its caller dropped has neither, and the call offers in
-/// its place.
+/// its place. When the peer offers at the same time, the offer of the lower id wins, and both calls take its session.
 ///
 /// # Errors
 /// The signalling dial fails, the peer refuses, the table takes no round, or no session is there before the deadline of
@@ -62,19 +62,34 @@ pub(crate) async fn open_session_with(
     ice: IceProfile,
 ) -> Result<(), EndpointError> {
     let remote = peer.id;
+    let started = Instant::now();
+    // Gives nothing when the offer of the peer won: that one is the round of the pair now.
     let dial = async |guard: AdmissionGuard| {
         let peer = peer.clone();
         let round = dial_signal::dial_signal(endpoint, book, peer, handle, deadlines, ice, &guard);
-        Box::pin(round).await
+        let dialed = Box::pin(round).await;
+        if matches!(dialed, Err(EndpointError::Crossed { .. })) {
+            // It is on its way, and it takes the slot of this round when it arrives. A peer whose offer ended meanwhile
+            // sends none, so the wait has the limit of one exchange.
+            let _ = time::timeout(deadlines.exchange, guard.given_up()).await;
+            return None;
+        }
+        (dialed.is_ok() || guard.holds()).then_some(dialed)
     };
     // Nobody to wait for: the deadline of the round is the limit of the call, so the round says that it failed.
-    if let Ok(guard) = admission.try_admit_offer(remote, handle) {
-        return dial(guard).await;
+    if let Ok(guard) = admission.try_admit_offer(remote, handle)
+        && let Some(ended) = dial(guard).await
+    {
+        return ended;
     }
     let after_the_others = async {
         loop {
             match admission.try_admit_offer(remote, handle) {
-                Ok(guard) => return dial(guard).await,
+                Ok(guard) => {
+                    if let Some(ended) = dial(guard).await {
+                        return ended;
+                    }
+                }
                 Err(Refusal::HaveSession) => return Ok(()),
                 Err(Refusal::InFlight) => admission.round_over(remote).await?,
                 Err(
@@ -93,7 +108,8 @@ pub(crate) async fn open_session_with(
         }
     };
     // The end of this limit is not the end of a round: a caller that is left offers in its place.
-    time::timeout(deadlines.round, after_the_others)
+    let left = deadlines.round.saturating_sub(started.elapsed());
+    time::timeout(left, after_the_others)
         .await
         .unwrap_or_else(|_elapsed| {
             Err(EndpointError::internal(anyhow::anyhow!(

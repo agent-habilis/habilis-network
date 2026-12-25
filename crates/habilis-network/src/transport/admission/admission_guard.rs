@@ -25,6 +25,23 @@ impl AdmissionGuard {
         self.epoch
     }
 
+    /// Whether this round still holds the slot: neither an offer of the peer nor a new holder of its identity ended it.
+    pub(crate) fn holds(&self) -> bool {
+        self.while_held(|_refused, _now| ()).is_some()
+    }
+
+    /// Wait until the slot of this round is given up, for an offer of the peer.
+    pub(crate) async fn given_up(&self) {
+        loop {
+            // Made before the look at the slot, so a claim between the look and the wait wakes it too.
+            let ended = self.admission.round_ended.notified();
+            if !self.holds() {
+                return;
+            }
+            ended.await;
+        }
+    }
+
     /// The signal connection of this round is up: the round reached the peer.
     pub(crate) fn note_reached(&self) {
         self.admission.note_reached(self.peer, self.epoch);

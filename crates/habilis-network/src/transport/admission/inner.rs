@@ -148,6 +148,11 @@ impl Inner {
         }
     }
 
+    /// The rounds in flight that are not with `peer`: what an admission of `peer` finds taken.
+    pub(crate) fn rounds_with_others(&self, peer: EndpointId) -> usize {
+        self.rounds_in_flight() - usize::from(self.negotiating(peer))
+    }
+
     pub(crate) fn rounds_in_flight(&self) -> usize {
         self.slots
             .values()

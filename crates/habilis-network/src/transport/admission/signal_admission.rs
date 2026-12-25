@@ -16,8 +16,8 @@ use crate::util::jitter::Spread;
 use crate::util::tuning;
 
 use super::{
-    AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, NewRest, Preempted, Refusal,
-    RefusalBackoff, RoundEpoch, RoundFailure, Sessions, Side, Slot, sampler,
+    AdmissionGuard, BusyGuard, Claim, ConnectionHook, Inner, LedgerView, NewRest, Preempted,
+    Refusal, RefusalBackoff, RoundEpoch, RoundFailure, Sessions, Side, Slot, sampler,
 };
 use tokio::sync::mpsc;
 
@@ -85,7 +85,7 @@ impl SignalAdmission {
     /// Whether a table that refuses at its ceiling refuses `peer` now: it holds no unit, and the units
     /// and the rounds in flight fill the cap.
     fn refuses_at_cap(&self, inner: &Inner, peer: EndpointId) -> bool {
-        let taken = inner.ceiling.units() + inner.rounds_in_flight();
+        let taken = inner.ceiling.units() + inner.rounds_with_others(peer);
         inner.ceiling.refuses() && !inner.ceiling.holds(peer) && taken >= self.cap
     }
 
@@ -213,15 +213,9 @@ impl SignalAdmission {
         }
     }
 
-    /// Claim a negotiation slot for `peer`.
-    ///
-    /// Synchronous by design: the whole decision happens under one lock with
-    /// nothing awaited inside, which is what lets in-flight rounds be counted
-    /// against the cap without a lock ever crossing a suspension point.
-    ///
-    /// # Errors
-    /// A [`Refusal`] saying which gate closed. All of them are "not now" — none
-    /// is a fault, and all but `ShuttingDown` clear on their own.
+    /// Tests only: a round that answers `peer`, for a slot that no round holds. The accept claims with
+    /// [`Self::try_admit_answer`].
+    #[cfg(test)]
     pub(crate) fn try_admit<Handle>(
         &self,
         peer: EndpointId,
@@ -233,6 +227,8 @@ impl SignalAdmission {
         self.try_admit_at(peer, handle, Instant::now())
     }
 
+    /// Tests only: [`Self::try_admit`] at the time `now`.
+    #[cfg(test)]
     pub(crate) fn try_admit_at<Handle>(
         &self,
         peer: EndpointId,
@@ -242,15 +238,45 @@ impl SignalAdmission {
     where
         Handle: Sessions + Clone,
     {
-        self.admit(peer, handle, now, Side::Answering)
+        self.admit(peer, handle, now, Side::Answering, Claim::Free)
     }
 
+    /// Claim the slot of `peer` for the answer to its offer. The newest offer of a peer is its round, so it takes the
+    /// slot from the answer to an older one, and from the offer of this node when `peer` has the lower id than `local`.
+    ///
+    /// The claim is one step: the round that yields ends only when the offer is admitted, and nobody else takes the
+    /// slot between the two. Each round has an epoch, so the guard of the round that yielded releases nothing.
+    ///
+    /// # Errors
+    /// A [`Refusal`] saying which gate closed. All of them are "not now": none is a fault, and all but `ShuttingDown`
+    /// clear on their own. A refused offer ends no round.
+    pub(crate) fn try_admit_answer<Handle>(
+        &self,
+        peer: EndpointId,
+        handle: &Handle,
+        local: EndpointId,
+    ) -> Result<AdmissionGuard, Refusal>
+    where
+        Handle: Sessions + Clone,
+    {
+        let claim = if peer < local {
+            Claim::FromAnyRound
+        } else {
+            Claim::FromAnswer
+        };
+        self.admit(peer, handle, Instant::now(), Side::Answering, claim)
+    }
+
+    /// The one way to a slot, offered or answered. Synchronous by design: the whole decision happens under one lock with
+    /// nothing awaited inside, which is what lets in-flight rounds be counted against the cap without a lock ever
+    /// crossing a suspension point.
     pub(crate) fn admit<Handle>(
         &self,
         peer: EndpointId,
         handle: &Handle,
         now: Instant,
         side: Side,
+        claim: Claim,
     ) -> Result<AdmissionGuard, Refusal>
     where
         Handle: Sessions + Clone,
@@ -259,8 +285,14 @@ impl SignalAdmission {
         if inner.closed {
             return Err(Refusal::ShuttingDown);
         }
-        if let Some(refusal) = inner.round_refusal(peer, side, now) {
-            return Err(refusal);
+        let yields = inner
+            .slots
+            .get(&peer)
+            .is_some_and(|slot| slot.yields_to(claim));
+        match inner.round_refusal(peer, side, now) {
+            Some(Refusal::InFlight) if yields => {}
+            Some(refusal) => return Err(refusal),
+            None => {}
         }
         // Nesting the transport's own lock is safe: it is a leaf, with no path
         // back into us.
@@ -292,12 +324,20 @@ impl SignalAdmission {
             inner.hub = Some(Arc::new(handle.clone()));
         }
         let slot = inner.slot(peer);
+        let yielded = slot.yield_to(claim);
         let epoch = slot.begin(side);
         #[cfg(test)]
         {
             inner.rounds_begun += 1;
         }
         drop(inner);
+        if let Preempted::GivenUp(task) = yielded {
+            if let Some(abort) = task {
+                abort.abort();
+            }
+            tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "gave up our round for the next offer of the peer");
+            self.round_ended.notify_waiters();
+        }
         Ok(AdmissionGuard {
             admission: self.clone(),
             peer,
@@ -305,8 +345,8 @@ impl SignalAdmission {
         })
     }
 
-    /// [`Self::try_admit`] for a round that this node offers, not one that it answers. Only such
-    /// a round can be given up for an offer of the peer, see [`Self::preempt_offer`].
+    /// Claim the slot of `peer` for an offer of this node. It takes the slot from no round. It gives the slot up only to
+    /// the offer of a peer with a lower id, see [`Self::try_admit_answer`].
     pub(crate) fn try_admit_offer<Handle>(
         &self,
         peer: EndpointId,
@@ -327,39 +367,7 @@ impl SignalAdmission {
     where
         Handle: Sessions + Clone,
     {
-        self.admit(peer, handle, now, Side::Offering)
-    }
-
-    /// The peer offers a session while this node's own offer to it runs: give ours up, so that the
-    /// peer's offer is answered. Returns whether an offer was given up. A round that answers is
-    /// never given up.
-    ///
-    /// Each round has an epoch, and a guard releases the slot only if its round still holds it.
-    /// Without it, the guard of the round that was given up would drop later, and release the slot of
-    /// the answer that took its place, so that a third round could start beside the answer.
-    pub(crate) fn preempt_offer(&self, peer: EndpointId) -> bool {
-        self.give_up(peer, Slot::preempt_offer)
-    }
-
-    /// The peer offers a session while this node still answers an older offer of it: a peer runs 1 round at a time, so
-    /// nobody waits for that answer any more. Give it up, so that the newest offer is answered. Returns whether an
-    /// answer was given up.
-    pub(crate) fn supersede_answer(&self, peer: EndpointId) -> bool {
-        self.give_up(peer, Slot::supersede_answer)
-    }
-
-    /// End the round that holds the slot of `peer` if `rule` gives it up, and cancel its task. It wakes nobody that
-    /// waits in [`Self::round_over`]: the slot is for the offer of the peer, which the caller admits next.
-    fn give_up(&self, peer: EndpointId, rule: fn(&mut Slot) -> Preempted<AbortHandle>) -> bool {
-        let mut inner = self.lock();
-        let preempted = inner.slots.get_mut(&peer).map_or(Preempted::Kept, rule);
-        let Preempted::GivenUp(task) = preempted else {
-            return false;
-        };
-        if let Some(abort) = task {
-            abort.abort();
-        }
-        true
+        self.admit(peer, handle, now, Side::Offering, Claim::Free)
     }
 
     /// The identity of `peer` has a new holder, or none: a round of this node that was started
@@ -415,7 +423,7 @@ impl SignalAdmission {
 
     /// Record the task holding `peer`'s slot, so shutdown can cancel it.
     ///
-    /// Separate from `try_admit` because the slot must be claimed *before* the
+    /// Separate from the claim because the slot must be claimed *before* the
     /// task is spawned — that ordering is what bounds the task count — and the
     /// abort handle does not exist until after.
     ///

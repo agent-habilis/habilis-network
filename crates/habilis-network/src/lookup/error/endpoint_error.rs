@@ -6,9 +6,9 @@ use std::error;
 use std::sync::Arc;
 /// Why an endpoint cannot be built, or a `WebRTC` signal cannot be exchanged.
 ///
-/// [`EndpointError::CapRefused`] and [`EndpointError::NotANeighbor`] are the refusals a
-/// caller acts on: the peer is at its direct-peer cap, or it is not yet a neighbor of
-/// the multihop underlay. [`EndpointError::Internal`] holds the other causes, which no
+/// [`EndpointError::CapRefused`], [`EndpointError::NotANeighbor`] and [`EndpointError::Crossed`] are the refusals a
+/// caller acts on: the peer is at its direct-peer cap, it is not yet a neighbor of
+/// the multihop underlay, or it offers a session itself. [`EndpointError::Internal`] holds the other causes, which no
 /// caller acts on; it keeps their text and their chain.
 ///
 /// # Examples
@@ -42,6 +42,14 @@ pub enum EndpointError {
         /// The exchange error.
         source: Arc<dyn error::Error + Send + Sync>,
     },
+    /// The peer offers us a session at the same time, and its offer wins. `source` is the exchange error the refusal
+    /// came from.
+    Crossed {
+        /// The peer that refused.
+        remote: EndpointId,
+        /// The exchange error.
+        source: Arc<dyn error::Error + Send + Sync>,
+    },
     /// A cause no caller acts on. It keeps its text and its chain.
     Internal(Arc<dyn error::Error + Send + Sync>),
 }
@@ -70,6 +78,9 @@ impl fmt::Display for EndpointError {
                 formatter,
                 "{remote} holds no link vector of ours yet: not a neighbor"
             ),
+            Self::Crossed { remote, .. } => {
+                write!(formatter, "{remote} offers a session itself")
+            }
             Self::Internal(error) => fmt::Display::fmt(error.as_ref(), formatter),
         }
     }
@@ -78,9 +89,9 @@ impl fmt::Display for EndpointError {
 impl error::Error for EndpointError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::CapRefused { source, .. } | Self::NotANeighbor { source, .. } => {
-                Some(source.as_ref())
-            }
+            Self::CapRefused { source, .. }
+            | Self::NotANeighbor { source, .. }
+            | Self::Crossed { source, .. } => Some(source.as_ref()),
             Self::Internal(error) => error.source(),
         }
     }

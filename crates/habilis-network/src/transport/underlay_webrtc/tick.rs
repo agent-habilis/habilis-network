@@ -53,7 +53,7 @@ pub(super) fn note_error(guard: &AdmissionGuard, error: &EndpointError) -> bool 
     match error {
         EndpointError::CapRefused { .. } => guard.note_refused(),
         EndpointError::NotANeighbor { .. } => return guard.note_not_a_neighbor(),
-        EndpointError::Internal(_) => guard.note_failed(),
+        EndpointError::Crossed { .. } | EndpointError::Internal(_) => guard.note_failed(),
     }
     false
 }

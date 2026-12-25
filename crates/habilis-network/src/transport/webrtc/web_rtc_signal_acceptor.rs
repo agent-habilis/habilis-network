@@ -21,7 +21,7 @@ use crate::lookup::EndpointError;
 
 #[cfg(any(feature = "multihop", test))]
 use super::close_code;
-use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_FAILED};
+use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_CROSSED, SIGNAL_FAILED};
 
 use crate::lookup;
 use iroh::endpoint::ConnectionError;
@@ -94,13 +94,12 @@ pub(crate) fn refused_at_cap(connection: &Connection) -> bool {
     )
 }
 
-/// Whether the underlay of the peer closed `conn` because we are not a neighbor of it yet.
-#[cfg(any(feature = "multihop", test))]
-pub(crate) fn refused_not_a_neighbor(connection: &Connection) -> bool {
+/// Whether the peer closed `connection` with `code`.
+fn closed_with(connection: &Connection, code: u32) -> bool {
     matches!(
         connection.close_reason(),
         Some(ConnectionError::ApplicationClosed(ref close))
-            if close.error_code.into_inner() == u64::from(close_code::NOT_A_NEIGHBOR)
+            if close.error_code.into_inner() == u64::from(code)
     )
 }
 
@@ -117,8 +116,14 @@ pub(crate) fn with_refusal(
             source: EndpointError::shared(error),
         };
     }
+    if closed_with(connection, SIGNAL_CROSSED) {
+        return EndpointError::Crossed {
+            remote,
+            source: EndpointError::shared(error),
+        };
+    }
     #[cfg(any(feature = "multihop", test))]
-    if refused_not_a_neighbor(connection) {
+    if closed_with(connection, close_code::NOT_A_NEIGHBOR) {
         return EndpointError::NotANeighbor {
             remote,
             source: EndpointError::shared(error),
@@ -229,18 +234,14 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         //   task of the one before it, and drops its `Connection`. Before this, a peer
         //   that connected and never opened a stream left a detached task
         //   parked on `accept_bi` forever, one per connection.
-        // Glare: when the lower id offers while our own offer to it runs, ours is given up and the
-        // offer of the lower id is answered. The lower id always wins; it refuses a crossed offer
-        // of the higher id, as the lower id has always done.
-        if remote < self.local && self.admission.preempt_offer(remote) {
-            tracing::debug!(target: LOG_TARGET, %remote, "gave up our offer for the offer of the lower id");
-        }
-        // A peer runs 1 round at a time, so its newest offer is its round. The answer to an older one waits for a peer
-        // that went on (or that restarted and said no goodbye), and it would hold the slot to its deadline.
-        if self.admission.supersede_answer(remote) {
-            tracing::debug!(target: LOG_TARGET, %remote, "gave up our answer for the next offer of the peer");
-        }
-        let guard = match self.admission.try_admit(remote, &self.handle) {
+        // The newest offer of a peer is its round, so it takes the place of an answer to an older one: that peer went on,
+        // or it restarted and said no goodbye. Glare: when the lower id offers while our own offer to it runs, ours
+        // is given up and the offer of the lower id is answered. The lower id always wins; it refuses a crossed
+        // offer of the higher id, which then waits for the offer that won.
+        let guard = match self
+            .admission
+            .try_admit_answer(remote, &self.handle, self.local)
+        {
             Ok(guard) => guard,
             Err(reason) => {
                 let (code, why): (u32, &[u8]) = match reason {
@@ -249,7 +250,8 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                     Refusal::Denied => (SIGNAL_ABORTED, b"denied"),
                     Refusal::AtCapacity => (CAP_REFUSED, b"at capacity"),
                     Refusal::Pinned => (CAP_REFUSED, b"pinned to multihop"),
-                    Refusal::InFlight | Refusal::HaveSession | Refusal::Cooling => {
+                    Refusal::InFlight => (SIGNAL_CROSSED, b"our offer runs"),
+                    Refusal::HaveSession | Refusal::Cooling => {
                         (SIGNAL_FAILED, b"already negotiating")
                     }
                 };

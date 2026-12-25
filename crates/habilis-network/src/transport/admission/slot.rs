@@ -25,6 +25,17 @@ pub(crate) struct Slot<Abort = AbortHandle, Conn = WeakConnectionHandle, Failure
     pub(crate) failure: Failure,
 }
 
+/// Which round of the pair a new round takes the slot from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// None: the slot must be free. It is the claim of an offer of this node.
+    Free,
+    /// The answer to an older offer of the peer. The peer has the higher id, so the offer of this node stays.
+    FromAnswer,
+    /// The answer to an older offer, or the offer of this node: the peer has the lower id, and its offer wins.
+    FromAnyRound,
+}
+
 /// What an offer of the peer did to the slot.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Preempted<Abort> {
@@ -86,6 +97,27 @@ impl<Abort, Conn, Failure: Default> Slot<Abort, Conn, Failure> {
             Preempted::GivenUp(self.end_round())
         } else {
             Preempted::Kept
+        }
+    }
+
+    /// Whether an offer of the peer takes the slot from the round that holds it, as `claim` says.
+    pub(crate) fn yields_to(&self, claim: Claim) -> bool {
+        match claim {
+            Claim::Free => false,
+            Claim::FromAnswer => self.state.is_answering(),
+            Claim::FromAnyRound => self.state.is_held(),
+        }
+    }
+
+    /// End the round that yields to `claim` (see [`Self::yields_to`]).
+    pub(crate) fn yield_to(&mut self, claim: Claim) -> Preempted<Abort> {
+        match claim {
+            Claim::Free => Preempted::Kept,
+            Claim::FromAnswer => self.supersede_answer(),
+            Claim::FromAnyRound => match self.preempt_offer() {
+                Preempted::Kept => self.supersede_answer(),
+                Preempted::GivenUp(task) => Preempted::GivenUp(task),
+            },
         }
     }
 

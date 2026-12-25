@@ -36,7 +36,7 @@
 //! attached all 24 — eight over a ceiling whose own comment claimed to be
 //! enforced. The header rendered `24/16`.
 //!
-//! **In-flight rounds do not count against the ceiling.** `Self::try_admit` keeps one round
+//! **In-flight rounds do not count against the ceiling.** `Self::admit` keeps one round
 //! per peer, and the ceiling counts attached units only: it acts when a session attaches, and
 //! evicts then (see [`super::ceiling`]). So a pass of the retry tick may admit a round for every
 //! peer, and the count can pass the ceiling by the rounds that attach together. That is by
@@ -87,7 +87,7 @@ pub(crate) use round_failure::RoundFailure;
 pub(crate) use round_state::{RoundState, Side};
 pub(crate) use sessions::Sessions;
 pub use signal_admission::SignalAdmission;
-pub(crate) use slot::{Preempted, Slot};
+pub(crate) use slot::{Claim, Preempted, Slot};
 pub(crate) use victims::Victims;
 
 // Host-only: the browser hub is a different type, and these need a tokio
@@ -110,7 +110,9 @@ mod tests {
     use crate::util::clock::Instant;
     use crate::util::tuning;
 
-    use super::{AdmissionGuard, Refusal, RefusalBackoff, Sessions, Side, SignalAdmission, Slot};
+    use super::{
+        AdmissionGuard, Claim, Refusal, RefusalBackoff, Sessions, Side, SignalAdmission, Slot,
+    };
     use crate::lookup::EndpointError;
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
@@ -267,10 +269,9 @@ mod tests {
             );
 
             let answered = async {
-                admission.preempt_offer(peer(1));
                 let answer = admission
-                    .try_admit(peer(1), &hub())
-                    .expect("the slot is free");
+                    .try_admit_answer(peer(1), &hub(), peer(9))
+                    .expect("the offer of the lower id wins");
                 drop(offer);
                 time::sleep(Duration::from_millis(500)).await;
                 let runs = admission.negotiating(peer(1));
@@ -297,7 +298,7 @@ mod tests {
                 let admission = SignalAdmission::new(4);
                 for fails in [true, false] {
                     let round = admission
-                        .admit(peer(1), &hub(), Instant::now(), side)
+                        .admit(peer(1), &hub(), Instant::now(), side, Claim::Free)
                         .expect("a free slot");
                     let ends = async {
                         if fails {
@@ -339,10 +340,9 @@ mod tests {
                     .try_admit_offer(peer(1), &hub())
                     .expect("a free slot");
                 let answered = async {
-                    admission.preempt_offer(peer(1));
                     let answer = admission
-                        .try_admit(peer(1), &hub())
-                        .expect("the slot is free");
+                        .try_admit_answer(peer(1), &hub(), peer(9))
+                        .expect("the offer of the lower id wins");
                     offer.share_failure(&EndpointError::internal(anyhow::anyhow!("given up")));
                     drop(offer);
                     if runs_between {
@@ -374,10 +374,9 @@ mod tests {
                 .try_admit_offer(peer(1), &hub())
                 .expect("a free slot");
             offer.share_failure(&ended_exchange());
-            admission.preempt_offer(peer(1));
             let answer = admission
-                .try_admit(peer(1), &hub())
-                .expect("the slot is free");
+                .try_admit_answer(peer(1), &hub(), peer(9))
+                .expect("the offer of the lower id wins");
             drop(offer);
             let ends = async { drop(answer) };
             let (waited, ()) = tokio::join!(admission.round_over(peer(1)), ends);
@@ -774,16 +773,10 @@ mod tests {
         let admission = SignalAdmission::new(8);
         let hub = FakeHub::default();
         let offer = admission.try_admit_offer(peer(1), &hub).expect("offer");
-        assert!(admission.preempt_offer(peer(1)), "our offer is given up");
-        assert_eq!(
-            admission.in_flight(),
-            0,
-            "the slot taken by the replacing round stays in flight"
-        );
-
         let answer = admission
-            .try_admit(peer(1), &hub)
+            .try_admit_answer(peer(1), &hub, peer(9))
             .expect("the peer's offer");
+        assert!(!offer.holds(), "our offer is given up");
         drop(offer);
         assert_eq!(admission.in_flight(), 1, "the answer keeps its slot");
         drop(answer);
@@ -794,29 +787,66 @@ mod tests {
         );
     }
 
-    /// A round that answers an offer is never given up for another offer of the same peer.
+    /// The newest offer of a peer is its round, so an older answer always yields. An offer of this node yields only to
+    /// the lower id.
     #[test]
-    fn a_round_that_answers_is_not_preempted() {
+    fn an_offer_of_the_peer_takes_the_slot_by_one_rule() {
         let _guard = ::habilis_network_test_tracing::init();
-        let admission = SignalAdmission::new(8);
         let hub = FakeHub::default();
-        let _answer = admission.try_admit(peer(1), &hub).expect("answer");
-        assert!(
-            !admission.preempt_offer(peer(1)),
-            "an answered round is not preempted"
-        );
-        assert_eq!(
-            admission.in_flight(),
-            1,
-            "one slot is still in flight after the round answers"
-        );
+        for (side, local, yields) in [
+            (Side::Offering, peer(9), true),
+            (Side::Offering, peer(0), false),
+            (Side::Answering, peer(9), true),
+            (Side::Answering, peer(0), true),
+        ] {
+            let lower = peer(1) < local;
+            let admission = SignalAdmission::new(1);
+            let claimed = match side {
+                Side::Offering => admission.try_admit_offer(peer(1), &hub),
+                Side::Answering => admission.try_admit(peer(1), &hub),
+            };
+            let ours = claimed.expect("a free slot");
+            let answer = admission.try_admit_answer(peer(1), &hub, local);
+            assert_eq!(
+                (answer.is_ok(), ours.holds()),
+                (yields, !yields),
+                "{side:?}, the peer has the lower id: {lower}"
+            );
+            drop(ours);
+            assert_eq!(
+                admission.in_flight(),
+                usize::from(yields),
+                "the guard of the round that yielded releases nothing"
+            );
+        }
+    }
+
+    /// An offer takes the slot only when it is admitted: the peer that was evicted lately is refused, and our own offer to
+    /// it goes on.
+    #[test]
+    fn a_refused_offer_ends_no_round() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        let hub = FakeHub::default();
+        // A session that waits for its link is held up to twice the ceiling.
+        for byte in [1, 2, 3] {
+            drop(admission.try_admit(peer(byte), &hub).expect("admit"));
+            hub.attach(peer(byte));
+            admission.note_success(peer(byte));
+        }
+        assert!(!hub.has_session(&peer(1)), "the first session was evicted");
+        let ours = admission
+            .try_admit_offer(peer(1), &hub)
+            .expect("our own offer to it is not refused");
+
         assert_eq!(
             admission
-                .try_admit(peer(1), &hub)
-                .expect_err("an in-flight round refuses a second admit"),
-            Refusal::InFlight,
-            "a peer with an answered round is refused as in flight"
+                .try_admit_answer(peer(1), &hub, peer(9))
+                .expect_err("its offer is refused for a minute"),
+            Refusal::Evicted,
+            "the refusal of the evicted peer"
         );
+        assert!(ours.holds(), "the refused offer ended our round");
     }
 
     /// A peer that holds no unicast connection has no way to read the `EVICTED` code when its
