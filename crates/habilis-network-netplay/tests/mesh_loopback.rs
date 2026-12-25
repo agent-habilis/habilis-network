@@ -22,8 +22,7 @@ use habilis_network::protocol::{
     AppFrameParams, AppTag, AuthorKey, LookupOpts, MessageBody, Nickname,
 };
 use habilis_network::runtime::{
-    EventLoopConfig, Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with,
-    setup_mesh,
+    EventLoopConfig, Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh,
 };
 use serde::{Deserialize, Serialize};
 
@@ -90,7 +89,7 @@ async fn spawn(topic: &str, nick: &str) -> Player {
     let config = node_config(topic, nick).await;
 
     let (driver, pending): (RollbackDriver<Game>, _) = RollbackDriver::new();
-    let node: Node<RollbackDriver<Game>> = Node::spawn(config, driver, None, SignalHandling::Leave);
+    let node: Node<RollbackDriver<Game>> = Node::spawn(config, driver, None);
     let transport = pending.connect(node.sender());
 
     Player {
@@ -537,7 +536,7 @@ fn a_rollback_frame_for_another_key_does_not_reach_our_session() {
                 injected: Arc::clone(&injected),
             };
             let config = node_config(&topic, "bob").await;
-            let node = Node::spawn(config, probe, None, SignalHandling::Leave);
+            let node = Node::spawn(config, probe, None);
             let mut inbox = pending.connect(node.sender());
 
             // Alice sends her presence to each peer she knows, so a frame reaches bob.

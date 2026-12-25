@@ -18,7 +18,7 @@ use habilis_network::iroh::RelayUrl;
 use habilis_network::net::{TransportOpts, test_relay};
 use habilis_network::protocol::{LookupOpts, MeshConfig, Nickname, RelayChoice, TransportPolicy};
 use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_config, setup_mesh,
+    Node, SetupKind, SetupParams, derive_topic_mesh_config, setup_mesh,
 };
 use habilis_network::util::tuning::{self, Tuning};
 use tokio::io::copy_bidirectional;
@@ -177,7 +177,7 @@ async fn spawn_with(
     )
     .await
     .expect("setup_mesh");
-    Node::spawn(config, Probe, None, SignalHandling::Leave)
+    Node::spawn(config, Probe, None)
 }
 
 #[test]

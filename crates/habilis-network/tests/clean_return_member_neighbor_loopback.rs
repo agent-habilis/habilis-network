@@ -27,9 +27,7 @@ use habilis_network::embed::{
 };
 use habilis_network::protocol::messages::Authored;
 use habilis_network::protocol::{AuthorKey, LookupOpts, Nickname};
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use tokio::sync::oneshot;
 use tokio::time;
 
@@ -123,7 +121,7 @@ async fn start(topic: &str, name: &str, state: Option<&Path>) -> Node<Watcher> {
     )
     .await
     .expect("setup_mesh on a loopback mesh must not touch the network");
-    Node::spawn(config, Watcher, None, SignalHandling::Leave)
+    Node::spawn(config, Watcher, None)
 }
 
 async fn view(node: &Node<Watcher>) -> View {

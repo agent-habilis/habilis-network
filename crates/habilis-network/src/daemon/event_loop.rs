@@ -87,7 +87,6 @@ use super::keep_fresh::KeepFresh;
 use super::kept_socket::{KeptSocket, ServeSpawner};
 #[cfg(feature = "host")]
 use super::locks_folder::LocksFolder;
-use super::node::SignalHandling;
 #[cfg(feature = "host")]
 use super::shutdown;
 use super::shutdown::{OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit};
@@ -398,12 +397,10 @@ fn driver_channels(
     }
 }
 
-/// How the driver handles signals. The CLI always does.
-fn signal_handling(driver: &DriverMode) -> SignalHandling {
-    match driver {
-        DriverMode::Cli => SignalHandling::Handle,
-        DriverMode::InProcess { handle_signals, .. } => *handle_signals,
-    }
+/// Whether the driver owns the process, and so its signals: only the CLI does. An in-process
+/// node lives in a process that another program owns.
+const fn owns_signals(driver: &DriverMode) -> bool {
+    matches!(driver, DriverMode::Cli)
 }
 
 /// The control socket of the daemon, bound here, before the caller marks the session ready, and the
@@ -440,19 +437,18 @@ fn control_socket<Ipc>(
     (None, OwnedFiles::default())
 }
 
-/// The loop's quit channel. A session inside a foreground command that owns its own lifetime
-/// (a `--advertise` transfer, a directory browse) must not register process-wide signal
-/// handlers — doing so suppresses the OS default-terminate forever and the host command stops
-/// dying on ctrl-c. Give the loop a quit channel that never fires instead; shutdown comes from
-/// `external_quit_rx` / drop. A browser is always this case: there are no process signals to
-/// listen for.
+/// The loop's quit channel. Only the CLI driver registers the process-wide signal handlers. A
+/// handler stays for the rest of the process once it is registered, so an in-process node that
+/// registered one would catch its embedder's ctrl-c while it runs and after it ended. It gets a
+/// quit channel that never fires instead; shutdown comes from `external_quit_rx` or a drop. A
+/// browser has no process signals to listen for.
 ///
 /// The run takes its quit channel before it writes the state file: a signal that came before the
 /// handlers would end the process with the default action and leave the file.
 #[cfg(feature = "host")]
 fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
     use anyhow::Context as _;
-    if signal_handling(&runtime.driver) == SignalHandling::Handle {
+    if owns_signals(&runtime.driver) {
         shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner)
             .context("the termination signal handlers could not be registered")
     } else {
@@ -466,7 +462,7 @@ fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Rec
     reason = "the same signature as the version for a target with signals, so the caller is one call"
 )]
 fn quit_channel(runtime: &RuntimeConfig, _exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
-    let _ = signal_handling(&runtime.driver);
+    let _ = owns_signals(&runtime.driver);
     Ok(never_quit())
 }
 
@@ -3719,7 +3715,7 @@ mod rung_arm_tests {
     use n0_future::time::{self, Instant as TokioInstant};
     use tokio::sync::mpsc;
 
-    use crate::daemon::node::{Node, SignalHandling};
+    use crate::daemon::node::Node;
     use crate::daemon::setup::{SetupParams, setup_mesh};
     use crate::lookup::{RungChange, RungDecision, test_relay};
     use crate::protocol::meshes::Lookup;
@@ -3778,12 +3774,7 @@ mod rung_arm_tests {
                 .send(moved_to(&second))
                 .expect("the config holds the channel");
             let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
+            let node = Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
 
             let registered = || -> Vec<RelayUrl> {
                 let Some(info) = book.get_endpoint_info(rendezvous) else {

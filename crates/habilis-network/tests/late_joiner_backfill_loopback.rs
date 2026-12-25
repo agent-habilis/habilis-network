@@ -16,9 +16,7 @@ use habilis_network::embed::{
 };
 use habilis_network::ops::{StateMergeParams, broadcast_state_merge};
 use habilis_network::protocol::{Channel, LookupOpts, MessageKind, Nickname, PresenceSubtype};
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use tokio::sync::{Notify, oneshot};
 
 use habilis_network::runtime::tuning;
@@ -169,10 +167,7 @@ async fn spawn(topic: &str, name: &str) -> (Node<Store>, Arc<Joined>) {
     )
     .await
     .expect("setup_mesh on a loopback mesh must not touch the network");
-    (
-        Node::spawn(config, Store, None, SignalHandling::Leave),
-        sink,
-    )
+    (Node::spawn(config, Store, None), sink)
 }
 
 /// The whole log is one merge, so it is one slice of the writer.

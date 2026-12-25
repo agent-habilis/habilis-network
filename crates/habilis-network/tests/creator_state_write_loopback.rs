@@ -9,7 +9,7 @@ use habilis_network::embed::{
 use habilis_network::ops::{StateMergeParams, broadcast_state_merge};
 use habilis_network::protocol::messages::Authored;
 use habilis_network::protocol::{Channel, MeshConfig, MeshName, Nickname};
-use habilis_network::runtime::{Node, SetupKind, SetupParams, SignalHandling, setup_mesh};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, setup_mesh};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -73,7 +73,7 @@ fn the_creator_of_a_plain_mesh_writes_state_at_once() {
             SilentSink::default(),
         );
         let loop_config = setup_mesh(kind, params).await.expect("a created mesh");
-        let node = Node::spawn(loop_config, Writer, None, SignalHandling::Leave);
+        let node = Node::spawn(loop_config, Writer, None);
         let (done, written) = oneshot::channel();
         node.send(Request::Merge(json!({ "a": 1 }), done))
             .await

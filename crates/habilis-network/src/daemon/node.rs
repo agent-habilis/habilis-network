@@ -19,26 +19,6 @@ use n0_future::{task, time};
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use std::net;
 use std::time::Duration;
-/// Whether a session registers the process-wide ctrl-c and SIGTERM listeners.
-///
-/// # Examples
-///
-/// A node either handles a signal itself, or it leaves the mesh when the signal comes.
-///
-/// ```
-/// use habilis_network::runtime::SignalHandling;
-///
-/// assert_ne!(SignalHandling::Handle, SignalHandling::Leave);
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SignalHandling {
-    /// Register the listeners: a foreground command that owns the process.
-    Handle,
-    /// Register nothing: a session nested inside a host that owns the signals.
-    Leave,
-}
-
 /// A live in-process membership over a background event loop, generic over the
 /// application driver `A`. Drop it (or call [`Node::leave`]) to wind the loop
 /// down.
@@ -99,10 +79,12 @@ impl<Driver: NodeDriver> fmt::Debug for Node<Driver> {
 
 impl<Driver: NodeDriver + 'static> Node<Driver> {
     /// Wire the in-process driver channels into `cfg`, spawn the event loop with
-    /// `app`, and return the handle. `handle_signals` registers the process-wide
-    /// ctrl-c / SIGTERM listeners (pass `true` for a foreground command that owns
-    /// the process, `false` for a session nested inside one that does — see
-    /// [`DriverMode::InProcess`]).
+    /// `app`, and return the handle.
+    ///
+    /// The node registers no signal handler: the process that embeds it owns its signals. A
+    /// handler stays for the rest of the process once it is registered, so a node that did would
+    /// catch the signals of its embedder while it runs and after it ended. An embedder that wants
+    /// a graceful leave on ctrl-c or SIGTERM listens for them itself and calls [`Node::leave`].
     ///
     /// `push` is the caller's inbound fan-out, or `None` for a consumer that
     /// drains frames some other way (a poll-only session, or an app that
@@ -114,7 +96,6 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
         mut config: EventLoopConfig,
         app: Driver,
         push: Option<broadcast::Sender<Authored>>,
-        handle_signals: SignalHandling,
     ) -> Self {
         let (req_tx, req_rx): (
             mpsc::Sender<Driver::Session>,
@@ -124,7 +105,6 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
         config.runtime.driver = DriverMode::InProcess {
             msg_tx: push,
             quit_rx,
-            handle_signals,
         };
         let mesh_id = config.mesh.mesh.clone();
         let name = config.mesh.name.clone();
