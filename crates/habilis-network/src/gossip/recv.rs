@@ -2087,6 +2087,11 @@ async fn handle_peer_info(
             endpoint_id = %peer_id,
             "deferring first dial to the lower endpoint id (simultaneous-open tie-break)"
         );
+        // The lower end offers no session when it is at its cap, and it does not say so. A node that has no link to a
+        // member cannot wait for the tick: an offer that does not come is as a round that failed, with the same wait.
+        if state.linked_endpoints.is_empty() {
+            state.webrtc_admission.offer_again_soon();
+        }
     }
     // A `PeerInfo` is a dial hint, never a link: `linked_endpoints` is
     // owned by `NeighborUp`/`NeighborDown` (link truth), so an unlinked
@@ -2302,7 +2307,7 @@ mod first_contact_tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, atomic};
     use std::time::{Duration, Instant as std_Instant};
-    use std::{future, net};
+    use std::{future, iter, net};
     use tokio::sync::{broadcast, mpsc};
     use tokio::{task as tokio_task, time as tokio_time};
     struct Inert;
@@ -7548,6 +7553,148 @@ mod first_contact_tests {
                 "once the cooldown ends, this side dials after all"
             );
             node.endpoint.close().await;
+        });
+    }
+
+    /// The state of `node` on a mesh that carries no payload on a relay, before it hears a member. `taken` units of the
+    /// ceiling hold the sessions of other peers, and `linked` says whether the node has a link to a member.
+    fn lane_state(node: &Node, taken: u8, linked: bool) -> EventLoopState {
+        let mut state = fresh_state();
+        state.webrtc = Some(lookup::build_webrtc_handle(node.endpoint.id()));
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.local_udp_transport = UdpTransport::Present;
+        state.webrtc_admission = transport::SignalAdmission::new(node.context().max_connections);
+        for unit in 0..taken {
+            state.webrtc_admission.note_success(endpoint_id(100 + unit));
+        }
+        if linked {
+            state.linked_endpoints.insert(endpoint_id(100));
+        }
+        state
+    }
+
+    /// When `node` offers a session to a peer that it hears for the first time.
+    #[derive(Debug, PartialEq, Eq)]
+    enum FirstOffer {
+        AtOnce,
+        AfterAWait,
+        Never,
+    }
+
+    /// What `node` hears of `member`, which is on a relay and has no IP address, so that the pair needs a session for its
+    /// link: its `Joined` if `greeted`, then the frame with its address. Each goes through the whole receive path.
+    async fn hear_on_a_relay(
+        node: &Node,
+        state: &mut EventLoopState,
+        key: &iroh::SecretKey,
+        (name, member): (&str, &Identity),
+        greeted: bool,
+    ) {
+        use crate::protocol::messages::MessageBody;
+
+        let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("a relay url");
+        let address = iroh::EndpointAddr::new(key.public()).with_relay_url(relay);
+        let json = peer_info_json(&node.mesh, key, &address, member);
+        let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+        let card = Message::new_peer_info(&node.mesh, &nick(name), body);
+        let joined = greeted.then(|| Message::new_joined(&node.mesh, &nick(name)));
+        let frames = joined.into_iter().chain([card]);
+        let mut app = Inert;
+        for frame in frames {
+            let signed = frame.sign(member);
+            let bytes = signed.serialize().expect("serialize").into_bytes();
+            ingest_from(bytes, state, &mut app, &node.context()).await;
+        }
+    }
+
+    /// Run the pass that offers when the table wakes the loop, within 2 times the wait.
+    async fn offer_when_woken(node: &Node, state: &mut EventLoopState) {
+        let woken = state.webrtc_admission.slot_freed();
+        let wait = tuning::FAILED_ROUND_RETRY * 2;
+        if tokio_time::timeout(wait, woken.notified()).await.is_ok() {
+            transport::probe::top_up_lane_offers(state, &node.context()).await;
+        }
+    }
+
+    /// The first offer of `node`, in the state of [`lane_state`], to the peer of `key`.
+    async fn first_offer(
+        node: &Node,
+        key: &iroh::SecretKey,
+        taken: u8,
+        linked: bool,
+    ) -> FirstOffer {
+        let bob = Identity::generate();
+        let mut state = lane_state(node, taken, linked);
+        let heard = std_Instant::now();
+        hear_on_a_relay(node, &mut state, key, ("bob", &bob), true).await;
+        let at_once = state.webrtc_admission.negotiating(key.public());
+
+        offer_when_woken(node, &mut state).await;
+        let waited = heard.elapsed() >= tuning::FAILED_ROUND_RETRY;
+        let later = state.webrtc_admission.negotiating(key.public());
+        state.webrtc_admission.close();
+        if !at_once && !later {
+            FirstOffer::Never
+        } else if at_once || !waited {
+            FirstOffer::AtOnce
+        } else {
+            FirstOffer::AfterAWait
+        }
+    }
+
+    /// **A node with no link to a member does not wait for an offer that never comes.** Of a new pair the end with the
+    /// lower id offers first, and at its cap it offers nothing. So the end with the higher id offers too, after a wait
+    /// that gives the lower end its turn, as long as it had no link when it heard the peer.
+    #[test]
+    fn a_newcomer_and_a_member_at_its_cap_do_not_wait_for_each_other() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let own = node.endpoint.id();
+            let mut keys = iter::repeat_with(iroh::SecretKey::generate);
+            let higher = keys.find(|key| key.public() > own).expect("a higher id");
+            let lower = keys.find(|key| key.public() < own).expect("a lower id");
+
+            let (free, full, newcomer, linked) = tokio::join!(
+                first_offer(&node, &higher, 0, true),
+                first_offer(&node, &higher, 16, true),
+                first_offer(&node, &lower, 0, false),
+                first_offer(&node, &lower, 1, true),
+            );
+
+            assert_eq!(free, FirstOffer::AtOnce, "the lower end with a free unit");
+            assert_eq!(full, FirstOffer::Never, "the lower end at its cap");
+            assert_eq!(newcomer, FirstOffer::AfterAWait, "the higher end, no link");
+            assert_eq!(linked, FirstOffer::Never, "the higher end with a link");
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A member that a newcomer hears during its wait gets its offer at the end of that wait: the pass of the 1 wake
+    /// reads each member. The address of a member can come before its `Joined`, and that member gets its offer too.
+    #[test]
+    fn a_member_that_a_newcomer_hears_during_its_wait_is_offered_at_its_end() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let own = node.endpoint.id();
+            let mut lower =
+                iter::repeat_with(iroh::SecretKey::generate).filter(|key| key.public() < own);
+            let members = [("bob", true), ("carol", false)].map(|(name, greeted)| {
+                let key = lower.next().expect("a lower id");
+                (name, greeted, key, Identity::generate())
+            });
+            let mut state = lane_state(&node, 0, false);
+
+            for (name, greeted, key, member) in &members {
+                hear_on_a_relay(&node, &mut state, key, (name, member), *greeted).await;
+                tokio_time::sleep(tuning::FAILED_ROUND_RETRY / 4).await;
+            }
+            offer_when_woken(&node, &mut state).await;
+
+            let offered =
+                members.map(|(_, _, key, _)| state.webrtc_admission.negotiating(key.public()));
+            state.webrtc_admission.close();
+            node.endpoint.close().await;
+            assert_eq!(offered, [true, true], "the offers after 1 wake");
         });
     }
 

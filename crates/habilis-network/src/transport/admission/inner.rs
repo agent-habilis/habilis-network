@@ -26,6 +26,8 @@ pub(crate) struct Inner {
     /// The hub whose sessions the cap counts, learned at the first admission.
     pub(crate) hub: Option<Arc<dyn Sessions>>,
     pub(crate) sampler_running: bool,
+    /// Whether the wake of `SignalAdmission::offer_again_soon` is still to come.
+    pub(crate) wake_is_out: bool,
     pub(crate) closed: bool,
     /// The direct connections of the node against the ceiling, see [`crate::transport::ceiling`].
     pub(crate) ceiling: ceiling::Ceiling,

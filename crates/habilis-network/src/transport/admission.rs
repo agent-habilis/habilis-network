@@ -128,7 +128,7 @@ mod tests {
     use tokio::sync::mpsc;
     #[cfg(feature = "iroh-test-utils")]
     use tokio::time::Instant as tokio_Instant;
-    use tokio::{task, time};
+    use tokio::{runtime, task, time};
     fn peer(byte: u8) -> EndpointId {
         iroh::SecretKey::from_bytes(&[byte; 32]).public()
     }
@@ -241,6 +241,31 @@ mod tests {
                     .is_ok(),
                 "the end of the round wakes the waiter"
             );
+        });
+    }
+
+    /// **One wake is out at a time, whatever the count of the members that ask for it.** After it, the next one is.
+    #[test]
+    fn a_node_that_waits_for_offers_has_one_wake_out() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let admission = SignalAdmission::new(4);
+            let freed = admission.slot_freed();
+            let metrics = runtime::Handle::current().metrics();
+            let before = metrics.num_alive_tasks();
+            for turn in ["the first wake", "a wake after it"] {
+                for _ in 0..20 {
+                    admission.offer_again_soon();
+                }
+                let out = metrics.num_alive_tasks() - before;
+                let early = time::timeout(tuning::FAILED_ROUND_RETRY / 2, freed.notified()).await;
+                let woken = time::timeout(tuning::FAILED_ROUND_RETRY, freed.notified()).await;
+                assert_eq!(
+                    (out, early.is_ok(), woken.is_ok()),
+                    (1, false, true),
+                    "{turn}: the tasks, whether it came early, and whether it came"
+                );
+            }
         });
     }
 

@@ -107,6 +107,7 @@ impl SignalAdmission {
                 refused: RefusalBackoff::default(),
                 hub: None,
                 sampler_running: false,
+                wake_is_out: false,
                 closed: false,
                 ceiling: ceiling::Ceiling::new(cap),
                 evicted_by: ceiling::EvictionBackoff::default(),
@@ -463,6 +464,23 @@ impl SignalAdmission {
             time::sleep(rest.window).await;
             let ended = Instant::now();
             admission.lock().refused.end_rest(peer, rest.since, ended);
+            admission.freed.notify_one();
+        });
+    }
+
+    /// Wake the loop after [`tuning::FAILED_ROUND_RETRY`], as the end of a round does, so that it offers to the members
+    /// that need a session. One wake is out at a time: its pass reads each member that the node heard before it.
+    pub(crate) fn offer_again_soon(&self) {
+        let mut inner = self.lock();
+        if inner.wake_is_out {
+            return;
+        }
+        inner.wake_is_out = true;
+        drop(inner);
+        let admission = self.clone();
+        task::spawn(async move {
+            time::sleep(tuning::FAILED_ROUND_RETRY).await;
+            admission.lock().wake_is_out = false;
             admission.freed.notify_one();
         });
     }
