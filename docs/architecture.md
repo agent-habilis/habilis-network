@@ -397,6 +397,8 @@ A joiner that it refuses takes the next relay of the list that accepts it, finds
 The joiner cannot reach the first relay, so only the holder on that relay can find the joiner.
 Each minute, a holder asks one later relay which member serves the id there (`beacon/later_rungs.rs`).
 The relay after the one of its beacon gets every other ask, and the relays after that one take turns on the asks between.
+With only one relay after its own, every ask goes to that one.
+A holder on the last relay of the list asks nobody.
 A holder never asks an earlier relay, because a beacon on a later relay returns to an earlier one by itself (section 5.3).
 When the answer is a member outside the mesh, the holder links to it, and the two groups are one mesh.
 The answer names that member and no address.
@@ -406,10 +408,14 @@ On a mesh whose relay carries no payload, the link waits for a direct path.
 The holder probes the member over UDP first, and when that finds no direct path, the member can be a browser, so the next answer about it offers a `WebRTC` session.
 An offer that fails is followed by a probe again at the answer after it, so probes and offers take turns.
 With no `WebRTC` on the holder, every answer probes.
-The first ask comes 60 s after the holder claimed, and the next ask of the same relay comes 2 minutes later for the relay after its own, and later for the others, so a first probe that misses costs about 2 minutes more.
+The first ask comes 60 s after the holder claimed.
+With 2 or more relays after its own, the next ask of the same relay comes 2 minutes later for the relay after its own, and later for the others, so a first probe that misses costs about 2 minutes more.
+With only one, both take about 1 minute.
 The probe has 3 s to connect, and it can fail on a path that works: in the tests, the sends of a member that a full relay refuses were held while it dialled that relay, and the dial over the second relay took 13 s.
 So on such a mesh no time is promised for the link.
-A node at its connection ceiling probes nobody there, so it makes no link until it has room.
+A node at its connection ceiling starts no probe there.
+A probe that started before can still end well, and then the `Join` that waits for it goes out, also at a full view.
+The ask, and every `Join` that waits for it, end where the holder lets go of its beacon.
 The relays of the list also stay in its address book for that holder.
 This is no contest: both holders stay, because the next joiner that the full relay refuses needs the one on the later relay.
 When the full relay has room again, the beacon on the later relay returns to it, and the contest leaves one holder.
