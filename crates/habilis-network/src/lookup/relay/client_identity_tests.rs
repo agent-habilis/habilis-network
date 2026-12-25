@@ -133,7 +133,7 @@ fn no_relay_connect_carries_an_identity_before_the_setter_runs() {
 
 /// **A probe of a rung connects with the identity.**
 ///
-/// The walk of the ladder and the watch of the return probe each rung from a throwaway
+/// The measurement of the list and the watch of the return probe each rung from a throwaway
 /// endpoint, and the relay counts each of them as a client.
 #[test]
 fn a_probe_of_a_rung_connects_with_the_identity() {

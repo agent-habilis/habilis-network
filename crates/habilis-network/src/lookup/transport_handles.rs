@@ -1,4 +1,5 @@
 use super::endpoint_role::EndpointRole;
+use super::home_policy::HomePolicy;
 use super::transport_opts::TransportOpts;
 
 use crate::transport;
@@ -54,6 +55,8 @@ pub struct TransportHandles {
     pub admission: Option<transport::SignalAdmission>,
     /// What the endpoint is for. Set by the code that builds the endpoint, and by nothing else.
     pub role: EndpointRole,
+    /// When the endpoint leaves the home relay that it chose.
+    pub home: HomePolicy,
     /// Which transports this instance may carry data on. Lives here rather than
     /// as another positional argument for the same reason the handles do.
     pub options: TransportOpts,

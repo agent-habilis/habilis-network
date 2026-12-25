@@ -320,7 +320,7 @@ fn the_mesh_policy_turns_off_the_paths_it_leaves_out() {
 // ladder, no lookup wired) and the loopback all-off branch. mDNS
 // multicast / mainline-DHT socket setup is environment-dependent, so
 // it is not exercised here; presence-allowlist resolution is
-// unit-tested in `protocol::meshes`, and the relay ladder logic in
+// unit-tested in `protocol::meshes`, and the relay list logic in
 // [`super::relay`].
 
 /// **A receiver that never reads grants the whole window to one stream.** Every endpoint of the
@@ -586,6 +586,7 @@ fn the_underlay_leg_takes_the_cap_it_is_given_and_needs_webrtc_on() {
                 None,
                 super::multihop_handle_config(PayloadPath::DirectOnly),
                 cap,
+                super::HomePolicy::default(),
             )
             .await
             .expect("a multihop peer binds")
@@ -677,12 +678,13 @@ fn an_injected_multihop_handle_must_obey_the_mesh_relay_rule() {
         let (endpoint, _webrtc) = super::build_peer_webrtc(&lookups, TransportOpts::default())
             .await
             .expect("a peer binds");
-        super::check_injected_against_mesh(&endpoint, false, &lookups, false)
+        super::check_injected_against_mesh(&endpoint, false, &lookups, false, false)
             .expect("a handle that does not carry cells is allowed");
-        let relay_error = super::check_injected_against_mesh(&endpoint, true, &lookups, false)
-            .expect_err("relay cells on a lookup-only mesh");
+        let relay_error =
+            super::check_injected_against_mesh(&endpoint, true, &lookups, false, false)
+                .expect_err("relay cells on a lookup-only mesh");
         assert!(relay_error.to_string().contains("relay"), "{relay_error}");
-        super::check_injected_against_mesh(&endpoint, true, &lookups, true)
+        super::check_injected_against_mesh(&endpoint, true, &lookups, true, false)
             .expect("the mesh lets the relay carry cells");
         endpoint.close().await;
     });
@@ -1062,15 +1064,15 @@ fn every_way_a_dial_ends_is_read_by_what_it_proves() {
 }
 
 #[test]
-#[ignore = "needs the public relay ladder; run with --ignored"]
+#[ignore = "needs the public relay list; run with --ignored"]
 fn public_default_relay_binds() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // No lookup wired: exercises the `Minimal` + pinned-ladder
+        // No lookup wired: exercises the `Minimal` + pinned-list
         // composition. `bind()` is non-blocking wrt the relay, so this
-        // is offline-safe even with the relay ladder configured.
+        // is offline-safe even with the relay list configured.
         let endpoint = build_peer_endpoint(&LookupOpts::public_preset())
             .await
-            .expect("endpoint with pinned relay ladder must bind");
+            .expect("endpoint with pinned relay list must bind");
         endpoint.close().await;
     });
 }

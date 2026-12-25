@@ -20,7 +20,7 @@ struct Row {
     lookup: &'static [Lookup],
     /// The transports.
     transport: &'static [Transport],
-    /// The relay ladder.
+    /// The relay list.
     relay_urls: &'static [&'static str],
 }
 

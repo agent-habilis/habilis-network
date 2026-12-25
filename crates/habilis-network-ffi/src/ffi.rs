@@ -724,7 +724,7 @@ pub unsafe extern "C" fn habilis_network_streams_close(
 }
 
 /// Open a new stream for one consumer. With a relay lookup it blocks (at most
-/// 5 s, once) until the node reaches its home relay, so the hash carries it.
+/// 8 s, once) until the node reaches its home relay, so the hash carries it.
 /// NULL on failure. Release it with [`habilis_network_stream_close`].
 ///
 /// # Safety

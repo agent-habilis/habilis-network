@@ -142,17 +142,17 @@ pub(crate) fn test_key(nickname: &str) -> AuthorKey {
 
 /// The longest mesh id that a real mesh makes, from a 32-char name and a long relay URL: about 511 bytes.
 pub(crate) fn longest_mesh_id() -> MeshId {
-    use crate::protocol::{Lookup, Mesh, MeshConfig, MeshName, RelayLadder, Seed};
+    use crate::protocol::{Lookup, Mesh, MeshConfig, MeshName, RelayList, Seed};
 
     let name = MeshName::try_new(&"a".repeat(32)).expect("a 32-char name");
     let mut best = None;
     for host in 1..400 {
         let url = format!("https://{}.example.com/", "r".repeat(host));
-        let parsed: Result<RelayLadder, _> = url.parse();
-        let Ok(ladder) = parsed else {
+        let parsed: Result<RelayList, _> = url.parse();
+        let Ok(list) = parsed else {
             continue;
         };
-        let Ok(config) = MeshConfig::resolve(&[Lookup::Relay], Some(ladder), &[]) else {
+        let Ok(config) = MeshConfig::resolve(&[Lookup::Relay], Some(list), &[]) else {
             continue;
         };
         let Ok(mesh) = Mesh::try_new(Seed::new([4u8; 32]), name.clone(), config) else {

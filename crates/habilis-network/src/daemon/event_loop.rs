@@ -17,7 +17,8 @@ use crate::daemon::state::{BeaconNote, RendezvousFlag, Standing};
 use crate::protocol;
 use crate::{chunk_fetch, lookup, transport};
 use iroh_gossip::net;
-use n0_future::time;
+use n0_future::boxed::BoxStream;
+use n0_future::{stream, time};
 #[cfg(feature = "host")]
 use serde::de;
 use std::{future, mem, path, process};
@@ -35,6 +36,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+#[cfg(feature = "multihop")]
+use iroh::RelayUrl;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use iroh_gossip::api::{ApiError, Event, GossipReceiver, GossipTopic};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -484,7 +487,7 @@ async fn take_quit_channel(
     }
 }
 
-/// Stops the relay ladder walk and waits for the closes of the endpoints that read the busy rungs at setup, for a
+/// Stops the relay list walk and waits for the closes of the endpoints that read the busy rungs at setup, for a
 /// run that ends before its loop starts. The end of the loop does the same in `finish`, and the callers run it at
 /// the same time as the close of the owned endpoints, as `finish` does. Without it, a refused start hands those
 /// closes to tasks that nobody waits for: one that a runtime drop cuts off leaves its endpoint open, and iroh logs
@@ -1036,7 +1039,11 @@ async fn advertise_links(
         .link_costs(neighbors, refresh)
         .map(|(neighbor, cost)| (neighbor.get(), cost))
         .collect();
-    if only_if_changed && !advertised_changed(state.last_advertised.as_deref(), &links) {
+    let relays: Vec<RelayUrl> = handle.underlay_addr().relay_urls().cloned().collect();
+    if only_if_changed
+        && !advertised_changed(state.last_advertised.as_deref(), &links)
+        && state.last_advertised_relays == relays
+    {
         return;
     }
     let now = TokioInstant::now();
@@ -1044,6 +1051,7 @@ async fn advertise_links(
         return;
     }
     state.last_advertised = Some(links.clone());
+    state.last_advertised_relays = relays;
     let edges: Vec<_> = links
         .iter()
         .map(|&(id, cost)| (AppId::new(id), cost))
@@ -1073,6 +1081,22 @@ async fn advertise_links(
         underlay.admission.forget_not_a_neighbor();
     }
     underlay_webrtc::tick_now(state);
+}
+
+/// Ends an item each time the address of the underlay changes; never, without a multihop
+/// handle.
+#[cfg(feature = "multihop")]
+fn underlay_relay_changes(state: &EventLoopState) -> BoxStream<EndpointAddr> {
+    state.multihop.as_ref().map_or_else(
+        || Box::pin(stream::pending()) as BoxStream<EndpointAddr>,
+        habilis_network_iroh_multihop_transport::MultihopHandle::underlay_addr_changes,
+    )
+}
+
+/// Without the `multihop` feature there is no underlay.
+#[cfg(not(feature = "multihop"))]
+fn underlay_relay_changes(_state: &EventLoopState) -> BoxStream<EndpointAddr> {
+    Box::pin(stream::pending())
 }
 
 /// Whether the links of a vector are another set than the last one that went out. None went
@@ -1503,6 +1527,21 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn gate_changed_links(&mut self) {
         let context = self.parts.handler_ctx(&self.sender);
         linkstate_now(&mut self.state, &context).await;
+    }
+
+    /// The address of the multihop underlay changed: a vector that names another relay, or
+    /// none, goes out now, and not at the next tick.
+    #[cfg(feature = "multihop")]
+    async fn underlay_moved(&mut self) {
+        let context = self.parts.handler_ctx(&self.sender);
+        linkstate_now(&mut self.state, &context).await;
+    }
+
+    /// Without the `multihop` feature there is no underlay.
+    #[cfg(not(feature = "multihop"))]
+    fn underlay_moved(&mut self) -> impl Future<Output = ()> {
+        let _ = self;
+        future::ready(())
     }
 
     /// A change of the links that the pace of the early vectors held back is due.
@@ -2196,9 +2235,11 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         owned_files,
     };
     lp.start().await;
+    let mut underlay_changes = underlay_relay_changes(&lp.state);
     let outcome = run_loop(
         &mut lp,
         &mut address_changes,
+        &mut underlay_changes,
         &slot_freed,
         &underlay_slot_freed,
         &underlay_session_ended,
@@ -2213,6 +2254,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
 async fn run_loop<Driver: NodeDriver>(
     lp: &mut Loop<'_, Driver>,
     address_changes: &mut (impl n0_future::Stream<Item = EndpointAddr> + Unpin),
+    underlay_changes: &mut BoxStream<EndpointAddr>,
     slot_freed: &Notify,
     underlay_slot_freed: &Notify,
     underlay_session_ended: &Notify,
@@ -2275,6 +2317,7 @@ async fn run_loop<Driver: NodeDriver>(
                     lp.state.last_sent_at = Instant::now();
                 }
             }
+            Some(_) = underlay_changes.next() => { lp.underlay_moved().await; },
             Some(change) = lp.path_rx.recv() => { lp.path_change(change).await; },
             Some(peer) = lp.send_started_rx.recv() => { lp.directed_send_started(peer); },
             Some(refused) = lp.relay_refused_rx.recv() => { lp.relay_refused(refused); },
@@ -3173,18 +3216,28 @@ mod route_wake_tests {
     use crate::daemon::state::Overlay;
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint::presets;
-    use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
+    use iroh::{
+        Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr,
+    };
+    use n0_future::StreamExt as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time;
 
-    use super::{linkstate_arm, linkstate_due, linkstate_now, route_wake_arm};
+    use super::{
+        linkstate_arm, linkstate_due, linkstate_now, route_wake_arm, underlay_relay_changes,
+    };
+    use crate::lookup::test_relay;
     use crate::testing::{LaneNode, nick};
     use crate::transport::probe::{PathKind, nudge_climbing_pairs};
+    use crate::util::tuning;
 
     use crate::testing;
     async fn multihop_handle() -> MultihopHandle {
         let secret = SecretKey::generate();
         let underlay: Endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(underlay_secret(&secret))
-            .relay_mode(iroh::RelayMode::Disabled)
+            .relay_mode(RelayMode::Disabled)
             .bind()
             .await
             .expect("bind an underlay");
@@ -3226,7 +3279,7 @@ mod route_wake_tests {
     async fn loopback_underlay(secret: &SecretKey) -> Endpoint {
         Endpoint::builder(presets::Minimal)
             .secret_key(underlay_secret(secret))
-            .relay_mode(iroh::RelayMode::Disabled)
+            .relay_mode(RelayMode::Disabled)
             .bind()
             .await
             .expect("bind an underlay")
@@ -3329,6 +3382,57 @@ mod route_wake_tests {
         );
     }
 
+    /// A neighbor dials the underlay at the address of the last vector. A vector that went out
+    /// before the underlay had its relay names none, and is sent again once it has one, with the
+    /// links unchanged and without waiting for the tick.
+    #[test]
+    fn a_vector_that_named_no_relay_goes_out_again_once_the_underlay_has_one() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let node = LaneNode::start().await;
+                let context = node.context();
+                let mut state = node.state();
+                state.overlay = Overlay::Meshed;
+                state
+                    .linked_endpoints
+                    .insert(SecretKey::generate().public());
+                let (relay, _server) = test_relay::spawn_plain().await.expect("a relay");
+                let secret = SecretKey::generate();
+                let underlay: Endpoint = Endpoint::builder(presets::Minimal)
+                    .secret_key(underlay_secret(&secret))
+                    .relay_mode(RelayMode::Custom(RelayMap::empty()))
+                    .bind()
+                    .await
+                    .expect("bind an underlay");
+                let me = MultihopHandle::new(&secret, underlay.clone(), HandleConfig::default())
+                    .expect("a handle");
+                state.multihop = Some(me.clone());
+                let mut changes = underlay_relay_changes(&state);
+                linkstate_now(&mut state, &context).await;
+                let before = state.idle.broadcasts;
+
+                let config = Arc::new(RelayConfig::from(relay.clone())); // The relay actor of iroh shares it.
+                underlay.insert_relay(relay, config).await;
+                time::timeout(Duration::from_secs(5), changes.next())
+                    .await
+                    .expect("the loop is told");
+                linkstate_now(&mut state, &context).await;
+                linkstate_due(&mut state, &context).await;
+                time::sleep(tuning::EARLY_VECTOR_GAP).await;
+                linkstate_due(&mut state, &context).await;
+
+                assert_eq!(before, 1, "the premise: a vector went out with no relay");
+                assert_eq!(state.idle.broadcasts, 2, "and again with it");
+
+                state.webrtc_admission.close();
+                me.close().await;
+                node.endpoint.close().await;
+            },
+        );
+    }
+
     /// A vector names the address of the underlay, and a neighbor dials that address. An
     /// underlay with no IP and no relay yet has none: a vector that names it points nowhere, so
     /// the tick says nothing until the underlay has one.
@@ -3345,7 +3449,7 @@ mod route_wake_tests {
                 let secret = SecretKey::generate();
                 let builder = Endpoint::builder(presets::Minimal)
                     .secret_key(underlay_secret(&secret))
-                    .relay_mode(iroh::RelayMode::custom([relay]));
+                    .relay_mode(RelayMode::custom([relay]));
                 let underlay: Endpoint = builder
                     .clear_ip_transports()
                     .bind()

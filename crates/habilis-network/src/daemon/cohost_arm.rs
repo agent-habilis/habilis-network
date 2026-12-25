@@ -45,7 +45,7 @@ use crate::util::tuning;
 ///
 /// An outstanding probe-before-claim goes the same way, and for the same
 /// reason: its throwaway endpoint is just as capable of reaching `Drop` open.
-/// So does the startup rung probe, which walks the relay ladder on endpoints
+/// So does the startup rung probe, which walks the relay list on endpoints
 /// of its own, and so do the rung probes that are still out: each closes a
 /// prober endpoint of its own, which a departure would drop open. The
 /// endpoints of the node close with them. All of these close
@@ -672,7 +672,7 @@ pub(super) async fn start_later_rung_probe_if_due(
     if probe.is_some() || !rival_recheck_applies(arm.policy, arm.params.bind_ports.is_empty()) {
         return;
     }
-    let ladder: Vec<RelayUrl> = lookup::relay_ladder(&arm.params.lookups.relay_lookup).collect();
+    let ladder: Vec<RelayUrl> = lookup::relay_list(&arm.params.lookups.relay_lookup).collect();
     let own = arm.params.bootstrap_relay.as_ref();
     if let Some(rung) = state.later_rungs.take_due(&ladder, own, Instant::now()) {
         *probe = beacon::spawn_later_rung_probe(arm.params, node, rung).await;
