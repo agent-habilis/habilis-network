@@ -172,7 +172,5 @@ pub(crate) async fn recover_from_starvation(state: &mut EventLoopState, context:
     state.note_outage();
     rebridge_known(state, context).await;
     super::merge_ctx::announce_arrival(state, context).await;
-    let now = Instant::now();
-    state.last_sent_at = now;
-    state.note_recovery(now);
+    state.note_recovery(Instant::now());
 }

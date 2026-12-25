@@ -89,26 +89,18 @@ impl FreshnessBounds {
         if self.is_far_ahead(timestamp) {
             return false;
         }
-        match kind {
+        if matches!(
+            kind,
             MessageKind::Presence {
                 subtype: PresenceSubtype::Left,
-            } => false,
-            MessageKind::App { .. }
-            | MessageKind::Presence {
-                subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
             }
-            | MessageKind::Ping
-            | MessageKind::Pong { .. } => timestamp > self.now - heartbeat::QUIET_TTL,
-            MessageKind::PeerInfo
-            | MessageKind::ProofRequest { .. }
-            | MessageKind::State
-            | MessageKind::Meta
-            | MessageKind::LinkState
-            | MessageKind::SliceRoot { .. }
-            | MessageKind::SlicePull { .. }
-            | MessageKind::SlicePageRequest { .. }
-            | MessageKind::SlicePage { .. }
-            | _ => timestamp > self.now - self.alive_timeout,
+        ) {
+            return false;
+        }
+        if kind.is_live_kind() {
+            timestamp > self.now - heartbeat::QUIET_TTL
+        } else {
+            timestamp > self.now - self.alive_timeout
         }
     }
 }
@@ -116,27 +108,7 @@ impl FreshnessBounds {
 /// Whether a frame is of a kind that a peer sends only while it runs: an app message, an
 /// `alive`, a `joined`, a ping or a pong. A `left` is not.
 pub(crate) fn is_live_kind(kind: &MessageKind) -> bool {
-    match kind {
-        MessageKind::App { .. }
-        | MessageKind::Presence {
-            subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
-        }
-        | MessageKind::Ping
-        | MessageKind::Pong { .. } => true,
-        MessageKind::Presence {
-            subtype: PresenceSubtype::Left,
-        }
-        | MessageKind::PeerInfo
-        | MessageKind::ProofRequest { .. }
-        | MessageKind::State
-        | MessageKind::Meta
-        | MessageKind::LinkState
-        | MessageKind::SliceRoot { .. }
-        | MessageKind::SlicePull { .. }
-        | MessageKind::SlicePageRequest { .. }
-        | MessageKind::SlicePage { .. }
-        | _ => false,
-    }
+    kind.is_live_kind()
 }
 
 /// Whether a frame stamped `timestamp` is stamped after the newest frame that we heard from the

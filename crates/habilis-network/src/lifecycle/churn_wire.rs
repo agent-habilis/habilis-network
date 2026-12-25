@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use iroh_gossip::net::Gossip;
 use iroh_gossip::proto;
+use tokio::time as tokio_time;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
@@ -165,7 +166,8 @@ fn wire_cost_of_one_minute_with_5_peers() {
             .await
             .expect("subscribe to a peerless topic");
         let (gossip_sender, _receiver) = topic.split();
-        let sender = MeshSender::new(gossip_sender);
+        let mut state = fresh_state();
+        let sender = MeshSender::new(gossip_sender).alive_clock(state.alive_clock.clone());
         let (mesh, identity, us, sink) = (
             MeshId::from("test"),
             Identity::generate(),
@@ -184,7 +186,6 @@ fn wire_cost_of_one_minute_with_5_peers() {
             external_msg_tx: None,
             sink: &sink,
         };
-        let mut state = fresh_state();
         let mut app = Inert;
 
         for name in [
@@ -211,17 +212,10 @@ fn wire_cost_of_one_minute_with_5_peers() {
         for _ in 0..5 {
             gossip::broadcast_msg(&sender, &data_frame(&mesh, &us, &identity, 512)).await;
         }
-        let mut since_send = 0u64;
+        tokio_time::pause();
         for _ in 0..60 {
-            since_send += 1;
-            state.last_sent_at = Instant::now()
-                .checked_sub(Duration::from_secs(since_send))
-                .expect("the monotonic clock has run past 60 s since boot");
-            let before = sender.broadcast_frames().len();
+            tokio_time::advance(Duration::from_secs(1)).await;
             heartbeat::tick_alive(&mut state, &sender, &mesh, &us).await;
-            if sender.broadcast_frames().len() > before {
-                since_send = 0;
-            }
         }
 
         let frames = sender.broadcast_frames();

@@ -46,13 +46,12 @@ impl NodeDriver for Writer {
         request: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         let Request::Merge(merge, done) = request;
         let params = StateMergeParams::new(context.into(), Channel::State, merge).surface(false);
         let sent = broadcast_state_merge(state, params).await;
         let written: Result<(), String> = sent.map(|_sent| ()).map_err(|error| error.to_string());
         let _ = done.send(written);
-        true
     }
 }
 

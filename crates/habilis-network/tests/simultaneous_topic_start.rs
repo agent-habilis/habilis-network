@@ -146,8 +146,7 @@ impl NodeDriver for Member {
         _resp: Self::Session,
         _state: &mut EventLoopState,
         _ctx: &HandlerCtx<'_>,
-    ) -> bool {
-        false
+    ) {
     }
 }
 

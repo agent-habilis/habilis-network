@@ -12,34 +12,41 @@ use crate::lifecycle::surfacing::{Silence, standing_of};
 use crate::protocol::{AuthorKey, MeshId, Message, Nickname, UnixSecs};
 use crate::util::clock::Instant;
 use iroh::EndpointId;
+use n0_future::time::Instant as TokioInstant;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::util::tuning::{ALIVE_INTERVAL, alive_timeout};
+use crate::util::tuning;
 
 /// How long a quiet peer stays in `quiet` and in the roster snapshot. A peer that has not come back
 /// after this long is gone: it would only take a slot of the bounded `quiet` set from a peer that
 /// can still return.
 pub(crate) const QUIET_TTL: Duration = Duration::from_hours(1);
 
-/// Emit an `Alive` keepalive if we haven't broadcast anything
-/// recently. Chatty daemons pay zero heartbeat cost.
+/// Emit an `Alive` keepalive when no own-signed undirected live broadcast happened within
+/// `ALIVE_INTERVAL`. Active broadcasters pay zero heartbeat cost; `MeshSender::broadcast` stamps
+/// `state.alive_clock` once the send succeeds.
 pub(crate) async fn tick_alive(
     state: &mut EventLoopState,
     sender: &MeshSender,
     mesh: &MeshId,
     author: &Nickname,
 ) {
-    if state.last_sent_at.elapsed() < ALIVE_INTERVAL {
+    if !state.alive_clock.is_due(TokioInstant::now()) {
         return;
     }
     let message = Message::new_alive(mesh, author).sign(&state.identity);
-    if let Ok(bytes) = message.serialize() {
-        let _ = sender.broadcast(bytes).await;
+    let Ok(bytes) = message.serialize() else {
+        return;
+    };
+    if sender.broadcast(bytes).await.is_ok() {
+        state.idle.broadcasts += 1;
+        tracing::trace!(
+            target: "habilis_network::lifecycle",
+            author = %author,
+            "alive keepalive broadcast"
+        );
     }
-    state.idle.broadcasts += 1;
-    state.last_sent_at = Instant::now();
-    tracing::trace!("alive keepalive broadcast");
 }
 
 /// A sweep that comes later than one alive timeout means that this node did not run: the process
@@ -55,7 +62,7 @@ pub(crate) async fn tick_alive(
 /// The roster keeps reporting the real last-heard time of a peer, which `heard`
 /// holds: the forgiveness moves the eviction mark only.
 pub(crate) fn forgive_stall(state: &mut EventLoopState, gap: Duration) {
-    if gap <= alive_timeout() {
+    if gap <= tuning::alive_timeout() {
         return;
     }
     let now = Instant::now();
@@ -73,7 +80,7 @@ pub(crate) fn forgive_stall(state: &mut EventLoopState, gap: Duration) {
 /// stretch (see [`confirm_suspend`]); until then, and for one alive timeout, it waits. A gap of one
 /// alive timeout or less is clock noise and is not noted (the ledger judges it).
 pub(crate) fn note_suspend(state: &mut EventLoopState, missed: Duration) {
-    let window = alive_timeout();
+    let window = tuning::alive_timeout();
     state
         .clock_evidence
         .suspends
@@ -92,11 +99,12 @@ pub(crate) fn note_suspend(state: &mut EventLoopState, missed: Duration) {
 /// real silence until the monotonic clock has run that hour (at most `QUIET_CAP` stay).
 pub(crate) fn confirm_suspend(state: &mut EventLoopState, stamp: UnixSecs) {
     let ahead: u64 = UnixSecs::now().as_secs().abs_diff(stamp.as_secs());
-    let agrees = ahead <= alive_timeout().as_secs();
-    let confirmed = state
-        .clock_evidence
-        .suspends
-        .confirm(Instant::now(), agrees, alive_timeout());
+    let agrees = ahead <= tuning::alive_timeout().as_secs();
+    let confirmed =
+        state
+            .clock_evidence
+            .suspends
+            .confirm(Instant::now(), agrees, tuning::alive_timeout());
     if let Some(missed) = confirmed {
         age_quiet_peers(state, missed);
     }
@@ -130,7 +138,7 @@ fn age_by_suspends_since(state: &mut EventLoopState, key: AuthorKey, heard: Inst
 /// leaving) — keeps the join-horizon view symmetric.
 pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
     let now = Instant::now();
-    let timeout = alive_timeout();
+    let timeout = tuning::alive_timeout();
     for key in state.heard.silent(now, timeout) {
         // The eviction mark may be a stall forgiveness. The roster and the event report when the
         // peer was really heard.

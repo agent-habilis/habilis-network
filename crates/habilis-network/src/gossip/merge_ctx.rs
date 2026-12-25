@@ -818,8 +818,8 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
 }
 
 /// Announce our arrival: `joined` presence followed by `PeerInfo`.
-/// Called once at the top of the event loop; the caller bumps
-/// `last_sent_at` afterwards.
+/// Called once on the first gossip link; `MeshSender::broadcast` records the `joined` broadcast on
+/// the keepalive clock.
 ///
 pub(super) async fn announce_arrival(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     let joined = state.own_joined(context.mesh, context.author);

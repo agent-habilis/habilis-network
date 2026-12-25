@@ -46,6 +46,7 @@ use crate::gossip::NameRefusal;
 use crate::gossip::digest_round::DigestRound;
 use crate::gossip::outstanding_pulls::OutstandingPulls;
 use crate::gossip::serve_budget::ServeBudget;
+use crate::lifecycle::AliveClock;
 use crate::lifecycle::heartbeat::QUIET_TTL;
 use crate::lifecycle::suspend_ledger::SuspendLedger;
 use crate::protocol::identity::{Identity, IdentityProof, verify_proof};
@@ -795,9 +796,9 @@ pub struct EventLoopState {
     /// `member_count` counts only the shown peers. A peer that came back from quiet with
     /// frames stamped before our join is held back, and shown as returned when a frame shows it.
     pub(crate) exposure: Exposure,
-    /// Last time we broadcast anything. Lets idle daemons suppress
-    /// their `Alive` keepalive when they're already chatty.
-    pub(crate) last_sent_at: Instant,
+    /// Deadline clock for `Alive` keepalives, updated solely by `MeshSender::broadcast` after an
+    /// own-signed undirected live broadcast succeeds.
+    pub(crate) alive_clock: AliveClock,
     /// Wall-clock unix seconds when this daemon started — its join
     /// instant. The node still receives & relays older messages
     /// (the backfill keeps the mesh's set uniform), but messages
@@ -1199,7 +1200,7 @@ impl EventLoopState {
             clock_evidence: ClockEvidence::default(),
             left_keys: Goodbyes::default(),
             exposure: Exposure::default(),
-            last_sent_at: now,
+            alive_clock: AliveClock::new(init.keys.session.author_key()),
             joined_at: UnixSecs::now(),
             standing: BTreeSet::from([Standing::GossipOpen]),
             overlay: Overlay::NeverMeshed,

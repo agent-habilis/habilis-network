@@ -511,8 +511,8 @@ impl NodeDriver for Probe {
         request: Outbound,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
-        self.inner.handle_session(request, state, context).await
+    ) {
+        self.inner.handle_session(request, state, context).await;
     }
 }
 

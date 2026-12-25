@@ -117,8 +117,8 @@ pub const SESSION_REQUEST_CAP: usize = 64;
 pub const RESIDENT_MEMORY_WARN_MB: u64 = 1024;
 
 /// How often an idle daemon broadcasts a `Presence::Alive` keepalive.
-/// Active talkers never emit one — any sent gossip message resets the
-/// timer, so chatty meshes pay zero heartbeat cost.
+/// Active broadcasters never emit one — any own-signed undirected live broadcast resets the
+/// keepalive deadline, so chatty meshes pay zero heartbeat cost.
 pub const ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long a link vector waits for the endpoint proof of its signer. The next vector of the

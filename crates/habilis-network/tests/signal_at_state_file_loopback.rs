@@ -81,8 +81,7 @@ impl NodeDriver for SignalAtStateFile {
         _request: Self::Session,
         _state: &mut EventLoopState,
         _context: &HandlerCtx<'_>,
-    ) -> bool {
-        true
+    ) {
     }
 
     fn init_state_file(&self, _state_file: Option<&StateFile>) {

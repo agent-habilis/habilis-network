@@ -63,7 +63,7 @@ impl NodeDriver for Member {
         request: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Request::Merge(merge, done) => {
                 let params =
@@ -72,15 +72,12 @@ impl NodeDriver for Member {
                 let written: Result<(), String> =
                     sent.map(|_sent| ()).map_err(|error| error.to_string());
                 let _ = done.send(written);
-                true
             }
             Request::View(response) => {
                 let _ = response.send(state.view(Channel::State));
-                false
             }
             Request::Key(response) => {
                 let _ = response.send(state.identity().author_key());
-                false
             }
         }
     }

@@ -7,6 +7,7 @@
 //! roster directly — that separation is the layer split documented in
 //! the Concept Glossary (AGENTS.md).
 
+mod alive_clock;
 #[cfg(test)]
 mod churn_red;
 #[cfg(all(test, feature = "host"))]
@@ -20,6 +21,7 @@ mod presence_event;
 mod run_step;
 mod surfacing;
 pub(crate) mod suspend_ledger;
+pub(crate) use alive_clock::AliveClock;
 pub(crate) use logs::{log_leaving, log_ready};
 pub(crate) use observed::{Observed, observe};
 pub(crate) use presence_event::{

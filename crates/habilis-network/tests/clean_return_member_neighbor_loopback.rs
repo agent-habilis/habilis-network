@@ -77,7 +77,7 @@ impl NodeDriver for Watcher {
         request: Self::Session,
         state: &mut EventLoopState,
         _context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         let roster = state.roster_snapshot();
         let topology = state.topology_snapshot();
         let rows: Vec<(String, bool)> = roster
@@ -96,7 +96,6 @@ impl NodeDriver for Watcher {
             roster: rows,
             neighbors,
         });
-        true
     }
 }
 

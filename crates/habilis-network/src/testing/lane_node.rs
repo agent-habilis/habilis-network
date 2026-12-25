@@ -7,6 +7,8 @@ use iroh::{EndpointId, SecretKey};
 #[cfg(feature = "host")]
 use crate::daemon::state::EventLoopState;
 #[cfg(feature = "host")]
+use crate::lifecycle::AliveClock;
+#[cfg(feature = "host")]
 use crate::protocol::identity::Identity;
 #[cfg(feature = "host")]
 use crate::protocol::{AuthorKey, Nickname};
@@ -49,6 +51,7 @@ pub(crate) struct LaneNode {
     pub(crate) mesh: protocol::MeshId,
     pub(crate) identity: Identity,
     pub(crate) our_pubkey: AuthorKey,
+    pub(crate) alive_clock: AliveClock,
     pub(crate) author: Nickname,
     pub(crate) sink: event::SilentSink,
     /// Whether the endpoint has UDP: [`Self::state`] says it as the endpoint has it.
@@ -91,14 +94,17 @@ impl LaneNode {
             .expect("subscribe to a peerless topic");
         let (gossip_sender, _receiver) = topic.split();
         let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let alive_clock = AliveClock::new(our_pubkey);
         Self {
             endpoint,
             handle,
             bob: super::endpoint_id(77),
             gossip,
-            sender: transport::MeshSender::new(gossip_sender),
+            sender: transport::MeshSender::new(gossip_sender).alive_clock(alive_clock.clone()),
             mesh: protocol::MeshId::from("test"),
-            our_pubkey: identity.author_key(),
+            our_pubkey,
+            alive_clock,
             identity,
             author: super::nick("alice"),
             sink: event::SilentSink,
@@ -129,6 +135,8 @@ impl LaneNode {
     /// A state that has this node's `WebRTC` handle and knows `bob` by a relay address.
     pub(crate) fn state(&self) -> EventLoopState {
         let mut state = super::fresh_state();
+        state.identity = self.identity.clone().into();
+        state.alive_clock = self.alive_clock.clone();
         state.webrtc = Some(self.handle.clone());
         state.local_udp_transport = self.udp;
         state.unicast_pool = transport::UnicastPool::new(self.endpoint.clone(), false);

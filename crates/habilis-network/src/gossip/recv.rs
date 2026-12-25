@@ -109,7 +109,6 @@ pub(crate) async fn handle_gossip_event(
             if state.standing.contains(&Standing::Announced) {
                 if state.neighbor_up_refloods_peerinfo(now) {
                     broadcast_peer_info(state, context).await;
-                    state.last_sent_at = now;
                 } else {
                     state.defer_peerinfo();
                     tracing::debug!(target: "habilis_network::gossip", endpoint_id = %node_id, "held back the PeerInfo re-flood (window)");
@@ -117,7 +116,6 @@ pub(crate) async fn handle_gossip_event(
             } else {
                 announce_arrival(state, context).await;
                 state.standing.insert(Standing::Announced);
-                state.last_sent_at = now;
                 tracing::info!(target: "habilis_network::gossip", "announced arrival on first gossip link");
             }
             // The co-hosted rendezvous is overlay plumbing, not a
@@ -1800,7 +1798,6 @@ async fn greet_new_peer(message: &Verified, state: &mut EventLoopState, context:
         if state.newcomer_may_flood(now) {
             tracing::debug!(target: "habilis_network::gossip", author = %message.author, "flooded our address on a new peer's first frame");
             broadcast_peer_info(state, context).await;
-            state.last_sent_at = Instant::now();
         } else {
             state.defer_peerinfo();
         }
@@ -2113,7 +2110,6 @@ async fn handle_peer_info(
         if let Ok(frame) = message.serialize() {
             let _ = context.sender.broadcast(frame).await;
         }
-        state.last_sent_at = Instant::now();
         tracing::debug!(target: "habilis_network::gossip",
             endpoint_id = %peer_id,
             linked = state.linked_endpoints.len(),

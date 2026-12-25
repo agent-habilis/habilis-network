@@ -187,6 +187,58 @@ impl MessageKind {
         self.app_tag().is_some_and(|value| value.as_str() == tag)
     }
 
+    /// Whether a frame of this kind is only sent while its author runs: an application message, an
+    /// `alive` or `joined` presence, a `ping`, or a `pong`. A `left` presence and durable or
+    /// plumbing kinds (`PeerInfo`, `State`, `Meta`, `LinkState`, `ProofRequest`, and slice
+    /// messages) return `false`.
+    ///
+    /// # Examples
+    ///
+    /// Presence `Alive` and `Ping` are live kinds, while `Left`, `PeerInfo`, and `State` are not.
+    ///
+    /// ```
+    /// use habilis_network_protocol::messages::{MessageKind, PresenceSubtype};
+    ///
+    /// assert!(MessageKind::Ping.is_live_kind());
+    /// assert!(
+    ///     MessageKind::Presence {
+    ///         subtype: PresenceSubtype::Alive
+    ///     }
+    ///     .is_live_kind()
+    /// );
+    /// assert!(
+    ///     !MessageKind::Presence {
+    ///         subtype: PresenceSubtype::Left
+    ///     }
+    ///     .is_live_kind()
+    /// );
+    /// assert!(!MessageKind::PeerInfo.is_live_kind());
+    /// assert!(!MessageKind::State.is_live_kind());
+    /// ```
+    #[must_use]
+    pub fn is_live_kind(&self) -> bool {
+        match self {
+            MessageKind::App { .. }
+            | MessageKind::Presence {
+                subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
+            }
+            | MessageKind::Ping
+            | MessageKind::Pong { .. } => true,
+            MessageKind::Presence {
+                subtype: PresenceSubtype::Left,
+            }
+            | MessageKind::PeerInfo
+            | MessageKind::ProofRequest { .. }
+            | MessageKind::State
+            | MessageKind::Meta
+            | MessageKind::LinkState
+            | MessageKind::SliceRoot { .. }
+            | MessageKind::SlicePull { .. }
+            | MessageKind::SlicePageRequest { .. }
+            | MessageKind::SlicePage { .. } => false,
+        }
+    }
+
     /// A broadcast [`App`](MessageKind::App) kind (no addressee, no correlation)
     /// with tag `tag`, for tests and fixtures.
     ///

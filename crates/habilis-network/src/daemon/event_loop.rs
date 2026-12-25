@@ -906,7 +906,9 @@ fn join_gossip(
     let (gossip_sender, receiver) = topic.split();
     let receiver = gossip::split::spawn_split(receiver);
 
-    let sender = MeshSender::new(gossip_sender).counting(state.idle.wire_out.clone());
+    let sender: MeshSender = MeshSender::new(gossip_sender)
+        .counting(state.idle.wire_out.clone())
+        .alive_clock(state.alive_clock.clone());
     (sender, receiver)
 }
 
@@ -928,11 +930,13 @@ fn announce_ready(
     });
 }
 
-/// The alive tick: note the gap, broadcast the keepalive presence, then pay a held-back `PeerInfo` flood.
+/// The alive tick: note the gap, broadcast the keepalive presence if due, pay a held-back
+/// `PeerInfo` flood, and re-arm the interval to the next keepalive deadline.
 async fn alive_arm(
     anchors: &mut TickAnchors,
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
+    alive: &mut time::Interval,
 ) {
     timers::note_tick_gap(
         "alive",
@@ -944,8 +948,8 @@ async fn alive_arm(
     // A neighbor that came up inside the window of a flood is owed our address.
     if state.take_deferred_peerinfo(Instant::now()) {
         gossip::broadcast_peer_info(state, context).await;
-        state.last_sent_at = Instant::now();
     }
+    alive.reset_at(state.alive_clock.next_deadline(TokioInstant::now()));
 }
 
 /// The backfill tick: note the gap, then send the backfill that a newcomer is still owed. Loss
@@ -1532,13 +1536,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             response,
             name: &self.mesh_name,
         };
-        if self
-            .app
+        self.app
             .handle_ipc(request, &mut self.state, &context)
-            .await
-        {
-            self.state.last_sent_at = Instant::now();
-        }
+            .await;
     }
 
     async fn http(&mut self, request: Driver::Http) {
@@ -1573,7 +1573,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         if self.state.note_own_address(&address) {
             let context = self.parts.handler_ctx(&self.sender);
             gossip::broadcast_peer_info(&mut self.state, &context).await;
-            self.state.last_sent_at = Instant::now();
         }
     }
 
@@ -1726,7 +1725,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn alive(&mut self) {
         self.state.idle.alive += 1;
         let context = self.parts.handler_ctx(&self.sender);
-        alive_arm(&mut self.anchors, &mut self.state, &context).await;
+        alive_arm(
+            &mut self.anchors,
+            &mut self.state,
+            &context,
+            &mut self.intervals.alive,
+        )
+        .await;
         // Retry WebRTC negotiation for any peer we still have no
         // session with. Without this a pair gets exactly one attempt
         // ever: negotiation fires on `PeerInfo`, and once the pair is
@@ -1764,7 +1769,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // A `PeerInfo` that a member missed is repaired by no frame, only by the flood of its sender: send it again by period.
         if self.state.peerinfo_refresh_due(Instant::now()) {
             gossip::broadcast_peer_info(&mut self.state, &context).await;
-            self.state.last_sent_at = Instant::now();
         }
         probe::prove_routed_pairs(&mut self.state, &context);
         chunk_fetch::on_sweep(&mut self.state, &context, Instant::now()).await;
@@ -2138,13 +2142,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn session_request(&mut self, request: Driver::Session) {
         self.state.idle.ext.session += 1;
         let context = self.parts.handler_ctx(&self.sender);
-        if self
-            .app
+        self.app
             .handle_session(request, &mut self.state, &context)
-            .await
-        {
-            self.state.last_sent_at = Instant::now();
-        }
+            .await;
     }
 
     /// A quit from the app (MCP): never hard-exit.
@@ -3915,6 +3915,524 @@ mod rung_arm_tests {
             assert!(
                 rungs.contains(&first),
                 "the loop skipped the first of 2 decisions that were in the channel (or a `Moved` decision no longer merges into the book): {rungs:?}"
+            );
+        });
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod alive_clock_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use iroh::endpoint::presets;
+    use iroh::{Endpoint, EndpointAddr, SecretKey};
+    use iroh_gossip::api::{Event, Message as GossipMessage};
+    use iroh_gossip::net::Gossip;
+    use iroh_gossip::proto;
+    use n0_future::time::{self, Instant as TokioInstant};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time as tokio_time;
+
+    use super::{TickAnchors, alive_arm, build_maintenance_intervals};
+    use crate::daemon::app::NodeDriver;
+    use crate::daemon::handler_ctx::HandlerCtx;
+    use crate::daemon::state::EventLoopState;
+    use crate::gossip;
+    use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+    use crate::gossip::event::SilentSink;
+    use crate::membership::{MembershipApp, Messaging, Request};
+    use crate::protocol::identity::Identity;
+    use crate::protocol::messages::{Authored, MessageBody, MessageKind, PresenceSubtype, Signer};
+    use crate::protocol::{
+        AppFrameParams, AppTag, AuthorKey, MeshId, Message, Nickname, peer_addr_error,
+    };
+    use crate::testing::{endpoint_id, fresh_state, nick};
+    use crate::transport::{MeshSender, proven_endpoints};
+    use crate::util::clock::Instant;
+    use crate::util::tuning::ALIVE_INTERVAL;
+
+    struct InertApp;
+
+    #[async_trait::async_trait]
+    impl NodeApp for InertApp {
+        fn classify(&self, _message: &Authored) -> AppClass {
+            AppClass::NONE
+        }
+
+        async fn on_app_frame(
+            &mut self,
+            _frame: InboundApp<'_>,
+            _state: &mut EventLoopState,
+            _context: &HandlerCtx<'_>,
+        ) -> bool {
+            false
+        }
+    }
+
+    struct AliveRig {
+        endpoint: Endpoint,
+        _gossip: Gossip,
+        sender: MeshSender,
+        mesh: MeshId,
+        author: Nickname,
+        sink: SilentSink,
+        // shared with the test rig so HandlerCtx borrows the identity while state is mutably borrowed
+        identity: Arc<Identity>,
+        our_pubkey: AuthorKey,
+    }
+
+    impl AliveRig {
+        async fn spawn() -> (Self, EventLoopState) {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .bind()
+                .await
+                .expect("bind a local endpoint");
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let topic = gossip
+                .subscribe(proto::TopicId::from_bytes([11u8; 32]), vec![])
+                .await
+                .expect("subscribe to a peerless topic");
+            let (gossip_sender, _receiver) = topic.split();
+            let state = fresh_state();
+            let our_pubkey = state.identity.author_key();
+            let identity = Arc::clone(&state.identity);
+            let sender = MeshSender::new(gossip_sender).alive_clock(state.alive_clock.clone());
+            let rig = Self {
+                endpoint,
+                _gossip: gossip,
+                sender,
+                mesh: MeshId::from("test"),
+                author: nick("alice"),
+                sink: SilentSink,
+                identity,
+                our_pubkey,
+            };
+            (rig, state)
+        }
+
+        fn context(&self) -> HandlerCtx<'_> {
+            HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: self.identity.as_ref(),
+                our_pubkey: self.our_pubkey,
+                max_connections: 16,
+                rendezvous_id: endpoint_id(9),
+                external_msg_tx: None,
+                sink: &self.sink,
+            }
+        }
+    }
+
+    fn count_own_alive(sender: &MeshSender, own_key: AuthorKey) -> usize {
+        let frames = sender.broadcast_frames();
+        let parsed = frames.iter().filter_map(|raw| Message::parse(raw).ok());
+        parsed
+            .filter(|message| {
+                message.signer.as_ref().map(Signer::key) == Some(own_key)
+                    && matches!(
+                        message.kind,
+                        MessageKind::Presence {
+                            subtype: PresenceSubtype::Alive
+                        }
+                    )
+            })
+            .count()
+    }
+
+    fn count_peer_info(sender: &MeshSender, only_own: Option<AuthorKey>) -> usize {
+        let frames = sender.broadcast_frames();
+        let parsed = frames.iter().filter_map(|raw| Message::parse(raw).ok());
+        parsed
+            .filter(|message| {
+                matches!(message.kind, MessageKind::PeerInfo)
+                    && match only_own {
+                        Some(own) => message.signer.as_ref().map(Signer::key) == Some(own),
+                        None => true,
+                    }
+            })
+            .count()
+    }
+
+    /// Generate a peer secret key whose endpoint id sorts strictly after `own`, so the
+    /// simultaneous-open tie-break picks `DialPlan::Dial` on first sighting.
+    fn dialable_endpoint_key(own: iroh::EndpointId, mut seed: u8) -> SecretKey {
+        loop {
+            let key = SecretKey::from_bytes(&[seed; 32]);
+            if key.public() > own && key.public() != endpoint_id(9) {
+                return key;
+            }
+            seed = seed.wrapping_add(1);
+        }
+    }
+
+    fn foreign_peer_info_event(mesh: &MeshId, own: iroh::EndpointId, index: u8) -> Event {
+        let signer = Identity::generate();
+        let peer_key = dialable_endpoint_key(own, index.wrapping_mul(17).wrapping_add(31));
+        let address = EndpointAddr::new(peer_key.public());
+        let mut json = peer_addr_error::endpoint_addr_to_json(&address);
+        let seal = x25519_dalek::PublicKey::from([9u8; 32]);
+        let seal_text: String = bs58::encode(seal.as_bytes()).into_string();
+        json["seal"] = serde_json::Value::String(seal_text);
+        json["number"] = serde_json::Value::from(1);
+        let proof = proven_endpoints::sign(&peer_key, mesh, &signer.author_key());
+        json["proof"] = serde_json::Value::String(proof);
+        let body = MessageBody::try_new(&json.to_string()).expect("valid peerinfo body");
+        let name = nick(&format!("peer-{index}"));
+        let verified = Message::new_peer_info(mesh, &name, body).sign(&signer);
+        let frame = verified.serialize().expect("serialize peerinfo");
+        Event::Received(GossipMessage {
+            content: frame.into_bytes(),
+            scope: proto::DeliveryScope::Neighbors,
+            delivered_from: endpoint_id(9),
+        })
+    }
+
+    /// A node below the graft cap that receives and forwards a foreign `PeerInfo` every 20 s
+    /// still sends its own `Alive` broadcast every 30 s.
+    #[test]
+    fn foreign_peerinfo_below_graft_cap_keeps_alive_cadence() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let mut app = InertApp;
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(125);
+            let mut next_foreign = started + Duration::from_secs(20);
+            let mut foreign_index = 1_u8;
+            let mut alive_times: Vec<Duration> = Vec::new();
+            let mut last_alive_count = 0_usize;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = time::sleep_until(next_foreign), if next_foreign <= end => {
+                        let event = foreign_peer_info_event(&rig.mesh, rig.endpoint.id(), foreign_index);
+                        foreign_index = foreign_index.wrapping_add(1);
+                        let context = rig.context();
+                        gossip::handle_gossip_event(Some(Ok(event)), &mut state, &mut app, &context).await;
+                        next_foreign += Duration::from_secs(20);
+                    }
+                    _ = alive.tick() => {
+                        if TokioInstant::now() > end {
+                            break;
+                        }
+                        let context = rig.context();
+                        alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                        let count = count_own_alive(&rig.sender, rig.our_pubkey);
+                        if count > last_alive_count {
+                            last_alive_count = count;
+                            alive_times.push(TokioInstant::now().duration_since(started));
+                        }
+                    }
+                }
+            }
+
+            let total_peer_info = count_peer_info(&rig.sender, None);
+            let own_peer_info = count_peer_info(&rig.sender, Some(rig.our_pubkey));
+            let foreign_forwards: usize = total_peer_info.saturating_sub(own_peer_info);
+            rig.endpoint.close().await;
+
+            assert!(
+                foreign_forwards >= 5,
+                "expected at least 5 foreign PeerInfo re-broadcasts, got {foreign_forwards}"
+            );
+            assert!(
+                alive_times.len() >= 4,
+                "a node with no live broadcast of its own sends its alive frames: times={alive_times:?}"
+            );
+            let mut previous = Duration::ZERO;
+            for at in &alive_times {
+                let gap = at.saturating_sub(previous);
+                assert!(
+                    gap <= ALIVE_INTERVAL + Duration::from_secs(1),
+                    "Alive gap exceeded {ALIVE_INTERVAL:?}: gap={gap:?} times={alive_times:?}"
+                );
+                previous = *at;
+            }
+        });
+    }
+
+    /// A node sending only directed messages through `MembershipApp::handle_session` every 15 s
+    /// still broadcasts its own `Alive` frames each 30 s.
+    #[test]
+    fn directed_messages_alone_keep_alive_cadence() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            let bob_identity = Identity::generate();
+            let bob_key = bob_identity.author_key();
+            let bob_endpoint = Endpoint::builder(presets::Minimal)
+                .bind()
+                .await
+                .expect("bind bob endpoint");
+            state.peers.insert(bob_key);
+            state.names.insert(bob_key, nick("bob"));
+            state.place_endpoint(bob_key, &nick("bob"), bob_endpoint.addr());
+            state.note_seal_key(bob_key, bob_identity.seal_public(), Instant::now());
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(8);
+            let mut app = MembershipApp::new(inbound_tx);
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(125);
+            let mut next_directed = started + Duration::from_secs(15);
+            let mut alive_times: Vec<Duration> = Vec::new();
+            let mut last_alive_count = 0_usize;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = time::sleep_until(next_directed), if next_directed <= end => {
+                        let (reply, _answer) = oneshot::channel();
+                        let body = MessageBody::try_new("hello bob").expect("valid body");
+                        let context = rig.context();
+                        app.handle_session(
+                            Request::Messaging(Messaging::SendToKey {
+                                to: bob_key,
+                                body,
+                                reply,
+                            }),
+                            &mut state,
+                            &context,
+                        )
+                        .await;
+                        next_directed += Duration::from_secs(15);
+                    }
+                    _ = alive.tick() => {
+                        if TokioInstant::now() > end {
+                            break;
+                        }
+                        let context = rig.context();
+                        alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                        let count = count_own_alive(&rig.sender, rig.our_pubkey);
+                        if count > last_alive_count {
+                            last_alive_count = count;
+                            alive_times.push(TokioInstant::now().duration_since(started));
+                        }
+                    }
+                }
+            }
+
+            bob_endpoint.close().await;
+            rig.endpoint.close().await;
+
+            assert!(
+                alive_times.len() >= 4,
+                "a node with no undirected live broadcast of its own sends its alive frames: times={alive_times:?}"
+            );
+            let mut previous = Duration::ZERO;
+            for at in &alive_times {
+                let gap = at.saturating_sub(previous);
+                assert!(
+                    gap <= ALIVE_INTERVAL + Duration::from_secs(1),
+                    "Alive gap exceeded {ALIVE_INTERVAL:?}: gap={gap:?} times={alive_times:?}"
+                );
+                previous = *at;
+            }
+        });
+    }
+
+    /// Driving the alive loop arm with no other broadcasts sends `Alive` each 30 s,
+    /// including after an off-boundary arrival broadcast.
+    #[test]
+    fn idle_alive_arm_period_is_thirty_seconds() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(125);
+
+            // Simulate the arrival `Joined` broadcast 1 s after startup, then total silence.
+            let joined_at = started + Duration::from_secs(1);
+            time::sleep_until(joined_at).await;
+            let joined_verified =
+                Message::new_joined(&rig.mesh, &rig.author).sign(rig.identity.as_ref());
+            let joined = joined_verified.serialize().expect("serialize joined");
+            rig.sender
+                .broadcast(joined)
+                .await
+                .expect("broadcast joined");
+
+            let mut alive_times: Vec<Duration> = Vec::new();
+            let mut last_alive_count = 0_usize;
+            loop {
+                alive.tick().await;
+                if TokioInstant::now() > end {
+                    break;
+                }
+                let context = rig.context();
+                alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                let count = count_own_alive(&rig.sender, rig.our_pubkey);
+                if count > last_alive_count {
+                    last_alive_count = count;
+                    alive_times.push(TokioInstant::now().duration_since(started));
+                }
+            }
+
+            rig.endpoint.close().await;
+
+            assert_eq!(
+                alive_times.len(),
+                4,
+                "expected 4 Alive broadcasts in 125 s after t=1 s Joined, got {alive_times:?}"
+            );
+            let mut previous = Duration::from_secs(1);
+            for at in &alive_times {
+                let gap = at.saturating_sub(previous);
+                assert!(
+                    gap <= ALIVE_INTERVAL + Duration::from_secs(1),
+                    "alive cadence exceeded {ALIVE_INTERVAL:?}: gap={gap:?} times={alive_times:?}"
+                );
+                previous = *at;
+            }
+        });
+    }
+
+    /// A chatty node broadcasting an own live message every 5 s still runs the alive arm
+    /// within `ALIVE_INTERVAL` to pay a held-back `PeerInfo` flood, while emitting zero `Alive`.
+    #[test]
+    fn chatty_node_still_pays_deferred_peerinfo_within_alive_interval() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            state.defer_peerinfo();
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(35);
+            let mut next_chat = started + Duration::from_secs(5);
+            let mut paid_at: Option<Duration> = None;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = time::sleep_until(next_chat), if next_chat <= end => {
+                        let tag = AppTag::try_new("chat").expect("valid tag");
+                        let body = MessageBody::try_new("hi").expect("valid body");
+                        let params = AppFrameParams::new(tag, None, None, body);
+                        let verified = Message::new_app(&rig.mesh, &rig.author, params)
+                            .sign(rig.identity.as_ref());
+                        let message = verified.serialize().expect("serialize chat");
+                        rig.sender.broadcast(message).await.expect("broadcast chat");
+                        next_chat += Duration::from_secs(5);
+                    }
+                    _ = alive.tick() => {
+                        if TokioInstant::now() > end {
+                            break;
+                        }
+                        let context = rig.context();
+                        alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                        if paid_at.is_none() && count_peer_info(&rig.sender, Some(rig.our_pubkey)) > 0 {
+                            paid_at = Some(TokioInstant::now().duration_since(started));
+                        }
+                    }
+                }
+            }
+
+            let own_alive = count_own_alive(&rig.sender, rig.our_pubkey);
+            let own_peerinfo = count_peer_info(&rig.sender, Some(rig.our_pubkey));
+            rig.endpoint.close().await;
+
+            assert_eq!(
+                own_peerinfo, 1,
+                "a chatty node pays its deferred PeerInfo flood within ALIVE_INTERVAL: count={own_peerinfo} paid_at={paid_at:?}"
+            );
+            assert!(
+                paid_at.is_some_and(|at| at <= ALIVE_INTERVAL),
+                "deferred PeerInfo flood was paid late: paid_at={paid_at:?}"
+            );
+            assert_eq!(
+                own_alive, 0,
+                "chatty node should emit zero Alive broadcasts, got {own_alive}"
+            );
+        });
+    }
+
+    /// Under irregular live broadcasts, `alive_arm` fires at most twice in any half-open
+    /// `ALIVE_INTERVAL` window `[t, t + ALIVE_INTERVAL)` (including the tight case of firing at
+    /// `T` and `T + 1 s`).
+    #[test]
+    fn alive_arm_fires_at_most_twice_in_any_alive_interval() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(300);
+
+            // Irregular broadcast timestamps chosen to land just after startup, right after arm
+            // fires, and in rapid pairs to stress re-arming.
+            let send_offsets_ms: [u64; 14] = [
+                1_000, 30_500, 31_500, 60_600, 61_200, 90_700, 91_000, 120_800, 121_500, 151_000,
+                181_100, 211_200, 241_300, 271_400,
+            ];
+            let mut send_index = 0_usize;
+            let mut fire_times: Vec<Duration> = Vec::new();
+
+            loop {
+                let next_send = send_offsets_ms
+                    .get(send_index)
+                    .map(|millis| started + Duration::from_millis(*millis));
+                tokio::select! {
+                    biased;
+                    () = async {
+                        if let Some(deadline) = next_send {
+                            time::sleep_until(deadline).await;
+                        }
+                    }, if next_send.is_some() => {
+                        let tag = AppTag::try_new("chat").expect("valid tag");
+                        let body = MessageBody::try_new("burst").expect("valid body");
+                        let params = AppFrameParams::new(tag, None, None, body);
+                        let verified = Message::new_app(&rig.mesh, &rig.author, params)
+                            .sign(rig.identity.as_ref());
+                        let message = verified.serialize().expect("serialize burst");
+                        rig.sender.broadcast(message).await.expect("broadcast burst");
+                        send_index += 1;
+                    }
+                    _ = alive.tick() => {
+                        let now = TokioInstant::now();
+                        if now > end {
+                            break;
+                        }
+                        fire_times.push(now.duration_since(started));
+                        let context = rig.context();
+                        alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                    }
+                }
+            }
+
+            rig.endpoint.close().await;
+
+            let mut max_in_window = 0_usize;
+            for index in 0..fire_times.len() {
+                let start_at = fire_times[index];
+                let window_end = start_at + ALIVE_INTERVAL;
+                let count = fire_times[index..]
+                    .iter()
+                    .take_while(|&&at| at < window_end)
+                    .count();
+                if count > max_in_window {
+                    max_in_window = count;
+                }
+            }
+
+            assert!(
+                max_in_window <= 2,
+                "alive_arm fired more than twice in one {ALIVE_INTERVAL:?} window: max={max_in_window} times={fire_times:?}"
+            );
+            assert_eq!(
+                max_in_window, 2,
+                "test schedule must exercise the tight 2-fire bound: max={max_in_window} times={fire_times:?}"
             );
         });
     }

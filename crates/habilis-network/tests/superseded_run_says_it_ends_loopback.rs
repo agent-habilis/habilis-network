@@ -90,7 +90,7 @@ impl NodeDriver for TestApp {
         request: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         let reply = match request {
             Request::Broadcast(reply) => reply,
             Request::Ping(caller) => {
@@ -99,7 +99,7 @@ impl NodeDriver for TestApp {
                     .await
                     .expect("the run is a member");
                 self.waited = Some((rows, caller));
-                return true;
+                return;
             }
         };
         let params = AppFrameParams::new(
@@ -113,7 +113,6 @@ impl NodeDriver for TestApp {
         let sent = context.sender.broadcast(bytes).await;
         // The test stopped listening: it has what it waited for.
         let _ = reply.send(sent.map_err(|error| error.to_string()));
-        true
     }
 
     fn drain_surfaced(&mut self) {
