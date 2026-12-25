@@ -4262,7 +4262,7 @@ mod tests {
     // data channel's handshake crosses the relay too. `validate` accepts
     // `udp,webrtc` with no relay lookup, because a native node can signal
     // over UDP.
-    use crate::daemon::node;
+    use crate::daemon::{cohost_arm, node};
     use crate::lookup::test_relay;
     use crate::protocol::Nickname;
     use crate::protocol::meshes::Lookup;
@@ -5164,7 +5164,7 @@ mod tests {
                     probe.stop_and_wait().await;
                 }
                 let closes = mem::take(&mut config.rendezvous.prober_closes);
-                crate::daemon::cohost_arm::wait_for_prober_closes(closes).await;
+                cohost_arm::wait_for_prober_closes(closes).await;
                 config
                     .endpoints
                     .router
