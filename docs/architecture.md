@@ -1148,6 +1148,7 @@ Measured with the `habilis-network-stream` binary on one machine (2026-09-27), 1
 Capacity ceilings:
 
 - `max_connections` (default 16) is the one cap on the direct connections of a node: gossip neighbors, WebRTC sessions and unicast connections together.
+  A node also holds inbound connections above the cap and sessions that wait for their first gossip link, up to twice the cap in all. They close after 1 minute with no use.
   It is also the size of the HyParView active view, raised from the iroh-gossip default of 5.
   A mesh of 17 members or fewer forms a full mesh with zero membership churn.
 - Each live link costs about 0.5 MB of resident memory, and broadcast amplification grows with the square of the mesh size.
