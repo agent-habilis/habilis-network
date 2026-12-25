@@ -46,6 +46,7 @@ pub(crate) mod claim;
 mod contest;
 mod held;
 mod holder_contest;
+mod later_rungs;
 mod lookups;
 mod rendezvous;
 mod rendezvous_bind;
@@ -63,6 +64,7 @@ pub(crate) use holder_contest::{
     ContestAction, HolderContest, Miss, Newest, how_to_be_newest, log_claim_missed,
     log_claim_on_free, log_holder_probe,
 };
+pub(crate) use later_rungs::LaterRungs;
 pub(crate) use lookups::beacon_lookups;
 pub(crate) use rendezvous::{Rendezvous, RendezvousLane};
 pub(crate) use rendezvous_bind::{
@@ -72,7 +74,7 @@ pub(crate) use rendezvous_bind::{
 pub(crate) use rendezvous_params::RendezvousParams;
 pub(crate) use rival_probe::{
     HolderProber, ProbePurpose, RivalProbe, holder_is_there, probe_outcome,
-    spawn_holder_probe_with, spawn_rival_probe,
+    spawn_holder_probe_with, spawn_later_rung_probe, spawn_rival_probe,
 };
 #[cfg(test)]
 pub(crate) use rival_probe::{

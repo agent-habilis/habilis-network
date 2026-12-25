@@ -95,6 +95,36 @@ pub(crate) fn direct_plan(facts: PeerFacts) -> DirectPlan {
     DirectPlan::Probe
 }
 
+/// What the state holds of `peer`, for [`direct_plan`].
+fn peer_facts(
+    state: &EventLoopState,
+    peer: EndpointId,
+    peer_addr: &iroh::EndpointAddr,
+) -> PeerFacts {
+    let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
+        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
+    let session = match &state.webrtc {
+        None => LaneSession::NoHandle,
+        Some(handle) if handle.has_session(&peer) => LaneSession::Attached,
+        Some(_) => LaneSession::Absent,
+    };
+    PeerFacts {
+        known: state.direct.get(&peer).copied(),
+        relay_allowed: state.relay_transport.relay_allowed(),
+        needs_webrtc,
+        session,
+    }
+}
+
+/// Whether [`ensure_direct`] would start a probe of `peer` now.
+pub(crate) fn would_probe(
+    state: &EventLoopState,
+    peer: EndpointId,
+    peer_addr: &iroh::EndpointAddr,
+) -> bool {
+    direct_plan(peer_facts(state, peer, peer_addr)) == DirectPlan::Probe
+}
+
 /// Whether `peer` may be grafted right now. `false` means a probe is in
 /// flight or a `WebRTC` session is still being negotiated; the loop grafts on
 /// the [`DirectOutcome`] that follows, or the alive tick retries.
@@ -104,22 +134,7 @@ pub(crate) fn ensure_direct(
     peer: EndpointId,
     peer_addr: &iroh::EndpointAddr,
 ) -> bool {
-    let relay_allowed = state.relay_transport.relay_allowed();
-    let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
-        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
-    let session = match &state.webrtc {
-        None => LaneSession::NoHandle,
-        Some(handle) if handle.has_session(&peer) => LaneSession::Attached,
-        Some(_) => LaneSession::Absent,
-    };
-    let known = state.direct.get(&peer).copied();
-    let facts = PeerFacts {
-        known,
-        relay_allowed,
-        needs_webrtc,
-        session,
-    };
-    match direct_plan(facts) {
+    match direct_plan(peer_facts(state, peer, peer_addr)) {
         DirectPlan::GraftOnRelay => return true,
         DirectPlan::GraftProven => {
             state.direct.insert(peer, DirectState::Direct);
@@ -212,6 +227,8 @@ pub(crate) async fn on_outcome(
     }
     if let PathNews::ProbeEnded { direct: false, .. } = news {
         state.direct.insert(peer, DirectState::RelayOnly);
+        // No path to wait for: a `Join` of this peer waits no longer.
+        state.later_rungs.join_wanted.remove(&peer);
         tracing::info!(target: transport::LOG_TARGET, %peer, "no direct path within the probe deadline; peer stays relay-only");
         return;
     }
@@ -272,9 +289,11 @@ pub(crate) async fn graft_proven(
     // The rendezvous is asked for at the cap too: a member at its cap may return to it and hold it,
     // and the link takes no unit (see `Ceiling::set_rendezvous`). Without it, once every member
     // let go of the rendezvous, nobody could return and a late joiner saw an empty mesh.
-    if !state.linked_endpoints.contains(&peer)
-        && (peer == context.rendezvous_id || state.linked_endpoints.len() < context.max_connections)
-    {
+    // A `Join` that waited for its path goes out at the cap too: a member with a full view accepts
+    // a `Join`, and without it the two groups stay apart.
+    let room = state.linked_endpoints.len() < context.max_connections
+        || state.later_rungs.join_wanted.contains(&peer);
+    if !state.linked_endpoints.contains(&peer) && (peer == context.rendezvous_id || room) {
         state.note_relink(peer, Instant::now());
         if let Err(error) = request_graft(state, context, peer, true).await {
             tracing::warn!(target: transport::LOG_TARGET, %peer, %error, "graft request failed");

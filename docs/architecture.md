@@ -400,12 +400,42 @@ Three answers of `Reached` or `Unknown` in a row also make it claim again.
 Two answers of `Ours` in a row end a contest.
 The model in `beacon/holder_contest.rs` ends a contest of k holders within k + 2 asks, on each rule that a relay can use to pick the claim that it serves.
 A flag from a proven holder with a lower id brings the next ask to now.
+
+**A holder also looks at the later relays of the relay list.**
+A relay that is full keeps its clients and refuses new ones.
+Its clients stay on it, and the beacon too.
+A joiner that it refuses takes the next relay of the list that accepts it, finds nobody there, and claims the rendezvous on that relay.
+The joiner cannot reach the first relay, so only the holder on that relay can find the joiner.
+At most once a minute, a holder asks one later relay which member serves the id there (`beacon/later_rungs.rs`).
+The relay after the one of its beacon gets every other ask, and the relays after that one take turns on the asks between.
+With only one relay after its own, every ask goes to that one.
+A holder on the last relay of the list asks nobody.
+A holder never asks an earlier relay, because a beacon on a later relay returns to an earlier one by itself (section 5.3).
+When the answer is a member outside the mesh, the holder links to it, and the two groups are one mesh.
+The answer names that member and no address.
+Its beacon is on the relay that was asked, and the member itself homes on its fastest relay, which can be another one, so the holder dials it with every relay of the list, which the members of a mesh share: iroh sends the first packets of a connection to each of them.
+The link is a `Join`, which a member with a full view accepts too.
+On a mesh whose relay carries no payload, the link waits for a direct path.
+The holder probes the member over UDP first, and when that finds no direct path, the member can be a browser, so the next answer about it offers a `WebRTC` session.
+An offer that fails is followed by a probe again at the answer after it, so probes and offers take turns.
+With no `WebRTC` on the holder, every answer probes.
+The first ask comes at least 60 s after the holder claimed: the wait starts at its first reclaim tick, and a probe that still runs delays the ask.
+A first probe that misses waits for the next ask of the same relay.
+That ask comes at least 2 minutes later for the relay after its own, at least 1 minute later when it is the only later relay, and later still for the others when there are 3 or more later relays.
+The probe has 3 s to connect, and it can fail on a path that works: in the tests, the sends of a member that a full relay refuses were held while it dialled that relay, and the dial over the second relay took 13 s.
+So on such a mesh no time is promised for the link.
+A node at its connection ceiling starts no probe there.
+A probe that started before can still end well, and then the `Join` that waits for it goes out, also at a full view.
+The ask, and every `Join` that waits for it, end where the holder lets go of its beacon.
+The relays of the list also stay in its address book for that holder.
+This is no contest: both holders stay, because the next joiner that the full relay refuses needs the one on the later relay.
+When the full relay has room again, the beacon on the later relay returns to it, and the contest leaves one holder.
 A sign of a second group brings the next ask to now too.
 Two things are a sign: a member that links to the beacon and that the holder does not know, and a LAN member that the holder is not linked to.
 Flags and signs share one limit: the ask moves once per heal interval, so a burst of arrivals does not ask again and again.
 A flag never makes a holder yield by itself: the answer of the ask decides.
-A holder on another rung than the rival reads `Ours` and stays.
-The ladder rule above then brings the higher rung down, and the two holders meet on one rung.
+A holder on another relay than the rival reads `Ours` and stays.
+The return of a beacon (section 5.3) then brings the later one back, and the two holders meet on one relay.
 A loopback mesh has no ask armed, so a sign changes nothing for it. The creator of a public mesh asks like every other holder: it is the oldest holder, so it is the one that can read a joiner that claimed after it. A creator that yielded probes before its next claim, as any claimant does.
 The ask costs one throwaway endpoint for each heal interval (240 an hour), and it never rebinds the beacon.
 The old rule shed and rebound the beacon on a timer, and a rebind is the suspected road into a `recvmsg` spin.

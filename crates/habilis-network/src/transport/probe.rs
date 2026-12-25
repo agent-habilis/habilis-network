@@ -29,7 +29,11 @@ mod step;
 mod watchers;
 pub(crate) use direct_outcome::{DirectOutcome, PathNews};
 pub(crate) use graft_request::graft_request;
-pub(crate) use grafts::{ensure_direct, on_outcome, request_graft, retry_direct};
+#[cfg(test)]
+pub(crate) use graft_request::{GraftRequest, GraftTarget};
+#[cfg(test)]
+pub(crate) use grafts::graft_proven;
+pub(crate) use grafts::{ensure_direct, on_outcome, request_graft, retry_direct, would_probe};
 pub(crate) use kinds::{any_not_ip, best_kind, pair_kind, selected_kind};
 #[cfg(test)]
 pub(crate) use lanes::is_lane_offer;
