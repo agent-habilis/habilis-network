@@ -1,6 +1,7 @@
 //! The outcome of a direct probe of one peer.
 
 use iroh::EndpointId;
+use tokio::sync::mpsc;
 
 use crate::daemon::state::{DirectState, EventLoopState, ProbeId};
 use crate::util::clock::Instant;
@@ -45,9 +46,58 @@ impl DirectOutcome {
     }
 }
 
+/// The result of a probe on its way to the loop. It goes out when it is dropped, so the end of the task sends it, in
+/// whatever way the task ends, and no mark outlives its probe.
+#[derive(Debug)]
+#[must_use = "the result of the probe goes out when the report is dropped"]
+pub(crate) struct ProbeReport {
+    peer: EndpointId,
+    probe: ProbeId,
+    direct: bool,
+    news: mpsc::UnboundedSender<DirectOutcome>,
+}
+
+impl ProbeReport {
+    /// The report of `probe`, which starts now. It says that there is no direct path until [`Self::end`] says more.
+    pub(crate) fn new(
+        peer: EndpointId,
+        probe: ProbeId,
+        news: mpsc::UnboundedSender<DirectOutcome>,
+    ) -> Self {
+        Self {
+            peer,
+            probe,
+            direct: false,
+            news,
+        }
+    }
+
+    /// The probe ended, and `direct` says whether it saw a direct path.
+    pub(crate) fn end(mut self, direct: bool) {
+        self.direct = direct;
+    }
+}
+
+impl Drop for ProbeReport {
+    fn drop(&mut self) {
+        let _ = self.news.send(DirectOutcome {
+            peer: self.peer,
+            news: PathNews::ProbeEnded {
+                probe: self.probe,
+                direct: self.direct,
+            },
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DirectOutcome, PathNews};
+    use std::future;
+
+    use n0_future::task;
+    use tokio::sync::mpsc;
+
+    use super::{DirectOutcome, PathNews, ProbeReport};
     use crate::daemon::state::DirectState;
     use crate::testing;
     #[cfg(feature = "host")]
@@ -89,6 +139,36 @@ mod tests {
             !ended(new, false).applies(&state, now),
             "a link proved the peer while the probe ran"
         );
+    }
+
+    /// **A mark never outlives its probe.** The task of a probe that ends early sends the result too.
+    #[test]
+    fn a_probe_whose_task_ends_early_reports_no_direct_path() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let peer = testing::endpoint_id(1);
+            let mut state = testing::fresh_state();
+            let probe = state.start_probe(peer);
+            let (sender, mut news) = mpsc::unbounded_channel();
+            let report = ProbeReport::new(peer, probe, sender);
+            let task = task::spawn(async move {
+                let never: future::Pending<()> = future::pending();
+                never.await;
+                report.end(true);
+            });
+
+            task.abort();
+
+            let outcome = news.recv().await.expect("the end of the task is told");
+            let ended = PathNews::ProbeEnded {
+                probe,
+                direct: false,
+            };
+            assert_eq!(outcome.news, ended, "the probe ended with no direct path");
+            assert!(
+                outcome.applies(&state, Instant::now()),
+                "the loop ends the mark of the probe with it"
+            );
+        });
     }
 
     /// **A probe that saw no direct path demotes the peer that waits for it, and no other.** Without that verdict the

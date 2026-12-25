@@ -1,7 +1,7 @@
 //! Grafting a peer once its direct path is proven.
 
 use super::candidacy::Pass;
-use super::direct_outcome::{DirectOutcome, PathNews};
+use super::direct_outcome::{DirectOutcome, PathNews, ProbeReport};
 use super::graft_request::{GraftRequest, GraftTarget};
 use super::{graft_request, lanes, regraft};
 
@@ -180,8 +180,8 @@ pub(crate) fn ensure_direct(
         return false;
     };
     let probe = state.start_probe(peer);
+    let report = ProbeReport::new(peer, probe, state.direct_proven.clone());
     let pool = state.unicast_pool.clone();
-    let tx = state.direct_proven.clone();
     task::spawn(async move {
         let direct = match pool.probe_from(place).await {
             Ok(connection) => wait_direct_in(&connection, PROBE_DEADLINE, &pool.gate()).await,
@@ -193,10 +193,7 @@ pub(crate) fn ensure_direct(
         // The graft that follows a proven path forms its link inside the probe
         // hold, and the probe's own connection goes after it unless a send took it.
         pool.probe_done(peer).await;
-        let _ = tx.send(DirectOutcome {
-            peer,
-            news: PathNews::ProbeEnded { probe, direct },
-        });
+        report.end(direct);
     });
     false
 }
