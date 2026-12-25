@@ -555,13 +555,14 @@ mod tests {
         );
     }
 
-    /// **A node with a ceiling of two holds two sessions, and the third offer is answered.**
+    /// **A node with a ceiling of two holds four sessions that wait for their link, and the fifth offer
+    /// is answered.**
     ///
     /// The ceiling is the setting of the node (C). No offer is refused for it. The session
-    /// that was used least recently is detached when the third attaches, so the node keeps
-    /// two sessions.
+    /// that was used least recently is detached when the fifth attaches, so the node keeps
+    /// twice the ceiling.
     #[test]
-    fn a_node_with_a_ceiling_of_two_answers_a_third_offer_and_detaches_the_oldest() {
+    fn a_node_with_a_ceiling_of_two_answers_a_fifth_offer_and_detaches_the_oldest() {
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             4,
@@ -571,7 +572,7 @@ mod tests {
                 let router = serve(&server, &server_hub, &admission);
 
                 let mut clients = Vec::new();
-                for _ in 0..3 {
+                for _ in 0..5 {
                     let (client, client_hub) = endpoint().await;
                     dial_signal::dial_signal_with(
                         &client,
@@ -590,15 +591,17 @@ mod tests {
                     until(|| !server_hub.has_session(&clients[0].0.id())).await,
                     "the least recently used session is detached"
                 );
-                assert!(
-                    server_hub.has_session(&clients[1].0.id()),
-                    "the first offer's session is still attached at a ceiling of two"
+                for (client, _) in &clients[1..] {
+                    assert!(
+                        server_hub.has_session(&client.id()),
+                        "each later session is still attached at a ceiling of two"
+                    );
+                }
+                assert_eq!(
+                    server_hub.session_count(),
+                    4,
+                    "the node holds twice its ceiling"
                 );
-                assert!(
-                    server_hub.has_session(&clients[2].0.id()),
-                    "the second offer's session is still attached at a ceiling of two"
-                );
-                assert_eq!(server_hub.session_count(), 2, "the node holds two sessions");
 
                 router.shutdown().await.expect("shutdown");
                 for (client, _) in clients {
@@ -609,7 +612,7 @@ mod tests {
         );
     }
 
-    /// **The evicted peer reads code 11 on its offer.** At a ceiling of one, the second session
+    /// **The evicted peer reads code 11 on its offer.** At a ceiling of one, the third session
     /// evicts the first. The first peer offers again at once, and the dialer reads the refusal as the
     /// `EVICTED` code, so it can wait instead of taking the place back.
     #[test]
@@ -624,7 +627,12 @@ mod tests {
 
                 let (first, first_hub) = endpoint().await;
                 let (second, second_hub) = endpoint().await;
-                for (client, hub) in [(&first, &first_hub), (&second, &second_hub)] {
+                let (third, third_hub) = endpoint().await;
+                for (client, hub) in [
+                    (&first, &first_hub),
+                    (&second, &second_hub),
+                    (&third, &third_hub),
+                ] {
                     dial_signal::dial_signal_with(
                         client,
                         &lookup::address_book(client),
@@ -660,13 +668,14 @@ mod tests {
                     "the dialer reads the refusal as a code to wait on: {error:#}"
                 );
                 assert!(
-                    server_hub.has_session(&second.id()),
+                    server_hub.has_session(&third.id()),
                     "the newcomer keeps its place"
                 );
 
                 router.shutdown().await.expect("shutdown");
                 first.close().await;
                 second.close().await;
+                third.close().await;
                 server.close().await;
             },
         );

@@ -3763,9 +3763,9 @@ async fn becomes_true(mut done: impl FnMut() -> bool) -> bool {
     false
 }
 
-/// Fill every place of `table` with the session of another peer.
+/// Fill `table` with the sessions of other peers, up to the most that it holds: 2 for each place.
 fn fill_the_table(table: &SignalAdmission) {
-    for other in 0..table.cap() {
+    for other in 0..2 * table.cap() {
         let seed = u8::try_from(100 + other).expect("a seed of 1 byte");
         table.note_success(testing::endpoint_id(seed));
     }

@@ -705,14 +705,15 @@ mod tests {
         }
     }
 
-    /// **Sessions count against the ceiling, and none is refused for it.** At a ceiling of 2, a
-    /// third session is admitted, and the least recently used of the first two is detached.
+    /// **Sessions count against the ceiling, and none is refused for it.** A session that waits for its
+    /// gossip link is held up to twice the ceiling. At a ceiling of 2, a fifth session is admitted, and
+    /// the least recently used of the first four is detached.
     #[test]
-    fn a_third_session_at_a_ceiling_of_two_detaches_the_least_recently_used() {
+    fn a_fifth_session_at_a_ceiling_of_two_detaches_the_least_recently_used() {
         let _guard = ::habilis_network_test_tracing::init();
         let admission = SignalAdmission::new(2);
         let hub = FakeHub::default();
-        for byte in [1, 2, 3] {
+        for byte in 1..=5 {
             drop(
                 admission
                     .try_admit(peer(byte), &hub)
@@ -723,14 +724,16 @@ mod tests {
         }
 
         assert!(!hub.has_session(&peer(1)), "the least recently used goes");
-        assert!(
-            hub.has_session(&peer(2)) && hub.has_session(&peer(3)),
-            "peers 2 and 3 keep their sessions and the least recently used one goes"
-        );
+        for byte in 2..=5 {
+            assert!(
+                hub.has_session(&peer(byte)),
+                "peer {byte} keeps its session and the least recently used one goes"
+            );
+        }
         assert_eq!(
             admission.direct_units(),
             2,
-            "two direct units remain after the third session"
+            "two direct units remain after the fifth session"
         );
     }
 
@@ -824,7 +827,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let admission = SignalAdmission::new(1);
         let hub = FakeHub::default();
-        for byte in [1, 2] {
+        // A session that waits for its link is held up to twice the ceiling.
+        for byte in [1, 2, 3] {
             drop(admission.try_admit(peer(byte), &hub).expect("admit"));
             hub.attach(peer(byte));
             admission.note_success(peer(byte));
@@ -859,7 +863,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let admission = SignalAdmission::of_the_beacon(peer(99));
         let hub = FakeHub::default();
-        for index in 0..=admission.cap() {
+        for index in 0..=2 * admission.cap() {
             let joiner = peer(u8::try_from(index + 1).expect("a seed of 1 byte"));
             drop(admission.try_admit(joiner, &hub).expect("admit"));
             hub.attach(joiner);
