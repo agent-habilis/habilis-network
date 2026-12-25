@@ -1123,8 +1123,9 @@ pub const RELAY_RETURN_HOLD: Duration = Duration::from_mins(3);
 /// How often the holder of the rendezvous asks one later relay rung whether another holder serves
 /// the id there. A relay that is full refuses a joiner, and the joiner claims the rendezvous on a
 /// later rung, where the members on the full relay do not look. An ask costs one short connection to
-/// one relay. The rung after the own one gets every other ask, so a group there is found in 2
-/// intervals at most.
+/// one relay. The rung after the own one gets every other ask, so it is asked every 2 intervals.
+/// That is no bound on the time to the link: an ask can miss, and on a mesh whose relay carries no
+/// payload the link also waits for a direct path.
 pub const LATER_RUNG_ASK_INTERVAL: Duration = Duration::from_mins(1);
 
 /// How long a member that moved its relay in place waits for the new relay to become its home

@@ -409,6 +409,8 @@ With no `WebRTC` on the holder, every answer probes.
 The first ask comes 60 s after the holder claimed, and the next ask of the same relay comes 2 minutes later for the relay after its own, and later for the others, so a first probe that misses costs about 2 minutes more.
 The probe has 3 s to connect, and it can fail on a path that works: in the tests, the sends of a member that a full relay refuses were held while it dialled that relay, and the dial over the second relay took 13 s.
 So on such a mesh no time is promised for the link.
+A node at its connection ceiling probes nobody there, so it makes no link until it has room.
+The relays of the list also stay in its address book for that holder.
 This is no contest: both holders stay, because the next joiner that the full relay refuses needs the one on the later relay.
 When the full relay has room again, the beacon on the later relay returns to it, and the contest leaves one holder.
 A sign of a second group brings the next ask to now too.
