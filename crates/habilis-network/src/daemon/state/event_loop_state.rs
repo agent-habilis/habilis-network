@@ -2524,16 +2524,16 @@ impl EventLoopState {
         }
     }
 
-    /// A probe reported no direct path to `peer`. A peer that proved itself
-    /// another way while the probe ran (its inbound graft landed), or that
-    /// left meanwhile, keeps what it has.
-    /// Whether a direct-path probe of `peer` runs.
+    /// Whether a direct-path probe of `peer` runs, or its verdict waits to be read.
     pub(crate) fn probe_in_flight(&self, peer: EndpointId) -> bool {
         self.direct_probes
             .get(&peer)
             .is_some_and(|probe| probe.strong_count() > 0)
     }
 
+    /// A probe reported no direct path to `peer`. A peer that proved itself
+    /// another way while the probe ran (its inbound graft landed), or that
+    /// left meanwhile, keeps what it has.
     pub(crate) fn demote_unproven(&mut self, peer: EndpointId) -> bool {
         match self.direct.get_mut(&peer) {
             Some(verdict @ DirectState::Pending) => {
