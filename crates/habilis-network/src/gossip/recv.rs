@@ -1332,24 +1332,28 @@ async fn answer_proof_request(
     ) else {
         return;
     };
-    messages::log_out(&answer);
     // The connection that the request came on is authenticated by the transport: when the answer goes to that
     // endpoint, a dial back in the background is allowed, as for the ask (an asker that only dialed us has no
     // gossip link and no connection of ours). One answer for each asker and window, and the cap, stay.
     let came_on_it = path.is_some_and(|eid| state.unicast_arrival == Some(eid));
     let mut sent = match (answer.serialize(), path) {
-        (Ok(bytes), Some(eid)) if came_on_it => {
-            transport::send_dialing_back(eid, bytes, state).await
+        (Ok(bytes), Some(eid)) => {
+            messages::log_out(&answer);
+            if came_on_it {
+                transport::send_dialing_back(eid, bytes, state).await
+            } else {
+                transport::send_best_effort(eid, bytes, state).await
+            }
         }
-        (Ok(bytes), Some(eid)) => transport::send_best_effort(eid, bytes, state).await,
         _ => false,
     };
     // The mesh carries a frame once, so the answer that this run holds goes nowhere there a second time.
-    if !sent
-        && by_mesh
-        && let Ok(bytes) = state.own_joined(context.mesh, context.author).serialize()
-    {
-        sent = context.sender.broadcast(bytes).await.is_ok();
+    if !sent && by_mesh {
+        let fresh = state.own_joined(context.mesh, context.author);
+        if let Ok(bytes) = fresh.serialize() {
+            messages::log_out(&fresh);
+            sent = context.sender.broadcast(bytes).await.is_ok();
+        }
     }
     if !sent {
         tracing::debug!(target: "habilis_network::gossip", asker = %message.author, "proof answer skipped: the send failed");
