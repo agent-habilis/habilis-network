@@ -51,11 +51,23 @@ pub(crate) struct LaneNode {
     pub(crate) our_pubkey: AuthorKey,
     pub(crate) author: Nickname,
     pub(crate) sink: event::SilentSink,
+    /// Whether the endpoint has UDP: [`Self::state`] says it as the endpoint has it.
+    udp: UdpTransport,
 }
 
 #[cfg(feature = "host")]
 impl LaneNode {
+    /// A node with no UDP: it meets each peer over a session.
     pub(crate) async fn start() -> Self {
+        Self::bind(UdpTransport::Absent).await
+    }
+
+    /// A node with UDP: it can dial the IP address of a peer.
+    pub(crate) async fn with_udp() -> Self {
+        Self::bind(UdpTransport::Present).await
+    }
+
+    async fn bind(udp: UdpTransport) -> Self {
         use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
         use iroh::endpoint::presets;
 
@@ -67,6 +79,10 @@ impl LaneNode {
             .relay_mode(iroh::RelayMode::Disabled)
             .clear_address_lookup()
             .add_custom_transport(transport);
+        let builder = match udp {
+            UdpTransport::Present => builder,
+            UdpTransport::Absent => builder.clear_ip_transports(),
+        };
         let endpoint = builder.bind().await.expect("bind a loopback endpoint");
         let gossip = net::Gossip::builder().spawn(endpoint.clone());
         let topic = gossip
@@ -86,6 +102,7 @@ impl LaneNode {
             identity,
             author: super::nick("alice"),
             sink: event::SilentSink,
+            udp,
         }
     }
 
@@ -113,7 +130,7 @@ impl LaneNode {
     pub(crate) fn state(&self) -> EventLoopState {
         let mut state = super::fresh_state();
         state.webrtc = Some(self.handle.clone());
-        state.local_udp_transport = UdpTransport::Absent;
+        state.local_udp_transport = self.udp;
         state.unicast_pool = transport::UnicastPool::new(self.endpoint.clone(), false);
         state
             .names

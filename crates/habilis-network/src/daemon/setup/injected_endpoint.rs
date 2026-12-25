@@ -64,6 +64,11 @@ pub struct InjectedEndpoint {
     /// enforces its direct-peer cap on this table, so a table made elsewhere would
     /// get no report from the hook.
     pub(super) admission: transport::SignalAdmission,
+    /// Whether the endpoint chooses its home from 2 relays or more.
+    pub(super) chooses_home: bool,
+    /// Whether the endpoint was bound with UDP. A mesh set up on one that was not runs as a
+    /// node without UDP, whatever its own options say.
+    pub(super) udp: bool,
 }
 
 impl InjectedEndpoint {
@@ -113,6 +118,10 @@ impl InjectedEndpoint {
         super::check_webrtc_key(bound, &webrtc)?;
         #[cfg(feature = "multihop")]
         super::check_hop_key(bound, transports.multihop.as_ref())?;
+        // With a choice of relays the endpoint has no home right after the bind, so its address
+        // cannot say yet that it has a relay.
+        let chooses_home = lookup::relay_list(&lookups.relay_lookup).nth(1).is_some();
+        let udp = transports.options.udp;
         let admission = transport::SignalAdmission::new(max_connections);
         transports.admission = Some(admission.clone());
         #[cfg(all(feature = "multihop", feature = "host"))]
@@ -127,6 +136,8 @@ impl InjectedEndpoint {
             #[cfg(all(feature = "multihop", feature = "host"))]
             multihop,
             admission,
+            chooses_home,
+            udp,
         })
     }
 }

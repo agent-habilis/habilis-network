@@ -20,7 +20,7 @@ pub(crate) struct Args {
     /// hash carries it.
     #[arg(long, value_delimiter = ',')]
     pub transport: Vec<Transport>,
-    /// A custom relay ladder, first preferred. Ignored when reading.
+    /// A custom relay list, first preferred. Ignored when reading.
     #[arg(long = "relay-url", value_name = "URL")]
     pub relay_urls: Vec<String>,
     /// The web page's address, printed with the hash in its fragment as the

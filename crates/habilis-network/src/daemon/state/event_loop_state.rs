@@ -32,6 +32,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[cfg(feature = "multihop")]
+use iroh::RelayUrl;
 use iroh::{EndpointAddr, EndpointId};
 
 use super::own_run_gate::{OwnRunGate, own_run_gate};
@@ -872,6 +874,9 @@ pub struct EventLoopState {
     /// first is not held back until the tick. See `event_loop::linkstate_now`.
     #[cfg(feature = "multihop")]
     pub(crate) last_advertised: Option<Vec<(EndpointId, u32)>>,
+    /// The relays of the underlay that the last vector named.
+    #[cfg(feature = "multihop")]
+    pub(crate) last_advertised_relays: Vec<RelayUrl>,
     /// The pace of the vectors that a change of the links sends between two ticks. See
     /// `event_loop::linkstate_now`.
     #[cfg(feature = "multihop")]
@@ -1216,6 +1221,8 @@ impl EventLoopState {
             parked_link_states: ParkedLinkStates::default(),
             #[cfg(feature = "multihop")]
             last_advertised: None,
+            #[cfg(feature = "multihop")]
+            last_advertised_relays: Vec::new(),
             #[cfg(feature = "multihop")]
             early_vector: EarlyVector::new(tuning::EARLY_VECTOR_GAP),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -1930,7 +1937,7 @@ impl EventLoopState {
     }
 
     /// Keep the address that `signer` gave for its endpoint in the `PeerInfo` with this `number`, whose
-    /// proof the caller checked. The ladder knows the rungs of the rendezvous, so nothing is kept for it.
+    /// proof the caller checked. The relay list knows the rungs of the rendezvous, so nothing is kept for it.
     pub(crate) fn note_card_address(
         &mut self,
         signer: AuthorKey,
@@ -1992,7 +1999,7 @@ impl EventLoopState {
     }
 
     /// Write the address of `endpoint` into the address book and the pool, in place of what they hold,
-    /// and give it back. The entry of the rendezvous belongs to the ladder, which knows its rungs, so it
+    /// and give it back. The entry of the rendezvous belongs to the relay list, which knows its rungs, so it
     /// stays.
     pub(crate) fn register_addresses(&mut self, endpoint: EndpointId) -> EndpointAddr {
         let address = self.address_of_sources(endpoint);

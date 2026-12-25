@@ -106,7 +106,7 @@ pub(crate) fn ensure_direct(
 ) -> bool {
     let relay_allowed = state.relay_transport.relay_allowed();
     let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
-        || webrtc::lane_needs::needs_webrtc_lane(&context.endpoint.addr());
+        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
     let session = match &state.webrtc {
         None => LaneSession::NoHandle,
         Some(handle) if handle.has_session(&peer) => LaneSession::Attached,
@@ -331,7 +331,7 @@ pub(crate) async fn retry_direct(
         distrust_links,
     )
     .into_iter()
-    .partition(|address| lanes::is_lane_offer(state, context, address));
+    .partition(|address| lanes::is_lane_offer(state, address));
     for address in lanes::order_retries(state, others) {
         lanes::retry_one(state, context, address, distrust_links).await;
     }
@@ -415,7 +415,7 @@ mod tests {
 
     #[cfg(feature = "host")]
     async fn probe_after_an_outage(before: DialBefore) {
-        let node = testing::LaneNode::start().await;
+        let node = testing::LaneNode::with_udp().await;
         let context = node.context();
         let (tx, mut ended) = mpsc::unbounded_channel();
         let mut state = node.state();
@@ -428,9 +428,13 @@ mod tests {
         time::pause();
 
         super::retry_direct(&mut state, &context, false).await;
-        while state.unicast_pool.dials_to(member) == 0 {
-            time::sleep(Duration::from_millis(1)).await;
-        }
+        let dialed = async {
+            while state.unicast_pool.dials_to(member) == 0 {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let dialed = time::timeout(super::PROBE_DEADLINE, dialed).await;
+        dialed.expect("the first probe dials the member");
         if before == DialBefore::Failed {
             let outcome = ended.recv().await.expect("a probe always ends");
             super::on_outcome(outcome, &mut state, &context).await;
@@ -464,7 +468,7 @@ mod tests {
         const UNITS: usize = 16;
         const PASSES: usize = 4;
 
-        let node = testing::LaneNode::start().await;
+        let node = testing::LaneNode::with_udp().await;
         let context = node.context();
         let (tx, mut ended) = mpsc::unbounded_channel();
         let mut state = node.state();

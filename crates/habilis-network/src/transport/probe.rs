@@ -31,6 +31,8 @@ pub(crate) use direct_outcome::{DirectOutcome, PathNews};
 pub(crate) use graft_request::graft_request;
 pub(crate) use grafts::{ensure_direct, on_outcome, request_graft, retry_direct};
 pub(crate) use kinds::{any_not_ip, best_kind, pair_kind, selected_kind};
+#[cfg(test)]
+pub(crate) use lanes::is_lane_offer;
 #[cfg(feature = "multihop")]
 pub(crate) use lanes::{lane_pick, order_offers};
 pub(crate) use lanes::{plan_lane_offers, top_up_lane_offers};

@@ -52,7 +52,7 @@ use crate::protocol::{MeshId, Nickname};
 use crate::util::js_number::JsUint;
 use crate::util::tuning::{RELAY_RUNG_PROBE, SETUP_RUNG_READ};
 use lookup::{
-    ProbeAnswer, StoppableTask, add_peer_addr, build_mesh, relay_ladder, select_bootstrap_rung,
+    ProbeAnswer, StoppableTask, add_peer_addr, build_mesh, relay_list, select_bootstrap_rung,
 };
 
 use crate::beacon::RendezvousParams;
@@ -93,13 +93,13 @@ fn rendezvous_params(
     } else {
         Vec::new()
     };
-    // Optimistic rung 0 — the first ladder rung, **unprobed**, so setup
+    // Optimistic rung 0 — the first list rung, **unprobed**, so setup
     // (and the joiner's `ready`) never blocks on a relay handshake. A
     // backgrounded probe (`spawn_startup_rung_confirmation`) and the
     // beacon's own liveness self-monitor correct it off the event loop
     // via `rung_tx` if rung 0 turns out to be unreachable. Empty for
     // private / relay-disabled ⇒ `None`.
-    let bootstrap_relay = relay_ladder(&lookups.relay_lookup).next();
+    let bootstrap_relay = relay_list(&lookups.relay_lookup).next();
     let relay_transport = mesh.config().transport.allows(Transport::Relay);
     RendezvousParams {
         topic_id,
@@ -114,28 +114,28 @@ fn rendezvous_params(
     }
 }
 
-/// Confirm the optimistic rung 0 **off the event loop**: walk the ladder
+/// Confirm the optimistic rung 0 **off the event loop**: walk the list
 /// once (the only relay handshakes setup pays, and detached so `ready`
 /// is already out) and, if the first *reachable* rung differs from rung
 /// 0, publish it through `rung_tx`. Covers a rung-0-down-at-start for
 /// both creator and joiner; the joiner has no beacon self-monitor, so
 /// this is its only startup correction. `None` for an empty (private /
-/// relay-disabled) ladder.
+/// relay-disabled) list.
 fn spawn_startup_rung_confirmation(
-    ladder: Vec<RelayUrl>,
+    list: Vec<RelayUrl>,
     rung_tx: mpsc::UnboundedSender<lookup::RungDecision>,
 ) -> Option<StoppableTask> {
-    if ladder.is_empty() {
+    if list.is_empty() {
         return None;
     }
     Some(StoppableTask::spawn(|stopped| async move {
-        let confirmed = select_bootstrap_rung(&ladder, RELAY_RUNG_PROBE, Some(&stopped)).await;
+        let confirmed = select_bootstrap_rung(&list, RELAY_RUNG_PROBE, Some(&stopped)).await;
         if stopped.has_changed().is_err() {
             // A departure ended the walk: its `None` is not a verdict.
             return;
         }
-        // The setup homes on the first rung of the ladder, so a verdict that is that rung is no news.
-        if confirmed != ladder.first().cloned() {
+        // The setup homes on the first rung of the list, so a verdict that is that rung is no news.
+        if confirmed != list.first().cloned() {
             let _ = rung_tx.send(lookup::RungDecision::at_startup(confirmed));
         }
     }))
@@ -169,7 +169,7 @@ pub(crate) fn rungs_offered_at_setup(read: &[(u16, ProbeAnswer)]) -> Vec<u16> {
 ///   answers as ours, a few hundred ms after the beacon binds.
 /// - **reachable across machines**: the seed-derived `rendezvous_id` at
 ///   **every rung** of the relay choice, and at the rung of the walk
-///   (`params.bootstrap_relay`). The beacon homes on one rung of the ladder
+///   (`params.bootstrap_relay`). The beacon homes on one rung of the list
 ///   (`beacon::beacon_lookups`), the rung that its own walk read, and a
 ///   peer's walk can read another one. An address with every rung reaches
 ///   the beacon on whichever it is, so this is a real relay-direct dial, no
@@ -329,6 +329,7 @@ async fn build_member_endpoint(
             ),
             build.lookups,
             build.relay_transport.relay_allowed(),
+            injected.chooses_home,
         )?;
         // The caller built the underlay of its handle itself, so there is no
         // `WebRTC` leg on it.
@@ -352,6 +353,8 @@ async fn build_member_endpoint(
             lookup::multihop_handle_config(build.relay_transport),
             lookup::underlay_cap(build.max_connections),
             Some(topic),
+            // The mesh tells its members a new address.
+            lookup::HomePolicy::FollowFastest,
         )
         .await?;
         Ok((endpoint, Some(handle), webrtc, admission, underlay_webrtc))
@@ -361,6 +364,7 @@ async fn build_member_endpoint(
             build.transports,
             Some(&admission),
             lookup::LanService::OfTheMember,
+            lookup::HomePolicy::FollowFastest,
         )
         .await?;
         Ok((endpoint, None, webrtc, admission, None))
@@ -391,6 +395,7 @@ async fn build_member_endpoint(
             false,
             build.lookups,
             build.relay_transport.relay_allowed(),
+            injected.chooses_home,
         )?;
         return Ok((
             injected.endpoint,
@@ -412,6 +417,8 @@ async fn build_member_endpoint(
             lookup::browser_handle_config(build.relay_transport),
             lookup::underlay_cap(build.max_connections),
             Some(topic),
+            // The mesh tells its members a new address.
+            lookup::HomePolicy::FollowFastest,
         )
         .await?;
         return Ok((endpoint, Some(handle), webrtc, admission, underlay_webrtc));
@@ -421,6 +428,7 @@ async fn build_member_endpoint(
         build.transports,
         Some(&admission),
         lookup::LanService::OfTheMember,
+        lookup::HomePolicy::FollowFastest,
     )
     .await?;
     Ok((endpoint, None, webrtc, admission, None))
@@ -2226,14 +2234,19 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     let lookups = mesh_config.lookups.clone();
     let relay_transport =
         transport::PayloadPath::from(mesh_config.transport.allows(Transport::Relay));
+    // An injected endpoint has the sockets that it was bound with: one without UDP makes a
+    // node without UDP, or a pair would probe over IP and never link. Narrowed before the
+    // check of `member_transports`, which refuses a node that could link to nobody.
+    let injected_udp = injected.as_ref().is_none_or(|injected| injected.udp);
+    let transports = transports.udp(transports.udp && injected_udp);
     let transports = member_transports(&lookups, transports, &mesh_config.transport)?;
     // The off-loop rung channel: the backgrounded startup probe and the
     // beacon's liveness self-monitor publish a chosen rung here; the
     // event loop applies each decision, in the order that they were sent (re-register + re-home),
-    // without ever running a ladder walk on the sole loop. The channel has no initial value: the
-    // setup homes on the optimistic rung 0 (empty ladder ⇒ `None`), and the probe sends a decision
+    // without ever running a list walk on the sole loop. The channel has no initial value: the
+    // setup homes on the optimistic rung 0 (empty list ⇒ `None`), and the probe sends a decision
     // only when its verdict is another rung.
-    let ladder: Vec<_> = relay_ladder(&lookups.relay_lookup).collect();
+    let list: Vec<_> = relay_list(&lookups.relay_lookup).collect();
     let (rung_tx, rung_rx) = mpsc::unbounded_channel();
     // The table of the node, made before the acceptors that read it and before the endpoint that
     // reports its connections to it from the first handshake on. An endpoint that the caller
@@ -2374,7 +2387,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             // Off the critical path: nothing below blocks `ready`, which `run` emits
             // once the IPC socket accepts. Confirm/correct the optimistic rung 0 in the
             // background (covers a joiner, which has no beacon self-monitor of its own).
-            rung_probe: spawn_startup_rung_confirmation(ladder, rung_tx),
+            rung_probe: spawn_startup_rung_confirmation(list, rung_tx),
             prober_closes,
             cohost: cohost_override.unwrap_or(cohost),
         },
@@ -2776,7 +2789,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     #[cfg(all(unix, feature = "host"))]
     use std::thread;
-    use std::{env, fs, process};
+    use std::{env, fs, mem, process};
 
     #[cfg(all(unix, feature = "host"))]
     fn member_key(keys: &RunKeys) -> Option<AuthorKey> {
@@ -4522,7 +4535,7 @@ mod tests {
     // data channel's handshake crosses the relay too. `validate` accepts
     // `udp,webrtc` with no relay lookup, because a native node can signal
     // over UDP.
-    use crate::daemon::node;
+    use crate::daemon::{cohost_arm, node};
     use crate::lookup::test_relay;
     use crate::protocol::Nickname;
     use crate::protocol::meshes::Lookup;
@@ -5532,6 +5545,7 @@ mod tests {
                 webrtc: Some(webrtc),
                 admission: None,
                 role: lookup::EndpointRole::Peer,
+                home: lookup::HomePolicy::default(),
                 options: lookup::TransportOpts::default(),
                 mesh_relays: None,
                 lan_service: lookup::LanService::default(),
@@ -5560,6 +5574,7 @@ mod tests {
                         webrtc,
                         admission: None,
                         role: lookup::EndpointRole::Peer,
+                        home: lookup::HomePolicy::default(),
                         options: lookup::TransportOpts::default(),
                         mesh_relays: None,
                         lan_service: lookup::LanService::default(),
@@ -5729,6 +5744,91 @@ mod tests {
             if let Some(handle) = default_list.transports.multihop.as_ref() {
                 handle.close().await;
             }
+        });
+    }
+
+    /// Relays that nothing listens on: enough for a mesh to have its relay on. With 2, an
+    /// endpoint chooses its home, so it needs no relay address at the setup.
+    const DEAD_RELAYS: [&str; 2] = ["http://127.0.0.1:1/", "http://127.0.0.1:2/"];
+
+    /// An endpoint bound with or without UDP on the lookups of `options`.
+    async fn injected_on(
+        options: &membership::JoinOptions,
+        udp: bool,
+    ) -> anyhow::Result<super::EventLoopConfig> {
+        let (kind, author) = membership::resolve_kind(options, None)?;
+        let lookups = super::validated_mesh_config(&kind)?.lookups.clone();
+        let secret = iroh::SecretKey::from_bytes(&[93; 32]);
+        let injected: super::InjectedEndpoint = super::InjectedEndpoint::bind(
+            &lookups,
+            secret.clone(),
+            Vec::new(),
+            lookup::TransportHandles {
+                webrtc: Some(lookup::build_webrtc_handle(secret.public())),
+                options: lookup::TransportOpts::default().udp(udp),
+                ..lookup::TransportHandles::default()
+            },
+            tuning::MAX_CONNECTIONS,
+        )
+        .await?;
+        let endpoint = injected.endpoint.clone();
+        let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+            .max_connections(8)
+            .endpoint(injected);
+        let setup = super::setup_mesh(kind, params).await;
+        if setup.is_err() {
+            endpoint.close().await;
+        }
+        Ok(setup?)
+    }
+
+    // The loop acts on the sockets that the endpoint has, not on what the options of the
+    // mesh would have given it.
+    #[test]
+    fn an_injected_endpoint_without_udp_gives_a_loop_without_udp() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let options: membership::JoinOptions = membership::JoinOptions::default()
+                .lookup(vec![Lookup::Relay])
+                .relay_urls(DEAD_RELAYS.map(str::to_owned).to_vec());
+            for (udp, expected) in [
+                (false, super::UdpTransport::Absent),
+                (true, super::UdpTransport::Present),
+            ] {
+                let mut config = injected_on(&options, udp)
+                    .await
+                    .expect("a mesh with a relay sets up");
+
+                assert_eq!(
+                    config.transports.local_udp_transport, expected,
+                    "bound with udp: {udp}"
+                );
+                // A mesh with a relay also has the probes of its rungs to close.
+                if let Some(probe) = config.rendezvous.rung_probe.take() {
+                    probe.stop_and_wait().await;
+                }
+                let closes = mem::take(&mut config.rendezvous.prober_closes);
+                cohost_arm::wait_for_prober_closes(closes).await;
+                config
+                    .endpoints
+                    .router
+                    .shutdown()
+                    .await
+                    .expect("the router stops");
+                config.endpoints.endpoint.close().await;
+            }
+        });
+    }
+
+    // With no UDP and no relay the node could link to nobody.
+    #[test]
+    fn an_injected_endpoint_without_udp_is_refused_on_a_mesh_with_no_relay() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let refused: anyhow::Error = injected_on(&membership::JoinOptions::default(), false)
+                .await
+                .map(drop)
+                .expect_err("a node that reaches nobody");
+
+            assert!(format!("{refused:#}").contains("relay"), "{refused:#}");
         });
     }
 

@@ -1,4 +1,5 @@
 use super::endpoint_role::EndpointRole;
+use super::home_policy::HomePolicy;
 use super::lan_service::LanService;
 use super::transport_opts::TransportOpts;
 
@@ -56,10 +57,12 @@ pub struct TransportHandles {
     pub admission: Option<transport::SignalAdmission>,
     /// What the endpoint is for. Set by the code that builds the endpoint, and by nothing else.
     pub role: EndpointRole,
+    /// When the endpoint leaves the home relay that it chose.
+    pub home: HomePolicy,
     /// Which transports this instance may carry data on. Lives here rather than
     /// as another positional argument for the same reason the handles do.
     pub options: TransportOpts,
-    /// The relays of the mesh, for an endpoint that homes on 1 of them. The default is the ladder of
+    /// The relays of the mesh, for an endpoint that homes on 1 of them. The default is the list of
     /// the lookups that the endpoint is built with.
     pub(crate) mesh_relays: Option<RelayChoice>,
     /// The mDNS service that the endpoint speaks in, when its lookups have mDNS.

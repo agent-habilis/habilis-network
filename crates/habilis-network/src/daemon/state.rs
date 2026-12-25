@@ -1387,7 +1387,7 @@ mod tests {
         assert_eq!(in_book(bob), [at(4002)], "the last address of the endpoint");
     }
 
-    /// The ladder writes the entry of the rendezvous. A record on the LAN is no proof of an address, and
+    /// The relay list writes the entry of the rendezvous. A record on the LAN is no proof of an address, and
     /// a beacon does not announce itself as a member.
     #[test]
     fn a_record_on_the_lan_does_not_change_the_entry_of_the_rendezvous() {
@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(entry, at(4001), "the entry has the rung and nothing else");
     }
 
-    /// The ladder knows the rungs of the rendezvous, so a `PeerInfo` that names the rendezvous gives no address
+    /// The relay list knows the rungs of the rendezvous, so a `PeerInfo` that names the rendezvous gives no address
     /// to a dial of it.
     #[test]
     fn a_peer_info_that_names_the_rendezvous_gives_no_address() {

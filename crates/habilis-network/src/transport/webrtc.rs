@@ -80,7 +80,7 @@ mod tests {
     use habilis_network_iroh_webrtc_transport::WebRtcTransport;
     use iroh::endpoint::presets;
     use iroh::protocol::Router;
-    use iroh::{RelayMode, SecretKey};
+    use iroh::{RelayMap, RelayMode, SecretKey};
 
     #[cfg(feature = "iroh-test-utils")]
     use super::nudge_acceptor;
@@ -1663,6 +1663,69 @@ mod tests {
         );
     }
 
+    /// A node with no UDP that has no home relay yet has an empty address, which says nothing
+    /// about a peer and must not say it about the node: its own transport set does. So it offers a
+    /// session at once, and does not first probe over UDP for 15 s.
+    #[test]
+    fn a_node_with_no_udp_and_no_address_yet_offers_a_session_and_does_not_probe() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::MeshId;
+            use crate::protocol::identity::Identity;
+
+            let endpoint: Endpoint = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(RelayMap::empty()))
+                .clear_ip_transports()
+                .bind()
+                .await
+                .expect("an endpoint with no address");
+            assert!(endpoint.addr().is_empty(), "the premise: no address yet");
+            let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+            let topic = gossip
+                .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                .await
+                .expect("subscribe to a peerless topic");
+            let (gossip_sender, _receiver) = topic.split();
+            let sender = transport::MeshSender::new(gossip_sender);
+            let mesh = MeshId::from("test");
+            let identity = Identity::generate();
+            let author = testing::nick("alice");
+            let sink = event::SilentSink;
+            let context = handler_ctx::HandlerCtx {
+                sender: &sender,
+                endpoint: &endpoint,
+                mesh: &mesh,
+                author: &author,
+                identity: &identity,
+                our_pubkey: identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: testing::endpoint_id(9),
+                external_msg_tx: None,
+                sink: &sink,
+            };
+            let handle = lookup::build_webrtc_handle(endpoint.id());
+            let mut state = testing::fresh_state();
+            state.webrtc = Some(handle);
+            state.local_udp_transport = UdpTransport::Absent;
+            state.relay_transport = PayloadPath::DirectOnly;
+            state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+            let peer = testing::endpoint_id(7);
+            let bare = EndpointAddr::new(peer);
+
+            assert!(
+                probe::is_lane_offer(&state, &bare),
+                "the retry pass offers the pair"
+            );
+            let joins = probe::ensure_direct(&mut state, &context, peer, &bare);
+
+            assert!(!joins, "nothing is proven yet");
+            assert!(
+                state.lane_session_wanted(peer, clock::Instant::now()),
+                "it waits for a session, and probes nothing"
+            );
+            endpoint.close().await;
+        });
+    }
+
     /// Off the heal tick, only a node that already offers offers again: a
     /// lane-needing node on every call, as before, and an IP-capable node only
     /// once the heal tick armed its fallback.
@@ -2779,7 +2842,7 @@ mod tests {
         };
         let mut state = testing::fresh_state();
         state.webrtc = Some(handle.clone());
-        state.local_udp_transport = UdpTransport::Absent;
+        state.local_udp_transport = UdpTransport::Present;
         state.relay_transport = PayloadPath::DirectOnly;
         state.address_book = lookup::address_book(&endpoint);
         state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
@@ -3163,9 +3226,8 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let node = testing::LaneNode::start().await;
+                let node = testing::LaneNode::with_udp().await;
                 let mut state = node.state();
-                state.local_udp_transport = UdpTransport::Present;
                 state.relay_transport = PayloadPath::DirectOnly;
                 let members: Vec<EndpointId> = (1..=6).map(testing::endpoint_id).collect();
                 for (index, id) in (0..).zip(&members) {

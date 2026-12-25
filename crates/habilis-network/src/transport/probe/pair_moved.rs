@@ -158,7 +158,6 @@ mod tests {
     use crate::lookup::test_relay;
     #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
     use crate::transport::UNICAST_ALPN;
-    use crate::transport::UdpTransport;
     use crate::transport::pool::PATH_SELECT_TIMEOUT;
     #[cfg(feature = "host")]
     use crate::transport::probe::PathChange;
@@ -222,14 +221,13 @@ mod tests {
 
     #[cfg(feature = "host")]
     async fn offers_one_session_for_a_loss(role: Role) {
-        let node = testing::LaneNode::start().await;
+        let node = testing::LaneNode::with_udp().await;
         let local = node.endpoint.id();
         let is_other_end = |peer: &iroh::EndpointId| (local > *peer) == (role == Role::Higher);
         let mut ids = iter::repeat_with(|| iroh::SecretKey::generate().public());
         let peer = ids.find(is_other_end).expect("an id on that side of ours");
         let context = node.context();
         let mut state = node.state();
-        state.local_udp_transport = UdpTransport::Present;
         state.bind_peer_endpoint(
             testing::test_key("bob"),
             testing::nick("bob"),
@@ -291,7 +289,7 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let node = testing::LaneNode::start().await;
+                let node = testing::LaneNode::with_udp().await;
                 let builder = iroh::Endpoint::builder(presets::Minimal);
                 let server = builder.relay_mode(iroh::RelayMode::Disabled).bind().await;
                 let server = server.expect("bind a loopback endpoint");
@@ -299,7 +297,6 @@ mod tests {
                 let peer = server.id();
                 let context = node.context();
                 let mut state = node.state();
-                state.local_udp_transport = UdpTransport::Present;
                 state.bind_peer_endpoint(
                     testing::test_key("bob"),
                     testing::nick("bob"),
@@ -396,7 +393,7 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let node = testing::LaneNode::start().await;
+                let node = testing::LaneNode::with_udp().await;
                 let local = node.endpoint.id();
                 // Only the lower id of a pair has a watcher.
                 let mut keys = iter::repeat_with(iroh::SecretKey::generate);
@@ -444,7 +441,6 @@ mod tests {
                 on_the_relay.expect("the link is on the relay");
                 let (sink, mut changes) = mpsc::unbounded_channel();
                 state.path_changes = sink;
-                state.local_udp_transport = UdpTransport::Present;
                 state.bind_peer_endpoint(
                     testing::test_key("bob"),
                     testing::nick("bob"),

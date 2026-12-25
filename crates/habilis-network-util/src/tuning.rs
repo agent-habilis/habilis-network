@@ -1010,12 +1010,20 @@ pub fn directory_private_for_test() -> bool {
     current().directory_private
 }
 
+/// The longest wait for the home relay of an endpoint before it mints a blob ticket or a stream
+/// hash, so that they carry it. Best effort: the mint does not block past this.
+///
+/// A ticket or a hash made with no relay stays unusable for a reader that has only the relay, so
+/// this covers a slow start: 2 s for a kept relay that is silent, 1 s or more to measure the
+/// list, and about 3 s for a home when UDP is blocked.
+pub const MINT_ONLINE_WAIT: Duration = Duration::from_secs(8);
+
 /// Per-rung timeout when selecting the public-mode bootstrap relay
 /// (`habilis_network::net`'s bootstrap-rung selection) and when the beacon polls
 /// its own rung's liveness. The selector probes every rung of the relay
-/// ladder at once and homes on the lowest rung whose pinned endpoint
+/// list at once and homes on the lowest rung whose pinned endpoint
 /// reaches `online()` within this budget. A rung that does not answer in
-/// time is treated as unreachable, so the walk of a ladder of silent rungs
+/// time is treated as unreachable, so the walk of a list of silent rungs
 /// takes one budget, not one for each rung.
 ///
 /// Set to iroh's `NET_REPORT_TIMEOUT` (10s): `online()`'s own docs say
@@ -1025,10 +1033,41 @@ pub fn directory_private_for_test() -> bool {
 pub const RELAY_RUNG_PROBE: Duration = Duration::from_secs(10);
 
 /// The delay between the start of the probe of one relay rung and the start of the next, in a
-/// walk of the ladder. A rung that says no starts the next at once. A healthy rung answers in
+/// walk of the list. A rung that says no starts the next at once. A healthy rung answers in
 /// 0.3 to 0.5 s, so it answers before the next rung starts, and the later rungs see no probe. 7
 /// silent rungs below a live one add 7 s to the walk, beside a probe window of 10 s.
 pub const RELAY_RUNG_STAGGER: Duration = Duration::from_secs(1);
+
+/// How long a member that orders its relay rungs by speed waits for the other rungs after the first
+/// one answers. A healthy rung on another continent answers within it, and a silent rung costs no
+/// more than this.
+pub const RELAY_SPEED_GRACE: Duration = Duration::from_secs(1);
+
+/// How long the probe of a kept home relay has to be accepted before the relay counts as silent.
+/// The probe asks for no QUIC address discovery, so blocked UDP does not slow it, and a silent
+/// relay still leaves a caller, which waits 5 s, the time to measure again.
+pub const RELAY_KEPT_PROBE: Duration = Duration::from_secs(2);
+
+/// The most that a measurement of a relay list may take, in probe windows ([`RELAY_RUNG_PROBE`]).
+/// A probe ends within 1 window, and it takes some more to bind and close its endpoint.
+pub const RELAY_MEASUREMENT_WINDOWS: u32 = 3;
+
+/// How long the speeds of a relay list stay good: a peer endpoint that is built within it of a
+/// measurement opens no probe, and a peer endpoint measures again each time that it ends.
+pub const RELAY_SPEED_MAX_AGE: Duration = Duration::from_mins(5);
+
+/// The part of [`RELAY_SPEED_MAX_AGE`] by which the period of a member between 2 measurements
+/// varies, each way, so that members that start together do not measure together.
+pub const RELAY_SPEED_JITTER: f64 = 0.2;
+
+/// The longest random wait before a measurement after the relay of a member failed, so that the
+/// members that lose one relay together do not measure together.
+pub const RELAY_FAILURE_JITTER: Duration = Duration::from_secs(2);
+
+/// The longest wait between 2 measurements of a member whose relay stays dead, before jitter. It is
+/// well under [`RELAY_SPEED_MAX_AGE`]: such a member has no relay, so it must not wait that long
+/// when another relay comes back.
+pub const RELAY_FAILURE_BACKOFF_MAX: Duration = Duration::from_mins(2);
 
 /// How often the beacon polls whether its current relay rung is still
 /// connected (`timeout(RELAY_RUNG_PROBE, online())` on its own
@@ -1036,16 +1075,16 @@ pub const RELAY_RUNG_STAGGER: Duration = Duration::from_secs(1);
 pub const RELAY_LIVENESS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Debounce: consecutive failed liveness polls before the beacon
-/// concludes its rung is gone and re-walks the ladder. >1 so a single
+/// concludes its rung is gone and re-walks the list. >1 so a single
 /// transient blip (iroh auto-reconnects its home relay within a tick)
 /// does not thrash the beacon between rungs.
 pub const RELAY_LIVENESS_FAILS_TO_EVICT: u32 = 2;
 
 /// Relay-less rediscovery backoff bounds. When the beacon holds **no**
-/// rung (every ladder rung was unreachable), it keeps re-walking the
-/// ladder to rediscover a recovered rung — but backs off between
+/// rung (every list rung was unreachable), it keeps re-walking the
+/// list to rediscover a recovered rung — but backs off between
 /// rounds (`crate::lookup::next_relay_backoff`, doubling from MIN to
-/// MAX) so an all-down ladder isn't hammered. The MIN is the first
+/// MAX) so an all-down list isn't hammered. The MIN is the first
 /// inter-round wait; MAX caps it (still re-walking forever, just
 /// sparsely). Distinct from `RELAY_LIVENESS_INTERVAL`, which is the
 /// *homed* poll cadence (cheap, no backoff).
@@ -1063,7 +1102,7 @@ pub const RELAY_RETURN_PROBE_INTERVAL: Duration = Duration::from_mins(1);
 /// forth, and each move drops the relay paths of the member for a moment.
 ///
 /// The hold applies to a return from a healthy rung only. When the rung of a member fails, the
-/// member walks the whole ladder, and the walk can pick a healthy lower rung at once, with no
+/// member walks the whole list, and the walk can pick a healthy lower rung at once, with no
 /// hold. That is by design: the member has to leave its rung anyway, and the lowest rung that
 /// answers is the rung that every member picks.
 pub const RELAY_RETURN_HOLD: Duration = Duration::from_mins(3);
@@ -1071,7 +1110,7 @@ pub const RELAY_RETURN_HOLD: Duration = Duration::from_mins(3);
 /// How long a member that moved its relay in place waits for the new relay to become its home
 /// before a read of the new rung counts as a failure. The old relay stays the home until the new
 /// one connects, so a read in that time finds the new rung not connected, and 2 such reads would
-/// walk the ladder and shed a healthy beacon.
+/// walk the list and shed a healthy beacon.
 pub const RELAY_HOME_SETTLE: Duration = Duration::from_secs(30);
 
 /// Timeout for *one attempt* of the private-mode rendezvous identity

@@ -67,6 +67,7 @@ pub(super) async fn build_endpoint_checked(
     let role = transports.role;
     #[cfg(all(feature = "host", feature = "mdns"))]
     let lan_service = transports.lan_service.name();
+    let home = transports.home;
     let network = lookups.network_label();
     let mut homing = None;
     let mut builder = if lookups.is_loopback() {
@@ -96,7 +97,7 @@ pub(super) async fn build_endpoint_checked(
         }
     } else {
         // `Minimal` (not `presets::N0`): N0-DNS is intentionally not
-        // wired (the relay ladder is the fast path; DHT is the
+        // wired (the relay list is the fast path; DHT is the
         // operator-free eternal backstop). `Minimal` still sets the
         // rustls crypto provider. The mDNS / DHT address-lookups are
         // wired **after** bind (below) — in iroh 1.0 they live in
@@ -105,10 +106,10 @@ pub(super) async fn build_endpoint_checked(
         homing = followed;
         Endpoint::builder(presets::Minimal).relay_mode(mode)
     };
-    // The mesh id sets the ladder, so the address of a member names no other relay.
+    // The mesh id sets the relay list, so the address of a member names no other relay.
     let mesh_relays = transports.mesh_relays.as_ref();
     let mesh_relays = mesh_relays.unwrap_or(&lookups.relay_lookup);
-    builder = builder.remote_relays(super::relay::relay_ladder(mesh_relays));
+    builder = builder.remote_relays(super::relay::relay_list(mesh_relays));
 
     #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
     let underlay_id = secret_key.as_ref().map(SecretKey::public);
@@ -200,7 +201,7 @@ pub(super) async fn build_endpoint_checked(
     // caller treats that as "someone else is the beacon" and retries.
     let endpoint = builder.bind().await.context("failed to bind endpoint")?;
     if let Some(homing) = homing {
-        homing.follow(endpoint.clone());
+        homing.follow(endpoint.clone(), home);
     }
     // Post-bind address-lookup wiring: in iroh 1.0 the mDNS / mainline-DHT
     // providers are companion crates built from the bound endpoint's id and

@@ -20,7 +20,7 @@ export interface JoinOpts {
    * lands in the same mesh.
    *
    * A topic mesh is always reached over the public preset — mDNS, the mainline
-   * DHT and the pinned relay ladder. That is not a default you can change: the
+   * DHT and the pinned relay list. That is not a default you can change: the
    * derivation mixes the lookups into the mesh id, so two reaches over one
    * string are two different meshes that never meet. Hence no discovery flags
    * here.
@@ -38,7 +38,7 @@ export interface JoinOpts {
    */
   transport?: Transport[]
   /**
-   * Topic only: a custom relay ladder replacing the default. Mixed into the
+   * Topic only: a custom relay list replacing the default. Mixed into the
    * derived id like `transport`. Ignored when joining by id.
    */
   relayUrls?: string[]

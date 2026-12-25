@@ -7,7 +7,7 @@ use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
-use crate::transport::webrtc;
+use crate::transport::{UdpTransport, webrtc};
 use crate::util::clock::Instant;
 
 use crate::transport;
@@ -65,7 +65,12 @@ fn holds_of(
     now: Instant,
 ) -> Holds {
     let direct = state.direct.get(&address.id);
-    let pending = matches!(direct, Some(DirectState::Pending(_)));
+    let has_session = state
+        .webrtc
+        .as_ref()
+        .is_some_and(|handle| handle.has_session(&address.id));
+    let pending = matches!(direct, Some(DirectState::Pending(_)))
+        && !rides_its_session(address, state.local_udp_transport, has_session);
     Holds::holding([
         (Hold::Rendezvous, address.id == rendezvous_id),
         (Hold::Linked, state.linked_endpoints.contains(&address.id)),
@@ -74,6 +79,16 @@ fn holds_of(
         (Hold::Blocked, state.graft_blocked(address.id, now)),
         (Hold::Unproven, transport::send::unproven(address.id, state)),
     ])
+}
+
+/// Whether a pair rides a lane and holds its session: it is not stuck, as the session carries the
+/// proof.
+fn rides_its_session(
+    address: &iroh::EndpointAddr,
+    local_udp_transport: UdpTransport,
+    has_session: bool,
+) -> bool {
+    has_session && webrtc::session_policy::pair_needs_lane(address, local_udp_transport)
 }
 
 /// The known members that `pass` asks, in no order.
@@ -292,6 +307,7 @@ mod tests {
 
     use super::{
         graft_one, isolated_tick, join_pick, next_fill, offer_candidates, retry_candidates_at,
+        rides_its_session,
     };
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState, JoinAsk};
@@ -301,7 +317,7 @@ mod tests {
     use crate::testing::{endpoint_id, fresh_state, nick, test_key};
     use crate::transport::probe::candidacy::Pass;
     use crate::transport::probe::graft_request::{GraftRequest, GraftTarget, graft_request};
-    use crate::transport::{MeshSender, PayloadPath};
+    use crate::transport::{MeshSender, PayloadPath, UdpTransport};
     use crate::util::clock::Instant;
     use crate::util::tuning::{GRAFT_REFUSED_AFTER, RELINK_COOLDOWN, STARVED};
 
@@ -328,6 +344,18 @@ mod tests {
             iroh::EndpointAddr::new(endpoint_id(2)),
         );
         state
+    }
+
+    /// A node with no UDP reaches every member by a lane, whatever address the member has.
+    #[test]
+    fn a_node_with_no_udp_rides_the_session_of_a_member_that_has_an_ip_address() {
+        let member = iroh::EndpointAddr::new(endpoint_id(2))
+            .with_ip_addr("127.0.0.1:4000".parse().expect("an address"));
+
+        let rides = |udp, has_session| rides_its_session(&member, udp, has_session);
+        assert!(rides(UdpTransport::Absent, true), "a lane for this node");
+        assert!(!rides(UdpTransport::Present, true), "no lane for the pair");
+        assert!(!rides(UdpTransport::Absent, false), "no session to ride");
     }
 
     /// A node with no neighbor whose `Neighbor` request was read as refused asks with a `Join` at

@@ -1714,7 +1714,7 @@ mod tests {
     use habilis_network_protocol::messages::{MessageError, Verified};
     use habilis_network_protocol::{
         AuthorKey, Channel, ContentHash, Identity, Lookup, Mesh, MeshConfig, MeshId, MeshName,
-        Message, MessageBody, Nickname, RelayLadder, Seed, SymmetricKey,
+        Message, MessageBody, Nickname, RelayList, Seed, SymmetricKey,
     };
     use habilis_network_util::consts::MAX_MESSAGE_SIZE;
     use habilis_network_util::js_number::MAX_SAFE_INTEGER;
@@ -3984,11 +3984,11 @@ mod tests {
         let mut best = None;
         for host in 1..400 {
             let url = format!("https://{}.example.com/", "r".repeat(host));
-            let parsed: Result<RelayLadder, _> = url.parse();
-            let Ok(ladder) = parsed else {
+            let parsed: Result<RelayList, _> = url.parse();
+            let Ok(list) = parsed else {
                 continue;
             };
-            let Ok(config) = MeshConfig::resolve(&[Lookup::Relay], Some(ladder), &[]) else {
+            let Ok(config) = MeshConfig::resolve(&[Lookup::Relay], Some(list), &[]) else {
                 continue;
             };
             let Ok(mesh) = Mesh::try_new(Seed::new([4u8; 32]), name.clone(), config) else {

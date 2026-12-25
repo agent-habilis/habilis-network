@@ -81,13 +81,9 @@ pub(crate) fn lane_pick() -> usize {
 }
 
 /// The candidates of a retry pass that need an offered session: a lane pair, and no session yet.
-pub(crate) fn is_lane_offer(
-    state: &EventLoopState,
-    context: &HandlerCtx<'_>,
-    address: &iroh::EndpointAddr,
-) -> bool {
+pub(crate) fn is_lane_offer(state: &EventLoopState, address: &iroh::EndpointAddr) -> bool {
     (webrtc::lane_needs::needs_webrtc_lane(address)
-        || webrtc::lane_needs::needs_webrtc_lane(&context.endpoint.addr()))
+        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport))
         && !state
             .webrtc
             .as_ref()
@@ -120,7 +116,7 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
         return;
     }
     let offerable = |address: &iroh::EndpointAddr| {
-        is_lane_offer(state, context, address) && !state.webrtc_admission.is_resting(&address.id)
+        is_lane_offer(state, address) && !state.webrtc_admission.is_resting(&address.id)
     };
     let (rendezvous, now) = (context.rendezvous_id, Instant::now());
     let lane: Vec<_> = regraft::offer_candidates(state, rendezvous, context.max_connections, now)
