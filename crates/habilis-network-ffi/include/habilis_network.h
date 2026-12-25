@@ -208,7 +208,7 @@ habilis_network_streams *habilis_network_streams_bind_for(const char *hash);
 /* Shut a node down; streams still open on it are abandoned. NULL is a no-op. */
 int habilis_network_streams_close(habilis_network_streams *streams);
 
-/* Open a new stream. With a relay lookup, blocks (at most 5 s, once) until the
+/* Open a new stream. With a relay lookup, blocks (at most 8 s, once) until the
  * node reaches its home relay, so the hash carries it. Release it with
  * habilis_network_stream_close(). NULL on failure. */
 habilis_network_producer *habilis_network_stream_create(habilis_network_streams *streams);
