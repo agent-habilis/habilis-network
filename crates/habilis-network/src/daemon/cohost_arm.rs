@@ -3614,20 +3614,26 @@ mod tests {
                 );
                 member.state.webrtc_admission.note_round_failed(holder);
 
-                for ask in ["third", "fourth"] {
-                    ask_the_second_relay(&mut member.state, &list, &mut now);
-                    member.apply_later(&params, answer).await;
-                    if member.state.webrtc_admission.cancel_round(holder) {
-                        member.state.webrtc_admission.note_round_failed(holder);
-                        continue;
-                    }
-                    let verdict = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
-                    assert!(
-                        verdict.is_ok(),
-                        "the {ask} answer neither probes nor offers"
-                    );
-                    member.state.demote_unproven(holder);
-                }
+                // The third probes and offers nothing, and the fourth offers again: they take turns.
+                ask_the_second_relay(&mut member.state, &list, &mut now);
+                member.apply_later(&params, answer).await;
+                assert!(
+                    !member.state.webrtc_admission.cancel_round(holder),
+                    "the third answer offers a session and probes nothing"
+                );
+                let third = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
+                assert!(third.is_ok(), "the third answer probes");
+                assert!(
+                    member.state.demote_unproven(holder),
+                    "the probe was pending"
+                );
+                ask_the_second_relay(&mut member.state, &list, &mut now);
+                member.apply_later(&params, answer).await;
+                assert!(
+                    member.state.webrtc_admission.cancel_round(holder),
+                    "the fourth answer offers a session"
+                );
+                assert!(verdicts.try_recv().is_err(), "and probes nothing");
                 member.state.webrtc_admission.close();
             },
         );

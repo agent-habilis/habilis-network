@@ -92,6 +92,9 @@ enum Later {
     Live,
     /// A relay that is down, and then one that takes every client.
     DownThenLive,
+    /// A relay that fills once the member that takes over has its beacon on it, and then one
+    /// that takes every client.
+    FillsThenLive,
 }
 
 /// What the member that holds the rendezvous does when its relay is full.
@@ -220,11 +223,13 @@ async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload, h
     // The proof that the first relay refused the joiner.
     habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
     let (first, _first_server, full) = spawn_relay_that_fills().await;
-    let (second, _second_server) = test_relay::spawn_plain().await.expect("local relay");
+    let (second, _second_server, second_full) = spawn_relay_that_fills().await;
+    let (third, _third_server) = test_relay::spawn_plain().await.expect("local relay");
 
     let ladder = match later {
         Later::Live => vec![first, second],
         Later::DownThenLive => vec![first, url_of_a_relay_that_is_down().await, second],
+        Later::FillsThenLive => vec![first, second, third],
     };
     let creator = Member::create("creator", &ladder, payload).await;
     let mesh = creator.membership.node.mesh_id().to_string();
@@ -247,6 +252,14 @@ async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload, h
             None
         }
     };
+    if matches!(later, Later::FillsThenLive) {
+        // The member that stays takes the rendezvous on the second relay, which then fills too.
+        // The joiner claims on the third, where only the ask of a later relay finds it.
+        // It reads its own rung as its own only once the second relay serves its beacon.
+        let serves = wait_for_line(&early.short_id(), "holder probe: ours", MESH_DEADLINE).await;
+        assert!(serves, "the member that stayed never took the rendezvous");
+        second_full.store(true, Ordering::SeqCst);
+    }
     let late = Member::join_mesh("late", &mesh).await;
     let members: &[&str] = match holder {
         Holder::Stays => &["creator", "early"],
@@ -302,7 +315,7 @@ fn run(later: Later, payload: Payload, holder: Holder) {
 /// **A joiner that a full relay refuses meets the mesh that is on that relay.** The joiner is on the
 /// next relay of the ladder, and the holder on the full relay finds it there.
 #[test]
-#[ignore = "timed; enable after 10 local runs, see PR body"]
+#[ignore = "over 1 min: waits out the 60 s between 2 asks of a later relay"]
 fn a_joiner_refused_by_a_full_relay_meshes_with_the_members_on_it() {
     run(Later::Live, Payload::OnRelay, Holder::Stays);
 }
@@ -310,29 +323,29 @@ fn a_joiner_refused_by_a_full_relay_meshes_with_the_members_on_it() {
 /// **The holder asks the relays after the next one too.** The next relay is down, so the joiner is on
 /// the third.
 #[test]
-#[ignore = "timed; enable after 10 local runs, see PR body"]
+#[ignore = "over 1 min: waits out the 60 s between 2 asks of a later relay"]
 fn a_joiner_on_the_third_relay_meshes_with_the_members_on_the_full_one() {
     run(Later::DownThenLive, Payload::OnRelay, Holder::Stays);
 }
 
 /// **A mesh whose relays are for lookup only merges too.** The link waits for a direct path.
 #[test]
-#[ignore = "timed; enable after 10 local runs, see PR body"]
+#[ignore = "over 1 min: waits out the 60 s between 2 asks of a later relay"]
 fn a_joiner_refused_by_a_full_relay_meshes_over_a_direct_path() {
     run(Later::Live, Payload::DirectOnly, Holder::Stays);
 }
 
 /// **A joiner meets the mesh when the holder on the full relay left.** The member that stays cannot
-/// put its beacon on the full relay.
+/// put its beacon on the full relay: it takes the rendezvous on the second one, which fills too.
 #[test]
-#[ignore = "timed; enable after 10 local runs, see PR body"]
+#[ignore = "over 1 min: waits out the 60 s between 2 asks of a later relay"]
 fn a_joiner_meshes_with_the_member_that_the_holder_left_on_a_full_relay() {
-    run(Later::Live, Payload::OnRelay, Holder::Leaves);
+    run(Later::FillsThenLive, Payload::OnRelay, Holder::Leaves);
 }
 
 /// **Two members with UDP and no other path merge on a mesh whose relays are for lookup only.**
 #[test]
-#[ignore = "timed; enable after 10 local runs, see PR body"]
+#[ignore = "over 1 min: waits out the 60 s between 2 asks of a later relay"]
 fn members_with_udp_only_mesh_over_a_direct_path() {
     run(Later::Live, Payload::UdpOnly, Holder::Stays);
 }
