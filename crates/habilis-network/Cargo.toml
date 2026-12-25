@@ -103,6 +103,7 @@ host = [
     "multihop",
     "dep:interprocess",
     "dep:rustix",
+    "dep:signal-hook",
     # Base tokio is the portable floor (`sync`, `macros`, `time`, `rt`); these
     # are the pieces with no wasm32 equivalent. `net` in particular drags in
     # `mio`, which refuses to build for wasm32 at all.
@@ -179,6 +180,9 @@ habilis-network-iroh-multihop-transport = { workspace = true, features = ["test-
 # build still wants str0m, not the browser hub.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, optional = true }
+# A CLI run gives a signal back its default action once the run is over: tokio never removes a
+# handler, and the default action has to be taken inside the handler, where no runtime is needed.
+signal-hook = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native"] }

@@ -24,7 +24,9 @@ use crate::protocol::messages::Authored;
 pub enum DriverMode {
     /// A long-running CLI daemon that owns its process. Owns the unix-socket IPC listener
     /// (for `msg` / `poll`), and the only driver that registers signal handlers: ctrl-c, SIGTERM,
-    /// SIGHUP and SIGQUIT take the graceful shutdown, then `std::process::exit`.
+    /// SIGHUP and SIGQUIT take the graceful shutdown, then `std::process::exit`. Once every
+    /// run of the process is over, a signal takes its default action again: a run that ended
+    /// before its loop (a failed start, a refused claim) leaves a process that still ends on it.
     Cli,
     /// Fully in-process, driven by a [`Node`](crate::daemon::node::Node). Outbound sends +
     /// polls arrive **typed** on the `session_rx` that [`run`](crate::daemon::run) takes
