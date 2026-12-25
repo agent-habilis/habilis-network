@@ -1011,7 +1011,7 @@ pub struct EventLoopState {
     /// when every held session is live.
     pub(crate) proofs: ProofExchange,
     pub(crate) refusals: Refusals,
-    /// The proof answer of this run, signed once: every asker gets this same frame.
+    /// The proof answer of this run that goes by unicast, signed once: each such asker gets this same frame.
     own_answer: Option<Verified>,
     /// The proof requests that this node signed, to show that a path-less ask signs none.
     #[cfg(test)]
@@ -3694,7 +3694,7 @@ impl EventLoopState {
         {
             // Another member holds the name, so this proof, which is signed by its member, is refused for
             // now. The frame is not kept as seen: when the holder leaves and the same frame comes again
-            // (the answer of a member is one frame for its whole run), it must be read again and not
+            // (the unicast answer of a member is one frame for its whole run), it must be read again and not
             // dropped as a duplicate. A proof that is not signed by its member keeps its key, so its
             // copies are dropped as duplicates and cost a lookup. One key leaves a bounded set.
             self.seen.remove(&message.dedup_key());
@@ -3773,6 +3773,13 @@ impl EventLoopState {
             return Some(run);
         }
         None
+    }
+
+    /// Make this state a later run of the member of `older`.
+    #[cfg(test)]
+    pub(crate) fn follows(&mut self, older: &EventLoopState) {
+        self.member_identity.clone_from(&older.member_identity);
+        self.run = older.run.saturating_add(1);
     }
 
     /// The run number of a newer run of our member that is active elsewhere, when one was shown: this run is

@@ -71,10 +71,11 @@ pub enum MessageKind {
         /// The probe that this pong answers.
         probe: MessageId,
     },
-    /// Sent to `to` alone by a member that holds no proof for the current session of `to`; it asks
+    /// Sent by a member that holds no proof for the current session of `to`; it asks
     /// `to` for that proof. When `to` claims a nickname that a member holds, the body is a
     /// [`NameHeld`](super::NameHeld) and the sender also repeats it for as long as it refuses `to`; else
-    /// the body is empty. Never gossiped. Addressed by author key, like `Pong`: a
+    /// the body is empty. It goes to `to` alone, and on the mesh when `to` claims the nickname of the sender and
+    /// no path to it is open. Addressed by author key, like `Pong`: a
     /// nickname is a label that two live sessions can share, and only the asked session answers.
     ProofRequest {
         /// The session whose proof is asked for, by author key.

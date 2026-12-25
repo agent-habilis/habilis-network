@@ -414,6 +414,16 @@ mod tests {
             },
             "the request names the member"
         );
+        let again = state
+            .proof_request_for(&alive, &me, &mesh)
+            .expect("the request did not go out yet");
+        let bytes_of =
+            |frame: &messages::Verified| frame.serialize().expect("serialize").into_bytes();
+        assert_ne!(
+            bytes_of(&again),
+            bytes_of(&request),
+            "a request that goes again is a new frame: the mesh carries a frame once"
+        );
         state.note_proof_request_sent(&alive.key(), None);
         assert!(
             state.proof_request_for(&alive, &me, &mesh).is_none(),

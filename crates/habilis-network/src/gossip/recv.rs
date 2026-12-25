@@ -1292,8 +1292,10 @@ async fn auto_pong(message: &Verified, state: &EventLoopState, context: &Handler
 /// this session, sent to the asker alone. The answer goes to the endpoint the asker is known by, or
 /// back on the connection of the request when that is an unlinked arrival (a dial back, to that
 /// authenticated arrival only). The path is checked before the answer takes a slot of the per-minute
-/// cap, so an answer that cannot go out costs no slot. No path means no answer, and the asker asks
-/// again by the retry rule of the proof exchange. A send that fails after the slot was taken keeps
+/// cap, so an answer that cannot go out costs no slot. An asker of our own nickname whose request came
+/// from the mesh gets the answer on the mesh when no unicast goes to it: a mesh does not link each 2 members.
+/// Each other asker with no path gets no answer, and it asks again by the retry rule of the proof
+/// exchange. A send that fails after the slot was taken keeps
 /// the slot and the 60 s window of the asker, so the first retry that can work is the one at 90 s:
 /// the one at 30 s is refused.
 async fn answer_proof_request(
@@ -1315,10 +1317,12 @@ async fn answer_proof_request(
         }
         return;
     }
-    let Some(eid) = return_path(state, &message.key()) else {
+    let path = return_path(state, &message.key());
+    let by_mesh = message.author == *context.author && state.unicast_arrival.is_none();
+    if path.is_none() && !by_mesh {
         tracing::debug!(target: "habilis_network::gossip", asker = %message.author, "proof answer skipped: no path");
         return;
-    };
+    }
     let Some(answer) = state.proof_answer(
         to,
         &message.key(),
@@ -1332,19 +1336,30 @@ async fn answer_proof_request(
     // The connection that the request came on is authenticated by the transport: when the answer goes to that
     // endpoint, a dial back in the background is allowed, as for the ask (an asker that only dialed us has no
     // gossip link and no connection of ours). One answer for each asker and window, and the cap, stay.
-    let came_on_it = state.unicast_arrival == Some(eid);
-    let sent = match answer.serialize() {
-        Ok(bytes) if came_on_it => transport::send_dialing_back(eid, bytes, state).await,
-        Ok(bytes) => transport::send_best_effort(eid, bytes, state).await,
-        Err(_) => false,
+    let came_on_it = path.is_some_and(|eid| state.unicast_arrival == Some(eid));
+    let mut sent = match (answer.serialize(), path) {
+        (Ok(bytes), Some(eid)) if came_on_it => {
+            transport::send_dialing_back(eid, bytes, state).await
+        }
+        (Ok(bytes), Some(eid)) => transport::send_best_effort(eid, bytes, state).await,
+        _ => false,
     };
+    // The mesh carries a frame once, so the answer that this run holds goes nowhere there a second time.
+    if !sent
+        && by_mesh
+        && let Ok(bytes) = state.own_joined(context.mesh, context.author).serialize()
+    {
+        sent = context.sender.broadcast(bytes).await.is_ok();
+    }
     if !sent {
         tracing::debug!(target: "habilis_network::gossip", asker = %message.author, "proof answer skipped: the send failed");
     }
     // The proof exchange opens the path to the asker, so the own slices go out now, not on the tick.
     let asker = message.key();
     backfill::owe(state, asker, Instant::now());
-    if backfill::send_to(state, eid, came_on_it).await {
+    if let Some(eid) = path
+        && backfill::send_to(state, eid, came_on_it).await
+    {
         state.owed_backfill.remove(&asker);
     }
 }
@@ -1846,7 +1861,7 @@ fn retain_refused_peer_info_address(message: &Verified, state: &mut EventLoopSta
 }
 
 /// A copy of a `joined` frame gives back the proof that its session lost, and nothing else. A member signs its
-/// answer to a proof request once for each run, so an asker that dropped the proof of that session (the session left
+/// unicast answer to a proof request once for each run, so an asker that dropped the proof of that session (the session left
 /// the roster and came back, or its pending proof was dropped at a cap) gets the same frame again, and the frame is a
 /// duplicate there. A session that is live gets its proof back as an active proof. Any other session (a quiet one, or
 /// one that the nickname gate refused and so is not in the roster) gets it back as a PENDING proof: valid and
@@ -2307,7 +2322,7 @@ mod first_contact_tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, atomic};
     use std::time::{Duration, Instant as std_Instant};
-    use std::{future, iter, net};
+    use std::{future, iter, mem, net};
     use tokio::sync::{broadcast, mpsc};
     use tokio::{task as tokio_task, time as tokio_time};
     struct Inert;
@@ -2403,6 +2418,380 @@ mod first_contact_tests {
                 sink: &self.sink,
             }
         }
+    }
+
+    /// A node with the nickname `dup` and its own member key, and the 2 frames by which it says that it is
+    /// there: its address card and its beat.
+    async fn twin(seed: u8) -> (Node, EventLoopState, Vec<Bytes>) {
+        let mut node = Node::spawn().await;
+        let state = fresh_state();
+        node.identity = (*state.identity).clone();
+        node.our_pubkey = node.identity.author_key();
+        node.author = nick("dup");
+        let address = iroh::EndpointAddr::new(endpoint_id(seed));
+        let json = peer_info_json(&node.mesh, &endpoint_key(seed), &address, &node.identity);
+        let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+        let card = Message::new_peer_info(&node.mesh, &node.author, body);
+        let beat = Message::new_alive(&node.mesh, &node.author);
+        let said = [card, beat].map(|frame| signed_bytes(frame, &node.identity));
+        (node, state, said.to_vec())
+    }
+
+    fn signed_bytes(frame: Message, by: &Identity) -> Bytes {
+        let text = frame.sign(by).serialize().expect("serialize");
+        text.into_bytes()
+    }
+
+    /// The frames that `node` put on the mesh after the first `read` ones.
+    fn on_the_mesh_after(node: &Node, read: usize) -> Vec<Bytes> {
+        let mut frames = node.sender.broadcast_frames();
+        frames
+            .split_off(read)
+            .into_iter()
+            .map(Bytes::from)
+            .collect()
+    }
+
+    /// The mesh between the nodes of a test: each frame that a node puts on it goes to each other node. As the
+    /// overlay does for a while, it keeps what it carried: a frame with the bytes of one of them goes nowhere.
+    #[derive(Default)]
+    struct TestMesh {
+        carried: HashSet<Bytes>,
+    }
+
+    impl TestMesh {
+        /// Give each node what another one said, then what each put on the mesh after the first `read` frames
+        /// of its own, for 4 rounds. `read` counts those frames up.
+        async fn carry(
+            &mut self,
+            nodes: &mut [(&Node, &mut EventLoopState)],
+            read: &mut [usize],
+            mut said: Vec<(usize, Bytes)>,
+        ) {
+            let mut app = Inert;
+            for _ in 0..4 {
+                for (from, frame) in mem::take(&mut said) {
+                    if !self.carried.insert(frame.clone()) {
+                        continue;
+                    }
+                    let seats = nodes.iter_mut().enumerate();
+                    for (to, (node, state)) in seats {
+                        if to != from {
+                            ingest_from(frame.clone(), state, &mut app, &node.context()).await;
+                        }
+                    }
+                }
+                let seats = nodes.iter().enumerate();
+                for (from, (node, _)) in seats {
+                    let new = on_the_mesh_after(node, read[from]);
+                    read[from] += new.len();
+                    said.extend(new.into_iter().map(|frame| (from, frame)));
+                }
+            }
+        }
+    }
+
+    /// Carry between 2 nodes. Gives the count of frames that each put on the mesh.
+    async fn carry_between(
+        (first, first_state, first_said): (&Node, &mut EventLoopState, Vec<Bytes>),
+        (second, second_state, second_said): (&Node, &mut EventLoopState, Vec<Bytes>),
+    ) -> [usize; 2] {
+        let of_first = first_said.into_iter().map(|frame| (0, frame));
+        let of_second = second_said.into_iter().map(|frame| (1, frame));
+        let mut read = [0; 2];
+        TestMesh::default()
+            .carry(
+                &mut [(first, first_state), (second, second_state)],
+                &mut read,
+                of_first.chain(of_second).collect(),
+            )
+            .await;
+        read
+    }
+
+    /// 2 nodes `dup` with no link to each other. Each hears the frames of the other from `first_heard` on, and
+    /// the only address that it has for the other is the rendezvous when `at_the_rendezvous`.
+    fn each_node_of_dup_is_told(first_heard: usize, at_the_rendezvous: bool) {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network::lifecycle",
+                "uses your nickname dup",
+            );
+            let (first, mut first_state, first_said) = twin(21).await;
+            let (second, mut second_state, second_said) = twin(22).await;
+            if at_the_rendezvous {
+                first_state.rendezvous_id = Some(endpoint_id(22));
+                second_state.rendezvous_id = Some(endpoint_id(21));
+            }
+
+            let [of_first, of_second] = carry_between(
+                (&first, &mut first_state, first_said[first_heard..].to_vec()),
+                (
+                    &second,
+                    &mut second_state,
+                    second_said[first_heard..].to_vec(),
+                ),
+            )
+            .await;
+            first.endpoint.close().await;
+            second.endpoint.close().await;
+
+            let told = [&first_state, &second_state]
+                .map(|state| state.name_refusal(&nick("dup")).is_some());
+            assert_eq!(
+                told,
+                [true, true],
+                "a node of a shared nickname was not told, with {of_first} and {of_second} frames on the mesh"
+            );
+        });
+    }
+
+    /// **2 nodes of 1 nickname with no link to each other each read that the name is shared.** A mesh does not link
+    /// each 2 members: the frames of the other node of a nickname can come through the members between
+    /// them only, so each frame here is one that its node put on the mesh.
+    #[test]
+    fn two_nodes_of_a_nickname_with_no_link_each_read_that_the_name_is_shared() {
+        each_node_of_dup_is_told(0, false);
+    }
+
+    #[test]
+    fn a_node_of_a_shared_nickname_is_told_when_no_card_of_the_other_came() {
+        each_node_of_dup_is_told(1, false);
+    }
+
+    #[test]
+    fn a_node_of_a_shared_nickname_is_told_when_the_address_of_the_other_is_the_rendezvous() {
+        each_node_of_dup_is_told(0, true);
+    }
+
+    /// The start `joined` of the newer run is sent once: an older run that missed it, with no link to the
+    /// newer, asks, and the proof comes back on the mesh.
+    #[test]
+    fn an_older_run_with_no_link_to_the_newer_reads_that_it_is_superseded() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network::lifecycle",
+                "a newer run of our member is active",
+            );
+            let (older, mut older_state, older_said) = twin(23).await;
+            let (newer, mut newer_state, newer_said) = twin(24).await;
+            newer_state.follows(&older_state);
+
+            carry_between(
+                (&older, &mut older_state, older_said),
+                (&newer, &mut newer_state, newer_said),
+            )
+            .await;
+            older.endpoint.close().await;
+            newer.endpoint.close().await;
+
+            assert_eq!(
+                (older_state.superseded_by(), newer_state.superseded_by()),
+                (Some(2), None),
+                "the runs that the older and the newer read as newer than their own"
+            );
+        });
+    }
+
+    /// A run that comes after an answer went on the mesh still gets one: the mesh carries a frame once, so
+    /// each answer there is a frame of its own.
+    #[test]
+    fn a_run_that_asks_after_an_answer_went_on_the_mesh_is_told_as_well() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network::lifecycle",
+                "a newer run of our member is active",
+            );
+            let (first, mut first_state, first_said) = twin(33).await;
+            let (second, mut second_state, second_said) = twin(34).await;
+            let (newest, mut newest_state, newest_said) = twin(35).await;
+            second_state.follows(&first_state);
+            newest_state.follows(&second_state);
+            let mut mesh = TestMesh::default();
+            let mut read = [0; 3];
+            let of_first = first_said.into_iter().map(|frame| (0, frame));
+            let of_newest = newest_said.into_iter().map(|frame| (1, frame));
+            mesh.carry(
+                &mut [(&first, &mut first_state), (&newest, &mut newest_state)],
+                &mut read[..2],
+                of_first.chain(of_newest).collect(),
+            )
+            .await;
+
+            let beat = Message::new_alive(&newest.mesh, &newest.author);
+            let mut said = vec![(1, signed_bytes(beat, &newest.identity))];
+            said.extend(second_said.into_iter().map(|frame| (2, frame)));
+            mesh.carry(
+                &mut [
+                    (&first, &mut first_state),
+                    (&newest, &mut newest_state),
+                    (&second, &mut second_state),
+                ],
+                &mut read,
+                said,
+            )
+            .await;
+            let frames = newest.sender.broadcast_frames();
+            for node in [first, second, newest] {
+                node.endpoint.close().await;
+            }
+
+            let parsed = frames
+                .iter()
+                .map(|frame| Message::parse(frame).expect("a frame of our own"));
+            let answers: Vec<_> = parsed
+                .filter(|message| {
+                    matches!(
+                        message.kind,
+                        MessageKind::Presence {
+                            subtype: protocol::PresenceSubtype::Joined
+                        }
+                    )
+                })
+                .map(|message| message.id)
+                .collect();
+            assert_eq!(
+                (
+                    second_state.superseded_by(),
+                    answers.len(),
+                    answers.first() != answers.last()
+                ),
+                (Some(3), 2, true),
+                "the newer run that the second run was told of, the answers of the newest, and whether they differ"
+            );
+        });
+    }
+
+    fn requests_on_the_mesh(node: &Node) -> usize {
+        let frames = node.sender.broadcast_frames();
+        let parsed = frames
+            .iter()
+            .map(|frame| Message::parse(frame).expect("a frame of our own"));
+        parsed
+            .filter(|message| matches!(message.kind, MessageKind::ProofRequest { .. }))
+            .count()
+    }
+
+    /// The mesh carries a request for our own nickname only: a session of another nickname waits for a path.
+    #[test]
+    fn a_session_of_another_nickname_with_no_path_waits_and_puts_no_request_on_the_mesh() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (node, mut state, _) = twin(25).await;
+            let bob = Identity::generate();
+            let mut app = Inert;
+            for _ in 0..2 {
+                let beat = Message::new_alive(&node.mesh, &nick("bob"));
+                ingest_from(
+                    signed_bytes(beat, &bob),
+                    &mut state,
+                    &mut app,
+                    &node.context(),
+                )
+                .await;
+            }
+            node.endpoint.close().await;
+
+            assert!(state.peers.contains(&bob.author_key()), "bob is a peer");
+            assert_eq!(
+                (requests_on_the_mesh(&node), state.proofs.deferred_len()),
+                (0, 1),
+                "the requests on the mesh and the asks that wait"
+            );
+        });
+    }
+
+    /// Each forged session of our nickname is a beat that its sender put on the mesh. What this node puts
+    /// there for them is under the ask budget of 1 destination, and a beat that comes again adds nothing.
+    #[test]
+    fn forged_sessions_of_our_nickname_cost_a_bounded_count_of_requests_on_the_mesh() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (node, mut state, _) = twin(26).await;
+            let forged: Vec<Bytes> = (0..20)
+                .map(|_| {
+                    let beat = Message::new_alive(&node.mesh, &node.author);
+                    signed_bytes(beat, &Identity::generate())
+                })
+                .collect();
+            let mut app = Inert;
+            let mut counted = Vec::new();
+            for _ in 0..2 {
+                for beat in &forged {
+                    ingest_from(beat.clone(), &mut state, &mut app, &node.context()).await;
+                }
+                counted.push(requests_on_the_mesh(&node));
+            }
+            node.endpoint.close().await;
+
+            assert_eq!(
+                counted,
+                [8, 8],
+                "requests on the mesh after 20 sessions, and after the same beats again"
+            );
+        });
+    }
+
+    /// An answer goes on the mesh to an asker of our own nickname whose request came from the mesh. An
+    /// asker of another nickname with no path gets none, and a request that came by unicast is answered by
+    /// unicast or not at all: here the last such one has the rendezvous as its only address.
+    #[test]
+    fn a_proof_answer_goes_on_the_mesh_to_a_namesake_that_asked_there_only() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut answered = Vec::new();
+            for (asker, by_unicast, at_the_rendezvous) in [
+                ("bob", false, false),
+                ("dup", true, false),
+                ("dup", true, true),
+                ("dup", false, false),
+            ] {
+                let (node, mut state, _) = twin(27).await;
+                let session = Identity::generate();
+                let mut app = Inert;
+                let seed = if at_the_rendezvous { 29 } else { 28 };
+                state.rendezvous_id = at_the_rendezvous.then(|| endpoint_id(seed));
+                let address = iroh::EndpointAddr::new(endpoint_id(seed));
+                let json = peer_info_json(&node.mesh, &endpoint_key(seed), &address, &session);
+                let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+                let card = Message::new_peer_info(&node.mesh, &nick(asker), body);
+                ingest_from(
+                    signed_bytes(card, &session),
+                    &mut state,
+                    &mut app,
+                    &node.context(),
+                )
+                .await;
+                state.unicast_arrival = by_unicast.then(|| endpoint_id(29));
+                let ask = Message::new_proof_request(&node.mesh, &nick(asker), node.our_pubkey);
+                ingest_from(
+                    signed_bytes(ask, &session),
+                    &mut state,
+                    &mut app,
+                    &node.context(),
+                )
+                .await;
+                node.endpoint.close().await;
+
+                let frames = node.sender.broadcast_frames();
+                let parsed = frames
+                    .iter()
+                    .map(|frame| Message::parse(frame).expect("a frame of our own"));
+                let mut own = parsed.filter(|message| message.author == node.author);
+                answered.push(own.any(|message| {
+                    matches!(
+                        message.kind,
+                        MessageKind::Presence {
+                            subtype: protocol::PresenceSubtype::Joined
+                        }
+                    )
+                }));
+            }
+
+            assert_eq!(
+                answered,
+                [false, false, false, true],
+                "whether the answer went on the mesh: to bob, to a namesake by unicast with a path and with \
+                 none, to a namesake by the mesh"
+            );
+        });
     }
 
     /// The frame of an app frame test: tag `tag`, to `to`, with the body `text`.
@@ -11388,7 +11777,7 @@ mod dedup_counter_tests {
         );
     }
 
-    /// A member signs its answer to a proof request once for each run, so every asker gets the same frame. An
+    /// A member signs its unicast answer to a proof request once for each run, so each asker gets the same frame. An
     /// asker that dropped the proof of that session (the session left the roster and came back) gets the frame
     /// again, and the frame is a duplicate there: dropped before anything reads its proof. The proof must come
     /// back for a session that is in the roster, with none of the other effects of the frame (it is no arrival
