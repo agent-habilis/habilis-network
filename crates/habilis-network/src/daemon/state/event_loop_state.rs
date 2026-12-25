@@ -2305,6 +2305,8 @@ impl EventLoopState {
             return;
         }
         self.rival_holders.insert(signer, sender);
+        // It is in the mesh: no `Join` waits for it any more.
+        self.later_rungs.join_wanted.remove(&sender);
         if !self
             .rendezvous_flags
             .contains(&RendezvousFlag::HostsRendezvous)

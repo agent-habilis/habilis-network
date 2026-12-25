@@ -669,6 +669,12 @@ pub(super) async fn start_later_rung_probe_if_due(
         state.later_rungs = beacon::LaterRungs::default();
         return;
     }
+    // A `Join` whose session round failed waits for nothing.
+    let admission = &state.webrtc_admission;
+    state
+        .later_rungs
+        .join_wanted
+        .retain(|holder| admission.negotiating(*holder) || !admission.has_failed_round(holder));
     if probe.is_some() || !rival_recheck_applies(arm.policy, arm.params.bind_ports.is_empty()) {
         return;
     }
@@ -1268,6 +1274,27 @@ mod tests {
                 sink: &self.sink,
             };
             super::apply_later_rung_answer(&mut self.state, &context, answer).await;
+        }
+
+        /// The verdict of a probe, given as the loop gives it.
+        async fn apply_outcome(
+            &mut self,
+            params: &beacon::RendezvousParams,
+            outcome: probe::DirectOutcome,
+        ) {
+            let context = HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: &self.identity,
+                our_pubkey: self.identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &self.sink,
+            };
+            probe::on_outcome(outcome, &mut self.state, &context).await;
         }
 
         /// The graft of a proven `peer`, at a member that wants `max_connections` links.
@@ -3720,6 +3747,132 @@ mod tests {
                 assert!(
                     !member.state.later_rungs.join_wanted.contains(&holder),
                     "the Join was not asked for"
+                );
+            },
+        );
+    }
+
+    /// A member whose first answer about `holder` probed it in vain, and the verdict of the
+    /// probe: the `Join` waits.
+    async fn probed_holder(
+        params: &beacon::RendezvousParams,
+        holder: iroh::EndpointId,
+        now: &mut clock::Instant,
+    ) -> (Member, probe::DirectOutcome) {
+        let mut member = Member::new(params).await;
+        lookup_only_with_webrtc(&mut member);
+        let (proven, mut verdicts) = mpsc::unbounded_channel();
+        member.state.direct_proven = proven;
+        ask_the_second_relay(&mut member.state, &unserved_list(), now);
+        member
+            .apply_later(params, beacon::WhoAnswer::Rival(holder))
+            .await;
+        assert!(
+            member.state.later_rungs.join_wanted.contains(&holder),
+            "the premise: the Join waits for the probe"
+        );
+        let verdict = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
+        let outcome = verdict.expect("a verdict in time").expect("a verdict");
+        (member, outcome)
+    }
+
+    #[test]
+    fn a_probe_that_fails_ends_the_wait_for_the_join() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let params = public_params();
+                let holder = iroh::SecretKey::generate().public();
+                let mut now = clock::Instant::now();
+                let (mut member, outcome) =
+                    Box::pin(probed_holder(&params, holder, &mut now)).await;
+
+                member.apply_outcome(&params, outcome).await;
+
+                assert!(
+                    !member.state.later_rungs.join_wanted.contains(&holder),
+                    "a later graft would still ask with a Join"
+                );
+                member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    #[test]
+    fn a_session_round_that_fails_ends_the_wait_for_the_join() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let params = public_params();
+                let holder = iroh::SecretKey::generate().public();
+                let mut now = clock::Instant::now();
+                let (mut member, _outcome) =
+                    Box::pin(probed_holder(&params, holder, &mut now)).await;
+                let arm = super::CohostArm {
+                    policy: CoHostPolicy::EagerProbed,
+                    params: &params,
+                    started: clock::Instant::now(),
+                };
+                let node = member.endpoint.id();
+                super::start_later_rung_probe_if_due(
+                    &mut member.state,
+                    &arm,
+                    true,
+                    &mut None,
+                    node,
+                )
+                .await;
+                let waits = member.state.later_rungs.join_wanted.contains(&holder);
+
+                member.state.webrtc_admission.note_round_failed(holder);
+                super::start_later_rung_probe_if_due(
+                    &mut member.state,
+                    &arm,
+                    true,
+                    &mut None,
+                    node,
+                )
+                .await;
+
+                assert!(waits, "with no failed round, the Join still waits");
+                assert!(
+                    !member.state.later_rungs.join_wanted.contains(&holder),
+                    "a later graft would still ask with a Join"
+                );
+                member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    #[test]
+    fn a_holder_that_is_in_the_mesh_again_ends_the_wait_for_the_join() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let params = public_params();
+                let holder = iroh::SecretKey::generate().public();
+                let mut member = Member::new(&params).await;
+                member.state.later_rungs.join_wanted.insert(holder);
+                let own = member.endpoint.id();
+
+                // Its `PeerInfo` says that it holds the rendezvous, so the gossip reaches it.
+                member.state.note_rival_beacon_flag(
+                    own,
+                    Identity::generate().author_key(),
+                    holder,
+                    RivalFlag {
+                        held: true,
+                        proven: true,
+                    },
+                    clock::Instant::now(),
+                );
+
+                assert!(
+                    !member.state.later_rungs.join_wanted.contains(&holder),
+                    "a later graft would still ask with a Join"
                 );
             },
         );

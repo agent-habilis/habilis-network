@@ -221,6 +221,8 @@ pub(crate) async fn on_outcome(
         state.note_path_proven(peer);
         graft_proven(state, context, peer).await;
     } else if state.demote_unproven(peer) {
+        // No path to wait for: a `Join` of this peer waits no longer.
+        state.later_rungs.join_wanted.remove(&peer);
         tracing::info!(target: transport::LOG_TARGET, %peer, "no direct path within the probe deadline; peer stays relay-only");
     } else {
         tracing::debug!(target: transport::LOG_TARGET, %peer, "late probe verdict ignored; the peer is no longer pending");
