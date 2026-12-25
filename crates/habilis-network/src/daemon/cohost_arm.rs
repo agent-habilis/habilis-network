@@ -747,7 +747,7 @@ pub(super) async fn apply_later_rung_answer(
         EndpointAddr::new(holder)
     };
     let needs_lane = webrtc::lane_needs::needs_webrtc_lane(&known)
-        || webrtc::lane_needs::needs_webrtc_lane(&context.endpoint.addr());
+        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
     let joins = probe::ensure_direct(state, context, holder, &known);
     if state.direct.get(&holder) == Some(&DirectState::Pending)
         && (needs_lane || state.webrtc_admission.negotiating(holder))
@@ -3516,6 +3516,7 @@ mod tests {
         params: &beacon::RendezvousParams,
         relay: &iroh::RelayUrl,
     ) -> Member {
+        use crate::transport::UdpTransport;
         use iroh::RelayMode;
         use iroh::endpoint::{Builder, presets};
 
@@ -3529,6 +3530,7 @@ mod tests {
             .await
             .expect("the endpoint reaches its relay");
         let mut member = Member::with_endpoint(params, endpoint).await;
+        member.state.local_udp_transport = UdpTransport::Absent;
         member.state.relay_transport = PayloadPath::DirectOnly;
         member
     }
