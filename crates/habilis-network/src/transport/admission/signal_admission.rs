@@ -439,7 +439,7 @@ impl SignalAdmission {
         }
     }
 
-    /// The network of this node changed (an outage, or another address of its own): the rounds that failed before it
+    /// The network of this node changed (an outage, or a new own address that says so): the rounds that failed before it
     /// say nothing about the paths of now. The peers that rest are offered again at once, and the next failure starts
     /// at the first step of the wait.
     pub(crate) fn note_network_changed(&self) {

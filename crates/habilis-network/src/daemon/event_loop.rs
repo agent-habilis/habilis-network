@@ -1566,8 +1566,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         );
     }
 
-    /// The endpoint published its own address. One that differs from the address of our last flood goes out now, and
-    /// the members that rest after a failed round are offered again: the paths are others.
+    /// The endpoint published its own address. One that differs from the address of our last flood goes out now. One
+    /// that names another network also has the members that rest after a failed round offered again.
     async fn own_address(&mut self, address: EndpointAddr) {
         self.state.idle.ext.address += 1;
         if self.state.note_own_address(&address) {

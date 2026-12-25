@@ -99,7 +99,7 @@ pub(crate) enum RoundEvent {
         /// The start of the rest.
         since: Instant,
     },
-    /// The network of this node changed: an outage ended, or the node has another address. A round that failed on the
+    /// The network of this node changed: an outage ended, or a new own address says so. A round that failed on the
     /// paths of before says nothing about the paths of now. What a peer refused for is not a path, and stays.
     NetworkChanged,
     /// The peer names another address. That is the word of the peer, so it counts for less than

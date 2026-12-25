@@ -222,7 +222,7 @@ mod tests {
     /// What happens to the node.
     type Event = fn(&mut EventLoopState);
 
-    /// **An event that ends the waits gives no member another place.** An outage and another address of the node end
+    /// **An event that ends the waits gives no member another place.** An outage and another IP address of the node end
     /// what the rounds said. They are no round, so the order stays.
     #[test]
     fn an_outage_and_another_address_leave_the_order_as_it_is() {
@@ -340,7 +340,7 @@ mod tests {
     }
 
     /// **A change of the network ends each wait after a failed round.** A pair whose fault lasted for minutes is offered
-    /// at once when this node finds an outage or gets another address, and not after the rest of a long wait.
+    /// at once when this node finds an outage or gets another IP address, and not after the rest of a long wait.
     #[test]
     fn a_change_of_the_network_ends_the_wait_after_a_failed_round() {
         for seconds in [5, 40, 70, 300] {

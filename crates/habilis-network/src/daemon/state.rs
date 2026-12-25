@@ -3641,7 +3641,7 @@ mod tests {
         );
     }
 
-    /// **Another address of our own ends the wait after a failed round, and the same address does not.** The rounds
+    /// **Another IP address of our own ends the wait after a failed round, and the same address does not.** The rounds
     /// that failed took the paths of before, and the endpoint publishes an address that is the same too.
     #[test]
     fn another_own_address_ends_the_wait_after_a_failed_round() {
@@ -3667,6 +3667,39 @@ mod tests {
                 !state.webrtc_admission.is_resting(&peer),
                 "the wait of before is over"
             );
+        });
+    }
+
+    /// **A move of this node to another relay does not end the wait after a failed round, and its first relay does.** A
+    /// round takes the relay of the peer, so another relay of our own gives it no other path. A node that had no relay
+    /// was offline, or it just started. Each of the 2 is due a flood: the peers have to learn the relay.
+    #[test]
+    fn a_move_to_another_relay_ends_no_wait_after_a_failed_round() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let ip: net::SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+            let no_relay = iroh::EndpointAddr::new(endpoint_id(1)).with_ip_addr(ip);
+            let relays: [iroh::RelayUrl; 2] = ["https://a.example", "https://b.example"]
+                .map(|url| url.parse().expect("a relay url"));
+            let [first, second] = relays.map(|relay| no_relay.clone().with_relay_url(relay));
+            let peer = endpoint_id(2);
+
+            for (flooded, current, rests, what) in [
+                (&first, &second, true, "a move to another relay"),
+                (&first, &no_relay, true, "the loss of the relay"),
+                (&no_relay, &first, false, "the first relay"),
+            ] {
+                let mut state = fresh_state();
+                state.last_flooded_addr = Some(flooded.clone());
+                state.webrtc_admission.note_round_failed(peer);
+
+                assert!(state.note_own_address(current), "{what} is due a flood");
+                assert_eq!(
+                    state.webrtc_admission.is_resting(&peer),
+                    rests,
+                    "whether the peer still rests after {what}"
+                );
+            }
         });
     }
 

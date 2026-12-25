@@ -1072,6 +1072,14 @@ fn state_file_holding_the_key_lock(
     state_file.map(|file| file.key_lock(key_lock))
 }
 
+/// Whether `now`, our own address, says that this node is on another network than at `before`: its IP addresses are
+/// others, or it has a relay and had none. A move from one relay to another says nothing of the network. A dial and a
+/// `WebRTC` round take the relay of the peer, so one that failed does not succeed for that.
+fn is_another_network(before: &EndpointAddr, now: &EndpointAddr) -> bool {
+    let has_relay = |address: &EndpointAddr| address.relay_urls().next().is_some();
+    !before.ip_addrs().eq(now.ip_addrs()) || (!has_relay(before) && has_relay(now))
+}
+
 impl EventLoopState {
     /// The shared state of `channel` as JSON.
     #[must_use]
@@ -1753,13 +1761,13 @@ impl EventLoopState {
     }
 
     /// The endpoint published `current` as its own address. Whether it is due a flood, see [`Self::address_flood_due`].
-    /// An address that is another one also ends the wait after each failed round: the paths are others.
+    /// Another network also ends the wait after each failed round, see [`is_another_network`].
     pub(crate) fn note_own_address(&self, current: &EndpointAddr) -> bool {
-        let due = self.address_flood_due(current);
-        if due {
+        let flooded = self.last_flooded_addr.as_ref();
+        if flooded.is_some_and(|flooded| is_another_network(flooded, current)) {
             self.note_network_changed();
         }
-        due
+        self.address_flood_due(current)
     }
 
     /// The network of this node changed: no wait after a failed round holds, of a lane or of the underlay.
