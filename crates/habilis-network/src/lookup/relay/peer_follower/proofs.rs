@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::lookup::HomePolicy;
 use crate::lookup::relay::peer_follower::{Cause, Health, Jitter, Measuring, PeerFollower};
 use crate::lookup::relay::rung_speed::RungSpeed;
-use crate::lookup::relay::{HomingTimes, should_evict_rung};
+use crate::lookup::relay::{self, HomingTimes};
 use crate::util::jitter::Spread;
 use crate::util::moment::Moment;
 use crate::util::tuning::RELAY_FAILURE_BACKOFF_MAX;
@@ -84,7 +84,7 @@ fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
 
         let failed = matches!(
             follower.health,
-            Health::Failing { reads, .. } if should_evict_rung(reads)
+            Health::Failing { reads, .. } if relay::should_evict_rung(reads)
         );
         let measures_for_it = matches!(
             follower.measuring,
@@ -147,7 +147,7 @@ fn a_kept_home_is_left_only_once_it_failed() {
         Cause::Failure { since: Second(0) }
     };
     follower.measuring = Measuring::Running { cause };
-    let dead = health == 2 && should_evict_rung(reads);
+    let dead = health == 2 && relay::should_evict_rung(reads);
 
     let speeds = [speed(0, 300), speed(1, 100)];
     let verdict = follower.measured(Some(&speeds), now, Spread::ZERO);
