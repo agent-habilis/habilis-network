@@ -480,6 +480,7 @@ fn shed_beacon(
         .rung_in(&params.bind_ports)
         .map(|index| params.bind_ports[index]);
     state.beacon_closing = Some(held.shed_then());
+    state.end_later_rung_asks();
     state.next_holder_probe = None;
     state.cancel_rendezvous_round();
     forget_the_shed_rung(state, params, released);
@@ -667,11 +668,11 @@ pub(super) async fn start_later_rung_probe_if_due(
     node: EndpointId,
 ) {
     if !holds {
-        state.later_rungs = beacon::LaterRungs::default();
+        state.end_later_rung_asks();
         return;
     }
     // A `Join` whose session round failed waits for nothing. The record of a failed round stays
-    // until a success, so a probe that runs keeps the `Join`.
+    // until a success, so the `Join` is kept while a probe runs or its verdict is unread.
     let mut wanted = mem::take(&mut state.later_rungs.join_wanted);
     wanted.retain(|holder| {
         state.probe_in_flight(*holder)
@@ -989,6 +990,7 @@ fn release_to_rival(
             .map(|index| arm.params.bind_ports[index]);
         state.beacon_closing = Some(held.shed_then());
     }
+    state.end_later_rung_asks();
     state.next_holder_probe = None;
     state.holder_contest = beacon::HolderContest::default();
     // A round that was running against our own beacon now has nothing to find.
@@ -3922,6 +3924,105 @@ mod tests {
                     "a later graft would still ask with a Join"
                 );
                 member.state.webrtc_admission.close();
+            },
+        );
+    }
+
+    /// The 3 ways a member that runs on lets go of its beacon.
+    #[derive(Debug, Clone, Copy)]
+    enum LetGo {
+        Rehome,
+        LowerRung,
+        Rival,
+    }
+
+    const EVERY_LET_GO: [LetGo; 3] = [LetGo::Rehome, LetGo::LowerRung, LetGo::Rival];
+
+    /// Let go of a beacon that `member` holds, as `way` does it.
+    async fn let_go(member: &mut Member, params: &mut beacon::RendezvousParams, way: LetGo) {
+        let beacon = beacon::Rendezvous::for_test(loopback_endpoint().await);
+        let mut rendezvous = Some(beacon);
+        match way {
+            LetGo::Rehome => {
+                let decision = lookup::RungDecision {
+                    from: None,
+                    rung: Some("https://moved.example/".parse().expect("a test URL")),
+                    change: lookup::RungChange::Rehome,
+                };
+                super::super::heal::apply_rung_change(
+                    &mut member.state,
+                    params,
+                    &mut rendezvous,
+                    decision,
+                );
+            }
+            LetGo::LowerRung => {
+                super::shed_beacon(&mut member.state, params, &mut rendezvous);
+            }
+            LetGo::Rival => {
+                let arm = super::CohostArm {
+                    policy: CoHostPolicy::EagerProbed,
+                    params,
+                    started: clock::Instant::now(),
+                };
+                super::release_to_rival(&mut member.state, &arm, &mut rendezvous);
+            }
+        }
+        assert!(rendezvous.is_none(), "the premise: {way:?} lets go");
+    }
+
+    #[test]
+    fn an_answer_that_comes_after_the_beacon_is_let_go_is_dropped() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for way in EVERY_LET_GO {
+                    let mut params = public_params();
+                    let holder = iroh::SecretKey::generate().public();
+                    let mut member = Member::new(&params).await;
+                    lookup_only_with_webrtc(&mut member);
+                    let mut now = clock::Instant::now();
+                    ask_the_second_relay(&mut member.state, &unserved_list(), &mut now);
+
+                    let_go(&mut member, &mut params, way).await;
+                    member
+                        .apply_later(&params, beacon::WhoAnswer::Rival(holder))
+                        .await;
+
+                    assert!(
+                        !member.state.direct.contains_key(&holder),
+                        "{way:?}: the holder is linked by an ask of a beacon that is gone"
+                    );
+                    assert!(
+                        !member.state.later_rungs.join_wanted.contains(&holder),
+                        "{way:?}: a Join waits"
+                    );
+                    member.state.webrtc_admission.close();
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn the_wait_for_a_join_ends_as_the_beacon_is_let_go() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for way in EVERY_LET_GO {
+                    let mut params = public_params();
+                    let holder = iroh::SecretKey::generate().public();
+                    let mut member = Member::new(&params).await;
+                    member.state.later_rungs.join_wanted.insert(holder);
+
+                    let_go(&mut member, &mut params, way).await;
+
+                    assert!(
+                        !member.state.later_rungs.join_wanted.contains(&holder),
+                        "{way:?}: a proven path would still send the Join"
+                    );
+                }
             },
         );
     }

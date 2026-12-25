@@ -2524,6 +2524,13 @@ impl EventLoopState {
         }
     }
 
+    /// Forget the ask of the later relays, and every `Join` that waits for it. It goes where the
+    /// member lets go of its beacon: an answer that comes after is dropped, and a proven path
+    /// sends no `Join`.
+    pub(crate) fn end_later_rung_asks(&mut self) {
+        self.later_rungs = beacon::LaterRungs::default();
+    }
+
     /// Whether a direct-path probe of `peer` runs, or its verdict waits to be read.
     pub(crate) fn probe_in_flight(&self, peer: EndpointId) -> bool {
         self.direct_probes

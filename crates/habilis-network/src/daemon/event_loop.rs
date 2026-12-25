@@ -1394,6 +1394,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::HostsRendezvous);
+            // Also for a beacon that ended by itself, which no path lets go of.
+            self.state.end_later_rung_asks();
             self.holder_prober.retire(&mut self.prober_closes);
         }
         // A member that links to our beacon and that we do not know is a sign of another group.
