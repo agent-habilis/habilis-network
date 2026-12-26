@@ -1303,7 +1303,9 @@ mod tests {
             2,
             async {
                 let late: [(&str, LateNote); 4] = [
-                    ("a session", AdmissionGuard::note_session),
+                    ("a session", |guard| {
+                        guard.note_session_for(DialReason::Demand);
+                    }),
                     ("a refusal", AdmissionGuard::note_refused),
                     ("a failure", AdmissionGuard::note_failed),
                     ("2 turn-aways", |guard| {

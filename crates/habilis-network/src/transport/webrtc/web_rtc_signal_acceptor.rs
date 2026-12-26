@@ -16,6 +16,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
 use crate::transport::admission::{Refusal, SignalAdmission};
+use crate::transport::ceiling::DialReason;
 
 use crate::lookup::EndpointError;
 
@@ -293,7 +294,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    guard.note_session();
+                    guard.note_session_for(DialReason::Unprompted);
                     admission.report_answered(remote);
                     register_session_addr(&book, remote);
                     signal.close(0u32.into(), b"jsep done");

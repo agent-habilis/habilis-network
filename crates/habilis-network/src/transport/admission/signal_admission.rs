@@ -469,7 +469,7 @@ impl SignalAdmission {
     }
 
     /// Tests only: a round with `peer` ended in a session, with no round that says so (see
-    /// [`AdmissionGuard::note_session`]).
+    /// [`AdmissionGuard::note_session_for`]).
     #[cfg(test)]
     pub(crate) fn note_success(&self, peer: EndpointId) {
         self.lock().refused.note_session(peer, Instant::now());

@@ -6,6 +6,7 @@ use super::plan;
 use super::plan::Plan;
 use super::underlay_web_rtc::UnderlayWebRtc;
 use crate::transport::admission::AdmissionGuard;
+use crate::transport::ceiling::DialReason;
 use crate::transport::webrtc;
 
 use iroh::EndpointId;
@@ -167,7 +168,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
             .await
             {
                 Ok(()) => {
-                    guard.note_session();
+                    guard.note_session_for(DialReason::Demand);
                     // The acceptor of the other side nudges when it takes the
                     // session; the dialer must too. An underlay connection that
                     // was dialed before the session learns the address of the

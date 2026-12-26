@@ -69,12 +69,8 @@ impl AdmissionGuard {
     }
 
     /// This round ended in a session: the peer is not refusing us any more, so its wait starts over, and the session
-    /// takes its place in the ledger. The session is there also when the round was given up meanwhile.
-    pub(crate) fn note_session(&self) {
-        self.note_session_for(DialReason::Demand);
-    }
-
-    /// [`Self::note_session`] with whether the caller may evict at the ceiling.
+    /// takes its place in the ledger. The session is there also when the round was given up meanwhile. The `reason` says
+    /// whether it evicts at the ceiling.
     pub(crate) fn note_session_for(&self, reason: DialReason) {
         self.while_held(|refused, now| refused.note_session(self.peer, now));
         self.admission.register_session_for(self.peer, reason);
