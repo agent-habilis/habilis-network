@@ -150,6 +150,34 @@ fn each_event_encodes_to_its_fixture() {
     }
 }
 
+/// The tag of each cause, pinned by its own file: the fixture of the variant holds 1 cause only.
+#[test]
+fn each_cause_of_a_stalled_join_keeps_its_line() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let lines = [
+        (
+            JoinStall::NoPath,
+            include_str!("../../../wire-vectors/join-stall-no-path.json"),
+        ),
+        (
+            JoinStall::NobodyAnswered,
+            include_str!("../../../wire-vectors/join-stall-nobody-answered.json"),
+        ),
+    ];
+    for (cause, fixture) in lines {
+        let event = MembershipEvent::JoinStalled {
+            cause,
+            text: cause.message(false).to_owned(),
+        };
+        let json = serde_json::to_string(&event).expect("an event serializes");
+        assert_eq!(
+            Some(json.as_str()),
+            fixture.strip_suffix('\n'),
+            "{cause:?} encodes to another text"
+        );
+    }
+}
+
 /// The text of a fixture parses to the JSON that the fields of its event make, key by key.
 #[test]
 fn each_fixture_parses_to_the_fields_of_its_event() {
