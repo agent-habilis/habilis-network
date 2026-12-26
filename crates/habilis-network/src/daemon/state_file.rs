@@ -230,10 +230,9 @@ impl StateFile {
     pub(crate) fn write(&self, peer_count: usize, ready: bool) {
         use std::sync::atomic::Ordering;
 
-        match self.try_write(peer_count, ready) {
+        match self.try_write(peer_count, ready, &TEMP_COUNT) {
             Ok(()) => self.write_failing.store(false, Ordering::Relaxed),
             Err(error) => {
-                let _ = fs::remove_file(tmp_sibling(&self.path));
                 // Warn once per failing streak: the heartbeat retries every
                 // few seconds, and a full disk fails every one of them.
                 if !self.write_failing.swap(true, Ordering::Relaxed) {
@@ -298,7 +297,12 @@ impl StateFile {
         Ok(json)
     }
 
-    fn try_write(&self, peer_count: usize, ready: bool) -> io::Result<()> {
+    fn try_write(
+        &self,
+        peer_count: usize,
+        ready: bool,
+        temp_count: &atomic::AtomicU32,
+    ) -> io::Result<()> {
         // The state file carries the full mesh id, and whatever the application
         // published as discovery fields (possibly a bearer token).
         // It is born 0o600 below, but the enclosing directory must
@@ -311,29 +315,12 @@ impl StateFile {
 
         // No fsync: statusline is best-effort; kernel buffer-writeback
         // is plenty. Atomic rename still gives readers a consistent view.
-        let temp = tmp_sibling(&self.path);
-        // 0o600 at create, not chmod-after: an app's discovery fields may carry
-        // a bearer token, and a create-then-chmod sequence leaves a
-        // window where the token is written at the umask-default mode (often
-        // world-readable) — a local co-tenant polling the predictable tmp
-        // path could open an fd during that window (POSIX checks perms at
-        // open, not per read). Being born at 0o600 closes the window; the
-        // uniform mode also keeps the common (no-token) case indistinguishable.
-        let mut file = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create(true).truncate(true).mode(0o600);
-                options.open(&temp)?
-            }
-            #[cfg(not(unix))]
-            {
-                fs::File::create(&temp)?
-            }
-        };
-        file.write_all(&json)?;
-        fs::rename(&temp, &self.path)
+        let (mut file, temp) = new_temp(&self.path, temp_count)?;
+        file.write_all(&json)
+            .and_then(|()| fs::rename(&temp, &self.path))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&temp);
+            })
     }
 
     /// Delete the state file, and the member key and the run counter that live beside it, unless this
@@ -618,12 +605,46 @@ fn snapshot_of(path: &Path, value: &serde_json::Value) -> Result<ReadySnapshot, 
     })
 }
 
-fn tmp_sibling(path: &Path) -> PathBuf {
+/// How many names a write tries for its temp file.
+const TEMP_TRIES: u32 = 16;
+
+/// The count in the temp names of this process. It only grows.
+static TEMP_COUNT: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+
+/// A new file beside `path` for 1 write. A name that is taken can be the file of another owner, a link too: it is not
+/// removed, and `count` goes past it for good, so it blocks no later write.
+fn new_temp(path: &Path, count: &atomic::AtomicU32) -> io::Result<(fs::File, PathBuf)> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // 0o600 at create, not chmod-after: an app's discovery fields may carry a bearer token, and a create-then-chmod
+    // sequence leaves a window where the token is written at the umask-default mode (often world-readable).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    for _ in 0..TEMP_TRIES {
+        let temp = tmp_sibling(path, count.fetch_add(1, atomic::Ordering::Relaxed));
+        match options.open(&temp) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            opened => return opened.map(|file| (file, temp)),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "each name tried for a temp file beside {} is taken",
+            path.display()
+        ),
+    ))
+}
+
+fn tmp_sibling(path: &Path, count: u32) -> PathBuf {
     let mut file_name = path
         .file_name()
         .map(ffi::OsStr::to_os_string)
         .unwrap_or_default();
-    file_name.push(format!(".tmp.{}", process::id()));
+    file_name.push(format!(".tmp.{}.{count}", process::id()));
     path.with_file_name(file_name)
 }
 
@@ -639,7 +660,10 @@ mod tests {
 
     use crate::testing;
     use std::error::Error;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU32;
     use std::{env, fs, io, process};
     /// The variants of a public error hold a boxed source, so no third-party type is named in
     /// the public API. This builds them that way.
@@ -690,6 +714,135 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_write_goes_into_no_file_that_was_at_its_temp_name() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let folder = unique_path("temp-name");
+        fs::create_dir_all(&folder).expect("the test folder");
+        let mut wrong = Vec::new();
+        for case in ["link", "file"] {
+            let path = folder.join(format!("{case}.json"));
+            let notes = folder.join(format!("{case}.notes"));
+            let temp = folder.join(format!("{case}.json.tmp.{}.0", process::id()));
+            fs::write(&notes, "keep me").expect("a file that no write made");
+            if case == "link" {
+                symlink(&notes, &temp).expect("a link at the temp name");
+            } else {
+                fs::write(&temp, "keep me").expect("a file at the temp name");
+            }
+            let state_file = StateFile::new(
+                path.clone(),
+                &MeshId::from("abcd"),
+                &Nickname::from("treat-empire"),
+                &name("cool-team"),
+                &author(),
+            );
+            if let Err(error) = state_file.try_write(1, true, &AtomicU32::new(0)) {
+                wrong.push(format!("{case}: the write failed: {error}"));
+            }
+            let other = if case == "link" { &notes } else { &temp };
+            if fs::read_to_string(other).ok().as_deref() != Some("keep me") {
+                wrong.push(format!("{case}: the bytes of the other file"));
+            }
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                wrong.push(format!("{case}: no state file that is a regular file"));
+            }
+        }
+        fs::remove_dir_all(&folder).expect("the test folder goes");
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_write_with_each_temp_name_taken_fails_and_removes_no_file() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let folder = unique_path("temp-names-taken");
+        fs::create_dir_all(&folder).expect("the test folder");
+        let path = folder.join("s.json");
+        let names: Vec<PathBuf> = (0..super::TEMP_TRIES)
+            .map(|count| super::tmp_sibling(&path, count))
+            .collect();
+        for taken in &names {
+            fs::write(taken, "keep me").expect("a file that no write made");
+        }
+        let state_file = StateFile::new(
+            path.clone(),
+            &MeshId::from("abcd"),
+            &Nickname::from("treat-empire"),
+            &name("cool-team"),
+            &author(),
+        );
+        let refused = state_file.try_write(1, true, &AtomicU32::new(0));
+        let keeps = |taken: &&PathBuf| fs::read_to_string(taken).ok().as_deref() == Some("keep me");
+        let kept: usize = names.iter().filter(keeps).count();
+        let written = path.exists();
+        fs::remove_dir_all(&folder).expect("the test folder goes");
+        let error = refused.expect_err("each name that the write tries is taken");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        let text = error.to_string();
+        assert!(
+            text.contains("each name tried for a temp file beside")
+                && text.contains(&path.display().to_string()),
+            "the error tells where the taken names are: {text}"
+        );
+        assert_eq!(
+            kept,
+            names.len(),
+            "a write removes no file that it did not make"
+        );
+        assert!(!written, "no name was free, so no state file");
+    }
+
+    #[test]
+    fn a_write_after_each_tried_temp_name_was_taken_lands() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let folder = unique_path("temp-names-passed");
+        fs::create_dir_all(&folder).expect("the test folder");
+        let path = folder.join("s.json");
+        let names: Vec<PathBuf> = (0..super::TEMP_TRIES)
+            .map(|count| super::tmp_sibling(&path, count))
+            .collect();
+        for taken in &names {
+            fs::write(taken, "keep me").expect("a file that no write made");
+        }
+        let state_file = StateFile::new(
+            path.clone(),
+            &MeshId::from("abcd"),
+            &Nickname::from("treat-empire"),
+            &name("cool-team"),
+            &author(),
+        );
+        let own = AtomicU32::new(0);
+        let refused = state_file.try_write(1, true, &own);
+        let next = state_file.try_write(1, true, &own);
+        let landed = path.exists();
+        let _ = fs::remove_file(&path);
+        // The writer of the daemon, with the count of the process: its first write fails only when that count is still
+        // among the taken names.
+        ::habilis_network_test_tracing::allow_warn(
+            "habilis_network::lifecycle",
+            "state file write failed",
+        );
+        state_file.write(1, true);
+        state_file.write(1, true);
+        let keeps = |taken: &&PathBuf| fs::read_to_string(taken).ok().as_deref() == Some("keep me");
+        let kept: usize = names.iter().filter(keeps).count();
+        let written = path.exists();
+        fs::remove_dir_all(&folder).expect("the test folder goes");
+        let refused = refused.expect_err("each name that the first write tries is taken");
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{refused}");
+        assert!(
+            next.is_ok() && landed,
+            "the count went past the taken names, so the next write lands: {next:?}"
+        );
+        assert!(written, "a taken name blocks no later write of the daemon");
+        assert_eq!(
+            kept,
+            names.len(),
+            "a write removes no file that it did not make"
+        );
+    }
+
     #[test]
     fn failed_write_removes_temp_file() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -708,14 +861,23 @@ mod tests {
         state_file.write(1, true);
         state_file.write(1, true);
         drop(guard);
-        let temp = super::tmp_sibling(&path);
-        let leftover = temp.exists();
-        let _ = fs::remove_file(&temp);
+        let mut prefix = path.file_name().expect("a file name").to_os_string();
+        prefix.push(".tmp.");
+        let prefix = prefix.to_string_lossy().into_owned();
+        let entries = fs::read_dir(env::temp_dir()).expect("the temp directory can be read");
+        let temp_of_this_path = |entry: io::Result<fs::DirEntry>| {
+            let found = entry.ok()?.path();
+            let named = found.file_name()?.to_string_lossy().starts_with(&prefix);
+            named.then_some(found)
+        };
+        let leftover: Vec<PathBuf> = entries.filter_map(temp_of_this_path).collect();
+        for temp in &leftover {
+            let _ = fs::remove_file(temp);
+        }
         fs::remove_dir_all(&path).expect("the test directory can be removed");
         assert!(
-            !leftover,
-            "a failed write must not leave {}",
-            temp.display()
+            leftover.is_empty(),
+            "a failed write must not leave {leftover:?}"
         );
         let logged = logs.text();
         assert_eq!(
