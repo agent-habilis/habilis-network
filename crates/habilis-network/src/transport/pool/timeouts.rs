@@ -74,7 +74,7 @@ const SEND_ATTEMPT: Duration = DIAL_TIMEOUT
 
 /// The longest time that one call to send a directed frame takes before it gives a verdict. A call
 /// makes one attempt, and a second one after a lost connection (see `SEND_ATTEMPT` in the source:
-/// the dial, the wait for a direct path, and the send with its two waits for the peer). A caller
+/// the dial, the waits for a direct path, and the send with its two waits for the peer). A caller
 /// that waits for the dial of another is told when that connection is ready, so it sends its own
 /// frame and fits the same bound. A caller that must give up on a send for itself, and not decide
 /// before the engine does, reads this and adds a margin.
