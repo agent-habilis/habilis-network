@@ -17,7 +17,9 @@ use tokio::time;
 use super::claim::{claim, claim_again};
 use super::knock::{DOOR_ALPN, Knock, Lane};
 use super::{DoorPlan, Doors, Rendezvous, RendezvousParams, RungWatch};
-use crate::lookup::{self, EndpointRole, TransportHandles, TransportOpts};
+use crate::lookup::{
+    self, EndpointRole, RungChange, RungDecision, TransportHandles, TransportOpts,
+};
 use crate::protocol::crypto::Seed;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, RelayChoice};
 use crate::transport::PayloadPath;
@@ -599,5 +601,53 @@ fn the_close_of_the_doors_resolves_when_they_are_closed() {
             "it resolved before the doors closed"
         );
         beacon.shed_and_wait().await;
+    });
+}
+
+/// **After a rehome the new doors answer.** For a moment 2 endpoints with 1 door id are on a relay,
+/// the relay tells the older one, and iroh warns of it: allowed here only.
+#[test]
+fn the_new_doors_answer_after_a_rehome() {
+    run(async {
+        habilis_network_test_tracing::allow_warn(
+            "iroh::socket::transports::relay::actor",
+            "Relay server reports problem",
+        );
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let (knocks, _queue) = mpsc::channel(32);
+        let mut params = params(&mesh, knocks);
+        params.bootstrap_relay = Some(urls[0].clone());
+        let peer = client(&urls[0]).await;
+        let book = memory::MemoryLookup::new();
+        let mut slot = None;
+        assert!(claim(&params, &peer, &book, &mut slot).await, "the claim");
+        let joiner = client(&urls[0]).await;
+        for url in &urls {
+            let answer = knock(&joiner, door_of(&mesh, url), OPENS).await;
+            assert_eq!(answer, Some(peer.id()), "up on {url} before the rehome");
+        }
+
+        let mut state = testing::fresh_state();
+        let decision = RungDecision {
+            from: None,
+            rung: Some(urls[1].clone()),
+            change: RungChange::Rehome,
+        };
+        daemon::apply_rung_change(&mut state, &mut params, &mut slot, decision);
+        assert!(slot.is_none(), "the rehome shed the beacon");
+        assert!(
+            claim(&params, &peer, &book, &mut slot).await,
+            "the next claim"
+        );
+
+        for url in &urls {
+            let answer = knock(&joiner, door_of(&mesh, url), OPENS).await;
+            assert_eq!(answer, Some(peer.id()), "up on {url} after the rehome");
+        }
+        assert_eq!(params.doors.opened(), 2, "a new set was opened");
+        joiner.close().await;
+        slot.expect("the new beacon").shed_and_wait().await;
+        peer.close().await;
     });
 }
