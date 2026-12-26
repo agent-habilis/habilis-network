@@ -160,7 +160,7 @@ pub(super) async fn answer_knock(
     }
     // A refusal of an earlier link says nothing about a joiner that asks for one.
     state.graft_backoff.reset(joiner);
-    if probe::ensure_direct(state, context, joiner, &known) {
+    if probe::ensure_direct(state, context, joiner, &known) == probe::Ensured::Graft {
         probe::graft_proven(state, context, joiner).await;
     } else if !state.direct.contains_key(&joiner) {
         // No room for a probe and no lane: nothing was dialled.

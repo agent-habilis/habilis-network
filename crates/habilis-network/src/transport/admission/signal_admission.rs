@@ -610,6 +610,14 @@ impl SignalAdmission {
         self.lock().ceiling.has_room(peer)
     }
 
+    /// Whether a signalling round with `peer` runs.
+    pub(crate) fn holds_round(&self, peer: EndpointId) -> bool {
+        self.lock()
+            .slots
+            .get(&peer)
+            .is_some_and(|slot| slot.state.is_held())
+    }
+
     /// Whether a new session with `peer` fits without an eviction: [`Self::has_room`], with the
     /// rounds in flight counted as units. A round holds no unit until its session registers, so
     /// `has_room` alone lets every peer of a pass through, and the sessions then evict each other.

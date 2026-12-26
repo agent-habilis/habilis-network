@@ -780,7 +780,7 @@ pub(super) async fn apply_later_rung_answer(
     let address = address_on_every_relay(holder, state.later_rungs.ladder());
     lookup::add_peer_addr(&state.address_book, address.clone());
     let known = address_to_try(state, holder, address);
-    let joins = probe::ensure_direct(state, context, holder, &known);
+    let joins = probe::ensure_direct(state, context, holder, &known) == probe::Ensured::Graft;
     if !joins {
         // Only a path that is waited for keeps the `Join`: with no room and no lane, nothing does.
         if state.direct.get(&holder) == Some(&DirectState::Pending) {

@@ -105,15 +105,25 @@ pub(crate) fn direct_plan(facts: PeerFacts, room: impl FnOnce() -> bool) -> Dire
     }
 }
 
-/// Whether `peer` may be grafted right now. `false` means a probe is in
-/// flight or a `WebRTC` session is still being negotiated; the loop grafts on
-/// the [`DirectOutcome`] that follows, or the alive tick retries.
+/// What [`ensure_direct`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ensured {
+    /// The peer may be grafted now.
+    Graft,
+    /// A probe or a `WebRTC` round runs: the loop grafts on what follows it.
+    Dialing,
+    /// Nothing was dialled. The alive tick may try later.
+    Nothing,
+}
+
+/// Get `peer` ready for its graft. Anything but [`Ensured::Graft`] means that it may not be grafted
+/// now; the loop grafts on the [`DirectOutcome`] that follows, or the alive tick retries.
 pub(crate) fn ensure_direct(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
     peer: EndpointId,
     peer_addr: &iroh::EndpointAddr,
-) -> bool {
+) -> Ensured {
     let relay_allowed = state.relay_transport.relay_allowed();
     let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
         || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
@@ -133,10 +143,10 @@ pub(crate) fn ensure_direct(
         session,
     };
     match direct_plan(facts, room) {
-        DirectPlan::GraftOnRelay => return true,
+        DirectPlan::GraftOnRelay => return Ensured::Graft,
         DirectPlan::GraftProven => {
             state.direct.insert(peer, DirectState::Direct);
-            return true;
+            return Ensured::Graft;
         }
         DirectPlan::Wait { want_session } => {
             // A browser peer proves itself through `negotiate_session`; an IP peer's probe is already
@@ -152,8 +162,14 @@ pub(crate) fn ensure_direct(
                     peer,
                     peer_addr.clone(),
                 );
+                // A round can be refused: at the cap, or cooling off.
+                return if state.webrtc_admission.holds_round(peer) {
+                    Ensured::Dialing
+                } else {
+                    Ensured::Nothing
+                };
             }
-            return false;
+            return Ensured::Dialing;
         }
         DirectPlan::NoLane => {
             tracing::debug!(
@@ -161,7 +177,7 @@ pub(crate) fn ensure_direct(
                 %peer,
                 "a pair that needs the lane has no WebRTC handle to serve it: left alone"
             );
-            return false;
+            return Ensured::Nothing;
         }
         DirectPlan::NoRoom => {
             tracing::debug!(
@@ -171,7 +187,7 @@ pub(crate) fn ensure_direct(
                 holders = %state.unicast_pool.unit_holders(),
                 "no probe at the ceiling"
             );
-            return false;
+            return Ensured::Nothing;
         }
         DirectPlan::Probe => {}
     }
@@ -201,7 +217,7 @@ pub(crate) fn ensure_direct(
             running: Some(running),
         });
     });
-    false
+    Ensured::Dialing
 }
 
 /// Apply a probe's verdict: a proven peer is grafted, an unproven one is
