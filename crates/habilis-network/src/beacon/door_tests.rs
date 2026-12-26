@@ -123,6 +123,12 @@ async fn holder_of_doors(
     holder: EndpointId,
     knocks: mpsc::Sender<Knock>,
 ) -> Rendezvous {
+    holder_with_plan(&DoorPlan::of(mesh, knocks), holder).await
+}
+
+/// As [`holder_of_doors`], with a plan that the test keeps, to take from its limits as the loop
+/// does when a dial starts.
+async fn holder_with_plan(plan: &DoorPlan, holder: EndpointId) -> Rendezvous {
     let endpoint = lookup::build_endpoint(
         &LookupOpts::loopback(),
         None,
@@ -133,7 +139,7 @@ async fn holder_of_doors(
     .await
     .expect("loopback endpoint");
     let mut beacon = Rendezvous::for_test(endpoint);
-    beacon.doors = DoorPlan::of(mesh, knocks).open(holder, TransportOpts::default());
+    beacon.doors = plan.clone().open(holder, TransportOpts::default());
     beacon
 }
 
@@ -265,14 +271,18 @@ fn the_limits_hold_over_all_doors_and_each_knock_is_answered() {
         let mesh = mesh_with(&urls);
         let holder = member();
         let (knocks, mut queue) = mpsc::channel(32);
-        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        let plan = DoorPlan::of(&mesh, knocks);
+        let beacon = holder_with_plan(&plan, holder).await;
         let first = client(&urls[0]).await;
 
+        let answer = knock(&first, door_of(&mesh, &urls[0]), OPENS).await;
+        assert_eq!(answer, Some(holder), "answered on the first door");
+        let queued = queue.recv().await.expect("the first knock of the joiner");
+        plan.take(queued.joiner);
         for url in &urls {
-            let answer = knock(&first, door_of(&mesh, url), OPENS).await;
+            let answer = knock(&first, door_of(&mesh, url), ANSWERS).await;
             assert_eq!(answer, Some(holder), "answered on {url}");
         }
-        queue.recv().await.expect("the first knock of the joiner");
         assert!(queue.try_recv().is_err(), "1 knock in its cooldown");
 
         // As many new joiners as the whole budget, of which 1 is spent.
@@ -281,15 +291,17 @@ fn the_limits_hold_over_all_doors_and_each_knock_is_answered() {
             joiners.push(client(&urls[0]).await);
         }
         let started = time::Instant::now();
+        let mut admitted = 0;
         for joiner in &joiners {
             let answer = knock(joiner, door_of(&mesh, &urls[0]), ANSWERS).await;
             assert_eq!(answer, Some(holder), "answered past the budget too");
+            // A knock is queued before its answer is written.
+            if let Ok(queued) = queue.try_recv() {
+                plan.take(queued.joiner);
+                admitted += 1;
+            }
         }
         let refilled = started.elapsed().as_secs() + 1;
-        let mut admitted = 0;
-        while queue.try_recv().is_ok() {
-            admitted += 1;
-        }
         assert!(
             admitted >= DOOR_BURST - 1 && u64::from(admitted) < u64::from(DOOR_BURST) + refilled,
             "{admitted} knocks passed the budget in {refilled} s"

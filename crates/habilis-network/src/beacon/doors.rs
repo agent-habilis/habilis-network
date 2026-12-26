@@ -108,9 +108,14 @@ impl DoorPlan {
         self.opened.load(Ordering::SeqCst)
     }
 
-    /// A knock that the loop drops with no dial: its joiner is not shut out by the cooldown.
-    pub(crate) fn give_back(&self, joiner: EndpointId) {
-        self.limits.lock().give_back(joiner);
+    /// Whether a knock of `joiner` may lead to a dial now.
+    pub(crate) fn may_pass(&self, joiner: EndpointId) -> bool {
+        self.limits.lock().may_pass(joiner, Instant::now())
+    }
+
+    /// A knock of `joiner` starts a dial: it takes its cooldown and its place in the budget.
+    pub(crate) fn take(&self, joiner: EndpointId) {
+        self.limits.lock().take(joiner, Instant::now());
     }
 
     /// Open the doors, each off the caller. `holder` is the member that they name.

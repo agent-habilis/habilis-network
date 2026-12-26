@@ -102,12 +102,10 @@ impl DoorHandler {
 
     /// Give the knock of `joiner` to the loop, if there is room and the limits let it pass.
     fn queue(&self, joiner: EndpointId, lane: Lane) {
-        // Both under the lock of the limits, which every door shares: a knock that the limits
-        // refuse never holds a place that another one needs, and one that a full queue drops
-        // spends nothing and starts no cooldown.
-        let mut limits = self.limits.lock();
-        if let Ok(room) = self.knocks.try_reserve()
-            && limits.admit(joiner, Instant::now())
+        // The door only asks: the loop takes from the limits when a dial really starts. A knock that
+        // the limits refuse holds no place that another one needs.
+        if self.limits.lock().may_pass(joiner, Instant::now())
+            && let Ok(room) = self.knocks.try_reserve()
         {
             room.send(Knock {
                 joiner,

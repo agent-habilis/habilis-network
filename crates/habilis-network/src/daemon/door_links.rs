@@ -209,7 +209,8 @@ pub(super) fn note_door_answer(
     held
 }
 
-/// Link to the joiner of `knock`, or drop the knock and give its cooldown back.
+/// Link to the joiner of `knock`, or drop the knock. Only a knock that starts a dial takes from the
+/// limits.
 pub(super) async fn answer_knock(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
@@ -224,8 +225,9 @@ pub(super) async fn answer_knock(
         || joiner == context.endpoint.id()
         || state.holder_is_in_mesh(joiner)
         || (at_ceiling && !state.door_links.join_allowed(now))
+        // Asked again here: an earlier knock of the queue may have taken it.
+        || !params.doors.may_pass(joiner)
     {
-        params.doors.give_back(joiner);
         return;
     }
     tracing::info!(
@@ -263,6 +265,13 @@ pub(super) async fn answer_knock(
         && no_session
         && !state.relay_transport.relay_allowed()
         && !state.webrtc_admission.holds_round(joiner);
+    // A dial of it runs already: the knock adds none, and leaves its deadline as it is.
+    if state.direct.get(&joiner) == Some(&DirectState::Pending)
+        && !starts_a_round
+        && !state.relay_transport.relay_allowed()
+    {
+        return;
+    }
     let was_marked = state.direct.contains_key(&joiner);
     // A refusal of an earlier link says nothing about a joiner that asks for one.
     state.graft_backoff.reset(joiner);
@@ -277,9 +286,9 @@ pub(super) async fn answer_knock(
             state.direct.remove(&joiner);
         }
         forget_address(state, joiner);
-        params.doors.give_back(joiner);
         return;
     }
+    params.doors.take(joiner);
     if at_ceiling {
         state.door_links.start_join(joiner, now);
     } else {
@@ -292,6 +301,7 @@ pub(super) async fn answer_knock(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
@@ -301,7 +311,7 @@ mod tests {
 
     use super::{DoorLinks, answer_knock, expire, note_door_answer};
     use crate::daemon::handler_ctx::HandlerCtx;
-    use crate::daemon::state::EventLoopState;
+    use crate::daemon::state::{DirectState, EventLoopState};
     use crate::gossip::event::SilentSink;
     use crate::protocol::identity::Identity;
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
@@ -406,7 +416,7 @@ mod tests {
             let sender = MeshSender::new(sender);
             let relay: RelayUrl = "https://relay.example/".parse().expect("a literal URL");
             let secret = SecretKey::generate();
-            let params = beacon::RendezvousParams {
+            let mut params = beacon::RendezvousParams {
                 doors: beacon::DoorPlan::none(),
                 topic_id: topic,
                 id: secret.public(),
@@ -445,6 +455,8 @@ mod tests {
                     lane: beacon::Lane::AsItIs,
                     relay: relay.clone(),
                 };
+                // A budget of its own for each: the bound of the book is what is under test.
+                params.doors = beacon::DoorPlan::none();
                 answer_knock(&mut state, &context, &params, true, knock).await;
             }
 
@@ -793,5 +805,63 @@ mod tests {
             links.hold_claim_for(endpoint_id(4), end),
             "a holder not yet seen does, after the hold"
         );
+    }
+
+    #[test]
+    fn a_dial_takes_the_cooldown_and_a_knock_without_one_does_not() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let dialled = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, dialled, beacon::Lane::AsItIs, 8)
+                .await;
+            assert!(
+                !holder.params.doors.may_pass(dialled),
+                "a dial started with no cooldown"
+            );
+
+            state.relay_transport = PayloadPath::DirectOnly;
+            let busy = busy_rounds(&holder, &mut state);
+            let dropped = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, dropped, beacon::Lane::WebRtc, 8)
+                .await;
+            assert!(
+                holder.params.doors.may_pass(dropped),
+                "a knock with no dial took the cooldown"
+            );
+            drop(busy);
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// A probe of the joiner runs already: its knock adds no dial.
+    #[test]
+    fn a_knock_of_a_joiner_that_is_being_dialled_costs_nothing() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let joiner = SecretKey::generate().public();
+            state.direct.insert(joiner, DirectState::Pending);
+            let running = Arc::new(());
+            state.direct_probes.insert(joiner, Arc::downgrade(&running));
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 0)
+                .await;
+
+            assert!(
+                state.door_links.join_allowed(Instant::now()),
+                "it took the Join of the interval"
+            );
+            assert!(
+                state.door_links.waiting.is_empty(),
+                "it set a deadline on the running probe"
+            );
+            assert!(holder.params.doors.may_pass(joiner), "it took the cooldown");
+            holder.endpoint.close().await;
+        });
     }
 }
