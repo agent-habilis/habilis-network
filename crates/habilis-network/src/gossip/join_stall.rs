@@ -11,8 +11,11 @@ use crate::protocol::meshes::{LookupOpts, MeshName};
 /// The time that a joiner has no link to a member before it says why.
 pub(crate) const STALL_AFTER: Duration = Duration::from_secs(20);
 
-/// The time between two readings of the cause while there is still no link.
-pub(crate) const STALL_RECHECK: Duration = Duration::from_secs(5);
+/// The wait from the first reading of the cause to the second, while there is still no link.
+const STALL_RECHECK: Duration = Duration::from_secs(5);
+
+/// The wait between the readings after that: a lone node on a topic wakes seldom.
+const STALL_LATER: Duration = Duration::from_secs(15);
 
 /// Why a node that joined a mesh has no link to a member.
 ///
@@ -114,20 +117,24 @@ impl JoinWatch {
         }
     }
 
-    /// When the next reading is due, `None` once there is nothing to watch.
-    pub(crate) fn due(&self) -> Option<Instant> {
+    /// When the next reading is due: `None` for a node that has a link to a member, and for one
+    /// with nothing to watch. A linked node never wakes for this.
+    pub(crate) fn due(&self, linked: bool) -> Option<Instant> {
+        if linked {
+            return None;
+        }
         self.next
-    }
-
-    /// The node has a link to a member: the watch ends for good.
-    pub(crate) fn linked(&mut self) {
-        self.next = None;
     }
 
     /// The reading of `facts` at `now`. Gives the cause only when it differs from the last one.
     pub(crate) fn read(&mut self, facts: StallFacts, now: Instant) -> Option<JoinStall> {
         self.next?;
-        self.next = Some(now + STALL_RECHECK);
+        let wait = if self.last.is_none() {
+            STALL_RECHECK
+        } else {
+            STALL_LATER
+        };
+        self.next = Some(now + wait);
         let cause = stall_cause(facts);
         (self.last.replace(cause) != Some(cause)).then_some(cause)
     }
@@ -136,7 +143,8 @@ impl JoinWatch {
 #[cfg(test)]
 mod tests {
     use super::{
-        JoinStall, JoinWatch, STALL_AFTER, STALL_RECHECK, StallFacts, is_directory, stall_cause,
+        JoinStall, JoinWatch, STALL_AFTER, STALL_LATER, STALL_RECHECK, StallFacts, is_directory,
+        stall_cause,
     };
     use crate::daemon::params::derive_topic_mesh_with;
     use crate::directory::directory_mesh;
@@ -224,7 +232,7 @@ mod tests {
         let started = Instant::now();
         let watch = JoinWatch::new(started, true, false);
         assert_eq!(
-            watch.due(),
+            watch.due(false),
             Some(started + STALL_AFTER),
             "the first reading waits for the stall time"
         );
@@ -237,7 +245,7 @@ mod tests {
             JoinWatch::new(started, false, false),
             JoinWatch::new(started, true, true),
         ] {
-            assert_eq!(watch.due(), None, "nothing is due");
+            assert_eq!(watch.due(false), None, "nothing is due");
             assert_eq!(
                 watch.read(facts(true, false, false), started),
                 None,
@@ -256,7 +264,7 @@ mod tests {
         let first = watch.read(without_relay, now);
         assert_eq!(first, Some(JoinStall::NoRelay), "the first cause is said");
         assert_eq!(
-            watch.due(),
+            watch.due(false),
             Some(now + STALL_RECHECK),
             "the next reading is set"
         );
@@ -273,15 +281,26 @@ mod tests {
     }
 
     #[test]
-    fn the_first_link_ends_the_watch() {
+    fn a_node_with_a_link_has_nothing_due() {
+        let watch = JoinWatch::new(Instant::now(), true, false);
+        assert_eq!(watch.due(true), None, "no wake for a linked node");
+    }
+
+    #[test]
+    fn the_readings_after_the_second_come_less_often() {
         let started = Instant::now();
         let mut watch = JoinWatch::new(started, true, false);
-        watch.linked();
-        assert_eq!(watch.due(), None, "nothing is due after a link");
+        let alone = facts(true, true, false);
+        let mut now = started + STALL_AFTER;
+        for wait in [STALL_RECHECK, STALL_LATER, STALL_LATER] {
+            let _ = watch.read(alone, now);
+            assert_eq!(watch.due(false), Some(now + wait), "the wait after {now:?}");
+            now += wait;
+        }
         assert_eq!(
-            watch.read(facts(true, false, false), started),
-            None,
-            "nothing is said after a link"
+            (STALL_RECHECK.as_secs(), STALL_LATER.as_secs()),
+            (5, 15),
+            "one early second look, then a slow one"
         );
     }
 

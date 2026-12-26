@@ -1593,10 +1593,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// Says why this joiner has no link to a member yet, when the cause is new.
     fn join_check(&mut self) {
         self.state.idle.ext.deadlines += 1;
-        if self.state.overlay != Overlay::NeverMeshed {
-            self.join_watch.linked();
-            return;
-        }
         let facts = stall_facts(
             &self.rendezvous_params.lookups,
             self.parts.endpoint,
@@ -2303,7 +2299,7 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
-            () = sleep_until_opt(lp.join_watch.due()) => { lp.join_check(); },
+            () = sleep_until_opt(lp.join_watch.due(lp.state.overlay != Overlay::NeverMeshed)) => { lp.join_check(); },
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
                 Some(message) => { lp.ipc(message).await; },
