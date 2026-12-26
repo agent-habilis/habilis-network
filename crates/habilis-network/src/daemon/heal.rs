@@ -421,7 +421,7 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::testing;
     #[cfg(feature = "host")]
-    use crate::testing::fresh_state;
+    use crate::testing;
     #[cfg(feature = "host")]
     use crate::transport;
     #[cfg(feature = "host")]
@@ -697,6 +697,7 @@ mod tests {
     fn a_wake_voids_the_probe_that_was_in_flight() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             Box::pin(woken_member(async |state, context, params| {
+                // Shared with the task of the probe, which says when it has closed.
                 let closed = Arc::new(AtomicBool::new(false));
                 let mut probe = Some(slow_to_close(Arc::clone(&closed)));
                 let tick = tick_after(Duration::from_secs(15));
@@ -711,15 +712,16 @@ mod tests {
                     .await;
                 assert!(closed.load(Ordering::Acquire), "the close was waited for");
 
-                let mut probe = Some(slow_to_close(Arc::new(AtomicBool::new(false))));
-                super::run_heal(woke, state, context, params, &mut probe).await;
+                // Shared with the task of the probe, which says when it has closed.
+                let mut unread = Some(slow_to_close(Arc::new(AtomicBool::new(false))));
+                super::run_heal(woke, state, context, params, &mut unread).await;
                 let read = time::timeout(
                     Duration::from_millis(500),
-                    beacon::probe_outcome(&mut probe),
+                    beacon::probe_outcome(&mut unread),
                 )
                 .await;
                 assert!(read.is_err(), "nothing reads its verdict");
-                assert!(probe.is_none(), "the slot is free again");
+                assert!(unread.is_none(), "the slot is free again");
             }))
             .await;
         });
@@ -728,6 +730,7 @@ mod tests {
     /// A probe before a claim that dials until it is cancelled, then closes for a while, and then
     /// answers, as the task of a real one does.
     #[cfg(feature = "host")]
+    // Shared with the task of the probe, which outlives the call.
     fn slow_to_close(closed: Arc<AtomicBool>) -> beacon::RivalProbe {
         let (verdict, rx) = oneshot::channel();
         let (cancel, cancelled) = oneshot::channel();
@@ -752,7 +755,7 @@ mod tests {
     #[test]
     fn a_link_to_the_rendezvous_ends_the_tries() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut state = fresh_state();
+        let mut state = testing::fresh_state();
         let started = Instant::now();
         state.arm_after_start(started);
         state.note_rendezvous_link_up(started);
