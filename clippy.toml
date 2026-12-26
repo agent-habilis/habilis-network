@@ -35,6 +35,7 @@ disallowed-methods = [
     { path = "std::time::SystemTime::elapsed", reason = "panics in a browser: use habilis_network_util::clock, or n0_future::time::Instant in a crate without util" },
     { path = "tokio::time::Instant::now", reason = "panics in a browser: use n0_future::time::Instant" },
     { path = "tokio::spawn", reason = "panics in a browser: use n0_future::task::spawn" },
+    { path = "tokio::task::JoinSet::spawn", reason = "panics in a browser: use n0_future::task::JoinSet" },
     { path = "tokio::task::spawn_blocking", reason = "panics in a browser: there is no blocking pool" },
     { path = "tokio::time::sleep", reason = "panics in a browser: use n0_future::time::sleep" },
     { path = "tokio::time::sleep_until", reason = "panics in a browser: use n0_future::time::sleep" },
