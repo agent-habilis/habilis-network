@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use futures_util::future;
 use iroh::{Endpoint, EndpointId, RelayUrl, SecretKey};
+use n0_future::task::JoinSet;
 use n0_future::time;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::task::JoinSet;
 
 use crate::lookup::{self, EndpointRole, StoppableTask, TransportHandles, TransportOpts};
 use crate::protocol::meshes::{LookupOpts, Mesh, RelayChoice};
