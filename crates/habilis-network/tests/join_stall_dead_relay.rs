@@ -6,7 +6,7 @@
 
 use habilis_network::protocol::messages::Authored;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use habilis_network::embed::{
     AppClass, EventLoopState, HandlerCtx, InboundApp, JoinStall, NodeApp, NodeDriver, NodeEvent,
@@ -45,12 +45,20 @@ impl NodeDriver for Probe {
     type Ipc = serde_json::Value;
 }
 
+/// 1 stalled join, and when it came.
+#[derive(Debug, Clone, Copy)]
+struct Report {
+    cause: JoinStall,
+    topic: bool,
+    at: Instant,
+}
+
 /// Records every stalled join that the engine reports.
 #[derive(Default)]
-struct Stalls(Mutex<Vec<(JoinStall, bool)>>);
+struct Stalls(Mutex<Vec<Report>>);
 
 impl Stalls {
-    fn seen(&self) -> Vec<(JoinStall, bool)> {
+    fn seen(&self) -> Vec<Report> {
         self.0.lock().expect("no poison").clone()
     }
 }
@@ -58,7 +66,11 @@ impl Stalls {
 impl NodeSink for Stalls {
     fn emit(&self, event: NodeEvent) {
         if let NodeEvent::JoinStalled { cause, topic } = event {
-            self.0.lock().expect("no poison").push((cause, topic));
+            let at = Instant::now();
+            self.0
+                .lock()
+                .expect("no poison")
+                .push(Report { cause, topic, at });
         }
     }
 }
@@ -94,16 +106,6 @@ fn a_joiner_with_a_dead_relay_says_no_relay_once_and_a_creator_says_nothing() {
         let joiner_saw = Arc::new(Stalls::default());
         // the node writes to the sink and the test reads it
         let creator_saw = Arc::new(Stalls::default());
-        let joiner = spawn(
-            SetupKind::Topic {
-                mesh: derive_topic_mesh_with(&topic, dead_relay()).expect("derive the topic mesh"),
-                topic_string: topic.clone(),
-            },
-            "joiner",
-            // the same sink as above, for the node
-            Arc::clone(&joiner_saw),
-        )
-        .await;
         let lookups = dead_relay();
         let transport = MeshConfig::default_transport(&lookups);
         let creator = spawn(
@@ -120,17 +122,40 @@ fn a_joiner_with_a_dead_relay_says_no_relay_once_and_a_creator_says_nothing() {
         )
         .await;
 
-        // Nothing comes before the 20 s of the stall time.
-        time::sleep(Duration::from_secs(15)).await;
-        assert_eq!(joiner_saw.seen(), Vec::new(), "too early");
-        // Past the stall time and 2 readings after it.
-        time::sleep(Duration::from_secs(18)).await;
+        // Read before the setup of the joiner, so its stall time cannot start earlier.
+        let started = Instant::now();
+        let joiner = spawn(
+            SetupKind::Topic {
+                mesh: derive_topic_mesh_with(&topic, dead_relay()).expect("derive the topic mesh"),
+                topic_string: topic.clone(),
+            },
+            "joiner",
+            // the same sink as above, for the node
+            Arc::clone(&joiner_saw),
+        )
+        .await;
+        time::timeout(Duration::from_secs(90), async {
+            while joiner_saw.seen().is_empty() {
+                time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the joiner reports");
+        // The span of the 2 readings after the first report: 5 s, then 15 s.
+        time::sleep(Duration::from_secs(22)).await;
+        let reports = joiner_saw.seen();
+        let [report] = reports.as_slice() else {
+            panic!("one report, and no repeat while the cause holds: {reports:?}");
+        };
         assert_eq!(
-            joiner_saw.seen(),
-            vec![(JoinStall::NoRelay, true)],
-            "one report, and no repeat while the cause holds"
+            (report.cause, report.topic),
+            (JoinStall::NoRelay, true),
+            "a topic joiner with no relay connection"
         );
-        assert_eq!(creator_saw.seen(), Vec::new(), "a creator never reports");
+        let after = report.at.duration_since(started);
+        assert!(after >= Duration::from_secs(20), "too early: {after:?}");
+        let said = creator_saw.seen();
+        assert!(said.is_empty(), "a creator never reports: {said:?}");
 
         joiner.leave().await.expect("the joiner leaves");
         creator.leave().await.expect("the creator leaves");
