@@ -20,9 +20,13 @@ pub(crate) fn door_secret(source: Keying<'_>, relay: &RelayUrl) -> SecretKey {
 }
 
 /// The text of `relay` that both sides hash: scheme, host with no final dot, port written out,
-/// and path. The parse of a URL already lowers the case of the scheme and of the host.
+/// path, and the query if there is one (a custom relay can carry a token there). The parse of a URL already lowers the case of the scheme and of the host.
 fn canonical_relay(relay: &RelayUrl) -> String {
     let host = relay.host_str().unwrap_or_default().trim_end_matches('.');
     let port = relay.port_or_known_default().unwrap_or_default();
-    format!("{}://{host}:{port}{}", relay.scheme(), relay.path())
+    let query = relay
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    format!("{}://{host}:{port}{}{query}", relay.scheme(), relay.path())
 }

@@ -941,3 +941,39 @@ fn two_spellings_of_1_relay_url_name_1_door() {
         "another port is another relay"
     );
 }
+
+#[test]
+fn a_door_id_follows_the_query_of_the_relay_url() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mesh = open_mesh([7; SEED_LEN]);
+    let door = door_id(&mesh, "https://relay.example/?token=a");
+
+    assert_ne!(door, door_id(&mesh, "https://relay.example/"), "no query");
+    assert_ne!(
+        door,
+        door_id(&mesh, "https://relay.example/?token=b"),
+        "another token"
+    );
+}
+
+#[test]
+fn creator_and_joiner_with_a_password_get_the_same_door_id() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let url = "https://a.example/";
+    let password = Password::new("hunter2".to_owned());
+    let mut creator = open_mesh([7; SEED_LEN]);
+    creator.set_password(Password::new("hunter2".to_owned()));
+    let locked: LockedMesh = creator
+        .to_string()
+        .parse()
+        .expect("a mesh serializes to text that parses back");
+    let joiner = locked
+        .unlock(Some(&password))
+        .expect("the password in this test is the one the mesh was locked with");
+
+    assert_eq!(
+        door_id(&joiner, url),
+        door_id(&creator, url),
+        "the joiner knocks on the door of the creator"
+    );
+}

@@ -150,7 +150,7 @@ const ROWS: &[Row] = &[
     Row {
         file: "crypto-door-id-v1-wire-seed.hex",
         text: include_str!("../../wire-vectors/crypto-door-id-v1-wire-seed.hex"),
-        value: || door_id(Keying::Wire(&seed()), "https://relay.example/"),
+        value: || door_id(Keying::Wire(&seed()), "https://relay.example/?token=t"),
     },
     Row {
         file: "crypto-door-id-v1-secret-key.hex",
