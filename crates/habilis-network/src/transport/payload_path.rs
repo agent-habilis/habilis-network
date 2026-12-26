@@ -454,7 +454,7 @@ impl fmt::Display for Refusal {
 impl PathGate {
     /// What the gate read of `connection` when it does not admit it, and `None` when it admits
     /// it. The paths of the other connections of the remote are read only when the paths of this
-    /// one do not decide.
+    /// one alone do not admit it.
     pub(crate) fn refusal(&self, connection: &Connection) -> Option<Refusal> {
         let own = PathFact::of(connection);
         if gate_admits(&own, &[]) {
