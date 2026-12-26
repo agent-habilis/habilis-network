@@ -130,7 +130,7 @@ async fn spawn_proxy_that_blocks(
         .await
         .expect("a free loopback port");
     let address = listener.local_addr().expect("the bound address");
-    let (block, mut blocked) = mpsc::channel::<oneshot::Sender<()>>(1);
+    let (block, mut blocked): (mpsc::Sender<oneshot::Sender<()>>, _) = mpsc::channel(1);
     // The task ends with the runtime of the test, and its connections with it.
     tokio::spawn(async move {
         let mut connections = JoinSet::new();

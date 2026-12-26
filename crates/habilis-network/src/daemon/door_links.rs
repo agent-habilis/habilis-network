@@ -892,7 +892,7 @@ mod tests {
             state.relay_transport = PayloadPath::DirectOnly;
             let joiner = SecretKey::generate().public();
             state.direct.insert(joiner, DirectState::Pending);
-            let running = Arc::new(());
+            let running = Arc::new(()); // As a probe task holds it: the state sees that one runs.
             state.direct_probes.insert(joiner, Arc::downgrade(&running));
 
             holder
