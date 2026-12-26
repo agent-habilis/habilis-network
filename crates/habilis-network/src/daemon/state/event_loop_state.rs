@@ -2286,6 +2286,9 @@ impl EventLoopState {
         // The link is here: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&peer);
         self.door_links.take_join(peer);
+        if self.rendezvous_id != Some(peer) {
+            self.door_links.member_linked();
+        }
         self.linked_endpoints.insert(peer);
         self.zero_links_since = None;
         self.regraft_at.remove(&peer);

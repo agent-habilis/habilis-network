@@ -399,6 +399,8 @@ The holder then dials the joiner over every relay of the list, so a relay that r
 The link is a `Neighbor` request below the connection ceiling, and at the ceiling at most 1 `Join` in 15 s.
 A joiner takes 1 knock that leads to a dial in 15 s, and a node at most 8 at once and 1 more each second.
 An answer that names a holder outside the mesh of the joiner holds its claim of the rendezvous back for 30 s, once for each holder, so that no second group forms.
+The hold ends at the first link to a member. When the holder dies after its answer and before the link, the hold ends after its 30 s, and the next heal tick claims.
+A holder keeps in its address book the address of the last 32 joiners that knocked and were new to it.
 With no answer the joiner claims as it did before, so a holder with no doors, as one of 0.10.2, is joined as before.
 A mesh on the loopback port ladder, one with no relay and one with a single relay have no door.
 
