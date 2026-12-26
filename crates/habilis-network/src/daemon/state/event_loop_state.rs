@@ -2569,11 +2569,14 @@ impl EventLoopState {
     /// Remember whether a holder is known at `now`, for the next reclaim tick. When the word of the
     /// last one ended since the tick before, by a goodbye, by a `PeerInfo` without the flag or by its
     /// age, a new arbitration starts: no reading from before it counts, and the reclaim window opens
-    /// for the 2 asks of a claim.
+    /// for the 2 asks of a claim. In the window of a wake that waits for the end of the window
+    /// ([`Self::arm_after_wake`]).
     pub(crate) fn note_known_holder(&mut self, now: Instant) {
         if self.rival_holder_known(now) {
             self.rendezvous_flags.insert(RendezvousFlag::HolderKnown);
-        } else if self.rendezvous_flags.remove(&RendezvousFlag::HolderKnown) {
+        } else if self.wake_until.is_none_or(|until| now >= until)
+            && self.rendezvous_flags.remove(&RendezvousFlag::HolderKnown)
+        {
             self.claim_readings = ClaimReadings::default();
             self.open_reclaim_until(now + HOLDER_END_WINDOW);
         }

@@ -2798,6 +2798,36 @@ mod tests {
         }
     }
 
+    /// The process wakes, and the word of the holder ends a second later. The window of the wake walks no claim, so the 2
+    /// asks start when it is over.
+    #[test]
+    fn a_word_that_ends_in_the_window_of_a_wake_opens_the_claim_window_after_it() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut member = FreeAsker::new(tuning::heal_interval());
+        member.hears_the_holder();
+        member.now += Duration::from_secs(44);
+        member.next_heal = member.now + tuning::heal_interval();
+        member.state.arm_after_wake(member.now);
+
+        // The tick at the end of the window is after it.
+        let in_the_window = tuning::RECLAIM_WINDOW
+            .checked_sub(tuning::RECLAIM_INTERVAL)
+            .expect("the window holds 1 tick or more");
+        assert_eq!(
+            member.asks_before_a_claim_within(in_the_window),
+            None,
+            "a claim in the window of a wake"
+        );
+        assert_eq!(member.asks, 0, "asks in the window of a wake");
+        member.step();
+        assert_eq!(member.asks, 1, "asks at the first tick after the window");
+        assert_eq!(
+            member.asks_before_a_claim_within(CLAIM_BOUND),
+            Some(1),
+            "the asks that the claim still takes"
+        );
+    }
+
     /// The word of a holder counts from one of its frames to the next, and while we have a link to it.
     #[test]
     fn a_member_asks_nothing_while_the_word_of_a_holder_counts() {
