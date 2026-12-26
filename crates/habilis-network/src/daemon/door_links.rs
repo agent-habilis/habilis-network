@@ -344,7 +344,7 @@ mod tests {
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
-    use crate::transport::{MeshSender, PayloadPath};
+    use crate::transport::{BeaconBegun, MeshSender, PayloadPath};
     use crate::util::clock::Instant;
     use crate::util::tuning::{
         DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
@@ -454,7 +454,7 @@ mod tests {
                 relay_transport: PayloadPath::RelayAllowed,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
-                beacon_begun: crate::transport::BeaconBegun::default(),
+                beacon_begun: BeaconBegun::default(),
             };
             let mesh = MeshId::from("test");
             let author = testing::nick("holder");
@@ -547,7 +547,7 @@ mod tests {
                 relay_transport: PayloadPath::RelayAllowed,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
-                beacon_begun: crate::transport::BeaconBegun::default(),
+                beacon_begun: BeaconBegun::default(),
             };
             Self {
                 endpoint,

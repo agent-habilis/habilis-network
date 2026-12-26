@@ -22,7 +22,7 @@ use crate::lookup::{
 };
 use crate::protocol::crypto::Seed;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, RelayChoice};
-use crate::transport::PayloadPath;
+use crate::transport::{BeaconBegun, PayloadPath};
 use crate::util::tuning::{DOOR_BURST, DOOR_KNOCK, DOOR_MAX_CONNECTIONS};
 use crate::{daemon, testing};
 
@@ -530,7 +530,7 @@ fn params(mesh: &Mesh, knocks: mpsc::Sender<Knock>) -> RendezvousParams {
         relay_transport: PayloadPath::DirectOnly,
         bootstrap_relay: None,
         rung_tx: mpsc::unbounded_channel().0,
-        beacon_begun: crate::transport::BeaconBegun::default(),
+        beacon_begun: BeaconBegun::default(),
     }
 }
 
