@@ -576,6 +576,33 @@ Peers then see an immediate neighbor-down event instead of an idle timeout.
 - **Heartbeat layer** — the quiet set for peers past the keepalive window.
 - **Presentation layer** — the surfaced subset of the roster, behind the join-horizon gate.
 
+### 6.5 A joiner that has no link
+
+A node that joins by id, by invite or by topic says why when it has no link to a member 20 seconds after its start.
+The sink gets `NodeEvent::JoinStalled` with a `JoinStall` cause.
+A link to the rendezvous is not a link to a member.
+
+The first cause that holds is the one that it gives:
+
+| Cause | When it holds | What to check |
+| --- | --- | --- |
+| `NoRelay` | The mesh looks for members through a relay, and this node has no relay connection. | The network, the firewall and the relay address. |
+| `NoPath` | A member or the beacon answered, and no allowed path to it came up: the other end refused a relayed link, a probe is pending or found the relay only, or a `WebRTC` round got an answer and no data channel. | The firewall and NAT, or let the relay carry data. |
+| `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
+
+The node reads the cause again every 5 seconds, and it sends the event again only when the cause changes.
+The first link to a member ends the watch for the life of the run.
+The creator of a room and a loopback mesh have no watch.
+The event changes nothing else: the node joins and retries as before.
+
+The membership API carries it as JSON, so the `wasm` package shows it too:
+
+```json
+{"kind":"join_stalled","cause":"no_relay","text":"No link to a member yet: this node has no relay connection. Check the network, the firewall and the relay address."}
+```
+
+The C ABI has no event channel, so a C caller does not get it.
+
 ## 7. Message plane
 
 ### 7.1 The wire envelope
