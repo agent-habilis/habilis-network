@@ -2510,6 +2510,8 @@ impl EventLoopState {
     pub(crate) fn note_rendezvous_link_up(&mut self, now: Instant) {
         self.rendezvous_flags.insert(RendezvousFlag::Linked);
         self.rendezvous_flags.remove(&RendezvousFlag::Released);
+        // A link: the tries of a member that had none are over.
+        self.join_retry.stop();
         let periodic_visit = self
             .rendezvous_return_due
             .take()

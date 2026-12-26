@@ -407,6 +407,8 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::daemon::state::EventLoopState;
     #[cfg(feature = "host")]
+    use crate::daemon::state::RendezvousFlag;
+    #[cfg(feature = "host")]
     use crate::gossip::split;
     #[cfg(feature = "host")]
     use crate::lookup::TransportOpts;
@@ -417,6 +419,8 @@ mod tests {
     use crate::protocol::meshes;
     #[cfg(feature = "host")]
     use crate::testing;
+    #[cfg(feature = "host")]
+    use crate::testing::fresh_state;
     #[cfg(feature = "host")]
     use crate::transport;
     #[cfg(feature = "host")]
@@ -703,6 +707,23 @@ mod tests {
             }))
             .await;
         });
+    }
+
+    /// The tries end at the first link, also when it is the one to the rendezvous.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_link_to_the_rendezvous_ends_the_tries() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let started = Instant::now();
+        state.arm_after_start(started);
+        state.note_rendezvous_link_up(started);
+        // The link drops again before any member link came.
+        state.rendezvous_flags.remove(&RendezvousFlag::Linked);
+        assert!(
+            !state.join_retry_due(started + Duration::from_secs(9)),
+            "a try after the first link"
+        );
     }
 
     #[test]
