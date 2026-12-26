@@ -53,8 +53,8 @@ pub(super) fn is_wall_resume(
     wall_gap.saturating_sub(mono_gap) > stall_threshold
 }
 
-/// The try of a member that never linked, on the reclaim ticker (see `join_retry`). It does what
-/// the heal tick does for the rendezvous, and claims nothing.
+/// The try of a member that never linked, on the reclaim ticker (see `join_retry`). It grafts the
+/// rendezvous as the heal tick does, offers a session only where none is held, and claims nothing.
 pub(super) async fn retry_join(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
@@ -66,7 +66,7 @@ pub(super) async fn retry_join(
     {
         return;
     }
-    webrtc::rendezvous::negotiate_rendezvous_session(state, context);
+    webrtc::rendezvous::offer_rendezvous_on_retry(state, context);
     if webrtc::rendezvous::rendezvous_graftable(state) {
         gossip::heal::tick_heal(rendezvous_id, context.sender).await;
     }
