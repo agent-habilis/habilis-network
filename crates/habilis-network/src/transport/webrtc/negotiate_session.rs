@@ -127,6 +127,11 @@ pub(crate) fn negotiate_session(
     if demote {
         take_proof_back(state, peer);
     }
+    // A record with no address holds nothing to dial. The frame that brings the address comes back here.
+    if address.is_empty() {
+        tracing::debug!(target: LOG_TARGET, %peer, "no address yet; no offer");
+        return;
+    }
     // Every other gate — already have a session, already negotiating, at the
     // cap, cooling off after a refusal — is one synchronous decision under one
     // lock. That is what lets in-flight rounds count against the cap: this

@@ -101,8 +101,8 @@ fn peer_facts(
     peer: EndpointId,
     peer_addr: &iroh::EndpointAddr,
 ) -> PeerFacts {
-    let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
-        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
+    let needs_webrtc =
+        webrtc::session_policy::pair_needs_lane(peer_addr, state.local_udp_transport);
     let session = match &state.webrtc {
         None => LaneSession::NoHandle,
         Some(handle) if handle.has_session(&peer) => LaneSession::Attached,

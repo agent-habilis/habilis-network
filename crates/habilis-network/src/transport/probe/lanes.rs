@@ -12,7 +12,8 @@ use crate::transport::{SignalAdmission, webrtc};
 
 /// The members of `lane` that a pass offers a session to: at most
 /// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the rounds in flight of
-/// `admission`. A member that this node cannot offer to now takes no place, see [`SignalAdmission::can_offer`].
+/// `admission`. A member that this node cannot offer to now takes no place, see [`SignalAdmission::can_offer`], and
+/// so does a member that gave no address yet.
 /// The member whose last round ended first goes first, and a member that no round was tried with goes before each other
 /// one, natives and browsers alike. So a member waits for 1 turn of the others at most, and a rule
 /// that puts a group of members first gives no such bound. The members with no round are ordered by id, as in
@@ -22,7 +23,7 @@ pub(crate) fn plan_lane_offers(
     admission: &SignalAdmission,
     mut lane: Vec<iroh::EndpointAddr>,
 ) -> Vec<iroh::EndpointAddr> {
-    lane.retain(|address| admission.can_offer(address.id));
+    lane.retain(|address| !address.is_empty() && admission.can_offer(address.id));
     order_offers(
         lane,
         |address| admission.last_round_end(&address.id),
@@ -82,8 +83,7 @@ pub(crate) fn lane_pick() -> usize {
 
 /// The candidates of a retry pass that need an offered session: a lane pair, and no session yet.
 pub(crate) fn is_lane_offer(state: &EventLoopState, address: &iroh::EndpointAddr) -> bool {
-    (webrtc::lane_needs::needs_webrtc_lane(address)
-        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport))
+    webrtc::session_policy::pair_needs_lane(address, state.local_udp_transport)
         && !state
             .webrtc
             .as_ref()
@@ -177,6 +177,26 @@ mod tests {
         });
     }
 
+    /// **A member that gave no address takes no place.** A round has nothing to dial there, and the next frame of the
+    /// member with an address starts one at once.
+    #[test]
+    fn a_member_with_no_address_takes_no_place() {
+        let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+        let with_address = testing::endpoint_id(40);
+        let dialable = iroh::EndpointAddr::new(with_address).with_relay_url(relay);
+        let mut lane: Vec<iroh::EndpointAddr> = (1..=20)
+            .map(testing::endpoint_id)
+            .map(iroh::EndpointAddr::new)
+            .collect();
+        lane.push(dialable.clone());
+        let offered = lanes::plan_lane_offers(&SignalAdmission::new(64), lane);
+        assert_eq!(
+            offered,
+            [dialable],
+            "the places go to members with an address"
+        );
+    }
+
     /// **Each member gets 1 round in each turn.** 32 natives and 1 browser, and no round makes a session: the browser has
     /// its turn as each native has.
     #[test]
@@ -242,7 +262,9 @@ mod tests {
             ];
             for (what, event) in events {
                 event(&mut state);
-                let lane = failed.map(iroh::EndpointAddr::new).to_vec();
+                let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+                let member = |id| iroh::EndpointAddr::new(id).with_relay_url(relay.clone());
+                let lane = failed.map(member).to_vec();
                 let offers = lanes::plan_lane_offers(&state.webrtc_admission, lane);
                 let order: Vec<iroh::EndpointId> = offers.iter().map(|offer| offer.id).collect();
                 assert_eq!(order, failed, "the order after {what}");

@@ -2816,6 +2816,23 @@ mod tests {
                 state.lane_session_wanted(peer, clock::Instant::now()),
                 "it waits for a session, and probes nothing"
             );
+            assert_eq!(
+                state.webrtc_admission.in_flight(),
+                0,
+                "a record with no address starts no round"
+            );
+            let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+            let _joins = probe::ensure_direct(
+                &mut state,
+                &context,
+                peer,
+                &bare.clone().with_relay_url(relay),
+            );
+            assert_eq!(
+                state.webrtc_admission.in_flight(),
+                1,
+                "the address starts the round at once"
+            );
             endpoint.close().await;
         });
     }
