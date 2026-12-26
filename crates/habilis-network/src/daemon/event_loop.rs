@@ -2276,7 +2276,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // a loop-lifetime ctx would borrow `sender` forever, and the
     // resubscribe path must replace `sender`/`receiver` when the gossip
     // stream ends.
-    let parts = CtxParts {
+    let parts: CtxParts<'_> = CtxParts {
         endpoint: &endpoint,
         mesh: &mesh_str,
         author: &author,
