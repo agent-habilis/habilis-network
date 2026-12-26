@@ -43,9 +43,6 @@ serde = { workspace = true, features = ["derive"] }
 # accepts only control-character-free UTF-8, which JSON satisfies by
 # construction — a binary encoding would need base64 over the top.
 serde_json.workspace = true
-# `sync` only: the outbound mailbox is a `Node::sender()` channel. No
-# runtime, no timers — wasm32 has no thread pool and needs neither.
-tokio = { workspace = true, default-features = false, features = ["sync"] }
 # The handshake drops packets silently by design — a foreign session's nonce,
 # a stale sync token, a peer we cannot address. When a session then sits in
 # `Synchronizing` forever the drop is the whole story, and without this there
@@ -58,3 +55,11 @@ proptest.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The loopback integration test drives two real nodes, which needs a runtime.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# `sync` only: the outbound mailbox is a `Node::sender()` channel. No
+# runtime, no timers — wasm32 has no thread pool and needs neither.
+tokio = { workspace = true, default-features = false, features = ["sync"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+habilis-network-browser-tokio = { workspace = true }

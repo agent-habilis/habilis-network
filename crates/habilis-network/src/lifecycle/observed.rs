@@ -340,6 +340,7 @@ mod churn_red {
                 | NodeEvent::Info(_)
                 | NodeEvent::Error(_)
                 | NodeEvent::PingReport { .. }
+                | NodeEvent::JoinStalled { .. }
                 | NodeEvent::StateChanged { .. }
                 | NodeEvent::Superseded { .. }
                 | NodeEvent::WaitsForEarlierRun { .. } => return,

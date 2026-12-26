@@ -14,6 +14,7 @@ use super::{
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
+use crate::daemon::join_retry::JoinRetry;
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
@@ -934,6 +935,11 @@ pub struct EventLoopState {
     /// died — so a survivor claims the freed rendezvous port in ~1s rather
     /// than waiting for the next 15s heal tick.
     pub(crate) reclaim_until: Option<Instant>,
+    /// Until this instant the reclaim ticker re-grafts the rendezvous and walks no claim: the
+    /// window of a wake, see [`Self::arm_after_wake`].
+    pub(crate) wake_until: Option<Instant>,
+    /// The tries of a member that never linked, see [`JoinRetry`].
+    pub(crate) join_retry: JoinRetry,
     /// When the holder of the beacon next asks who serves the rendezvous on its own rung (`None`
     /// while it holds nothing, or when the probe does not apply to it).
     pub(crate) next_holder_probe: Option<Instant>,
@@ -1093,6 +1099,11 @@ fn state_file_holding_the_key_lock(
 fn is_another_network(before: &EndpointAddr, now: &EndpointAddr) -> bool {
     let has_relay = |address: &EndpointAddr| address.relay_urls().next().is_some();
     !before.ip_addrs().eq(now.ip_addrs()) || (!has_relay(before) && has_relay(now))
+}
+
+/// A draw in `-1.0..=1.0` for the jitter of one wait.
+fn join_retry_spread() -> Spread {
+    Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0))
 }
 
 impl EventLoopState {
@@ -1260,6 +1271,8 @@ impl EventLoopState {
             card_addresses: HashMap::new(),
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
+            wake_until: None,
+            join_retry: JoinRetry::default(),
             next_holder_probe: None,
             claim_readings: ClaimReadings::default(),
             later_rungs: beacon::LaterRungs::default(),
@@ -2450,7 +2463,7 @@ impl EventLoopState {
     pub(crate) fn isolated_refill_due(&self, now: Instant) -> bool {
         self.linked_endpoints.is_empty()
             && self.zero_links_since.is_some()
-            && self.reclaim_until.is_some_and(|until| now < until)
+            && self.fast_window_open(now)
     }
 
     /// Whether a reclaim tick asks with the starved `Join` of a node that lost every link: the
@@ -2587,6 +2600,40 @@ impl EventLoopState {
         self.probe_backoff.reset();
     }
 
+    /// The member started: open the fast window, and arm the tries that follow it for a member
+    /// that never linked.
+    pub(crate) fn arm_after_start(&mut self, now: Instant) {
+        self.arm_reclaim(now);
+        self.join_retry.start(now, join_retry_spread());
+    }
+
+    /// The process woke: the same, with a window that walks no claim. The network may still be
+    /// down, and a probe then reads the rendezvous as free: at the pace of the fast window, a
+    /// second reading would claim it in seconds. A claim window that is open, or that a lost link
+    /// opens later, claims as ever.
+    pub(crate) fn arm_after_wake(&mut self, now: Instant) {
+        self.wake_until = Some(now + RECLAIM_WINDOW);
+        self.join_retry.start(now, join_retry_spread());
+    }
+
+    /// Whether the reclaim ticker works fast at `now`: in a claim window or in the window of a
+    /// wake.
+    pub(crate) fn fast_window_open(&self, now: Instant) -> bool {
+        [self.reclaim_until, self.wake_until]
+            .into_iter()
+            .flatten()
+            .any(|until| now < until)
+    }
+
+    /// Whether a member that never linked has a try due at `now`.
+    pub(crate) fn join_retry_due(&mut self, now: Instant) -> bool {
+        if self.overlay != Overlay::NeverMeshed {
+            self.join_retry.stop();
+            return false;
+        }
+        self.join_retry.take_due(now, join_retry_spread())
+    }
+
     /// Whether a test holds this node's claims back (`Beacons::HoldClaims`).
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) fn claims_are_held(&self) -> bool {
@@ -2683,6 +2730,8 @@ impl EventLoopState {
     pub(crate) fn note_rendezvous_link_up(&mut self, now: Instant) {
         self.rendezvous_flags.insert(RendezvousFlag::Linked);
         self.rendezvous_flags.remove(&RendezvousFlag::Released);
+        // A link: the tries of a member that had none are over.
+        self.join_retry.stop();
         let periodic_visit = self
             .rendezvous_return_due
             .take()
@@ -2778,6 +2827,17 @@ impl EventLoopState {
     /// sends no `Join`.
     pub(crate) fn end_later_rung_asks(&mut self) {
         self.later_rungs = beacon::LaterRungs::default();
+    }
+
+    /// Whether a remote endpoint that is not our own beacon proved itself lately, or we hold
+    /// a link to the beacon of another holder. The path verdicts in `direct` are no evidence:
+    /// `Pending` is set before any dial, and a dial that nobody answers ends `RelayOnly`.
+    pub(crate) fn member_answered(&self, now: Instant) -> bool {
+        // `Linked` can outlive the beacon that it was set for, so a node that ever began to bind
+        // one does not read it: it may then say `NobodyAnswered` where `NoPath` is true.
+        let others_beacon = self.rendezvous_flags.contains(&RendezvousFlag::Linked)
+            && !self.webrtc_admission.began_beacon();
+        others_beacon || self.webrtc_admission.saw_answer(now)
     }
 
     /// Record `message` as seen and report whether it was *already* seen.

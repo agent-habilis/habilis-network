@@ -25,7 +25,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.10.3"
+version = "0.10.6"
 
 # Deps shared by the crates here, pinned once so versions stay in lockstep.
 #
@@ -50,6 +50,8 @@ version = "0.10.3"
 # workspace entries below like every other member, so it builds against the fork
 # without naming it.
 habilis-network-iroh-multihop-transport = { path = "crates/habilis-network-iroh-multihop-transport" }
+# The name `tokio` of every member on wasm32. See its README.
+habilis-network-browser-tokio = { path = "crates/habilis-network-browser-tokio" }
 # The *floor*, not the union: `rt-multi-thread`, `fs`, `signal`, `net` and
 # `process` have no wasm32 equivalent, and `net` drags in `mio`, which refuses
 # to build there at all. The engine adds them back under its `host` feature;

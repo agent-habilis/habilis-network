@@ -231,6 +231,8 @@ pub(crate) struct RivalProbe {
     /// `None` when there is no dial to stop.
     pub(crate) cancel: Option<oneshot::Sender<()>>,
     pub(crate) ask: Ask,
+    /// Nobody reads the answer ([`Self::void`]).
+    pub(crate) void: bool,
 }
 
 impl RivalProbe {
@@ -245,6 +247,17 @@ impl RivalProbe {
             endpoints: Vec::new(),
             cancel: None,
             ask,
+            void: false,
+        }
+    }
+
+    /// The answer is worth nothing any more: the dial is cancelled and [`probe_outcome`] gives no
+    /// verdict. The probe keeps its slot until its task ends, so that a departure still waits for
+    /// the close of its endpoint.
+    pub(crate) fn void(&mut self) {
+        self.void = true;
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
         }
     }
 
@@ -277,6 +290,8 @@ impl Drop for RivalProbe {
     fn drop(&mut self) {
         match self.cancel.take() {
             Some(_cancel) => {}
+            // A void probe was cancelled already, and its task may be closing.
+            None if self.void => {}
             None => self.task.abort(),
         }
     }
@@ -312,7 +327,12 @@ pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> AskOutcome 
     // `&mut Receiver` so a losing `select!` arm drops this future without
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
+    let void = active.void;
     *probe = None;
+    if void {
+        // The free slot is all that comes of it.
+        return future::pending().await;
+    }
     AskOutcome::new(ask, answer)
 }
 
@@ -401,6 +421,7 @@ pub(crate) async fn spawn_rival_probe(
                 endpoints: Vec::new(),
                 cancel: None,
                 ask,
+                void: false,
             });
         }
     };
@@ -745,6 +766,7 @@ async fn spawn_ask(
         endpoints,
         cancel: Some(cancel),
         ask,
+        void: false,
     })
 }
 
@@ -775,6 +797,7 @@ async fn spawn_ladder_probe(
             endpoints: Vec::new(),
             cancel: None,
             ask,
+            void: false,
         });
     }
     let lookups = beacon_lookups(params);
@@ -846,6 +869,7 @@ async fn spawn_ladder_probe(
         endpoints,
         cancel: Some(cancel),
         ask,
+        void: false,
     })
 }
 

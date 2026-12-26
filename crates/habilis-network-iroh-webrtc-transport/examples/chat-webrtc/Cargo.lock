@@ -1258,18 +1258,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "habilis-network-browser-tokio"
+version = "0.10.6"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.10.3"
+version = "0.10.6"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.10.3"
+version = "0.10.6"
 dependencies = [
  "anyhow",
  "bytes",
+ "habilis-network-browser-tokio",
  "habilis-network-iroh-transport-util",
  "if-addrs",
  "iroh",
@@ -1288,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.10.3"
+version = "0.10.6"
 dependencies = [
  "libc",
  "parking_lot",

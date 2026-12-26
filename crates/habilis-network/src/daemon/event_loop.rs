@@ -12,7 +12,7 @@
 use super::setup;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
-use crate::daemon::state::{BeaconNote, RendezvousFlag, Standing};
+use crate::daemon::state::{BeaconNote, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
 use crate::{chunk_fetch, lookup, transport};
@@ -38,6 +38,7 @@ use std::time::Duration;
 use anyhow::Result;
 #[cfg(feature = "multihop")]
 use iroh::RelayUrl;
+use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use iroh_gossip::api::{ApiError, Event, GossipReceiver, GossipTopic};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -47,7 +48,8 @@ use tokio::task;
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
 use crate::gossip::event::{NodeEvent, NodeSink};
-use crate::protocol::meshes::MeshName;
+use crate::gossip::join_stall::{JoinWatch, StallFacts, is_directory};
+use crate::protocol::meshes::{LookupOpts, MeshName, RelayChoice};
 use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
@@ -80,7 +82,9 @@ use super::config::{
 #[cfg(feature = "host")]
 use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
-use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
+use super::heal::{
+    GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, retry_join, run_heal,
+};
 #[cfg(feature = "host")]
 use super::keep_fresh::KeepFresh;
 #[cfg(feature = "host")]
@@ -894,7 +898,7 @@ async fn start_rendezvous(
     // heal cadence — long enough that a two-peer mesh looks simply broken.
     // With the window open, `maybe_reclaim` re-grafts within
     // `RECLAIM_INTERVAL` instead, and stops as soon as the link is up.
-    state.arm_reclaim(Instant::now());
+    state.arm_after_start(Instant::now());
     (rendezvous, rival_probe, rung_reports)
 }
 
@@ -1317,6 +1321,8 @@ struct Loop<'node, Driver: NodeDriver> {
     rung_reports: mpsc::UnboundedReceiver<beacon::RungReport>,
     cohost: CoHostPolicy,
     started: Instant,
+    /// Why this joiner has no link yet: off for a creator and for a loopback mesh.
+    join_watch: JoinWatch,
     external_quit_rx: Option<mpsc::Receiver<()>>,
     external_req_rx: Option<mpsc::Receiver<Driver::Session>>,
     quit_rx: mpsc::Receiver<()>,
@@ -1680,6 +1686,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         probe::on_pair_moved(moved, &mut self.state, &context);
     }
 
+    /// Says why this joiner has no link to a member yet, when the cause is new.
+    fn join_check(&mut self) {
+        self.state.idle.ext.deadlines += 1;
+        let facts = stall_facts(
+            &self.rendezvous_params.lookups,
+            self.parts.endpoint,
+            &self.state,
+        );
+        if let Some(cause) = self.join_watch.read(facts, TokioInstant::now()) {
+            self.parts.sink.emit(NodeEvent::JoinStalled {
+                cause,
+                topic: self.cohost == CoHostPolicy::EagerProbed,
+            });
+        }
+    }
+
     async fn path_change(&mut self, change: probe::PathChange) {
         self.state.idle.ext.path_rx += 1;
         let context = self.parts.handler_ctx(&self.sender);
@@ -1808,6 +1830,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &context,
                 &self.rendezvous_params,
                 self.rendezvous.as_mut(),
+                &mut self.rival_probe,
             )
             .await;
             maybe_cohost_with_bind(
@@ -2121,6 +2144,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             context.endpoint,
         )
         .await;
+        retry_join(&mut self.state, &context, self.rendezvous_params.id).await;
         probe::regraft_due(&mut self.state, &context).await;
         probe::refill_isolated(&mut self.state, &context).await;
         webrtc::session_policy::detach_sessions_under_udp(&mut self.state, &context);
@@ -2273,11 +2297,6 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         sink: sink.as_ref(),
     };
 
-    // Consecutive failed resubscribe attempts (reset on success); at
-    // `RESUBSCRIBE_MAX_ATTEMPTS` the gossip actor itself is gone and the
-    // daemon shuts down rather than pretend to be a live member.
-    let resubscribe_attempts: u32 = 0;
-
     // Our own address changes (the home relay arrives after the arrival flood, an
     // interface changes): a `PeerInfo` that was flooded without it is repaired by
     // the next flood, and the watcher keeps only the latest value.
@@ -2286,6 +2305,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // A CLI quit sets it: the process exits once the beacon and the endpoints are released.
     let mut lp = Loop {
         parts,
+        join_watch: join_watch(cohost, &rendezvous_params, &mesh_str, &mesh_name),
         sender,
         receiver,
         gossip,
@@ -2321,7 +2341,10 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         relay_refused_rx,
         pair_moved_rx,
         anchors,
-        resubscribe_attempts,
+        // Consecutive failed resubscribe attempts (reset on success); at
+        // `RESUBSCRIBE_MAX_ATTEMPTS` the gossip actor itself is gone and the
+        // daemon shuts down rather than pretend to be a live member.
+        resubscribe_attempts: 0,
         owned: Some(owned),
         owned_files,
     };
@@ -2362,6 +2385,7 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            () = sleep_until_opt(lp.join_watch.due(lp.state.overlay != Overlay::NeverMeshed)) => { lp.join_check(); },
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
                 Some(message) => { lp.ipc(message).await; },
@@ -2555,6 +2579,28 @@ async fn sleep_until_opt(deadline: Option<TokioInstant>) {
     } else {
         let forever: future::Pending<()> = future::pending();
         forever.await;
+    }
+}
+
+/// The watch of a run that starts now. Only the creator of a room co-hosts eagerly: every other
+/// member joined. A directory is joined by no user.
+fn join_watch(
+    cohost: CoHostPolicy,
+    params: &beacon::RendezvousParams,
+    mesh: &MeshId,
+    name: &MeshName,
+) -> JoinWatch {
+    let joiner = cohost != CoHostPolicy::Eager && !is_directory(mesh, name, &params.lookups);
+    JoinWatch::new(TokioInstant::now(), joiner, params.lookups.is_loopback())
+}
+
+/// What the cause of a stalled join is read from.
+fn stall_facts(lookups: &LookupOpts, endpoint: &Endpoint, state: &EventLoopState) -> StallFacts {
+    let relays = endpoint.home_relay_status().get();
+    StallFacts {
+        uses_relay: lookups.relay_lookup != RelayChoice::Disabled,
+        has_relay: relays.iter().any(RelayStatus::is_connected),
+        found: state.member_answered(Instant::now()),
     }
 }
 

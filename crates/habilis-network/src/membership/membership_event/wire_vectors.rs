@@ -9,10 +9,11 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::MembershipEvent;
+use crate::embed::JoinStall;
 use crate::util::js_number::JsUint;
 
 /// The events of the fixtures, one for each variant, from fixed inputs.
-fn events() -> [MembershipEvent; 8] {
+fn events() -> [MembershipEvent; 9] {
     let key = "ab".repeat(32);
     [
         MembershipEvent::Ready {
@@ -36,6 +37,10 @@ fn events() -> [MembershipEvent; 8] {
         MembershipEvent::Returned {
             nick: "bob".to_owned(),
             key: key.clone(),
+        },
+        MembershipEvent::JoinStalled {
+            cause: JoinStall::NoRelay,
+            text: JoinStall::NoRelay.message(false).to_owned(),
         },
         MembershipEvent::StateChanged {
             channel: "state".to_owned(),
@@ -70,6 +75,9 @@ fn fixture_of(event: &MembershipEvent) -> &'static str {
         MembershipEvent::Returned { .. } => {
             include_str!("../../../wire-vectors/membership-event-returned.json")
         }
+        MembershipEvent::JoinStalled { .. } => {
+            include_str!("../../../wire-vectors/membership-event-join-stalled.json")
+        }
         MembershipEvent::StateChanged { .. } => {
             include_str!("../../../wire-vectors/membership-event-state-changed.json")
         }
@@ -103,6 +111,14 @@ fn expected(event: &MembershipEvent) -> Value {
         MembershipEvent::Returned { nick, key } => {
             json!({"kind": "returned", "nick": nick, "key": key})
         }
+        MembershipEvent::JoinStalled { cause, text } => {
+            let cause = match cause {
+                JoinStall::NoRelay => "no_relay",
+                JoinStall::NobodyAnswered => "nobody_answered",
+                JoinStall::NoPath => "no_path",
+            };
+            json!({"kind": "join_stalled", "cause": cause, "text": text})
+        }
         MembershipEvent::StateChanged {
             channel,
             author,
@@ -131,6 +147,34 @@ fn each_event_encodes_to_its_fixture() {
             .unwrap_or_else(|| panic!("the fixture of {event:?} ends with a newline"));
         let json = serde_json::to_string(event).expect("an event serializes");
         assert_eq!(json, text, "{event:?} encodes to another text");
+    }
+}
+
+/// The tag of each cause, pinned by its own file: the fixture of the variant holds 1 cause only.
+#[test]
+fn each_cause_of_a_stalled_join_keeps_its_line() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let lines = [
+        (
+            JoinStall::NoPath,
+            include_str!("../../../wire-vectors/join-stall-no-path.json"),
+        ),
+        (
+            JoinStall::NobodyAnswered,
+            include_str!("../../../wire-vectors/join-stall-nobody-answered.json"),
+        ),
+    ];
+    for (cause, fixture) in lines {
+        let event = MembershipEvent::JoinStalled {
+            cause,
+            text: cause.message(false).to_owned(),
+        };
+        let json = serde_json::to_string(&event).expect("an event serializes");
+        assert_eq!(
+            Some(json.as_str()),
+            fixture.strip_suffix('\n'),
+            "{cause:?} encodes to another text"
+        );
     }
 }
 

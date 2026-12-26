@@ -11,7 +11,7 @@ use iroh::endpoint::WeakConnectionHandle;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
-use super::{Refusal, RefusalBackoff, Sessions, Side, Slot, Victims};
+use super::{BeaconBegun, Refusal, RefusalBackoff, Sessions, Side, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
@@ -23,6 +23,11 @@ pub(crate) struct Inner {
     pub(crate) slots: HashMap<EndpointId, Slot>,
     /// What the ended rounds with each peer said, and how long our next offer to it waits.
     pub(crate) refused: RefusalBackoff,
+    /// When a remote endpoint last completed a handshake with this one, our own beacon apart.
+    pub(crate) answered_at: Option<Instant>,
+    /// The rendezvous identity of the mesh, and whether this run has begun to bind it.
+    pub(crate) rendezvous: Option<EndpointId>,
+    pub(crate) own_beacon: BeaconBegun,
     /// The hub whose sessions the cap counts, learned at the first admission.
     pub(crate) hub: Option<Arc<dyn Sessions>>,
     pub(crate) sampler_running: bool,

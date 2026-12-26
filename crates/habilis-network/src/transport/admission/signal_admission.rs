@@ -16,10 +16,15 @@ use crate::util::jitter::Spread;
 use crate::util::tuning;
 
 use super::{
-    AdmissionGuard, BusyGuard, Claim, ConnectionHook, Inner, LedgerView, NewRest, Preempted,
-    Refusal, RefusalBackoff, RoundEpoch, RoundFailure, Sessions, Side, Slot, sampler,
+    AdmissionGuard, BeaconBegun, BusyGuard, Claim, ConnectionHook, Inner, LedgerView, NewRest,
+    Preempted, Refusal, RefusalBackoff, RoundEpoch, RoundFailure, Sessions, Side, Slot, sampler,
 };
 use tokio::sync::mpsc;
+
+/// How long an answer counts. Longer than one retry round of an offer or a probe, which the
+/// heal and alive ticks drive, so a member that is still there counts again in time, and one
+/// that left stops counting.
+const ANSWER_HOLDS: Duration = Duration::from_secs(60);
 
 use crate::transport;
 use iroh::endpoint::ConnectionError;
@@ -109,6 +114,9 @@ impl SignalAdmission {
             inner: Arc::new(Mutex::new(Inner {
                 slots: HashMap::new(),
                 refused: RefusalBackoff::default(),
+                answered_at: None,
+                rendezvous: None,
+                own_beacon: BeaconBegun::default(),
                 hub: None,
                 sampler_running: false,
                 wake_is_out: false,
@@ -489,6 +497,26 @@ impl SignalAdmission {
         self.lock().refused.forget(&peer);
     }
 
+    /// `peer` is the rendezvous identity of the mesh, and `begun` says whether this run has
+    /// begun to bind a beacon for it. Wired before the first claim.
+    pub(crate) fn watch_own_beacon(&self, peer: EndpointId, begun: BeaconBegun) {
+        let mut inner = self.lock();
+        inner.rendezvous = Some(peer);
+        inner.own_beacon = begun;
+    }
+
+    /// Whether this run has begun to bind a beacon, see [`Self::watch_own_beacon`].
+    pub(crate) fn began_beacon(&self) -> bool {
+        self.lock().own_beacon.is_set()
+    }
+
+    /// Whether a remote endpoint answered in the last [`ANSWER_HOLDS`] before `now`.
+    pub(crate) fn saw_answer(&self, now: Instant) -> bool {
+        self.lock()
+            .answered_at
+            .is_some_and(|noted| now.saturating_duration_since(noted) < ANSWER_HOLDS)
+    }
+
     /// Tests only: a round with `peer` failed, with no round that says so (see [`AdmissionGuard::note_failed`]).
     #[cfg(test)]
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
@@ -685,6 +713,10 @@ impl SignalAdmission {
             return;
         }
         inner.slot(peer).conns.push(handle);
+        let own_beacon = inner.own_beacon.is_set() && inner.rendezvous == Some(peer);
+        if !own_beacon {
+            inner.answered_at = Some(Instant::now());
+        }
         let evictions: ceiling::Admission = if connection.alpn() != transport::UNICAST_ALPN {
             ceiling::Admission::default()
         } else if connection.side().is_client() {

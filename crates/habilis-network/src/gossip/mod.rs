@@ -20,6 +20,7 @@ mod first_path;
 pub(crate) mod heal;
 pub(crate) mod held_by_earlier_run;
 mod ingest_gate;
+pub(crate) mod join_stall;
 pub(crate) mod lan;
 mod merge_ctx;
 mod name_refusal;
