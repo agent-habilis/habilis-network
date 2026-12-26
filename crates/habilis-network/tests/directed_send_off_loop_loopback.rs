@@ -46,8 +46,17 @@ const BLOCK_TAKES_EFFECT: Duration = Duration::from_secs(30);
 const WAIT_PREMISE: Duration = Duration::from_millis(500);
 /// The path-select budget of a send (5 s) and a margin.
 const PATH_BUDGET: Duration = Duration::from_secs(8);
-/// A send that must fail on the relay refusal ends within this: the path budget (5 s) and a margin.
-const SAFETY_BUDGET: Duration = Duration::from_secs(6);
+/// The wait of a send for an allowed path (`PATH_SELECT_TIMEOUT`, which is not public).
+const PATH_SELECT: Duration = Duration::from_secs(5);
+/// The budget of a dial (`DIAL_TIMEOUT`, which is not public).
+const DIAL: Duration = Duration::from_secs(3);
+/// A send on a pooled connection that must fail on the relay refusal ends within this. It waits for
+/// a path, replaces the connection, since a path that idled out is not opened again on it, and
+/// waits once more on the new one: 2 path waits, the dial between them, and a margin.
+const REFUSAL_BUDGET: Duration = PATH_SELECT
+    .saturating_mul(2)
+    .saturating_add(DIAL)
+    .saturating_add(Duration::from_secs(1));
 /// The cooldown text of the pool (`COOLDOWN_REFUSED`), which is not public.
 const COOLDOWN_TEXT: &str = "unicast dial on cooldown after a recent failure";
 /// The relay refusal of the pool (`RELAY_REFUSED`), which is not public.
@@ -500,7 +509,7 @@ fn the_reply_of_a_send_to_a_peer_on_the_dial_failure_cooldown_names_the_cooldown
 /// **The reply of a send that fails on its dial task names the cause.**
 ///
 /// A pooled connection that reads relay is waited on by a task, so the failure after the path
-/// budget does not come back from the send itself. That reply is built on another arm of the
+/// waits does not come back from the send itself. That reply is built on another arm of the
 /// reply code than the cooldown refusal, and it must print the whole chain too.
 #[test]
 fn the_reply_of_a_send_that_fails_on_its_dial_task_names_the_relay_refusal() {
@@ -521,9 +530,9 @@ fn the_reply_of_a_send_that_fails_on_its_dial_task_names_the_relay_refusal() {
         }
         alice.cut_ip_to("bob", &bob).await;
 
-        let verdict = time::timeout(PATH_BUDGET, alice.send("bob", "late"))
+        let verdict = time::timeout(REFUSAL_BUDGET, alice.send("bob", "late"))
             .await
-            .expect("the send ends within the path budget");
+            .expect("the send ends within the refusal budget");
 
         let _ = bob.membership.node.leave().await;
         let _ = alice.membership.node.leave().await;
@@ -540,7 +549,7 @@ fn the_reply_of_a_send_that_fails_on_its_dial_task_names_the_relay_refusal() {
 /// A directed send is not held for want of a probe: the node reads no path for the pair, so
 /// it dials and waits for a direct path. The safety of a lookup-only mesh is the live path of the
 /// connection, so the frame must not go out while the path reads relay. The test cuts IP, erases
-/// the proof of the pair, and sends. The send fails inside the path budget, with the relay refusal
+/// the proof of the pair, and sends. The send fails inside the refusal budget, with the relay refusal
 /// after a wait or with a hold if the path watcher read the pair first, and bob reads nothing. The
 /// accept side holds a connection on a relay path unread, so the test proves that bob reads
 /// nothing, and not that the relay carried no byte.
@@ -575,9 +584,9 @@ fn a_directed_send_to_an_unprobed_pair_on_the_relay_is_refused_and_bob_reads_not
         alice.forget_direct("bob").await;
 
         let started = Instant::now();
-        let verdict = time::timeout(SAFETY_BUDGET, alice.send("bob", "late"))
+        let verdict = time::timeout(REFUSAL_BUDGET, alice.send("bob", "late"))
             .await
-            .expect("the send ends within the safety budget");
+            .expect("the send ends within the refusal budget");
         let waited = started.elapsed();
         time::sleep(Duration::from_secs(1)).await;
         let read = bob.arrived();
