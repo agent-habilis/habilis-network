@@ -1618,6 +1618,34 @@ mod tests {
         );
     }
 
+    /// A dial that stood still in a freeze says nothing of the peer: the next send dials again at
+    /// once. A dial that failed while the node ran starts the cooldown.
+    #[test]
+    fn a_dial_that_stood_still_starts_no_cooldown() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, bob, endpoint, _silent) = pool_with_silent_peer().await;
+                *pool.inner.clock_jump.lock().expect("clock jump") = Duration::from_secs(45);
+                pool.dial_and_send(bob, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect_err("nobody answers");
+                assert!(!pool.is_cooling(bob).await, "no cooldown after a freeze");
+
+                *pool.inner.clock_jump.lock().expect("clock jump") = Duration::ZERO;
+                pool.dial_and_send(bob, bytes::Bytes::from_static(b"two"))
+                    .await
+                    .expect_err("nobody answers");
+                assert!(
+                    pool.is_cooling(bob).await,
+                    "a failed dial cools the peer down"
+                );
+                endpoint.close().await;
+            },
+        );
+    }
+
     async fn next_frame(frames: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<u8> {
         time::timeout(Duration::from_secs(10), frames.recv())
             .await

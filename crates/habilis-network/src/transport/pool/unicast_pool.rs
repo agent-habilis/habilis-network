@@ -38,7 +38,7 @@ use crate::transport::{
 #[cfg(test)]
 use std::collections::HashSet;
 
-use crate::util::clock::Instant;
+use crate::util::clock::{Instant, SystemTime};
 use crate::util::cooldown::Cooldown;
 use crate::util::tuning::{DIRECT_IDLE_BACKSTOP, PROBE_HOLD};
 
@@ -147,6 +147,9 @@ pub(in crate::transport::pool) struct PoolInner {
     /// Tests only: the connections that read as having no allowed path.
     #[cfg(test)]
     pub(in crate::transport::pool) lost: std_Mutex<LostPaths>,
+    /// Tests only: what the wall clock reads as jumped while a dial ran.
+    #[cfg(test)]
+    pub(in crate::transport::pool) clock_jump: std_Mutex<Duration>,
     /// Tests only: the dialer of this peer holds its outcome here, after its dial and its path
     /// wait and before it publishes, so a test can line up a second send with a dial in flight.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -237,6 +240,8 @@ impl UnicastPool {
                 dial_gate: std_Mutex::new(None),
                 #[cfg(test)]
                 lost: std_Mutex::default(),
+                #[cfg(test)]
+                clock_jump: std_Mutex::default(),
                 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
                 outcome_hold: std_Mutex::new(None),
                 relay_transport,
@@ -421,6 +426,8 @@ impl UnicastPool {
                 dial_gate: std_Mutex::new(None),
                 #[cfg(test)]
                 lost: std_Mutex::default(),
+                #[cfg(test)]
+                clock_jump: std_Mutex::default(),
                 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
                 outcome_hold: std_Mutex::new(None),
                 relay_transport: false,
@@ -1270,6 +1277,7 @@ impl UnicastPool {
         if let Ok(mut made) = self.inner.dials_made.lock() {
             *made.entry(eid).or_insert(0) += 1;
         }
+        let started = SystemTime::now();
         match dial(&endpoint, address).await {
             Ok(connection) => {
                 self.inner.dial_failures.lock().await.forget(&eid);
@@ -1294,11 +1302,25 @@ impl UnicastPool {
             }
             Err(error) => {
                 self.release_plan(eid);
-                self.inner
-                    .dial_failures
-                    .lock()
-                    .await
-                    .note(eid, Instant::now());
+                let took = SystemTime::now()
+                    .duration_since(started)
+                    .unwrap_or_default();
+                #[cfg(test)]
+                let took = took
+                    + self
+                        .inner
+                        .clock_jump
+                        .lock()
+                        .map(|jump| *jump)
+                        .unwrap_or_default();
+                // A dial that stood still in a freeze says nothing of the peer.
+                if took <= DIAL_TIMEOUT.saturating_mul(2) {
+                    self.inner
+                        .dial_failures
+                        .lock()
+                        .await
+                        .note(eid, Instant::now());
+                }
                 Err(error)
             }
         }
