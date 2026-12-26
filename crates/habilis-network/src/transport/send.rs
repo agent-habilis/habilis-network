@@ -707,15 +707,17 @@ mod tests {
         );
     }
 
-    /// **A send on a warm connection that reads relay waits one path budget, then fails.**
+    /// **A send on a warm connection that reads relay replaces it once, then fails.**
     ///
     /// A connection that is young reads relay until its direct path is selected, so the check of
     /// a warm send cannot tell a path that is forming from a path that never comes. The send
     /// waits for the path on a task of its own, like the send to a cold peer. Each send waits
-    /// for the path on its own, so that each gets its own verdict. Here no direct path can come, so
-    /// both sends end with the relay refusal within one budget, and the server reads no frame.
+    /// for the path on its own, so that each gets its own verdict. A connection that is still
+    /// refused after the budget is replaced, by 1 dial for both sends, since a path that idled out
+    /// is not opened again on its connection. Here no direct path can come, so both sends end with
+    /// the relay refusal within two budgets, and the server reads no frame.
     #[test]
-    fn a_send_on_a_relay_selected_warm_connection_waits_one_budget_then_fails() {
+    fn a_send_on_a_relay_selected_warm_connection_replaces_it_once_then_fails() {
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             2,
@@ -742,8 +744,9 @@ mod tests {
                     };
                     handles.push(handle);
                 }
-                // The budget to select a path (5 s) and one second more, for both sends together.
-                tokio_time::timeout(std_Duration::from_secs(6), async {
+                // Two budgets to select a path (5 s each), the dial between them, and a margin,
+                // for both sends together.
+                tokio_time::timeout(std_Duration::from_secs(14), async {
                     for handle in handles {
                         let ended = handle.await.expect("the task reports");
                         assert!(
@@ -753,11 +756,11 @@ mod tests {
                     }
                 })
                 .await
-                .expect("both sends end within one path budget");
+                .expect("both sends end within two path budgets");
                 assert_eq!(
                     pool.dials_to(server_id),
-                    1,
-                    "the sends dial nothing: the connection is the one of the probe"
+                    2,
+                    "the probe dialed, and the sends dialed 1 replacement together"
                 );
                 assert!(received.try_recv().is_err(), "no frame went over the relay");
 

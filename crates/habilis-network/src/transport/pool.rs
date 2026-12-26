@@ -1169,6 +1169,8 @@ mod tests {
 
         let send: Duration = SEND_TIMEOUT + SEND_ANSWER_TIMEOUT * 2;
         let connection: Duration = DIAL_TIMEOUT + PATH_SELECT_TIMEOUT;
+        // The wait on a pooled connection with no allowed path, then the one that replaces it.
+        let replaced: Duration = PATH_SELECT_TIMEOUT + connection;
         let paths = [
             (
                 "dial_and_send, then redial_and_send",
@@ -1181,6 +1183,10 @@ mod tests {
             (
                 "a waiter: the connection of its dialer, its own send, then a redial",
                 connection + send + connection + send,
+            ),
+            (
+                "a pooled connection replaced before the send, and again before the redial",
+                replaced + send + replaced + send,
             ),
         ];
 
@@ -1524,6 +1530,92 @@ mod tests {
         lookup::add_peer_addr(&lookup::address_book(&endpoint), bob_addr);
         let pool = super::UnicastPool::new(endpoint.clone(), false);
         (pool, bob, endpoint, silent)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Lost {
+        NoPath,
+        NotAllowed,
+    }
+
+    /// Makes the pooled connection of `eid` read as lost, and returns it.
+    fn lose(pool: &super::UnicastPool, eid: iroh::EndpointId, how: Lost) -> endpoint::Connection {
+        let connection = pool.connection(eid).expect("a pooled connection");
+        let mut lost = pool.inner.lost.lock().expect("lost paths");
+        let set = match how {
+            Lost::NoPath => &mut lost.pathless,
+            Lost::NotAllowed => &mut lost.refused,
+        };
+        set.insert(connection.stable_id());
+        connection
+    }
+
+    /// The send after a connection lost its path goes out on a new connection, and the peer gets
+    /// each frame once.
+    fn a_lost_connection_is_replaced(how: Lost) {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async move {
+                let (pool, server, router, client, mut frames) =
+                    pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                assert_eq!(next_frame(&mut frames).await, b"one", "the first frame");
+                let stale = lose(&pool, server, how);
+
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"two"))
+                    .await
+                    .expect("the send after the loss");
+                assert_eq!(
+                    next_frame(&mut frames).await,
+                    b"two",
+                    "the frame after the loss"
+                );
+                assert!(frames.try_recv().is_err(), "the peer got each frame once");
+                let fresh = pool.connection(server).expect("a new connection");
+                assert_ne!(fresh.stable_id(), stale.stable_id(), "a new connection");
+                assert!(stale.close_reason().is_some(), "the old one is closed");
+                assert_eq!(pool.dials_to(server), 2, "1 dial, and 1 replacement");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    #[test]
+    fn a_pooled_connection_with_no_path_is_replaced_at_the_next_send() {
+        a_lost_connection_is_replaced(Lost::NoPath);
+    }
+
+    #[test]
+    fn a_pooled_connection_with_no_allowed_path_is_replaced_after_the_wait() {
+        a_lost_connection_is_replaced(Lost::NotAllowed);
+    }
+
+    /// A pair that stays with no allowed path dials once more, not once for each send.
+    #[test]
+    fn a_pair_that_stays_refused_is_not_dialed_again_at_each_send() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, server, router, client, _frames) = pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                pool.inner.lost.lock().expect("lost paths").every = true;
+                for _ in 0..3 {
+                    pool.dial_and_send(server, bytes::Bytes::from_static(b"two"))
+                        .await
+                        .expect_err("no allowed path");
+                }
+                assert_eq!(pool.dials_to(server), 2, "1 replacement, then none");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
     }
 
     async fn next_frame(frames: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<u8> {

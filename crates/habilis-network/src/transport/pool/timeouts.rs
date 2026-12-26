@@ -59,12 +59,16 @@ pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const SEND_ANSWER_TIMEOUT: Duration =
     QUIC_PATH_IDLE_TIMEOUT.saturating_add(SEND_TIMEOUT);
 
-/// One attempt of a send: the dial, the wait for a direct path, and one [`send_one`]
-/// (the open and the write, the wait for `HELD`, and the wait for the end).
+/// The waits for a path of one attempt: on a pooled connection that is then replaced, and after
+/// the dial that replaces it.
+const PATH_WAITS: Duration = PATH_SELECT_TIMEOUT.saturating_mul(2);
+
+/// One attempt of a send: the wait on a pooled connection, the dial, the wait for a direct path,
+/// and one [`send_one`] (the open and the write, the wait for `HELD`, and the wait for the end).
 ///
 /// [`send_one`]: super::unicast_pool::send_one
 const SEND_ATTEMPT: Duration = DIAL_TIMEOUT
-    .saturating_add(PATH_SELECT_TIMEOUT)
+    .saturating_add(PATH_WAITS)
     .saturating_add(SEND_TIMEOUT)
     .saturating_add(SEND_ANSWER_TIMEOUT.saturating_mul(2));
 
