@@ -1176,7 +1176,7 @@ pub const DOOR_JOIN_INTERVAL: Duration = Duration::from_secs(15);
 /// knock made.
 pub const DOOR_LINK_DEADLINE: Duration = Duration::from_secs(30);
 /// The longest wait between 2 rounds of knocks of a member that stays alone.
-pub const DOOR_KNOCK_MAX_SPACING: Duration = Duration::from_mins(1);
+pub const DOOR_KNOCK_MAX_SPACING: Duration = Duration::from_secs(40);
 
 /// The wait after a door did not open, before the first retry. It doubles each time.
 pub const DOOR_RETRY_MIN: Duration = Duration::from_secs(1);

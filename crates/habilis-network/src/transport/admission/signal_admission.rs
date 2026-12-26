@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 /// How long an answer counts. Longer than one retry round of an offer or a probe, which the
 /// heal and alive ticks drive, so a member that is still there counts again in time, and one
 /// that left stops counting.
-const ANSWER_HOLDS: Duration = Duration::from_secs(60);
+pub(crate) const ANSWER_HOLDS: Duration = Duration::from_secs(60);
 
 use crate::transport;
 use iroh::endpoint::ConnectionError;

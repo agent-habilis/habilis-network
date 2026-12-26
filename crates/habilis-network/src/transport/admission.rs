@@ -84,6 +84,7 @@ pub(crate) use round::Round;
 pub(crate) use round_epoch::RoundEpoch;
 pub(crate) use round_state::{RoundState, Side};
 pub(crate) use sessions::Sessions;
+pub(crate) use signal_admission::ANSWER_HOLDS;
 pub use signal_admission::SignalAdmission;
 pub(crate) use slot::{Preempted, Slot};
 pub(crate) use victims::Victims;

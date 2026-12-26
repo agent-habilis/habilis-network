@@ -6,11 +6,20 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::task::JoinSet;
 use n0_future::time;
 
+use crate::transport::ANSWER_HOLDS;
 use crate::util::clock::Instant;
-use crate::util::tuning::{DOOR_ANSWER, DOOR_KNOCK_MAX_SPACING, DOOR_KNOCK_SPACING};
+use crate::util::tuning::{DOOR_ANSWER, DOOR_KNOCK_MAX_SPACING, DOOR_KNOCK_SPACING, HEAL_INTERVAL};
 
 use super::DoorSite;
 use super::knock::{DOOR_ALPN, Lane};
+
+// A member that stays alone says why from the answers of the last `ANSWER_HOLDS`, and the doors can
+// be its only ones. So the next answer must come first: the longest wait, then the heal tick that
+// starts the round, then a door that answers at the last moment.
+const _: () = assert!(
+    DOOR_KNOCK_MAX_SPACING.as_secs() + HEAL_INTERVAL.as_secs() + DOOR_ANSWER.as_secs()
+        < ANSWER_HOLDS.as_secs()
+);
 
 /// The rounds of knocks of a member with no link to another one.
 #[derive(Debug, Default)]
@@ -125,7 +134,29 @@ mod tests {
     use std::time::Duration;
 
     use super::Knocker;
+    use crate::transport::ANSWER_HOLDS;
     use crate::util::clock::Instant;
+    use crate::util::tuning::{DOOR_ANSWER, HEAL_INTERVAL};
+
+    #[test]
+    fn a_lone_member_hears_a_door_again_before_the_last_answer_stops_counting() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut knocker = Knocker::default();
+        // Its rounds start on the heal tick, for 20 minutes.
+        let ticks = (0..80).map(|tick| HEAL_INTERVAL * tick);
+        let rounds: Vec<Duration> = ticks
+            .filter(|at| knocker.start_round(start + *at, false))
+            .collect();
+
+        // The answer of 1 round comes at once, that of the next one as late as it can.
+        let longest = rounds.windows(2).map(|pair| pair[1] - pair[0]).max();
+
+        assert!(
+            longest.is_some_and(|gap| gap + DOOR_ANSWER < ANSWER_HOLDS),
+            "{longest:?} between 2 rounds: a joiner would read that nobody answered"
+        );
+    }
 
     #[test]
     fn a_link_that_comes_and_goes_gives_no_round_at_each_loss() {
@@ -151,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_that_stays_alone_knocks_up_to_1_round_a_minute() {
+    fn a_member_that_stays_alone_knocks_up_to_1_round_in_40_s() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut spacing = None;
         let waits: Vec<u64> = (0..7)
@@ -162,7 +193,7 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(waits, [3, 6, 12, 24, 48, 60, 60], "the waits in seconds");
+        assert_eq!(waits, [3, 6, 12, 24, 40, 40, 40], "the waits in seconds");
         assert_eq!(
             super::next_spacing(None),
             Duration::from_secs(3),
