@@ -31,9 +31,7 @@ use habilis_network::embed::{
 };
 use habilis_network::protocol::{LookupOpts, MessageKind, Nickname, PresenceSubtype, RelayChoice};
 use habilis_network::runtime::tuning::{Tuning, init};
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use tokio::sync::Notify;
 
 use futures_util::future;
@@ -223,7 +221,7 @@ async fn spawn(topic: &str, nick: &str, sink: Arc<Joined>) -> Node<Member> {
     )
     .await
     .expect("setup_mesh on an mDNS-only mesh");
-    Node::spawn(config, Member, None, SignalHandling::Leave)
+    Node::spawn(config, Member, None)
 }
 
 /// How the members of a round start.
