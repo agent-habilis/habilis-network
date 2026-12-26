@@ -1,0 +1,59 @@
+name: Nightly
+
+# Every cell of the browser mesh suite. A full run takes too long for each
+# change: `e2e.yml` runs the four quick cells on a pull request.
+
+on:
+  schedule:
+    # 04:41 UTC, off the hour, and after the Matrix workflow has started.
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mesh:
+    name: e2e (mesh, every cell)
+    runs-on: ubuntu-latest
+    # A full run takes 8 minutes on a laptop with a warm build, and an E2E job with a cold
+    # build takes up to 13 minutes. This is about three times the two together.
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      # The CLI's version is read out of Cargo.lock, as in `e2e.yml`.
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=$(cargo pkgid wasm-bindgen | sed 's/.*[@#]//')
+          echo "wasm-bindgen resolved to $version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - uses: oven-sh/setup-bun@v2
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      # `shell: bash` sets `pipefail`, so `tee` does not hide a failed run.
+      - name: Mesh suite
+        shell: bash
+        run: cargo task e2e --suite mesh --only cft 2>&1 | tee mesh-suite.log
+
+      # The output of the run, and the log that the suite writes for each failed cell.
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesh-logs
+          path: |
+            mesh-suite.log
+            target/mesh-cell-*.log
+          if-no-files-found: ignore

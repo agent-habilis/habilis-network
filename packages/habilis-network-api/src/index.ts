@@ -12,6 +12,7 @@ export type {
   Lane,
   Lookup,
   Mesh,
+  JoinStall,
   MeshEvent,
   Message,
   Peer,

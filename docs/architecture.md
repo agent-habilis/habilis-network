@@ -564,6 +564,18 @@ flowchart LR
 
 Gossip frames and unicast frames funnel into the same ingest path, so validation is identical on both planes.
 Each loop iteration ends with a drain of surfaced app events.
+**Repair between heal ticks.**
+The heal tick runs every 15 s.
+A faster reclaim ticker (400 ms) repairs in a window of 6 s (`RECLAIM_WINDOW`).
+The window opens at the start of the loop, on a lost link, and when the heal tick sees that the process woke from a stall or a suspend.
+The window of a wake re-grafts only, and walks no claim: the network may still be down, a probe then reads the rendezvous as free, and 2 such readings at the pace of the window would claim a second beacon.
+Claims after a wake stay on the heal tick, and the verdict of a probe before a claim that was in flight through the freeze is not read.
+A link that is lost after the wake opens a claim window, as at any other time.
+A member that never linked has no link to lose, so after that first window of a start or a wake it tries the rendezvous again after about 1, 2, 4 and 8 s, each wait with a random spread of a fifth either way (`daemon/join_retry.rs`).
+A try grafts the rendezvous as the heal tick does, and claims nothing.
+It offers a WebRTC session only where the member already offers off the heal tick and holds none: a try never reads a session as stale and never arms the offer fallback.
+The 4 tries end at the first link, the one to the rendezvous included, and do not repeat by themselves, so a member that stays alone does 4 tries more for each start or wake, and no more work after them.
+
 On exit the loop sheds the rendezvous endpoint with an orderly QUIC close.
 Peers then see an immediate neighbor-down event instead of an idle timeout.
 
@@ -575,6 +587,37 @@ Peers then see an immediate neighbor-down event instead of an idle timeout.
 - **Membership layer** — the roster, keyed by author key, with the nickname of each key, last-seen times and self-advertised endpoints. A member key binds the nickname that it proved (section 7.7). A nickname that no member key proved is a label, so two live keys can use it.
 - **Heartbeat layer** — the quiet set for peers past the keepalive window.
 - **Presentation layer** — the surfaced subset of the roster, behind the join-horizon gate.
+
+### 6.5 A joiner that has no link
+
+A node that joins by id, by invite or by topic says why when it has no link to a member 20 seconds after its start.
+The sink gets `NodeEvent::JoinStalled` with a `JoinStall` cause.
+A link to the rendezvous is not a link to a member.
+
+The first cause that holds is the one that it gives:
+
+| Cause | When it holds | What to check |
+| --- | --- | --- |
+| `NoRelay` | The mesh looks for members through a relay, and this node has no relay connection. | The network, the firewall and the relay address. |
+| `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. Once this node has begun to bind a beacon, the rendezvous identity no longer counts in either way. | The firewall and NAT, or let the relay carry data. |
+| `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
+
+Two limits of the hint are known.
+An endpoint outside the mesh that completes a handshake counts too, and a peer that refuses the protocol during the handshake does not.
+
+The node reads the cause again 5 seconds later and then every 15 seconds, and it sends the event again only when the cause changes.
+The first link to a member ends the watch, and a linked node does not wake for it.
+The creator of a room, a loopback mesh and a directory mesh have no watch.
+A user does not join a directory, and an empty one is normal.
+The event changes nothing else: the node joins and retries as before.
+
+The membership API carries it as JSON, so the `wasm` package shows it too:
+
+```json
+{"kind":"join_stalled","cause":"no_relay","text":"No link to a member yet: this node has no relay connection. Check the network, the firewall and the relay address."}
+```
+
+The C ABI has no event channel, so a C caller does not get it.
 
 ## 7. Message plane
 

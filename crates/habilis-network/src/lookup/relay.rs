@@ -1445,6 +1445,7 @@ mod tests {
     };
     use crate::lookup::{TransportOpts, build_peer_endpoint, build_peer_webrtc};
     use crate::protocol::meshes::LookupOpts;
+    use crate::transport::BeaconBegun;
     use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
     use iroh::{RelayMode, Watcher as _};
     use iroh_relay::server::Server;
@@ -2149,6 +2150,7 @@ mod tests {
             relay_transport: PayloadPath::DirectOnly,
             bootstrap_relay: Some(home.clone()),
             rung_tx: mpsc::unbounded_channel().0,
+            beacon_begun: BeaconBegun::default(),
             bind_options: TransportOpts::default(),
         }
     }

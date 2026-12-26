@@ -603,14 +603,18 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
         output::status("Running", &cell.label());
         // A fresh browser per cell: harness state is per-page, and a leave
         // must not bleed into the next cell.
+        // A cell without its browser did not pass. A skip here would leave the CI job of this
+        // suite green on a runner with no Chrome.
         let page = match launch_page(&only) {
             Ok(page) => page,
             Err(Skip(reason)) => {
-                output::caution("skip", &format!("{}  {reason}", cell.label()));
+                failures += 1;
+                output::failure("FAILED", &format!("{}  no browser: {reason}", cell.label()));
                 continue;
             }
         };
         let outcome = runtime.block_on(run_cell(cell, relay_url.as_str(), &harness, &page));
+        let outcome = unless_the_page_panicked(&page, outcome);
         match outcome {
             Ok(detail) => output::status("ok", &format!("{}  {detail}", cell.label())),
             Err(CellFailure(reason)) => {
