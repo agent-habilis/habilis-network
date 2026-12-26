@@ -1837,6 +1837,96 @@ mod tests {
         );
     }
 
+    /// A browser-shaped joiner holds a session that attached and no link yet. Its tries are 1 and
+    /// 2 s apart, so none of them may read the session as stale.
+    #[test]
+    fn the_tries_of_a_joiner_keep_an_attached_session() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (server, server_hub) = endpoint_with_lookup().await;
+            let router = serve(&server, &server_hub, &SignalAdmission::new(MAX_CONNECTIONS));
+            let (client, client_hub) = endpoint_with_lookup().await;
+            dial_signal::dial_signal_with(
+                &client,
+                &lookup::address_book(&client),
+                server.addr(),
+                &client_hub,
+                quick(),
+                IceProfile { host_only: true },
+            )
+            .await
+            .expect("the signal round must attach a session");
+
+            let mut state = testing::fresh_state();
+            state.webrtc = Some(client_hub.clone());
+            state.relay_transport = PayloadPath::DirectOnly;
+            state.local_udp_transport = UdpTransport::Absent;
+            retries(&mut state, server.id()).await;
+
+            assert!(client_hub.has_session(&server.id()), "a try detached it");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+            server.close().await;
+        });
+    }
+
+    /// An IP-capable joiner gives its punch a heal interval before it falls back to offering,
+    /// which holds its timer grafts. No try ends that grace.
+    #[test]
+    fn the_tries_of_an_ip_joiner_arm_no_offer_fallback() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (client, client_hub) = endpoint_with_lookup().await;
+            let mut state = testing::fresh_state();
+            state.webrtc = Some(client_hub);
+            state.relay_transport = PayloadPath::DirectOnly;
+            state.local_udp_transport = UdpTransport::Present;
+            state.rendezvous_flags.insert(RendezvousFlag::AnswersJsep);
+            retries(&mut state, testing::endpoint_id(7)).await;
+
+            assert!(
+                !state
+                    .rendezvous_flags
+                    .contains(&RendezvousFlag::OfferFallback),
+                "a try armed the offer fallback"
+            );
+            client.close().await;
+        });
+    }
+
+    /// The offers of the 4 tries of a joiner that has no link to `rendezvous_id`.
+    async fn retries(state: &mut state::EventLoopState, rendezvous_id: EndpointId) {
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let (endpoint, _handle) = endpoint().await;
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey: identity.author_key(),
+            max_connections: 16,
+            rendezvous_id,
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        for _ in 0..4 {
+            rendezvous::offer_rendezvous_on_retry(state, &context);
+        }
+        endpoint.close().await;
+    }
+
     async fn idle_session_detaches(bob_addr: fn(EndpointId) -> EndpointAddr) {
         use crate::util::clock::Instant;
 

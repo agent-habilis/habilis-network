@@ -231,9 +231,21 @@ pub(crate) struct RivalProbe {
     pub(crate) cancel: Option<oneshot::Sender<()>>,
     /// Who asked, and so who reads the answer.
     pub(crate) purpose: ProbePurpose,
+    /// Nobody reads the answer ([`Self::void`]).
+    pub(crate) void: bool,
 }
 
 impl RivalProbe {
+    /// The answer is worth nothing any more: the dial is cancelled and [`probe_outcome`] gives no
+    /// verdict. The probe keeps its slot until its task ends, so that a departure still waits for
+    /// the close of its endpoint.
+    pub(crate) fn void(&mut self) {
+        self.void = true;
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+
     /// Stop the probe and wait for its endpoint to close gracefully — the
     /// departure counterpart to letting the task finish, and the same bounded
     /// shape as `Rendezvous::shed_and_wait` for the same reason.
@@ -263,6 +275,8 @@ impl Drop for RivalProbe {
     fn drop(&mut self) {
         match self.cancel.take() {
             Some(_cancel) => {}
+            // A void probe was cancelled already, and its task may be closing.
+            None if self.void => {}
             None => self.task.abort(),
         }
     }
@@ -286,7 +300,12 @@ pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> (ProbePurpo
     // `&mut Receiver` so a losing `select!` arm drops this future without
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
+    let void = active.void;
     *probe = None;
+    if void {
+        // The free slot is all that comes of it.
+        return future::pending().await;
+    }
     (purpose, answer)
 }
 
@@ -373,6 +392,7 @@ pub(crate) async fn spawn_rival_probe(
                 endpoints: Vec::new(),
                 cancel: None,
                 purpose: ProbePurpose::BeforeClaim,
+                void: false,
             });
         }
     };
@@ -731,6 +751,7 @@ async fn spawn_ask(
         endpoints,
         cancel: Some(cancel),
         purpose,
+        void: false,
     })
 }
 
@@ -757,6 +778,7 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             endpoints: Vec::new(),
             cancel: None,
             purpose: ProbePurpose::BeforeClaim,
+            void: false,
         });
     }
     let lookups = beacon_lookups(params);
@@ -825,6 +847,7 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
         endpoints,
         cancel: Some(cancel),
         purpose: ProbePurpose::BeforeClaim,
+        void: false,
     })
 }
 

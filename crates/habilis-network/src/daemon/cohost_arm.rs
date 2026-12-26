@@ -390,11 +390,10 @@ pub(super) async fn maybe_reclaim(
     if state.claims_are_held() || pending_bind.is_some() {
         return;
     }
-    if arm.policy != CoHostPolicy::Never
-        && state
-            .reclaim_until
-            .is_some_and(|deadline| Instant::now() < deadline)
-    {
+    let now = Instant::now();
+    let claims = arm.policy != CoHostPolicy::Never
+        && state.reclaim_until.is_some_and(|deadline| now < deadline);
+    if claims {
         let held = if may_probe_to_claim(state) {
             if arm.params.answers_jsep() && !probes_before_claim(arm.policy) {
                 if beacon::releasable(current) {
@@ -430,17 +429,19 @@ pub(super) async fn maybe_reclaim(
             beacon::Held::NoRung => note_no_rung_free(state, context, arm.params.bind_ports.len()),
             beacon::Held::Idle => {}
         }
-        if regrafts_rendezvous(
+    }
+    if (claims || state.wake_until.is_some_and(|deadline| now < deadline))
+        && regrafts_rendezvous(
             state.rendezvous_flags.contains(&RendezvousFlag::Linked),
             state.rendezvous_wanted(),
-        ) && webrtc::rendezvous::rendezvous_graftable(state)
-        {
-            tracing::info!(
-                target: "habilis_network::gossip",
-                "reclaim tick: re-graft the rendezvous (link lost)"
-            );
-            heal::tick_heal(arm.params.id, context.sender).await;
-        }
+        )
+        && webrtc::rendezvous::rendezvous_graftable(state)
+    {
+        tracing::info!(
+            target: "habilis_network::gossip",
+            "reclaim tick: re-graft the rendezvous (link lost)"
+        );
+        heal::tick_heal(arm.params.id, context.sender).await;
     }
 }
 
