@@ -1262,6 +1262,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "habilis-network-browser-tokio"
+version = "0.10.3"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "habilis-network-iroh-transport-util"
 version = "0.10.3"
 dependencies = [
@@ -1274,6 +1281,7 @@ version = "0.10.3"
 dependencies = [
  "anyhow",
  "bytes",
+ "habilis-network-browser-tokio",
  "habilis-network-iroh-transport-util",
  "if-addrs",
  "iroh",

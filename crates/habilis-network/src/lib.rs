@@ -8,6 +8,10 @@
 
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
+// A browser has no Tokio runtime: on wasm32, `tokio` is only the part of it that works there.
+#[cfg(target_arch = "wasm32")]
+extern crate habilis_network_browser_tokio as tokio;
+
 // ── Role-based public facade ──────────────────────────────────────────────
 //
 // The modules below are grouped by what a consumer needs, not by the engine's
@@ -119,8 +123,10 @@ pub mod util {
     // `line_read` is gated on `habilis-network-util`'s `async-io`, which this crate
     // turns on unconditionally in its manifest — so it is always here, and a
     // `#[cfg(feature = "async-io")]` would be checking a feature *this* crate
-    // does not have and silently never fire. `process` is gated on `host`,
+    // does not have and silently never fire. It is not in a browser, where the
+    // IPC that reads through it does not exist. `process` is gated on `host`,
     // which both crates do have, and this one forwards.
+    #[cfg(not(target_arch = "wasm32"))]
     pub use habilis_network_util::line_read;
     #[cfg(feature = "host")]
     pub use habilis_network_util::process;
