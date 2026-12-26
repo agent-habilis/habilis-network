@@ -16,7 +16,7 @@ use habilis_network::membership::{self, Beacons, Inspect, Membership, Request};
 use habilis_network::net::{Bind, test_relay};
 use habilis_network::protocol::Lookup;
 use habilis_network::protocol::meshes::Transport;
-use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
+use habilis_network::util::tuning::{DOOR_JOIN_INTERVAL, DOOR_KNOCK_SPACING, MIN_MAX_CONNECTIONS};
 use iroh_relay::server::Server;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -27,6 +27,14 @@ const FORM_DEADLINE: Duration = Duration::from_mins(1);
 
 /// How long a knock has to lead to 1 roster.
 const LINK_DEADLINE: Duration = Duration::from_secs(20);
+
+/// A holder at its ceiling may have given its 1 join of [`DOOR_JOIN_INTERVAL`] to another member
+/// just before: it takes the joiner at the first round after that, and the dial follows. The margin
+/// is for that dial on a slow runner. It stays under the 30 s that the joiner took while its rounds
+/// backed off during the hold.
+const CEILING_DEADLINE: Duration = DOOR_JOIN_INTERVAL
+    .saturating_add(DOOR_KNOCK_SPACING)
+    .saturating_add(Duration::from_secs(7));
 
 /// How long a claim that a door held back for 30 s has to lead to 1 roster.
 const HELD_DEADLINE: Duration = Duration::from_secs(90);
@@ -269,7 +277,7 @@ fn a_holder_at_its_ceiling_links_a_knock() {
 
         let late = Member::open(joining("late", &creator.mesh())).await;
         members.push(&late);
-        let linked = one_roster(&members, size + 1, LINK_DEADLINE).await;
+        let linked = one_roster(&members, size + 1, CEILING_DEADLINE).await;
 
         let logs = habilis_network_test_tracing::captured_logs();
         assert!(linked, "no roster of {}", size + 1);
