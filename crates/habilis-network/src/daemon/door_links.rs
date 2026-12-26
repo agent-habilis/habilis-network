@@ -246,6 +246,22 @@ pub(super) async fn answer_knock(
     {
         return;
     }
+    // An attached session is ready for its graft, and a relay that carries payload needs no dial.
+    let attached = state
+        .webrtc
+        .as_ref()
+        .is_some_and(|handle| handle.has_session(&joiner));
+    if state.direct.get(&joiner) == Some(&DirectState::Pending)
+        && !attached
+        && !state.relay_transport.relay_allowed()
+    {
+        // A dial of it runs: the knock adds none, and leaves its deadline as it is.
+        if state.probe_in_flight(joiner) || state.webrtc_admission.holds_round(joiner) {
+            return;
+        }
+        // With neither, the mark waits for nothing: the joiner is as a new one.
+        state.direct.remove(&joiner);
+    }
     tracing::info!(
         target: "habilis_network::beacon",
         node = %context.endpoint.id().fmt_short(),
@@ -283,13 +299,6 @@ pub(super) async fn answer_knock(
         && no_session
         && !state.relay_transport.relay_allowed()
         && !state.webrtc_admission.holds_round(joiner);
-    // A dial of it runs already: the knock adds none, and leaves its deadline as it is.
-    if state.direct.get(&joiner) == Some(&DirectState::Pending)
-        && !starts_a_round
-        && !state.relay_transport.relay_allowed()
-    {
-        return;
-    }
     let was_marked = state.direct.contains_key(&joiner);
     // A refusal of an earlier link says nothing about a joiner that asks for one.
     state.graft_backoff.reset(joiner);
@@ -908,6 +917,49 @@ mod tests {
                 "it set a deadline on the running probe"
             );
             assert!(holder.params.doors.may_pass(joiner), "it took the cooldown");
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// A `Pending` with no probe and no round waits for nothing: the knock dials.
+    #[test]
+    fn a_knock_of_a_joiner_with_a_stale_pending_starts_a_dial() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let joiner = SecretKey::generate().public();
+            state.direct.insert(joiner, DirectState::Pending);
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+
+            assert!(state.probe_in_flight(joiner), "no probe started");
+            assert!(
+                state.door_links.waiting.contains_key(&joiner),
+                "the dial has no deadline"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// The same for a knock that asks for a lane, with no `WebRTC` to serve it: nothing would ever
+    /// take the mark away.
+    #[test]
+    fn a_knock_takes_a_stale_pending_away() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let joiner = SecretKey::generate().public();
+            state.direct.insert(joiner, DirectState::Pending);
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::WebRtc, 8)
+                .await;
+
+            assert!(!state.direct.contains_key(&joiner), "the mark stays");
             holder.endpoint.close().await;
         });
     }
