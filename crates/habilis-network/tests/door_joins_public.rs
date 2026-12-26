@@ -272,6 +272,41 @@ fn a_holder_at_its_ceiling_links_a_knock() {
     });
 }
 
+/// **A holder of a lookup-only mesh at its direct ceiling makes no probe for a knock**, which is a
+/// known limit. The joiner still ends in the 1 group, through the rendezvous.
+#[test]
+fn a_lookup_only_holder_at_its_ceiling_still_ends_in_1_group() {
+    run(async {
+        let relays = relays().await;
+        let options = created("creator", &relays.ladder);
+        let creator = Member::open(options.transport([Transport::Udp, Transport::WebRtc])).await;
+        holds_the_beacon(&creator).await;
+        let mut others = Vec::new();
+        for index in 0..=MIN_MAX_CONNECTIONS {
+            let nick = format!("member{index}");
+            others.push(Member::open(joining(&nick, &creator.mesh())).await);
+        }
+        let size = others.len() + 1;
+        let mut members: Vec<&Member> = others.iter().collect();
+        members.push(&creator);
+        assert!(
+            one_roster(&members, size, FORM_DEADLINE).await,
+            "the mesh of {size} never formed"
+        );
+
+        let late = Member::open(joining("late", &creator.mesh())).await;
+        members.push(&late);
+        let linked = one_roster(&members, size + 1, HELD_DEADLINE).await;
+
+        assert!(linked, "no roster of {}", size + 1);
+        time::sleep(QUIET).await;
+        assert_eq!(beacons_up(), 1, "1 holder");
+        late.leave().await;
+        future::join_all(others.into_iter().map(Member::leave)).await;
+        creator.leave().await;
+    });
+}
+
 /// **A join by topic links to the holder** and holds no beacon of its own.
 #[test]
 fn a_topic_join_with_the_first_relay_full_links_to_the_holder() {
