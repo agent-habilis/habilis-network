@@ -47,10 +47,14 @@ impl KnockLimits {
         true
     }
 
-    /// End the cooldown of `joiner`: its knock led to no dial. What it took from the budget
-    /// stays taken.
+    /// The knock of `joiner` led to no dial: end its cooldown, and give its place in the budget
+    /// back.
     pub(crate) fn give_back(&mut self, joiner: EndpointId) {
+        let before = self.recent.len();
         self.recent.retain(|(id, _)| *id != joiner);
+        if self.recent.len() < before {
+            self.left = (self.left + 1).min(DOOR_BURST);
+        }
     }
 
     fn refill(&mut self, now: Instant) {
@@ -91,6 +95,30 @@ mod tests {
         limits.give_back(joiner(1));
 
         assert!(limits.admit(joiner(1), start), "no cooldown is left");
+    }
+
+    #[test]
+    fn a_knock_that_is_given_back_takes_nothing_from_the_budget() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut limits = KnockLimits::new(start);
+
+        for _ in 0..DOOR_BURST * 3 {
+            assert!(limits.admit(joiner(0), start), "it knocks again");
+            limits.give_back(joiner(0));
+        }
+        // Given back twice, or never taken, adds nothing.
+        limits.give_back(joiner(0));
+        limits.give_back(joiner(1));
+
+        let admitted = (1..=DOOR_BURST * 2)
+            .filter(|seed| limits.admit(joiner(*seed), start))
+            .count();
+        assert_eq!(
+            u32::try_from(admitted).expect("at most 16"),
+            DOOR_BURST,
+            "the whole budget is left, and no more"
+        );
     }
 
     #[test]
