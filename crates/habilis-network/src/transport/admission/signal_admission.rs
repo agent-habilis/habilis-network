@@ -15,7 +15,7 @@ use crate::util::jitter::Spread;
 use crate::util::tuning;
 
 use super::{
-    AdmissionGuard, BusyGuard, ConnectionHook, Inner, LedgerView, Preempted, Refusal,
+    AdmissionGuard, BeaconBegun, BusyGuard, ConnectionHook, Inner, LedgerView, Preempted, Refusal,
     RefusalBackoff, RoundEpoch, Sessions, Side, Slot, sampler,
 };
 use tokio::sync::mpsc;
@@ -98,7 +98,7 @@ impl SignalAdmission {
                 failed_rounds: HashSet::new(),
                 answered_at: None,
                 rendezvous: None,
-                hosts_rendezvous: false,
+                own_beacon: BeaconBegun::default(),
                 hub: None,
                 sampler_running: false,
                 closed: false,
@@ -426,9 +426,17 @@ impl SignalAdmission {
         inner.failed_rounds.remove(&peer);
     }
 
-    /// Whether this process hosts the beacon now. Its own beacon is no remote endpoint.
-    pub(crate) fn set_hosting_rendezvous(&self, hosts: bool) {
-        self.lock().hosts_rendezvous = hosts;
+    /// `peer` is the rendezvous identity of the mesh, and `begun` says whether this run has
+    /// begun to bind a beacon for it. Wired before the first claim.
+    pub(crate) fn watch_own_beacon(&self, peer: EndpointId, begun: BeaconBegun) {
+        let mut inner = self.lock();
+        inner.rendezvous = Some(peer);
+        inner.own_beacon = begun;
+    }
+
+    /// Whether this run has begun to bind a beacon, see [`Self::watch_own_beacon`].
+    pub(crate) fn began_beacon(&self) -> bool {
+        self.lock().own_beacon.is_set()
     }
 
     /// Whether a remote endpoint answered in the last [`ANSWER_HOLDS`] before `now`.
@@ -516,7 +524,7 @@ impl SignalAdmission {
             return;
         }
         inner.slot(peer).conns.push(handle);
-        let own_beacon = inner.hosts_rendezvous && inner.rendezvous == Some(peer);
+        let own_beacon = inner.own_beacon.is_set() && inner.rendezvous == Some(peer);
         if !own_beacon {
             inner.answered_at = Some(Instant::now());
         }
@@ -593,9 +601,7 @@ impl SignalAdmission {
     /// it. The link takes no unit, no admission evicts it, and a visit is never refused for the
     /// ceiling (see [`ceiling::Ceiling::set_rendezvous`]).
     pub(crate) fn set_rendezvous(&self, peer: EndpointId) {
-        let mut inner = self.lock();
-        inner.rendezvous = Some(peer);
-        inner.ceiling.set_rendezvous(peer);
+        self.lock().ceiling.set_rendezvous(peer);
     }
 
     /// The endpoint that this table serves, once `set_local` named it.

@@ -57,6 +57,7 @@
 //! peer produce one task and N-1 immediate closes.
 
 mod admission_guard;
+mod beacon_begun;
 mod busy_guard;
 mod connection_hook;
 mod inner;
@@ -72,6 +73,7 @@ mod signal_admission;
 mod slot;
 mod victims;
 pub(crate) use admission_guard::AdmissionGuard;
+pub(crate) use beacon_begun::BeaconBegun;
 pub(crate) use busy_guard::BusyGuard;
 pub(crate) use connection_hook::ConnectionHook;
 pub(crate) use inner::Inner;
@@ -111,6 +113,8 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use crate::transport::payload_path::GOSSIP_RELAY_REFUSED_CODE;
 
+    #[cfg(feature = "iroh-test-utils")]
+    use super::BeaconBegun;
     use super::{Refusal, RefusalBackoff, Sessions, SignalAdmission};
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
@@ -1300,30 +1304,42 @@ mod tests {
 
     #[cfg(feature = "iroh-test-utils")]
     #[tokio::test]
-    async fn our_own_beacon_is_no_answer() {
+    async fn the_rendezvous_identity_is_no_answer_from_the_first_bind_on() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut fixture = Fixture::new(4).await;
-        let server = Fixture::bind(&fixture.relay_url, None).await;
-        fixture.admission.set_rendezvous(server.id());
-        fixture.admission.set_hosting_rendezvous(true);
-        let beacon = server.id();
-        fixture.dial_server(server.clone()).await;
+        let beacon = Fixture::bind(&fixture.relay_url, None).await;
+        let begun = BeaconBegun::default();
+        fixture
+            .admission
+            .watch_own_beacon(beacon.id(), begun.clone());
+        begun.set();
+        fixture.dial_server(beacon).await;
         assert!(
             !fixture.admission.saw_answer(Instant::now()),
-            "the beacon of this process is not a remote endpoint"
+            "this run began to bind that identity, so it says nothing about another holder"
         );
-        fixture.admission.set_hosting_rendezvous(false);
-        let relayed = iroh::EndpointAddr::new(beacon).with_relay_url(fixture.relay_url.clone());
-        let again = fixture
-            .node
-            .connect(relayed, UNICAST_ALPN)
-            .await
-            .expect("dial the beacon again");
+        fixture.dial().await;
         assert!(
             fixture.admission.saw_answer(Instant::now()),
-            "the beacon of another holder is one"
+            "another identity counts as before"
         );
-        again.close(0u32.into(), b"done");
+        fixture.close().await;
+    }
+
+    #[cfg(feature = "iroh-test-utils")]
+    #[tokio::test]
+    async fn the_rendezvous_identity_of_another_holder_is_an_answer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut fixture = Fixture::new(4).await;
+        let holder = Fixture::bind(&fixture.relay_url, None).await;
+        fixture
+            .admission
+            .watch_own_beacon(holder.id(), BeaconBegun::default());
+        fixture.dial_server(holder).await;
+        assert!(
+            fixture.admission.saw_answer(Instant::now()),
+            "a node that never bound a beacon dialed the one of another"
+        );
         fixture.close().await;
     }
 

@@ -1390,9 +1390,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // Whether this process hosts the beacon is read here, once per turn,
         // from the one place that owns it, so that no path that claims or sheds
         // the beacon has to remember to say so.
-        self.state
-            .webrtc_admission
-            .set_hosting_rendezvous(self.rendezvous.is_some());
         if self.rendezvous.is_some() {
             self.state
                 .rendezvous_flags

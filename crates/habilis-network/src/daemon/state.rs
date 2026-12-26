@@ -132,6 +132,7 @@ mod tests {
         endpoint_id, fresh_state, fresh_state_with_book, fresh_state_without_member_key, nick,
         test_key,
     };
+    use crate::transport::BeaconBegun;
     use habilis_network_util::js_number::JsUint;
 
     /// The seal key of a key is kept only for a key that is a peer, quiet or named, so the roster
@@ -3817,19 +3818,26 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
         state.rendezvous_flags.insert(RendezvousFlag::Linked);
-        state
-            .rendezvous_flags
-            .insert(RendezvousFlag::HostsRendezvous);
-        assert!(
-            !state.member_answered(Instant::now()),
-            "a link to our own beacon is no answer"
-        );
-        state
-            .rendezvous_flags
-            .remove(&RendezvousFlag::HostsRendezvous);
         assert!(
             state.member_answered(Instant::now()),
-            "another process holds the beacon that we are linked to"
+            "a node that never bound a beacon is linked to the beacon of another"
+        );
+    }
+
+    /// A rung change sheds the beacon and leaves `Linked` set until its link drops.
+    #[test]
+    fn a_link_to_the_beacon_that_a_lone_node_shed_is_no_answer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let begun = BeaconBegun::default();
+        state
+            .webrtc_admission
+            .watch_own_beacon(endpoint_id(9), begun.clone());
+        begun.set();
+        state.rendezvous_flags.insert(RendezvousFlag::Linked);
+        assert!(
+            !state.member_answered(Instant::now()),
+            "the link is to the beacon that this node bound and shed"
         );
     }
 
