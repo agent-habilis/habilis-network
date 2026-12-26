@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn only_a_resume_edge_opens_the_wake_window() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            woken_member(async |state, context, params| {
+            Box::pin(woken_member(async |state, context, params| {
                 let mut probe = None;
                 let tick = tick_after(Duration::from_secs(15));
                 super::run_heal(tick, state, context, params, &mut probe).await;
@@ -620,7 +620,7 @@ mod tests {
                     state.reclaim_until.is_none(),
                     "a wake opens no claim window"
                 );
-            })
+            }))
             .await;
         });
     }
@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn the_wake_window_walks_no_claim() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            woken_member(async |state, context, params| {
+            Box::pin(woken_member(async |state, context, params| {
                 let mut probe = None;
                 let woke = tick_after(Duration::from_hours(1));
                 super::run_heal(woke, state, context, params, &mut probe).await;
@@ -673,7 +673,7 @@ mod tests {
                     "a wake starts no probe before a claim"
                 );
                 assert!(walked_after_a_lost_link, "a lost link starts one");
-            })
+            }))
             .await;
         });
     }
@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn a_wake_drops_the_probe_that_was_in_flight() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            woken_member(async |state, context, params| {
+            Box::pin(woken_member(async |state, context, params| {
                 let (verdict, rx) = oneshot::channel();
                 let mut probe = Some(beacon::RivalProbe {
                     rx,
@@ -700,7 +700,7 @@ mod tests {
                 super::run_heal(woke, state, context, params, &mut probe).await;
                 assert!(probe.is_none(), "the probe from before the freeze is gone");
                 assert!(verdict.is_closed(), "nothing reads its verdict");
-            })
+            }))
             .await;
         });
     }
