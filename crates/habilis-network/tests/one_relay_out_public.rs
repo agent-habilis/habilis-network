@@ -214,7 +214,15 @@ async fn wait_for_roster(
     }
 }
 
-fn allow_relay_warnings() {
+fn allow_relay_warnings(outage: Outage) {
+    if matches!(outage, Outage::Down) {
+        // The ask of the holder can be in its handshake with the first relay at the moment when
+        // the test stops that relay. Only this case stops a relay.
+        habilis_network_test_tracing::allow_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to handshake with relay server: Stream closed by server",
+        );
+    }
     habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
     habilis_network_test_tracing::allow_warn(
         "iroh::socket::transports::relay::actor",
@@ -288,7 +296,7 @@ fn another_lookup_ran() -> bool {
 async fn a_joiner_with_the_first_relay_out(outage: Outage) {
     let _serial = SERIAL.lock().await;
     habilis_network_test_tracing::clear_captured_logs();
-    allow_relay_warnings();
+    allow_relay_warnings(outage);
     if matches!(outage, Outage::Full) {
         habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
     }
