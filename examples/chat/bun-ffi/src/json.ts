@@ -11,7 +11,8 @@
  *   {"kind":"message","from","text","directed"}
  *   {"kind":"joined"|"left","nick"}
  *   {"kind":"error","text"}                  the same shape as the Rust robot's
- *   {"kind":"join_stalled","cause","text"}   no link to a member yet, and why
+ *   {"kind":"join_stalled","cause","text"}   no link to a member yet, and why; never comes from
+ *                                            this backend: the C ABI has no event channel
  *   {"kind":"closed","reason"}               terminal
  *   {"kind":"peers","peers":[...]}           reply to {"cmd":"peers"}
  *   {"kind":"state","value":{...}}           reply to {"cmd":"state"}
