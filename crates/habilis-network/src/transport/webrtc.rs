@@ -74,6 +74,7 @@ use backend_web::{build_answer, build_offer};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use crate::daemon::state::{DirectState, ProbeId, RendezvousFlag};
+    use crate::transport::ceiling::DialReason;
     use crate::transport::webrtc::session_policy::Role;
     use std::time::Duration;
     #[cfg(feature = "iroh-test-utils")]
@@ -118,10 +119,10 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use std::mem;
     use std::net::{Ipv4Addr, Ipv4Addr as std_Ipv4Addr, SocketAddr, UdpSocket};
-    use std::sync::mpsc as std_mpsc;
+    use std::sync::{Mutex as std_Mutex, mpsc as std_mpsc};
     use std::time::Instant as std_Instant;
     use std::{future, thread};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use tokio::time;
     fn relay_addr() -> iroh::TransportAddr {
         iroh::TransportAddr::Relay("https://relay.example".parse().expect("a relay url"))
@@ -3565,7 +3566,9 @@ mod tests {
                 state.webrtc_admission = SignalAdmission::new(1);
                 state.webrtc_admission.note_success(testing::endpoint_id(7));
                 assert_eq!(
-                    state.webrtc_admission.plan_dial(server.id(), true),
+                    state
+                        .webrtc_admission
+                        .plan_dial(server.id(), true, DialReason::Demand,),
                     DialPlan::Multihop,
                     "the peer is pinned"
                 );
@@ -3584,6 +3587,160 @@ mod tests {
                 router.shutdown().await.expect("shutdown");
                 server.close().await;
                 endpoint.close().await;
+            },
+        );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct HoldUnicast;
+
+    impl ProtocolHandler for HoldUnicast {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedSignal {
+        reached: std_Mutex<Option<oneshot::Sender<()>>>,
+        release: std_Mutex<Option<oneshot::Receiver<()>>>,
+        inner: WebRtcSignalAcceptor,
+    }
+
+    impl ProtocolHandler for GatedSignal {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            if let Some(sender) = self.reached.lock().expect("reached").take() {
+                let _ = sender.send(());
+            }
+            let receiver: Option<oneshot::Receiver<()>> =
+                self.release.lock().expect("release").take();
+            if let Some(receiver) = receiver {
+                let _ = receiver.await;
+            }
+            self.inner.accept(connection).await
+        }
+    }
+
+    /// **An unprompted session offer whose unit was taken while JSEP ran evicts nobody.**
+    /// One unit is free when `probe::ensure_direct` starts an unprompted offer for a lane peer.
+    /// A neighbor fills the ceiling before JSEP completes. When the session registers, the existing
+    /// non-neighbor connection must stay open and the unprompted session must be an extra.
+    #[test]
+    fn an_unprompted_session_offer_whose_unit_was_taken_evicts_nobody() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::protocol::MeshId;
+                use crate::protocol::identity::Identity;
+                use std::collections::HashSet;
+                use std::sync::Mutex;
+
+                let (server, server_hub) = endpoint().await;
+                let (client, handle) = endpoint().await;
+                let server_admission = SignalAdmission::new(8);
+                let (reached_sender, reached) = oneshot::channel();
+                let (release_sender, release) = oneshot::channel();
+                let gated = GatedSignal {
+                    reached: Mutex::new(Some(reached_sender)),
+                    release: Mutex::new(Some(release)),
+                    inner: acceptor(&server, &server_hub, &server_admission, quick()),
+                };
+                let router: Router = Router::builder(server.clone())
+                    .accept(NUDGE_ALPN, NudgeAcceptor)
+                    .accept(MESH_WEBRTC_SIGNAL_ALPN, gated)
+                    .spawn();
+
+                let victim_server: Endpoint = Endpoint::builder(presets::Minimal)
+                    .relay_mode(RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .expect("victim server");
+                let victim_router = Router::builder(victim_server.clone())
+                    .accept(transport::UNICAST_ALPN, HoldUnicast)
+                    .spawn();
+
+                let gossip = irohgossip_Gossip::builder().spawn(client.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = transport::MeshSender::new(gossip_sender);
+                let mesh = MeshId::from("test");
+                let identity = Identity::generate();
+                let our_pubkey = identity.author_key();
+                let author = testing::nick("alice");
+                let sink = event::SilentSink;
+                let context = handler_ctx::HandlerCtx {
+                    sender: &sender,
+                    endpoint: &client,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey,
+                    max_connections: 2,
+                    rendezvous_id: testing::endpoint_id(9),
+                    external_msg_tx: None,
+                    sink: &sink,
+                };
+                let mut state = testing::fresh_state();
+                let book = lookup::address_book(&client);
+                state.address_book = book.clone();
+                state.webrtc = Some(handle.clone());
+                state.local_udp_transport = UdpTransport::Absent;
+                state.unicast_pool = transport::UnicastPool::new(client.clone(), false);
+                state.webrtc_admission = SignalAdmission::new(2);
+                lookup::add_peer_addr(&book, victim_server.addr());
+                lookup::add_peer_addr(&book, server.addr());
+
+                let victim_connection: Connection = client
+                    .connect(victim_server.addr(), transport::UNICAST_ALPN)
+                    .await
+                    .expect("victim connection");
+                state.webrtc_admission.note_connection(&victim_connection);
+                let units_start = state.webrtc_admission.direct_units();
+
+                let grafted: bool =
+                    probe::ensure_direct(&mut state, &context, server.id(), &server.addr());
+                reached.await.expect("server accepted the signal offer");
+
+                state
+                    .webrtc_admission
+                    .set_neighbors(&HashSet::from([testing::endpoint_id(1)]));
+                let units_full = state.webrtc_admission.direct_units();
+
+                let _ = release_sender.send(());
+                let attached: bool = until(|| {
+                    handle.has_session(&server.id()) && state.webrtc_admission.in_flight() == 0
+                })
+                .await;
+
+                let victim_closed = victim_connection.close_reason();
+                let server_is_extra = state.webrtc_admission.is_extra(server.id());
+                let units_after = state.webrtc_admission.direct_units();
+
+                state.webrtc_admission.close();
+                router.shutdown().await.expect("shutdown");
+                victim_router.shutdown().await.expect("shutdown victim");
+                server.close().await;
+                victim_server.close().await;
+                client.close().await;
+
+                assert_eq!(units_start, 1, "victim holds unit 1");
+                assert!(!grafted, "graft waits for the unprompted session offer");
+                assert_eq!(units_full, 2, "a neighbor fills unit 2 while JSEP runs");
+                assert!(attached, "the offered session attaches");
+                assert!(
+                    victim_closed.is_none(),
+                    "unprompted session offer evicted victim: {victim_closed:?}"
+                );
+                assert!(
+                    server_is_extra,
+                    "unprompted session at a full ceiling must be an extra"
+                );
+                assert_eq!(units_after, 2, "units stay at the ceiling");
             },
         );
     }
@@ -4708,7 +4865,8 @@ mod tests {
     /// Pin `peer` to multihop: each unit of the ceiling is taken, so the dial of a member with a route pins it.
     fn pin(node: &state::EventLoopState, peer: EndpointId) {
         take_units(node, 0);
-        node.webrtc_admission.plan_dial(peer, true);
+        node.webrtc_admission
+            .plan_dial(peer, true, DialReason::Demand);
         assert!(node.webrtc_admission.is_pinned(peer), "the pair is pinned");
     }
 

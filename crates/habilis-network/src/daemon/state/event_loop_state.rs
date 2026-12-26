@@ -464,6 +464,16 @@ impl ChannelDocs {
     }
 }
 
+/// Why a lane session is wanted for a peer, and since when.
+#[derive(Debug, Clone, Copy)]
+struct LaneWant {
+    since: Instant,
+    /// Whether a send (or link-loss recovery) asked for the session, so it may evict at the
+    /// ceiling. An unprompted pass (graft or routed-pair sweep) sets `false` and never downgrades
+    /// `true`.
+    demand: bool,
+}
+
 /// What the receive path remembers about frames it handled or refused. Each set is bounded.
 #[derive(Debug)]
 pub(crate) struct ReceiveMemory {
@@ -683,9 +693,9 @@ pub struct EventLoopState {
     pub(crate) join_ask: JoinAsk<Instant, EndpointId>,
     /// The peers that refused a `Neighbor` request, and the wait before they are asked again.
     pub(crate) graft_backoff: graft_backoff::GraftBackoff,
-    /// The lane peers that a frame is held for, and since when. Such a peer is offered a
-    /// session although nothing was sent over a connection yet.
-    lane_wanted: HashMap<EndpointId, Instant>,
+    /// The lane peers that a frame or unprompted pass wants a session for, and since when. Such a
+    /// peer is offered a session although nothing was sent over a connection yet.
+    lane_wanted: HashMap<EndpointId, LaneWant>,
     /// The proven peers whose gossip link went down, with the time of their quick re-graft.
     regraft_at: HashMap<EndpointId, Instant>,
     /// Tests only: the one inbound frame to drop before the app reads it, as a full queue between
@@ -1544,19 +1554,51 @@ impl EventLoopState {
         }
     }
 
-    /// A frame is held for the lane peer `peer` at `now`: its session is wanted.
+    /// A frame is held for the lane peer `peer` at `now`: its session is wanted on demand.
     pub(crate) fn want_lane_session(&mut self, peer: EndpointId, now: Instant) {
         let window = LANE_WANTED;
         self.lane_wanted
-            .retain(|_, since| now.saturating_duration_since(*since) < window);
-        self.lane_wanted.insert(peer, now);
+            .retain(|_, want| now.saturating_duration_since(want.since) < window);
+        self.lane_wanted.insert(
+            peer,
+            LaneWant {
+                since: now,
+                demand: true,
+            },
+        );
     }
 
-    /// Whether a frame was held for `peer` within the last `LANE_WANTED`.
+    /// An unprompted pass (graft or routed-pair sweep) wants a lane session for `peer` at `now`.
+    /// Never downgrades or renews an unexpired demand want for `peer`.
+    pub(crate) fn want_unprompted_lane_session(&mut self, peer: EndpointId, now: Instant) {
+        let window = LANE_WANTED;
+        self.lane_wanted
+            .retain(|_, want| now.saturating_duration_since(want.since) < window);
+        if self.lane_wanted.get(&peer).is_some_and(|want| want.demand) {
+            return;
+        }
+        self.lane_wanted.insert(
+            peer,
+            LaneWant {
+                since: now,
+                demand: false,
+            },
+        );
+    }
+
+    /// Whether a lane session is wanted for `peer` within the last `LANE_WANTED`.
     pub(crate) fn lane_session_wanted(&self, peer: EndpointId, now: Instant) -> bool {
         self.lane_wanted
             .get(&peer)
-            .is_some_and(|since| now.saturating_duration_since(*since) < LANE_WANTED)
+            .is_some_and(|want| now.saturating_duration_since(want.since) < LANE_WANTED)
+    }
+
+    /// Whether a send (or link-loss recovery) asked for `peer`'s lane session within the last
+    /// `LANE_WANTED`. Only a demanded session may evict at the ceiling.
+    pub(crate) fn lane_session_demanded(&self, peer: EndpointId, now: Instant) -> bool {
+        self.lane_wanted.get(&peer).is_some_and(|want| {
+            want.demand && now.saturating_duration_since(want.since) < LANE_WANTED
+        })
     }
 
     /// A proven pair lost its gossip link: what follows is one plan, from the verdict of the pair, the path that it

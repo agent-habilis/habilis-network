@@ -397,7 +397,16 @@ pub(crate) fn open_lane_after_proof(
     context: &HandlerCtx<'_>,
     peer: EndpointId,
 ) {
-    state.want_lane_session(peer, Instant::now());
+    open_lane(state, context, peer, true);
+}
+
+fn open_lane(state: &mut EventLoopState, context: &HandlerCtx<'_>, peer: EndpointId, demand: bool) {
+    let now = Instant::now();
+    if demand {
+        state.want_lane_session(peer, now);
+    } else {
+        state.want_unprompted_lane_session(peer, now);
+    }
     let has_session = state
         .webrtc
         .as_ref()
@@ -451,6 +460,6 @@ pub(crate) fn prove_routed_pairs(state: &mut EventLoopState, context: &HandlerCt
             );
             continue;
         }
-        open_lane_after_proof(state, context, peer);
+        open_lane(state, context, peer, false);
     }
 }

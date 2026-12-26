@@ -465,13 +465,19 @@ impl SignalAdmission {
     #[cfg(test)]
     pub(crate) fn note_success(&self, peer: EndpointId) {
         self.lock().refused.note_session(peer, Instant::now());
-        self.register_session(peer);
+        self.register_session_for(peer, ceiling::DialReason::Demand);
     }
 
-    /// The session of `peer` is attached: it takes its unit in the ledger, and evicts for it at the ceiling.
-    pub(super) fn register_session(&self, peer: EndpointId) {
+    /// The session of `peer` is attached: it takes its unit in the ledger, and evicts for it at
+    /// the ceiling only when `reason` is [`ceiling::DialReason::Demand`].
+    pub(super) fn register_session_for(&self, peer: EndpointId, reason: ceiling::DialReason) {
         let mut inner = self.lock();
-        let evictions = inner.ceiling.register_session(peer, Instant::now());
+        let evictions = match reason {
+            ceiling::DialReason::Demand => inner.ceiling.register_session(peer, Instant::now()),
+            ceiling::DialReason::Unprompted => inner
+                .ceiling
+                .register_unprompted_session(peer, Instant::now()),
+        };
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);
         victims.end();
@@ -780,9 +786,14 @@ impl SignalAdmission {
     /// How a new dial to `peer` goes, decided under the lock of the table so that parallel dials
     /// cannot all take the last unit. `route` says whether multihop reaches the peer. A pinned peer
     /// reaches the path selector of the endpoint before the dial starts.
-    pub(crate) fn plan_dial(&self, peer: EndpointId, route: bool) -> ceiling::DialPlan {
+    pub(crate) fn plan_dial(
+        &self,
+        peer: EndpointId,
+        route: bool,
+        reason: ceiling::DialReason,
+    ) -> ceiling::DialPlan {
         let mut inner = self.lock();
-        let plan = inner.ceiling.plan_dial(peer, route);
+        let plan = inner.ceiling.plan_dial(peer, route, reason);
         inner.sync_pin(peer, "plan_dial");
         plan
     }

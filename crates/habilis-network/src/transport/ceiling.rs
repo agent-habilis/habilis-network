@@ -11,12 +11,13 @@
 //! only peers that are not neighbors, so a ceiling full of neighbors is overrun by a newcomer.
 //!
 //! A second limit, `2C`, holds all the QUIC connections: the direct units, the pinned
-//! connections, and the inbound connections above `C`. A dial at `C` that has a multihop route
-//! pins its peer and takes no unit (see [`Ceiling::plan_dial`]). An inbound connection above `C`
-//! is accepted and takes no unit. A connection or a session that finds no free unit and no peer
-//! that can go (each is a gossip neighbor or busy) takes no unit either. These are the extras: they
-//! count toward `2C` and close after [`EXTRA_IDLE`] with no use. Above `2C` an extra or a session
-//! with no connection goes, in the order of rule 3.
+//! connections, and the inbound connections above `C`. At the cap a dial or an offer that this
+//! node makes unprompted evicts nobody: it becomes an extra. A dial at `C` that has a multihop
+//! route pins its peer and takes no unit (see [`Ceiling::plan_dial`]). An inbound connection above
+//! `C` is accepted and takes no unit. A connection or a session that finds no free unit and no
+//! peer that can go (each is a gossip neighbor or busy) takes no unit either. These are the
+//! extras: they count toward `2C` and close after [`EXTRA_IDLE`] with no use. Above `2C` an extra
+//! or a session with no connection goes, in the order of rule 3.
 //!
 //! **An eviction is triggered only by an admission.** [`Ceiling::admit`] is the only call that
 //! returns victims; touching, closing or marking a peer never evicts.
@@ -219,21 +220,42 @@ pub(crate) enum DialPlan {
     Multihop,
 }
 
+/// Whether the caller of a dial or a session may evict another peer at the ceiling. At the cap a
+/// dial or an offer that this node makes unprompted evicts nobody: it becomes an extra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialReason {
+    /// A send and the recovery of a lost link are demand; so is the answer to a session offer. At
+    /// the ceiling it evicts the least recently used peer.
+    Demand,
+    /// A dial or an offer that this node makes unprompted (a courtesy reply, a direct-path probe,
+    /// or an unprompted session offer): at the ceiling it takes an extra and evicts nobody.
+    Unprompted,
+}
+
 /// What a dial in flight holds in the ledger, until its connection opens or it ends.
-#[derive(Debug, Clone, Copy)]
+///
+/// A waiter does not change the kind of a dial in flight: a send waiting on an unprompted dial
+/// rides the extra connection at a full ceiling and evicts nobody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dial {
-    /// A direct dial. It holds a unit that no connection holds yet.
-    Direct,
-    /// A dial through multihop: the peer is pinned before it has a connection. When the connection opens, the
-    /// entry of the peer is [`Quic::Pinned`] and the dial goes. An inbound connection of such a peer that
-    /// closes does not take the pin, because the dial still needs it. `unit`: a later proactive dial took a
-    /// unit for the peer.
-    Pinned { unit: bool },
+    /// A dial of a send. At the ceiling it evicts the least recently used peer; `unit` is whether
+    /// it still holds a reserved unit.
+    Demand { unit: bool },
+    /// A dial that no send asked for (a courtesy reply or a direct-path probe). At the ceiling it
+    /// becomes an extra and evicts nobody; `unit` is whether it still holds a reserved unit.
+    Unprompted { unit: bool },
+    /// A dial through multihop: the peer is pinned before it has a connection. When the connection
+    /// opens, the entry of the peer is [`Quic::Pinned`] and the dial goes. An inbound connection
+    /// of such a peer that closes does not take the pin, because the dial still needs it.
+    Pinned,
 }
 
 impl Dial {
     fn holds_unit(self) -> bool {
-        matches!(self, Self::Direct | Self::Pinned { unit: true })
+        matches!(
+            self,
+            Self::Demand { unit: true } | Self::Unprompted { unit: true }
+        )
     }
 }
 
@@ -418,25 +440,59 @@ impl Ceiling {
     }
 
     /// A unicast QUIC connection to `peer` is open. Returns the admission of a peer that
-    /// was not a unit before.
+    /// was not a unit before. An unprompted dial takes an extra when the ceiling is full and
+    /// evicts nobody.
     pub(crate) fn register_quic(&mut self, peer: EndpointId, now: Instant) -> Admission {
-        if !self.awaited(peer) {
-            return self.register_quic_as(peer, now, Quic::Unit);
+        match self.dials.remove(&peer) {
+            Some(Dial::Pinned) => {
+                // The connection of our dial rides multihop alone and the sends of the node use it,
+                // so it decides the entry, whatever the peer opened before: the unit of an inbound
+                // connection goes back, and an extra can take it.
+                let admission = self.register_with(peer, now, |entry| entry.quic = Quic::Pinned);
+                self.promote_extras();
+                admission
+            }
+            Some(Dial::Unprompted { .. }) => {
+                let quic = if self.takes_extra(peer) {
+                    Quic::Extra
+                } else {
+                    Quic::Unit
+                };
+                self.register_quic_as(peer, now, quic)
+            }
+            Some(Dial::Demand { .. }) | None => self.register_quic_as(peer, now, Quic::Unit),
         }
-        self.dials.remove(&peer);
-        // The connection of our dial rides multihop alone and the sends of the node use it, so it
-        // decides the entry, whatever the peer opened before: the unit of an inbound connection
-        // goes back, and an extra can take it.
-        let admission = self.register_with(peer, now, |entry| entry.quic = Quic::Pinned);
-        self.promote_extras();
-        admission
     }
 
     /// A session to `peer` is open.
     pub(crate) fn register_session(&mut self, peer: EndpointId, now: Instant) -> Admission {
+        self.register_session_as(peer, now, Session::Unit)
+    }
+
+    /// A session to `peer` from an unprompted offer is open. Below the ceiling it takes a unit; at
+    /// the ceiling it becomes an extra and evicts nobody before `2C`.
+    pub(crate) fn register_unprompted_session(
+        &mut self,
+        peer: EndpointId,
+        now: Instant,
+    ) -> Admission {
+        let session = if self.takes_extra(peer) {
+            Session::Extra
+        } else {
+            Session::Unit
+        };
+        self.register_session_as(peer, now, session)
+    }
+
+    fn register_session_as(
+        &mut self,
+        peer: EndpointId,
+        now: Instant,
+        session: Session,
+    ) -> Admission {
         self.register_with(peer, now, |entry| {
             if entry.session == Session::Absent {
-                entry.session = Session::Unit;
+                entry.session = session;
             }
         })
     }
@@ -445,12 +501,18 @@ impl Ceiling {
     /// cannot all take the last unit. A dial that finds a free unit reserves it, and
     /// [`Self::register_quic`] or [`Self::release_dial`] gives the reservation back. At the ceiling,
     /// a dial that has a multihop route (`route`) pins the peer and takes no unit. At the ceiling,
-    /// with no route, the dial is direct and evicts when its connection registers.
+    /// with no route, a demand dial is direct and evicts when its connection registers; an
+    /// unprompted dial takes an extra and evicts nobody.
     ///
     /// A peer whose pinned connection is open is not planned again: the open connection is the
     /// dial, and the plan leaves the pin and the units as they are, whatever `route` says. The
     /// watcher closes a pinned connection that has no route, and it reads the pin.
-    pub(crate) fn plan_dial(&mut self, peer: EndpointId, route: bool) -> DialPlan {
+    pub(crate) fn plan_dial(
+        &mut self,
+        peer: EndpointId,
+        route: bool,
+        reason: DialReason,
+    ) -> DialPlan {
         if self
             .entries
             .get(&peer)
@@ -459,17 +521,25 @@ impl Ceiling {
             return DialPlan::Multihop;
         }
         self.dials.remove(&peer);
+        let dial_for = |unit| match reason {
+            DialReason::Demand => Dial::Demand { unit },
+            DialReason::Unprompted => Dial::Unprompted { unit },
+        };
         if self.holds(peer) || !self.evicts || self.rendezvous == Some(peer) {
+            if self.evicts && self.rendezvous != Some(peer) {
+                self.dials.insert(peer, dial_for(false));
+            }
             return DialPlan::Direct;
         }
         if self.claims(0).leave_room_under(self.cap) {
-            self.dials.insert(peer, Dial::Direct);
+            self.dials.insert(peer, dial_for(true));
             return DialPlan::Direct;
         }
         if route {
-            self.dials.insert(peer, Dial::Pinned { unit: false });
+            self.dials.insert(peer, Dial::Pinned);
             return DialPlan::Multihop;
         }
+        self.dials.insert(peer, dial_for(false));
         DialPlan::Direct
     }
 
@@ -490,18 +560,27 @@ impl Ceiling {
             || self.claims(extra).leave_room_under(self.cap)
     }
 
-    /// [`Self::has_room`], and a free unit is reserved for the dial, under the same lock, so that
-    /// parallel proactive dials cannot take the last unit together. [`Self::register_quic`] or
-    /// [`Self::release_dial`] gives the reservation back.
+    /// [`Self::has_room`], and records an unprompted dial under the same lock so that parallel
+    /// proactive dials cannot take the last unit together and an unprompted dial never evicts if
+    /// its unit is taken before connect. Never replaces a demand or pinned dial already in flight.
+    /// [`Self::register_quic`] or [`Self::release_dial`] removes the entry.
     pub(crate) fn reserve_proactive(&mut self, peer: EndpointId) -> bool {
         if !self.has_room(peer) {
             return false;
         }
-        if !self.holds(peer) && self.evicts && self.rendezvous != Some(peer) {
-            let dial = self.dials.entry(peer).or_insert(Dial::Direct);
-            if let Dial::Pinned { unit } = dial {
-                *unit = true;
+        if !self.evicts || self.rendezvous == Some(peer) {
+            return true;
+        }
+        let needs_unit = !self.holds(peer);
+        match self.dials.get_mut(&peer) {
+            None => {
+                self.dials
+                    .insert(peer, Dial::Unprompted { unit: needs_unit });
             }
+            Some(Dial::Unprompted { unit }) => {
+                *unit |= needs_unit;
+            }
+            Some(Dial::Demand { .. } | Dial::Pinned) => {}
         }
         true
     }
@@ -521,20 +600,14 @@ impl Ceiling {
         let planned = self
             .dials
             .iter()
-            .filter(|(_, dial)| matches!(dial, Dial::Pinned { .. }))
+            .filter(|(_, dial)| matches!(dial, Dial::Pinned))
             .map(|(peer, _)| *peer);
         planned.chain(open).collect()
     }
 
     /// Forget every pin: the table closed.
     pub(crate) fn clear_pins(&mut self) {
-        self.dials.retain(|_, dial| {
-            let holds_unit = dial.holds_unit();
-            if holds_unit {
-                *dial = Dial::Direct;
-            }
-            holds_unit
-        });
+        self.dials.retain(|_, dial| !matches!(dial, Dial::Pinned));
         for entry in self.entries.values_mut() {
             if entry.quic == Quic::Pinned {
                 entry.quic = Quic::Extra;
@@ -552,9 +625,8 @@ impl Ceiling {
                 .is_some_and(|entry| entry.quic == Quic::Pinned)
     }
 
-    /// A unicast connection that `peer` opened to us. Below the ceiling it is a unit. At the
-    /// ceiling it is accepted and takes no unit, and nobody is evicted for it before `2C`.
-    pub(crate) fn register_inbound(&mut self, peer: EndpointId, now: Instant) -> Admission {
+    /// Whether a newcomer that must not evict takes an extra instead of a unit for `peer`.
+    fn takes_extra(&self, peer: EndpointId) -> bool {
         let already = self.holds(peer);
         let reserved_by_others: usize = self
             .dials
@@ -562,7 +634,13 @@ impl Ceiling {
             .filter(|(other, dial)| **other != peer && dial.holds_unit())
             .count();
         let full = self.units() + reserved_by_others >= self.cap;
-        let quic = if !already && full && self.evicts {
+        !already && full && self.evicts
+    }
+
+    /// A unicast connection that `peer` opened to us. Below the ceiling it is a unit. At the
+    /// ceiling it is accepted and takes no unit, and nobody is evicted for it before `2C`.
+    pub(crate) fn register_inbound(&mut self, peer: EndpointId, now: Instant) -> Admission {
+        let quic = if self.takes_extra(peer) {
             Quic::Extra
         } else {
             Quic::Unit
@@ -595,28 +673,22 @@ impl Ceiling {
 
     /// Whether a multihop dial of `peer` is in flight.
     fn awaited(&self, peer: EndpointId) -> bool {
-        matches!(self.dials.get(&peer), Some(Dial::Pinned { .. }))
+        matches!(self.dials.get(&peer), Some(Dial::Pinned))
     }
 
-    /// The dial of `peer` holds no unit any more: a connection or a session of the peer registers. A pin stays.
+    /// The dial of `peer` holds no reserved unit any more: a connection or a session of the peer
+    /// registers. The dial entry itself stays until [`Self::register_quic`] or
+    /// [`Self::release_dial`].
     fn give_back_unit(&mut self, peer: EndpointId) {
-        match self.dials.get_mut(&peer) {
-            Some(Dial::Direct) => {
-                self.dials.remove(&peer);
-            }
-            Some(Dial::Pinned { unit }) => *unit = false,
-            None => {}
+        if let Some(Dial::Demand { unit } | Dial::Unprompted { unit }) = self.dials.get_mut(&peer) {
+            *unit = false;
         }
     }
 
-    /// The multihop dial of `peer` pins nothing any more. A unit that a proactive dial took stays.
+    /// The multihop dial of `peer` pins nothing any more.
     fn drop_pin(&mut self, peer: EndpointId) {
-        match self.dials.get_mut(&peer) {
-            Some(dial @ Dial::Pinned { unit: true }) => *dial = Dial::Direct,
-            Some(Dial::Pinned { unit: false }) => {
-                self.dials.remove(&peer);
-            }
-            Some(Dial::Direct) | None => {}
+        if matches!(self.dials.get(&peer), Some(Dial::Pinned)) {
+            self.dials.remove(&peer);
         }
     }
 
@@ -934,7 +1006,8 @@ mod tests {
     use std::ops::Range;
 
     use super::{
-        Admission, Ceiling, DialPlan, Duration, EndpointId, EvictionBackoff, HashSet, Instant,
+        Admission, Ceiling, DialPlan, DialReason, Duration, EndpointId, EvictionBackoff, HashSet,
+        Instant,
     };
     use crate::testing;
     use crate::util::jitter::Spread;
@@ -1501,7 +1574,7 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(1), start);
         let peer = testing::endpoint_id(2);
         assert_eq!(
-            ceiling.plan_dial(peer, true),
+            ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the dial is planned through multihop"
         );
@@ -1531,7 +1604,7 @@ mod tests {
         ceiling.register_quic(extra, at(start, 10));
         let pinned = testing::endpoint_id(3);
         assert_eq!(
-            ceiling.plan_dial(pinned, true),
+            ceiling.plan_dial(pinned, true, DialReason::Demand),
             DialPlan::Multihop,
             "the dial is planned through multihop"
         );
@@ -1556,7 +1629,7 @@ mod tests {
         let mut ceiling = Ceiling::new(2);
         ceiling.register_quic(testing::endpoint_id(1), start);
         assert_eq!(
-            ceiling.plan_dial(testing::endpoint_id(2), false),
+            ceiling.plan_dial(testing::endpoint_id(2), false, DialReason::Demand),
             DialPlan::Direct,
             "a free unit is reserved for the dial"
         );
@@ -1582,7 +1655,7 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(1), start);
         let peer = testing::endpoint_id(2);
         assert_eq!(
-            ceiling.plan_dial(peer, true),
+            ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the dial is planned through multihop"
         );
@@ -1609,7 +1682,7 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(2), at(start, 1));
         let peer = testing::endpoint_id(3);
         assert_eq!(
-            ceiling.plan_dial(peer, true),
+            ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the node is at its ceiling, so the dial rides multihop"
         );
@@ -1617,7 +1690,7 @@ mod tests {
         ceiling.unregister_quic(first);
         assert_eq!(ceiling.units(), 1, "a unit is free");
 
-        let plan = ceiling.plan_dial(peer, true);
+        let plan = ceiling.plan_dial(peer, true, DialReason::Demand);
 
         assert_eq!(
             plan,
@@ -1646,14 +1719,14 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(2), at(start, 1));
         let peer = testing::endpoint_id(3);
         assert_eq!(
-            ceiling.plan_dial(peer, true),
+            ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the node is at its ceiling, so the dial rides multihop"
         );
         ceiling.register_quic(peer, at(start, 2));
         ceiling.unregister_quic(first);
 
-        let plan = ceiling.plan_dial(peer, false);
+        let plan = ceiling.plan_dial(peer, false, DialReason::Demand);
 
         assert_eq!(
             plan,
@@ -1685,7 +1758,7 @@ mod tests {
                 ceiling.register_quic(holder, start);
             }
             assert_eq!(
-                ceiling.plan_dial(peer, true),
+                ceiling.plan_dial(peer, true, DialReason::Demand),
                 DialPlan::Multihop,
                 "the node is at its ceiling, so the dial rides multihop"
             );
@@ -1700,7 +1773,7 @@ mod tests {
                 "{free} units are free"
             );
 
-            let plan = ceiling.plan_dial(peer, true);
+            let plan = ceiling.plan_dial(peer, true, DialReason::Demand);
 
             assert_eq!(
                 plan,
@@ -1728,7 +1801,7 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(1), start);
         let peer = testing::endpoint_id(2);
         assert_eq!(
-            ceiling.plan_dial(peer, true),
+            ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the node is at its ceiling, so the dial rides multihop"
         );
@@ -1772,7 +1845,7 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(2), at(start, 1));
         let peer = testing::endpoint_id(3);
         assert_eq!(
-            ceiling.plan_dial(peer, true),
+            ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the node is at its ceiling, so the dial rides multihop"
         );
@@ -1814,7 +1887,7 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(1), start);
         let peer = testing::endpoint_id(2);
         assert_eq!(
-            ceiling.plan_dial(peer, true),
+            ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the node is at its ceiling, so the dial rides multihop"
         );
@@ -1938,7 +2011,7 @@ mod tests {
             "a visit to the rendezvous is allowed at the ceiling"
         );
         assert_eq!(
-            ceiling.plan_dial(rendezvous, false),
+            ceiling.plan_dial(rendezvous, false, DialReason::Demand),
             DialPlan::Direct,
             "a dial to the rendezvous plans no eviction and reserves no unit"
         );
@@ -2121,7 +2194,7 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(1), start);
         ceiling.register_quic(testing::endpoint_id(2), start);
         assert_eq!(
-            ceiling.plan_dial(testing::endpoint_id(3), true),
+            ceiling.plan_dial(testing::endpoint_id(3), true, DialReason::Demand),
             DialPlan::Multihop,
             "a full ceiling and a route: the dial rides multihop"
         );
@@ -2130,7 +2203,7 @@ mod tests {
             "the peer is pinned"
         );
         assert_eq!(
-            ceiling.plan_dial(testing::endpoint_id(4), false),
+            ceiling.plan_dial(testing::endpoint_id(4), false, DialReason::Demand),
             DialPlan::Direct,
             "a full ceiling and no route: evict and dial, as before"
         );
@@ -2148,18 +2221,18 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(1), start);
         ceiling.register_quic(testing::endpoint_id(2), start);
         assert_eq!(
-            ceiling.plan_dial(testing::endpoint_id(3), true),
+            ceiling.plan_dial(testing::endpoint_id(3), true, DialReason::Demand),
             DialPlan::Direct,
             "one unit is free: the first dial takes it"
         );
         assert_eq!(
-            ceiling.plan_dial(testing::endpoint_id(4), true),
+            ceiling.plan_dial(testing::endpoint_id(4), true, DialReason::Demand),
             DialPlan::Multihop,
             "the unit is reserved: the second dial rides multihop"
         );
         ceiling.release_dial(testing::endpoint_id(3));
         assert_eq!(
-            ceiling.plan_dial(testing::endpoint_id(5), true),
+            ceiling.plan_dial(testing::endpoint_id(5), true, DialReason::Demand),
             DialPlan::Direct,
             "a dial that failed gives its reservation back"
         );
@@ -2174,7 +2247,7 @@ mod tests {
         ceiling.register_quic(testing::endpoint_id(2), start);
         let pinned = testing::endpoint_id(3);
         assert_eq!(
-            ceiling.plan_dial(pinned, true),
+            ceiling.plan_dial(pinned, true, DialReason::Demand),
             DialPlan::Multihop,
             "planned"
         );
@@ -2209,7 +2282,11 @@ mod tests {
         let mut pinned = Vec::new();
         for seed in 10..13_u8 {
             let peer = testing::endpoint_id(seed);
-            assert_eq!(ceiling.plan_dial(peer, true), DialPlan::Multihop, "planned");
+            assert_eq!(
+                ceiling.plan_dial(peer, true, DialReason::Demand),
+                DialPlan::Multihop,
+                "planned"
+            );
             let when = at(start, 100 + u64::from(seed));
             let admission = ceiling.register_quic(peer, when);
             pinned.push((peer, admission));
@@ -2295,12 +2372,12 @@ mod tests {
         let pinned = testing::endpoint_id(2);
         let planned_only = testing::endpoint_id(3);
         assert_eq!(
-            ceiling.plan_dial(pinned, true),
+            ceiling.plan_dial(pinned, true, DialReason::Demand),
             DialPlan::Multihop,
             "planned"
         );
         assert_eq!(
-            ceiling.plan_dial(planned_only, true),
+            ceiling.plan_dial(planned_only, true, DialReason::Demand),
             DialPlan::Multihop,
             "planned"
         );
@@ -2361,6 +2438,352 @@ mod tests {
             !ceiling.has_room(testing::endpoint_id(2)),
             "another peer finds the ceiling full"
         );
+    }
+
+    /// **A proactive dial whose unit was taken while its handshake ran evicts nobody.**
+    /// Seven units (six neighbors and one non-neighbor) leave one free slot, so the proactive
+    /// dial reserves it. A seventh neighbor then fills the ceiling before the handshake ends.
+    /// When the connection registers, it takes no unit from the non-neighbor: it becomes an extra.
+    #[test]
+    fn a_proactive_dial_whose_unit_was_taken_by_a_neighbor_evicts_nobody() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(8);
+        let mut neighbors: HashSet<EndpointId> = (1_u8..=6).map(testing::endpoint_id).collect();
+        ceiling.set_neighbors(&neighbors, start);
+        let victim = testing::endpoint_id(7);
+        let seventh = testing::endpoint_id(8);
+        let newcomer = testing::endpoint_id(9);
+        assert!(
+            ceiling.register_quic(victim, start).evict.is_empty(),
+            "victim takes unit 7 below the ceiling"
+        );
+        assert_eq!(ceiling.units(), 7, "6 neighbors and 1 non-neighbor");
+        assert!(
+            ceiling.reserve_proactive(newcomer),
+            "1 unit is free, so the proactive dial reserves it"
+        );
+        neighbors.insert(seventh);
+        assert!(
+            ceiling
+                .set_neighbors(&neighbors, at(start, 1))
+                .evict
+                .is_empty(),
+            "the seventh neighbor fills unit 8 without evicting"
+        );
+        assert_eq!(ceiling.units(), 8, "ceiling is full while the dial runs");
+
+        let admission = ceiling.register_quic(newcomer, at(start, 2));
+        assert!(
+            admission.evict.is_empty(),
+            "a proactive dial evicts nobody when its unit was taken: {admission:?}"
+        );
+        assert!(
+            ceiling.is_extra(newcomer),
+            "the proactive newcomer takes an extra at the ceiling"
+        );
+        assert_eq!(ceiling.units(), 8, "the ceiling stays at 8 units");
+    }
+
+    /// **A proactive dial whose peer held a session that ended before connect evicts nobody.**
+    /// At the reserve the peer holds a session unit, so `reserve_proactive` admits without taking
+    /// a new unit. The session then ends and a neighbor fills the ceiling before the dial connects.
+    #[test]
+    fn a_proactive_dial_whose_peers_session_ended_before_connect_evicts_nobody() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(8);
+        let mut neighbors: HashSet<EndpointId> = (1_u8..=6).map(testing::endpoint_id).collect();
+        ceiling.set_neighbors(&neighbors, start);
+        let victim = testing::endpoint_id(7);
+        let seventh = testing::endpoint_id(8);
+        let newcomer = testing::endpoint_id(9);
+        assert!(
+            ceiling.register_quic(victim, start).evict.is_empty(),
+            "victim takes unit 7"
+        );
+        assert!(
+            ceiling.register_session(newcomer, start).evict.is_empty(),
+            "newcomer holds unit 8 as a session"
+        );
+        assert_eq!(ceiling.units(), 8, "ceiling is full with newcomer session");
+        assert!(
+            ceiling.reserve_proactive(newcomer),
+            "a peer that holds a unit already admits a proactive dial"
+        );
+        ceiling.unregister_session(newcomer);
+        assert_eq!(ceiling.units(), 7, "newcomer session ended");
+        neighbors.insert(seventh);
+        assert!(
+            ceiling
+                .set_neighbors(&neighbors, at(start, 1))
+                .evict
+                .is_empty(),
+            "the seventh neighbor takes the freed unit"
+        );
+        assert_eq!(ceiling.units(), 8, "ceiling is full again");
+
+        let admission = ceiling.register_quic(newcomer, at(start, 2));
+        assert!(
+            admission.evict.is_empty(),
+            "a proactive dial evicts nobody after its peer lost its session: {admission:?}"
+        );
+        assert!(
+            ceiling.is_extra(newcomer),
+            "the proactive newcomer takes an extra at the ceiling"
+        );
+        assert_eq!(ceiling.units(), 8, "the ceiling stays at 8 units");
+    }
+
+    /// **An inbound connection that comes and goes mid-dial does not turn a proactive dial into a send.**
+    /// The proactive dial reserves below the ceiling; a neighbor fills unit 8; an inbound connection
+    /// from the same peer arrives as an extra and closes; then the proactive outbound dial finishes.
+    #[test]
+    fn a_proactive_dial_with_an_inbound_in_between_evicts_nobody() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(8);
+        let mut neighbors: HashSet<EndpointId> = (1_u8..=6).map(testing::endpoint_id).collect();
+        ceiling.set_neighbors(&neighbors, start);
+        let victim = testing::endpoint_id(7);
+        let seventh = testing::endpoint_id(8);
+        let newcomer = testing::endpoint_id(9);
+        assert!(
+            ceiling.register_quic(victim, start).evict.is_empty(),
+            "victim takes unit 7"
+        );
+        assert!(
+            ceiling.reserve_proactive(newcomer),
+            "1 unit is free, so the proactive dial reserves it"
+        );
+        neighbors.insert(seventh);
+        assert!(
+            ceiling
+                .set_neighbors(&neighbors, at(start, 1))
+                .evict
+                .is_empty(),
+            "the seventh neighbor fills unit 8"
+        );
+        assert!(
+            ceiling
+                .register_inbound(newcomer, at(start, 2))
+                .evict
+                .is_empty(),
+            "inbound at the ceiling is an extra"
+        );
+        ceiling.unregister_quic(newcomer);
+
+        let admission = ceiling.register_quic(newcomer, at(start, 3));
+        assert!(
+            admission.evict.is_empty(),
+            "an inbound in between must not let a proactive dial evict: {admission:?}"
+        );
+        assert!(
+            ceiling.is_extra(newcomer),
+            "the proactive newcomer takes an extra at the ceiling"
+        );
+        assert_eq!(ceiling.units(), 8, "the ceiling stays at 8 units");
+    }
+
+    /// **A demand dial whose reserved unit was taken by a neighbor still evicts at the ceiling.**
+    /// A send must still evict when its reserved unit was taken before its handshake ended.
+    #[test]
+    fn a_demand_dial_whose_unit_was_taken_evicts() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(8);
+        let mut neighbors: HashSet<EndpointId> = (1_u8..=6).map(testing::endpoint_id).collect();
+        ceiling.set_neighbors(&neighbors, start);
+        let victim = testing::endpoint_id(7);
+        let seventh = testing::endpoint_id(8);
+        let newcomer = testing::endpoint_id(9);
+        assert!(
+            ceiling.register_quic(victim, start).evict.is_empty(),
+            "victim takes unit 7 below the ceiling"
+        );
+        assert_eq!(
+            ceiling.plan_dial(newcomer, false, DialReason::Demand),
+            DialPlan::Direct,
+            "demand dial plans direct and reserves unit 8"
+        );
+        neighbors.insert(seventh);
+        assert!(
+            ceiling
+                .set_neighbors(&neighbors, at(start, 1))
+                .evict
+                .is_empty(),
+            "the seventh neighbor fills unit 8"
+        );
+
+        let admission = ceiling.register_quic(newcomer, at(start, 2));
+        assert_eq!(
+            admission.evict,
+            vec![victim],
+            "a demand dial whose unit was taken evicts the non-neighbor"
+        );
+        assert_eq!(admission.over_ceiling, 0, "the eviction keeps the ceiling");
+        ceiling.unregister_quic(victim);
+        assert!(
+            !ceiling.is_extra(newcomer),
+            "the demand newcomer holds a unit"
+        );
+        assert_eq!(ceiling.units(), 8, "units stay at the ceiling");
+    }
+
+    /// **A proactive reserve never replaces a demand dial or a multihop pin already in flight.**
+    /// Calling `reserve_proactive` while a demand dial is in flight keeps the dial as demand so it
+    /// still evicts if the ceiling fills; calling it while a multihop pin is in flight keeps the
+    /// pin and reserves no unit, while two other proactive dials still cannot share the last unit.
+    /// No current pool path constructs this state directly (a probe or courtesy dial calls
+    /// `reserve_proactive` only as a dialer, when no dial of that peer is in flight); this test
+    /// guards the ledger invariant itself.
+    #[test]
+    fn reserve_proactive_does_not_replace_a_demand_or_pinned_dial() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(3);
+        let victim = testing::endpoint_id(1);
+        let newcomer = testing::endpoint_id(2);
+        let neighbor_one = testing::endpoint_id(3);
+        let neighbor_two = testing::endpoint_id(4);
+        assert!(
+            ceiling.register_quic(victim, start).evict.is_empty(),
+            "victim holds unit 1"
+        );
+        assert_eq!(
+            ceiling.plan_dial(newcomer, false, DialReason::Demand),
+            DialPlan::Direct,
+            "demand dial reserves unit 2"
+        );
+        assert!(
+            ceiling.reserve_proactive(newcomer),
+            "unit 3 is free, so reserve_proactive succeeds without replacing Demand"
+        );
+        ceiling.set_neighbors(&HashSet::from([neighbor_one, neighbor_two]), at(start, 1));
+        assert_eq!(ceiling.units(), 3, "neighbors fill the ceiling");
+
+        let admission = ceiling.register_quic(newcomer, at(start, 2));
+        assert_eq!(
+            admission.evict,
+            vec![victim],
+            "demand dial must not be downgraded to unprompted by reserve_proactive"
+        );
+
+        let mut pinned_ceiling = Ceiling::new(2);
+        let pinned = testing::endpoint_id(5);
+        let pro_a = testing::endpoint_id(6);
+        let pro_b = testing::endpoint_id(7);
+        pinned_ceiling.set_neighbors(&HashSet::from([neighbor_one, neighbor_two]), start);
+        assert_eq!(
+            pinned_ceiling.plan_dial(pinned, true, DialReason::Demand),
+            DialPlan::Multihop,
+            "full ceiling with a route pins the peer"
+        );
+        pinned_ceiling.set_neighbors(&HashSet::from([neighbor_one]), at(start, 1));
+        assert!(
+            pinned_ceiling.reserve_proactive(pinned),
+            "free unit admits reserve_proactive without replacing Pinned"
+        );
+        assert!(pinned_ceiling.pinned(pinned), "the multihop pin stays");
+        assert_eq!(
+            pinned_ceiling.reserved_units(),
+            0,
+            "a pinned dial holds no reserved unit"
+        );
+        assert!(
+            pinned_ceiling.reserve_proactive(pro_a),
+            "first proactive dial takes the 1 free unit beside the pinned dial"
+        );
+        assert!(
+            !pinned_ceiling.reserve_proactive(pro_b),
+            "second proactive dial cannot share the last unit"
+        );
+        assert!(
+            pinned_ceiling
+                .register_quic(pinned, at(start, 2))
+                .evict
+                .is_empty(),
+            "pinned connection takes 0 direct units and evicts nobody"
+        );
+        assert!(
+            pinned_ceiling
+                .register_quic(pro_a, at(start, 3))
+                .evict
+                .is_empty(),
+            "first proactive dial takes the free unit without evicting"
+        );
+        assert_eq!(
+            pinned_ceiling.units(),
+            2,
+            "neighbor and pro_a hold the 2 units while pinned holds none"
+        );
+    }
+
+    /// **A released demand dial leaves no entry for a later proactive dial.**
+    /// Covers both paths where `plan_dial` inserts a `Demand { unit: false }` entry: a peer that
+    /// already holds a unit, and a dial at the ceiling with no route.
+    #[test]
+    fn a_released_demand_dial_leaves_no_entry_for_a_later_proactive_dial() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        for holds_at_plan in [true, false] {
+            let mut ceiling = Ceiling::new(2);
+            let victim = testing::endpoint_id(1);
+            let neighbor = testing::endpoint_id(2);
+            let target = testing::endpoint_id(3);
+            ceiling.register_quic(victim, start);
+            if holds_at_plan {
+                ceiling.set_neighbors(&HashSet::from([target]), start);
+            } else {
+                ceiling.set_neighbors(&HashSet::from([neighbor]), start);
+            }
+            assert_eq!(
+                ceiling.plan_dial(target, false, DialReason::Demand),
+                DialPlan::Direct,
+                "demand dial inserts a Demand entry (holds_at_plan={holds_at_plan})"
+            );
+            ceiling.release_dial(target);
+            ceiling.set_neighbors(&HashSet::new(), at(start, 1));
+            assert!(
+                ceiling.reserve_proactive(target),
+                "proactive dial reserves the 1 free unit (holds_at_plan={holds_at_plan})"
+            );
+            ceiling.set_neighbors(&HashSet::from([neighbor]), at(start, 2));
+            let admission = ceiling.register_quic(target, at(start, 3));
+            assert!(
+                admission.evict.is_empty(),
+                "a released demand dial must not make a later proactive dial evict (holds_at_plan={holds_at_plan}): {admission:?}"
+            );
+            assert!(
+                ceiling.is_extra(target),
+                "the proactive dial becomes an extra (holds_at_plan={holds_at_plan})"
+            );
+            assert_eq!(ceiling.units(), 2, "units stay at the ceiling");
+        }
+    }
+
+    /// **An unprompted session becomes an extra at a full ceiling and takes a unit below it.**
+    #[test]
+    fn an_unprompted_session_at_the_ceiling_becomes_an_extra_and_evicts_nobody() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        let victim = testing::endpoint_id(1);
+        let neighbor = testing::endpoint_id(2);
+        let newcomer = testing::endpoint_id(3);
+        ceiling.register_quic(victim, start);
+        ceiling.set_neighbors(&HashSet::from([neighbor]), at(start, 1));
+
+        let admission = ceiling.register_unprompted_session(newcomer, at(start, 2));
+        assert!(
+            admission.evict.is_empty(),
+            "an unprompted session at a full ceiling evicts nobody: {admission:?}"
+        );
+        assert!(
+            ceiling.is_extra(newcomer),
+            "the unprompted session is an extra"
+        );
+        assert_eq!(ceiling.units(), 2, "units stay at the ceiling");
     }
 }
 

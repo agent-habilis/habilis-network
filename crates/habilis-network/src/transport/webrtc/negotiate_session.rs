@@ -7,6 +7,7 @@ use crate::daemon::handler_ctx::HandlerCtx;
 use iroh::{EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
+use crate::transport::ceiling::DialReason;
 
 use crate::daemon::state;
 use crate::daemon::state::DirectState;
@@ -146,5 +147,14 @@ pub(crate) fn negotiate_session(
         }
     };
 
-    offer::spawn_offer_round(state, context, peer, address, handle, guard, offer);
+    let now = clock::Instant::now();
+    let demanded = state.lane_session_demanded(peer, now);
+    let sent_lately = state.unicast_pool.used_connection(peer).is_some();
+    let linked = state.linked_endpoints.contains(&peer);
+    let reason = if demanded || sent_lately || linked {
+        DialReason::Demand
+    } else {
+        DialReason::Unprompted
+    };
+    offer::spawn_offer_round(state, context, address, handle, guard, offer, reason);
 }

@@ -4,9 +4,10 @@ use super::signal_deadlines::SignalDeadlines;
 use super::{dial_signal, nudge_acceptor};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::transport::admission::AdmissionGuard;
+use crate::transport::ceiling::DialReason;
 
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
-use iroh::{EndpointAddr, EndpointId};
+use iroh::EndpointAddr;
 
 use crate::transport::LOG_TARGET;
 
@@ -60,12 +61,13 @@ fn note_error(guard: &AdmissionGuard, error: &EndpointError) {
 pub(crate) fn spawn_offer_round(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
-    peer: EndpointId,
     address: EndpointAddr,
     handle: WebRtcHandle,
     guard: AdmissionGuard,
     offer: Offer,
+    reason: DialReason,
 ) {
+    let peer = address.id;
     let endpoint = context.endpoint.clone();
     let book = state.address_book.clone();
     let ice = state.webrtc_ice;
@@ -103,14 +105,14 @@ pub(crate) fn spawn_offer_round(
                 }
                 return;
             }
-            guard.note_session();
+            guard.note_session_for(reason);
             let _ = proven.send(probe::DirectOutcome {
                 peer,
                 news: probe::PathNews::Offered,
             });
             return;
         }
-        guard.note_session();
+        guard.note_session_for(reason);
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
         }

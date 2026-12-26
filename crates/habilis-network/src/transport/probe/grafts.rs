@@ -152,7 +152,7 @@ pub(crate) fn ensure_direct(
                 // for gets its offer then, and the graft does not renew that want.
                 let now = Instant::now();
                 if state.webrtc_admission.session_fits_without_eviction(peer) {
-                    state.want_lane_session(peer, now);
+                    state.want_unprompted_lane_session(peer, now);
                 } else if !state.lane_session_wanted(peer, now) {
                     tracing::debug!(
                         target: transport::LOG_TARGET,

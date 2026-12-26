@@ -116,7 +116,7 @@ mod tests {
     use crate::lookup::EndpointError;
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
-    use crate::transport::ceiling::DialPlan;
+    use crate::transport::ceiling::{DialPlan, DialReason};
     #[cfg(feature = "iroh-test-utils")]
     use iroh::endpoint;
     #[cfg(feature = "iroh-test-utils")]
@@ -977,12 +977,12 @@ mod tests {
         admission.set_local(local);
         let (far, near) = (peer(2), peer(3));
         assert_eq!(
-            admission.plan_dial(far, true),
+            admission.plan_dial(far, true, DialReason::Demand),
             DialPlan::Multihop,
             "the far peer is pinned"
         );
         assert_eq!(
-            admission.plan_dial(near, true),
+            admission.plan_dial(near, true, DialReason::Demand),
             DialPlan::Multihop,
             "the near peer is pinned"
         );
@@ -1048,7 +1048,7 @@ mod tests {
                 admission.note_success(peer(1));
                 let units = admission.direct_units();
                 assert_eq!(
-                    admission.plan_dial(pinned, true),
+                    admission.plan_dial(pinned, true, DialReason::Demand),
                     DialPlan::Multihop,
                     "the peer is pinned"
                 );
@@ -1099,7 +1099,7 @@ mod tests {
         admission.note_success(peer(1));
         let pinned = peer(2);
         assert_eq!(
-            admission.plan_dial(pinned, true),
+            admission.plan_dial(pinned, true, DialReason::Demand),
             DialPlan::Multihop,
             "the peer is pinned"
         );

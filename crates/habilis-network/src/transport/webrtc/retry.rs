@@ -114,18 +114,20 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
 /// path, would wait for ever. A session is its way out.
 /// This node offers it while a unit is free: no send asked for it, so this node evicts nobody for it.
 pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -> bool {
+    let now = clock::Instant::now();
     let linked = state.linked_endpoints.contains(&address.id);
-    if linked || state.lane_session_wanted(address.id, clock::Instant::now()) {
+    if linked || state.lane_session_demanded(address.id, now) {
         return false;
     }
     let admission = &state.webrtc_admission;
     let probe_failed = !state.relay_transport.relay_allowed()
         && state.direct.get(&address.id) == Some(&DirectState::RelayOnly);
     let sent_lately = state.unicast_pool.used_connection(address.id).is_some();
+    let unprompted = (probe_failed || state.lane_session_wanted(address.id, now))
+        && admission.session_fits_without_eviction(address.id);
     // A peer that evicted us lately is left alone by every proactive dial, and the offer of a
     // session is one. A held frame is a send, and a send dials at once.
-    admission.evicted_recently(address.id)
-        || !(sent_lately || (probe_failed && admission.session_fits_without_eviction(address.id)))
+    admission.evicted_recently(address.id) || !(sent_lately || unprompted)
 }
 
 /// Detach the sessions that nothing has held for

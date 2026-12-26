@@ -10,6 +10,7 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
+use crate::transport::ceiling::DialReason;
 
 use crate::daemon::state;
 
@@ -211,7 +212,15 @@ pub(crate) fn offer_to_rendezvous(
         }
     };
     let target = rendezvous_dial_target(&state.address_book, rendezvous);
-    offer::spawn_offer_round(state, context, rendezvous, target, handle, guard, offer);
+    offer::spawn_offer_round(
+        state,
+        context,
+        target,
+        handle,
+        guard,
+        offer,
+        DialReason::Demand,
+    );
 }
 
 /// A rendezvous offer made off the heal tick: when the loop starts, and when
