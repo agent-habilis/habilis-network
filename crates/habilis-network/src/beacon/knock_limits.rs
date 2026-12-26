@@ -3,7 +3,7 @@
 use iroh::EndpointId;
 
 use crate::util::clock::Instant;
-use crate::util::tuning::{DOOR_BURST, DOOR_COOLDOWN, DOOR_REFILL};
+use crate::util::tuning::{DOOR_BURST, DOOR_COOLDOWN, DOOR_COOLDOWN_SLOTS, DOOR_REFILL};
 
 /// The budget of the knocks of a node. It reads no clock: each call gets the time.
 #[derive(Debug)]
@@ -12,8 +12,8 @@ pub(crate) struct KnockLimits {
     left: u32,
     /// Up to when the refill is counted.
     counted: Instant,
-    /// The joiners in their cooldown, with the time of the knock that started it. The budget
-    /// bounds how many enter in the time of a cooldown.
+    /// The joiners in their cooldown, the oldest first, with the time of the knock that started
+    /// it. At most [`DOOR_COOLDOWN_SLOTS`].
     recent: Vec<(EndpointId, Instant)>,
 }
 
@@ -26,15 +26,23 @@ impl KnockLimits {
         }
     }
 
-    /// Whether a knock of `joiner` at `now` leads to a dial. A refused knock costs nothing.
+    /// Whether a knock of `joiner` at `now` leads to a dial. A refused knock costs nothing and
+    /// starts no cooldown, so the next knock of that joiner can still pass.
     pub(crate) fn admit(&mut self, joiner: EndpointId, now: Instant) -> bool {
-        self.refill(now);
         self.recent
             .retain(|(_, since)| now.saturating_duration_since(*since) < DOOR_COOLDOWN);
-        if self.left == 0 || self.recent.iter().any(|(id, _)| *id == joiner) {
+        // The cooldown comes first: a repeat takes nothing from the budget.
+        if self.recent.iter().any(|(id, _)| *id == joiner) {
+            return false;
+        }
+        self.refill(now);
+        if self.left == 0 {
             return false;
         }
         self.left -= 1;
+        if self.recent.len() >= DOOR_COOLDOWN_SLOTS {
+            self.recent.remove(0);
+        }
         self.recent.push((joiner, now));
         true
     }
@@ -59,7 +67,7 @@ mod tests {
 
     use super::KnockLimits;
     use crate::util::clock::Instant;
-    use crate::util::tuning::{DOOR_BURST, DOOR_COOLDOWN, DOOR_REFILL};
+    use crate::util::tuning::{DOOR_BURST, DOOR_COOLDOWN, DOOR_COOLDOWN_SLOTS, DOOR_REFILL};
 
     fn joiner(seed: u32) -> EndpointId {
         let mut bytes = [0u8; 32];
@@ -120,5 +128,65 @@ mod tests {
             DOOR_BURST,
             "the burst and no more"
         );
+    }
+
+    #[test]
+    fn a_knock_that_the_empty_budget_drops_starts_no_cooldown() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut limits = KnockLimits::new(start);
+        for seed in 0..DOOR_BURST {
+            assert!(
+                limits.admit(joiner(seed), start),
+                "knock {seed} of the burst"
+            );
+        }
+
+        assert!(!limits.admit(joiner(100), start), "the budget is spent");
+
+        assert!(
+            limits.admit(joiner(100), start + DOOR_REFILL),
+            "it passes as soon as 1 came back"
+        );
+    }
+
+    #[test]
+    fn repeats_in_a_cooldown_take_nothing_from_the_budget() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut limits = KnockLimits::new(start);
+        assert!(limits.admit(joiner(0), start), "the first knock");
+
+        for _ in 0..DOOR_BURST * 3 {
+            assert!(!limits.admit(joiner(0), start), "a repeat");
+        }
+
+        for seed in 1..DOOR_BURST {
+            assert!(
+                limits.admit(joiner(seed), start),
+                "knock {seed} still has room"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cooldown_table_drops_the_expired_and_holds_no_more_than_its_slots() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut limits = KnockLimits::new(start);
+        // The budget alone lets in fewer than the slots, so the table is filled by hand.
+        limits.recent = (0..u32::try_from(DOOR_COOLDOWN_SLOTS).expect("a small cap"))
+            .map(|seed| (joiner(seed), start))
+            .collect();
+
+        assert!(limits.admit(joiner(100), start), "a new joiner");
+        assert_eq!(limits.recent.len(), DOOR_COOLDOWN_SLOTS, "the cap holds");
+        assert!(
+            limits.recent.iter().all(|(id, _)| *id != joiner(0)),
+            "the oldest went"
+        );
+
+        assert!(limits.admit(joiner(101), start + DOOR_COOLDOWN), "later");
+        assert_eq!(limits.recent.len(), 1, "the expired ones went");
     }
 }

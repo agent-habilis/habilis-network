@@ -282,6 +282,35 @@ fn the_limits_hold_over_all_doors_and_each_knock_is_answered() {
     });
 }
 
+#[test]
+fn a_knock_that_a_full_queue_drops_starts_no_cooldown() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let holder = member();
+        let (knocks, mut queue) = mpsc::channel(1);
+        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        let door = door_of(&mesh, &urls[0]);
+        let (first, second) = (client(&urls[0]).await, client(&urls[0]).await);
+        for joiner in [&first, &second] {
+            let answer = knock(joiner, door.clone(), OPENS).await;
+            assert_eq!(answer, Some(holder), "answered with the queue full too");
+        }
+        let queued = queue.recv().await.expect("the first knock");
+        assert_eq!(queued.joiner, first.id(), "the queue had room for 1");
+        assert!(queue.try_recv().is_err(), "the second was dropped");
+
+        let again = knock(&second, door, ANSWERS).await;
+
+        assert_eq!(again, Some(holder), "answered again");
+        let passed = queue.recv().await.expect("the second knock passes now");
+        assert_eq!(passed.joiner, second.id(), "with no cooldown to wait out");
+        first.close().await;
+        second.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
 /// Which way a beacon goes.
 #[derive(Debug, Clone, Copy)]
 enum Close {

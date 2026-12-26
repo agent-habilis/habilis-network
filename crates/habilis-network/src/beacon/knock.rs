@@ -96,14 +96,16 @@ impl DoorHandler {
         let joiner = connection.remote_id();
         // The limits are on what a knock costs, which is the dial. The answer is 32 bytes, and a
         // joiner that knocks on each door at once needs each of them.
-        if self.limits.lock().admit(joiner, Instant::now()) {
-            let knock = Knock {
+        // The room in the queue is taken first: a knock that a full queue drops must spend nothing
+        // and start no cooldown, so that the next one can pass.
+        if let Ok(room) = self.knocks.try_reserve()
+            && self.limits.lock().admit(joiner, Instant::now())
+        {
+            room.send(Knock {
                 joiner,
                 lane,
                 relay: self.relay.clone(),
-            };
-            // A full queue drops the knock: the joiner knocks again.
-            let _ = self.knocks.try_send(knock);
+            });
         }
         let written = send.write_all(self.holder.as_bytes()).await;
         if written.is_ok() && send.finish().is_ok() {

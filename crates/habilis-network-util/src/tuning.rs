@@ -1144,6 +1144,10 @@ pub const DOOR_BURST: u32 = 8;
 /// How long until 1 more knock may lead to a dial, up to [`DOOR_BURST`].
 pub const DOOR_REFILL: Duration = Duration::from_secs(1);
 
+/// The most joiners that a node remembers in their cooldown. Ids are free, so the table has a cap.
+/// The budget lets fewer than this in during 1 cooldown.
+pub const DOOR_COOLDOWN_SLOTS: usize = 32;
+
 /// The wait after a door did not open, before the first retry. It doubles each time.
 pub const DOOR_RETRY_MIN: Duration = Duration::from_secs(1);
 
