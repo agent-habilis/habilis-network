@@ -576,6 +576,37 @@ Peers then see an immediate neighbor-down event instead of an idle timeout.
 - **Heartbeat layer** — the quiet set for peers past the keepalive window.
 - **Presentation layer** — the surfaced subset of the roster, behind the join-horizon gate.
 
+### 6.5 A joiner that has no link
+
+A node that joins by id, by invite or by topic says why when it has no link to a member 20 seconds after its start.
+The sink gets `NodeEvent::JoinStalled` with a `JoinStall` cause.
+A link to the rendezvous is not a link to a member.
+
+The first cause that holds is the one that it gives:
+
+| Cause | When it holds | What to check |
+| --- | --- | --- |
+| `NoRelay` | The mesh looks for members through a relay, and this node has no relay connection. | The network, the firewall and the relay address. |
+| `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. Once this node has begun to bind a beacon, the rendezvous identity no longer counts in either way. | The firewall and NAT, or let the relay carry data. |
+| `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
+
+Two limits of the hint are known.
+An endpoint outside the mesh that completes a handshake counts too, and a peer that refuses the protocol during the handshake does not.
+
+The node reads the cause again 5 seconds later and then every 15 seconds, and it sends the event again only when the cause changes.
+The first link to a member ends the watch, and a linked node does not wake for it.
+The creator of a room, a loopback mesh and a directory mesh have no watch.
+A user does not join a directory, and an empty one is normal.
+The event changes nothing else: the node joins and retries as before.
+
+The membership API carries it as JSON, so the `wasm` package shows it too:
+
+```json
+{"kind":"join_stalled","cause":"no_relay","text":"No link to a member yet: this node has no relay connection. Check the network, the firewall and the relay address."}
+```
+
+The C ABI has no event channel, so a C caller does not get it.
+
 ## 7. Message plane
 
 ### 7.1 The wire envelope

@@ -1021,6 +1021,7 @@ mod tests {
         claims_at_startup, probes_before_claim, regrafts_rendezvous, rival_recheck_applies,
     };
     use crate::daemon::state::Overlay;
+    use crate::transport::BeaconBegun;
     use std::time::Duration;
 
     use crate::beacon::claim;
@@ -1197,6 +1198,7 @@ mod tests {
             relay_transport: PayloadPath::DirectOnly,
             bootstrap_relay: None,
             rung_tx: mpsc::unbounded_channel().0,
+            beacon_begun: BeaconBegun::default(),
             bind_options: lookup::TransportOpts::default(),
         }
     }
@@ -1802,6 +1804,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
 
@@ -1900,6 +1903,7 @@ mod tests {
             relay_transport: PayloadPath::DirectOnly,
             bootstrap_relay: None,
             rung_tx: mpsc::unbounded_channel().0,
+            beacon_begun: BeaconBegun::default(),
             bind_options: lookup::TransportOpts::default(),
         };
 
@@ -2090,6 +2094,7 @@ mod tests {
                     relay_transport: PayloadPath::DirectOnly,
                     bootstrap_relay: None,
                     rung_tx: mpsc::unbounded_channel().0,
+                    beacon_begun: BeaconBegun::default(),
                     bind_options: lookup::TransportOpts::default(),
                 }
             };
@@ -2216,6 +2221,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
             // A beacon of another mesh holds the first rung: this member reads it as foreign and
@@ -2230,6 +2236,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
             let other_endpoint = loopback_endpoint().await;
@@ -2741,6 +2748,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
 
@@ -2848,6 +2856,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
 

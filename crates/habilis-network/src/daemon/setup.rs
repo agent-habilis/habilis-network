@@ -104,6 +104,7 @@ fn rendezvous_params(
         relay_transport: transport::PayloadPath::from(relay_transport),
         bootstrap_relay,
         rung_tx,
+        beacon_begun: transport::BeaconBegun::default(),
     }
 }
 
@@ -2070,6 +2071,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         prober_closes,
     } = assemble(kind, &build, injected).await?;
     tracing::info!(target: "habilis_network::lifecycle", phase = "assemble", "startup phase completed");
+    // Before the first claim of a beacon, which comes after the setup.
+    webrtc_admission.watch_own_beacon(rdv.id, rdv.beacon_begun.clone());
     // Read out of `build` before anything below moves what it borrows
     // (`author`, `sink`, `rung_tx`).
 
