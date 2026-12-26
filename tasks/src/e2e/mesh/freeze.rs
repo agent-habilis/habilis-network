@@ -6,6 +6,9 @@
 //! a user sees is the time from the return to the tab until messages flow
 //! again. No listener tells the engine of the return: the overdue timers of
 //! the thawed page run the heal at once, and this case holds that to a bound.
+//! A broadcast takes up to about 4 s after the thaw: the tab waits for a new
+//! `WebRTC` session before it rejoins. The case does not send directed
+//! messages: after a freeze some from the tab are lost for much longer.
 //! A freeze over CDP stops the page only, not the browser's network stack, so
 //! it says nothing of a device that sleeps or changes its network.
 
@@ -29,8 +32,8 @@ pub(super) const LABEL: &str = "frozen tab";
 
 /// The native peer drops a silent member after 90 s, and checks every 10 s.
 const FREEZE_LIMIT: Duration = Duration::from_secs(150);
-/// Past this, the tab did not repair. A repair takes 1 to 3 s; the next heal
-/// tick is 15 s away, so a thaw that waits for a tick can fail here.
+/// Past this, the tab did not repair. A repair takes up to about 4 s; the next
+/// heal tick is 15 s away, so a thaw that waits for a tick can fail here.
 const REPAIR_LIMIT: Duration = Duration::from_secs(12);
 
 /// How long the native roster and each direction of a message took after the
