@@ -6,4 +6,4 @@ default: patch
 
 A joiner that the first relay refused, or could not reach, took the next relay, found nobody there and claimed the rendezvous: two groups, joined after a minute or more. The holder of the beacon now keeps a small endpoint, a door, on every relay of the list. A new member knocks on all of them at once, and the holder dials it back. In the tests on local relays the join went from 35 to 65 s to under 1 s, with 1 group all the way.
 
-A holder pays 1 idle relay connection for each relay of the list. Older members have no doors and are joined as before. A mesh with a single relay, with no relay, or on the loopback ports is unchanged.
+A holder pays 1 idle relay connection for each relay of the list. A holder with no doors is joined as before. A mesh with a single relay, with no relay, or on the loopback ports is unchanged.

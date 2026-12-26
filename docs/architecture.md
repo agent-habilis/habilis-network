@@ -404,7 +404,7 @@ What a knock made, its address and its dial, is taken back when no link comes in
 A knock keeps to the limits of the `WebRTC` lanes of the members and never evicts a connection; a knock that leads to no dial costs the joiner nothing: no cooldown, and no place in the budget of the node.
 **Known limit:** a holder on a lookup-only mesh at its direct ceiling makes no probe for a knock, so the door does not link that joiner. It joins as it did before the doors.
 A holder keeps in its address book the address of the last 32 joiners that knocked and were new to it.
-With no answer the joiner claims as it did before, so a holder with no doors, as one of 0.10.2, is joined as before.
+With no answer the joiner claims as it did before, so a holder with no doors is joined as before.
 A mesh on the loopback port ladder, one with no relay and one with a single relay have no door.
 
 **A holder also looks at the later relays of the relay list.**
