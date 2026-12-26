@@ -587,8 +587,11 @@ The first cause that holds is the one that it gives:
 | Cause | When it holds | What to check |
 | --- | --- | --- |
 | `NoRelay` | The mesh looks for members through a relay, and this node has no relay connection. | The network, the firewall and the relay address. |
-| `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. The beacon of this node never counts. | The firewall and NAT, or let the relay carry data. |
+| `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. Once this node has begun to bind a beacon, the rendezvous identity no longer counts in either way. | The firewall and NAT, or let the relay carry data. |
 | `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
+
+Two limits of the hint are known.
+An endpoint outside the mesh that completes a handshake counts too, and a peer that refuses the protocol during the handshake does not.
 
 The node reads the cause again 5 seconds later and then every 15 seconds, and it sends the event again only when the cause changes.
 The first link to a member ends the watch, and a linked node does not wake for it.
