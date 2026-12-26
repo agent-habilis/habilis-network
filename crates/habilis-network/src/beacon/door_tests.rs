@@ -1,0 +1,388 @@
+//! The doors on local test relays: a raw client knocks, as a joiner does.
+
+use std::time::Duration;
+
+use iroh::address_lookup::memory;
+use iroh::endpoint::Connection;
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use iroh_gossip::proto::TopicId;
+use iroh_relay::server::Server;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time;
+
+use super::claim::{claim, claim_again};
+use super::knock::{DOOR_ALPN, Knock, Lane};
+use super::{DoorPlan, Rendezvous, RendezvousParams, RungWatch};
+use crate::lookup::{self, EndpointRole, TransportHandles, TransportOpts};
+use crate::protocol::crypto::Seed;
+use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, RelayChoice};
+use crate::transport::PayloadPath;
+use crate::util::tuning::{DOOR_BURST, DOOR_KNOCK, DOOR_MAX_CONNECTIONS};
+
+/// How long a door may take to open and to answer its first knock.
+const OPENS: Duration = Duration::from_secs(20);
+
+/// How long a knock at a door that is up may take.
+const ANSWERS: Duration = Duration::from_secs(5);
+
+/// How long a knock waits before the test reads that no door is there.
+const SILENT: Duration = Duration::from_secs(2);
+
+async fn relays(count: usize) -> (Vec<RelayUrl>, Vec<Server>) {
+    let mut urls = Vec::new();
+    let mut servers = Vec::new();
+    for _ in 0..count {
+        let (url, server) = lookup::test_relay::spawn_plain()
+            .await
+            .expect("local relay");
+        urls.push(url);
+        servers.push(server);
+    }
+    (urls, servers)
+}
+
+fn mesh_with(relays: &[RelayUrl]) -> Mesh {
+    let lookups = LookupOpts::new(RelayChoice::Custom(relays.to_vec()));
+    let transport = MeshConfig::default_transport(&lookups);
+    let config = MeshConfig::new(lookups, None, None, transport);
+    let name = MeshName::try_new("doors").expect("a literal mesh name");
+    Mesh::try_new(Seed::new([7; 32]), name, config).expect("an open mesh")
+}
+
+/// A node with no IP transport on `relay`, as a joiner that knocks.
+async fn client(relay: &RelayUrl) -> Endpoint {
+    let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+    let options = TransportOpts {
+        udp: false,
+        webrtc: false,
+        ..TransportOpts::default()
+    };
+    let transports = TransportHandles {
+        options,
+        role: EndpointRole::Dialer,
+        ..TransportHandles::default()
+    };
+    lookup::build_endpoint(&lookups, None, None, Vec::new(), transports)
+        .await
+        .expect("the client binds")
+}
+
+fn door_of(mesh: &Mesh, relay: &RelayUrl) -> EndpointAddr {
+    EndpointAddr::new(mesh.door_secret(relay).public()).with_relay_url(relay.clone())
+}
+
+async fn connect(client: &Endpoint, door: EndpointAddr, within: Duration) -> Option<Connection> {
+    time::timeout(within, client.connect(door, DOOR_ALPN))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Send `request` on 1 stream and read the answer. `None` when the door gives no whole id.
+async fn ask(connection: &Connection, request: &[u8]) -> Option<EndpointId> {
+    let (mut send, mut recv) = connection.open_bi().await.ok()?;
+    send.write_all(request).await.ok()?;
+    send.finish().ok()?;
+    let frame = recv.read_to_end(33).await.ok()?;
+    let bytes = <[u8; 32]>::try_from(frame).ok()?;
+    EndpointId::from_bytes(&bytes).ok()
+}
+
+async fn knock(client: &Endpoint, door: EndpointAddr, within: Duration) -> Option<EndpointId> {
+    let connection = connect(client, door, within).await?;
+    let holder = time::timeout(within, ask(&connection, &Lane::AsItIs.frame()))
+        .await
+        .ok()?;
+    connection.close(0u32.into(), b"knock");
+    holder
+}
+
+/// A beacon that holds nothing but the doors of `mesh` for `holder`.
+async fn holder_of_doors(
+    mesh: &Mesh,
+    holder: EndpointId,
+    knocks: mpsc::Sender<Knock>,
+) -> Rendezvous {
+    let endpoint = lookup::build_endpoint(
+        &LookupOpts::loopback(),
+        None,
+        None,
+        Vec::new(),
+        TransportHandles::default(),
+    )
+    .await
+    .expect("loopback endpoint");
+    let mut beacon = Rendezvous::for_test(endpoint);
+    beacon.doors = DoorPlan::of(mesh, knocks).open(holder, TransportOpts::default());
+    beacon
+}
+
+fn member() -> EndpointId {
+    SecretKey::generate().public()
+}
+
+fn run(body: impl Future<Output = ()>) {
+    let guard = ::habilis_network_test_tracing::init();
+    ::habilis_network_test_tracing::run_multi_thread(guard, 4, body);
+}
+
+#[test]
+fn a_mesh_with_no_list_of_2_relays_has_no_door() {
+    run(async {
+        let (urls, _servers) = relays(3).await;
+        let (knocks, _queue) = mpsc::channel(1);
+        let sites = |mesh: &Mesh| DoorPlan::of(mesh, knocks.clone()).sites().len();
+
+        assert_eq!(sites(&mesh_with(&urls)), 3, "1 door for each relay");
+        assert_eq!(sites(&mesh_with(&urls[..1])), 0, "1 relay");
+        let name = MeshName::try_new("doors").expect("a literal mesh name");
+        let loopback = Mesh::try_new(Seed::new([7; 32]), name, MeshConfig::loopback())
+            .expect("a loopback mesh");
+        assert_eq!(sites(&loopback), 0, "the port ladder");
+    });
+}
+
+#[test]
+fn a_knock_on_each_door_names_the_holder() {
+    run(async {
+        let (urls, _servers) = relays(3).await;
+        let mesh = mesh_with(&urls);
+        let holder = member();
+        let (knocks, mut queue) = mpsc::channel(8);
+        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+
+        for url in &urls {
+            let joiner = client(url).await;
+            let answer = knock(&joiner, door_of(&mesh, url), OPENS).await;
+            assert_eq!(answer, Some(holder), "the door on {url}");
+            let heard = queue.recv().await.expect("the knock reaches the queue");
+            assert_eq!(
+                heard,
+                Knock {
+                    joiner: joiner.id(),
+                    lane: Lane::AsItIs,
+                    relay: url.clone(),
+                },
+                "the knock on {url}"
+            );
+            joiner.close().await;
+        }
+        beacon.shed_and_wait().await;
+    });
+}
+
+#[test]
+fn a_knock_that_is_not_1_known_byte_gets_no_answer() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let holder = member();
+        let (knocks, mut queue) = mpsc::channel(8);
+        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        let joiner = client(&urls[0]).await;
+        let door = door_of(&mesh, &urls[0]);
+        let first = knock(&joiner, door.clone(), OPENS).await;
+        assert_eq!(first, Some(holder), "the door is up");
+        queue.recv().await.expect("the first knock");
+
+        for request in [&[][..], &[2], &[0, 0]] {
+            let connection = connect(&joiner, door.clone(), ANSWERS)
+                .await
+                .expect("the door takes the connection");
+            assert_eq!(ask(&connection, request).await, None, "{request:?}");
+        }
+        assert!(queue.try_recv().is_err(), "none of them is a knock");
+        joiner.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
+#[test]
+fn a_door_serves_16_connections_and_closes_each_after_3_s() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let holder = member();
+        let (knocks, _queue) = mpsc::channel(32);
+        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        let joiner = client(&urls[0]).await;
+        let door = door_of(&mesh, &urls[0]);
+        let first = knock(&joiner, door.clone(), OPENS).await;
+        assert_eq!(first, Some(holder), "the door is up");
+
+        let mut idle = Vec::new();
+        for _ in 0..DOOR_MAX_CONNECTIONS {
+            idle.push(
+                connect(&joiner, door.clone(), ANSWERS)
+                    .await
+                    .expect("under the cap"),
+            );
+        }
+        let further = connect(&joiner, door.clone(), ANSWERS)
+            .await
+            .expect("the handshake ends before the door counts");
+        time::timeout(DOOR_KNOCK / 2, further.closed())
+            .await
+            .expect("the further one is closed at once");
+        assert!(
+            idle.iter().all(|held| held.close_reason().is_none()),
+            "the 16 are held"
+        );
+        for held in &idle {
+            time::timeout(DOOR_KNOCK * 2, held.closed())
+                .await
+                .expect("an idle knock is closed");
+        }
+        joiner.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
+#[test]
+fn the_limits_hold_over_all_doors_and_each_knock_is_answered() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let holder = member();
+        let (knocks, mut queue) = mpsc::channel(32);
+        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        let first = client(&urls[0]).await;
+
+        for url in &urls {
+            let answer = knock(&first, door_of(&mesh, url), OPENS).await;
+            assert_eq!(answer, Some(holder), "answered on {url}");
+        }
+        queue.recv().await.expect("the first knock of the joiner");
+        assert!(queue.try_recv().is_err(), "1 knock in its cooldown");
+
+        // As many new joiners as the whole budget, of which 1 is spent.
+        let mut joiners = Vec::new();
+        for _ in 0..DOOR_BURST {
+            joiners.push(client(&urls[0]).await);
+        }
+        let started = time::Instant::now();
+        for joiner in &joiners {
+            let answer = knock(joiner, door_of(&mesh, &urls[0]), ANSWERS).await;
+            assert_eq!(answer, Some(holder), "answered past the budget too");
+        }
+        let refilled = started.elapsed().as_secs() + 1;
+        let mut admitted = 0;
+        while queue.try_recv().is_ok() {
+            admitted += 1;
+        }
+        assert!(
+            admitted >= DOOR_BURST - 1 && u64::from(admitted) < u64::from(DOOR_BURST) + refilled,
+            "{admitted} knocks passed the budget in {refilled} s"
+        );
+        for joiner in joiners {
+            joiner.close().await;
+        }
+        first.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
+/// Which way a beacon goes.
+#[derive(Debug, Clone, Copy)]
+enum Close {
+    /// A shed, as a yield to a rival and a move to another relay do.
+    Shed,
+    /// The end of the run.
+    Exit,
+    /// A drop with no release, as an abort of the daemon leaves it.
+    Drop,
+}
+
+#[test]
+fn each_way_a_beacon_goes_leaves_no_door() {
+    run(async {
+        for close in [Close::Shed, Close::Exit, Close::Drop] {
+            let (urls, _servers) = relays(2).await;
+            let mesh = mesh_with(&urls);
+            let holder = member();
+            let (knocks, _queue) = mpsc::channel(32);
+            let beacon = holder_of_doors(&mesh, holder, knocks).await;
+            let joiner = client(&urls[0]).await;
+            for url in &urls {
+                let answer = knock(&joiner, door_of(&mesh, url), OPENS).await;
+                assert_eq!(answer, Some(holder), "{close:?}: up on {url}");
+            }
+
+            match close {
+                Close::Shed => beacon.shed_then().await.expect("the close ends"),
+                Close::Exit => beacon.shed_and_wait().await,
+                Close::Drop => {
+                    drop(beacon);
+                    time::sleep(SILENT).await;
+                }
+            }
+
+            for url in &urls {
+                let answer = knock(&joiner, door_of(&mesh, url), SILENT).await;
+                assert_eq!(answer, None, "{close:?}: no door on {url}");
+            }
+            joiner.close().await;
+        }
+    });
+}
+
+fn params(mesh: &Mesh, knocks: mpsc::Sender<Knock>) -> RendezvousParams {
+    let secret = SecretKey::generate();
+    let id = secret.public();
+    RendezvousParams {
+        doors: DoorPlan::of(mesh, knocks),
+        topic_id: TopicId::from_bytes([7u8; 32]),
+        secret,
+        bind_ports: Vec::new(),
+        id,
+        lookups: LookupOpts::loopback(),
+        bind_options: TransportOpts::default(),
+        relay_transport: PayloadPath::DirectOnly,
+        bootstrap_relay: None,
+        rung_tx: mpsc::unbounded_channel().0,
+    }
+}
+
+#[test]
+fn a_claim_again_keeps_the_doors_open() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let (knocks, _queue) = mpsc::channel(32);
+        let params = params(&mesh, knocks);
+        let peer = client(&urls[0]).await;
+        let book = memory::MemoryLookup::new();
+        let mut slot = None;
+        assert!(claim(&params, &peer, &book, &mut slot).await, "the claim");
+        let joiner = client(&urls[0]).await;
+        let door = door_of(&mesh, &urls[0]);
+        let first = knock(&joiner, door.clone(), OPENS).await;
+        assert_eq!(first, Some(peer.id()), "the door is up");
+        // A door that closed and opened again would have closed this one.
+        let held = connect(&joiner, door.clone(), ANSWERS)
+            .await
+            .expect("a connection that the door holds");
+
+        let mut closing: Option<oneshot::Receiver<()>> = None;
+        claim_again(
+            &params,
+            &peer,
+            &book,
+            &mut slot,
+            &mut RungWatch::detached(),
+            &mut closing,
+        )
+        .await;
+        closing
+            .expect("the old beacon closes")
+            .await
+            .expect("the close ends");
+
+        assert!(held.close_reason().is_none(), "the door was not reopened");
+        let again = knock(&joiner, door, ANSWERS).await;
+        assert_eq!(again, Some(peer.id()), "the door answers after the rebind");
+        joiner.close().await;
+        slot.expect("the new beacon").shed_and_wait().await;
+        peer.close().await;
+    });
+}
