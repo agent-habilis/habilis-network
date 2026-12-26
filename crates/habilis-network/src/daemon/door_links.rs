@@ -58,6 +58,12 @@ impl DoorLinks {
             .is_none_or(|at| now.saturating_duration_since(at) >= DOOR_JOIN_INTERVAL)
     }
 
+    /// The link to `peer` is a `Join` from `now`, and the next one waits.
+    fn start_join(&mut self, peer: EndpointId, now: Instant) {
+        self.last_join = Some(now);
+        self.joins.insert(peer);
+    }
+
     /// Whether the link to `peer` is a `Join` that still waits.
     pub(crate) fn join_waits(&self, peer: EndpointId) -> bool {
         self.joins.contains(&peer)
@@ -131,8 +137,7 @@ pub(super) async fn answer_knock(
         beacon::Lane::AsItIs => cohost_arm::address_to_try(state, joiner, relayed),
     };
     if at_ceiling {
-        state.door_links.last_join = Some(now);
-        state.door_links.joins.insert(joiner);
+        state.door_links.start_join(joiner, now);
     }
     // A refusal of an earlier link says nothing about a joiner that asks for one.
     state.graft_backoff.reset(joiner);
@@ -142,5 +147,49 @@ pub(super) async fn answer_knock(
         // No room for a probe and no lane: nothing was dialled.
         state.door_links.joins.remove(&joiner);
         params.doors.give_back(joiner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::DoorLinks;
+    use crate::testing::endpoint_id;
+    use crate::util::clock::Instant;
+    use crate::util::tuning::{DOOR_CLAIM_HOLD, DOOR_JOIN_INTERVAL};
+
+    #[test]
+    fn a_holder_holds_the_claim_back_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut links = DoorLinks::default();
+
+        assert!(links.hold_claim_for(endpoint_id(2), start), "the first answer");
+        assert!(links.holds_claim(start), "it holds");
+        let after = start + DOOR_CLAIM_HOLD;
+        assert!(!links.holds_claim(after), "the hold ends");
+        assert!(
+            !links.hold_claim_for(endpoint_id(2), after),
+            "the same holder did not link: it holds nothing again"
+        );
+        assert!(!links.holds_claim(after), "no new hold");
+        assert!(links.hold_claim_for(endpoint_id(3), after), "another one does");
+    }
+
+    #[test]
+    fn a_holder_at_its_ceiling_starts_1_join_in_each_interval() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut links = DoorLinks::default();
+
+        assert!(links.join_allowed(start), "the first");
+        links.start_join(endpoint_id(2), start);
+        let early = start + DOOR_JOIN_INTERVAL.saturating_sub(Duration::from_millis(1));
+        assert!(!links.join_allowed(early), "inside the interval");
+        assert!(links.join_allowed(start + DOOR_JOIN_INTERVAL), "after it");
+        assert!(links.join_waits(endpoint_id(2)), "the Join waits");
+        assert!(links.take_join(endpoint_id(2)), "the graft takes it");
+        assert!(!links.take_join(endpoint_id(2)), "once");
     }
 }

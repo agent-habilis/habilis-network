@@ -82,6 +82,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cooldown_that_is_given_back_lets_the_joiner_knock_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut limits = KnockLimits::new(start);
+        assert!(limits.admit(joiner(1), start), "the first knock");
+
+        limits.give_back(joiner(1));
+
+        assert!(limits.admit(joiner(1), start), "no cooldown is left");
+    }
+
+    #[test]
     fn a_joiner_waits_out_its_cooldown() {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
