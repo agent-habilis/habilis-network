@@ -106,6 +106,11 @@ mod tests {
     use crate::util::clock::Instant;
     use crate::util::tuning;
 
+    #[cfg(feature = "iroh-test-utils")]
+    use crate::transport::UNICAST_ALPN;
+    #[cfg(feature = "iroh-test-utils")]
+    use crate::transport::payload_path::GOSSIP_RELAY_REFUSED_CODE;
+
     use super::{Refusal, RefusalBackoff, Sessions, SignalAdmission};
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
@@ -811,7 +816,7 @@ mod tests {
                 let admission = SignalAdmission::new(1);
                 let server = Fixture::bind(&relay_url, Some(admission.connection_hook())).await;
                 let router = Router::builder(server.clone())
-                    .accept(super::super::UNICAST_ALPN, Hold)
+                    .accept(UNICAST_ALPN, Hold)
                     .spawn();
                 let client = Fixture::bind(&relay_url, None).await;
                 let (local, pinned) = (server.id(), client.id());
@@ -830,7 +835,7 @@ mod tests {
 
                 let relayed = iroh::EndpointAddr::new(local).with_relay_url(relay_url.clone());
                 let connection = client
-                    .connect(relayed, super::super::UNICAST_ALPN)
+                    .connect(relayed, UNICAST_ALPN)
                     .await
                     .expect("the pinned peer dials us");
                 assert!(
@@ -1224,10 +1229,7 @@ mod tests {
         );
         let (_, connection) = fixture.dial().await;
         let answered = Instant::now();
-        connection.close(
-            crate::transport::payload_path::GOSSIP_RELAY_REFUSED_CODE.into(),
-            b"relay",
-        );
+        connection.close(GOSSIP_RELAY_REFUSED_CODE.into(), b"relay");
         assert!(
             fixture.admission.saw_answer(answered + 59 * second),
             "it still counts inside the minute, after a relay-only close"
@@ -1245,7 +1247,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let fixture = Fixture::new(4).await;
         let nobody = iroh::EndpointAddr::new(peer(9)).with_relay_url(fixture.relay_url.clone());
-        let dial = fixture.node.connect(nobody, crate::transport::UNICAST_ALPN);
+        let dial = fixture.node.connect(nobody, UNICAST_ALPN);
         let outcome = time::timeout(Duration::from_secs(2), dial).await;
         assert!(
             !matches!(outcome, Ok(Ok(_))),
@@ -1261,8 +1263,7 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     #[tokio::test]
     async fn a_dial_that_comes_in_is_an_answer() {
-        let _guard = ::habilis_network_test_tracing::init();
-        use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+        use iroh::protocol::{AcceptError, ProtocolHandler};
 
         #[derive(Debug, Clone)]
         struct Hold;
@@ -1272,15 +1273,16 @@ mod tests {
                 Ok(())
             }
         }
+        let _guard = ::habilis_network_test_tracing::init();
         let fixture = Fixture::new(4).await;
-        let router = Router::builder(fixture.node.clone())
-            .accept(crate::transport::UNICAST_ALPN, Hold)
+        let router = protocol::Router::builder(fixture.node.clone())
+            .accept(UNICAST_ALPN, Hold)
             .spawn();
         let remote = Fixture::bind(&fixture.relay_url, None).await;
         let node =
             iroh::EndpointAddr::new(fixture.node.id()).with_relay_url(fixture.relay_url.clone());
         let connection = remote
-            .connect(node, crate::transport::UNICAST_ALPN)
+            .connect(node, UNICAST_ALPN)
             .await
             .expect("dial the node");
         time::timeout(Duration::from_secs(10), async {
@@ -1314,7 +1316,7 @@ mod tests {
         let relayed = iroh::EndpointAddr::new(beacon).with_relay_url(fixture.relay_url.clone());
         let again = fixture
             .node
-            .connect(relayed, crate::transport::UNICAST_ALPN)
+            .connect(relayed, UNICAST_ALPN)
             .await
             .expect("dial the beacon again");
         assert!(
@@ -1402,12 +1404,12 @@ mod tests {
             let id = server.id();
             let reports = self.reports.clone();
             let router = Router::builder(server.clone())
-                .accept(super::super::UNICAST_ALPN, Report(id, reports))
+                .accept(UNICAST_ALPN, Report(id, reports))
                 .spawn();
             let relayed = iroh::EndpointAddr::new(id).with_relay_url(self.relay_url.clone());
             let connection = self
                 .node
-                .connect(relayed, super::super::UNICAST_ALPN)
+                .connect(relayed, UNICAST_ALPN)
                 .await
                 .expect("dial over the relay");
             self.servers.push((server, router));
@@ -1452,7 +1454,7 @@ mod tests {
                     iroh::EndpointAddr::new(peer).with_relay_url(fixture.relay_url.clone());
                 let second = fixture
                     .node
-                    .connect(relayed, super::super::UNICAST_ALPN)
+                    .connect(relayed, UNICAST_ALPN)
                     .await
                     .expect("a second connection over the relay");
                 first.close(0u32.into(), b"done");

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use n0_future::time::Instant;
 
-use crate::directory::directory_mesh;
+use crate::directory;
 use crate::protocol::MeshId;
 use crate::protocol::meshes::{LookupOpts, MeshName};
 
@@ -36,7 +36,7 @@ pub enum JoinStall {
     NoRelay,
     /// This node has a relay, or the mesh uses none, and no member or beacon was reached.
     NobodyAnswered,
-    /// A member or the beacon was found, and no allowed path to it came up.
+    /// A remote endpoint answered, and no link to a member came up.
     NoPath,
 }
 
@@ -73,7 +73,7 @@ impl JoinStall {
 /// Whether the mesh `id` is the directory of its name. A node joins a directory on its own
 /// account and not on the user's, and an empty one is normal, so it has nothing to report.
 pub(crate) fn is_directory(id: &MeshId, name: &MeshName, lookups: &LookupOpts) -> bool {
-    let directory = directory_mesh(name, lookups.clone()).to_string();
+    let directory = directory::directory_mesh(name, lookups.clone()).to_string();
     id.as_str() == directory
 }
 
@@ -84,7 +84,7 @@ pub(crate) struct StallFacts {
     pub(crate) uses_relay: bool,
     /// This node has a relay connection.
     pub(crate) has_relay: bool,
-    /// A member or the beacon answered, and no link to it came up.
+    /// A remote endpoint answered lately, see `EventLoopState::member_answered`.
     pub(crate) found: bool,
 }
 
@@ -146,8 +146,8 @@ mod tests {
         JoinStall, JoinWatch, STALL_AFTER, STALL_LATER, STALL_RECHECK, StallFacts, is_directory,
         stall_cause,
     };
-    use crate::daemon::params::derive_topic_mesh_with;
-    use crate::directory::directory_mesh;
+    use crate::daemon::params;
+    use crate::directory;
     use crate::protocol::MeshId;
     use crate::protocol::meshes::{LookupOpts, Mesh, MeshName, RelayChoice};
     use n0_future::time::Instant;
@@ -215,8 +215,9 @@ mod tests {
         let lookups = LookupOpts::new(RelayChoice::Disabled);
         let name = MeshName::try_new("global").expect("a name");
         let id = |mesh: Mesh| MeshId::from(mesh.to_string().as_str());
-        let directory_id = id(directory_mesh(&name, lookups.clone()));
-        let topic = derive_topic_mesh_with("global", lookups.clone()).expect("a topic mesh");
+        let directory_id = id(directory::directory_mesh(&name, lookups.clone()));
+        let topic =
+            params::derive_topic_mesh_with("global", lookups.clone()).expect("a topic mesh");
         assert!(
             is_directory(&directory_id, &name, &lookups),
             "the directory of the name"
