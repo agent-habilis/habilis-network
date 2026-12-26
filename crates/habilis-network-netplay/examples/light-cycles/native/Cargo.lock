@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-browser-tokio"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "tokio",
 ]
