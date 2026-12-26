@@ -164,11 +164,14 @@ pub(crate) fn ensure_direct(
                 );
                 // A round can be refused: at the cap, or cooling off. A session that attached in the
                 // meantime refuses it too, and its attach grafts.
+                // The round is read first: one that ends between the 2 reads has attached its
+                // session by then.
+                let in_round = state.webrtc_admission.holds_round(peer);
                 let attached = state
                     .webrtc
                     .as_ref()
                     .is_some_and(|handle| handle.has_session(&peer));
-                return if attached || state.webrtc_admission.holds_round(peer) {
+                return if in_round || attached {
                     Ensured::Dialing
                 } else {
                     Ensured::Nothing
