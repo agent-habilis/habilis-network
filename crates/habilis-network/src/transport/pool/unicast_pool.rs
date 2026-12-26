@@ -867,8 +867,9 @@ impl UnicastPool {
         let reused =
             pooled_before.is_some_and(|pooled| pooled.stable_id() == connection.stable_id());
         let replaceable = reused && self.may_replace(eid).await;
-        // With no path at all there is nothing to wait for.
-        if replaceable && self.stays_pathless(&connection).await {
+        // With no path at all there is nothing to wait for. Asked again after the grace, as after
+        // the wait below.
+        if replaceable && self.stays_pathless(&connection).await && self.may_replace(eid).await {
             return self.replace(eid, &connection).await;
         }
         // A connection this call just dialed is milliseconds old: its
@@ -888,9 +889,10 @@ impl UnicastPool {
         bail!("{RELAY_REFUSED}");
     }
 
-    /// Whether a pooled connection of `eid` may be given up for a new dial: not while the peer is
-    /// pinned, whose route only the loop holds, not while it is on the dial-failure cooldown, since the dial would be refused and the connection lost for
-    /// nothing, and not soon after a replacement that was relay only too.
+    /// Whether a pooled connection of `eid` may be given up for a new dial. Not while the peer is
+    /// pinned, whose route only the loop holds. Not while it is on the dial-failure cooldown,
+    /// since the dial would be refused and the connection lost for nothing. Not soon after a
+    /// replacement that was relay only too.
     async fn may_replace(&self, eid: EndpointId) -> bool {
         let mut table = self.inner.admission.get().into_iter();
         if table.any(|table| table.is_pinned(eid)) {

@@ -1165,14 +1165,16 @@ mod tests {
     /// Each is a sum of the named bounds, and the longest is the constant.
     #[test]
     fn no_path_of_a_send_call_is_longer_than_the_longest_send_call() {
+        use super::super::probe::NO_PATH_GRACE;
         use super::timeouts::{
             DIAL_TIMEOUT, PATH_SELECT_TIMEOUT, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
         };
 
         let send: Duration = SEND_TIMEOUT + SEND_ANSWER_TIMEOUT * 2;
         let connection: Duration = DIAL_TIMEOUT + PATH_SELECT_TIMEOUT;
-        // The wait on a pooled connection with no allowed path, then the one that replaces it.
-        let replaced: Duration = PATH_SELECT_TIMEOUT + connection;
+        // The grace of an empty path list, the wait on a pooled connection with no allowed path,
+        // then the one that replaces it.
+        let replaced: Duration = NO_PATH_GRACE + PATH_SELECT_TIMEOUT + connection;
         let paths = [
             (
                 "dial_and_send, then redial_and_send",
@@ -1869,6 +1871,39 @@ mod tests {
                 );
                 time::sleep(Duration::from_millis(500)).await;
                 assert!(frames.try_recv().is_err(), "no frame twice");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// The pin, the dial cooldown and a vain replacement can each come during the grace of an empty
+    /// path list, so the question is asked again after it.
+    #[test]
+    fn a_replacement_noted_during_the_grace_stops_the_dial() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, server, router, client, _frames) = pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                lose(&pool, server, Lost::NoPath);
+                let meanwhile = async {
+                    time::sleep(Duration::from_millis(100)).await;
+                    pool.inner
+                        .vain_replacements
+                        .lock()
+                        .await
+                        .note(server, Instant::now());
+                };
+                let (sent, ()) = tokio::join!(
+                    pool.dial_and_send(server, bytes::Bytes::from_static(b"two")),
+                    meanwhile
+                );
+                sent.expect_err("no allowed path");
+                assert_eq!(pool.dials_to(server), 1, "no replacement");
                 router.shutdown().await.expect("shutdown");
                 client.close().await;
             },

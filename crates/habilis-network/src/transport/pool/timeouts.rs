@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::transport::probe::NO_PATH_GRACE;
 use crate::util::tuning::QUIC_PATH_IDLE_TIMEOUT;
 
 /// How long an inline dial keeps trying before giving up. Deliberately short —
@@ -59,9 +60,9 @@ pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const SEND_ANSWER_TIMEOUT: Duration =
     QUIC_PATH_IDLE_TIMEOUT.saturating_add(SEND_TIMEOUT);
 
-/// The waits for a path of one attempt: on a pooled connection that is then replaced, and after
-/// the dial that replaces it.
-const PATH_WAITS: Duration = PATH_SELECT_TIMEOUT.saturating_mul(2);
+/// The waits for a path of one attempt: the grace of an empty path list, the wait on a pooled
+/// connection that is then replaced, and the one after the dial that replaces it.
+const PATH_WAITS: Duration = NO_PATH_GRACE.saturating_add(PATH_SELECT_TIMEOUT.saturating_mul(2));
 
 /// One attempt of a send: the wait on a pooled connection, the dial, the wait for a direct path,
 /// and one [`send_one`] (the open and the write, the wait for `HELD`, and the wait for the end).
