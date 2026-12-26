@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 use super::{
     BunServer, Cell, CellFailure, JoinMode, Native, NativeSelector, Paths, Policy, logs_contain,
-    native_opts, page_url,
+    native_opts, page_url, unless_the_page_panicked,
 };
 use crate::e2e::page::{Page, call_page, urlencode};
 use crate::util::page::wait_ready;
@@ -89,7 +89,8 @@ pub(super) fn run(
 ) -> Result<String, CellFailure> {
     let browser = cdp::Browser::launch().map_err(|skip| CellFailure(skip.0))?;
     let page = Page::Cdp(Box::new(browser));
-    runtime.block_on(freeze_and_thaw(relay_url, harness, &page))
+    let outcome = runtime.block_on(freeze_and_thaw(relay_url, harness, &page));
+    unless_the_page_panicked(&page, outcome)
 }
 
 async fn freeze_and_thaw(

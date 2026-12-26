@@ -309,6 +309,23 @@ pub(super) use crate::util::webdriver::free_port;
 
 struct CellFailure(String);
 
+/// A Rust panic of the page fails its cell, whatever the checks saw: after a
+/// panic a tab can still pass them, as broadcasts did over a dead executor.
+fn unless_the_page_panicked(
+    page: &Page,
+    outcome: Result<String, CellFailure>,
+) -> Result<String, CellFailure> {
+    let panic =
+        page.evaluate("(window.harnessLog||[]).find(line=>line.includes('panicked at'))||''");
+    let Some(first) = panic.lines().next() else {
+        return outcome;
+    };
+    let also = outcome
+        .err()
+        .map_or_else(String::new, |failure| format!(" (and: {failure})"));
+    Err(CellFailure(format!("the page panicked: {first}{also}")))
+}
+
 impl fmt::Display for CellFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
