@@ -393,7 +393,7 @@ A flag from a proven holder with a lower id brings the next ask to now.
 **A holder keeps a door on every relay of the list.**
 A door is a small endpoint with an identity of its own for each relay, derived from the seed of the mesh and the relay URL, so only a holder of the seed can compute it (`beacon/doors.rs`).
 It has 1 relay, no IP transport, no lookup, and small limits: 1 stream, windows of 1 KiB, 16 open connections and 32 attempts at once.
-A member with no link to another one knocks on every door at once, from its own endpoint, at its start, in its reclaim window and on its heal tick (`beacon/knocker.rs`). A member that stays alone knocks at longer and longer waits, up to 1 round a minute, and a new loss of its links starts at the short one.
+A member with no link to another one knocks on every door at once, from its own endpoint, at its start, in its reclaim window and on its heal tick (`beacon/knocker.rs`). A member that stays alone knocks at longer and longer waits, up to 1 round a minute, and a new loss of its links starts at the short one, never sooner than 3 s after the last round.
 The knock is 1 byte on `habilis-mesh/door/1`, which says whether the joiner needs a `WebRTC` lane, and the answer is the endpoint id of the holder.
 The holder then dials the joiner over every relay of the list, so a relay that refuses or cannot be reached by the joiner does not stop the link: the direction is from the holder to the home of the joiner.
 The link is a `Neighbor` request below the connection ceiling, and at the ceiling at most 1 `Join` in 15 s.

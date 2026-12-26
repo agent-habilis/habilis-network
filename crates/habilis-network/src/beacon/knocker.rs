@@ -20,21 +20,17 @@ pub(crate) struct Knocker {
     last: Option<Instant>,
     /// How long the next round waits after the last one.
     spacing: Duration,
+    /// The wait that the last round set, which the next one doubles. None starts short.
+    backoff: Option<Duration>,
 }
 
 impl Knocker {
     /// Knock on every door of `sites` from `endpoint`, if a round is due: none runs, and the last
     /// one is old enough. A member that stays alone knocks less and less often.
     pub(crate) fn knock(&mut self, endpoint: &Endpoint, sites: &[DoorSite], lane: Lane) {
-        let now = Instant::now();
-        let spaced = self
-            .last
-            .is_none_or(|at| now.saturating_duration_since(at) >= self.spacing);
-        if !spaced || !self.round.is_empty() || sites.is_empty() {
+        if !self.round.is_empty() || sites.is_empty() || !self.start_round(Instant::now()) {
             return;
         }
-        self.spacing = next_spacing(self.last.map(|_| self.spacing));
-        self.last = Some(now);
         for site in sites {
             // The address is given to the dial and not added to the book: a door is no peer.
             let door = EndpointAddr::new(site.secret.public()).with_relay_url(site.relay.clone());
@@ -44,11 +40,28 @@ impl Knocker {
         }
     }
 
-    /// End the round that runs. The next one comes at once, and the waits start short again.
+    /// Whether a round may start at `now`. If so, it counts from `now`.
+    fn start_round(&mut self, now: Instant) -> bool {
+        let spaced = self
+            .last
+            .is_none_or(|at| now.saturating_duration_since(at) >= self.spacing);
+        if !spaced {
+            return false;
+        }
+        self.spacing = next_spacing(self.backoff);
+        self.backoff = Some(self.spacing);
+        self.last = Some(now);
+        true
+    }
+
+    /// End the round that runs. The waits start short again, and the next round is still
+    /// [`DOOR_KNOCK_SPACING`] after the last one, so a link that comes and goes gives no burst.
     pub(crate) fn stop(&mut self) {
-        if self.last.take().is_some() {
+        if !self.round.is_empty() {
             self.round = JoinSet::new();
         }
+        self.spacing = self.spacing.min(DOOR_KNOCK_SPACING);
+        self.backoff = None;
     }
 
     /// Whether an answer is still to come.
@@ -92,6 +105,26 @@ async fn ask(
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use super::Knocker;
+    use crate::util::clock::Instant;
+
+    #[test]
+    fn a_link_that_comes_and_goes_gives_no_round_at_each_loss() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut knocker = Knocker::default();
+        assert!(knocker.start_round(at(0)), "the first round");
+        assert!(knocker.start_round(at(3)), "3 s later");
+        assert!(knocker.start_round(at(9)), "6 s later");
+
+        knocker.stop();
+
+        assert!(!knocker.start_round(at(10)), "1 s after the last round");
+        assert!(knocker.start_round(at(12)), "3 s after it");
+        assert!(knocker.start_round(at(15)), "the waits start short again");
+    }
 
     #[test]
     fn a_member_that_stays_alone_knocks_up_to_1_round_a_minute() {
