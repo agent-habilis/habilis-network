@@ -1752,6 +1752,7 @@ mod tests {
 
     impl ProtocolHandler for CloseWatcher {
         async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let _streams = connection.accept_bi().await?;
             let _ = self.offered.send(());
             let _ = self.closed.send(connection.closed().await);
             Ok(())
