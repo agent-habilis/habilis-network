@@ -47,6 +47,12 @@ impl KnockLimits {
         true
     }
 
+    /// End the cooldown of `joiner`: its knock led to no dial. What it took from the budget
+    /// stays taken.
+    pub(crate) fn give_back(&mut self, joiner: EndpointId) {
+        self.recent.retain(|(id, _)| *id != joiner);
+    }
+
     fn refill(&mut self, now: Instant) {
         while self.left < DOOR_BURST && now.saturating_duration_since(self.counted) >= DOOR_REFILL {
             self.left += 1;

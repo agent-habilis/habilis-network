@@ -1161,6 +1161,18 @@ pub const DOOR_REFILL: Duration = Duration::from_secs(1);
 /// The budget lets fewer than this in during 1 cooldown.
 pub const DOOR_COOLDOWN_SLOTS: usize = 32;
 
+/// How long a joiner waits for 1 door to answer.
+pub const DOOR_ANSWER: Duration = Duration::from_secs(4);
+
+/// The least time between 2 rounds of knocks of a joiner.
+pub const DOOR_KNOCK_SPACING: Duration = Duration::from_secs(3);
+
+/// How long an answer of a door that names a holder outside our mesh holds our claim back.
+pub const DOOR_CLAIM_HOLD: Duration = Duration::from_secs(30);
+
+/// At its connection ceiling a holder asks at most 1 `Join` for knocks in this time.
+pub const DOOR_JOIN_INTERVAL: Duration = Duration::from_secs(15);
+
 /// The wait after a door did not open, before the first retry. It doubles each time.
 pub const DOOR_RETRY_MIN: Duration = Duration::from_secs(1);
 

@@ -611,7 +611,7 @@ pub(super) fn cohost_after_a_yield(policy: CoHostPolicy) -> CoHostPolicy {
 /// while it knows a holder: its own shed makes the shared id read free for a moment, and a claim
 /// on that reading stands up the second holder again.
 pub(super) fn may_probe_to_claim(state: &EventLoopState) -> bool {
-    !state.rival_holder_known()
+    !state.rival_holder_known() && !state.door_links.holds_claim(Instant::now())
 }
 
 /// A probe that was already in flight when a holder became known must not decide a claim.
@@ -712,6 +712,40 @@ fn address_on_every_relay(holder: EndpointId, ladder: &[RelayUrl]) -> EndpointAd
         .fold(bare, EndpointAddr::with_relay_url)
 }
 
+/// The address to link `peer` by, when all that is known of it is that it is on one of the relays
+/// of `relayed`.
+///
+/// An address with relays and no IP address reads as a browser (`needs_webrtc_lane`), and this one
+/// says nothing about the peer. So the peer is first one of unknown transports, which is probed
+/// over UDP. When that found no direct path, the peer can be a browser, so the next ask hands over
+/// the relays, and the plan offers a session. With no `WebRTC` handle there is no session to offer,
+/// so the next ask probes again.
+///
+/// A session round that fails, or ends while an answer is applied, leaves no verdict, so the peer
+/// still reads `Pending`, and the plan would wait for it for ever. A `Pending` with no probe and no
+/// round in flight waits for nothing, and is taken back.
+pub(super) fn address_to_try(
+    state: &mut EventLoopState,
+    peer: EndpointId,
+    relayed: EndpointAddr,
+) -> EndpointAddr {
+    if state.direct.get(&peer) == Some(&DirectState::Pending)
+        && !state.probe_in_flight(peer)
+        && !state.webrtc_admission.negotiating(peer)
+    {
+        state.direct.remove(&peer);
+    }
+    let probed_in_vain = state.direct.get(&peer) == Some(&DirectState::RelayOnly);
+    if probed_in_vain {
+        state.direct.remove(&peer);
+    }
+    if probed_in_vain && state.webrtc.is_some() {
+        relayed
+    } else {
+        EndpointAddr::new(peer)
+    }
+}
+
 /// The answer of the ask on a later rung. A holder there that is not in our mesh has a group of its
 /// own, so we link to it, and the two groups are one mesh. Both holders stay: a joiner that our
 /// relay refuses needs the one on the later rung. The link is a `Join`, which a member with a full
@@ -745,30 +779,7 @@ pub(super) async fn apply_later_rung_answer(
     );
     let address = address_on_every_relay(holder, state.later_rungs.ladder());
     lookup::add_peer_addr(&state.address_book, address.clone());
-    // An address with relays and no IP address reads as a browser (`needs_webrtc_lane`), and this
-    // one says nothing about the holder. So the holder is first one of unknown transports, which is
-    // probed over UDP. When that found no direct path, the holder can be a browser, so the next
-    // answer hands over the relays, and the plan offers a session. With no `WebRTC` handle there is
-    // no session to offer, so the next answer probes again.
-    //
-    // A session round that fails, or ends while an answer is applied, leaves no verdict, so the
-    // holder still reads `Pending`, and the plan would wait for it for ever. A `Pending` with no
-    // probe and no round in flight waits for nothing, and is taken back.
-    if state.direct.get(&holder) == Some(&DirectState::Pending)
-        && !state.probe_in_flight(holder)
-        && !state.webrtc_admission.negotiating(holder)
-    {
-        state.direct.remove(&holder);
-    }
-    let probed_in_vain = state.direct.get(&holder) == Some(&DirectState::RelayOnly);
-    if probed_in_vain {
-        state.direct.remove(&holder);
-    }
-    let known = if probed_in_vain && state.webrtc.is_some() {
-        address
-    } else {
-        EndpointAddr::new(holder)
-    };
+    let known = address_to_try(state, holder, address);
     let joins = probe::ensure_direct(state, context, holder, &known);
     if !joins {
         // Only a path that is waited for keeps the `Join`: with no room and no lane, nothing does.
@@ -893,7 +904,9 @@ pub(super) fn apply_bind_outcome(
     let discarded = outcome.stale
         || state.claims_are_held()
         || match outcome.kind {
-            beacon::BindKind::Claim => !beacon::releasable(rendezvous),
+            beacon::BindKind::Claim => {
+                state.door_links.holds_claim(Instant::now()) || !beacon::releasable(rendezvous)
+            }
             beacon::BindKind::Rebind => rendezvous.is_none(),
         };
     let Some((endpoint, lane)) = outcome.built else {

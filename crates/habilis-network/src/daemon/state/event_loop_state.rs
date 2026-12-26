@@ -13,6 +13,7 @@ use super::{
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
+use crate::daemon::DoorLinks;
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
@@ -914,6 +915,9 @@ pub struct EventLoopState {
     pub(crate) holder_contest: beacon::HolderContest,
     /// The asks of the holder on the later rungs of the relay ladder.
     pub(crate) later_rungs: beacon::LaterRungs,
+    /// The claim that waits after an answer of a door, and the `Join`s of the knocks. It does not
+    /// end with a beacon, as `later_rungs` does.
+    pub(crate) door_links: DoorLinks,
     /// When a flag or a sign last brought the next ask forward ([`Self::bring_ask_to_now`]).
     pub(crate) ask_hurried_at: Option<Instant>,
     /// When the member last said that every rung of its ladder is held by another process.
@@ -1225,6 +1229,7 @@ impl EventLoopState {
             next_holder_probe: None,
             holder_contest: beacon::HolderContest::default(),
             later_rungs: beacon::LaterRungs::default(),
+            door_links: DoorLinks::default(),
             ask_hurried_at: None,
             no_rung_noted_at: None,
             beacon_closing: None,
@@ -2280,6 +2285,7 @@ impl EventLoopState {
     pub(crate) fn link(&mut self, peer: EndpointId) {
         // The link is here: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&peer);
+        self.door_links.take_join(peer);
         self.linked_endpoints.insert(peer);
         self.zero_links_since = None;
         self.regraft_at.remove(&peer);
@@ -2311,6 +2317,7 @@ impl EventLoopState {
         self.rival_holders.insert(signer, sender);
         // It is in the mesh: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&sender);
+        self.door_links.take_join(sender);
         if !self
             .rendezvous_flags
             .contains(&RendezvousFlag::HostsRendezvous)

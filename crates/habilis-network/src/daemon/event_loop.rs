@@ -79,6 +79,7 @@ use super::config::{
 };
 #[cfg(feature = "host")]
 use super::daemon_lock::DaemonLock;
+use super::door_links::{answer_knock, note_door_answer};
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
 #[cfg(feature = "host")]
@@ -1262,17 +1263,6 @@ struct EventLoop<Driver: NodeDriver> {
 /// The daemon's `select!` loop. Never returns normally on the CLI
 /// path (ctrl-c / SIGTERM `std::process::exit`s); in-process drivers
 /// break out via their external quit channel and get `Ok(())`.
-/// A knock that passed the limits of the doors. The loop only records it: it makes no dial yet.
-fn log_knock(knock: &beacon::Knock) {
-    tracing::info!(
-        target: "habilis_network::beacon",
-        joiner = %knock.joiner.fmt_short(),
-        lane = ?knock.lane,
-        relay = %knock.relay,
-        "door knock"
-    );
-}
-
 /// Log the one per-daemon build-stamp line into the always-on file (one log
 /// file == one process == one build). The `ready` JSON event carries the same
 /// `version`; this is the file-log counterpart. Explicit pinned target so it
@@ -1306,6 +1296,7 @@ struct Loop<'node, Driver: NodeDriver> {
     rendezvous_params: beacon::RendezvousParams,
     rung_rx: mpsc::UnboundedReceiver<lookup::RungDecision>,
     knock_rx: mpsc::Receiver<beacon::Knock>,
+    knocker: beacon::Knocker,
     rung_probe: Option<lookup::StoppableTask>,
     prober_closes: Vec<oneshot::Receiver<()>>,
     rung_reports: mpsc::UnboundedReceiver<beacon::RungReport>,
@@ -1700,10 +1691,64 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         lifecycle::retry_deferred_asks(&mut self.state, &context, None).await;
     }
 
+    /// Knock on the doors of the mesh, while this member never linked to another one and holds
+    /// no beacon. The creator of a new mesh has nobody to find.
+    fn knock_doors(&mut self) {
+        let rendezvous = self.rendezvous_params.id;
+        if self
+            .state
+            .linked_endpoints
+            .iter()
+            .any(|id| *id != rendezvous)
+        {
+            self.knocker.note_linked();
+        }
+        if self.rendezvous.is_some() || self.cohost == CoHostPolicy::Eager {
+            return;
+        }
+        let lane = if webrtc::lane_needs::local_needs_webrtc_lane(self.state.local_udp_transport) {
+            beacon::Lane::WebRtc
+        } else {
+            beacon::Lane::AsItIs
+        };
+        let sites = self.rendezvous_params.doors.sites();
+        self.knocker.knock(self.parts.endpoint, sites, lane);
+    }
+
+    /// A door answered our knock, or gave up.
+    fn door_answered(&mut self, holder: Option<EndpointId>) {
+        let Some(holder) = holder else {
+            return;
+        };
+        let held = note_door_answer(
+            &mut self.state,
+            self.parts.endpoint.id(),
+            self.rendezvous.is_some(),
+            holder,
+        );
+        if held && let Some(pending) = self.pending_bind.as_mut() {
+            pending.mark_stale();
+        }
+    }
+
+    /// A joiner knocked on a door of our beacon.
+    async fn knocked(&mut self, knock: beacon::Knock) {
+        let context = self.parts.handler_ctx(&self.sender);
+        answer_knock(
+            &mut self.state,
+            &context,
+            &self.rendezvous_params,
+            self.rendezvous.is_some(),
+            knock,
+        )
+        .await;
+    }
+
     /// The heal tick: heal the mesh while the gossip stream lives, else resubscribe the topic.
     /// An error ends the loop, which releases the beacon first.
     async fn heal(&mut self) -> Result<()> {
         self.state.idle.heal += 1;
+        self.knock_doors();
         let (mono_gap, wall_gap) = timers::note_tick_gap(
             "heal",
             &mut self.anchors.heal,
@@ -1897,6 +1942,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
                 return;
             }
+            // A door named a holder outside our mesh: it dials us, so no claim for now.
+            if self.state.door_links.holds_claim(Instant::now()) {
+                return;
+            }
             beacon::log_claim_on_free(self.parts.endpoint.id());
             if self.rendezvous_params.answers_jsep() {
                 if self.pending_bind.is_some() || !beacon::releasable(&mut self.rendezvous) {
@@ -1999,6 +2048,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     async fn reclaim(&mut self) {
         self.state.idle.reclaim += 1;
+        if self
+            .state
+            .reclaim_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            self.knock_doors();
+        }
         let context = self.parts.handler_ctx(&self.sender);
         let arm = CohostArm {
             policy: self.cohost,
@@ -2179,7 +2235,6 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // never names the ring's element type.
 
     let anchors = TickAnchors::now();
-
     // The loop and each per-arm context hold this clone, so they borrow the identity while `state` is mutably borrowed.
     let identity = Arc::clone(&state.identity);
     // Our own author key, computed once for the per-message self-echo compare.
@@ -2200,11 +2255,6 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         external_msg_tx: external_msg_tx.as_ref(),
         sink: sink.as_ref(),
     };
-
-    // Consecutive failed resubscribe attempts (reset on success); at
-    // `RESUBSCRIBE_MAX_ATTEMPTS` the gossip actor itself is gone and the
-    // daemon shuts down rather than pretend to be a live member.
-    let resubscribe_attempts: u32 = 0;
 
     // Our own address changes (the home relay arrives after the arrival flood, an
     // interface changes): a `PeerInfo` that was flooded without it is repaired by
@@ -2230,6 +2280,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         rendezvous_params,
         rung_rx,
         knock_rx,
+        knocker: beacon::Knocker::default(),
         rung_probe,
         prober_closes,
         rung_reports,
@@ -2249,7 +2300,9 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         send_started_rx,
         relay_refused_rx,
         anchors,
-        resubscribe_attempts,
+        // Consecutive failed resubscribe attempts (reset on success); at
+        // `RESUBSCRIBE_MAX_ATTEMPTS` the gossip actor itself is gone and the daemon shuts down.
+        resubscribe_attempts: 0,
         owned,
         owned_files,
     };
@@ -2281,6 +2334,7 @@ async fn run_loop<Driver: NodeDriver>(
 ) -> Result<bool> {
     use n0_future::StreamExt as _;
     let mut exit_after_release = false;
+    lp.knock_doors();
     loop {
         lp.turn_start().await;
         tokio::select! {
@@ -2361,7 +2415,8 @@ async fn run_loop<Driver: NodeDriver>(
             _ = lp.intervals.heal.tick() => { lp.heal().await?; },
             _ = lp.intervals.digest_round.tick() => { lp.digest_round().await; },
             Some(decision) = lp.rung_rx.recv() => { lp.rung_change(decision); },
-            Some(knock) = lp.knock_rx.recv() => log_knock(&knock),
+            Some(knock) = lp.knock_rx.recv() => { lp.knocked(knock).await; },
+            holder = lp.knocker.answer(), if lp.knocker.is_waiting() => { lp.door_answered(holder); },
             (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe) => { lp.probe_answer(purpose, answer).await; },
             outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },

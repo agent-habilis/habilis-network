@@ -32,7 +32,6 @@ pub(crate) enum Lane {
 
 impl Lane {
     /// The request frame.
-    #[cfg(test)]
     pub(super) fn frame(self) -> [u8; 1] {
         match self {
             Self::AsItIs => [0],

@@ -223,6 +223,7 @@ pub(crate) async fn on_outcome(
     } else if state.demote_unproven(peer) {
         // No path to wait for: a `Join` of this peer waits no longer.
         state.later_rungs.join_wanted.remove(&peer);
+        state.door_links.take_join(peer);
         tracing::info!(target: transport::LOG_TARGET, %peer, "no direct path within the probe deadline; peer stays relay-only");
     } else {
         tracing::debug!(target: transport::LOG_TARGET, %peer, "late probe verdict ignored; the peer is no longer pending");
@@ -284,7 +285,8 @@ pub(crate) async fn graft_proven(
     // A `Join` that waited for its path goes out at the cap too: a member with a full view accepts
     // a `Join`, and without it the two groups stay apart.
     let room = state.linked_endpoints.len() < context.max_connections
-        || state.later_rungs.join_wanted.contains(&peer);
+        || state.later_rungs.join_wanted.contains(&peer)
+        || state.door_links.join_waits(peer);
     if !state.linked_endpoints.contains(&peer) && (peer == context.rendezvous_id || room) {
         state.note_relink(peer, Instant::now());
         if let Err(error) = request_graft(state, context, peer, true).await {

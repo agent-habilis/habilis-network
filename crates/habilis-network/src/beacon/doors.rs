@@ -98,7 +98,7 @@ impl DoorPlan {
         self
     }
 
-    #[cfg(test)]
+    /// The doors of the mesh, none for a mesh that has no door.
     pub(crate) fn sites(&self) -> &[DoorSite] {
         &self.sites
     }
@@ -106,6 +106,11 @@ impl DoorPlan {
     #[cfg(test)]
     pub(crate) fn opened(&self) -> usize {
         self.opened.load(Ordering::SeqCst)
+    }
+
+    /// A knock that the loop drops with no dial: its joiner is not shut out by the cooldown.
+    pub(crate) fn give_back(&self, joiner: EndpointId) {
+        self.limits.lock().give_back(joiner);
     }
 
     /// Open the doors, each off the caller. `holder` is the member that they name.
