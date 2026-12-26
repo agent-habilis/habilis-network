@@ -456,7 +456,7 @@ pub(super) async fn wait_for_shed_close(state: &mut EventLoopState) {
 }
 
 /// Close the doors of a beacon that is about to be shed, and keep the close for the end of the run.
-fn close_the_doors(state: &mut EventLoopState, held: &mut beacon::Rendezvous) {
+pub(super) fn close_the_doors(state: &mut EventLoopState, held: &mut beacon::Rendezvous) {
     // The closes that ended are dropped here, so that the list does not grow.
     state
         .doors_closing
