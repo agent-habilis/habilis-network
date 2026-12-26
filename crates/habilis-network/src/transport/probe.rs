@@ -20,6 +20,7 @@ mod nudge_addrs;
 mod pair_to_climb;
 mod path_action;
 mod path_change;
+pub(crate) use path_change::NO_PATH_GRACE;
 mod path_kind;
 mod regraft;
 mod relay_refused;

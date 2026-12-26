@@ -33,14 +33,16 @@ mod tests {
     use crate::util::cooldown::Cooldown;
 
     use crate::lookup;
-    use crate::transport::PayloadPath;
+    use crate::transport::{PayloadPath, RELAY_REFUSED};
     use crate::util::tuning;
     use futures_util::future::join_all;
     use iroh::endpoint::{ConnectionError, presets};
     use iroh::{endpoint, protocol};
     use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{future, mem, net};
-    use tokio::sync::mpsc;
+    use tokio::sync::{Notify, mpsc};
     use tokio::{runtime, task, time};
     #[test]
     fn a_fresh_failure_puts_the_endpoint_on_cooldown() {
@@ -1163,12 +1165,16 @@ mod tests {
     /// Each is a sum of the named bounds, and the longest is the constant.
     #[test]
     fn no_path_of_a_send_call_is_longer_than_the_longest_send_call() {
+        use super::super::probe::NO_PATH_GRACE;
         use super::timeouts::{
             DIAL_TIMEOUT, PATH_SELECT_TIMEOUT, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
         };
 
         let send: Duration = SEND_TIMEOUT + SEND_ANSWER_TIMEOUT * 2;
         let connection: Duration = DIAL_TIMEOUT + PATH_SELECT_TIMEOUT;
+        // The grace of an empty path list, the wait on a pooled connection with no allowed path,
+        // then the one that replaces it.
+        let replaced: Duration = NO_PATH_GRACE + PATH_SELECT_TIMEOUT + connection;
         let paths = [
             (
                 "dial_and_send, then redial_and_send",
@@ -1181,6 +1187,10 @@ mod tests {
             (
                 "a waiter: the connection of its dialer, its own send, then a redial",
                 connection + send + connection + send,
+            ),
+            (
+                "a pooled connection replaced before the send, and again before the redial",
+                replaced + send + replaced + send,
             ),
         ];
 
@@ -1524,6 +1534,380 @@ mod tests {
         lookup::add_peer_addr(&lookup::address_book(&endpoint), bob_addr);
         let pool = super::UnicastPool::new(endpoint.clone(), false);
         (pool, bob, endpoint, silent)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Lost {
+        NoPath,
+        NotAllowed,
+    }
+
+    /// Makes the pooled connection of `eid` read as lost, and returns it.
+    fn lose(pool: &super::UnicastPool, eid: iroh::EndpointId, how: Lost) -> endpoint::Connection {
+        let connection = pool.connection(eid).expect("a pooled connection");
+        let mut lost = pool.inner.lost.lock().expect("lost paths");
+        let id = connection.stable_id();
+        match how {
+            Lost::NoPath => {
+                lost.pathless.insert(id, u32::MAX);
+            }
+            Lost::NotAllowed => {
+                lost.refused.insert(id);
+            }
+        }
+        connection
+    }
+
+    /// The send after a connection lost its path goes out on a new connection, and the peer gets
+    /// each frame once.
+    fn a_lost_connection_is_replaced(how: Lost) {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async move {
+                let (pool, server, router, client, mut frames) =
+                    pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                assert_eq!(next_frame(&mut frames).await, b"one", "the first frame");
+                let stale = lose(&pool, server, how);
+
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"two"))
+                    .await
+                    .expect("the send after the loss");
+                assert_eq!(
+                    next_frame(&mut frames).await,
+                    b"two",
+                    "the frame after the loss"
+                );
+                assert!(frames.try_recv().is_err(), "the peer got each frame once");
+                let fresh = pool.connection(server).expect("a new connection");
+                assert_ne!(fresh.stable_id(), stale.stable_id(), "a new connection");
+                assert!(stale.close_reason().is_some(), "the old one is closed");
+                assert_eq!(pool.dials_to(server), 2, "1 dial, and 1 replacement");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    #[test]
+    fn a_pooled_connection_with_no_path_is_replaced_at_the_next_send() {
+        a_lost_connection_is_replaced(Lost::NoPath);
+    }
+
+    #[test]
+    fn a_pooled_connection_with_no_allowed_path_is_replaced_after_the_wait() {
+        a_lost_connection_is_replaced(Lost::NotAllowed);
+    }
+
+    /// A pair that stays with no allowed path dials once more, not once for each send.
+    #[test]
+    fn a_pair_that_stays_refused_is_not_dialed_again_at_each_send() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, server, router, client, _frames) = pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                pool.inner.lost.lock().expect("lost paths").every = true;
+                for _ in 0..3 {
+                    pool.dial_and_send(server, bytes::Bytes::from_static(b"two"))
+                        .await
+                        .expect_err("no allowed path");
+                }
+                assert_eq!(pool.dials_to(server), 2, "1 replacement, then none");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// A dial that stood still in a freeze says nothing of the peer: the next send dials again at
+    /// once. A dial that failed while the node ran starts the cooldown.
+    #[test]
+    fn a_dial_that_stood_still_starts_no_cooldown() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, bob, endpoint, _silent) = pool_with_silent_peer().await;
+                *pool.inner.clock_jump.lock().expect("clock jump") = Duration::from_secs(45);
+                pool.dial_and_send(bob, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect_err("nobody answers");
+                assert!(!pool.is_cooling(bob).await, "no cooldown after a freeze");
+
+                *pool.inner.clock_jump.lock().expect("clock jump") = Duration::ZERO;
+                pool.dial_and_send(bob, bytes::Bytes::from_static(b"two"))
+                    .await
+                    .expect_err("nobody answers");
+                assert!(
+                    pool.is_cooling(bob).await,
+                    "a failed dial cools the peer down"
+                );
+                endpoint.close().await;
+            },
+        );
+    }
+
+    /// A path list can read empty for a moment between 2 path events. The connection is not
+    /// replaced for that: a frame of another send can be in flight on it.
+    #[test]
+    fn a_connection_that_reads_no_path_for_a_moment_is_kept() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, server, router, client, mut frames) =
+                    pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                let connection = pool.connection(server).expect("a pooled connection");
+                pool.inner
+                    .lost
+                    .lock()
+                    .expect("lost paths")
+                    .pathless
+                    .insert(connection.stable_id(), 1);
+
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"two"))
+                    .await
+                    .expect("the send");
+                assert_eq!(next_frame(&mut frames).await, b"one", "the first frame");
+                assert_eq!(next_frame(&mut frames).await, b"two", "the second frame");
+                assert_eq!(pool.dials_to(server), 1, "no replacement");
+                assert!(connection.close_reason().is_none(), "still open");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// Only the loop holds a route to a pinned peer, so the pool does not give its connection up:
+    /// the send ends with the refusal.
+    #[test]
+    fn a_pinned_connection_with_no_path_is_not_replaced() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+
+                let (pool, server, router, client, _frames) = pool_with_collecting_server().await;
+                let admission = SignalAdmission::new(1);
+                admission.note_success(testing::endpoint_id(7));
+                pool.set_admission(admission.clone());
+                let connection = pool.warm_or_dial(server).await.expect("dial");
+                admission.plan_dial(server, true);
+                admission.note_connection(&connection);
+                assert!(admission.is_pinned(server), "the premise: a pinned peer");
+                lose(&pool, server, Lost::NoPath);
+
+                let error = pool
+                    .dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect_err("no allowed path");
+                assert!(
+                    format!("{error:#}").contains(RELAY_REFUSED),
+                    "the refusal of before: {error:#}"
+                );
+                assert!(connection.close_reason().is_none(), "the pin keeps it");
+                assert_eq!(pool.dials_to(server), 1, "no replacement");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// A send that was waiting while another replaced the connection in vain does not replace it
+    /// again: 1 dial for both.
+    #[test]
+    fn a_send_that_waited_through_a_vain_replacement_makes_none() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, server, router, client, _frames) = pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                {
+                    let mut lost = pool.inner.lost.lock().expect("lost paths");
+                    lost.every = true;
+                    lost.wait = Duration::from_secs(2);
+                }
+                let late = async {
+                    wait_until(|| pool.dials_to(server) == 2).await;
+                    // The replacement is in the pool, and its wait has not ended.
+                    time::sleep(Duration::from_millis(500)).await;
+                    pool.dial_and_send(server, bytes::Bytes::from_static(b"three"))
+                        .await
+                };
+                let (first, second) = tokio::join!(
+                    pool.dial_and_send(server, bytes::Bytes::from_static(b"two")),
+                    late
+                );
+                first.expect_err("no allowed path");
+                second.expect_err("no allowed path");
+                assert_eq!(pool.dials_to(server), 2, "1 replacement for both");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// A peer that left takes its vain replacement with it: it may come back with a new path.
+    #[test]
+    fn a_forgotten_peer_keeps_no_vain_replacement() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let pool = super::UnicastPool::disconnected();
+                let bob = testing::endpoint_id(1);
+                pool.inner
+                    .vain_replacements
+                    .lock()
+                    .await
+                    .note(bob, Instant::now());
+                pool.forget(bob).await;
+                assert!(
+                    !pool
+                        .inner
+                        .vain_replacements
+                        .lock()
+                        .await
+                        .on_cooldown(&bob, Instant::now()),
+                    "the cooldown left with the peer"
+                );
+            },
+        );
+    }
+
+    /// The collecting server, but it leaves the second stream that it accepts unread until the
+    /// test says so.
+    #[derive(Debug, Clone)]
+    struct HoldSecond {
+        frames: mpsc::UnboundedSender<Vec<u8>>,
+        // the handler of the router and the test count the same streams
+        streams: Arc<AtomicUsize>,
+        // the held stream waits for the test
+        release: Arc<Notify>,
+    }
+
+    impl protocol::ProtocolHandler for HoldSecond {
+        async fn accept(
+            &self,
+            connection: endpoint::Connection,
+        ) -> Result<(), protocol::AcceptError> {
+            while let Ok((acknowledgement, stream)) = connection.accept_bi().await {
+                let server = self.clone();
+                task::spawn(async move {
+                    if server.streams.fetch_add(1, Ordering::SeqCst) == 1 {
+                        server.release.notified().await;
+                    }
+                    if let Some(frame) =
+                        super::super::unicast_acceptor::receive_for_test(acknowledgement, stream)
+                            .await
+                    {
+                        let _ = server.frames.send(frame);
+                    }
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// The close of a replacement cuts a send that is in flight on the old connection. It sends
+    /// again on the new one: its verdict is true, and the peer takes the frame once.
+    #[test]
+    fn a_send_in_flight_on_a_replaced_connection_delivers_its_frame_once() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (frames_tx, mut frames) = mpsc::unbounded_channel();
+                let handler = HoldSecond {
+                    frames: frames_tx,
+                    streams: Arc::default(),
+                    release: Arc::default(),
+                };
+                let (streams, release) =
+                    (Arc::clone(&handler.streams), Arc::clone(&handler.release));
+                let (pool, server, router, client) =
+                    pool_serving(Duration::from_secs(600), handler).await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+
+                let replacing = async {
+                    wait_until(|| streams.load(Ordering::SeqCst) == 2).await;
+                    lose(&pool, server, Lost::NoPath);
+                    pool.dial_and_send(server, bytes::Bytes::from_static(b"three"))
+                        .await
+                };
+                let (in_flight, replacement) = tokio::join!(
+                    pool.dial_and_send(server, bytes::Bytes::from_static(b"two")),
+                    replacing
+                );
+                in_flight.expect("the send in flight is delivered");
+                replacement.expect("the send that replaced the connection");
+                release.notify_one();
+
+                let mut got = Vec::new();
+                for _ in 0..3 {
+                    got.push(next_frame(&mut frames).await);
+                }
+                got.sort();
+                assert_eq!(
+                    got,
+                    [b"one".to_vec(), b"three".to_vec(), b"two".to_vec()],
+                    "each frame once"
+                );
+                time::sleep(Duration::from_millis(500)).await;
+                assert!(frames.try_recv().is_err(), "no frame twice");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// The pin, the dial cooldown and a vain replacement can each come during the grace of an empty
+    /// path list, so the question is asked again after it.
+    #[test]
+    fn a_replacement_noted_during_the_grace_stops_the_dial() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, server, router, client, _frames) = pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                lose(&pool, server, Lost::NoPath);
+                let meanwhile = async {
+                    time::sleep(Duration::from_millis(100)).await;
+                    pool.inner
+                        .vain_replacements
+                        .lock()
+                        .await
+                        .note(server, Instant::now());
+                };
+                let (sent, ()) = tokio::join!(
+                    pool.dial_and_send(server, bytes::Bytes::from_static(b"two")),
+                    meanwhile
+                );
+                sent.expect_err("no allowed path");
+                assert_eq!(pool.dials_to(server), 1, "no replacement");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
     }
 
     async fn next_frame(frames: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<u8> {
