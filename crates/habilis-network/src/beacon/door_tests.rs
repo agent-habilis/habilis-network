@@ -16,12 +16,13 @@ use tokio::time;
 
 use super::claim::{claim, claim_again};
 use super::knock::{DOOR_ALPN, Knock, Lane};
-use super::{DoorPlan, Rendezvous, RendezvousParams, RungWatch};
+use super::{DoorPlan, Doors, Rendezvous, RendezvousParams, RungWatch};
 use crate::lookup::{self, EndpointRole, TransportHandles, TransportOpts};
 use crate::protocol::crypto::Seed;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, RelayChoice};
 use crate::transport::PayloadPath;
 use crate::util::tuning::{DOOR_BURST, DOOR_KNOCK, DOOR_MAX_CONNECTIONS};
+use crate::{daemon, testing};
 
 /// How long a door may take to open and to answer its first knock.
 pub(crate) const OPENS: Duration = Duration::from_secs(20);
@@ -475,7 +476,11 @@ fn each_way_a_beacon_goes_leaves_no_door() {
             }
 
             match close {
-                Close::Shed => beacon.shed_then().await.expect("the close ends"),
+                Close::Shed => {
+                    beacon.shed_then().await.expect("the close ends");
+                    // The doors close beside that event, and may still be at it.
+                    time::sleep(SILENT).await;
+                }
                 Close::Exit => beacon.shed_and_wait().await,
                 Close::Drop => {
                     drop(beacon);
@@ -550,5 +555,49 @@ fn a_claim_again_keeps_the_doors_open() {
         joiner.close().await;
         slot.expect("the new beacon").shed_and_wait().await;
         peer.close().await;
+    });
+}
+
+/// **A door that closes slowly does not delay the event of the shed.** The id of the beacon is
+/// free without its doors, and the next probe of it waits for that event.
+#[test]
+fn a_slow_door_does_not_delay_the_close_of_the_beacon() {
+    run(async {
+        let slow = Duration::from_secs(3);
+        let (urls, _servers) = relays(2).await;
+        let (knocks, _queue) = mpsc::channel(1);
+        let mut beacon = holder_of_doors(&mesh_with(&urls[..1]), member(), knocks).await;
+        beacon.doors = Some(Doors::that_close_slowly(slow));
+        let started = time::Instant::now();
+
+        beacon.shed_then().await.expect("the close ends");
+
+        assert!(
+            started.elapsed() < slow / 2,
+            "the event waited for the doors: {:?}",
+            started.elapsed()
+        );
+    });
+}
+
+/// **The close of the doors can still be waited for**, as the end of the run does.
+#[test]
+fn the_close_of_the_doors_resolves_when_they_are_closed() {
+    run(async {
+        let slow = Duration::from_secs(1);
+        let (knocks, _queue) = mpsc::channel(1);
+        let (urls, _servers) = relays(1).await;
+        let mut beacon = holder_of_doors(&mesh_with(&urls), member(), knocks).await;
+        beacon.doors = Some(Doors::that_close_slowly(slow));
+        let started = time::Instant::now();
+
+        let closed = beacon.close_doors_beside().expect("there are doors");
+        closed.await.expect("the close ends");
+
+        assert!(
+            started.elapsed() >= slow,
+            "it resolved before the doors closed"
+        );
+        beacon.shed_and_wait().await;
     });
 }

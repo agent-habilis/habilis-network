@@ -145,16 +145,25 @@ impl Rendezvous {
         drop(self.shed_then());
     }
 
+    /// Close the doors on a task of their own, bounded, with a receiver that resolves when it is
+    /// done. `None` when there are none. A relay that does not answer holds this close and not
+    /// the one of the endpoint, whose id is free without the doors.
+    pub(crate) fn close_doors_beside(&mut self) -> Option<oneshot::Receiver<()>> {
+        let doors = self.doors.take()?;
+        Some(spawn_bounded_close(RENDEZVOUS_CLOSE, doors.close()))
+    }
+
     /// [`Self::shed`], and a receiver that resolves when the close of the endpoint is done. The
     /// event loop waits on it to re-probe the id at once: the wait is the close, and the close is
     /// an event, not a time.
     pub(crate) fn shed_then(mut self) -> oneshot::Receiver<()> {
         self.released = true;
         let endpoint = self.endpoint.clone();
-        let doors = self.doors.take();
+        // Whoever must see the end of their close takes the receiver before this.
+        drop(self.close_doors_beside());
         let shed_at = Instant::now();
         let closed = spawn_bounded_close(RENDEZVOUS_CLOSE, async move {
-            tokio::join!(endpoint.close(), close_doors(doors));
+            endpoint.close().await;
             tracing::debug!(
                 target: "habilis_network::beacon",
                 age_ms = u64::try_from(shed_at.elapsed().as_millis()).unwrap_or(u64::MAX),

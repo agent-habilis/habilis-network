@@ -450,6 +450,18 @@ pub(super) async fn wait_for_shed_close(state: &mut EventLoopState) {
     if let Some(closed) = state.beacon_closing.take() {
         let _ = closed.await;
     }
+    for closed in mem::take(&mut state.doors_closing) {
+        let _ = closed.await;
+    }
+}
+
+/// Close the doors of a beacon that is about to be shed, and keep the close for the end of the run.
+fn close_the_doors(state: &mut EventLoopState, held: &mut beacon::Rendezvous) {
+    // The closes that ended are dropped here, so that the list does not grow.
+    state
+        .doors_closing
+        .retain_mut(|closed| matches!(closed.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    state.doors_closing.extend(held.close_doors_beside());
 }
 
 /// Waits for the closes of the endpoints that read the busy rungs at setup, so that the run does
@@ -469,9 +481,10 @@ fn shed_beacon(
     params: &beacon::RendezvousParams,
     rendezvous: &mut Option<beacon::Rendezvous>,
 ) {
-    let Some(held) = rendezvous.take() else {
+    let Some(mut held) = rendezvous.take() else {
         return;
     };
+    close_the_doors(state, &mut held);
     tracing::info!(
         target: "habilis_network::gossip",
         "beacon shed: a lower rung of the ladder answers as our mesh"
@@ -990,7 +1003,8 @@ fn release_to_rival(
     // timeout — the zombie both stalls the post-shed re-graft and leaves
     // a poisoned pool entry under the shared id.
     let mut released: Option<u16> = None;
-    if let Some(held) = rendezvous.take() {
+    if let Some(mut held) = rendezvous.take() {
+        close_the_doors(state, &mut held);
         released = held
             .rung_in(&arm.params.bind_ports)
             .map(|index| arm.params.bind_ports[index]);

@@ -921,6 +921,9 @@ pub struct EventLoopState {
     /// The close of the beacon that a yield or a rehome just shed: when it resolves the loop
     /// re-probes the id at once, instead of at the next reclaim tick. `None` when no shed runs.
     pub(crate) beacon_closing: Option<oneshot::Receiver<()>>,
+    /// The closes of the doors of the beacons that were shed. Nothing but the end of the run waits
+    /// for them.
+    pub(crate) doors_closing: Vec<oneshot::Receiver<()>>,
     /// Recently-seen message ids, for duplicate suppression. Gossip
     /// (GRAFT/repair, topology churn, our own re-broadcasts, the rendezvous
     /// double-path) can deliver the same message twice; `mark_seen` drops the
@@ -1225,6 +1228,7 @@ impl EventLoopState {
             ask_hurried_at: None,
             no_rung_noted_at: None,
             beacon_closing: None,
+            doors_closing: Vec::new(),
             seen: BoundedFifoSet::new(SEEN_IDS_CAP),
             pending_outbound: BoundedQueue::new(PENDING_OUTBOUND_CAP),
             #[cfg(feature = "host")]

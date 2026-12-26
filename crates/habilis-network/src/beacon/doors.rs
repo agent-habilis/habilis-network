@@ -3,6 +3,8 @@
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::time::Duration;
 
 use futures_util::future;
 use iroh::protocol::Router;
@@ -126,6 +128,15 @@ impl DoorPlan {
 pub(crate) struct Doors(StoppableTask);
 
 impl Doors {
+    /// Doors that take `slow` to close, as ones whose relay does not answer.
+    #[cfg(test)]
+    pub(crate) fn that_close_slowly(slow: Duration) -> Self {
+        Self(StoppableTask::spawn(move |mut stopped| async move {
+            let _ = stopped.changed().await;
+            time::sleep(slow).await;
+        }))
+    }
+
     /// Close every door, all at once, and wait for it as long as a close may take.
     pub(crate) async fn close(self) {
         self.0.stop_and_wait().await;
