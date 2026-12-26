@@ -169,7 +169,9 @@ iroh-mainline-address-lookup = { version = "=0.4.0", git = "https://github.com/a
 # request that follows gets its answer.
 # Then PR #16 of agent-habilis/iroh-gossip: an option to carry the peer data of the topic, `true` by
 # default; the engine does not set it. PR #15 and #17 are repoints of iroh and iroh-base to the rev above.
-iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "d59f112a41d31cf1a4a5dcec993ab78fbf830319", default-features = false, features = ["net"] }
+# Then PR #18 of agent-habilis/iroh-gossip: the events that follow missed events bring a subscriber to
+# the current links.
+iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "a9ee927ceaf3d1a7a72b065c676d3d075808580d", default-features = false, features = ["net"] }
 # Named directly by both custom transports: `RecvMeta` appears in the
 # `CustomEndpoint::poll_recv` signature. This is the quinn fork iroh runs on,
 # and it resolves to the same crates.io release iroh itself depends on.
