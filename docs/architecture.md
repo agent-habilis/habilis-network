@@ -587,12 +587,13 @@ The first cause that holds is the one that it gives:
 | Cause | When it holds | What to check |
 | --- | --- | --- |
 | `NoRelay` | The mesh looks for members through a relay, and this node has no relay connection. | The network, the firewall and the relay address. |
-| `NoPath` | A member or the beacon answered, and no allowed path to it came up: the other end refused a relayed link, a probe is pending or found the relay only, or a `WebRTC` round got an answer and no data channel. | The firewall and NAT, or let the relay carry data. |
+| `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. The beacon of this node never counts. | The firewall and NAT, or let the relay carry data. |
 | `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
 
-The node reads the cause again every 5 seconds, and it sends the event again only when the cause changes.
-The first link to a member ends the watch for the life of the run.
-The creator of a room and a loopback mesh have no watch.
+The node reads the cause again 5 seconds later and then every 15 seconds, and it sends the event again only when the cause changes.
+The first link to a member ends the watch, and a linked node does not wake for it.
+The creator of a room, a loopback mesh and a directory mesh have no watch.
+A user does not join a directory, and an empty one is normal.
 The event changes nothing else: the node joins and retries as before.
 
 The membership API carries it as JSON, so the `wasm` package shows it too:
