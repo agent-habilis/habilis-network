@@ -421,8 +421,6 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::testing;
     #[cfg(feature = "host")]
-    use crate::testing;
-    #[cfg(feature = "host")]
     use crate::transport;
     #[cfg(feature = "host")]
     use crate::transport::PayloadPath;
